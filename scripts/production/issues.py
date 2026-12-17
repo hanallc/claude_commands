@@ -217,13 +217,27 @@ class DuplicateNumberedField(ValueError):
     """A numbered record declares the same header field twice."""
 
 
+def question_push_fields(registration: str, state: str) -> tuple[str, ...]:
+    """Give the push reader the opening time and status on the List item."""
+    _, status, fields = cast(tuple[str, str, dict[str, object]], json.loads(registration))
+    if state == "Closed":
+        status = "closed"
+    if status not in ("open", "closed") or not isinstance(fields.get("since"), str):
+        raise ValueError("Invalid List question registration.")
+    return ("record_type: question", f"status: {status}", "registration: " + json.dumps({"since": fields["since"]}))
+
+
 def numbered_header_fields(header: IssueHeaderSource) -> dict[str, NumberedFieldValue]:
     """Decode numbered header strings and keep their source positions."""
     if header.opening.rstrip("\r\n") != FENCE or header.closing.rstrip("\r\n") != FENCE:
         raise ValueError("missing frontmatter")
     fields: dict[str, NumberedFieldValue] = {}
     offset = len(header.opening)
-    for source in header.lines:
+    for index, source in enumerate(header.lines):
+        if source.rstrip("\r\n") == "record_type: question" and "question_registration" in fields and "state" in fields:
+            projection = question_push_fields(fields["question_registration"].text, fields["state"].text)
+            if tuple(line.rstrip("\r\n") for line in header.lines[index:]) == projection:
+                break
         key, separator, value = source.rstrip("\r\n").partition(": ")
         if not separator:
             raise ValueError("invalid field")

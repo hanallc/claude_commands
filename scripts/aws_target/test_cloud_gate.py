@@ -1,6 +1,7 @@
 """Exercise durable cloud gates with private files and a fake AWS transport."""
 from __future__ import annotations
 
+from scripts.production import list_records
 from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
 
 from collections.abc import Callable, Generator, Iterable, Sequence
@@ -5169,7 +5170,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(rows, ({'time': self.now, 'attempt': 'attempt', 'instance_type': 'm7a.8xlarge',
             'vcpus': 32, 'availability_zone': 'a', 'result': 'launched', 'error_code': '', 'reason': '', 'mode': 'gate',
             'region': 'fixture-region', 'spot_price_reads': evidence, 'cheapest_zone': 'a',
-            'skipped_capacity_pauses': [], 'gate_job': {'kind': 'GateJobNotRecorded'}},
+            'skipped_capacity_pauses': [], 'launch_confirmed': True, 'gate_job': {'kind': 'GateJobNotRecorded'}},
             {'time': self.now, 'attempt': 'attempt', 'instance_type': 'm7a.8xlarge',
              'vcpus': 32, 'result': 'finished', 'gate_s': 1.0, 'mode': 'gate', 'region': 'fixture-region',
              'gate_job': {'kind': 'GateJobNotRecorded'}}))
@@ -6925,6 +6926,7 @@ def create_api(*args, **kwargs):
         return reply
     return AwsCli('fixture', 'us-east-1', 1, execute=execute)
 with (mock.patch.object(aws_trial, 'AwsCli', side_effect=create_api),
+      mock.patch.object(aws_trial.launch_watch, 'start'),
       mock.patch.object(aws_trial, 'reserve_trial', side_effect=reserve),
       mock.patch.object(aws_trial, 'paired_module', side_effect=trace_worker),
       mock.patch.object(cloud_gate_run, 'cloud_reservation', side_effect=slot),
@@ -7766,7 +7768,7 @@ print('200', end='')
                                       mock.patch.object(change_review, 'missing', return_value=[]),
                                       mock.patch.object(change_review, 'unit_producer', return_value=None),
                                       # List 2607: the merge of phase l1 names L1, so L1 is on the fixture List.
-                                      mock.patch.object(the_list, 'change_item_records', return_value={'L1': cast(the_list.ScannedListRow, object())}),
+                                      mock.patch.object(the_list, 'change_item_records', return_value={'L1': cast(list_records.ScannedListRow, object())}),
                                       mock.patch.object(gate, 'nightly_owner', return_value='fixture'),
                                       mock.patch.object(copies, 'standing', return_value=nullcontext(repo)),
                                       mock.patch.object(gate, '_sweep_nightly_build_folders')):
@@ -9687,6 +9689,7 @@ print('200', end='')
         self.assertEqual(current['gate_job'], job_record)
         rows = book.launches()
         self.assertEqual([row['result'] for row in rows], ['launched', 'fallback', 'fallback', 'finished', 'fallback'])
+        self.assertIs(rows[0]['launch_confirmed'], True)
         self.assertTrue(all((row['attempt'], row['gate_job']) == (folder.name, job_record) for row in rows))
 
     def test_prepare_failure_preserves_the_saved_job_for_the_next_command(self) -> None:
@@ -9751,6 +9754,7 @@ print('200', end='')
                 self.assertEqual(len(fake.launches), 1)
                 rows = book.launches()[before:]
                 self.assertEqual([row['result'] for row in rows], ['fallback', 'launched', 'finished'])
+                self.assertIs(rows[1]['launch_confirmed'], True)
                 self.assertTrue(all((row['attempt'], row['gate_job']) == (folder.name, expected) for row in rows))
 
     def test_pending_attempt_reuses_only_the_same_working_tree(self) -> None:

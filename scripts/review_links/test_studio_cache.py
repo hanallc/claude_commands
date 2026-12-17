@@ -118,6 +118,65 @@ class StudioPageCacheTests(unittest.TestCase):
             self.assertEqual(case.cache.read("show=answered").body, b"show=answered:first:2")
             self.assertEqual(case.cache.read("").body, b":first:1")
 
+    def test_queries_share_a_source_map_until_a_source_changes(self) -> None:
+        case = self.fixture()
+        first = case.cache.read("")
+        other = case.cache.read("show=answered")
+        self.assertIs(first.stamps, other.stamps)
+        write(case.record, "second")
+        updated = case.cache.read("show=answered")
+        self.assertNotEqual(first.stamps, updated.stamps)
+        self.assertIs(case.cache.read("").stamps, updated.stamps)
+
+    def test_byte_limit_releases_the_prior_render_before_the_current_page(self) -> None:
+        case = self.fixture()
+        first = case.cache.read("")
+        limit = len(first.body) + len(first.gzip_body)
+        with patch.object(studio_cache, "render_byte_limit", return_value=limit):
+            write(case.record, "first")
+            fresh = case.cache.read("")
+            self.assertIsNot(fresh, first)
+            self.assertIs(fresh.previous, studio_cache.NoPreviousStudioRender.FIRST_RENDER)
+            self.assertIs(case.cache.read(""), fresh)
+
+    def test_refresh_stops_when_the_cache_drops_the_page_then_its_slot(self) -> None:
+        case = self.fixture()
+        _ = case.cache.read("show=answered")
+        case.inputs.reviews = "changed"
+
+        def evict_during_check() -> studio_cache.StudioInputs:
+            with patch.object(studio_cache, "render_byte_limit", return_value=1):
+                _ = case.cache.read("show=parked")
+            _ = case.cache.read("show=working")
+            # Fail on a retry before a regression can hang the test.
+            _ = self.enterContext(patch.object(studio_cache, "Future", side_effect=[object(), AssertionError("retry")]))
+            return case.inputs.read()
+
+        case.cache.warm_inputs = evict_during_check
+        with patch.object(studio_cache, "query_slots", return_value=2):
+            case.cache.check_once()
+        self.assertEqual(case.renderer.queries, ["show=answered", "show=parked", "show=working"])
+
+    def test_page_larger_than_the_byte_limit_is_served_and_not_retained(self) -> None:
+        case = self.fixture()
+        with patch.object(studio_cache, "render_byte_limit", return_value=1):
+            first = case.cache.read("")
+            self.assertEqual(first.body, b":first:1")
+            self.assertEqual(case.cache.read("").body, b":first:2")
+
+    def test_the_cache_reports_each_missing_limit(self) -> None:
+        config = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with patch.dict(os.environ, {"CONF_DIR": str(config)}):
+            settings = conf.path("review_links")
+            for key in ("studio_cache_query_slots", "studio_cache_render_bytes"):
+                with self.subTest(key=key):
+                    _ = write_config_fixture(settings)
+                    kept = [line for line in settings.read_text().splitlines() if not line.startswith(f"{key}=")]
+                    write(settings, "\n".join(kept) + "\n")
+                    case = self.fixture()
+                    with self.assertRaisesRegex(conf.Unusable, rf"review_links\.conf: {key}='<missing>'"):
+                        _ = case.cache.read("")
+
     def test_one_warm_pass_shares_source_checks_and_the_next_sees_a_write(self) -> None:
         case = self.fixture()
         with periods(60):
@@ -139,8 +198,8 @@ class StudioPageCacheTests(unittest.TestCase):
         with patch.dict(os.environ, {"CONF_DIR": str(config)}):
             settings = conf.path("review_links")
             _ = write_config_fixture(settings, "studio_cache_clock_seconds=3600\n")
-            first = case.cache.read("")
             with patch.object(conf, "read", wraps=conf.read) as read:
+                first = case.cache.read("")
                 case.cache.check_once()
                 case.cache.check_once()
                 read.assert_called_once()
@@ -155,7 +214,7 @@ class StudioPageCacheTests(unittest.TestCase):
 
     def test_the_query_cap_drops_the_least_recent_read_and_keeps_the_start_page(self) -> None:
         case = self.fixture()
-        with (patch.object(studio_cache, "MAX_QUERY_SLOTS", 3, create=True),
+        with (patch.object(studio_cache, "query_slots", return_value=3),
               patch.object(time, "monotonic", return_value=1.0)):
             start = case.cache.read(studio_cache.START_QUERY)
             answered = case.cache.read("show=answered")
@@ -174,7 +233,7 @@ class StudioPageCacheTests(unittest.TestCase):
             return case.renderer.build(query).rpartition(b":")[0]
 
         cache = studio_cache.StudioPageCache(build, case.inputs.read)
-        with patch.object(studio_cache, "MAX_QUERY_SLOTS", 2, create=True):
+        with patch.object(studio_cache, "query_slots", return_value=2):
             _ = cache.read(studio_cache.START_QUERY)
             first = cache.read("show=answered")
             _ = cache.read("show=parked")
@@ -194,7 +253,7 @@ class StudioPageCacheTests(unittest.TestCase):
                 parked.append(case.cache.read("show=parked"))
             return case.renderer.build(query)
 
-        with patch.object(studio_cache, "MAX_QUERY_SLOTS", 2):
+        with patch.object(studio_cache, "query_slots", return_value=2):
             start = case.cache.read(studio_cache.START_QUERY)
             with patch.object(case.cache, "build", side_effect=build):
                 answered = case.cache.read("show=answered")
@@ -208,7 +267,7 @@ class StudioPageCacheTests(unittest.TestCase):
         page = case.cache._page  # pyright: ignore[reportPrivateUsage]
         warm = case.cache._warm_once  # pyright: ignore[reportPrivateUsage]
 
-        def expire_then_read(query: str, slot: studio_cache._QuerySlot, cause: str) -> studio_cache.StudioPage:  # pyright: ignore[reportPrivateUsage]
+        def expire_then_read(query: str, slot: studio_cache._QuerySlot, cause: str) -> studio_cache.StudioPage | None:  # pyright: ignore[reportPrivateUsage]
             with patch.object(time, "monotonic", return_value=301.0):
                 warm()
                 return page(query, slot, cause)
@@ -227,7 +286,7 @@ class StudioPageCacheTests(unittest.TestCase):
             self.assertIs(case.cache.read(studio_cache.START_QUERY), start)
             return case.renderer.build(query)
 
-        with patch.object(studio_cache, "MAX_QUERY_SLOTS", 1):
+        with patch.object(studio_cache, "query_slots", return_value=1):
             start = case.cache.read(studio_cache.START_QUERY)
             with patch.object(case.cache, "build", side_effect=build):
                 first = case.cache.read("show=answered")

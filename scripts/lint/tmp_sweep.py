@@ -62,8 +62,9 @@ detached_runs/*.json records. Empty detached_runs files are not records. Pending
 A live or paused worker thread keeps its session temp parent. The sweep checks old temp entries inside it.
 An unreadable worker record keeps scratch entries and top-level /tmp/claude entries, and names
 the record in the log. Before the sweep lists an idle entry, a git check searches
-three folder levels without following links. Uncommitted work, a stash, commits absent from remote
-and clone-source refs, or a failed git check keep it. Git commands have a timeout and never fetch.
+three folder levels without following links. A dirty work tree, a stash, or a failed Git check keeps the entry.
+Every own commit must be reachable from the main branch of a named remote, or master if that remote has no main.
+For a file remote, use the source branch. Git commands have a timeout and never fetch.
 Timed and manual cleanup use the same checks. The roots stay.
 Staff records each director's open run.
 A run also stays when its ownership record identifies a running director.
@@ -73,7 +74,7 @@ The sweep uses `tmp_sweep.session_entry_min_mib` as the minimum entry size in it
 A live session keeps smaller entries there. Reads do not change mtime.
 A listed session folder entry idle for tmp_sweep.task_idle_seconds names its List 748 tier and session id
 in its row: tier A is the folder of an ended session, tier B is an entry in a live session's scratchpad,
-and a clone row has Git inside (the git check already found all its work on a remote).
+and a clone row has Git inside (the Git check found all its work on a main branch).
 Tier B rows need nate's separate yes. The rows stay review only.
 The sweep keeps entries when it cannot read the session record or the entry.
 A change review verdict ends the scratch task and keeps its folder for vetted manual removal.
@@ -113,7 +114,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 from urllib.parse import unquote, urlparse
 
-from scripts.lib import build_folders, conf, copy_record, removal_guard, scratch, unit_runs
+from scripts.lib import build_folders, conf, copy_record, git_files, removal_guard, scratch, unit_runs
 from scripts.lib.cargo_output import SWEEP_STATE_ENV, sweep_state_dir
 from scripts.lib.conf import UseConfiguredValue  # noqa: E402
 from scripts.lib.scratch import delete_sweep_tree
@@ -1484,54 +1485,108 @@ class GitWork(Enum):
     UNREADABLE = UNREADABLE
 
 
-def checked_git(repo: Path, *arguments: str) -> str:
+def checked_git(repo: Path, *arguments: str, source_objects: tuple[str, ...] = ()) -> str:
     """Read git state without optional locks or a network request."""
-    result = subprocess.run(["git", "-C", str(repo), *arguments], capture_output=True, text=True,
-                            check=False, timeout=GIT_TIMEOUT_SECONDS,
-                            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"})
+    environment = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"}
+    if source_objects:
+        # Git accepts quoted paths in the alternate object directory list.
+        paths = ['"' + path.replace('\\', '\\\\').replace('"', '\\"') + '"' for path in source_objects]
+        if existing := environment.get("GIT_ALTERNATE_OBJECT_DIRECTORIES"):
+            paths.append(existing)
+        environment["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = os.pathsep.join(paths)
+    result = subprocess.run(["git", "--no-replace-objects", "-c", "core.fsmonitor=false", "-C", str(repo), *arguments],
+                            capture_output=True, check=False, timeout=GIT_TIMEOUT_SECONDS, env=environment)
     if result.returncode:
         raise ValueError(f"{repo}: git {arguments[0]} failed")
-    return result.stdout
+    return os.fsdecode(result.stdout)
+
+
+def git_refs(repo: Path, *prefixes: str) -> dict[str, str]:
+    rows = checked_git(repo, "for-each-ref", "--format=%(refname) %(objectname)", *prefixes)
+    refs: dict[str, str] = {}
+    for row in rows.split("\n")[:-1]:
+        ref, oid = row.split(" ", 1)
+        refs[ref] = oid
+    return refs
+
+
+class RemoteHistory(Enum):
+    TRACKING_REFS = "use remote tracking refs"
+
+
+def local_git_source(repo: Path, url: str) -> Path | RemoteHistory:
+    """Resolve a file remote or use tracking refs for a network remote."""
+    if url.startswith("file://"):
+        parsed = urlparse(url)
+        if parsed.netloc not in ("", "localhost"):
+            return RemoteHistory.TRACKING_REFS
+        url = unquote(parsed.path)
+    elif ":" in url and not os.path.isabs(url):
+        return RemoteHistory.TRACKING_REFS
+    return repo / url
+
+
+def main_tip(refs: dict[str, str], prefix: str) -> str:
+    """Give the main tip, or the master tip when main is absent."""
+    return refs.get(prefix + "main", refs.get(prefix + "master", ""))
 
 
 def repo_git_work(repo: Path) -> GitWork:
-    if checked_git(repo, "status", "--porcelain", "--untracked-files=all").strip():
+    """Check for a clean work tree, no stash, and all own commits on a remote main branch."""
+    head_path = git_files.at(repo).git_dir / "HEAD"
+    try:
+        fd = os.open(head_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return GitWork.UNREADABLE
+    with os.fdopen(fd, encoding="utf-8") as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return GitWork.UNREADABLE
+        head = stream.read().strip()
+    if checked_git(repo, "rev-parse", "--show-prefix").strip():
+        return GitWork.UNREADABLE
+    if checked_git(repo, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none").strip():
         return GitWork.UNSAVED
-    refs = checked_git(repo, "for-each-ref", "--format=%(refname) %(objectname)").splitlines()
-    linked = (repo / ".git").is_file()
-    if not linked and any(line.split(" ", 1)[0] == "refs/stash" for line in refs):
+    # Git status can omit changes to paths with these index flags.
+    indexed = checked_git(repo, "ls-files", "-v", "-z")
+    if any(entry and (entry[0].islower() or entry.startswith("S ")) for entry in indexed.split("\0")):
         return GitWork.UNSAVED
-    # An empty repository has no commit to lose. A broken HEAD fails closed below.
-    head = checked_git(repo, "rev-parse", "--git-path", "HEAD").strip()
-    head_path = Path(head) if os.path.isabs(head) else repo / head
-    head_text = head_path.read_text(encoding="utf-8").strip()
-    if not refs and head_text.startswith("ref: "):
-        return GitWork.SAVED
-    sources: list[str] = []
-    source_tags: set[str] = set()
-    for remote in checked_git(repo, "remote").splitlines():
-        url = checked_git(repo, "remote", "get-url", remote).strip()
-        if url.startswith("file://"):
-            parsed = urlparse(url)
-            if parsed.netloc not in ("", "localhost"):
-                continue
-            url = unquote(parsed.path)
-        elif ":" in url and not os.path.isabs(url):
+    refs = git_refs(repo)
+    if "refs/stash" in refs:
+        return GitWork.UNSAVED
+    # Git cannot list an unborn HEAD. An empty branch has no commit to check.
+    unborn = head.startswith("ref: refs/heads/") and head.removeprefix("ref: ") not in refs
+    tips = [] if unborn else ["HEAD"]
+    tips.extend(ref for ref in refs if ref.startswith("refs/heads/"))
+    own_tags = {ref: oid for ref, oid in refs.items() if ref.startswith("refs/tags/")}
+    source_objects: list[str] = []
+    main: list[str] = []
+    for remote in checked_git(repo, "remote").split("\n")[:-1]:
+        url = checked_git(repo, "remote", "get-url", remote).rstrip("\n")
+        source = local_git_source(repo, url)
+        if isinstance(source, RemoteHistory):
+            if tip := main_tip(refs, f"refs/remotes/{remote}/"):
+                main.append(tip)
             continue
-        source = Path(url) if os.path.isabs(url) else repo / url
-        sources.extend(checked_git(source, "for-each-ref", "--format=%(objectname)", "refs/heads/").splitlines())
-        source_tags.update(checked_git(source, "for-each-ref", "--format=%(refname) %(objectname)", "refs/tags/").splitlines())
-    # A tag that a local source holds with the same object is the source's copy, not work of the clone.
-    own_tags = [line.split(" ", 1)[0] for line in refs
-                if line.startswith("refs/tags/") and line not in source_tags]
-    tips = ["HEAD"] if linked else ["HEAD", "--branches", *own_tags]
-    remaining = checked_git(repo, "-c", "core.alternateRefsPrefixes=refs/heads/", "rev-list", "-n1",
-                            *tips, "--not", "--remotes", "--alternate-refs", *sources)
+        if checked_git(source, "rev-parse", "--show-prefix").strip():
+            return GitWork.UNREADABLE
+        source_refs = git_refs(source, "refs/heads/main", "refs/heads/master", "refs/tags/")
+        if tip := main_tip(source_refs, "refs/heads/"):
+            main.append(tip)
+            # The source can have commits that the clone has not fetched.
+            source_objects.append(checked_git(source, "rev-parse", "--path-format=absolute", "--git-path",
+                                              "objects").rstrip("\n"))
+        for ref, oid in source_refs.items():
+            if ref in own_tags and own_tags[ref] == oid:
+                del own_tags[ref]
+    tips.extend(own_tags)
+    if not tips:
+        return GitWork.SAVED
+    remaining = checked_git(repo, "rev-list", "-n1", *tips, "--not", *main, source_objects=tuple(source_objects))
     return GitWork.UNSAVED if remaining.strip() else GitWork.SAVED
 
 
 def git_work(path: Path, depth: int = GIT_DEPTH, *, verified_repos: tuple[Path, ...] = ()) -> GitWork:
-    """Check all worktrees down to a fixed depth. Never follow links."""
+    """Check that each worktree down to a fixed depth has its work on a main branch. Skip links."""
     try:
         if path.is_symlink() or not path.is_dir():
             return GitWork.SAVED

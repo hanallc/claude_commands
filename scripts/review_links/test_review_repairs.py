@@ -12,6 +12,7 @@ import unittest
 from urllib.parse import parse_qs, urlencode, urlsplit
 from unittest.mock import patch
 
+from scripts.production import list_records
 from scripts.lib import conf, urgency
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
@@ -224,7 +225,7 @@ class ReviewRepairsTests(unittest.TestCase):
                     elif kind == review_items.ReviewType.CHANGE:
                         key = 'page-owner/C1'
                     elif kind == review_items.ReviewType.INVESTIGATION:
-                        report = case.investigation()
+                        report = case.legacy_investigation()
                         key = f'investigation/{report.owner}/{report.id}'
                     else:
                         proposal, efficiency = case.decisions()
@@ -264,7 +265,7 @@ class ReviewRepairsTests(unittest.TestCase):
                     if kind == review_items.ReviewType.QUESTION:
                         key = case.question()
                     elif kind == review_items.ReviewType.INVESTIGATION:
-                        report = case.investigation()
+                        report = case.legacy_investigation()
                         key = f'investigation/{report.owner}/{report.id}'
                     else:
                         proposal, efficiency = case.decisions()
@@ -351,7 +352,7 @@ class ReviewRepairsTests(unittest.TestCase):
                     record = next((entry.item for entry in records if key in entry.item.reviews), None)
                     reviews = {item.key: item for item in review_items.read(case.root, members=members)}
                     owner = members.by_id(record.owner) if record is not None and not isinstance(
-                        record.owner, the_list.UnassignedOwner) else None
+                        record.owner, list_records.UnassignedOwner) else None
                     now = the_list.now()
                     detail = list_page.review_links(record, reviews, now) if record is not None else ''
                     started = list_page.report_state_time(record, now) if record is not None else ''
@@ -361,7 +362,7 @@ class ReviewRepairsTests(unittest.TestCase):
                     self.send_header('Content-Type', 'application/json')
                     self.end_headers()
                     _ = self.wfile.write(json.dumps({
-                        'kind': record.report.kind if record is not None and isinstance(record.report, the_list.ListReport) else '',
+                        'kind': record.report.kind if record is not None and isinstance(record.report, list_records.ListReport) else '',
                         'owner': owner.name if owner is not None else '', 'detail': detail, 'verdict': verdict, 'started': started,
                     }).encode())
                     return

@@ -42,6 +42,7 @@ from types import FrameType
 from typing import IO, Literal, NamedTuple, Never, cast, overload, override
 from zoneinfo import ZoneInfo
 
+from scripts.production import list_records
 from scripts.lib import step_report
 
 
@@ -200,7 +201,7 @@ from scripts.production import (behavior_check, change_record_alert, change_revi
 from scripts.production import merge_group_record, production_log, promotion, the_list
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.gate_modules import GateRefused
-from scripts.production.investigation import ListDestination
+from scripts.production.list_destination import ListDestination
 from scripts.production.land_queue import BlockingCause as BlockingCause, FiledBlockingItem
 from scripts.worktree import worktree_records, worktrees
 from scripts.lib import land_main, main_publish, main_push_lock, origin_deletion, process_group, process_stop, scratch, ssh_connect
@@ -1817,8 +1818,9 @@ def run_checkpoint_tests(production: ProductionDocument, paths: tuple[str, ...],
     With a base tip, check a red on that tip with the tested main merge.
     """
     try:
-        return checkpoint_gate.run_checkpoint_test_steps(production, paths, merge_tests, flakes, flaky_tests, log,
-                                                         ledger=ledger, merge_head=merge_head)
+        with checkpoint_gate.merge_test_run():
+            return checkpoint_gate.run_checkpoint_test_steps(production, paths, merge_tests, flakes, flaky_tests, log,
+                                                             ledger=ledger, merge_head=merge_head)
     except checkpoint_gate.RedCheckpointTests as error:
         undo_unpushed_merge(production, merge_head, before_merge_tip)
         if not base_tip:
@@ -1851,8 +1853,9 @@ def base_red_check(production: ProductionDocument, red: checkpoint_gate.RedCheck
         if main_commit is not None:
             merge_main_commit(production, main_commit)
         base = good(git(checkout, "rev-parse", "HEAD"), "red")
-        split = checkpoint_gate.split_base_red(red, checkpoint_gate.test_steps(production, paths, merge_tests), log,
-                                              merge_head=base)
+        with checkpoint_gate.merge_test_run():
+            split = checkpoint_gate.split_base_red(red, checkpoint_gate.test_steps(production, paths, merge_tests), log,
+                                                  merge_head=base)
     except MainConflict:
         return red
     finally:
@@ -3499,12 +3502,12 @@ def file_blocking(module: str, log: Path, group_id: str, cause: BlockingCause, *
     description = f"Test {module} failed in a merge group."
     evidence = f"Group {group_id}. Test log {log}."
     with record_store.list_destination_lock():
-        for row in the_list.scan_list_records():
+        for row in list_records.scan_list_records():
             item = row.item
-            if item.state is the_list.ItemState.CLOSED or not item.log:
+            if item.state is list_records.ItemState.CLOSED or not item.log:
                 continue
             added = item.log[0]
-            if (added.source != source or not isinstance(added.what, the_list.FieldChange)
+            if (added.source != source or not isinstance(added.what, list_records.FieldChange)
                     or added.what.fields.get("description") != description):
                 continue
             if evidence not in item.evidence.splitlines():
@@ -3512,8 +3515,8 @@ def file_blocking(module: str, log: Path, group_id: str, cause: BlockingCause, *
                     # Append under the List edit lock to keep any other evidence.
                     _ = the_list._update(row.keeper, item.id, {}, source=source, schedule_edits={},  # pyright: ignore[reportPrivateUsage]
                                          add_evidence=evidence)
-                except the_list.ListError:
-                    if the_list.load(row.keeper, item.id).state is not the_list.ItemState.CLOSED:
+                except list_records.ListError:
+                    if list_records.load(row.keeper, item.id).state is not list_records.ItemState.CLOSED:
                         raise
                     continue
             return FiledBlockingItem(row.destination)
@@ -3532,7 +3535,7 @@ def file_blocking(module: str, log: Path, group_id: str, cause: BlockingCause, *
             failure = "under load" if _blocking_under_load(module, run) else "intermittently"
             title = f"Test {module} fails {failure}"
         item = the_list.add(route.keeper, title, owner=owner, source=source, changes={
-            "item_type": the_list.ItemType.BUG, "tags": (the_list.Tag("merge blocking"),),
+            "item_type": list_records.ItemType.BUG, "tags": (list_records.Tag("merge blocking"),),
             "producer": route.producer, "unit": route.unit, "description": description, "evidence": evidence,
         })
         return FiledBlockingItem(ListDestination(route.keeper, item.number))
@@ -3609,8 +3612,10 @@ def _test_group_tip(production: ProductionDocument, paths: tuple[str, ...],
         try:
             item = item_for_step(step) if item_for_step is not None else None
             with copies.export_item(item) if item is not None else nullcontext():
-                (run,) = checkpoint_gate.run_test_steps(production, (step,), frozenset(), frozenset(), log,
-                                                        retry_failed_steps=False, merge_head=tip, run_to_end=True)
+                # A land group tests a merge: mark its gates as merge test runs (List 1670).
+                with checkpoint_gate.merge_test_run():
+                    (run,) = checkpoint_gate.run_test_steps(production, (step,), frozenset(), frozenset(), log,
+                                                            retry_failed_steps=False, merge_head=tip, run_to_end=True)
         except (checkpoint_gate.Stop, OSError, ValueError) as error:
             results[command] = merge_bisect.NoVerdict(str(error))
         else:
@@ -3730,11 +3735,12 @@ def run_batch_tests(reference: MergeRequest, paths: tuple[str, ...],
     main_tip = main.stdout.strip() if main.returncode == 0 else ""
     try:
         reports: list[str] = []
-        for item, group in _test_item_groups(steps, item_for_step):
-            with copies.export_item(item) if item is not None else nullcontext():
-                reports.append(checkpoint_gate.run_test_steps(reference.parent_production, group, reference.flakes,
-                                                              reference.flaky_tests, log, retry_failed_steps=False,
-                                                              merge_head=rollback.expected_tip))
+        with checkpoint_gate.merge_test_run():
+            for item, group in _test_item_groups(steps, item_for_step):
+                with copies.export_item(item) if item is not None else nullcontext():
+                    reports.append(checkpoint_gate.run_test_steps(reference.parent_production, group, reference.flakes,
+                                                                  reference.flaky_tests, log, retry_failed_steps=False,
+                                                                  merge_head=rollback.expected_tip))
         return ", ".join(reports)
     except checkpoint_gate.Stop as error:
         _ = require_tested_tip(reference.production, rollback.expected_tip)
@@ -3834,7 +3840,8 @@ def run_batch_probes(red: BatchRed, commits: Sequence[str]) -> tuple[subprocess.
                 assert command is not None
                 # Check the targets before starting the probes.
                 _ = checkpoint_gate.checkpoint_gate_targets(command, tree)
-                submitted = checkpoint_gate.gate_step_command(command, tree, locks)
+                with checkpoint_gate.merge_test_run():
+                    submitted = checkpoint_gate.gate_step_command(command, tree, locks)
                 probes.append((commit, checkpoint_gate.CheckpointTestStep("batch module probe", command, tree),
                                checkpoint_gate.GateStepLaunch(submitted, tree, locks, dict(os.environ))))
             results = checkpoint_gate.run_gate_step_commands([launch for _, _, launch in probes])
@@ -5566,7 +5573,7 @@ def _group_hold_open(hold: merge_group_record.Hold) -> bool:
     for receipt in hold.items:
         try:
             destination = _group_list_destination(receipt)
-            if the_list.load(destination.keeper, f"L{destination.number}").state is not the_list.ItemState.CLOSED:
+            if list_records.load(destination.keeper, f"L{destination.number}").state is not list_records.ItemState.CLOSED:
                 return True
         except (OSError, ValueError):
             return True

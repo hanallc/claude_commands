@@ -32,7 +32,7 @@ The higher step can take the place in that pass.
 The queue keeps each step's other eligibility results.
 A step that needs evidence can hold the place for one waiting pass interval plus the probe time limit.
 A waiting Mac route or Mac pin also holds the Mac place for one probe after a blocked, backoff or unreachable result.
-An explicit `--mac-only` request keeps its refusal and holds no place.
+A `macos` fact request keeps its refusal and holds no place.
 On the Mac, the oldest waiter decides: its probe answer ends the hold, and a younger waiter cannot start a new hold.
 A free probe that finishes during the pass gives the older step the place in that pass.
 The remote claim checks the place again before the step starts.
@@ -405,7 +405,10 @@ A free Mac, an idle claim or a disk exclusion with waiting steps sends no phone 
 The machine watch sends one message to the `machine-outage-alerts` duty holder 600 seconds after it first sees the waiting steps.
 A block sends no phone push. The Mac idle watch still sends its message to the `build-queue-alerts` duty holder.
 The machine switch `enabled.<machine>` in `build_targets.conf` is the one switch for machine messages (List 2531).
-With `enabled.mac=off`, no sender sends a phone push or a message about the Mac.
+With `enabled.mac=off`, only alert 76 can send a message about the Mac.
+Alert 76 sends a session message to the `machine-outage-alerts` duty holder.
+The holder asks nate if the Mac switch goes on.
+The alert sends no phone push.
 `mac_test.machine_switched_off` holds this one rule for every machine message and takes any target name.
 A block or a `/build:hold` hold stops work, not messages. A machine that does not answer while its switch is on is reported.
 Only an explicit `off` counts. A missing `enabled.<machine>` key, an unusable value or an unreadable record counts as on.
@@ -540,9 +543,10 @@ The default verb is `nextest`.
 Claims use the verb and the package name, or `workspace`.
 Remote doc sets `LINT_CONFIG_FORCE=1`.
 Workspace verbs use the same manifest-based Linux-only check as eligibility.
-With `--target`, the target record gives the settings for both the platform choice and the copy host.
-A `--settings` path that resolves to another file is refused before any copy.
-Without `--target`, `--settings` selects the configuration.
+The queue's assignment names the target; a direct call with no assignment runs on the Mac.
+The target record gives the settings for both the platform choice and the copy host.
+A `--settings` path that resolves to another file is refused before any copy. A Mac run keeps its own `--settings` file.
+`offload.py` accepts `--target`, does not read it, and prints one stderr line that says so. A verify copy made before L2602 part a still sends it. Remove the option when no such copy runs.
 `--last-decline` suppresses an unchanged retry notice.
 
 `write_result` writes `mac`, `reason`, and `seconds` from the typed run outcome.
@@ -992,6 +996,14 @@ The record contains an absolute deadline based on `unreachable_backoff_s`.
 Old `failed` records expire at their `unreachable_until` deadline.
 A missing or unreadable deadline leaves an old mark inactive.
 A successful probe removes the mark and retry backoff if both records predate the probe.
+
+While the Mac switch is off, admission on natedev runs the shared host probe every `unreachable_backoff_s` seconds.
+Each completed probe sets the next probe time.
+The alert probe uses no claim and writes no queue backoff or failed-probe record.
+The admission state keeps the last off-switch result for the physical Mac.
+A change from no answer to answer sends alert 76 once.
+The guest has no separate return alert.
+An on switch clears this alert state.
 An unresolved startup or an interrupted target keeps the record unchanged.
 
 A tool version mismatch writes `version-decline-<repository>` in the same folder.
@@ -1237,7 +1249,7 @@ Use local checkouts and choose tests that will still run when you restart the Ma
 ```bash
 ~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/restart_proof.py \
   --mac-repo ~/rust/cargo-liner --mac-package cargo-berth \
-  --guest-repo ~/.claude --guest-module production/test_gate.py \
+  --guest-repo ~/.claude --guest-module production/test_gate_checkout.py \
   --start-seconds 1800 --restart-seconds 600 --recovery-seconds 1800 --poll-seconds 5
 ```
 

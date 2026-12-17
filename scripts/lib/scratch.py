@@ -97,6 +97,7 @@ from scripts.lib import recorder_snapshot  # noqa: E402
 from scripts.lib.cargo_output import CACHE_TAG as CACHE_TAG, CARGO_TAG_LINE as CARGO_TAG_LINE, STYLE_TARGET_NAME as STYLE_TARGET_NAME
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.copy_record import RemovalIntentAccess as RemovalIntentAccess
+from scripts.lib.session_folder import in_session_folder as in_session_folder
 
 from scripts.lib.build_folders import (  # noqa: E402
     BuildFolderSpec, FolderRemovalLease, HeldFolderRemovalLease, build_folder_path, collector_lease,
@@ -1059,11 +1060,6 @@ def free_name(folder: Path, name: str) -> Path:
         if path.name != session_folder.RUN and not os.path.lexists(path):
             return path
         number += 1
-
-
-def in_session_folder(path: Path) -> bool:
-    root = session_folder.session_root()
-    return root is not None and path.parent.parent == root
 
 
 def held_in_session(path: Path, task: str) -> bool:

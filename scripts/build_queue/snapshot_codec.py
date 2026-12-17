@@ -98,6 +98,10 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
     if (not writing and schema.__module__ == "scripts.build_queue.admission_wire"
             and schema.__name__ == "MachinePermission" and "machines" in record):
         record = old_machine_permission(record)
+    if (writing and schema.__module__ == "scripts.build_queue.admission_wire"
+            and schema.__name__ == "MachinePermission" and record.get("older") == []):
+        # A permission with no run in line at its grant keeps the state format from before L2602 part b.
+        del record["older"]
     if writing and "job" in record and record["job"] == {"kind": "GateJobNotRecorded"}:
         del record["job"]
     if writing and record.get("aws_only") == NO_PIN_RECORD:
@@ -120,13 +124,21 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
         return {**record, "source_key": source}
     if writing and record.get("verify") == {"kind": "NotVerifyCall"}:
         del record["verify"]
-    if writing and record.get("asked") == {"kind": "NoAskedMachine"}:
-        del record["asked"]
+    if (not writing and schema.__module__ == "scripts.build_queue.admission_wire" and schema.__name__ == "Identity"
+            and "asked" in record):
+        # No caller names a machine; an older record's asked field has no reader (L2602 part a).
+        record = {key: value for key, value in record.items() if key != "asked"}
     # A request with no fact, no parent reservation or no AWS pin keeps the wire shape from before List 2760 phase B.
     if writing and record.get("facts") == []:
         del record["facts"]
     if writing and record.get("reservation") == {"kind": "NoParentReservation"}:
         del record["reservation"]
+    if not writing and schema.__module__ == "scripts.build_queue.placement" and schema.__name__ == "GateTargets":
+        # No caller names a gate target; an older record's mark has no reader (L2602 part a).
+        record = {key: value for key, value in record.items() if key != "caller_supplied"}
+    if not writing and schema.__name__ == "ServiceState":
+        # No run asks a producer for a machine; an older state's asks and refusals have no reader (L2602 part a).
+        record = {key: value for key, value in record.items() if key not in ("machine_asks", "machine_refusals")}
     if not writing and schema.__name__ == "PlacementRequest":
         # The queue reads the configuration itself at each pass; an older record's mark has no reader (List 2760).
         record = {key: value for key, value in record.items() if key != "local_from_configuration"}
@@ -418,8 +430,9 @@ CARGO_FOLDER_SUFFIX = "_cargo_folder"
 BUILD_SPACE_SUFFIX = "_build_space"
 RUN_LIMIT_SUFFIX = "_run_limit"
 MACHINE_CHOICE_SUFFIX = "_machine_choice"
+EXCLUDED_TARGETS_SUFFIX = "_excluded_targets"
 LEGACY_WAIT_SUFFIXES = (GPU_SLOT_SUFFIX, HOME_HOLD_SUFFIX, OLD_HOME_HOLD_SUFFIX, CARGO_FOLDER_SUFFIX, BUILD_SPACE_SUFFIX,
-                        RUN_LIMIT_SUFFIX, MACHINE_CHOICE_SUFFIX)
+                        RUN_LIMIT_SUFFIX, MACHINE_CHOICE_SUFFIX, EXCLUDED_TARGETS_SUFFIX)
 # Records written before List 846 carry the old kind of a renamed record class.
 # A Mac queue run saved before List 2602 named the Mac; it now asks for any macOS target.
 OLD_RECORD_KINDS = {"NatedevHeld": "HomeHeld", "MacQueueRoute": "MacOnly"}
@@ -463,6 +476,8 @@ def legacy_wait_shape(schema: type, record: dict[str, object]) -> dict[str, obje
             head, suffix = "the build space floor", BUILD_SPACE_SUFFIX
         elif wait.get("kind") == "MachineChoiceWait":
             head, suffix = "a machine choice", MACHINE_CHOICE_SUFFIX
+        elif wait.get("kind") == "AllTargetsExcluded":
+            head, suffix = "an available target", EXCLUDED_TARGETS_SUFFIX
         else:
             continue
         shaped[key] = {"kind": "BehindHead", "head_name": head, "joined_at": 0.0, "head_session_id": ""}

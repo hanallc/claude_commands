@@ -195,15 +195,6 @@ def find_worker(record: staff.StaffSnapshot, owner: staff.StaffId, name: str) ->
     return next((row for row in record.children(owner, "worker") if name in (row.name, row.id)), None)
 
 
-def document_job_caller(record: staff.StaffSnapshot, native: str) -> staff.StaffRow:
-    """Admit an active test producer, showrunner or unit director."""
-    owner = staff.resolve_native_owner(record, native)
-    if (isinstance(owner, (staff.StaffOwner, staff.LegacyOwner)) and is_test_kind(owner.row.kind)
-            and base_kind(owner.row.kind) in ("producer", "showrunner", "unit")):
-        return owner.row
-    raise AdmissionRefused("The caller has no active test producer, showrunner or unit record.")
-
-
 def admit(name: str, run: Path, *, reference: str = "") -> WorkerStartAllowed:
     """Refuse before starting a backend or taking lifecycle, inbox or roster locks."""
     try:
@@ -408,7 +399,8 @@ class NoRestoredAssignment(Enum):
     NONE = "no restored assignment"
 
 
-def _restored_handoff(run: Path, worker: staff.StaffId) -> CatchUpHandoff | NoFamilyHandoff | NoRestoredAssignment:
+def restored_handoff(run: Path, worker: staff.StaffId) -> CatchUpHandoff | NoFamilyHandoff | NoRestoredAssignment:
+    """Read the handoff for the worker's restored assignment."""
     from scripts.direct import pass_record, recorder_state
 
     try:
@@ -631,7 +623,7 @@ def switch_worker(allowed: WorkerStartAllowed, family: staff.NativeFamily, *,
         prior = dispatch_record(allowed.run, allowed.name)
         request = request or (hashlib.sha256(f"{allowed.slot.row.id}:{family}".encode()).hexdigest()
                               if isinstance(allowed.slot, ExistingWorkerSlot) else "")
-        restored = (_restored_handoff(allowed.run, row.id) if row is not None and is_test_kind(row.kind)
+        restored = (restored_handoff(allowed.run, row.id) if row is not None and is_test_kind(row.kind)
                     else NoRestoredAssignment.NONE)
         if isinstance(restored, CatchUpHandoff):
             handoff = restored

@@ -28,7 +28,7 @@ from scripts.agents import remote
 from scripts.lib import unit_runs
 from scripts.lib.probe_session import PROBE_ENV
 from scripts.lib.showrunner_state import Showrunner
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.message import sessions
 from scripts.message.sessions import process_start as _process_start
 from scripts.production import staff, session_staff
@@ -447,7 +447,7 @@ def _newest_unit_plans() -> dict[str, str]:
 def _process_environment(pid: int) -> dict[str, str]:
     if sys.platform == "darwin":
         try:
-            return herdr.darwin_process_environment(pid)
+            return pane_reader.darwin_process_environment(pid)
         except (herdr_types.HerdrFailure, subprocess.TimeoutExpired):
             return {}
     try:
@@ -569,12 +569,12 @@ def _host(
             ),
         }
 
-    place = herdr.herdr_place_of(session.get("pid", 0))
+    place = pane_reader.herdr_place_of(session.get("pid", 0))
     if isinstance(place, herdr.HerdrPlace):
         clients = herdr.attached_clients(place.session)
         return {"kind": "herdr", "herdr_session": place.session, "pane_id": place.pane,
                 "presentation": "attached window" if isinstance(clients, herdr.ClientsAttached) else "detached"}
-    if isinstance(place, herdr.UnprovedHerdrPlacement):
+    if isinstance(place, pane_reader.UnprovedHerdrPlacement):
         return {"kind": "unknown"}
     desktop: Desktop = {"kind": "not in snapshot"}
     return _terminal_host(session.get("pid", 0), desktop)
@@ -728,7 +728,7 @@ def _launcher_command(pid: int) -> list[str]:
     """Read the nearest live launcher ancestor and preserve argument boundaries."""
     visited: set[int] = set()
     try:
-        darwin = {process.pid: process for process in herdr._darwin_processes()} if sys.platform == "darwin" and pid > 1 else {}  # pyright: ignore[reportPrivateUsage]
+        darwin = {process.pid: process for process in pane_reader.darwin_processes()} if sys.platform == "darwin" and pid > 1 else {}
         while pid > 1 and pid not in visited and len(visited) < 64 and _pid_alive(pid):
             visited.add(pid)
             if sys.platform == "linux":
@@ -738,7 +738,7 @@ def _launcher_command(pid: int) -> list[str]:
                 parent = int(fields[1])
             else:
                 process = darwin.get(pid)
-                if process is None or isinstance(process.arguments, herdr.UnreadableProcessArguments):
+                if process is None or isinstance(process.arguments, pane_reader.UnreadableProcessArguments):
                     return []
                 parent = process.parent
                 argv = list(process.arguments.argv)

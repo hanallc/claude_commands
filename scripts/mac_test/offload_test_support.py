@@ -153,6 +153,14 @@ def assigned_adapter_main() -> int:
     return status
 
 
+
+def adapter_options(runner_options: tuple[str, ...]) -> tuple[str, ...]:
+    """The runner options without the fixture's --target: the queue's assignment names the machine (L2602 part a)."""
+    if "--target" not in runner_options:
+        return runner_options
+    index = runner_options.index("--target")
+    return runner_options[:index] + runner_options[index + 2:]
+
 class RemoteLine(TypedDict):
     stream: Literal["stdout", "stderr", "ssh_stderr"]
     text: str
@@ -818,7 +826,7 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
             arguments.extend(["--last-decline", last_decline])
         assignment_options = ([] if direct_placement or assigned_adapter else self.assignment_options(
             self.repository if repository is None else repository, verb, settings, runner_options, source=source))
-        arguments.extend(["--result", str(self.result_path), *runner_options, *assignment_options, "--"])
+        arguments.extend(["--result", str(self.result_path), *adapter_options(runner_options), *assignment_options, "--"])
         arguments.extend(nextest_arguments)
         main = assigned_adapter_main if assigned_adapter else offload.main
         if subprocess_cli:
@@ -848,7 +856,7 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
         program = r'''
 import subprocess
 import sys
-from scripts.mac_test import eligibility, offload
+from scripts.mac_test import command_capture, eligibility, offload
 
 start = offload.time.monotonic()
 clock = [start]
@@ -865,11 +873,11 @@ def capture(self, arguments, *args, **kwargs):
         clock[0] = start + 2
     return answer
 
-def stream(self, arguments, cleanup_limit=offload.NO_COMMAND_TIME_LIMIT):
+def stream(self, arguments, cleanup_limit=command_capture.NO_COMMAND_TIME_LIMIT):
     # The launcher hang guard bounds this wait for the fixture SSH stream to close.
     # The leftover check still uses its configured deadline.
     if isinstance(cleanup_limit, offload.CleanupAfterVerdict):
-        cleanup_limit = offload.NO_COMMAND_TIME_LIMIT
+        cleanup_limit = command_capture.NO_COMMAND_TIME_LIMIT
     answer = real_stream(self, arguments, cleanup_limit)
     clock[0] = start + 3
     return answer
@@ -927,7 +935,7 @@ raise SystemExit(offload.main())
             call_id,
             "--result",
             str(self.result_path),
-            *runner_options,
+            *adapter_options(runner_options),
             *(() if direct_placement else self.assignment_options(
                 self.repository, "nextest", eligibility.DEFAULT_MAC_SETTINGS, runner_options,
                 environment={**self.environment, **(extra or {})})),

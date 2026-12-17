@@ -1,7 +1,7 @@
 """Exercise durable design identity with local stores and private pane fixtures."""
 from __future__ import annotations
 
-from scripts.production import staff, worker_admission
+from scripts.production import development_roles, staff, worker_admission
 from scripts.production.staff_test_support import (
     fixture_member, fixture_runtime_id, fixture_unit_location, fixture_session, fixture_worker,
     showrunner_relationship, unit_membership,
@@ -93,6 +93,8 @@ class DesignRoleConfigTests(unittest.TestCase):
                         self.assertRaisesRegex(design_roles.RoleRefused, "new_open.*no usable committed value") as caught:
                     _ = design_roles.open_role("fixture", "design.md", "designer", "design")
                 self.assertIsInstance(caught.exception.__cause__, conf.Unusable)
+                with conf.diagnostics(report=False):
+                    self.assertFalse(development_roles.live_document_jobs_enabled())
 
     def test_legacy_or_missing_new_open_recovers_a_committed_refusal(self) -> None:
         _ = write_config_fixture(self.config, "new_open=false\n")
@@ -104,6 +106,14 @@ class DesignRoleConfigTests(unittest.TestCase):
                         self.assertRaisesRegex(design_roles.RoleRefused, "new role opens and adoptions are disabled"):
                     _ = design_roles.open_role("fixture", "design.md", "designer", "design")
                 self.assertTrue(any("new_open" in warning for warning in warnings), warnings)
+
+    def test_live_document_jobs_follow_a_recovered_committed_false(self) -> None:
+        _ = write_config_fixture(self.config, "new_open=false\n")
+        commit_config_fixture(self.config)
+        _ = self.config.write_text("host=natedev\nnew_open=yes\n", encoding="utf-8")
+        with conf.diagnostics(report=False) as warnings:
+            self.assertTrue(development_roles.live_document_jobs_enabled())
+        self.assertTrue(any("new_open" in warning for warning in warnings), warnings)
 
 
 @final
@@ -569,10 +579,12 @@ class HeldRolePaneTests(HeldRolePaneCase):
     def assert_held_role_family(self, family: Literal["claude", "codex"],
                                 models: tuple[str, str], efforts: tuple[str, str],
                                 permission_flag: str, permissions: tuple[str, str]) -> None:
-        _ = write_registry((Path(os.environ["CONF_DIR"]) / "models.conf"), {
-            "assignments": {"design_roles": family},
-            "design_roles." + family: dict(zip(("designer", "reviewer"),
-                (model + ":" + effort for model, effort in zip(models, efforts, strict=True)), strict=True)),
+        alternate = ", codex:gpt-test:high" if family == "claude" else ""
+        _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {
+            "roles": {
+                role: f"{family}:{model}:{effort}{alternate}"
+                for role, model, effort in zip(("designer", "design_reviewer"), models, efforts, strict=True)
+            },
         })
         designer = self.panes.open("designer")
         reviewer = self.panes.open("reviewer")
@@ -754,7 +766,10 @@ class DurableRolesTests(HeldRolePaneCase):
         _ = staff.update_current_session(unit.current_session, staff.native_id(self.holder_session))
         _ = staff.set_worktree(unit.id, staff.PresentWorktree("natedev", self.repository), expected=unit.worktree)
         config = Path(os.environ["CONF_DIR"]) / "models.conf"
-        _ = write_registry(config, {'assignments': {'design_roles': 'codex'}, 'design_roles.codex': {'designer': 'gpt-fixture:xhigh', 'reviewer': 'gpt-review-fixture:high'}, 'codex.agents': {'gpt-fixture': 'xhigh', 'gpt-review-fixture': 'high'}})
+        _ = write_registry(config, {
+            'codex.agents': {'gpt-fixture': 'xhigh', 'gpt-review-fixture': 'high'},
+            'roles': {'designer': 'codex:gpt-fixture:xhigh', 'design_reviewer': 'codex:gpt-review-fixture:high'},
+        })
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "HOME": str(self.root / "home"), "DESIGN_ROLES_STATE": str(self.root / "roles"),
             "DESIGN_OWNERSHIP_STATE": str(self.root / "ownership"), "DESIGN_ROLES_HOST": "natedev",
@@ -1597,8 +1612,9 @@ class DurableRolesTests(HeldRolePaneCase):
         caller = self.panes.command_case.fixture.worker("caller")
         with patch.dict(os.environ, {"CODEX_THREAD_ID": str(caller.current_session)}):
             with self.assertRaisesRegex(design_roles.RoleRefused,
-                                        "staff: caller: not opened: caller is not a unit or showrunner"):
+                                        "staff: caller: not opened: caller is not a unit or showrunner") as refusal:
                 _ = self.open_designer()
+        self.assertIn(staff.ASTRA_REVIEW_HELP, str(refusal.exception))
         self.assertEqual(self.launches, [])
         path, = design_roles.state_root().glob("*/design.json")
         instance = self.instance(design_roles.read_design(path.parent.name), "designer")
@@ -1874,7 +1890,7 @@ class DurableRolesTests(HeldRolePaneCase):
         self.assertEqual(list((self.root / "roles").glob("*/design.json")), [])
 
     def test_invalid_model_registry_refuses_before_thread_creation(self) -> None:
-        write_text_atomic((Path(os.environ["CONF_DIR"]) / "models.conf"), "[design_roles.codex\ndesigner=gpt-fixture:xhigh\n")
+        write_text_atomic((Path(os.environ["CONF_DIR"]) / "models.conf"), "[roles\ndesigner=codex:gpt-fixture:xhigh\n")
         with self.assertRaises(design_roles.RoleRefused):
             _ = self.open_designer()
         self.assertEqual(self.launches, [])
@@ -1885,8 +1901,10 @@ class DurableRolesTests(HeldRolePaneCase):
             document = f"configuration-{index}.md"
             write_text_atomic(self.repository / document, "# Private design\n")
             with self.subTest(model=model):
-                _ = write_registry(config, {"design_roles.codex": {"designer": model},
-                                            "codex.agents": {"gpt-fixture": "xhigh"}})
+                _ = write_registry(config, {
+                    'codex.agents': {'gpt-fixture': 'xhigh'},
+                    'roles': {"designer": f"codex:{model}" if model is not None else None},
+                })
                 with self.assertRaisesRegex(design_roles.RoleRefused, "invalid role configuration"):
                     _ = self.open_designer(document=document)
         self.assertEqual(self.launches, [])

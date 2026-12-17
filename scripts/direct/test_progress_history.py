@@ -4647,7 +4647,7 @@ with patch.object(fcntl, "flock", admission):
             str(run / "phases/3/files"), str(latest["pass_instance_id"]), "active"))
 
     def test_a_pass_records_a_digest_of_the_configuration_it_ran_under(self) -> None:
-        _ = write_registry(self.models_config_file, {"direct.codex": {"impl": "gpt-called:xhigh"}})
+        _ = write_registry(self.models_config_file, {"roles": {"worker.implement": "codex:gpt-called:xhigh"}})
         session_dir = self.start_run("digest", 20_000)
         self.start_phase_and_pass(session_dir, 20_010)
         expected = hashlib.sha256(
@@ -7374,7 +7374,7 @@ with patch.object(fcntl, "flock", admission):
         """A registry under the temporary home, so arm-review resolves the same
         agent review.sh would without reading this machine's real assignments."""
         _ = write_registry(self.models_config_file, {
-            "direct.codex": {"impl": "gpt-called:xhigh", "review": "gpt-blind:max"},
+            "roles": {"worker.implement": "codex:gpt-called:xhigh", "worker.review": "codex:gpt-blind:max"},
             "codex.agents": {"gpt-called": "low,medium,high,xhigh,max", "gpt-blind": "low,medium,high,xhigh,max"},
         })
 
@@ -10083,6 +10083,20 @@ class PublicPhaseHelperTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         _ = fixture_member("showrunner", name="phase-helper")
+
+    def test_a_reply_file_that_names_no_file_reads_as_no_reply_file(self) -> None:
+        # List 2966: a held reviewer pass recorded "." from Path(""). Path(".").with_name raised in each capacity
+        # stop, so the stop repeated every few minutes and the pane stayed open.
+        instance = "stopped-pass"
+        run = self.root / "run"
+        run.mkdir()
+        for recorded, expected in ((".", ""), ("", ""), ("/run/review.md", "/run/review.md")):
+            with self.subTest(recorded=recorded):
+                passed: dict[str, object] = {"instance_id": instance, "delivery": {"reply_file": recorded}}
+                self.assertEqual(pass_recorder.dispatch_delivery(passed).reply_file, expected)
+                for notices in ({}, {instance: {"receipt": {"reply_file": recorded}}}):
+                    _ = (run / unit_runs.STATE_FILE).write_text(json.dumps({"stopped_pass_notices": notices}))
+                    self.assertEqual(progress_history.stopped_pass_receipt(run, passed).reply_file, expected)
 
     def test_plan_phases_classifies_and_cleans_every_heading_form(self) -> None:
         plan = self.root / "plan.md"

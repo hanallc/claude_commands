@@ -38,7 +38,8 @@
     "lanes.claude-aws.claude_commands": 115,
     "lanes.hana-gpu.hana": 75,
     "lanes.hana-gpu.hana.gpu_tests": 75,
-    "lanes.mac.bevy_brp": 111,
+    "lanes.mac.bevy_brp": 143,
+    "lanes.natedev.bevy_brp": 142,
     "lanes.natedev.claude_commands": 130,
     "lanes.natedev.hana": 51,
     "lanes.natedev.hana.gpu_tests": 129,
@@ -87,6 +88,7 @@
     "probe_timeout_s": 26
   },
   "producer_map": {
+    "4dbdb78e-a83b-4248-b8f9-ff278dcbc60c": 141,
     "fc7c1ea3-c806-4e97-80bc-babd3768e047": 102
   },
   "review_links": {
@@ -103,6 +105,7 @@
     "role.worker": 12
   },
   "style_reader": {
+    "finding": 140,
     "membership": 68,
     "selection": 132
   },

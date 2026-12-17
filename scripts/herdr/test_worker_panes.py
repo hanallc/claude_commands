@@ -34,7 +34,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import fake_unit_host, staff, test_holds, worker_admission
 from scripts.production.production_doc import EnrolledPaths
 from scripts.herdr import herdr_types
-from scripts.agents import member_launch, pane_record, remote, restart, stop_resume
+from scripts.agents import member_launch, pane_record, remote, restart, shutdown_record, stop_resume
 from scripts.agents.stop_results import SourceReleased
 from scripts.production.staff_test_support import (
     FixtureMachine, StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id,
@@ -51,7 +51,7 @@ from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.accounts import accounts, moves, role_map
 from scripts.whoami import agent_accounts, note_file
-from scripts.herdr import foreground_test_support, herdr, pane_launch, worker_panes
+from scripts.herdr import pane_reader, foreground_test_support, herdr, pane_end, pane_launch, worker_panes
 from scripts.direct import progress_history
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
@@ -133,7 +133,7 @@ class PaneWorld(herdr.Herdr):
         self.process_directory = TemporaryDirectory(prefix="pane-world-proc-")
         self.process_cleanup = finalize(self, self.process_directory.cleanup)
         self.locations: dict[str, dict[str, object]] = {}
-        self.processes: dict[int, herdr.NativeAgentProcess] = {}
+        self.processes: dict[int, pane_reader.NativeAgentProcess] = {}
         self.foreground: dict[str, tuple[int, str, list[str]]] = {}
         self.shells: dict[str, int] = {}
         self.exiting_panes: set[str] = set()
@@ -202,9 +202,9 @@ class PaneWorld(herdr.Herdr):
             "SHUTDOWN_STATE_DIR": str(test.root / "shutdown"),
         })))
         create_staff_launch_claude_account("claude2", "worker-fixture@example.invalid")
-        _ = test.enterContext(patch.object(herdr, "herdr_binary", return_value=MISSING_HERDR_BIN))
+        _ = test.enterContext(patch.object(pane_reader, "herdr_binary", return_value=MISSING_HERDR_BIN))
         _ = test.enterContext(patch.object(herdr, "Herdr", return_value=self))
-        _ = test.enterContext(patch.object(herdr, "native_process", side_effect=self.native_process))
+        _ = test.enterContext(patch.object(pane_reader, "native_process", side_effect=self.native_process))
         _ = test.enterContext(patch.object(herdr, "_startup_processes", side_effect=self.descendants))
         _ = test.enterContext(patch.object(sessions, "process_start", side_effect=self.process_start))
         def role_account(_role: str) -> accounts.CodexWorkersAccount:
@@ -285,9 +285,9 @@ class PaneWorld(herdr.Herdr):
 
     def activate(self, identity: str, pane: str, family: Literal["claude", "codex"]) -> None:
         pid = FIXTURE_PID_BASE + 600 + len(self.processes)
-        native = herdr.EnvironmentThread(identity) if family == "claude" else herdr.PaneSessionReport(identity)
+        native = pane_reader.EnvironmentThread(identity) if family == "claude" else pane_reader.PaneSessionReport(identity)
         environment = {"UNIT_RUN_DIR": run} if (run := os.environ.get("UNIT_RUN_DIR")) else {}
-        self.processes[pid] = herdr.NativeAgentProcess(native, "fixture-generation", environment)
+        self.processes[pid] = pane_reader.NativeAgentProcess(native, "fixture-generation", environment)
         self.foreground[pane] = pid, family, [family, "--resume" if family == "claude" else "resume", identity]
 
     @property
@@ -330,14 +330,14 @@ class PaneWorld(herdr.Herdr):
                 self.stops.append(self.processes[pid].identity.id)
                 self.end_agent(pane)
 
-    def native_process(self, pid: int, kind: str, reported: str = "") -> herdr.NativeAgentProcess:
+    def native_process(self, pid: int, kind: str, reported: str = "") -> pane_reader.NativeAgentProcess:
         if self.foreground and kind not in ("claude", "codex"):
             raise AssertionError(f"unexpected family {kind}")
         process = self.processes[pid]
-        if isinstance(process.identity, herdr.LaunchArgument):
+        if isinstance(process.identity, pane_reader.LaunchArgument):
             if not reported:
-                raise herdr.CodexPaneStarting(herdr.StartingCodexPane(pid))
-            return herdr.NativeAgentProcess(herdr.PaneSessionReport(reported), process.started, process.environment)
+                raise pane_reader.CodexPaneStarting(pane_reader.StartingCodexPane(pid))
+            return pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(reported), process.started, process.environment)
         return process
 
     def descendants(self, shell: herdr.PaneShell, kind: str,
@@ -370,7 +370,7 @@ class PaneWorld(herdr.Herdr):
 
     @override
     def native_pane_process(self, pane: str, kind: str, timeout: float, *,
-                            pane_row: Mapping[str, object] | herdr.PaneNotRead = herdr.PANE_NOT_READ) -> herdr.NativeAgentProcess:
+                            pane_row: Mapping[str, object] | pane_reader.PaneNotRead = pane_reader.PANE_NOT_READ) -> pane_reader.NativeAgentProcess:
         del timeout, pane_row
         if pane in self.foreground and self.foreground[pane][0] in self.unreadable_environment:
             raise herdr_types.HerdrFailure("process environment is unreadable")
@@ -381,9 +381,9 @@ class PaneWorld(herdr.Herdr):
             if self.report_reads_before_publish == 0:
                 process = self.processes[self.foreground[pane][0]]
                 self.locations[pane]["agent_session"] = {"value": process.identity.id}
-                self.processes[self.foreground[pane][0]] = herdr.NativeAgentProcess(
-                    herdr.PaneSessionReport(process.identity.id), process.started, process.environment)
-        info = herdr.json_object(self.result("pane", "process-info", "--pane", pane).get("process_info"), "fixture processes")
+                self.processes[self.foreground[pane][0]] = pane_reader.NativeAgentProcess(
+                    pane_reader.PaneSessionReport(process.identity.id), process.started, process.environment)
+        info = pane_reader.json_object(self.result("pane", "process-info", "--pane", pane).get("process_info"), "fixture processes")
         return herdr.pane_native_process(info, kind, self.locations[pane])
 
     def launch_through_herdr(self, name: str, destination: herdr.NewTab | herdr.SplitPane | herdr.ExistingPane,
@@ -467,7 +467,7 @@ class PaneWorld(herdr.Herdr):
         self.foreground[pane] = pid, family, [kind, *agent_arguments]
         if kind == "codex" and "resume" not in agent_arguments:
             process = self.processes[pid]
-            self.processes[pid] = herdr.NativeAgentProcess(herdr.LaunchArgument(process.identity.id), process.started, process.environment)
+            self.processes[pid] = pane_reader.NativeAgentProcess(pane_reader.LaunchArgument(process.identity.id), process.started, process.environment)
         fixture_session(identity, staff.ClaudeBackend() if kind == "claude" else
                         staff.CodexBackend(Path(prepared.env["CODEX_HOME"])))
         if kind == "codex":
@@ -475,7 +475,7 @@ class PaneWorld(herdr.Herdr):
             if not source.read_text():
                 write_text_atomic(source, json.dumps({"type": "session_meta", "payload": {"id": identity}}) + "\n")
         if kind == "claude" and self.publish_claude_start or kind == "codex" and not isinstance(
-                self.processes[pid].identity, herdr.LaunchArgument):
+                self.processes[pid].identity, pane_reader.LaunchArgument):
             entry = pane_launch.launch(pane, identity, str(prepared.directory), prepared.env,
                                        [kind, *agent_arguments], kind=cast(Literal["claude", "codex"], family))
             if kind == "codex":
@@ -585,8 +585,8 @@ class PaneWorld(herdr.Herdr):
             process = self.processes[pid]
             if not self.report_reads_before_publish:
                 self.locations[pane]["agent_session"] = {"value": process.identity.id}
-                self.processes[pid] = herdr.NativeAgentProcess(
-                    herdr.PaneSessionReport(process.identity.id), process.started, process.environment)
+                self.processes[pid] = pane_reader.NativeAgentProcess(
+                    pane_reader.PaneSessionReport(process.identity.id), process.started, process.environment)
         return ""
 
     @override
@@ -605,7 +605,7 @@ class PaneWorld(herdr.Herdr):
             return subprocess.CompletedProcess(arguments, 0,
                 json.dumps({"result": {"agent": {"agent_status": self.turn_end_status.value}}}), "")
 
-        with patch.object(herdr, "run_program", side_effect=wait):
+        with patch.object(pane_reader, "run_program", side_effect=wait):
             return super().wait_turn_end(pane, timeout_ms)
 
 
@@ -617,6 +617,20 @@ class WorkerPaneTests(StaffTestCase):
         with patch.dict(os.environ, {"HERDR_BIN": ""}), patch.object(shutil, "which", return_value=None):
             world = PaneWorld()
         self.assertEqual(world.binary, MISSING_HERDR_BIN)
+
+    def test_ordinary_worker_start_refuses_a_live_document_job(self) -> None:
+        configuration = Path(os.environ["CONF_DIR"]) / "design_roles.conf"
+        _ = write_config_fixture(configuration, "new_open=false\n")
+        job_id = "a" * 64
+        _ = staff.reserve_document_job_host(self.parent, job_id, "b" * 64, "natedev")
+        name = staff.WorkerName.parse("document-review")
+        native = staff.native_id(fixture_runtime_id(name.value))
+        _ = staff.publish_document_job(self.parent, native, name.value, staff.SessionHome(self.root),
+            staff.NativeOwnerStart("codex", "natedev", datetime.now(timezone.utc)), job_id, "reviewer")
+        with patch.object(herdr, "launch_prepared_agent", side_effect=AssertionError("ordinary client started")):
+            result = worker_panes.start_or_resume(self.parent.id, name, "review")
+        self.assertEqual(result, worker_panes.AdmissionRefused("A document job cannot resume as an ordinary worker.\n" +
+            "Run `/astra_review --retry <run folder>` or repeat the original `assign.sh` command with the same request ID."))
 
     @property
     def parent(self) -> staff.StaffRow:
@@ -671,31 +685,23 @@ class WorkerPaneTests(StaffTestCase):
         final_reply(result)
         return result
 
-    def test_worker_launch_arguments_keep_tiers_in_both_configuration_formats(self) -> None:
+    def test_worker_launch_arguments_use_role_service_tiers(self) -> None:
         registry = self.root / "conf/models.conf"
-        for approved in (False, True):
-            with self.subTest(approved=approved):
-                source = ('[roles]\nworker.implement=codex:gpt-fixture:high\nworker.test=codex:gpt-fixture:high\n'
-                          + 'worker.review=claude:opus:high\nworker.fix=codex:gpt-fixture:\n'
-                          + '[service_tiers]\nworker=flex\nworker.implement=fast\n'
-                          if approved else '[assignments]\ndirect=codex\ndirect.review=claude\n'
-                          + '[direct.codex]\nimpl=gpt-fixture:high\ntest=gpt-fixture:high\nfix=gpt-fixture:high\n'
-                          + '[direct.claude]\nreview=opus:high\n'
-                          + '[direct.options]\ncodex_service_tier=flex\ncodex_service_tier.impl=fast\n')
-                catalog = '[codex.agents]\ngpt-fixture=high\n[claude.agents]\nopus=high\n'
-                _ = registry.write_text(source + catalog)
-                launch = worker_panes.launch_arguments
-                tiers: tuple[tuple[staff.WorkerRole, str], ...] = (("impl", "fast"), ("test", "flex"))
-                for role, tier in tiers:
-                    self.assertIn(f'service_tier="{tier}"', launch(worker_panes.launch_policy(role), "", self.root))
-                claude = launch(worker_panes.launch_policy("review"), "", self.root)
-                self.assertTrue(all("service_tier" not in argument for argument in claude))
-                fallback = "worker=flex\n" if approved else "codex_service_tier=flex\n"
-                _ = registry.write_text(source.replace(fallback, "") + catalog)
-                native = launch(worker_panes.launch_policy("fix"), "", self.root)
-                self.assertTrue(all("service_tier" not in argument for argument in native))
-                if approved:
-                    self.assertTrue(all("model_reasoning_effort" not in argument for argument in native))
+        source = ('[roles]\nworker.implement=codex:gpt-fixture:high\nworker.test=codex:gpt-fixture:high\n'
+                  + 'worker.review=claude:opus:high\nworker.fix=codex:gpt-fixture:\n'
+                  + '[service_tiers]\nworker=flex\nworker.implement=fast\n')
+        catalog = '[codex.agents]\ngpt-fixture=high\n[claude.agents]\nopus=high\n'
+        _ = registry.write_text(source + catalog)
+        launch = worker_panes.launch_arguments
+        tiers: tuple[tuple[staff.WorkerRole, str], ...] = (("impl", "fast"), ("test", "flex"))
+        for role, tier in tiers:
+            self.assertIn(f'service_tier="{tier}"', launch(worker_panes.launch_policy(role), "", self.root))
+        claude = launch(worker_panes.launch_policy("review"), "", self.root)
+        self.assertTrue(all("service_tier" not in argument for argument in claude))
+        _ = registry.write_text(source.replace("worker=flex\n", "") + catalog)
+        native = launch(worker_panes.launch_policy("fix"), "", self.root)
+        self.assertTrue(all("service_tier" not in argument for argument in native))
+        self.assertTrue(all("model_reasoning_effort" not in argument for argument in native))
 
     def test_worker_account_pin_uses_the_saved_kind(self) -> None:
         identity = staff.StaffId("worker-profile")
@@ -717,9 +723,9 @@ class WorkerPaneTests(StaffTestCase):
         row = self.worker("i1716-00e4a339-6-receipt", family="codex")
         row = staff.set_worker_role(row.id, staff.KnownWorkerRole("impl"))
         registry = self.root / "conf/models.conf"
-        _ = write_registry(registry, {"roles": {"worker.implement.model": "codex:unavailable-default:high",
-                                                f"worker.{row.id}.model": "codex:gpt-test:high",
-                                                f"worker.{row.id}.service_tier": "flex"}}, update=True)
+        _ = write_registry(registry, {"roles": {"worker.implement": "codex:unavailable-default:high",
+                       f"worker.{row.id}": "codex:gpt-test:high"},
+             "service_tiers": {f"worker.{row.id}": "flex"}}, update=True)
         name = staff.WorkerName.parse(row.name)
         binding = worker_panes.bind_worker_launch(staff.snapshot(), self.parent, name, "impl")
         self.assertIsInstance(binding, worker_panes.WorkerLaunchBinding)
@@ -746,7 +752,7 @@ class WorkerPaneTests(StaffTestCase):
 
     def test_new_test_worker_binds_only_the_test_account(self) -> None:
         self.use_test_parent()
-        _ = write_registry(self.root / "conf/models.conf", {"roles": {"worker.implement.model": "codex:gpt-test:high"}}, update=True)
+        _ = write_registry(self.root / "conf/models.conf", {"roles": {"worker.implement": "codex:gpt-test:high"}}, update=True)
         configuration = models_registry.launch_snapshot()
         name = staff.WorkerName.parse("fixture-new-worker")
         groups = checked_groups_file(self.root / "groups.json")
@@ -908,8 +914,8 @@ class WorkerPaneTests(StaffTestCase):
                 self.world.add(row, pane, family="codex", label=worker_panes.agent_name(self.parent, row.name))
                 process = self.world.processes[self.world.foreground[pane][0]]
                 # This process models an interrupted worker start before its thread is proved.
-                self.world.processes[self.world.foreground[pane][0]] = herdr.NativeAgentProcess(
-                    herdr.LaunchArgument(process.identity.id), process.started, process.environment)
+                self.world.processes[self.world.foreground[pane][0]] = pane_reader.NativeAgentProcess(
+                    pane_reader.LaunchArgument(process.identity.id), process.started, process.environment)
                 if explicit_home:
                     process.environment["CODEX_HOME"] = str(home)
                 self.world.locations[pane]["cwd"] = str(self.root)
@@ -1858,6 +1864,8 @@ class WorkerPaneTests(StaffTestCase):
         self.assertEqual(len(self.world.launches), 1)
         self.assertEqual(self.world.stops, [])
 
+        _ = write_registry(self.root / "conf/models.conf",
+                           {"roles": {"worker.implement": "claude:opus:high"}}, update=True)
         selected_home = Path.home() / ".claude2"
         caller = claude_catalog_environment(self.root / "caller-claude", {"opus": "claude-opus-caller-fixture"})
         _ = claude_catalog_environment(selected_home, {"opus": "claude-opus-reuse-fixture"})
@@ -1884,7 +1892,9 @@ class WorkerPaneTests(StaffTestCase):
 
     def test_open_worker_follows_its_family_account_in_the_same_pane(self) -> None:
         for family in ("codex", "claude"):
-            _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": family}})
+            _ = write_registry(self.root / "conf/models.conf", {
+                'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'},
+            })
             launches_before = len(self.world.launches)
             stops_before = self.world.stops.copy()
             source_label, target_label = (("codex1", "codex2") if family == "codex" else ("claude2", "claude3"))
@@ -2083,9 +2093,11 @@ class WorkerPaneTests(StaffTestCase):
 
     def test_worker_launch_uses_the_requested_pass_window(self) -> None:
         row = replace(self.worker("window-worker"), role=staff.KnownWorkerRole("impl"))
-        _ = write_registry(self.root / "conf/models.conf", {"roles": {"worker": "claude:opus:high"},
-            "claude.agents": {"opus": "high"}, "compact_windows": {"worker.implement": "280000",
-                "worker.test": "320000"}}, base_text="[test_fixture]\n")
+        _ = write_registry(self.root / "conf/models.conf", {
+            'claude.agents': {'opus': 'high'},
+            'compact_windows': {'worker.implement': '280000', 'worker.test': '320000'},
+            'roles': {'worker': 'claude:opus:high'},
+        }, base_text="[test_fixture]\n")
         policy = worker_panes.launch_policy("test", member=row)
         self.assertEqual(policy.compact_window, ("--autocompact", "320000"))
 
@@ -2093,7 +2105,9 @@ class WorkerPaneTests(StaffTestCase):
         for family in ("codex", "claude"):
             with self.subTest(family=family):
                 _ = write_registry(self.root / "conf/models.conf", {
-                    "assignments": {"direct": family}, "roles": {"worker.compact_window": "200k"}})
+                    'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'},
+                    'compact_windows': {'worker': '200k'},
+                })
                 first = self.start("folder-" + family)
                 self.assertIsInstance(first, worker_panes.OpenWorker)
                 assert isinstance(first, worker_panes.OpenWorker)
@@ -2122,7 +2136,7 @@ class WorkerPaneTests(StaffTestCase):
                         self.assertEqual(launch[launch.index("--autocompact") + 1], "200k")
 
     def test_parked_launch_keeps_saved_settings_and_uses_the_worker_compact_window(self) -> None:
-        _ = write_registry(self.root / "conf/models.conf", {"roles": {"worker.compact_window": "200k"}})
+        _ = write_registry(self.root / "conf/models.conf", {'compact_windows': {'worker': '200k'}})
         for family in ("claude", "codex"):
             with self.subTest(family=family):
                 row = self.worker(f"parked-{family}", family=family)
@@ -2163,7 +2177,9 @@ worker.{row.id}=320000
         self.assertEqual(policy.compact_window, ("--autocompact", "320000"))
 
     def test_claude_launch_ignores_the_codex_compaction_limit(self) -> None:
-        _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": "claude"}})
+        _ = write_registry(self.root / "conf/models.conf", {
+            'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high'},
+        })
         config = self.root / "conf/direct.conf"
         write_text_atomic(config, config.read_text().replace("unit_compact_above_tokens=43000",
                                                              "unit_compact_above_tokens=invalid"))
@@ -2196,7 +2212,9 @@ worker.{row.id}=320000
     def test_same_role_keeps_a_worker_without_the_compaction_option(self) -> None:
         for family in ("codex", "claude"):
             with self.subTest(family=family):
-                _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": family}})
+                _ = write_registry(self.root / "conf/models.conf", {
+                    'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'},
+                })
                 before = len(self.world.launches), self.world.stops.copy()
                 name = "same-role-" + family
                 result = self.start(name)
@@ -2263,11 +2281,11 @@ worker.{row.id}=320000
                     pane_id = next((identity for identity, pane in self.world.locations.items()
                                     if pane.get("label") == "unit-" + name), "")
                     if arguments[:2] == ("pane", "list"):
-                        panes = [dict(herdr.json_object(item, "fixture pane"))
-                                 for item in herdr.json_items(payload["panes"], "fixture panes")]
+                        panes = [dict(pane_reader.json_object(item, "fixture pane"))
+                                 for item in pane_reader.json_items(payload["panes"], "fixture panes")]
                         for pane in panes:
                             if pane["pane_id"] == pane_id:
-                                reports.append(herdr.pane_session(pane))
+                                reports.append(pane_reader.pane_session(pane))
                                 if mode == "starting" and published():
                                     for field in ("agent_session", "session_id"):
                                         if field in pane:
@@ -2280,7 +2298,7 @@ worker.{row.id}=320000
                         return {**payload, "panes": panes}
                     if (mode == "stopped" and published() and arguments[:2] == ("pane", "process-info")
                             and arguments[-1] == pane_id):
-                        info = dict(herdr.json_object(payload["process_info"], "fixture processes"))
+                        info = dict(pane_reader.json_object(payload["process_info"], "fixture processes"))
                         info.update(foreground_process_group_id=info["shell_pid"], foreground_processes=[])
                         return {**payload, "process_info": info}
                     return payload
@@ -2308,16 +2326,16 @@ worker.{row.id}=320000
                         _ = scope.enter_context(herdr.observation_snapshot())
                     return launched
 
-                def process(pid: int, kind: str, reported: str = "") -> herdr.NativeAgentProcess:
+                def process(pid: int, kind: str, reported: str = "") -> pane_reader.NativeAgentProcess:
                     observed = self.world.processes[pid]
                     if kind == "codex" and observed.environment.get("UNIT_TEAM_ROLE") == name and not reported:
-                        raise herdr.CodexPaneStarting(herdr.StartingCodexPane(pid))
+                        raise pane_reader.CodexPaneStarting(pane_reader.StartingCodexPane(pid))
                     return native(pid, kind, reported)
 
                 _ = scope.enter_context(patch.object(self.world, "result", side_effect=result))
                 _ = scope.enter_context(patch.object(self.world, "run", side_effect=transport))
                 _ = scope.enter_context(patch.object(herdr, "launch_prepared_agent", side_effect=started))
-                _ = scope.enter_context(patch.object(herdr, "native_process", side_effect=process))
+                _ = scope.enter_context(patch.object(pane_reader, "native_process", side_effect=process))
                 start = herdr._ForegroundStart(1, 0)  # pyright: ignore[reportPrivateUsage]
                 _ = scope.enter_context(patch.object(herdr, "_foreground_start", return_value=start))
                 _ = scope.enter_context(patch.object(time, "monotonic", return_value=100.0))
@@ -2484,13 +2502,13 @@ worker.{row.id}=320000
     def test_codex_resume_in_a_new_pane_without_a_report_needs_no_first_turn(self) -> None:
         row = self.worker("reviewer", family="codex")
 
-        def resumed_process(pid: int, kind: str, reported: str = "") -> herdr.NativeAgentProcess:
+        def resumed_process(pid: int, kind: str, reported: str = "") -> pane_reader.NativeAgentProcess:
             process = self.world.native_process(pid, kind, reported)
             if kind == "codex" and process.identity.id == row.current_session:
-                return herdr.NativeAgentProcess(herdr.LaunchArgument(row.current_session), process.started, process.environment)
+                return pane_reader.NativeAgentProcess(pane_reader.LaunchArgument(row.current_session), process.started, process.environment)
             return process
 
-        with (patch.object(herdr, "native_process", side_effect=resumed_process),
+        with (patch.object(pane_reader, "native_process", side_effect=resumed_process),
               patch.object(time, "sleep", side_effect=AssertionError("resume must not wait for a report")),
               patch.object(Event, "wait", side_effect=AssertionError("resume must not wait for a report"))):
             opened = self.start("reviewer", "review")
@@ -2871,6 +2889,74 @@ worker.{row.id}=320000
                     self.assertEqual(closed, worker_panes.Kept(hold.reason))
                     self.assertIn(pane, self.world.locations)
 
+    def test_an_ended_process_closes_its_pane_with_open_work_but_not_with_a_live_detached_run(self) -> None:
+        ended = worker_panes.CloseEndedPane.PROCESS_ENDED
+        open_work = worker_panes.DispatchHoldsWorker("submitted pass awaits completion")
+        cases: tuple[tuple[bool, worker_panes.DispatchHoldsWorker, bool], ...] = (
+            (False, open_work, True),
+            (True, open_work, False),
+            (False, worker_panes.DispatchHoldsWorker("a detached run is live"), False),
+        )
+        for index, (live, hold, closes) in enumerate(cases):
+            with self.subTest(live=live, hold=hold.blocker):
+                row = self.worker(f"ended{index}")
+                name = staff.WorkerName.parse(row.name)
+                pane = "w1:p-" + row.name
+                self.world.add(row, pane, live=live)
+                observed = self.observation(row)
+                assert isinstance(observed, (worker_panes.OpenWorker, worker_panes.StoppedWorker))
+                with patch.object(worker_panes, "worker_dispatch_state", return_value=hold):
+                    self.assertEqual(worker_panes.can_close(observed, park=ended),
+                                     worker_panes.Kept(hold.reason) if live else
+                                     worker_panes.Kept("the worker lock is unavailable for an ended process"))
+                with (worker_panes.worker_lock(self.parent.id, name, blocking=True) as lock,
+                      patch.object(worker_panes, "worker_dispatch_state", return_value=hold)):
+                    assert isinstance(lock, worker_panes.WorkerLockHold)
+                    closed = worker_panes.close(self.parent.id, name, lock=lock, park=ended)
+                if closes:
+                    self.assertEqual(closed, worker_panes.Closed())
+                    self.assertNotIn(pane, self.world.locations)
+                else:
+                    self.assertEqual(closed, worker_panes.Kept(hold.blocker))
+                    self.assertIn(pane, self.world.locations)
+
+    def test_the_ended_process_check_keeps_the_pane_of_an_account_move_and_closes_any_other(self) -> None:
+        claim = cast(moves.MemberMoveClaim, object())
+        for moving in (True, False):
+            with self.subTest(moving=moving):
+                row = self.worker("moving" if moving else "killed")
+                pane = "w1:p-" + row.name
+                self.world.add(row, pane, live=False)
+                claims = moves.MemberMoveClaims(admitted=claim) if moving else moves.MemberMoveClaims()
+                with (patch.object(pane_launch, "read", return_value={pane: {"staff_id": str(row.id)}}),
+                      patch.object(moves, "read_member_move_claims", return_value=claims),
+                      patch.object(shutdown_record, "read", return_value=[]),
+                      patch.object(worker_panes, "worker_dispatch_state",
+                                   return_value=worker_panes.DispatchHoldsWorker("submitted pass awaits completion"))):
+                    outcome = pane_end.close_ended("agents", pane, "")
+                if moving:
+                    self.assertEqual(outcome, "kept: an account move owns the worker")
+                    self.assertIn(pane, self.world.locations)
+                else:
+                    self.assertEqual(outcome, "closed")
+                    self.assertNotIn(pane, self.world.locations)
+
+    def test_the_ended_process_check_closes_a_consultation_pane_only_at_its_shell(self) -> None:
+        entry = {"session_id": "thread", "name": "astra-review"}
+        row = {"pane_id": "w1:p9", "label": "astra-review", "terminal_id": "terminal-9"}
+        for activity, outcome in ((herdr.PaneAtShell(), "closed"),
+                                  (herdr.PaneRunning(("codex",)), "kept: the consultation pane has foreground work")):
+            with self.subTest(outcome=outcome):
+                with (patch.object(pane_launch, "read", return_value={"w1:p9": entry}),
+                      patch.object(self.world, "pane_row", return_value=row, create=True),
+                      patch.object(self.world, "pane_activity", return_value=activity, create=True),
+                      patch.object(self.world, "close_retained_pane", return_value=True, create=True) as close):
+                    self.assertEqual(pane_end.close_ended("agents", "w1:p9", "terminal-9"), outcome)
+                if outcome == "closed":
+                    close.assert_called_once_with("w1:p9", terminal="terminal-9")
+                else:
+                    close.assert_not_called()
+
     def test_worker_name_does_not_select_the_dispatch_role(self) -> None:
         result = self.start("impl2", "review")
         self.assertIsInstance(result, worker_panes.OpenWorker)
@@ -3111,7 +3197,9 @@ worker.{row.id}=320000
         self.assertEqual(self.world.closed, [])
 
     def test_incomplete_start_keeps_the_agent_and_does_not_launch_twice(self) -> None:
-        _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": "claude"}}, update=True)
+        _ = write_registry(self.root / "conf/models.conf", {
+            'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high'},
+        }, update=True)
         self.world.outcome = herdr.PromptNotSubmitted("startup prompt not submitted")
         result = self.start()
         self.assertIsInstance(result, worker_panes.IncompleteStart)
@@ -3255,7 +3343,7 @@ worker.{row.id}=320000
         entries = pane_launch.read(pane_launch.record_directory() / f"{self.world.session}.json")
         self.assertEqual(entries[opened.pane].get("staff_id"), opened.row.id)
         self.assertEqual(pane_launch.agent_kind(entries[opened.pane]), "codex")
-        self.assertEqual(herdr.pane_session(self.world.locations[opened.pane]), opened.row.current_session)
+        self.assertEqual(pane_reader.pane_session(self.world.locations[opened.pane]), opened.row.current_session)
         probe, catch_up = self.prompts()
         self.assertIn("Reply with ready. Do not use tools.", probe[3])
         self.assertIn(opening, catch_up[3])
@@ -3294,7 +3382,9 @@ worker.{row.id}=320000
                     with self.subTest(family=family, source_state=source_state, failure=failure):
                         self.world.foreground = {"w1:p0": self.world.foreground["w1:p0"]}
                         destination_family: Literal["claude", "codex"] = "codex" if family == "claude" else "claude"
-                        _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": destination_family}})
+                        _ = write_registry(self.root / "conf/models.conf", {
+                            'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high' if destination_family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high' if destination_family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high' if destination_family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if destination_family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'},
+                        })
                         row = self.worker(f"retry-{family}-{source_state}-{failure}", family=family)
                         if family == "claude" and failure == "none":
                             row = staff.set_home(row.id, staff.SessionHome(self.root / ".claude1"))
@@ -3340,7 +3430,7 @@ worker.{row.id}=320000
                             return SourceReleased()
 
                         def prove_native(pane: str, kind: str, timeout: float, *,
-                                         pane_row: Mapping[str, object] | herdr.PaneNotRead = herdr.PANE_NOT_READ) -> str:
+                                         pane_row: Mapping[str, object] | pane_reader.PaneNotRead = pane_reader.PANE_NOT_READ) -> str:
                             nonlocal proof_failed
                             identity = native(pane, kind, timeout, pane_row=pane_row)
                             if (len(self.world.launches) > launch_count and (kind == "claude" or proof_failed)
@@ -3434,7 +3524,9 @@ worker.{row.id}=320000
                     with self.subTest(family=family, source_state=source_state, terminal_state=terminal_state):
                         self.world.foreground = {"w1:p0": self.world.foreground["w1:p0"]}
                         destination_family = "codex" if family == "claude" else "claude"
-                        _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": destination_family}})
+                        _ = write_registry(self.root / "conf/models.conf", {
+                            'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high' if destination_family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high' if destination_family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high' if destination_family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if destination_family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'},
+                        })
                         row = self.worker(f"retained-{family}-{source_state}-{terminal_state}", family=family)
                         closed = self.world.closed.copy()
                         if source_state == "open":
@@ -3514,8 +3606,8 @@ worker.{row.id}=320000
                     pane = "w1:p1"
                     pid = case.world.foreground[pane][0]
                     process = case.world.processes[pid]
-                    case.world.processes[pid] = herdr.NativeAgentProcess(
-                        herdr.PaneSessionReport(process.identity.id), process.started, process.environment)
+                    case.world.processes[pid] = pane_reader.NativeAgentProcess(
+                        pane_reader.PaneSessionReport(process.identity.id), process.started, process.environment)
                     entry = pane_launch.launch(pane, process.identity.id, str(case.root),
                         process.environment, ["codex", "-n", "native-reviewer"], kind="codex")
                     pane_launch.write(pane_launch.record_directory() / "agents.json", entry)
@@ -3595,7 +3687,7 @@ worker.{row.id}=320000
 
     def test_interrupted_test_start_requires_the_test_account_to_adopt(self) -> None:
         self.use_test_parent()
-        _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct.review": "claude"}})
+        _ = write_registry(self.root / "conf/models.conf", {"roles": {"worker.review": "claude:opus:xhigh"}})
         self.world.interrupt = "agent"
         name = "i1716-fixture-interrupted-reviewer"
         _ = self.start(name, "review")
@@ -3710,7 +3802,9 @@ worker.{row.id}=320000
         pid, kind, arguments = self.world.foreground[result.pane]
         changed = [*arguments, "--model", "hand-selected-model"]
         self.world.foreground[result.pane] = pid, kind, changed
-        _ = write_registry(self.root / "conf/models.conf", {"direct.codex": {"impl": "gpt-test:low"}})
+        _ = write_registry(self.root / "conf/models.conf", {
+            'roles': {'worker.implement': 'codex:gpt-test:low, claude:opus:high'},
+        })
         self.assertEqual(self.start(), result)
         self.assertEqual((len(self.world.launches), self.world.stops), (1, []))
 
@@ -3840,7 +3934,9 @@ worker.{row.id}=320000
         self.assertIn("warning:", errors.getvalue())
 
     def test_invalid_registry_settings_are_reported_before_backend_creation(self) -> None:
-        _ = write_registry(self.root / "conf/models.conf", {"direct.codex": {"impl": "missing:high"}})
+        _ = write_registry(self.root / "conf/models.conf", {
+            'roles': {'worker.implement': 'codex:missing:high, claude:opus:high'},
+        })
         with patch.dict(os.environ, {"CODEX_THREAD_ID": self.parent.current_session}):
             code, output, errors = self.command("start-or-resume", "new", "--role", "impl")
         self.assertEqual((code, output), (worker_panes.ExitCode.REFUSED, ""))
@@ -3889,7 +3985,9 @@ worker.{row.id}=320000
         _ = claude_catalog_environment(Path.home() / ".claude2", {"opus": "claude-opus-selected-fixture"})
         for family in ("claude", "codex"):
             with self.subTest(family=family):
-                _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": family}})
+                _ = write_registry(self.root / "conf/models.conf", {
+                    'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'},
+                })
                 row = self.worker("typed-" + family, family=family)
                 pane = "w1:p-typed-" + family
                 self.world.add(row, pane, live=False)
@@ -3920,7 +4018,9 @@ worker.{row.id}=320000
     def test_each_family_resumes_on_destination_and_source_accounts_in_the_same_pane(self) -> None:
         for family in ("claude", "codex"):
             with self.subTest(family=family):
-                _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": family}})
+                _ = write_registry(self.root / "conf/models.conf", {
+                    'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'},
+                })
                 row = self.worker("account-" + family, family=family)
                 pane = "w1:p-" + family
                 self.world.add(row, pane, live=False)
@@ -4009,7 +4109,9 @@ worker.{row.id}=320000
                 self.assertEqual((self.world.stops, self.prompts()), ([], []))
 
     def test_refused_pass_allows_a_stopped_close_and_a_role_change(self) -> None:
-        _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": "claude"}}, update=True)
+        _ = write_registry(self.root / "conf/models.conf", {
+            'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high'},
+        }, update=True)
         row = self.worker()
         self.world.add(row, "w1:p1", live=False)
         self.dispatch(row, "impl")
@@ -4058,7 +4160,7 @@ worker.{row.id}=320000
                     continue
                 read = self.world.pane_row
 
-                def changed_pane(identity: str) -> herdr.PaneIdentity | herdr.NoPane:
+                def changed_pane(identity: str) -> pane_reader.PaneIdentity | pane_reader.NoPane:
                     if change == "reused":
                         self.world.locations[pane]["terminal_id"] = "replacement-terminal"
                     else:
@@ -4274,7 +4376,9 @@ worker.{row.id}=320000
         self.write_test_route(self.root / "home", codex="codex9")
         run = self.run_state()
         for family in ("codex", "claude"):
-            _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": family}})
+            _ = write_registry(self.root / "conf/models.conf", {
+                'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'},
+            })
             for live, busy, passed in ((False, False, "none"), (True, False, "none"), (True, True, "none"),
                                        (True, False, "stale active"), (True, False, "completed")):
                 with self.subTest(family=family, live=live, busy=busy, passed=passed):
@@ -4362,17 +4466,21 @@ worker.{row.id}=320000
             with self.subTest(family=family, approved=approved):
                 if family == "codex":
                     self.select_codex_account("codex1")
-                _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": family}})
+                _ = write_registry(self.root / "conf/models.conf", {
+                    'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'},
+                })
                 name = "keep-approved-" + family if approved else "keep-" + family
                 opened = self.start(name)
                 assert isinstance(opened, worker_panes.OpenWorker)
                 row, pane = opened.row, opened.pane
                 self.world.record(row, pane, family)
                 self.world.locations[pane]["agent_status"] = "working"
-                _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": other}})
+                _ = write_registry(self.root / "conf/models.conf", {
+                    'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high' if other == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high' if other == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high' if other == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if other == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'},
+                })
                 if approved:
                     _ = write_registry(self.root / "conf/models.conf",
-                                       {"roles": {"worker.implement.model": "codex:gpt-test:high"}}, update=True)
+                                       {'roles': {'worker.implement': 'codex:gpt-test:high'}}, update=True)
                 target = self.root / (family + "2")
                 common = moves.MoveCommon(at="2026-11-13T21:21:24+00:00", tool=family, subject=row.id, move_id=row.name)
                 if family == "codex":
@@ -4652,7 +4760,7 @@ worker.{row.id}=320000
         child = pid + 100
         grandchild = child + 1
         process = self.world.processes[pid]
-        self.world.processes[pid] = replace(process, identity=herdr.LaunchArgument(row.current_session))
+        self.world.processes[pid] = replace(process, identity=pane_reader.LaunchArgument(row.current_session))
         read = self.world.result
         record = staff.snapshot()
         body = "Detached run: fixture-run\nRun finished: fixture checks"
@@ -4675,8 +4783,8 @@ worker.{row.id}=320000
                 def result(*args: str, deadline: float = math.inf) -> dict[str, object]:
                     reply = read(*args, deadline=deadline)
                     if args == ("pane", "process-info", "--pane", pane):
-                        info = herdr.json_object(reply["process_info"], "fixture process info")
-                        processes = herdr.json_items(info["foreground_processes"], "fixture foreground processes")
+                        info = pane_reader.json_object(reply["process_info"], "fixture process info")
+                        processes = pane_reader.json_items(info["foreground_processes"], "fixture foreground processes")
                         extra: dict[str, object] = {"pid": grandchild, "name": "python3"}
                         if not exiting:
                             extra["argv"] = ["python3", "fixture.py"]
@@ -4711,14 +4819,14 @@ worker.{row.id}=320000
         claude_pid = codex_pid + 100
         arguments = ["claude", "--resume", claude.current_session]
         fake_unit_host.process(os.environ, claude_pid, codex_pid, arguments, {})
-        self.world.processes[claude_pid] = herdr.NativeAgentProcess(
-            herdr.EnvironmentThread(claude.current_session), "fixture-generation", {})
+        self.world.processes[claude_pid] = pane_reader.NativeAgentProcess(
+            pane_reader.EnvironmentThread(claude.current_session), "fixture-generation", {})
         read = self.world.result
 
         def result(*args: str, deadline: float = math.inf) -> dict[str, object]:
             reply = read(*args, deadline=deadline)
             if args == ("pane", "process-info", "--pane", pane):
-                info = herdr.json_object(reply["process_info"], "fixture process info")
+                info = pane_reader.json_object(reply["process_info"], "fixture process info")
                 info["foreground_processes"] = [{"pid": codex_pid, "name": "codex"},
                                                 {"pid": claude_pid, "name": "claude", "argv": arguments}]
                 (self.world.process_root / str(codex_pid) / "cmdline").unlink()
@@ -4754,8 +4862,8 @@ worker.{row.id}=320000
         claude_arguments = ["claude", "--resume", claude.current_session]
         fake_unit_host.process(os.environ, pid, 1, codex_arguments, {})
         fake_unit_host.process(os.environ, child, pid, claude_arguments, {})
-        self.world.processes[child] = herdr.NativeAgentProcess(
-            herdr.EnvironmentThread(claude.current_session), "fixture-generation", {})
+        self.world.processes[child] = pane_reader.NativeAgentProcess(
+            pane_reader.EnvironmentThread(claude.current_session), "fixture-generation", {})
         location = self.world.locations[pane]
         terminal = str(location["terminal_id"])
         codex_process: dict[str, object] = {"pid": pid, "name": "codex", "argv": codex_arguments}
@@ -4828,21 +4936,21 @@ worker.{row.id}=320000
                 def result(*args: str, deadline: float = math.inf) -> dict[str, object]:
                     reply = read(*args, deadline=deadline)
                     if args == ("pane", "process-info", "--pane", pane):
-                        info = herdr.json_object(reply["process_info"], "fixture process info")
-                        processes = herdr.json_items(info["foreground_processes"], "fixture foreground processes")
+                        info = pane_reader.json_object(reply["process_info"], "fixture process info")
+                        processes = pane_reader.json_items(info["foreground_processes"], "fixture foreground processes")
                         info["foreground_processes"] = [*processes,
                             {"pid": child, "name": program, "argv": [program, "private-argument"]}]
                     return reply
 
-                def native(process: int, kind: str, reported: str = "") -> herdr.NativeAgentProcess:
+                def native(process: int, kind: str, reported: str = "") -> pane_reader.NativeAgentProcess:
                     if process == child:
-                        raise herdr.NativeRegistryUnavailable("the Claude child has no session")
+                        raise pane_reader.NativeRegistryUnavailable("the Claude child has no session")
                     return self.world.native_process(process, kind, reported)
 
                 record = staff.snapshot()
                 self.world.commands.clear()
                 with (patch.object(self.world, "result", side_effect=result),
-                      patch.object(herdr, "native_process", side_effect=native),
+                      patch.object(pane_reader, "native_process", side_effect=native),
                       patch.object(send, "delivery_timeout", return_value=1.0),
                       patch.object(send, "_send", return_value=send.Result("sent", "fixture holder")) as holder,
                       redirect_stderr(io.StringIO()) as errors, ExitStack() as fixture):
@@ -4885,7 +4993,7 @@ worker.{row.id}=320000
         self.world.activate(row.current_session, pane, "codex")
         pid = self.world.foreground[pane][0]
         process = self.world.processes[pid]
-        self.world.processes[pid] = replace(process, identity=herdr.LaunchArgument(row.current_session))
+        self.world.processes[pid] = replace(process, identity=pane_reader.LaunchArgument(row.current_session))
         start = herdr._ForegroundStart(1, 90)  # pyright: ignore[reportPrivateUsage]
         with (patch.object(herdr, "_foreground_start", return_value=start),
               patch.object(herdr, "_pane_agent_start_limit", return_value=90),
@@ -4974,7 +5082,7 @@ worker.{row.id}=320000
         row = self.worker(family="codex")
         self.world.add(row, "w1:p1", family="codex")
         pid = self.world.foreground["w1:p1"][0]
-        self.world.processes[pid] = herdr.NativeAgentProcess(herdr.LaunchArgument(row.current_session), "generation", {})
+        self.world.processes[pid] = pane_reader.NativeAgentProcess(pane_reader.LaunchArgument(row.current_session), "generation", {})
         result = worker_panes.start_or_resume(self.parent.id, staff.WorkerName.parse(row.name), "impl")
         self.assertIsInstance(result, worker_panes.ProcessUnknownWorker)
         self.assertEqual((self.world.launches, self.world.closed), ([], []))

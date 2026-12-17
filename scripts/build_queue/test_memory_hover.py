@@ -20,7 +20,7 @@ from unittest import mock
 from unittest.mock import patch
 from xml.etree import ElementTree
 from typing import TypedDict, cast
-from scripts.accounts import accounts
+from scripts.accounts import account_colors
 from scripts.lint import memory_admit as gate
 from scripts.build_queue import limits_view, memory_feed, program_memory_feed, progress_profile as progress, queue_view, snapshot_codec
 from scripts.build_queue import scheduled_runs, test_memory_feed
@@ -1091,7 +1091,7 @@ class MemoryHoverTests(unittest.TestCase):
             members = tuple(staff.StaffRow(staff.StaffId(name), "unit", name, staff.StaffRoot(),
                             current_session=staff.StaffId(name)) for name in ("builder", "helper", "queue", "report"))
         colors = {"role.unit-director": "#ffaf02", "role.showrunner": "#a379fd", "role.worker": "#ff0404"}
-        with patch.object(accounts, "role_colors", return_value=colors):
+        with patch.object(account_colors, "role_colors", return_value=colors):
             names = staff_names.StaffNames(staff.StaffSnapshot(members))
         return "globalThis.window=globalThis;" + staff_names.script(names.registry(), names.role_labels())[8:-9]
 

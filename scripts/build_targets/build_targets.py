@@ -29,6 +29,8 @@ from pathlib import Path
 from types import FrameType
 from typing import Literal, Protocol, TypedDict, cast, final, get_args
 
+from scripts.mac_test import command_capture
+from scripts.copies import remote_copy_records
 from scripts.build_queue import execution_identity
 from scripts.build_hold import owning_session as session_owner
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
@@ -965,7 +967,7 @@ def command_recover_probe(args: CliArguments) -> int:
                                 controller.fixed_clearance = offload.FixedOffloadClearance.PERMITTED
                     finally:
                         _ = offload.finish_offload_claim(controller, target.name,
-                            deadline=offload.CommandTimeLimit(config.leftover_timeout_s))
+                            deadline=command_capture.CommandTimeLimit(config.leftover_timeout_s))
         except offload.OffloadInterrupted as interrupted:
             return 128 + interrupted.signal_number
         except (copies.CopyError, OSError, ValueError, subprocess.SubprocessError) as error:
@@ -1345,7 +1347,7 @@ def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: Su
                 continue
             _, mirror_number = claim_state.legacy_linux_claim_name(claim.path)
             mirror = eligibility.KnownRepository(cleanup_scope.name, cleanup_scope.key)
-            lease = copies.remote_lease(copies.RemoteMirror("", copies.SelectedRepository(mirror.name),
+            lease = copies.remote_lease(remote_copy_records.RemoteMirror("", copies.SelectedRepository(mirror.name),
                 record["remote_host"], offload.remote_mirror(mirror, target.name, mirror_number), ""))
         release = mac_test.CliArguments()
         release.pid = args.pid

@@ -468,6 +468,13 @@ The key file replacement syncs its content and directory before the next step st
 | `relay-unconfirmed` | The relay started or completed a recipient write without confirmed acceptance. This stage prevents another send with the same key. |
 | `resolved` | The sender saves a definite postmaster outcome before receipt cleanup. Confirmed delivery completes the claim. A proved miss permits fallback. |
 
+For an unconfirmed agent relay, each retry checks for a receipt without another relay.
+Review uses `delivery_tries` from `review_links.conf`, including the first send.
+Other sends allow `result_push_retries` from `detached_runs.conf` after the first send.
+The sender counts an older claim without a count as one send.
+At the limit, the sender saves a resolved failure and blocks later sends for that key and recipient.
+Receipt queries do not use a try.
+
 A failed stage write stops the send before its next step.
 A concurrent retry reads the saved stage and receipt.
 A publishing reservation without a receipt or file evidence reports unconfirmed delivery with exit 3.
@@ -895,7 +902,7 @@ Release recalculates the priority of a kept decision.
 - An uncaught leaf hit is reported twice (the stub's error, then the cleanup's failure); assert the outcome, not a failure count.
 - A guard proof case defines its `ShutdownTestCase` subclass inside the test method and runs it into a `unittest.TestResult()`; a module-level subclass would be discovered and run on its own. `ShutdownTestCase` has no `test_*` methods, so importing `test_support.py` adds no tests.
 - `restart_support.alert_user` takes no scope and always reaches `DELIVER_MESSAGE`; a caller skips the call when the session record's `alerts` is `"none"`.
-- `test_shutdown_cli.py`'s child processes run outside the guard; neither reaches a leaf.
+- The child processes of `test_shutdown_cli*.py` run outside the guard. Neither process reaches a leaf.
 - `test_restart_support.py`'s fake sender reads stdin only where `send.py` reads it (a message send, not `retire` or `pending`), so a test fails when the real sender would block on an open stdin.
 
 **Instructions**

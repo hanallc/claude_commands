@@ -22,6 +22,8 @@ from typing import Literal, cast, override
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+from scripts.production.question_test_support import legacy_question_store
+from scripts.production import list_records
 from scripts.console_text.test_support import accepting_console_text
 from scripts.for_you.action import PRICE_READ_REQUESTER, ActionStore, ActionStoreError, WordDecision
 from scripts.lib.git_test_support import fixture_git_environment
@@ -90,7 +92,7 @@ class ForYouTests(unittest.TestCase):
         members = staff.StaffSnapshot((staff.StaffRow(staff.StaffId("staff-a"), "producer", "Alice", staff.StaffRoot(),
                                                     current_session=staff.StaffId("session-a")),))
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=members))
-        _ = self.enterContext(patch("scripts.accounts.accounts.role_colors", return_value={}))
+        _ = self.enterContext(patch("scripts.accounts.account_colors.role_colors", return_value={}))
         _ = self.enterContext(patch("subprocess.run", side_effect=AssertionError("The reader executed a command.")))
 
     def file_refusal(self, unit: staff.StaffRow, now: datetime) -> update_registration.QuestionRecord:
@@ -115,6 +117,7 @@ class ForYouTests(unittest.TestCase):
         _ = staff_file.write_text(json.dumps({"schema": 1, "rows": [member.to_json() for member in members.rows]}))
         return members, unit
 
+    @legacy_question_store()
     def test_refusal_question_supplies_the_link_until_it_closes(self) -> None:
         members, unit = self.refusal_members()
         now = datetime(2026, 12, 5, 9, tzinfo=ZoneInfo("America/Los_Angeles"))
@@ -150,9 +153,10 @@ class ForYouTests(unittest.TestCase):
             self.assertIs(update_registration.close_refusal_questions(unit, now),
                           update_registration.RefusalQuestionClose.CLOSED)
         self.assertEqual(for_you.read(self.config, members=members, include_running_revision=False).open_rows, ())
-        item = the_list.load(route.destination.keeper, f"L{route.destination.number}")
-        self.assertIs(item.state, the_list.ItemState.CLOSED)
+        item = list_records.load(route.destination.keeper, f"L{route.destination.number}")
+        self.assertIs(item.state, list_records.ItemState.CLOSED)
 
+    @legacy_question_store()
     def test_unfiled_refusal_shows_the_notifier_interval(self) -> None:
         members, unit = self.refusal_members()
         timer = self.root / "notifier/refused-actions/conf"
@@ -165,6 +169,7 @@ class ForYouTests(unittest.TestCase):
         self.assertIn("This question is not ready to answer yet. It is tried again every 3 minutes.",
                       for_you_page.card(row))
 
+    @legacy_question_store()
     def test_unfiled_refusal_says_retry_is_off_when_the_scan_stops(self) -> None:
         members, unit = self.refusal_members()
         with (patch.object(staff, "snapshot", return_value=members),
@@ -188,11 +193,12 @@ class ForYouTests(unittest.TestCase):
         saved = the_list.refusal_studio_item(record)
         assert saved is not None
         destination, item = saved
-        parked = replace(item, parked_until=the_list.ParkUntilDelivered.DELIVERED)
+        parked = replace(item, parked_until=list_records.ParkUntilDelivered.DELIVERED)
         with patch.object(the_list, "refusal_studio_item", return_value=(destination, parked)):
             row, = self.read().open_rows
         self.assertTrue(row.question_href)
 
+    @legacy_question_store()
     def test_unfiled_refusal_shows_a_fault_at_the_configured_scan_count(self) -> None:
         members, unit = self.refusal_members()
         _ = write_config_fixture(self.root / "the_list.conf", "# whole: 1..\nrefusal_repair.failed_scans=2\n")
@@ -232,7 +238,7 @@ class ForYouTests(unittest.TestCase):
             assert isinstance(route, the_list.ExchangeDestination)
             destination = route.destination
             with patch.object(the_list, "now", return_value=now):
-                _ = the_list.park(destination.keeper, f"L{destination.number}", until, source=the_list.PAGE_SOURCE)
+                _ = the_list.park(destination.keeper, f"L{destination.number}", until, source=list_records.PAGE_SOURCE)
                 parked = for_you.read(self.config, members=members, include_running_revision=False)
             self.assertEqual(parked.open_rows, ())
             self.assertEqual(parked.open_count, for_you.KnownOpenCount(0))

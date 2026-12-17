@@ -2,6 +2,17 @@
 
 Review links let a session on natedev or on the Mac show files to the user in a browser. The session copies the named files into a snapshot folder and prints one short URL per file. The user clicks the URL in a terminal, often an ssh session from the Mac into natedev, and the file opens in a browser on the Mac. The URL holds the Tailscale IPv4 address of the machine that has the files, so no file goes from one machine to the other. Markdown files open as rendered pages.
 
+## Questions on work items
+
+Ask question on a linked Change, Picture, Investigation, Bug, Proposal or Efficiency card.
+The List item shows your question before the owner replies.
+The Change and Picture cards show the messages from the List item.
+A Picture retry uses the saved question ID for the same form, recipient and words, even after a reply.
+The Picture leaves the editable cards while delivery or a reply is pending.
+A delivery failure restores the card with the failure notice. A reply changes the notification key.
+Cards without a List item keep their own question route.
+Phase 4 moves the earlier records. Until then, old reply commands still use those records.
+
 ## How it works
 
 | File | Role |
@@ -9,7 +20,12 @@ Review links let a session on natedev or on the Mac show files to the user in a 
 | `commands/review_link.md` | The `review_link` skill. It runs the publisher, checks each link with `curl` and gives the links. |
 | `scripts/review_links/review_link.py` | The publisher. It copies files into a snapshot folder, renders Markdown and prints the URLs. |
 | `scripts/review_links/serve.py` | The server. It serves the snapshot root on the Tailscale address and deletes old snapshots. |
-| `scripts/review_links/test_review_link.py`, `test_serve.py` | unittest suites. The publisher tests use a fake `tailscale` on `PATH` and a temporary home. The server tests bind `127.0.0.1` on port 0. |
+| `scripts/review_links/test_review_link.py`, `test_serve*.py` | unittest suites. The publisher tests use a fake `tailscale` on `PATH` and a temporary home. The server tests bind `127.0.0.1` on port 0. |
+| `test_list_page*.py`, `test_review_page*.py` | The gate runs the List and Review tests in separate processes. |
+| `test_list_page_firefox*.py` | Four modules test layout and tags, Studio updates, linked pages and actions. |
+| `test_list_page_delivery*.py` | Three modules test delivery actions, repairs and recovery. |
+| `list_page_test_support.py` | The List tests share `ListPageFixture` and use `load_tests` to order browser tests. |
+| `review_links_test_support.py` | The server and Review tests share fixtures. Each server module imports `setUpModule`. |
 | `scripts/review_links/test_review_links_conf.py` | A source scan. It fails when a module in `scripts/review_links/` reads a key that has no row in `config/review_links.conf`. |
 | `/etc/nixos/modules/common/review-links.nix` | The shared job `nate.jobs.review-links` for both machines. |
 | `/etc/nixos/modules/linux/review-links.nix` | The natedev restart settings and the firewall line. |
@@ -110,7 +126,7 @@ The New item dialog uses the console dialog frame.
 Select **Close**, press Esc, or select the backdrop to close the dialog.
 
 Staff names and explicit role labels use the current role colors from the Accounts reader.
-The reader gets the colors from `statusline.conf` through `accounts.role_colors()` and `accounts.role_color()`.
+The reader gets the colors from `statusline.conf` through `account_colors.role_colors()` and `account_colors.role_color()`.
 `staff_names.StaffNames` shares one staff snapshot and one color reading across each server render.
 It resolves fixed IDs, session IDs, and unambiguous staff names.
 The shared renderer escapes unknown names and free text without a role color.
@@ -950,7 +966,7 @@ The native Question identifies the pending Ask if a stop advances the delivery s
 The Review card shows on-time replies above their Asks in newest-first order.
 The card places a late reply below its Ask.
 Review uses the Ask ID to place a reply, including when two Asks have the same words.
-Review saves a reply from an earlier delivery slot even when it cannot identify the Ask in the log.
+The List writer uses the Ask ID for a reply. A read mark does not change that ID.
 For older replies, Review uses the saved exchange and any saved reply position.
 Review can match words to one unused Ask without an ID.
 An older reply with an ID and no position goes after the other replies to its Ask.
@@ -1113,14 +1129,22 @@ Older Changes and Questions pages clear save notices when the item leaves the pe
 The reply command reads the selected Review record directly.
 An answer to a valid Change row skips a malformed row in the same list and keeps that row.
 Review skips unreadable records and offers **Retry**.
-Each source failure logs once and uses the existing Review save path to file a Bug for morty.
-Every reader names a record by its file and row, so one failure files one Bug.
-The Bug title is "Review could not load a file", not "Review save failed".
-A Git history fault names its repository, so the documents in that repository file one Bug (List 1133).
-Each document still shows its own notice.
-The history read skips a ref to a missing object, as after a Git cleanup, and reads the other refs.
-If the Bug filer cannot read a file in its own store, it logs that error once and still files the Bug.
-That case can file a duplicate Bug.
+Review logs each source failure and shows a notice for its file and row.
+A known source failure uses alert 79 and the title “Review could not load a file.”
+The alert names the source, the read stage and the error class.
+It omits raw errors and Git output.
+Review tracks each failed read by source and stage. A summary read cannot clear a card body failure.
+A successful read clears the failure for that stage.
+A full snapshot clears a failure it once reported when it no longer reads that source, even if another reader also reported it.
+An unreadable folder keeps the failures of its files open.
+If Review still reads a missing file, the failure stays open and the alert repeats at the usual interval.
+The recovery thread clears missing files only for failures outside the full snapshot.
+Review keeps active card details until the card leaves the snapshot or the details load.
+Completed cards and Studio have separate details stages. A full snapshot cannot clear those failures.
+A source stays on the record regardless of its age.
+When no failed sources remain, Review uses the same recovery rule as a successful save.
+A List scan can clear an empty folder after it reads the folder.
+The history read skips a ref to a missing object and reads the other refs.
 Mockups and Branches show readable records and name the unavailable source beside **Retry**.
 The Units report keeps readable units and names unavailable plan or run sources.
 **Ask showrunner to check** files a Validation on the List.
@@ -1581,13 +1605,15 @@ A List retry can still return the result of an earlier save.
 Waiting cards for questions, investigations, proposals and efficiencies retain their Open actions.
 Unowned questions retain only Later.
 Waiting cards for these types keep their state and counts until the user acts.
-An action on those cards supersedes the open request.
-The record and the owner's production log retain the superseded wait.
+A replacement question on a linked investigation, bug, proposal or efficiency cancels the previous request on that card.
+The List keeps the earlier words. Review shows the current question as the waiting reason.
+Recovery skips a cancelled request. The owner cannot answer it.
+On unlinked cards, the record and the owner's production log retain the superseded wait.
 Questions archive the old followup before the new action saves.
 The Review and change pages use one server check to refuse another change action during an open hand-off.
 The refusal preserves the request and its delivery state.
 The selected Changes route shows the reason from the shared check when the change is Done or with the showrunner.
-Investigations close or replace their open request.
+Unlinked investigations close or replace their open request.
 Proposals replace their review mark; efficiencies also clear a deferred ledger state.
 The primary button comes first.
 The shared sender handles all five types, including retries, owner alerts and startup recovery.
@@ -1603,10 +1629,11 @@ The card uses the delivery record when no log entry matches.
 An older change with only the showrunner's reply in its log shows both the feedback and the reply.
 If a delivery slot write fails, a retry of the same Send keeps its ID and uses the existing log entry.
 Ask question sends the words to the owner.
-A question from Open moves the item to Waiting.
+A question from Open moves the item to Waiting. Linked cards use the List conversation for this state.
 An answer without a filed List item returns the Review item to Open.
 An answer with a filed List item returns to that item.
-Owners use `change_page.py answer-question --item <Review key> --question <id> --text "<answer>"` for all five types.
+For linked cards, owners use `the_list.py answer L<number> --keeper <keeper> --question <id> --text "<answer>"`.
+For earlier requests and unlinked cards, owners use `change_page.py answer-question --item <Review key> --question <id> --text "<answer>"`.
 The Console text check runs before the answer is saved.
 
 For native replies, the model reads the draft outside the delivery lock.
@@ -1707,23 +1734,31 @@ An approved record keeps its item open, and a later close keeps the approval.
 The `candidates.py outcome` command also closes the efficiency item when it records a final outcome such as `accepted`.
 A proposal closed in another way, such as `/close_issue`, keeps its item open until the next move run.
 The ledger line or the proposal issue stays the record and its outcome.
-The mark is `waiting` after Ask question and `done` after Approve or Send feedback.
+An unlinked card has the mark `waiting` after Ask question. A linked card reads the wait from the List.
+Approve or Send feedback sets the mark to `done`.
 
 ### Accounts page
 
 Hana console, Accounts (`/console/accounts.html`) shows the accounts board.
 The console lists it as **Accounts**, with the Lucide `users` icon.
+The **GitHub access** card shows one line per machine that needs attention.
+Each refresh uses the saved check time for each machine.
+The reader marks a check late when its age exceeds three intervals from `github_unlock_remote_read_minutes` in `config/accounts.conf`.
+A late check shows its age in muted text. The warm-up instruction appears only for a current locked check.
+A current check near the end of access shows the end time and days left.
 The page has no Problems part. **Steps for you**, after the Accounts table, lists only `StatusReading.hand_steps`.
 These are the steps that only nate does: a login, a sign-in, a home or an account note. With none, the part is not on the page.
-Other status notes are faults; `scripts/accounts/account_faults.py` files them as List bugs for brain.
+The fault watch in `scripts/accounts/account_faults.py` sends alert 75 to the `account-faults` duty holder.
 The **Moves** card precedes the Accounts table while a move, by hand or automatic, is in progress (List 1061).
 It keeps each move for `accounts_moves_shown_after_end_minutes` after its last result, 10 at the start; 0 shows only running moves.
 An ended move shows **ended** and the end time in place of the time left. The key is in `config/review_links.conf`.
 The heading has a **Moves** button with the Lucide `arrow-right-left` icon, after the owner name and before New item, as on the Builds page.
 The button opens the **Moves** dialog with the **Earlier moves** table, or "No earlier moves." when no batch has ended.
 An **Active faults** button with the Lucide `bug` icon follows Moves.
-Its dialog lists each fault of the last fault watch pass, oldest first: fault, machine, first, last, count and bug.
-A filed fault links to its List bug with the bug title and unit. A held fault shows the time of its bug if it stays.
+Its dialog lists the faults from the last read, oldest first.
+Each row shows the fault, machine, first read, last read, count, and alert status.
+The alert status shows the last send time, the end of the hold, or a pending alert.
+The note shows the current duty holder's staff name. It reports when the duty has no holder.
 With no fault, the dialog shows "No active faults." The dialog reads only `account_faults.active()`.
 A page refresh replaces the Moves history and the faults body apart from the view.
 The card and the dialog read batch progress from `~/.local/state/accounts/move-progress/`.
@@ -1847,6 +1882,8 @@ On a phone, the table scrolls inside the card.
 The **empty at** forecast uses the measured weekly quota to select its color.
 **used / hour** and **empty at** show dashes on an idle account.
 The values return when a reading is in or after the start second of the earliest session still running on the account.
+If the latest role change in the lookback is a departure, **used / hour** needs two distinct checks after the departure.
+The page shows a dash until those checks show use.
 Standalone Codex processes count when the page can verify their process and account.
 Loaded Codex daemon threads count as running. If the daemon gives no load time, the page uses the first live observation.
 An unreadable daemon response preserves the recorded start. A successful response removes the start when the thread is absent.
@@ -2153,7 +2190,7 @@ A failed render keeps no page, and the next read tries again.
 A failed start render tries again at the clock age.
 The live console writes one journal line for each render (List 1104).
 The line gives the render count, the query, the seconds, the CPU seconds and the cause: `read`, `start`, `change` or `clock`.
-Each process keeps the List items it decodes (`the_list.load`), by path.
+Each process keeps the List items it decodes with `list_records.load`, by path.
 A read opens each file again and decodes it only when its text or the user zone changed.
 An item with a legacy repeat takes its run allowance from the settings, so it is not kept.
 One render reads the state root and finds each List folder and its link target once (`record_store.shared_record_folders`).
@@ -2325,8 +2362,8 @@ If a save fails, the List reads the item's current tags.
 If the add fails, the open item editor restores the query and its suggestions if the user has made no newer edit.
 The editor shows a save error only for the latest edit.
 
-An item with an open Go or approval ask and an open agent question shows under Needs me and Question.
-All counts that item once.
+For an item with a saved conversation, the saved turn and origin determine the Show filter.
+An open Go or approval can show Needs me in the State column without adding another filter.
 New, Working, Delivered and Closed follow the saved state. Blocked and Paused follow the marks.
 A Paused mark on a Working item keeps it out of the Working count, including when a producer owes a follow-up.
 The List shows New answer on each row in Answered.
@@ -2343,8 +2380,8 @@ The Answered count and the New answer mark use the same unread reply check.
 New answer leaves the State label and its search and sort values unchanged.
 The Answering label stays while another question waits for a reply.
 Delivered holds completed questions after Mark read clears the last reply.
-An open Go or approval ask puts the item under Needs me until an unread reply puts it under Answered.
-An item with an open ask and an open agent question appears under Needs me and Question.
+For items without a saved conversation, an open Go or approval puts the item under Needs me until an unread reply takes priority.
+Only these items can appear under both Needs me and Question.
 On the Review page, a row that waits for a reply shows Answering. The State sort and search use that label.
 A closed item with an unread linked reply stays in Answered even if an agent question is open.
 A closed item returns to Closed after Mark read clears its replies.
@@ -3033,7 +3070,10 @@ A delivery failure does not reverse the completed item action.
 Tell saves the user's words in the log and sends them to the item's producer.
 Console words use the urgent send route, so a producer gets them at once and not in its next message group.
 A kept message, a queued message, a send with no result header and a busy key leave delivery unconfirmed.
-A question send that stays unconfirmed retries later.
+A question with a pending send retries later.
+When the relay reports that it used all tries without a receipt, the review server records a failure.
+It alerts once and removes the delivery from recovery.
+A restart cannot start another round for that delivery.
 A Change verdict send that stays unconfirmed after the last try is a failure that alerts.
 A List notice that stays unconfirmed waits for confirmation and recovers.
 A refusal before transport is a failure on every path.
@@ -3324,7 +3364,7 @@ When the receipt verifies a List item, its link opens the item in Studio and kee
 New filings save the Studio card URL as evidence.
 The URL opens the card inside the console.
 Details uses the same URL form for saved Review links in Notes and other fields.
-A failed Studio card save records the Studio page and card in the Bug.
+A failed Studio card save names the Studio page and card in the save alert.
 The shared attachment handler serves saved images at `/console/attachment` and accepts the original attachment URLs.
 
 Each row shows the item type as one icon before the title (item 941).
@@ -3507,6 +3547,11 @@ It reads the chart again at each Studio refresh, but not while a drag or a save 
 - A member with no producer shows in one last column, **No producer**. The column shows only when it has a member.
 - The count of a person is the count of its queue: Working, Queued and New. People go by count, then by name.
 
+Each producer, showrunner, and unit has a Run switch. A press starts `agents pause` or `agents resume` in the background.
+The column shows a count and a progress bar while the command runs.
+Each switch changes when the command reports that member's state.
+A paused member appears grey. A member paused with its parent has a disabled switch.
+
 A click on a person opens its queue under the chart. A second click or the fold button closes it.
 The queue reads `the_list.owner_queue` in the Phase 1 format (`the_list.queue_json`).
 It has three parts in this order: Working, Queued and New. An empty part does not show.
@@ -3524,7 +3569,42 @@ Start now sends the owner the words `Studio: nate started item N from your queue
 When the item has no time, the message gives the owner a `the_list.py start` command to set its ETA.
 A failed save shows its reason in the queue head and reads the queue again.
 
+#### Move question history on a copy
+
+1. Copy the records to a private directory. Keep the paths relative to the home directory.
+2. Include `.local/state/showrunner`, `.local/state/message/review-asks.jsonl`, and `.local/state/staff/staff.json`.
+3. Include the delivery files and image records under `.local/share/review-links`.
+4. Include the Question notes in `rust/hanadocs/issues` and the tables in `rust/hanadocs/change-review`.
+5. Select a separate private directory for the archive and reports.
+6. Run `scripts/lib/py -m scripts.review_links.move_question_history --root COPY --output REPORT`.
+7. Check `counts.json`, `no-destination.json`, `destinations.json`, and `failures.json` in the report directory.
+8. Repeat the same command after a write failure. Keep the original `history.zip`.
+
+The tool makes one archive before it writes any List item.
+It includes the staff file when present and refuses symbolic links in the copy.
+It checks the sources against the archive on each retry.
+The saved source path in a List item identifies the original destination on a retry.
+The tool reports ambiguous history matches and continues after each invalid JSON line.
+The tool keeps all sources. It sends no messages.
+It checks saved List references, filing reservations, review keys, delivery paths, and owner records.
+Each log line with a question counts as one record. Each picture question counts separately.
+Each delivery file and each Question note counts once.
+The moved count covers records that reach items without question history.
+The merged count covers records that reach items with question history.
+The tool reports missing or conflicting destinations separately from write failures.
+The home directory requires `--live`. The live move needs a separate order after phases 2 and 3 reach main.
+
 #### Question and answer inventory
+
+Review and Studio use the List conversation when they can verify the link to the List item.
+Staff and Studio store each new question and its registration on the List item.
+Review resolves an owner and Q number to the List item through the owner index.
+Older questions keep their original reply address until phase 4 of List 2973.
+A new Ask sends a reply command that names the List item and its question ID.
+The List item holds the new words and the send intent before the server starts delivery.
+To check older records in a private copy, run
+`scripts/lib/py -m scripts.review_links.prove_list_conversation <List directory>`.
+The command prints each checked item and identifies the items that need their legacy records.
 
 Run `./scripts/lib/py -m scripts.review_links.answer_sources count` to count saved questions and answers.
 The command reads staff Questions, sent Question and scoped replies, inline List answers, and picture answers.
@@ -3578,8 +3658,14 @@ A Question report filed by `move-review-waits` keeps its ordinary List workflow.
 
 - `_native_question_exchanges` calls the resolver during both staff and submitted question planning.
 - `_reload_review` uses that path again during apply and live Review filing.
-- `file_saved_question` and `file_list_submission_question` use that path for live saves and recovery.
-- `file_list_submission_question` also calls the resolver before it reserves a number for a New item.
+- New questions use the List writer. A private Q record holds the conversation when the List has no keeper.
+- When the keeper returns, recovery reserves one List number and moves the conversation with its replies.
+- A retry keeps public messages and adds missing private messages before it updates the Q number link.
+- Recovery reports each invalid registration or conflicting message and continues with the next question.
+- A registration without an `asked_by` field stops recovery of the remaining questions.
+- If the private question was withdrawn before publication ends, recovery keeps the open public copy.
+- If a refusal cannot get a Q number, filing fails and the refusal stays pending.
+- Legacy Question notes use the resolver in `file_saved_question` and `file_list_submission_question` until List 2973 phase 5.
 - `move-review-waits` calls the resolver under the question and exchange locks before it files a Question report.
 - `_keyless_question_origin` and the final migration pass call it through `_resolved_question_origin`.
 
@@ -3702,7 +3788,7 @@ It closes Nate's own question with “Read by nate” or returns a question to N
 When the action closes the question, its tooltip says “Mark read closes this question.”
 Studio refuses **Mark read** with words if the owner changed after the form opened.
 If the reply does not confirm the save, Studio uses the same **Not saved** path as Review.
-The path checks the save receipt and files a Bug for morty if the save did not reach the server.
+Studio checks the save receipt. It reports a save fault when the server confirms that the save failed.
 After a restart interrupts a held Mark read, Studio checks the List receipt.
 A missing receipt confirms that the interrupted Mark read did not save.
 A saved receipt clears the unknown outcome message.
@@ -3865,7 +3951,7 @@ A showrunner or unit uses one command to register an image, a pair or a sequence
   A link to that copy opens the picture at the end of the replacement chain.
 - It prints the image file links (before, then after, for a pair; each image in order for a sequence) and the image's own console link:
   `http://<host>:<server_port>/console/?page=images&at.images=%2Fconsole%2Fimages.html%23image%3D<id>`.
-  `console.place_query` builds the query from the console's place key.
+  `console_paths.console_place_query` builds the query from the console's place key.
 - The server serves the copy, so the user never needs the source path.
 
 A card with an image shows these parts in order.
@@ -4577,6 +4663,9 @@ For a Scheduled draft, the List saves the copy with the item before the server s
 Send and Retry attempt the saved copy even when an assignment notice needs a retry.
 The copy omits the main recipient's reply command.
 Retry sends only copies whose delivery is unconfirmed.
+An answered item never sends its new-item notice or assignee copy again (List 2985).
+A retry or startup recovery of an already sent notice first reads the item.
+When the item no longer waits for a reply, the server marks the notice delivered and sends nothing.
 For a List Send, the server saves the List route before it writes the native record.
 The route stores the unit ID. The List write reads the current unit name from the staff record.
 Pending routes with only a unit name retain the name saved with the route.
@@ -4827,20 +4916,38 @@ The notice uses the current draft. A confirmed retry clears the refusal for that
 The **Not saved** button opens the list of unsent words. Each entry offers the original card action.
 A change to the card state, action, or recipient stops the retry.
 The entry shows **Open the card** and asks the user to choose again.
-When Review cannot save an action, it files a Bug for morty with the page, card, refusal, and submitted words.
-If delivery fails, Review sends the reply and then files a Bug for morty.
-The save report supplies a link to the Bug's List item after the first failure or a failed retry.
-The entry shows “Not saved. Bug 556 is filed.” when the report supplies a Bug.
-Without a Bug, the entry shows “Not saved.”
-The Bug number opens the List item in an overlay above Review.
-Closing the overlay returns focus to the Bug link and keeps the draft.
-The List item links to the native Bug and has its own number.
-Failures on the same page with the same cause reuse a Bug when the native Bug and its List item are open.
-Each repeat adds one line to the Bug log.
-Closing or removing the List item makes the next failure file a new Bug with a new List number.
-A repeat report for the same save attempt omits the link when its List item is closed.
-The card and its inline draft can show the refusal before Bug filing.
-If Bug filing fails, the entry stays visible and the browser retries the report.
+Review and Studio send the “Save failed” alert to the current `save-faults` duty holder.
+The server tries the first alert immediately.
+It includes the page, time, a safe card ID when available, and a fixed reason.
+The alert asks the holder to look for an open List item before making one.
+The server creates and closes no List item. The alert omits the draft words.
+A secret scan alert gives the file, line, and rule ID. It omits the secret.
+The save report shows “Save failed at <time>; sent to <holder>” in the user's time zone.
+The report names the holder who received the alert. A duty change does not change the name on that report.
+With no holder, the server logs the duty command and asks the console owner to assign the duty.
+The page reports the missing holder.
+Review saves, Studio saves, and source loads each have one key. File names, times, and IDs do not change the key.
+The server saves each pending alert before it sends the message outside the state lock.
+The Alert recovery thread retries pending alerts after a restart and without another failure report.
+After each unsuccessful send, the server waits `unrouted_alert_retry_seconds` from `review_links.conf` before it retries.
+The server keeps the time of the last unsuccessful send across restarts.
+When alert 79 is off, the server discards the alert. It sends no copy when the switch returns to on.
+The first delivered alert starts the interval in `accounts.conf` under `fault_bug.repeat_minutes` (normally 24 hours).
+A failed attempt does not start the interval.
+Each key normally allows three messages in that interval.
+
+1. The first message reports the failure.
+2. The next successful save and delivery on that page, or recovery of all sources, sends one “works again” message.
+3. If the fault returns, the server sends “fails again” and “Do not make a second List item.”
+
+If the save succeeds before the server sends “fails again”, the server cancels that message.
+If the save succeeds during delivery of “fails again”, the server confirms recovery with one more “works again” message.
+The server then sends no further messages for that key until the interval ends.
+The page keeps the name of the recipient who received the alert.
+After the interval, another failure starts a new interval on delivery.
+For a continuing fault, the alert counts further failures since the previous alert.
+If delivery fails after a save, Review sends the failure alert after it replies to the browser.
+The draft stays visible. The browser retries pending reports while the server records the alert.
 Each pending report has its own timer. The retry delay starts at two seconds and doubles to a limit of 16 seconds.
 An HTTP error or a network error keeps the report pending.
 A lost reply or an expired held result shows that the save outcome is unknown.
@@ -4849,7 +4956,7 @@ The server refuses the action if it cannot persist the pending attempt before th
 Before it admits a hold, the server records the hold ID in the pending attempt.
 Browser attempts for the same hold refer to the same record.
 If a Review hold fails before replay sends any bytes, the server records a refusal.
-The save report uses that refusal to file a Bug.
+The save report uses that refusal in the alert.
 If the hold folder rejects the release write, the server records the result in the adjacent refusal folder.
 Recovery uses this result to block replay even if the pending file remains.
 If transmission fails after it starts, Review reports an unknown outcome until the save has a confirmed result.
@@ -4857,16 +4964,16 @@ On restart, the replay guard marks an unresolved hold as interrupted.
 Review shows the interrupted outcome as unknown.
 The guard prevents another replay.
 A page refresh or reconnect can check a pending report before its timer expires.
-A report ends when the server confirms the save, refusal, missing record, or Undo and no Bug filing remains pending.
+A report ends when the server confirms the outcome and there is no pending alert.
 A confirmed hold refusal retires the hold ID. The next send uses a new ID, even when the words match.
 The server records whether it saved the words and records the delivery ID before it sends the message.
 For Response feedback, it records the delivery ID and retry target before it saves the feedback.
 The server continues delivery if the attempt record write fails after the native save.
 The server updates the record with the delivery result. The Undo result uses that record to report the outcome.
-An attempt in progress stays pending. A refused attempt uses the Bug for its refusal.
+An attempt in progress stays pending. A refused attempt shows the refusal and the alert status.
 An interrupted write stays pending if the server cannot confirm the save.
 If the delivery result write fails for Response feedback, recovery checks the native delivery status.
-A confirmed delivery updates the attempt record, clears the entry, and files no Bug.
+A confirmed delivery updates the attempt record and clears the entry.
 A failed delivery can still retry with its original delivery ID.
 If the server has no record of the attempt, Review reports the connection error.
 The server does not accept a late request for an attempt it reported missing. A retry sends a new attempt.
@@ -4876,8 +4983,8 @@ A recovered delivery failure keeps the draft and its retry action.
 The retry uses the original delivery ID. It clears the draft after delivery succeeds.
 Newer edits stay in the draft.
 The List keeps pending attempts when a linked card closes. A List refresh can check them with the card closed.
-Review reports refusals from the Undo checks with the submitted words.
-Confirmed Undo keeps the draft and files no Bug.
+Review reports refusals from the Undo checks and keeps the submitted words in the draft.
+Confirmed Undo keeps the draft.
 The New item dialog and the linked Review card reopen with the draft.
 You can open a new draft or another linked card while a send waits.
 The List keeps a separate recovery slot for each unresolved draft in the browser tab.

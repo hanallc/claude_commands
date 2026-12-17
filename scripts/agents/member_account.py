@@ -15,7 +15,7 @@ from scripts.agents.stop_results import SessionWithoutStaffRow, SESSION_WITHOUT_
 from scripts.whoami import agent_accounts
 from scripts.whoami import account
 from scripts.whoami.note_file import NumberedAccountLabel, parse_account_label
-from scripts.herdr import pane_launch, herdr_types
+from scripts.herdr import pane_launch, herdr_types, pane_reader
 
 from scripts.production import development_roles, staff
 
@@ -76,8 +76,7 @@ def implicit_claude_resume(row: StaffRow | SessionWithoutStaffRow, entry: pane_l
 def repair_home(row: StaffRow, kind: str, pid: int) -> None:
     """Repair the member's home from its unchanged current process."""
     try:
-        reader = cast(pane_launch.NativeProcessReader, cast(object, import_module("scripts.herdr.herdr")))
-        observed = reader.native_process(pid, kind)
+        observed = pane_reader.native_process(pid, kind)
         if observed.current_identity != row.current_session:
             return
         if kind == "codex":
@@ -90,10 +89,10 @@ def repair_home(row: StaffRow, kind: str, pid: int) -> None:
             if not isinstance(claude, account.ConfiguredClaudeFolder):
                 return
             folder = claude.path
-        place = cast(Callable[[int], object], import_module("scripts.herdr.herdr").herdr_place_of)(pid)
+        place = pane_reader.herdr_place_of(pid)
         if isinstance(place, HerdrPlace):
             cast(Callable[[str, str], None], import_module("scripts.herdr.herdr").forget_pane_evidence)(place.session, place.pane)
-        current = reader.native_process(pid, kind)
+        current = pane_reader.native_process(pid, kind)
         if current.current_identity != observed.current_identity or current.started != observed.started:
             return
         home = staff.SessionHome(folder.absolute())

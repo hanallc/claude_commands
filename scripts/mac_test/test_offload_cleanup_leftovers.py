@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import cast, override
 import unittest
 from unittest import mock
+from scripts.mac_test import command_capture
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.lib import build_folders
 from scripts.mac_test import claim_state, eligibility, offload
@@ -66,7 +67,7 @@ class OffloadCommandTests(SeededCleanupFixture):
 
         def remote_run(controller: offload.ProcessController, arguments: Sequence[str],
                        cleanup_limit: offload.CleanupAfterVerdict | offload.CleanupOnly
-                       | offload.NoCommandTimeLimit = offload.NO_COMMAND_TIME_LIMIT) -> offload.RemoteRunStatus:
+                       | command_capture.NoCommandTimeLimit = command_capture.NO_COMMAND_TIME_LIMIT) -> offload.RemoteRunStatus:
             command = arguments[-1]
             if arguments[0] != "ssh" or "exec 8<&-" not in command:
                 return stream(controller, arguments, cleanup_limit)
@@ -108,7 +109,7 @@ class OffloadCommandTests(SeededCleanupFixture):
 
         def change_settings(controller: offload.ProcessController, arguments: Sequence[str],
                             cleanup_limit: offload.CleanupAfterVerdict | offload.CleanupOnly
-                            | offload.NoCommandTimeLimit = offload.NO_COMMAND_TIME_LIMIT) -> offload.RemoteRunStatus:
+                            | command_capture.NoCommandTimeLimit = command_capture.NO_COMMAND_TIME_LIMIT) -> offload.RemoteRunStatus:
             answer = stream(controller, arguments, cleanup_limit)
             # Keep the admission fixture configuration valid during later passes.
             _ = settings.write_text(configuration.replace(

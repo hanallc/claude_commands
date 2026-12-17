@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from scripts.agents import detached_run_process
 from scripts.direct import workers
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.lib import process_start, process_supervisor
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
@@ -64,7 +64,7 @@ class DirectorResolutionTests(StaffTestCase):
         _ = self.enterContext(isolated_source_readers())
         _ = self.enterContext(patch.object(herdr, "live_sessions", return_value=[]))
         _ = self.enterContext(patch.object(herdr, "herdr_processes", return_value=[]))
-        _ = self.enterContext(patch.object(herdr, "process_environment", return_value={}))
+        _ = self.enterContext(patch.object(pane_reader, "process_environment", return_value={}))
         _ = self.enterContext(cast(AbstractContextManager[object], patch.dict(
             os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown")},
         )))
@@ -91,7 +91,7 @@ class DirectorResolutionTests(StaffTestCase):
         self.write_json(run / workers.STATE, {**json_object(run / workers.STATE), "owner_staff_id": parent.id})
         self.assertEqual(json_object(registry)["messagingSocketPath"], "")
 
-        with patch.object(herdr, "process_placement", wraps=herdr.process_placement) as placement:
+        with patch.object(pane_reader, "process_placement", wraps=pane_reader.process_placement) as placement:
             self.assertEqual(workers.live_unit_director(run), workers.LiveUnitDirector(parent.current_session, os.getpid()))
         placement.assert_called_once_with(os.getpid())
 
@@ -132,7 +132,7 @@ class DirectorResolutionTests(StaffTestCase):
         parent = unit_membership("demo", "builders")
         _ = self.session_record(parent.current_session, parent.name)
         run = self.worker_run("demo", "builders", parent.current_session)
-        with patch.object(herdr, "process_placement", return_value=herdr.UnprovedHerdrPlacement("placement denied")):
+        with patch.object(pane_reader, "process_placement", return_value=pane_reader.UnprovedHerdrPlacement("placement denied")):
             result = workers.live_unit_director(run)
             self.assertEqual(result, workers.UnknownUnitDirector("placement denied"))
             self.assertEqual(workers.run_has_live_director(run), result)

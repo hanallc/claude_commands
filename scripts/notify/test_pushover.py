@@ -23,12 +23,13 @@ from pathlib import Path
 from typing import cast, override
 from unittest import mock
 
+from scripts.production import list_records
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib import conf
 from scripts.notify import pushover
 from scripts.notify.phone_footer import MESSAGE_MAX
 from scripts.notify import review
-from scripts.notify import push_texts
+from scripts.notify import push_samples, push_texts
 from scripts.notify import push_reference
 from scripts.notify import question_pushes
 from scripts.message import escalate, send
@@ -173,7 +174,7 @@ class MacDeliveryTests(unittest.TestCase):
                 "--value", "session=trunk", "--value", "item=412", "--value", "ask=A2", "--through-silence"]
         response = subprocess.CompletedProcess(argv, 0, stdout="pushover: sent\n", stderr="")
         with (self.subTest(template="session.needs_go"),
-              mock.patch.object(the_list, "load", side_effect=AssertionError("Mac read the List")),
+              mock.patch.object(list_records, "load", side_effect=AssertionError("Mac read the List")),
               mock.patch.object(pushover, "ask_natedev", return_value=response) as ask,
               redirect_stdout(io.StringIO()) as output):
             self.assertEqual(pushover.send(argv), 0)
@@ -271,7 +272,7 @@ class PushoverTests(unittest.TestCase):
         code = registered_send(argv, self.keys, post)
         return code, urllib.parse.parse_qs(sent[0].decode()) if sent else {}
 
-    def go_item(self) -> the_list.ListItem:
+    def go_item(self) -> list_records.ListItem:
         keeper = staff.StaffId("morty-fixture")
         member = staff.StaffRow(keeper, "producer", "morty", staff.StaffRoot(), current_session=keeper)
         members = staff.StaffSnapshot((member,))
@@ -279,11 +280,11 @@ class PushoverTests(unittest.TestCase):
             _ = self.enterContext(mock.patch.object(staff, reader, return_value=members))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.keys.parent / "list-state")})))
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "console.conf", f"page.list.owner={keeper}\n")
-        return the_list.add(keeper, "Check the phase files", owner=the_list.UnassignedOwner.NATE, source="morty",
+        return the_list.add(keeper, "Check the phase files", owner=list_records.UnassignedOwner.NATE, source="morty",
                             changes={}, number=412)
 
-    def add_go_ask(self, item: the_list.ListItem, what: str) -> the_list.Ask:
-        return the_list.add_ask(item.producer, item.id, kind=the_list.AskKind.GO, target=item.producer,
+    def add_go_ask(self, item: list_records.ListItem, what: str) -> list_records.Ask:
+        return the_list.add_ask(item.producer, item.id, kind=list_records.AskKind.GO, target=item.producer,
                                 what=what, why="The phases share a folder.", config=False, requester=item.producer, source="morty")
 
     def test_direct_free_text_is_refused_before_review_credentials_or_posting(self) -> None:
@@ -1152,7 +1153,7 @@ class PushoverTests(unittest.TestCase):
              + "Action: Press Go on List item 412: archive the logs"),
         ):
             argv = ["--text-id", template.id,
-                    *(arg for key, value in template.examples[0].values.items() if key != "what"
+                    *(arg for key, value in push_samples.fill(template.examples[0].values, session).items() if key != "what"
                       for arg in ("--value", f"{key}={value}"))]
             if extra:
                 _ = self.add_go_ask(item, "archive the logs")
@@ -1519,7 +1520,8 @@ class PushoverTests(unittest.TestCase):
                  + "Why: GitHub credentials are cold.\nNext run: Tue 11-24 00:53 PST.")):
             with self.subTest(text_id=text_id, example=example_name):
                 entry = next(item for item in push_texts.catalog() if item.id == text_id)
-                values = next(example.values for example in entry.examples if example.name == example_name)
+                values = push_samples.fill(
+                    next(example.values for example in entry.examples if example.name == example_name), "hana")
                 argv = ["--text-id", text_id, *(item for key, value in values.items() for item in ("--value", f"{key}={value}"))]
                 code, form = self.run_send(argv)
                 self.assertEqual(code, 0)
@@ -1530,7 +1532,7 @@ class PushoverTests(unittest.TestCase):
     def test_action_only_templates_keep_their_approved_text(self) -> None:
         entries = {entry.id: entry for entry in push_texts.catalog()}
         for template, values, title, message in (
-            ("auto_mode.refused", entries["auto_mode.refused"].examples[0].values,
+            ("auto_mode.refused", push_samples.fill(entries["auto_mode.refused"].examples[0].values, "modules"),
              "modules: 2 commands refused; its build waits",
              "Session: modules\nAction: On natedev, in the modules pane, type: Go: run the refused commands"),
         ):

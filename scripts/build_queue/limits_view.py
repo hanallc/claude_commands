@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Literal, final
 from urllib.parse import urlsplit
 
-from scripts.aws_target import config as aws_config, gpu_size_trial, hana_placement_adapter, spend
+from scripts.aws_target import config as aws_config, gpu_trial_records, hana_placement_adapter, spend
 from scripts.build_queue import admission_protocol as wire, admission_records as records
 from scripts.build_queue import placement, queue_view, target_availability
 from scripts.build_queue.admission_wire import ReservedCloudSlot
@@ -577,7 +577,7 @@ def aws_routes() -> AwsRoutes | ReadingState:
                          target_config.lane_limit(settings, target.name, "hana", gpu_tests=True))
                 paths = claim_state.state_paths(target.name)
                 try:
-                    claims = gpu_size_trial.read_live_gpu_claims(paths)
+                    claims = gpu_trial_records.read_live_gpu_claims(paths)
                 except (OSError, claim_state.StateReadError):
                     occupancy = ReadingState.UNAVAILABLE
                 else:
@@ -865,6 +865,9 @@ def policy_label(key: str) -> str:
 
 
 def wait_words(reason: records.WaitingStepReason | wire.CloudSlotWait) -> WaitWords:
+    if isinstance(reason, placement.AllTargetsExcluded):
+        detail = reason.text()
+        return WaitWords(f"1 run waits · {detail}", "{count} runs wait · " + detail)
     if isinstance(reason, records.RunLimitWait):
         name = policy_label(reason.repository)
         machine = clean_label(reason.machine)

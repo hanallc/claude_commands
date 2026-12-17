@@ -717,6 +717,15 @@ A failed end retains its transition record for retry.
 `list` reports roles and problems without a network request for a local read.
 An ended identity cannot reopen.
 `new_open=false` in the `roles` group of `config/design_roles.conf` preserves existing roles and refuses new ones.
+The setting `new_open.<host>` overrides `new_open` on that host.
+A live producer, showrunner, or unit director can start a fresh document job when both hosts read `false`.
+The staff authority decides whether to reserve a fresh job after the caller's host reads `false`.
+If either host keeps held roles, `/astra_review` uses a held reviewer when one exists or uses its legacy launch route.
+In that case, `assign.sh --role designer` and `assign.sh --role reviewer` refuse new requests from live callers.
+Test callers take the fresh `/astra_review` route before the held route.
+A staff handoff advances the live job binding. Job completion uses the native ID in the launch record.
+If a handoff changes the native ID before cleanup, the live job stays pending.
+Cleanup keeps the native transcript, saves a copy and a usage receipt, and retires the job worker.
 
 A design role uses `worker.py` operations.
 `worker.py list all --json` gives each retained worker row `name`, `id`, `current_session`, `state`, `role` and `activity`.
@@ -804,43 +813,66 @@ The finisher uses the saved process identity to send TERM to the command group.
 If the command group already ended, the finisher completes the saved exit and sends no signal.
 It checks the identity again before it sends KILL after `stop_grace_seconds`.
 The waiter saves the group leader's exit status in a file beside the run record with an atomic rename.
-The waiter exits. Its shell launcher waits for that exit, moves to `/`, enters a separate session, and tries the machine lock once.
-The launcher starts the finisher if the exit record still needs work. `start`, `stop`, and `reap` also wake the finisher for saved exits.
-A live finisher can hold the machine lock for hours. A launcher that meets the held lock becomes one standby: a small shell that waits with `flock`.
-The standby holds `.finish.standby.lock`. A second launcher that meets both held locks exits. The live finisher or the standby finishes its exit.
-With the machine lock, the standby runs `finish-pending` once for the whole queue. No Python launcher waits, and no launcher holds a work tree.
-The machine lock lets one `finish-pending` process handle signals and complete the queued exits.
-The launcher starts the finisher again if a signal kills the finisher. The launcher keeps the machine lock during the restart.
+The waiter exits. Its launcher waits for that exit, moves to `/`, and enters a separate session.
+The launcher wakes the finisher for the run folder. Admission wakes it to handle waiter signals.
+`start`, `stop`, and `reap` also wake the finishers for saved exits and deliveries.
+Each run folder has a `.finish-results.lock`. Other folders can finish exits in parallel.
+One launcher can wait on the folder lock to cover an exit during finisher shutdown.
+The launcher starts the finisher again if a signal kills it.
 A pinned Verify command runs from its pin. Its completion and retries use the source checkout.
-Other runs save the main checkout as their finish source, also when a work tree starts them. Code under change in a work tree never finishes a run.
+Other runs save the main checkout as their finish source.
 The waiter wakes the finisher from the saved finish source, so a removed work tree cannot stop the finish.
-`finish` records the command exit before it starts delivery.
-A slice read error keeps the exit file and requests another attempt.
+`finish` records the exit status and cleans the run slice.
+If the child rejects the arguments with exit 2, the active finisher saves the exit once itself.
+Other failures remove the automatic queue entry and keep the exit file for reap.
 Worker restore reports a saved exit status and its log path while completion is pending.
-After the first delivery attempt, `finish` marks the run finished and keeps the latest delivery outcome.
+`finish` saves a delivery job, marks the run finished, and removes the command-active marker and the exit file.
+One finisher schedules deliveries for a folder. It starts one short process per attempt.
+Different workers can receive results in parallel. Each worker receives results in finish order.
+An EX_CONFIG exit stops new deliveries for the folder.
+The next exit can finish while a delivery is in progress.
+The folder finisher reads a record again only when its job, exit, queue link, or signal note changes.
+A result that needs a worker event releases the delivery slot. Later results can then reach other workers.
+The worker event resumes delivery or checks for a receipt. A deferred result waits without a delivery process, a transcript read, or a message lock.
+`start` and `finish-pending` move legacy result entries into `$XDG_STATE_HOME/detached-run-results`.
+The state root defaults to `$HOME/.local/state`.
+The move preserves the queue links and signal notes. Each entry moves with one rename.
+An old folder launcher releases its lock when it starts a new finisher with the old lock descriptor.
+`finish-pending` releases the old machine lock after it starts the drain.
+The drain saves exits while delivery is in progress. It uses `detached_runs.live_run_limit` to cap delivery folders.
+The process that drains the queue uses its own source for `finish --save-only`.
+Start a test gate with the installed launcher. The test module and its waiter use state under temporary folders.
 A failed push saves the send error as pending delivery.
 The finished run leaves the live-run limit and keeps its record and log.
 Pruning keeps a director's finished run for `finished_director_run_keep_seconds` (24 h) after its end, though a newer run started.
 The start lock serializes orphan scans.
+Only one start cleanup runs per folder. A second cleanup skips a busy folder.
+Cleanup saves the byte position after the last complete line for receipts with a verified prefix.
+When the transcript grows, cleanup checks the inode, the size and the hash of the last 4 KiB before the saved position.
+If the hash matches, cleanup decodes only the new lines.
+Cleanup checks the receipts again after a prefix change, a new receipt, or a transcript replacement.
 The reaper saves an ended orphan as finished before it makes one delivery attempt.
 Its result names the waiter loss. An unreadable exit file leaves that run pending while the scan continues.
 The reaper alerts the director if a finished run still has a failed push and its supervisor is gone.
 Before the reaper alerts for an unconfirmed push, it checks for a receipt.
 After the supervisor exits, a worker event records a delivery error even if it occurs before pane input.
 The worker event checks for a receipt and alerts the director if delivery fails or remains unconfirmed.
-The finisher owns retries and alerts for a saved exit.
+The folder finisher schedules retries. The delivery process sends alerts.
+It claims the run's retry lock. The existing delivery and transport locks still protect each send.
 A deferred replay keeps a saved push failure.
-`finish` uses the retry count in `detached_runs.conf` and requests another attempt if necessary.
-The finisher uses `result_push_retry_seconds` between delayed attempts and retries outcome 81 at once.
-Outcomes 0, 78, and 80 end the attempt for that record. The finisher continues with other records.
-A delivered result can wait only on the next worker reply. If that worker is not in a turn, `finish` returns 0 and keeps `completion_pending`.
+The folder finisher uses `result_push_retry_seconds` from `detached_runs.conf` for delayed retries.
+Outcome 81 retries at once. A retry uses the finished record and keeps the same delivery job.
+A delivered result can wait on the next worker reply.
+If that worker is not in a turn, the delivery process ends and keeps `completion_pending`.
 Not in a turn means no open pane, or an open pane with the status idle or done.
 The next worker turn end or a reap then completes the pass. A worker that is not in a turn writes no reply, so a retry cannot change the result.
 The memory test samples the waiter and its descendants and excludes the workload and the finisher after handoff.
 Each sample measures the sum of Pss and swap. The limit is `waiter.memory_limit_kb`.
-`finish` sends again only when the previous attempt sent nothing.
-If a pane or relay does not confirm delivery, `finish` checks for a receipt.
-After the last retry, `finish` sends the delivery state to the director.
+The delivery process sends again only when the previous attempt sent nothing.
+If a pane or relay does not confirm delivery, the delivery process checks for a receipt.
+The first failed push counts toward the limit in `result_push_retries`.
+At the limit, the delivery process alerts the director and stops automatic retries.
+A worker event can resume a failed submission. An uncertain submission still needs a receipt.
 The alert holds the delivery lock through submission and records the outcome after sender acceptance or a logged failure.
 The next reap can recover an alert if the process exits before the record saves its outcome.
 A rare exit or a retirement can repeat the alert once. It never repeats the result.
@@ -910,7 +942,7 @@ On systems without pidfds, the stop checks the saved leader identity and sends T
 After a normal command exit, `finish` gives the slice members the stop grace to exit.
 `finish` stops any processes that remain and reports them as a cleanup in the result.
 A build hold records the run as stopped after the same slice stop confirms the end.
-The finisher delivers the result after the waiter ends.
+The delivery process sends the result after the finisher records the end.
 A run with a saved stop reason reports `STOPPED` and includes the reason.
 The result includes the command's exit status.
 Exits 76 and 77 also include instructions for the next action.
@@ -971,6 +1003,16 @@ The next start, worker restore, or explicit `detached_runs.py reap` invokes this
 The result carries `Detached run: <run_id>` as its stable marker.
 Under a per-run delivery lock, `detached_runs.deliver` checks the worker transcript for that marker.
 It skips delivery when a user entry already contains the marker.
+If the Codex input box contains a draft, the run record shows `deferred: a draft is in the input box`.
+The result and log stay available, and the worker's director receives one notice when the hold starts.
+The notice names the worker and the run. It omits the draft text.
+When the input box is empty, `detached_runs.py deliver <record>` sends the held result.
+The machine finisher and deferred helper leave held results for the park end event or an explicit `deliver` command.
+If a park restore fails, the run keeps the result until another park end event or an explicit worker restore.
+The list reads the held state with the detached run record.
+If the worker's staff row is missing or exited, the retry adds a final line to the result.
+It also adds this line if the sender's conversation differs from the current conversation in staff.
+The director receives the result with the original delivery key. The retry settles the notice after delivery.
 The sender submits to a proved worker pane or sends the result and cause to the current holder.
 Before Herdr sends keys to Codex, `foreground_pane_owner` checks which descendants can hold the terminal.
 The function reads the kernel process state and skips each confirmed exited child.
@@ -1079,6 +1121,8 @@ Daemon sessions retain their `codex:<thread>` route.
 
 Unit retirement stops workers through the pane worker path.
 DONE closure preserves worker rows and conversations.
+`select_worker` gives the next task to the first idle worker with no hold, in role-number order.
+`worker.py add` without a name uses the same selector. It takes the lowest free name only when no idle worker is free.
 Run cleanup selects workers from its dispatch records and calls `worker.py end` for each selected member.
 `remove_workers.py` resolves the selected staff member before it calls the worker command.
 Shutdown keeps saved Claude child launcher commands in `ClaudeChildResume`.
@@ -1111,7 +1155,9 @@ An idle worker parks when its pass waits only on live runs that name the pass.
 Parking closes the pane and keeps the pass, launch settings, and conversation.
 A failed close keeps the park marker while the pass waits only on live runs.
 A later event retries the close.
-A finished result restores the parked worker when the worker still needs the result.
+The run record shows `deferred: the worker is parked` until the park end event can deliver the result.
+The park end event restores the worker when it still needs the result.
+An explicit `detached_runs.py deliver <record>` can also restore the worker and send the result.
 Restore uses the saved conversation and launch settings. It sends no new assignment.
 An account move also uses the saved conversation and launch settings for a parked worker.
 An explicit restore account applies when reap opens the pane during restore.
@@ -1152,6 +1198,11 @@ The close reads no process. It closes the pane at once.
 Closure keeps the staff row and thread.
 The next assign resumes that thread in a new pane.
 An account move resumes an open or stopped worker in its same pane and closes no pane.
+When a worker's agent process ends, the pane shell starts `scripts/herdr/pane_end.py` in the background.
+It waits for the worker lock, so a move or restart that starts the next agent in the pane keeps it.
+It keeps the pane for an account move claim, a planned restart, a live detached run, or unfinished test work outside no-worker mode.
+Otherwise it closes the pane. The pass record stays, and a later restore resumes the worker in a new pane.
+For a consultation pane, the same check closes the pane at its shell, so a stopped launcher leaves no empty pane.
 Restore reopens only workers with active dispatches.
 Idle workers stay closed until their next assign.
 Account moves preserve closed idle workers.
@@ -1185,8 +1236,10 @@ Open and closed filters use current pane evidence, including with `--all-parents
 
 Text output has aligned headers: `#`, `Name`, `Account`, `Activity`, `Pane`, `State`, and `Waiting on`.
 Activity uses the active dispatch kind, then the worker's role when no dispatch is active.
-Waiting on uses existing live detached run labels and shows `-` without a specific run.
-A parked worker shows `parked` with its live run labels.
+Waiting on shows live detached run labels and held results with their reasons.
+It shows `-` when the worker has nothing specific to wait for.
+JSON includes `waiting_on` when a result is held.
+A parked worker shows `parked` in State.
 Text rows place open panes first and retain the current order inside each group.
 `_worker_pane_state` maps each observed worker to its pane and state words.
 

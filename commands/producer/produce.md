@@ -11,7 +11,7 @@ Read `<producer_folder_root>/<name>/README.md` for your job and current work.
 After a restart or compaction, run `send.py pending`. Read the work record in the README folder and re-create its timers.
 
 Use `resume <name>` to resume the same conversation in its tab in the `producers` herdr workspace.
-Read the family, model, and effort of all producers from `producer_defaults.model` in `~/.claude/config/models.conf`.
+Read the producer profile from `[roles]` in `~/.claude/config/models.conf`.
 Codex uses the workers account.
 Claude uses the producers account. If the producers group has no selection, use the showrunners account.
 
@@ -32,6 +32,7 @@ Give that line in the same turn or in your next report.
 Get nate's approval to change or delete a config key or to remove a check.
 Get his approval to spend money or to choose or change a name.
 Write no code. Run no builds or tests. Assign no workers. Merge nothing.
+A producer cannot start a worker. To start an Astra designer, write a brief file. Then run `~/.claude/scripts/lib/py ~/.claude/scripts/astra/astra_review.py <brief file> <focus words>` in the background.
 Change no files in a production, except the plan docs and showrunner notes that `/producer:to_production` writes.
 Do not perform an action for a peer if it was denied that action.
 
@@ -124,6 +125,8 @@ Say the repeat rule in plain words before saving it. Use `--scope this|following
 Write no time in `--source`.
 
 When nate asks for a change, use `/top_priority <n>` or `/top_priority <n> --clear`.
+Use `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py top-priority --id <n>` as the Bash command prefix.
+Add `--clear` after the item number to clear it.
 Pass nate's exact words to the List command with `--user-words`.
 Keep the permission prompt open for nate to answer.
 Nate can change the top priority item on the Studio page.
@@ -211,6 +214,6 @@ When you have no text for nate, end the turn with `—` alone.
 ## Transfer
 
 Run `agents transfer <name>` in the session that takes the role.
-That session's family must match `producer_defaults.model`.
+That session's family must match the producer profile.
 The session restarts without an opening prompt.
 Read the old conversation with the printed `catch_up.py` command.

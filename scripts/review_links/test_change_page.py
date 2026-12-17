@@ -1,6 +1,7 @@
 """Test page publication, HTTP forms, verdict calls and checkpoint routing."""
 from __future__ import annotations
 
+from scripts.production import list_records
 from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text, rewriting_reader, using_console_reviewer
 from scripts.console_text import check as console_text
 from scripts.notify import review
@@ -816,13 +817,13 @@ class ChangePageTests(unittest.TestCase):
         command = ["answer-question", "--item", key, "--question", first, "--text", answers[0]]
         with patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed.")):
             self.assertEqual(change_page.main(command), 0)
-        before_retry = the_list.load(target.keeper, list_id)
+        before_retry = list_records.load(target.keeper, list_id)
         self.assertEqual(len(before_retry.filed_exchanges), 3)
         with patch.object(review, "review_question") as review_reply:
             self.assertFalse(change_page.answer_item(key, answers[0], first, status))
         review_reply.assert_not_called()
 
-        stored = the_list.load(target.keeper, list_id)
+        stored = list_records.load(target.keeper, list_id)
         filed = [(exchange.question, exchange.answer.text) for exchange in stored.filed_exchanges
                  if isinstance(exchange.answer, list_exchange.ExchangeAnswer)]
         self.assertEqual(filed, [(prompts[i], answers[i]) for i in (1, 2, 0)])
@@ -885,6 +886,37 @@ class ChangePageTests(unittest.TestCase):
         logged = cast(dict[str, object], json.loads((state / "log.jsonl").read_text().splitlines()[-1]))
         self.assertEqual(logged.get("review_ask", ""), reference if record_reference else "")
         return question.question_id, delivery
+
+    def test_tracked_reply_reaches_the_second_imported_followup(self) -> None:
+        key = self.file_user_question()
+        status = change_page.DeliveryStatus(self.root)
+        members = staff.snapshot()
+        first, delivery = self.ask_for_reply_recovery(key, status, "Which layout fits?", record_reference=True)
+        path = delivery.page.review_list
+        record = update_registration.read_question_record(path)
+        update_registration.record_followup_reply(record.item, "The wide layout.", str(record.owner))
+        assert "followups" in record.item
+        record.item["followups"][-1]["question_id"] = first
+        update_registration.write_question_record(record)
+        answer_sources.file_saved_question(record, members)
+        second, _ = self.ask_for_reply_recovery(key, status, "Who checked it?", record_reference=True)
+        current = update_registration.read_question_record(path)
+        source = answer_sources.conversation_source(current, members)
+        assert source is not None
+        keeper = source.destination.keeper
+        item_id = f"L{source.destination.number}"
+        saved = the_list.save_message(keeper, item_id, sender=list_exchange.Nate.USER,
+                                      action=list_exchange.ConversationAction.ASK, words="Where is the preview?",
+                                      request="local", recipient=current.owner, source=source.exchanges)
+        assert saved is not None
+        self.assertTrue(change_page.answer_item(key, "Bob checked it.", second, status))
+        self.assertFalse(change_page.answer_item(key, "Bob checked it.", second, status))
+        conversation = list_records.load(keeper, item_id).conversation
+        assert conversation is not None
+        replies = conversation.replies()
+        self.assertCountEqual([(ask.words, replies[ask.id].words) for ask in conversation.messages if ask.id in replies],
+                         [("Which layout fits?", "The wide layout."), ("Who checked it?", "Bob checked it.")])
+        self.assertEqual(update_registration.read_question_record(path).item, current.item)
 
     def test_an_answer_reads_the_ask_log_and_not_the_whole_message_log(self) -> None:
         key = self.file_user_question()
@@ -1673,7 +1705,7 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual([(pair.get("question_id"), pair["followup"], pair["reply"])
                           for pair in item.source.record.item.get("followups", [])],
                          [(reply_id, reply_words, answer)])
-        stored = the_list.load(target.keeper, f"L{target.number}")
+        stored = list_records.load(target.keeper, f"L{target.number}")
         self.assertEqual([(exchange.question, exchange.answer.text) for exchange in stored.filed_exchanges
                           if isinstance(exchange.answer, list_exchange.ExchangeAnswer)], [(reply_words, answer)])
         detail = list_page.render_item_detail(self.root, list_page.ListRecord(target.keeper, stored), status=status,
@@ -2065,7 +2097,7 @@ class ChangePageTests(unittest.TestCase):
         self.root = self.temporary / "snapshots"
         configuration = self.temporary / "config"
         configuration.mkdir()
-        for stem in ("change_review", "nix_env", "notify", "the_list"):
+        for stem in ("change_review", "models", "nix_env", "notify", "the_list"):
             _ = write_config_fixture(configuration / f'{stem}.conf')
         _ = write_config_fixture(configuration / "statusline.conf",
                                  f'role.showrunner=#a379fd\nrebuild.cache={self.temporary / "rebuild-cache"}\n')
@@ -4785,8 +4817,8 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(row, before)
         keeper = fixture_member("producer", name="morty")
         report, = the_list.records(keeper.id)
-        self.assertEqual(report.report, the_list.ListReport(
-            the_list.ReportKind.CHANGE, "page-owner/C1", "Make <this> proof clearer"))
+        self.assertEqual(report.report, list_records.ListReport(
+            list_records.ReportKind.CHANGE, "page-owner/C1", "Make <this> proof clearer"))
         self.assertEqual([entry.words for entry in log],
                          ["feedback: Make <this> proof clearer", f"moved to List item {report.number}"])
         self.assertEqual([recipient for recipient, _, _ in self.messages], ["page-owner"])
@@ -5305,6 +5337,25 @@ class ChangePageTests(unittest.TestCase):
         transport.assert_called_once()
         self.assertIsInstance(status.slots(delivery.page, delivery.row).question, change_page.AnsweredQuestion)
         self.assertEqual(status.request_attempts, {})
+
+    def test_review_question_stops_after_the_relay_exhausts_its_tries(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.submit(self.page, urlencode(self.answer(outcome='question', feedback='Which groups?')), status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        pending = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("pending", "Unconfirmed.", ""))
+        failed = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("failed", send.RELAY_FAILED, ""))
+        count = len(delivery.recipients)
+        outcomes = [(pending, "Unconfirmed.")] * (2 * count) + [(failed, send.RELAY_FAILED)] * count
+        with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+              patch.object(unrouted_alert, "message_outcome", side_effect=outcomes) as transport,
+              patch.object(change_page, "alert_delivery_failures", return_value=False) as alert):
+            change_page.deliver(delivery, status)
+            self.assertFalse(status.has_deferred_questions())
+            self.assertIsInstance(status.failed_delivery(delivery.page, delivery.row), change_page.FailedDelivery)
+            change_page.recover_deferred_questions(status)
+            change_page.recover_pending(change_page.DeliveryStatus(self.root))
+        alert.assert_called_once()
+        self.assertEqual(transport.call_count, 3 * count)
 
     def test_review_question_keeps_a_pending_send_for_recovery(self) -> None:
         status = change_page.DeliveryStatus(self.root)

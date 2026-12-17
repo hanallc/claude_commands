@@ -60,7 +60,7 @@ def changed_files(root: Path, before: dict[Path, bytes]) -> tuple[FirstDispatchA
                  if before.get(relative) != content)
 
 
-CLAUDE_REGISTRY = registry_text({'assignments': {'direct': 'claude'}, 'direct.claude': {'impl': 'opus:high', 'test': 'opus:high', 'fix': 'opus:high'}, 'claude.agents': {'opus': 'low,medium,high,xhigh,max'}})
+CLAUDE_REGISTRY = registry_text({'roles': {'worker': 'claude:opus:high', 'worker.review': None}, 'claude.agents': {'opus': 'low,medium,high,xhigh,max'}})
 
 @contextmanager
 def direct_launcher_helpers() -> Generator[None]:
@@ -642,7 +642,7 @@ if len(_probe_sys.argv) > 1 and _probe_sys.argv[1] in {commands!r}:
         self, session_dir: Path, registry_row: str, *, kind: str = "impl"
     ) -> subprocess.CompletedProcess[str]:
         registry = self.root / "models.conf"
-        _ = write_registry(registry, {"direct.claude": {"impl": registry_row}}, base_text=CLAUDE_REGISTRY)
+        _ = write_registry(registry, {"roles": {"worker.implement": "claude:" + registry_row}}, base_text=CLAUDE_REGISTRY)
         environment = self.launch_environment(session_dir)
         return self.run_assignment(self.assign_command(session_dir, kind=kind), environment)
 

@@ -551,7 +551,13 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
             since = float(cast(float, since)) if mac_idle_alert.nonnegative_time(since) else now
             if since > now:
                 since = now
-            if isinstance(reading, IdleReservation):
+            if isinstance(reading, IdleReservation) and reading.cause == "claim_idle":
+                since = max(
+                    mac_test.aware_timestamp(
+                        claim.record.get("work_idle_since"), claim.path, "work_idle_since").timestamp()
+                    for claim in reading.claims
+                )
+            elif isinstance(reading, IdleReservation):
                 latest_idle = since
                 for claim in reading.claims:
                     if mac_test.aware_timestamp(claim.record["since"], claim.path, "since").timestamp() < since:

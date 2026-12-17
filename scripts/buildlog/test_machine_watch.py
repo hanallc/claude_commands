@@ -299,18 +299,23 @@ class MachineWatchTests(NotificationGuardedTestCase):
 
     def publish_view(self, waiting: tuple[float, ...], running: tuple[str, ...] = (), *,
                      eligibility: placement.HostEligibility = QUOTA_WAIT, backup_ready: bool = False,
+                     extra_waits: tuple[tuple[float, placement.HostEligibility], ...] = (),
                      fresh_until: float = math.inf, local_only: bool = False) -> None:
         """Register the scaler and publish a queue view with one row for each wait."""
         _ = write_config_fixture(self.root / "config/build_targets.conf",
                                  "targets=claude-aws,mac,mac-linux,natedev\n")
-        candidate = SimpleNamespace(destination=SimpleNamespace(target="claude-aws"), eligibility=eligibility)
         local = SimpleNamespace(destination=SimpleNamespace(target="natedev"),
             eligibility=placement.AllowedHost() if backup_ready else placement.TemporaryExclusion("off"))
-        candidates = (local,) if local_only else (candidate, local)
-        gate_targets = placement.GateTargets(("natedev",), (), caller_supplied=True) if local_only else None
+        gate_targets = placement.GateTargets(("natedev",), ()) if local_only else None
+
+        def waiter(since: float, state: placement.HostEligibility) -> SimpleNamespace:
+            candidate = SimpleNamespace(destination=SimpleNamespace(target="claude-aws"), eligibility=state)
+            candidates = (local,) if local_only else (candidate, local)
+            return SimpleNamespace(since=since, placement_candidates=candidates, gate_targets=gate_targets)
+
         view = SimpleNamespace(
-            waiting=tuple(SimpleNamespace(since=since, placement_candidates=candidates, gate_targets=gate_targets)
-                          for since in waiting),
+            waiting=tuple(waiter(since, eligibility) for since in waiting)
+                    + tuple(waiter(since, state) for since, state in extra_waits),
             running=tuple(SimpleNamespace(assignment_target=target) for target in running))
         published = SimpleNamespace(fresh_until=fresh_until, reading=SimpleNamespace(view=view))
         _ = self.enterContext(mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=published))
@@ -478,6 +483,143 @@ class MachineWatchTests(NotificationGuardedTestCase):
                 self.watch("claude-aws", now + 2)
                 self.assertEqual(self.receivers(), expected_receivers)
 
+    def test_daily_limit_follows_the_accounting_day_across_wait_changes_and_queue_gaps(self) -> None:
+        _ = write_config_fixture(self.root / "config/aws_target.conf", "accounting_zone=UTC\n")
+        limit = placement.TemporaryExclusion("daily_limit")
+        # The oldest blocked step changed in both directions on December 16.
+        for hour, minute, second, waits in (
+            (22, 24, 36, (1797458063, 1797458141, 1797458219, 1797458547)),
+            (22, 27, 42, (1797458141, 1797458219, 1797458547)),
+            (22, 28, 50, (1797458219, 1797458547)),
+            (23, 48, 59, (1797462868,)),
+            (23, 49, 17, (1797459505, 1797462868)),
+            (23, 50, 0, ()),
+            (23, 59, 26, (1797461429,)),
+        ):
+            self.publish_view(waits, eligibility=limit)
+            now = datetime(2026, 12, 16, hour, minute, second, tzinfo=timezone.utc)
+            self.watch("claude-aws", now.timestamp())
+        self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
+        self.assertEqual(self.option("--key"), "machine-watch-claude-aws-daily-limit-2026-12-16")
+        self.watch("claude-aws", datetime(2026, 12, 17, tzinfo=timezone.utc).timestamp())
+        self.assertEqual(self.receivers(), [OUTAGE_ADDRESS, OUTAGE_ADDRESS])
+        self.assertEqual(self.option("--key"), "machine-watch-claude-aws-daily-limit-2026-12-17")
+
+    def test_daily_limit_retries_failed_delivery_and_keeps_retry_limit_separate(self) -> None:
+        self.publish_view((START,), eligibility=placement.TemporaryExclusion("AWS daily limit reached"))
+        self.refused.add(OUTAGE_ADDRESS)
+        self.watch("claude-aws", START)
+        self.refused.clear()
+        self.watch("claude-aws", START + 60)
+        self.assertEqual(self.receivers(), [OUTAGE_ADDRESS, OUTAGE_ADDRESS])
+        self.assertEqual(self.option("--key", 0), self.option("--key", 1))
+        self.publish_view((START,), eligibility=placement.TemporaryExclusion("The box failure retry limit is reached"))
+        self.watch("claude-aws", START + 120)
+        self.assertEqual(len(self.commands), 3)
+        self.assertIn("retry limit", self.texts[-1])
+
+    def test_daily_limit_sender_protects_the_day_after_notice_state_loss(self) -> None:
+        self.publish_view((START,), eligibility=placement.TemporaryExclusion("daily_limit"))
+        self.watch("claude-aws", START)
+        path = self.paths.state / "claude-aws-daily-limit.json"
+        path.unlink()
+        accepted_key = self.option("--key")
+
+        def sender(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            result = self.fake_run(command, **kwargs)
+            if "--once-per-key" in command and self.option("--key") == accepted_key:
+                return subprocess.CompletedProcess(command, 0, "SKIPPED: the earlier copy has durable acceptance\n", "")
+            return result
+
+        with mock.patch.object(subprocess, "run", side_effect=sender):
+            self.watch("claude-aws", START + 60)
+            _ = path.write_text("{")
+            self.watch("claude-aws", START + 120)
+            self.watch("claude-aws", START + 180)
+        self.assertEqual(len(self.commands), 3)
+        for index, command in enumerate(self.commands):
+            self.assertIn("--once-per-key", command)
+            self.assertEqual(self.option("--key", index), self.option("--key", 0))
+
+    def test_disabled_alert_does_not_consume_the_daily_notice(self) -> None:
+        self.publish_view((START,), eligibility=placement.TemporaryExclusion("daily_limit"))
+        for disabled in (machine_watch.MACHINE_DOWN_ALERT, machine_watch.AWS_ALERT):
+            def allowed(number: int, off: int = disabled) -> bool:
+                return number != off
+
+            with mock.patch.object(switch, "allowed", side_effect=allowed):
+                self.watch("claude-aws", START)
+            self.assertFalse((self.paths.state / "claude-aws-daily-limit.json").exists())
+        self.assertEqual(self.commands, [])
+        self.watch("claude-aws", START + 60)
+        self.watch("claude-aws", START + 120)
+        self.assertEqual(self.receivers(), [OUTAGE_ADDRESS])
+
+    def test_simultaneous_limits_send_two_separate_notices(self) -> None:
+        retry = placement.TemporaryExclusion("The box failure retry limit is reached")
+        self.publish_view((START,), eligibility=placement.TemporaryExclusion("daily_limit"),
+                          extra_waits=((START + 30, retry),))
+        self.watch("claude-aws", START + 60)
+        self.watch("claude-aws", START + 120)
+        self.publish_view((START + 30,), eligibility=retry)
+        self.watch("claude-aws", START + 180)
+        self.assertEqual(self.receivers(), [OUTAGE_ADDRESS, OUTAGE_ADDRESS])
+        self.assertIn("daily spending limit", self.texts[0])
+        self.assertNotIn("retry limit", self.texts[0])
+        self.assertIn("retry limit", self.texts[1])
+        self.assertNotIn("daily spending limit", self.texts[1])
+
+    def test_daily_and_retry_limits_each_send_once_in_either_order(self) -> None:
+        daily = placement.TemporaryExclusion("daily_limit")
+        retry = placement.TemporaryExclusion("The box failure retry limit is reached")
+        for first in (daily, retry):
+            with self.subTest(first=first):
+                self.commands.clear()
+                self.texts.clear()
+                for name in ("claude-aws.json", "claude-aws-daily-limit.json"):
+                    (self.paths.state / name).unlink(missing_ok=True)
+                self.publish_view((START,), eligibility=first)
+                self.watch("claude-aws", START)
+                second = retry if first is daily else daily
+                self.publish_view((START,), eligibility=first, extra_waits=((START + 30, second),))
+                self.watch("claude-aws", START + 60)
+                self.watch("claude-aws", START + 120)
+                retry_start = START + 30 if first is daily else START
+                self.publish_view((retry_start,), eligibility=retry)
+                self.watch("claude-aws", START + 180)
+                self.assertEqual(self.receivers(), [OUTAGE_ADDRESS, OUTAGE_ADDRESS])
+                d, r = (0, 1) if first is daily else (1, 0)
+                self.assertIn("daily spending limit", self.texts[d])
+                self.assertNotIn("retry limit", self.texts[d])
+                self.assertIn("--once-per-key", self.commands[d])
+                self.assertIn("retry limit", self.texts[r])
+                self.assertNotIn("daily spending limit", self.texts[r])
+                self.assertNotIn("--once-per-key", self.commands[r])
+                self.assertEqual(self.option("--key", r), f"machine-watch-claude-aws-{int(retry_start)}")
+
+    def test_lost_daily_state_does_not_hide_a_new_retry_limit(self) -> None:
+        daily = placement.TemporaryExclusion("daily_limit")
+        retry = placement.TemporaryExclusion("The box failure retry limit is reached")
+        self.publish_view((START,), eligibility=daily)
+        self.watch("claude-aws", START)
+        (self.paths.state / "claude-aws-daily-limit.json").unlink()
+        self.publish_view((START,), eligibility=daily, extra_waits=((START + 30, retry),))
+
+        def sender(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            result = self.fake_run(command, **kwargs)
+            if self.option("--key") == self.option("--key", 0):
+                return subprocess.CompletedProcess(command, 0, "SKIPPED: the earlier copy has durable acceptance\n", "")
+            return result
+
+        with mock.patch.object(subprocess, "run", side_effect=sender):
+            self.watch("claude-aws", START + 60)
+            self.watch("claude-aws", START + 120)
+        self.assertEqual(len(self.commands), 3)
+        self.assertEqual(self.option("--key", 0), self.option("--key", 1))
+        self.assertNotIn("retry limit", self.texts[1])
+        self.assertEqual(self.option("--key", 2), f"machine-watch-claude-aws-{int(START + 30)}")
+        self.assertIn("retry limit", self.texts[2])
+
     def test_another_launch_keeps_the_daily_limit_notice_key(self) -> None:
         self.publish_view((START,), eligibility=placement.TemporaryExclusion("daily_limit"))
         self.watch("claude-aws", START)
@@ -492,7 +634,7 @@ class MachineWatchTests(NotificationGuardedTestCase):
         limit = placement.TemporaryExclusion("daily_limit")
         self.publish_view((START,), eligibility=limit, fresh_until=START + 1)
         self.watch("claude-aws", START)
-        notice = self.paths.state / "claude-aws.json"
+        notice = self.paths.state / "claude-aws-daily-limit.json"
         saved = notice.read_bytes()
         self.watch("claude-aws", START + 2)
         self.assertEqual(notice.read_bytes() if notice.exists() else b"", saved)

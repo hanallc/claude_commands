@@ -31,7 +31,7 @@ from scripts.agents.restart import (
     claude_account_model, claude_pane_profile, process_account_home,
     verify_live_pane_profile as verify_live_pane_profile,
 )
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.lib import codex_models_cache, conf, main_publish, models_registry, operation_deadline, registry_rows, session_footer
 from scripts.lib.transcripts import open_transcript
 from scripts.message import codex_daemon
@@ -105,27 +105,6 @@ def _change(section: str, key: str, value: str) -> registry_rows.RowChange:
     return registry_rows.RowChange(section, key, f"{key}={value}")
 
 
-def default_changes(role: Role, word: str, target: models_registry.LaunchSettings) -> list[registry_rows.RowChange]:
-    pair = f"{word}:{target.effort}"
-    profile = f"{target.kind}:{pair}"
-    if role.kind == "producer":
-        return [_change(*models_registry.PRODUCER_PROFILE_ROW, profile)]
-    if role.kind in ("unit", "showrunner"):
-        key = "director" if role.kind == "unit" else "showrunner"
-        return [_change(f"production.{target.kind}", key, pair)]
-    changes: list[registry_rows.RowChange] = []
-    for task in role.worker_roles or staff.WORKER_ROLES:
-        if task in DESIGN_TASKS:
-            if target.kind == "codex":
-                changes.append(_change("design_roles.codex", DESIGN_TASKS[task], pair))
-            elif role.worker_roles:
-                raise ValueError(f"{task} sessions start on Codex. Choose a Codex model.")
-        else:
-            changes.append(_change(f"direct.{target.kind}", task, pair))
-            changes.append(_change("assignments", f"direct.{task}", target.kind))
-    return changes
-
-
 class CodexRolloutResult(StrEnum):
     MATCH = "match"
     PENDING = "pending"
@@ -154,7 +133,7 @@ class CodexTranscriptCursor:
 
     @classmethod
     def before_send(cls, client: herdr.Herdr, pane: str, identity: str) -> CodexTranscriptCursor:
-        process = client.native_pane_process(pane, "codex", operation_deadline.remaining(herdr.PROGRAM_TIMEOUT_SECONDS))
+        process = client.native_pane_process(pane, "codex", operation_deadline.remaining(pane_reader.PROGRAM_TIMEOUT_SECONDS))
         if process.current_identity != identity:
             raise HerdrFailure(f"{pane}: the conversation changed", "wrong_target")
         home = process_account_home(process.environment, "CODEX_HOME", "codex")
@@ -418,7 +397,7 @@ def _claude_selection(pane: unit_lookup.LabeledSession, owner: unit_lookup.LiveC
                       target: models_registry.LaunchSettings) -> models_registry.LaunchSettings:
     try:
         process = herdr.Herdr(pane.place.session).native_pane_process(
-            pane.place.pane, "claude", operation_deadline.remaining(herdr.PROGRAM_TIMEOUT_SECONDS))
+            pane.place.pane, "claude", operation_deadline.remaining(pane_reader.PROGRAM_TIMEOUT_SECONDS))
         if process.current_identity != owner.session_id:
             raise ValueError("the process changed conversations")
         if isinstance(pane.generation, session_staff.ProvedProcessGeneration) and (
@@ -580,7 +559,7 @@ def _save(configuration: models_registry.RegistryEditBase, changes: tuple[regist
           description: str, *, report_receipt: bool = True) -> bool:
     """Save the role default with ordinary publication."""
     before = configuration.text
-    after = registry_rows.replay_role_edits(before, changes)
+    after = registry_rows.replay(before, list(changes), False)
     if registry_rows.values(before) == registry_rows.values(after):
         return True
     label = "role default"
@@ -608,14 +587,8 @@ def _default_edit(role: Role, model: str, target: models_registry.LaunchSettings
                   configuration: models_registry.RegistryEditBase,
                   ) -> tuple[tuple[models_registry.RoleDefaultOwner, ...], tuple[registry_rows.RowChange, ...]]:
     names: tuple[str, ...] = (role.kind,)
-    role_first = models_registry.roles_configured(configuration)
-    if role_first and role.kind in ("unit", "showrunner") and target.kind == "codex":
-        if registry_rows.approved_role_form(configuration.text):
-            allowed = role.kind == "showrunner"
-        else:
-            allowed = any(row.section == "production.claude" for row in configuration.rows)
-        if not allowed:
-            raise ValueError("units and showrunners start only on Claude until the pilot ends")
+    if role.kind == "unit" and target.kind == "codex":
+        raise ValueError("units and showrunners start only on Claude until the pilot ends")
     if role.kind == "worker":
         passes = ORDINARY_WORKER_ROLES if target.kind == "claude" else staff.WORKER_ROLES
         names = role.worker_roles or passes
@@ -625,18 +598,15 @@ def _default_edit(role: Role, model: str, target: models_registry.LaunchSettings
         owner = models_registry.resolve_profile_owner(name, "", record)
         assert isinstance(owner, models_registry.RoleDefaultOwner)
         owners.append(owner)
-    changes = (
-        [_change("roles", owner.key, f"{target.kind}:{model}:{target.effort}") for owner in owners]
-        if role_first else default_changes(role, model, target)
-    )
+    changes = [_change("roles", owner.key, f"{target.kind}:{model}:{target.effort}") for owner in owners]
     return tuple(owners), tuple(models_registry.role_profile_changes(configuration.text, changes))
 
 
 def _apply_default(role_name: str, role: Role, model: str, target: models_registry.LaunchSettings,
                    configuration: models_registry.RegistryEditBase, record: staff.StaffSnapshot, *,
                    revalidate: bool = False) -> int:
-    rows = [row for row in role_rows(record, role) if not _active_document_job(row)]
-    if models_registry.roles_configured(configuration) and role.kind == "worker" and target.kind == "claude":
+    rows = [row for row in role_rows(record, role) if not row.is_document_worker]
+    if role.kind == "worker" and target.kind == "claude":
         names = role.worker_roles or ORDINARY_WORKER_ROLES
         rows = [row for row in rows if isinstance(row.role, staff.KnownWorkerRole) and row.role.value in names]
     if role.kind in ("producer", "unit", "showrunner", "worker") and any(
@@ -798,11 +768,7 @@ def _removal_target(request: ModelRequest, owner: models_registry.ProfileOwner,
     binding = _removal_binding(request, owner, configuration, key)
     if not preview_id.startswith(binding) or not re.fullmatch("[a-f0-9]{64}", preview_id.removeprefix(binding)):
         raise ValueError("the preview is stale or belongs to a different request")
-    if registry_rows.approved_role_form(configuration.text):
-        key = registry_rows.parse_role_address(key).encoded()
-    elif not models_registry.roles_configured(configuration) and not key.endswith(".model"):
-        key += ".model"
-    return models_registry.RemoveProfileOverride(key)
+    return models_registry.RemoveProfileOverride(registry_rows.parse_role_address(key).encoded())
 
 
 def _publish_named_edit(edit: models_registry.ConditionalProfileEdit, profile_role: str, *,
@@ -900,28 +866,22 @@ def _member_preview(row: staff.StaffRow, actual: models_registry.LaunchSettings,
                                revision=preview["revision"], operation_id="", status="preview")
 
 
-def _preview_key(key: str, role_first: bool, approved: bool = False) -> str:
-    if role_first and not approved:
-        return key
+def _preview_key(key: str) -> str:
     try:
         role_key = registry_rows.parse_role_key(key)
     except ValueError:
         return key
-    if approved:
-        return registry_rows.role_write_address(role_key, role_first=True, approved=True)[1]
-    return key.removesuffix(".model") if role_key.setting == "model" else key
-
-
-def _active_document_job(row: staff.StaffRow) -> bool:
-    return is_test_kind(row.kind) and isinstance(row.job_binding, staff.DocumentJobBinding)
+    return registry_rows.role_write_address(role_key)[1]
 
 
 def _require_continuing_profile_member(record: staff.StaffSnapshot, member: str, role: Role) -> None:
     if member and role.kind == "worker":
         selected = record.resolve_member_reference(member)
-        if isinstance(selected, staff.StaffRow) and _active_document_job(selected):
+        if isinstance(selected, staff.StaffRow) and selected.is_document_worker:
+            assert isinstance(selected.job_binding, staff.DocumentJobBinding)
             raise ValueError(f"{selected.name}: the active document job keeps its saved profile\n" +
-                             "The job receipt records the model, effort, and account for this launch.")
+                             "The job receipt records the model, effort, and account for this launch. " +
+                             f"Run `/set_model astra-{selected.job_binding.role} MODEL EFFORT` for future role assignments.")
 
 
 def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarget, request_id: str,
@@ -938,8 +898,6 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
         raise ValueError("Use the configured pilot registry to change a role default.")
     saved_members = (frozenset(item["owner"] for item in saved_preview.get("members", ()))
                      if pilot_role and saved_preview is not None else None)
-    role_first = models_registry.roles_configured(configuration)
-    approved = registry_rows.approved_role_form(configuration.text)
     scope = ad_hoc_role or next(iter(role.worker_roles), role.kind)
     profile_role = "impl" if scope == "worker" and not member else scope
     group_scope = not member and not ad_hoc_role and (
@@ -970,9 +928,9 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
                 models_registry.role_profile(target.kind, model, effort))
             target = edit.result.settings
     profile_key = edit.key if edit is not None else owner.key
-    source_key = edit.result.key if edit is not None else actual.key if ad_hoc_role and not role_first else profile_key
-    key = edit.rows.changes[-1].key if edit is not None else _preview_key(profile_key, role_first, approved)
-    source = key if source_key == profile_key else _preview_key(source_key, role_first, approved)
+    source_key = edit.result.key if edit is not None else profile_key
+    key = edit.rows.changes[-1].key if edit is not None else _preview_key(profile_key)
+    source = key if source_key == profile_key else _preview_key(source_key)
     native_family = (enrolled.ownership.family if enrolled is not None and
                      isinstance(enrolled.ownership, staff.RecordedOwnership) else actual.settings.kind)
     actual_account = _profile_member_account(enrolled, native_family) if enrolled is not None else ""
@@ -1007,8 +965,8 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
             result = _member_preview(row, current.settings, member_edit.result.settings, member_preview)
             members.append(PreparedProfileMember(row, member_edit, member_role, result))
         if members:
-            binding = [(item.result, _preview_key(item.edit.key, role_first, approved),
-                        item.edit.owner._replace(key=_preview_key(item.edit.owner.key, role_first, approved)))
+            binding = [(item.result, _preview_key(item.edit.key),
+                        item.edit.owner._replace(key=_preview_key(item.edit.owner.key)))
                        for item in members]
             preview["preview_id"] = sha256(json.dumps((preview["preview_id"], binding), sort_keys=True).encode()).hexdigest()
         else:
@@ -1174,7 +1132,7 @@ def _account_move_pending(row: staff.StaffRow, operation: str) -> bool:
 
 
 def _account_process_home(client: herdr.Herdr, pane: str, identity: str, family: staff.NativeFamily) -> Path:
-    native = client.native_pane_process(pane, family, herdr.PROGRAM_TIMEOUT_SECONDS)
+    native = client.native_pane_process(pane, family, pane_reader.PROGRAM_TIMEOUT_SECONDS)
     if native.current_identity != identity:
         raise ValueError("the destination native owner is unproved")
     variable = "CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"
@@ -1321,12 +1279,6 @@ def _apply_prepared_profile(scope: ProfileMoveScope, desired: ProfileMoveTarget,
         return _apply_named_edit(edit, prepared.profile_role, preview, prepared.record, report=report)
     if prepared.ad_hoc_role:
         owners, changes = _default_edit(role, desired.model, target, configuration)
-        if not models_registry.roles_configured(configuration):
-            if not _save(configuration, changes, f"Set {scope.role} to {desired.model} {target.effort}", report_receipt=False):
-                return 1
-            if report:
-                print(json.dumps(preview, sort_keys=True))
-            return 0
         group_edit = models_registry.prepare_group_profile_edit(owners, configuration, changes, role=prepared.profile_role)
         saved = models_registry.apply_group_profile_edit(group_edit)
         if report:
@@ -1515,7 +1467,7 @@ def _profile_row_rollback(edit: models_registry.ConditionalProfileEdit, original
                           resumed: bool) -> ProfileRowRollback:
     snapshot = edit.rows.snapshot
     before = snapshot.text
-    after = registry_rows.replay_role_edits(before, edit.rows.changes)
+    after = registry_rows.replay(before, list(edit.rows.changes), False)
     change = edit.rows.changes[-1]
     address = (change.section, change.key)
     previous = registry_rows.rows(before).get(address)
@@ -1527,7 +1479,7 @@ def _profile_row_rollback(edit: models_registry.ConditionalProfileEdit, original
     published = registry_rows.rows(after).get(address)
     published_line = published.line if published is not None else ""
     if resumed and previous_line == published_line and snapshot.revision != original["revision"]:
-        inherited_text = registry_rows.replay_role_edits(before, [registry_rows.RowChange(*address, "")])
+        inherited_text = registry_rows.replay(before, [registry_rows.RowChange(*address, "")], False)
         inherited_snapshot = snapshot._replace(text=inherited_text, rows=registry_rows.configuration_rows(inherited_text))
         inherited = models_registry.resolve_owned_profile(edit.owner, inherited_snapshot)
         source = original["actual_profile"]
@@ -1659,8 +1611,7 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
         result["status"] = "scheduled"
         return result
     if before.kind != settings.kind:
-        configuration = (models_registry.proposed_profile_configuration(member.edit.rows)
-                         if registry_rows.approved_role_form(prepared.configuration.text) else None)
+        configuration = models_registry.proposed_profile_configuration(member.edit.rows)
         switch = (partial(stop_resume.stop_profile_switch, previous_operation=operation.previous, preflight_checked=True)
                   if retain_claim else partial(stop_resume.switch_profile, legacy_group=legacy_group))
         publication = submission if target.model and not retain_claim and len(prepared.members) == 1 else None
@@ -1917,8 +1868,7 @@ def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, tar
             if isinstance(member.row.paused, staff.Paused):
                 continue
             if expected["actual_profile"]["family"] != family:
-                configuration = (models_registry.proposed_profile_configuration(member.edit.rows)
-                                 if registry_rows.approved_role_form(prepared.configuration.text) else None)
+                configuration = models_registry.proposed_profile_configuration(member.edit.rows)
                 _ = restart.prepare_profile_switch(member.row, prepared.record, member.edit.result.settings,
                                                    expected["account"], preview_id, configuration=configuration)
             elif target.account:

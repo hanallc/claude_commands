@@ -25,6 +25,7 @@ from functools import cache
 from pathlib import Path
 from typing import NotRequired, Protocol, TypedDict, cast
 
+from scripts.production import list_destination
 from scripts.agents.remote import local_machine, this_machine
 from scripts.lib import atomic_file, conf
 from scripts.lib.file_lock import LockResult, exclusive
@@ -63,8 +64,6 @@ BROWSER_DRAFT_ID = re.compile(r"r6-[0-9a-f]{32}")
 LEGACY_DRAFT_BINDING = re.compile(r"(r2-[0-9a-f]{32})-.+")
 BROWSER_DRAFT_BINDING = re.compile(r"(r6-[0-9a-f]{32})-.+")
 PAGE_SCREENSHOT = ImageReference("000000000000", "image.png")
-REVIEW_SAVE_BUG_TITLE = "Review save failed"
-REVIEW_LOAD_BUG_TITLE = "Review could not load a file"
 
 
 def is_draft_id(value: object) -> bool:
@@ -84,66 +83,6 @@ def submission_title(words: str, *, word_cut: bool = False) -> str:
     cut = line[:119] if line[119].isspace() else line[:119].rpartition(" ")[0] or line[:119]
     # A cut with only punctuation keeps the characters.
     return (cut.rstrip(" ,;:-") or line[:119].rstrip()) + "…"
-
-
-@dataclass(frozen=True)
-class ReviewSaveFailure:
-    page: str
-    card: str
-    reason: str
-    words: str
-    attempt: str
-    title: str = REVIEW_SAVE_BUG_TITLE
-
-    @property
-    def cause(self) -> str:
-        reason = json.dumps(self.reason, ensure_ascii=False)
-        return f"{self.title}\n\nPage: {self.page}\nRefusal: {reason}\n"
-
-    def record_words(self) -> str:
-        return f"{self.cause}Card: {self.card}\n\nYour words\n\n{self.words}"
-
-    def repeat_line(self) -> str:
-        card, words = (json.dumps(value, ensure_ascii=False) for value in (self.card, self.words))
-        return f"Save {self.attempt}: Card {card}. Your words {words}."
-
-
-@dataclass(frozen=True)
-class _AutomaticSaveBugRequest(NewItemRequest):
-    """Keep the exact words of a failed Review save in a Bug."""
-
-
-def file_review_save_bug(failure: ReviewSaveFailure, owner: staff.StaffId,
-                         members: staff.StaffSnapshot) -> investigation.Investigation:
-    """File or recover the native Bug under the owner lock."""
-    request_id = f"r1-{failure.attempt}-bug-{owner}"
-    cause = failure.cause
-    attempt_log = f"Save {failure.attempt}: "
-    matching: list[investigation.Investigation] = []
-    with investigation.recipient_locks(owner):
-        for path in investigation.review_record_paths(owner, strict=True):
-            header = record_store.read_header(path, keys=frozenset(('kind', 'title')), strict=True)
-            if header.get('kind') != ['bug'] or header.get('title') != [failure.title]:
-                continue
-            record = investigation.read_review_record(path)
-            if (not isinstance(record.submission, ReviewSubmission)
-                    or not record.question.startswith(f"{failure.title}\n\nPage: ")):
-                continue
-            if record.submission.request_id == request_id or any(
-                    event.words.startswith(attempt_log) for event in record.log):
-                return record
-            if record.state == investigation.InvestigationState.OPEN and record.question.startswith(cause):
-                matching.append(record)
-        if matching:
-            record = matching[0]
-            investigation.record_review_log(owner, record.id, failure.repeat_line())
-            return record
-        request = _AutomaticSaveBugRequest(request_id, SubmissionKind.BUG, owner, failure.record_words(),
-                                           NoEvidence(), page="review",
-                                           page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        record = submit(request, members=members).record
-        assert isinstance(record, investigation.Investigation)
-        return record
 
 
 @dataclass(frozen=True)
@@ -459,7 +398,10 @@ def _identify_image(extension: str, path: Path) -> subprocess.CompletedProcess[b
          "-limit", "list-length", "32", "-limit", "memory", cache_bytes,
          "-limit", "map", cache_bytes, "-limit", "disk", "0",
          "-format", "%m\n", f"{extension}:{path}"],
-        capture_output=True, timeout=4, check=False)
+        # The resource limits bound the work, and the time limit only ends a stuck check.
+        # Under load ImageMagick can take seconds to start, so the check gets the page request time.
+        capture_output=True, timeout=conf.read_or_repository("review_links").whole("page_request_timeout_seconds"),
+        check=False)
 
 
 def _validate_image(upload: _ImageUpload) -> None:
@@ -1312,6 +1254,11 @@ def locate_native_submission(address: SubmissionAddress, hint: RequestFile,
     """Find the request by its native identity, using the receipt as a hint."""
     paths = _hint_paths(address, hint)
     owner = hint.owner if paths and isinstance(hint, NativeSubmissionDestination) else address.recipient_id
+    if (paths and isinstance(hint, NativeSubmissionDestination) and address.kind == SubmissionKind.QUESTION
+            and hint.path.parent.name == "unallocated-list" and not hint.path.exists()):
+        current = update_registration.numbered_question(owner, hint.id, request_id=address.request_id)
+        if current is not None:
+            paths = (current.path, *paths)
     unreadable: OSError | None = None
     for path in paths:
         try:
@@ -1555,7 +1502,11 @@ class NoListFiling:
 
 def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUnavailable | NoListFiling:
     """Read the saved List filing route or the assignee that still needs a route."""
-    folder = _request_folder(saved.request_id)
+    return request_filing_route(saved.request_id)
+
+
+def request_filing_route(request_id: str) -> ListFilingRoute | ListFilingUnavailable | NoListFiling:
+    folder = _request_folder(request_id)
     try:
         routing = (folder / "list-filing.json").read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -1564,7 +1515,7 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
         return NoListFiling()
     fields = cast(object, json.loads(routing))
     if not isinstance(fields, dict):
-        raise OSError(f"Invalid List route for request {saved.request_id}.")
+        raise OSError(f"Invalid List route for request {request_id}.")
     values = cast(dict[str, object], fields)
     if isinstance(values.get("skipped"), str):
         return NoListFiling()
@@ -1577,7 +1528,7 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
             unit, source = values.get("unit"), values.get("source")
             if not (isinstance(owner, str) and isinstance(producer, str)
                     and isinstance(unit, str) and isinstance(source, str)):
-                raise OSError(f"Invalid List route for request {saved.request_id}.")
+                raise OSError(f"Invalid List route for request {request_id}.")
             return ListFilingUnavailable(reason, PendingProducerFiling(
                 staff.StaffId(owner), staff.StaffId(producer), unit, source, author))
         assignee = (list_command_assignee(values["assignee"]) if "assignee" in values
@@ -1587,7 +1538,7 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
     unit, source = values.get("unit"), values.get("source")
     if not (isinstance(keeper, str) and isinstance(owner, str) and isinstance(producer, str)
             and isinstance(unit, str) and isinstance(source, str)):
-        raise OSError(f"Invalid List route for request {saved.request_id}.")
+        raise OSError(f"Invalid List route for request {request_id}.")
     route = ListFilingRoute(keeper=staff.StaffId(keeper), owner=staff.StaffId(owner), producer=staff.StaffId(producer),
                            unit=unit, source=source)
     if isinstance(author, str):
@@ -1595,7 +1546,7 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
     if "unit_id" in values:
         unit_id = values["unit_id"]
         if not isinstance(unit_id, str) or not unit_id:
-            raise OSError(f"Invalid List unit ID for request {saved.request_id}.")
+            raise OSError(f"Invalid List unit ID for request {request_id}.")
         route["unit_id"] = staff.StaffId(unit_id)
     return route
 
@@ -2811,8 +2762,7 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
         elif command.words is new_item_dialog.FilingWords.FILER:
             raise SubmissionConflict("The command filer has no current owner proof.")
         nate_requested = command.words is new_item_dialog.FilingWords.NATE
-    words = (request.words if isinstance(request, _AutomaticSaveBugRequest)
-             else new_item_dialog.request_words(request, limits.words_chars, nate_requested=nate_requested))
+    words = new_item_dialog.request_words(request, limits.words_chars, nate_requested=nate_requested)
     evidence = read_evidence(new_item_dialog.evidence_fields(request.evidence), limits.page_data)
     uploads = _decode_images(request.images, limits)
     if list_draft:
@@ -3045,7 +2995,7 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
             saved, = destinations
             return _complete_receipt(folder, saved, saved, record, first_send=browser_draft or (
                 (legacy_draft or not request_exists) and isinstance(hint, NoRequestFile)))
-    except (investigation.InvestigationError, proposal_issue.Refusal, update_registration.RegistrationFailure,
+    except (list_destination.InvestigationError, proposal_issue.Refusal, update_registration.RegistrationFailure,
             update_registration.InputError, record_store.RecordAllocationRefused, Refusal,
             _UnreadableOwnerDocument) as error:
         raise SubmissionError(str(error)) from error
@@ -3219,6 +3169,7 @@ def attach_submission_screenshot(scoped: ScopedSubmissionKey, image: bytes | new
         match located.record:
             case update_registration.QuestionRecord():
                 with update_registration.wrap_question_locks(owner):
+                    # TEMPORARY: removed in List 2973 phase 4
                     question = update_registration.read_review_question(path, owner)
                     origin = native_origin(question)
                     if (question.owner != owner or question.item.get("review_id") != identity
@@ -3229,6 +3180,7 @@ def attach_submission_screenshot(scoped: ScopedSubmissionKey, image: bytes | new
                         return (ScreenshotAttachment.ALREADY_ATTACHED if PAGE_SCREENSHOT in origin.images
                                 else ScreenshotAttachment.UNAVAILABLE)
                     question.item["review_submission"] = new_item_dialog.stored_submission(details)
+                    # TEMPORARY: removed in List 2973 phase 2
                     update_registration.write_question_record(question)
             case investigation.Investigation(submission=origin) if isinstance(origin, ReviewSubmission):
                 details = _with_screenshot(origin, owner, image)
@@ -3342,7 +3294,7 @@ def answer(key: str, words: str, reply_token: str, *, members: staff.StaffSnapsh
             if (current.destination.path, current.destination.owner) != (path, owner):
                 raise SubmissionError("The selected item changed.")
             changed = save()
-    except (investigation.InvestigationError, proposal_issue.Refusal, update_registration.RegistrationFailure) as error:
+    except (list_destination.InvestigationError, proposal_issue.Refusal, update_registration.RegistrationFailure) as error:
         raise SubmissionError(str(error)) from error
     record = members if members is not None else staff.snapshot()
     file_exchange = cast(Callable[[ScopedSubmissionKey, staff.StaffSnapshot], None],

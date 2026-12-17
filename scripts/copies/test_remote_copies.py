@@ -25,6 +25,7 @@ from typing import cast, final, override
 import unittest
 from unittest import mock
 
+from scripts.copies import remote_copy_records
 from scripts.buildlog.store import host_name
 from scripts.copies import copies
 from scripts.lib.build_copies_test_support import private_copy_config
@@ -71,8 +72,8 @@ class RemoteCopiesTests(unittest.TestCase):
         self.mirror = self.root / "mirrors/repository"
         _ = activate_fixture_receive(self.root)
 
-    def remote(self, owner: str = "alpha", path: str = "mirror/repository") -> copies.RemoteMirror:
-        return copies.RemoteMirror(owner, copies.SelectedRepository(self.source.name), "host", path, "holder-session")
+    def remote(self, owner: str = "alpha", path: str = "mirror/repository") -> remote_copy_records.RemoteMirror:
+        return remote_copy_records.RemoteMirror(owner, copies.SelectedRepository(self.source.name), "host", path, "holder-session")
 
     def list_rows(self) -> list[dict[str, str]]:
         output = io.StringIO()
@@ -92,8 +93,8 @@ class RemoteCopiesTests(unittest.TestCase):
         holder = fixture_worker("live-holder", owner.id)
         return owner, holder
 
-    def write_fixed_folder_record(self, folder: copies.RemoteMirror) -> Path:
-        record = copies.remote_record_path(folder)
+    def write_fixed_folder_record(self, folder: remote_copy_records.RemoteMirror) -> Path:
+        record = remote_copy_records.remote_record_path(folder)
         record.parent.mkdir(parents=True, exist_ok=True)
         fields = {"kind": "remote-fixed-folder", "owner": folder.owner, "repo": folder.repository.name,
                   "host": folder.host, "path": folder.path, "session": folder.session}
@@ -110,7 +111,7 @@ class RemoteCopiesTests(unittest.TestCase):
         mirror = self.remote()
         copies.record_remote_holder(mirror)
 
-        def remove_mirror(selected: copies.RemoteMirror) -> None:
+        def remove_mirror(selected: remote_copy_records.RemoteMirror) -> None:
             copies.unregister_remote(selected.host, selected.path)
 
         with mock.patch.object(copies, "remove_remote_mirror", side_effect=remove_mirror) as remove:
@@ -163,9 +164,9 @@ class RemoteCopiesTests(unittest.TestCase):
         self.mirror.mkdir(parents=True)
         with copies.remote_lease(mirror):
             copies.record_remote_holder(mirror)
-            key = file_lock.device_key(copies.remote_lease_path(mirror))
+            key = file_lock.device_key(remote_copy_records.remote_lease_path(mirror))
             identity = floor_claims.MirrorIdentity(mirror.host, mirror.path)
-            record = copies.remote_record_path(mirror)
+            record = remote_copy_records.remote_record_path(mirror)
             fields = cast(dict[str, object], json.loads(record.read_text()))
             start = fields["holder_start"]
             assert isinstance(start, str)
@@ -187,7 +188,7 @@ class RemoteCopiesTests(unittest.TestCase):
                       mock.patch.object(file_lock, "held_flock_pids", return_value={key: pid}),
                       mock.patch.object(process_start, "process_start", return_value=live_start)):
                     _ = record.write_text(json.dumps(saved))
-                    claims = floor_claims.ClaimSnapshot(frozenset(), copies.held_remote_mirrors())
+                    claims = floor_claims.ClaimSnapshot(frozenset(), remote_copy_records.held_remote_mirrors())
                     self.assertEqual(claims.matching_claim(str(self.mirror), self.root), expected)
                     self.assertTrue(claims.holds(str(self.mirror), self.root))
 
@@ -633,7 +634,7 @@ class RemoteCopiesTests(unittest.TestCase):
         mirror = self.remote()
         copies.record_remote_holder(mirror)
         copies.defer_remote_removal(mirror)
-        record = copies.remote_record_path(mirror)
+        record = remote_copy_records.remote_record_path(mirror)
         before = record.read_bytes()
         diagnostic = io.StringIO()
         with (mock.patch.object(subprocess, "run",
@@ -664,13 +665,13 @@ class RemoteCopiesTests(unittest.TestCase):
         row = {"kind": "remote-mirror", "owner": "alpha", "repo": "repository",
                "host": "host", "path": "mirror/repository", "session": "holder-session", "task": 1}
         with self.assertRaisesRegex(ValueError, "invalid remote mirror task"):
-            _ = copies.decode_remote_mirror(json.dumps(row))
+            _ = remote_copy_records.decode_remote_mirror(json.dumps(row))
 
     def test_list_reports_remote_only_held_idle_and_missing_lease_records(self) -> None:
         owner, holder = self.list_members()
         for lease in ("held", "idle", "missing"):
             with self.subTest(lease=lease), ExitStack() as contexts:
-                mirror = copies.RemoteMirror(str(owner.id), copies.SelectedRepository(self.source.name),
+                mirror = remote_copy_records.RemoteMirror(str(owner.id), copies.SelectedRepository(self.source.name),
                                              "remote-host", "mirror/" + lease, holder.current_session)
                 if lease == "held":
                     _ = contexts.enter_context(copies.remote_lease(mirror))
@@ -678,7 +679,7 @@ class RemoteCopiesTests(unittest.TestCase):
                     with copies.remote_lease(mirror):
                         pass
                     if lease == "missing":
-                        copies.remote_lease_path(mirror).unlink()
+                        remote_copy_records.remote_lease_path(mirror).unlink()
                 copies.register_remote(mirror)
                 row = next(row for row in self.list_rows() if row["path"] == mirror.path)
                 self.assertEqual((row["owner"], row["repository"], row["host"]),
@@ -691,18 +692,18 @@ class RemoteCopiesTests(unittest.TestCase):
                 self.assertNotIn(holder.current_session, "\t".join(row.values()))
         checkout = self.root / "scratch/local/checkout"
         checkout.mkdir(parents=True)
-        local = copies.RemoteMirror(str(owner.id), copies.SelectedRepository(self.source.name),
+        local = remote_copy_records.RemoteMirror(str(owner.id), copies.SelectedRepository(self.source.name),
                                     "localhost", str(checkout), holder.current_session)
         copies.register_remote(local)
         row = next(row for row in self.list_rows() if row["path"] == str(checkout))
         self.assertEqual(row["host"], host_name())
-        self.assertEqual(copies.read_remote_mirror(copies.remote_record_path(local)).host, "localhost")
+        self.assertEqual(remote_copy_records.read_remote_mirror(remote_copy_records.remote_record_path(local)).host, "localhost")
         shutil.rmtree(checkout.parent)
         with copies.local_mirror_lease(checkout, "missing", create=False):
             self.assertFalse(checkout.parent.exists())
         with copies.mirror_sweep_leases(self.root / "mirrors"):
             self.assertFalse(checkout.parent.exists())
-        self.assertFalse(copies.remote_record_path(local).exists())
+        self.assertFalse(remote_copy_records.remote_record_path(local).exists())
         self.assertFalse(any(row["path"] == str(checkout) for row in self.list_rows()))
 
     def test_list_requires_matching_pid_before_naming_the_recorded_holder(self) -> None:
@@ -711,11 +712,11 @@ class RemoteCopiesTests(unittest.TestCase):
                                   ("missing-start", "not recorded"), ("missing-holder", "unavailable")):
             with self.subTest(evidence=evidence):
                 stored_session = "pid-2147483000" if evidence == "missing-holder" else holder.current_session
-                mirror = copies.RemoteMirror(str(owner.id), copies.SelectedRepository(self.source.name),
+                mirror = remote_copy_records.RemoteMirror(str(owner.id), copies.SelectedRepository(self.source.name),
                                              "remote-host", "mirror/" + evidence, stored_session)
                 with copies.remote_lease(mirror):
                     copies.register_remote(mirror)
-                    record_path = copies.remote_record_path(mirror)
+                    record_path = remote_copy_records.remote_record_path(mirror)
                     record = cast(dict[str, object], json.loads(record_path.read_text()))
                     if evidence == "different-pid":
                         record["holder_pid"] = os.getpid() + 1
@@ -739,13 +740,13 @@ class RemoteCopiesTests(unittest.TestCase):
             ("staff-read-error", "unavailable", "unavailable"),
         ):
             with self.subTest(owner=identity), ExitStack() as contexts:
-                mirror = copies.RemoteMirror(str(owner.id) if identity == "staff-read-error" else identity,
+                mirror = remote_copy_records.RemoteMirror(str(owner.id) if identity == "staff-read-error" else identity,
                     copies.SelectedRepository(self.source.name), "remote-host", "mirror/" + identity,
                     holder.current_session)
                 _ = contexts.enter_context(copies.remote_lease(mirror))
                 if identity == missing_owner:
                     copies.register_remote(replace(mirror, owner=owner.id))
-                    path = copies.remote_record_path(mirror)
+                    path = remote_copy_records.remote_record_path(mirror)
                     record = cast(dict[str, object], json.loads(path.read_text()))
                     record["owner"] = missing_owner
                     write_text_atomic(path, json.dumps(record))
@@ -755,26 +756,26 @@ class RemoteCopiesTests(unittest.TestCase):
                     _ = staff.rename(owner.id, "renamed-owner")
                 if identity == "staff-read-error":
                     _ = cast(object, contexts.enter_context(mock.patch.dict(os.environ, {"STAFF_FILE": str(self.root)})))
-                before = copies.remote_record_path(mirror).read_bytes()
+                before = remote_copy_records.remote_record_path(mirror).read_bytes()
                 row = next(row for row in self.list_rows() if row["path"] == mirror.path)
                 self.assertEqual(row["owner"], expected_owner)
                 self.assertEqual((row["state"], row["session"], row["holder_pid"]),
                                  expected_remote_lease_columns("held", expected_holder, str(os.getpid())))
                 if identity != "toolchain-trial":
                     self.assertNotIn(mirror.owner, row["owner"])
-                self.assertEqual(copies.remote_record_path(mirror).read_bytes(), before)
+                self.assertEqual(remote_copy_records.remote_record_path(mirror).read_bytes(), before)
 
     def test_list_reports_unavailable_lease_evidence_without_naming_a_former_holder(self) -> None:
         owner, holder = self.list_members()
         read_locks = file_lock.held_flock_keys
         for evidence in ("unreadable-table", "macos-no-proc", "unreadable-lease"):
             with self.subTest(evidence=evidence), ExitStack() as contexts:
-                mirrors = [copies.RemoteMirror(str(owner.id), copies.SelectedRepository(self.source.name),
+                mirrors = [remote_copy_records.RemoteMirror(str(owner.id), copies.SelectedRepository(self.source.name),
                            "remote-host", f"mirror/{evidence}-{index}", holder.current_session) for index in range(2)]
                 for mirror in mirrors:
                     copies.register_remote(mirror)
                     if evidence == "unreadable-lease":
-                        lease = copies.remote_lease_path(mirror)
+                        lease = remote_copy_records.remote_lease_path(mirror)
                         lease.symlink_to(lease.name)
                 if evidence != "unreadable-lease":
                     lock_table = self.root if evidence == "unreadable-table" else self.root / "absent-proc-locks"
@@ -807,12 +808,12 @@ class RemoteCopiesTests(unittest.TestCase):
         try:
             fixture.wait_for_path(fixture.stub_directory / "run-started")
             with mock.patch.dict(os.environ, fixture.environment):
-                folder, = copies.remote_registrations()
-                self.assertIsInstance(folder, copies.RemoteFixedFolder)
+                folder, = remote_copy_records.remote_registrations()
+                self.assertIsInstance(folder, remote_copy_records.RemoteFixedFolder)
                 self.assertEqual(copies.owned_remote_mirrors("verify"), [])
                 fixed_path = (fixture.stub_directory / "fixed-checkout").read_text().strip()
                 self.assertEqual(folder.path, fixed_path)
-                record = cast(dict[str, object], json.loads(copies.remote_record_path(folder).read_text()))
+                record = cast(dict[str, object], json.loads(remote_copy_records.remote_record_path(folder).read_text()))
                 self.assertEqual(record["kind"], "remote-fixed-folder")
                 self.assertEqual(record["holder_pid"], process.pid)
                 row, = self.list_rows()
@@ -896,7 +897,7 @@ class RemoteCopiesTests(unittest.TestCase):
 
     def test_owner_removal_keeps_another_owner_and_repository(self) -> None:
         mine, other, elsewhere = self.remote(), self.remote("beta", "mirror/beta"), self.remote("alpha", "mirror/else")
-        elsewhere = copies.RemoteMirror("alpha", copies.SelectedRepository("another"), "host", elsewhere.path, "another-session")
+        elsewhere = remote_copy_records.RemoteMirror("alpha", copies.SelectedRepository("another"), "host", elsewhere.path, "another-session")
         with fake_remote_removal((mine, other, elsewhere)) as remove:
             copies.remove_trees("alpha", copies.SelectedRepository(self.source.name))
         remove.assert_called_once_with(mine)
@@ -933,7 +934,7 @@ class RemoteCopiesTests(unittest.TestCase):
                             copies.remove_trees("alpha")
                             self.assertEqual(run.call_count, attempt + 1)
                 for mirror in mirrors:
-                    fields = cast(dict[str, object], json.loads(copies.remote_record_path(mirror).read_text()))
+                    fields = cast(dict[str, object], json.loads(remote_copy_records.remote_record_path(mirror).read_text()))
                     if cause in ("refused", "authentication", "remote-refused", "missing-status"):
                         self.assertNotIn("removal", fields)
                     else:
@@ -972,7 +973,7 @@ class RemoteCopiesTests(unittest.TestCase):
                 self.assertEqual(publish_mirror(mirror), 0)
                 payload = Path(mirror.path) / "saved-work"
                 write_text_atomic(payload, "retained work\n")
-                path = copies.remote_record_path(mirror)
+                path = remote_copy_records.remote_record_path(mirror)
                 fields = cast(dict[str, object], json.loads(path.read_text()))
                 fields["removal"] = "deferred"
                 write_text_atomic(path, json.dumps(fields) + "\n")
@@ -1024,13 +1025,13 @@ class RemoteCopiesTests(unittest.TestCase):
             copies.register_remote(mirror)
             with copies.remote_lease(mirror):
                 raise RuntimeError("cancelled")
-        self.assertTrue(copies.remote_record_path(mirror).exists())
+        self.assertTrue(remote_copy_records.remote_record_path(mirror).exists())
         copies.register_remote(mirror)
         with copies.remote_lease(mirror):
-            self.assertTrue(copies.remote_record_path(mirror).exists())
+            self.assertTrue(remote_copy_records.remote_record_path(mirror).exists())
         program = (
-            "from scripts.copies import copies; import signal; "
-            "mirror=copies.RemoteMirror('alpha',copies.SelectedRepository('repository'),'host','mirror/repository','cancel-session'); "
+            "from scripts.copies import copies, remote_copy_records; import signal; "
+            "mirror=remote_copy_records.RemoteMirror('alpha',copies.SelectedRepository('repository'),'host','mirror/repository','cancel-session'); "
             "lease=copies.remote_lease(mirror); lease.__enter__(); copies.register_remote(mirror); print('ready',flush=True); signal.pause()"
         )
         child = subprocess.Popen([sys.executable, "-c", program], stdout=subprocess.PIPE, text=True, env=startup_environment())
@@ -1045,7 +1046,7 @@ class RemoteCopiesTests(unittest.TestCase):
             self.assertEqual(child.returncode, -signal.SIGTERM)
             copies.register_remote(mirror)
             with copies.remote_lease(mirror):
-                self.assertTrue(copies.remote_record_path(mirror).exists())
+                self.assertTrue(remote_copy_records.remote_record_path(mirror).exists())
         finally:
             if child.poll() is None:
                 child.kill()

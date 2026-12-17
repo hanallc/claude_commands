@@ -222,14 +222,9 @@ class StepRetryPermissionTests(unittest.TestCase):
                             routing=target_config.LocalRequired("requires local files") if local_only == "1"
                                     else target_config.ANY_ELIGIBLE_TARGET,
                             writes_tree=writes_tree == "1")
-                        # The client sends the route that built the constraints; the queue reads them again with it.
-                        request = replace(request, constraints=constraints, route=target_config.step_route(
-                            local=False, mac_only=False, target="", writes_tree=writes_tree == "1",
-                            local_reason="requires local files" if local_only == "1" else ""))
-                        # verify.sh --local-only asks for the local machine; --writes-tree sends the tree-write fact (List 2760).
-                        if local_only == "1":
-                            request = replace(request, identity=replace(
-                                request.identity, asked=wire.AskedMachines(("natedev",))))
+                        # The request sends no route; the queue reads the route from its fields (List 2760).
+                        request = replace(request, constraints=constraints)
+                        # --writes-tree sends the tree-write fact (List 2760).
                         if writes_tree == "1":
                             request = replace(request, identity=replace(request.identity, facts=("tree-write",)),
                                 constraints=replace(request.constraints, command=("cargo", "clippy", "--fix")))

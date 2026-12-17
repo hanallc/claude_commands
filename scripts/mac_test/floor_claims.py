@@ -368,7 +368,7 @@ def serve() -> int:
         names: set[str] = set()
         holders: dict[str, dict[str, str]] = {}
         held_remote_mirrors = cast(Callable[[], tuple[HeldMirror, ...]],
-            import_module("scripts.copies.copies").held_remote_mirrors)
+            import_module("scripts.copies.remote_copy_records").held_remote_mirrors)
         mirrors = [{"host": held.identity.host, "path": held.identity.path,
                     "session": claim_display_field(held.session)}
                    for held in held_remote_mirrors()]

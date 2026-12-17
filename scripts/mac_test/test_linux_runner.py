@@ -18,6 +18,7 @@ from typing import TypedDict, cast, override
 import unittest
 from unittest import mock
 
+from scripts.mac_test import command_capture
 from scripts.copies.copies_test_support import activate_fixture_receive
 from scripts.lib import process_stat
 from scripts.lib.helper_tree_test_support import COPY_HELPERS, copy_helpers
@@ -765,7 +766,7 @@ class LinuxCopyTests(unittest.TestCase):
         return path
 
     def capture(self, arguments: Sequence[str],
-                _deadline: offload.CommandDeadline = offload.NO_COMMAND_TIME_LIMIT) -> offload.CommandOutput:
+                _deadline: command_capture.CommandDeadline = command_capture.NO_COMMAND_TIME_LIMIT) -> offload.CommandOutput:
         argv = list(arguments)
         self.commands.append(argv)
         if argv[0] == "git":
@@ -891,7 +892,7 @@ class LinuxCopyTests(unittest.TestCase):
                 self.stamps.clear()
 
                 def capture(arguments: Sequence[str],
-                            deadline: offload.CommandDeadline = offload.NO_COMMAND_TIME_LIMIT) -> offload.CommandOutput:
+                            deadline: command_capture.CommandDeadline = command_capture.NO_COMMAND_TIME_LIMIT) -> offload.CommandOutput:
                     result = self.capture(arguments, deadline)
                     if arguments[0] == "rsync":
                         if change == "worktree":

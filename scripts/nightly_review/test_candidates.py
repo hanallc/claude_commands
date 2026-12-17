@@ -2,6 +2,7 @@
 """Tests for candidates.py: the nightly review's open candidates and the ledger lines a report adds."""
 from __future__ import annotations
 
+from scripts.production import list_records
 from scripts.lint.memory_test_support import write_config_fixture
 
 import contextlib
@@ -288,20 +289,20 @@ class CandidatesTests(unittest.TestCase):
             _ = write_config_fixture(self.root / "config/console.conf", f"page.list.owner={keeper.id}\n")
             _ = ledger.write_text(f"{head} — proposed\n")
             title = "Run the GPU tests 8 at a time"
-            report = the_list.ListReport(the_list.ReportKind.EFFICIENCY, f"efficiency/{ledger}/0", title)
+            report = list_records.ListReport(list_records.ReportKind.EFFICIENCY, f"efficiency/{ledger}/0", title)
             destination = the_list.file_report(keeper.id, report, title, owner=keeper.id, producer=keeper.id,
                                                unit="", source="efficiency ledger")
             identity = f"L{destination.number}"
-            before = the_list.load(keeper.id, identity)
-            self.assertIs(before.state, the_list.ItemState.NEW)
+            before = list_records.load(keeper.id, identity)
+            self.assertIs(before.state, list_records.ItemState.NEW)
             declined = f"{head} — declined"
             self.assertEqual(candidates.record_ledger_outcome("E1", "declined", "", ledger), (True, declined))
             self.assertEqual(ledger.read_text(), declined + "\n")
-            self.assertEqual(the_list.load(keeper.id, identity), before)
+            self.assertEqual(list_records.load(keeper.id, identity), before)
             self.assertEqual(self.run_main(["outcome", "E1", "declined"]), (0, f"E1 unchanged: {declined}\n", ""))
-            after = the_list.load(keeper.id, identity)
+            after = list_records.load(keeper.id, identity)
             self.assertEqual((after.state, after.closing_words),
-                             (the_list.ItemState.CLOSED, "The efficiency ledger records: declined."))
+                             (list_records.ItemState.CLOSED, "The efficiency ledger records: declined."))
 
     def test_outcome_refuses_a_damaged_list_report_before_writing_the_ledger(self) -> None:
         self.enterContext(mock.patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.root / "list-state")}))
@@ -309,11 +310,11 @@ class CandidatesTests(unittest.TestCase):
         proposal = "- 2026-10-12 rust/hana: Run the GPU tests 8 at a time — proposed\n"
         _ = ledger.write_text(proposal)
         title = "Run the GPU tests 8 at a time"
-        report = the_list.ListReport(the_list.ReportKind.EFFICIENCY, f"efficiency/{ledger}/0", title)
+        report = list_records.ListReport(list_records.ReportKind.EFFICIENCY, f"efficiency/{ledger}/0", title)
         destination = the_list.file_report(self.keeper, report, title, owner=self.keeper, producer=self.keeper,
                                            unit="", source="efficiency ledger")
         identity = f"L{destination.number}"
-        path = the_list.folder(self.keeper) / f"{identity}.md"
+        path = list_records.folder(self.keeper) / f"{identity}.md"
         original = path.read_bytes()
         damaged = original.replace(b'state: "New"', b'state: "invalid"')
         self.assertNotEqual(original, damaged)
@@ -328,7 +329,7 @@ class CandidatesTests(unittest.TestCase):
         self.assertIn(identity, error)
         _ = path.write_bytes(original)
         self.assertEqual(self.run_main(["outcome", "E1", "declined"])[0], 0)
-        self.assertIs(the_list.load(self.keeper, identity).state, the_list.ItemState.CLOSED)
+        self.assertIs(list_records.load(self.keeper, identity).state, list_records.ItemState.CLOSED)
 
     def test_cli_ledger_writes_exclude_a_review_writer_from_the_read_through_the_write(self) -> None:
         ledger = self.root / "ledger.md"
@@ -709,9 +710,9 @@ class CandidatesTests(unittest.TestCase):
         rows = the_list.records(self.keeper)
         self.assertEqual(len(rows), len(untagged))
         for row in rows:
-            assert isinstance(row.report, the_list.ListReport)
-            self.assertIs(row.report.kind, the_list.ReportKind.EFFICIENCY)
-            self.assertIn(the_list.Tag("efficiency"), row.tags)
+            assert isinstance(row.report, list_records.ListReport)
+            self.assertIs(row.report.kind, list_records.ReportKind.EFFICIENCY)
+            self.assertIn(list_records.Tag("efficiency"), row.tags)
 
     def test_record_keeps_a_line_whose_outcome_was_already_written(self) -> None:
         night = self.root / "2026-10-12"

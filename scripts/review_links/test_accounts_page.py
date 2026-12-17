@@ -1,5 +1,6 @@
 """The console Accounts page draws the accounts board table."""
 from __future__ import annotations
+from scripts.accounts import account_colors
 from scripts.lint.memory_test_support import write_config_fixture
 
 from collections import Counter
@@ -38,7 +39,7 @@ from scripts.accounts.home_test_support import scratch_account_home
 from scripts.agents import code_mode, remote, shutdown_record, stop_resume
 from scripts.agents.test_support import write_machine_config
 from scripts.astra import astra_work
-from scripts.herdr import herdr, pane_launch, worker_panes
+from scripts.herdr import pane_reader, herdr, pane_launch, worker_panes
 from scripts.lib import atomic_file, conf, conf_reads, live_settings, machines, main_publish, models_registry, tune, waiting_rows
 from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -69,8 +70,6 @@ LOGIN_CARD_SETTINGS = (
 
 
 DOCUMENT_JOB_PROFILES = (
-    ("design_roles.codex.{role}", "[assignments]\ndesign_roles=codex\n"
-     + "[design_roles.codex]\ndesigner=astra:{effort}\nreviewer=astra:xhigh\n"),
     ("roles.{role}", "[roles]\ndesigner=codex:astra:{effort}\ndesign_reviewer=codex:astra:xhigh\n"),
 )
 
@@ -1504,7 +1503,7 @@ window.fetch=(url,options)=>{{
 
     def test_login_card_uses_account_label_fallback_for_missing_and_invalid_colors(self) -> None:
         reading = self.login_card_reading()
-        with patch.object(accounts, "role_colors", return_value={"account.claude2": "invalid"}):
+        with patch.object(account_colors, "role_colors", return_value={"account.claude2": "invalid"}):
             card = accounts_page.logins_board(reading)
         self.assertIn('<span class="default bold">claude1</span>', card)
         self.assertIn('<span class="default bold">claude2</span>', card)
@@ -1529,8 +1528,8 @@ window.fetch=(url,options)=>{{
     def test_page_shows_both_github_unlocks_above_accounts_in_the_page_zone(self) -> None:
         reading = replace(sort_reading(), zone=ZoneInfo("America/Los_Angeles"))
         observations = (
-            github_unlock.MachineUnlock("mac", github_unlock.Warm(AT + timedelta(days=1))),
-            github_unlock.MachineUnlock("natedev", github_unlock.Warm(AT + timedelta(days=3))),
+            github_unlock.MachineUnlock("mac", github_unlock.Warm(AT + timedelta(days=1)), AT),
+            github_unlock.MachineUnlock("natedev", github_unlock.Warm(AT + timedelta(days=3)), AT),
         )
         settings = Path(os.environ["CONF_DIR"]) / "accounts.conf"
         _ = write_config_fixture(settings, "github_unlock_notice_days=3\n")
@@ -1539,32 +1538,33 @@ window.fetch=(url,options)=>{{
             page = accounts_page.page().decode()
             _ = write_config_fixture(settings, "github_unlock_notice_days=1\n")
             shorter = accounts_page.page().decode()
-        start = page.index('<h2>GitHub unlock</h2>')
+        start = page.index('<h2>GitHub access</h2>')
         card = page[start:page.index("</section>", start)]
         self.assertLess(start, page.index('<h2>Accounts</h2>'))
-        self.assertIn('<th class="right" scope="col">days left</th>', card)
-        self.assertEqual(re.findall(r'<tr><td class="left">(.*?)</td>', card), ["mac", "natedev"])
-        self.assertIn('>Mon 11-16 07:00 PST</time></td><td class="right">1</td>', card)
-        self.assertIn('>Wed 11-18 07:00 PST</time></td><td class="right">3</td>', card)
-        self.assertEqual(card.count('<span class="warning">Unlocked</span>'), 1)
-        self.assertIn('<td class="left">Unlocked</td>', card)
-        short_card = shorter.split('<h2>GitHub unlock</h2>', 1)[1].split("</section>", 1)[0]
-        self.assertEqual(re.findall(r'<tr><td class="left">(.*?)</td>', short_card), ["mac"])
-        self.assertEqual(unlocks.call_args_list, [call(AT), call(AT)])
+        self.assertNotIn("<table", card)
+        self.assertEqual(re.findall(r'<p class="([^"]+)"[^>]*>([^:]+):', card),
+                         [("warning", "mac"), ("default", "natedev")])
+        self.assertIn('>Mon 11-16 07:00 PST</time>, in 1 day.', card)
+        self.assertIn('>Wed 11-18 07:00 PST</time>, in 3 days.', card)
+        short_card = shorter.split('<h2>GitHub access</h2>', 1)[1].split("</section>", 1)[0]
+        self.assertEqual(re.findall(r'<p[^>]*>([^:]+):', short_card), ["mac"])
+        self.assertEqual(unlocks.call_args_list, [call(AT, include_stale=True), call(AT, include_stale=True)])
 
-    def test_github_unlock_shows_locked_rows_and_hides_unknown_rows(self) -> None:
+    def test_github_access_shows_a_locked_machine_and_omits_unknown_machines(self) -> None:
         observations = (
-            github_unlock.MachineUnlock("mac", github_unlock.Locked()),
-            github_unlock.MachineUnlock("natedev", github_unlock.Unknown()),
-            github_unlock.MachineUnlock("later", github_unlock.Warm(AT + timedelta(days=2))),
+            github_unlock.MachineUnlock("mac", github_unlock.Locked(), AT),
+            github_unlock.MachineUnlock("natedev", github_unlock.Unknown(), AT),
+            github_unlock.MachineUnlock("later", github_unlock.Warm(AT + timedelta(days=2)), AT),
         )
         with patch.object(github_unlock, "read_all", return_value=observations):
             card = accounts_page.github_unlock_board(sort_reading(), notice_days=1)
-        self.assertEqual(re.findall(r'<tr><td class="left">(.*?)</td>', card), ["mac"])
-        self.assertIn('<span class="error">Locked: run <code>github-warmup</code> at a terminal on mac</span>', card)
+        self.assertEqual(re.findall(r'<p class="([^"]+)"[^>]*>([^:]+):', card), [("error", "mac")])
+        self.assertIn("git and gh cannot reach GitHub. Run <code>github-warmup</code> "
+                      + "at a terminal on mac to enter the passphrase.", card)
 
-    def test_github_unlock_hides_the_card_when_no_machine_has_a_row(self) -> None:
-        later = github_unlock.MachineUnlock("natedev", github_unlock.Warm(AT + timedelta(days=8)))
+    def test_github_access_hides_the_card_when_no_machine_has_a_line(self) -> None:
+        later = github_unlock.MachineUnlock("natedev", github_unlock.Warm(AT + timedelta(days=8)),
+                                          AT - timedelta(hours=13), late=True)
         for observations in ((), (later,)):
             with self.subTest(observations=observations), patch.object(github_unlock, "read_all", return_value=observations):
                 self.assertEqual(accounts_page.github_unlock_board(sort_reading(), notice_days=7), "")
@@ -1579,8 +1579,31 @@ window.fetch=(url,options)=>{{
         settings = Path(os.environ["CONF_DIR"]) / "accounts.conf"
         _ = write_config_fixture(settings, "github_unlock_remote_read_minutes=5\n")
         card = accounts_page.github_unlock_board(sort_reading(), notice_days=7)
-        self.assertEqual(re.findall(r'<tr><td class="left">(.*?)</td>', card), ["natedev"])
-        self.assertIn('run <code>github-warmup</code> at a terminal on natedev', card)
+        self.assertEqual(re.findall(r'<p[^>]*>([^:]+):', card), ["natedev"])
+        self.assertIn('Run <code>github-warmup</code> at a terminal on natedev', card)
+
+    def test_github_access_uses_the_readers_age_limit_for_each_machine(self) -> None:
+        _ = write_config_fixture(conf.path("console"), "status.accounts.age_limit_seconds=24\n")
+        _ = write_config_fixture(conf.path("accounts"), "github_unlock_remote_read_minutes=4\n")
+        state = Path.home() / ".local/state/github-unlock"
+        state.mkdir(parents=True)
+        local = github_unlock.UnlockObservation(
+            github_unlock.UnavailableUnlockTime.MISSING, None, github_unlock.SshCache.COLD,
+            AT - timedelta(minutes=12))
+        peer = replace(local, checked_at=AT - timedelta(minutes=817))
+        _ = (state / "natedev.json").write_text(local.json_line())
+        _ = (state / "mac.json").write_text(peer.json_line())
+
+        card = accounts_page.github_unlock_board(sort_reading(), notice_days=7)
+        local_line, peer_line = cast(list[str], re.findall(r"<p[^>]*>(.*?)</p>", card))
+        self.assertIn('Run <code>github-warmup</code> at a terminal on natedev', local_line)
+        self.assertEqual(peer_line, 'mac: not known. The last check was 13 h ago.')
+        self.assertIn('<p class="muted">' + peer_line + '</p>', card)
+
+        later = replace(sort_reading(), checked_at=AT + timedelta(microseconds=1))
+        card = accounts_page.github_unlock_board(later, notice_days=7)
+        self.assertIn('<p class="muted">natedev: not known. The last check was 12 min ago.</p>', card)
+        self.assertNotIn('github-warmup', card)
 
     def test_fable_left_dims_when_the_weekly_quota_reaches_the_config_limit(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), f"{accounts_page.FABLE_DIM_LEFT_KEY}=3\n")
@@ -1594,8 +1617,8 @@ window.fetch=(url,options)=>{{
                  for label in ("claude1", "claude2", "claude3")}
         title = accounts_page.FABLE_DIM_TITLE.format(limit=3)
         self.assertEqual(cells["claude1"], f'<span class="success fable-dim" title="{title}"'
-                         + ' style="color:var(--quota-green)">40%</span>')
-        self.assertEqual(cells["claude2"], '<span class="success" style="color:var(--quota-green)">40%</span>')
+                         + ' style="color:var(--quota-green)">40.0%</span>')
+        self.assertEqual(cells["claude2"], '<span class="success" style="color:var(--quota-green)">40.0%</span>')
         self.assertEqual(cells["claude3"], '<span class="next-muted">—</span>')
 
     def test_quota_columns_use_the_configured_color_bands(self) -> None:
@@ -1638,8 +1661,8 @@ window.fetch=(url,options)=>{{
             targets = {target[0]: target for target in cast(
                 list[accounts_page.MoveTarget], json.loads(html.unescape(encoded[1])))}
             for index, (percent_texts, color) in enumerate(zip((
-                ("9.5%", "9.5%"), ("5.0%", "5.0%"), ("3.0%", "3%"), ("40.0%", "40%"),
-                ("12.0%", "12%"), ("10.0%", "10%"),
+                ("9.5%", "9.5%"), ("5.0%", "5.0%"), ("3.0%", "3.0%"), ("40.0%", "40.0%"),
+                ("12.0%", "12.0%"), ("10.0%", "10.0%"),
             ), colors, strict=True), start=1):
                 row = page.split(f'data-account-row="claude{index}">', 1)[1].split("</tr>", 1)[0]
                 cells = [match[1] for match in re.finditer(r"<td[^>]*>(.*?)</td>", row)][3:5]
@@ -1652,7 +1675,7 @@ window.fetch=(url,options)=>{{
                 tone = "error" if color == red else "success" if color == green else "warning"
                 target = targets[f"claude{index}"]
                 self.assertEqual((target[3], target[5]), (tone, tone))
-            for label, expected in (("claude7", '<span class="error">0%</span>'),
+            for label, expected in (("claude7", '<span class="error">0.0%</span>'),
                                     ("claude8", '<span class="next-muted">—</span>')):
                 row = page.split(f'data-account-row="{label}">', 1)[1].split("</tr>", 1)[0]
                 self.assertEqual(re.findall(r"<td[^>]*>(.*?)</td>", row)[4], expected)
@@ -2048,36 +2071,41 @@ window.fetch=(url,options)=>options?.method==='POST'
         self.assertNotIn("Steps for you", markup)
         self.assertNotIn("fixture read warning", markup)
 
-    def test_faults_dialog_shows_each_fault_with_its_bug_or_the_time_of_its_bug(self) -> None:
+    def test_faults_dialog_shows_the_alert_time_or_the_hold(self) -> None:
         from scripts.accounts import account_faults
+        from scripts.production.staff_test_support import duty_holder_fixture
 
         zone = timezone.utc
-        filed = account_faults.ActiveFault("read warning: <pane>", "natedev", AT - timedelta(days=2), AT, 214, 901,
-                                           AT - timedelta(days=2) + timedelta(minutes=10))
-        held = account_faults.ActiveFault("usage read failed: claude5", "natedev", AT - timedelta(minutes=5), AT, 3, 0,
+        sent = account_faults.ActiveFault("read warning: <pane>", "natedev", AT - timedelta(days=2), AT, 214,
+                                          AT - timedelta(minutes=2), AT - timedelta(days=2) + timedelta(minutes=10))
+        held = account_faults.ActiveFault("usage read failed: claude5", "natedev", AT - timedelta(minutes=5), AT, 3, None,
                                           AT + timedelta(minutes=5))
-        unread = account_faults.ActiveFault("Mac status read timed out", "Mac", AT, AT, 1, 902, AT)
+        pending = account_faults.ActiveFault("Mac status read timed out", "Mac", AT - timedelta(minutes=10), AT, 6, None, AT)
 
-        def listed(number: int) -> account_faults.ListedBug | None:
-            return account_faults.ListedBug("keeper", "Bug: Pane evidence reads warn", "accounts") if number == 901 else None
-
-        markup = accounts_page.faults_dialog((filed, held, unread), AT, zone, timedelta(minutes=10), listed)
+        holder = duty_holder_fixture(staff.Duty.ACCOUNT_FAULTS, "fixture <holder>")
+        with staff.supplied_snapshot(staff.StaffSnapshot((holder,))):
+            markup = accounts_page.faults_dialog((sent, held, pending), AT, zone, timedelta(minutes=10))
         self.assertIn('<dialog id="accounts-faults-dialog"', markup)
         self.assertIn('<table aria-label="Active faults">', markup)
         self.assertIn("read warning: &lt;pane&gt;", markup)
         self.assertIn('<td class="right">214</td>', markup)
         self.assertIn(f">{(AT - timedelta(days=2)):%a %H:%M}<", markup)
-        self.assertIn('#901 Pane evidence reads warn</a> · accounts', markup)
-        self.assertIn('href="/console/studio.html#item=keeper%2FL901"', markup)
-        self.assertIn(f"No bug yet: a bug at {(AT + timedelta(minutes=5)):%H:%M} if it stays", markup)
-        self.assertIn("<td class=\"left\">#902</td>", markup)
-        self.assertIn("A fault that stays 10 minutes makes one List bug for brain.", markup)
+        self.assertIn(f"alert sent {(AT - timedelta(minutes=2)):%H:%M}", markup)
+        self.assertIn(f"Alert at {(AT + timedelta(minutes=5)):%H:%M} if it stays", markup)
+        self.assertIn("Alert pending", markup)
+        self.assertIn("A fault that stays 10 minutes sends an alert to fixture &lt;holder&gt;.", markup)
+        renamed = replace(holder, name="new fixture holder")
+        with staff.supplied_snapshot(staff.StaffSnapshot((renamed,))):
+            markup = accounts_page.faults_dialog((sent, held, pending), AT, zone, timedelta(minutes=10))
+        self.assertIn("A fault that stays 10 minutes sends an alert to new fixture holder.", markup)
 
     def test_faults_dialog_without_a_fault_says_so(self) -> None:
-        markup = accounts_page.faults_dialog((), AT, timezone.utc, timedelta(minutes=7), lambda _number: None)
+        with staff.supplied_snapshot(staff.StaffSnapshot(())):
+            markup = accounts_page.faults_dialog((), AT, timezone.utc, timedelta(minutes=7))
         self.assertIn("<p>No active faults.</p>", markup)
         self.assertNotIn("<table", markup)
         self.assertIn("A fault that stays 7 minutes", markup)
+        self.assertIn("No one holds the account-faults duty.", markup)
 
     def test_account_tooltips_use_disk_logins_for_all_seven_accounts(self) -> None:
         labels = ("claude1", "claude2", "claude3", "claude4", "claude5", "codex1", "codex2")
@@ -2274,7 +2302,7 @@ window.fetch=(url,options)=>options?.method==='POST'
         _ = config.write_text("".join(f"{key}={value}\n" for key, value in colors.items()))
         reading = sort_reading()
         markup = accounts_page.models_board(reading)
-        for role, key in accounts.ROLE_COLOR_KEYS.items():
+        for role, key in account_colors.ROLE_COLOR_KEYS.items():
             with self.subTest(role=role):
                 heading = markup.split(f'data-model-sort="{role}"', 1)[1].split("</th>", 1)[0]
                 self.assertIn(f'style="color:{colors[key]}" data-color-text="{key}">{role}</span>', heading)
@@ -2324,7 +2352,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
         lines = cast(list[str], re.findall(r'<tr[^>]+data-account-row="[^"]+">(.*?)</tr>', table, re.S))
         cells = [cast(list[str], re.findall(r'<td[^>]*>(.*?)</td>', line, re.S)) for line in lines]
         self.assertEqual([row[4] for row in cells[2:]], [accounts_page.DASH, "", "", ""])
-        self.assertEqual([re.sub("<[^>]+>", "", row[4]) for row in cells[:2]], ["9%", "100%"])
+        self.assertEqual([re.sub("<[^>]+>", "", row[4]) for row in cells[:2]], ["9.0%", "100.0%"])
         self.assertEqual([re.sub("<[^>]+>", "", row[11]) for row in cells], ["2", "—", "—", "12", "0", "—"])
         self.assertEqual(cells[1][11], accounts_page.DASH)
         self.assertEqual([re.sub("<[^>]+>", "", row[12]) for row in cells], ["12", "3", "0", "—", "—", "—"])
@@ -3071,8 +3099,8 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
 
     def test_accounts_refresh_gives_the_context_snapshot_to_each_registry_reader(self) -> None:
         families = "[claude.families]\nfable=fable\nopus=claude-opus-5-5\n"
-        first = "[compact_windows]\nunit=283800\n[production.claude]\ndirector=fable:high\n" + families
-        newer = "[compact_windows]\nunit=308000\n[production.claude]\ndirector=opus:high\n" + families
+        first = "[compact_windows]\nunit=283800\n[roles]\nunit=claude:fable:high\n" + families
+        newer = "[compact_windows]\nunit=308000\n[roles]\nunit=claude:opus:high\n" + families
         registry = Path(os.environ["MODELS_CONFIG_FILE"])
         physical_reads = iter((first, newer))
         read_paths: list[Path] = []
@@ -3108,8 +3136,8 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
         for source, expected in (
             (installed, {"compact_windows": {"unit": "284000", "producer": "300000"}}),
             (installed + "[roles]\nunit=claude:opus:high\n", {
-                "compact_windows": {"unit": "284000", "producer": "300000"},
-                "roles": {"unit": "claude:opus:high"},
+                'compact_windows': {'unit': '284000', 'producer': '300000'},
+                'roles': {'unit': 'claude:opus:high'},
             }),
         ):
             with self.subTest(source=source), patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "0"}):
@@ -3227,7 +3255,7 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
                          [f'<span class="default">{n}</span>' for n in (2, 3, 5)] + ["0"]))
 
     def test_roles_count_live_code_mode_sessions_by_role_and_in_total(self) -> None:
-        from scripts.herdr import herdr, pane_launch
+        from scripts.herdr import pane_reader, pane_launch
         from scripts.lib import transcripts
         from scripts.message import sessions
 
@@ -3257,7 +3285,7 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
               patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
               patch.object(accounts, "account_dir", return_value=directory),
               patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(directory)),
-              patch.object(herdr, "process_environment",
+              patch.object(pane_reader, "process_environment",
                            side_effect=[{code_mode.CODE_MODE_ENV: value} for value in ("0", "1", "0")]),
               patch.object(accounts.SessionModelReader, "claude", return_value=accounts.SessionModelUnknown()),
               patch.object(transcripts, "open_transcript", side_effect=AssertionError("status opened a transcript")),
@@ -3998,7 +4026,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                 encoded = re.search(r'data-move-targets="([^"]+)"', markup)
                 assert encoded is not None
                 targets = cast(list[accounts_page.MoveTarget], json.loads(html.unescape(encoded[1])))
-                for label, text in (("claude1", expected), ("claude2", "42%")):
+                for label, text in (("claude1", expected), ("claude2", "42.0%")):
                     row = markup.split(f'data-account-row="{label}"', 1)[1].split("</tr>", 1)[0]
                     self.assertIn(f'<span class="success" style="color:var(--quota-green)">{text}</span>', row)
                     self.assertEqual(next(target[4] for target in targets if target[0] == label), text)
@@ -4006,12 +4034,20 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                 self.assertEqual(orders["Fable left"], [0, 1])
                 self.assertEqual(orders["Fable left-reverse"], [1, 0])
 
-    def test_fable_left_uses_whole_percent_without_current_window_history(self) -> None:
+    def test_fable_left_shows_one_decimal_without_a_usage_rate(self) -> None:
+        for left, expected in ((37, "37.0%"), (37.46, "37.5%")):
+            with self.subTest(left=left):
+                row = replace(status_row("claude1"), fable_left_percent=left)
+                markup = accounts_page.board(replace(sort_reading(), rows=(row,)))
+                cells: list[str] = re.findall(r"<td[^>]*>(.*?)</td>", markup.split('data-account-row="claude1"', 1)[1])
+                self.assertEqual(re.sub("<[^>]+>", "", cells[4]), expected)
+
+    def test_fable_left_shows_one_decimal_without_current_window_history(self) -> None:
         fixture = self._fable_rate_fixture()
         for observed, reset, expected in (
-            (AT - run_out.MAX_GAP - timedelta(seconds=1), AT + timedelta(days=2), "42%"),
-            (AT - timedelta(minutes=2), AT + run_out.WEEK - timedelta(minutes=1), "42%"),
-            (AT, AT + run_out.WEEK - timedelta(minutes=1), "42%"),
+            (AT - run_out.MAX_GAP - timedelta(seconds=1), AT + timedelta(days=2), "42.0%"),
+            (AT - timedelta(minutes=2), AT + run_out.WEEK - timedelta(minutes=1), "42.0%"),
+            (AT, AT + run_out.WEEK - timedelta(minutes=1), "42.0%"),
             (AT - timedelta(minutes=2), AT, "—"),
         ):
             with self.subTest(observed=observed, reset=reset):
@@ -4021,7 +4057,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                 self.assertIn(f">{expected}</span></td>", cell)
                 self.assertNotIn(">41.", cell)
 
-    def test_fable_left_uses_whole_percent_when_the_reset_cannot_be_verified(self) -> None:
+    def test_fable_left_shows_one_decimal_when_the_reset_cannot_be_verified(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=39\nrate.last_rise_reach_minutes=81\n")
         reset = AT + timedelta(days=2)
         previous_reset = AT - timedelta(minutes=23)
@@ -4041,7 +4077,7 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
                 reading = accounts.StatusReading((row,), (), (), timezone.utc, AT)
                 markup = accounts_page.board(reading)
                 cell = markup.split('data-account-row="claude1"', 1)[1].split("</tr>", 1)[0]
-                self.assertIn('<span class="success" style="color:var(--quota-green)">100%</span>', cell)
+                self.assertIn('<span class="success" style="color:var(--quota-green)">100.0%</span>', cell)
 
     def test_credit_rate_uses_the_store_time_and_shows_a_forecast_past_reset(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
@@ -4102,6 +4138,26 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
             markup = accounts_page.page().decode()
         read_moves.assert_called_once_with()
         return markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
+
+    def test_rate_excludes_the_december_16_pair_across_a_departure(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        now = datetime.fromisoformat("2026-12-16T06:15:05.942237+00:00")
+        departure = now.replace(minute=13, second=34, microsecond=133519)
+        before = now.replace(minute=11, second=55, microsecond=0)
+        stored = [run_out.Reading(before - timedelta(minutes=age), 0) for age in range(60, -1, -10)]
+        history = run_out.AccountReadingHistory({"claude1": stored}, {})
+        row = replace(status_row("claude1"), weekly_left_percent=98, read_at=now,
+                      resets_at=now + timedelta(days=1), running_since=before)
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, now)
+        with patch.object(run_out, "read_page_history", return_value=history):
+            self.assertIn(">37.7%</td>", accounts_page.board(reading))
+            self._write_rate_role_selections(("units", "claude1", before - timedelta(minutes=1)),
+                                             ("units", "claude2", departure),
+                                             ("units", "claude3", departure + timedelta(minutes=1)))
+            arrivals = accounts.read_role_arrivals((), now)
+            markup = accounts_page.board(reading, role_arrivals=arrivals)
+        self.assertNotIn(">37.7%</td>", markup)
+        self.assertIn('title="No usage rate is available."><span class="next-muted">—</span>', markup)
 
     def test_partial_page_rate_tooltip_and_empty_at_use_the_mixed_rate(self) -> None:
         line = self._rate_after_units_move(partial=True)
@@ -4655,7 +4711,7 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
               patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
               patch.object(accounts.SessionModelReader, "_footer", return_value=()),
               patch.object(accounts.SessionModelReader, "_worker_launch", return_value=launch) as launched,
-              patch.object(accounts, "_session_started_at", return_value=AT - timedelta(minutes=1)),
+              patch.object(accounts, "session_started_at", return_value=AT - timedelta(minutes=1)),
               patch.object(accounts, "_local_codex_processes", return_value={}),
               patch.object(accounts._codex_loaded_starts, "read", return_value={}),  # pyright: ignore[reportPrivateUsage]
               patch.object(accounts, "account_statuses", return_value=[]),
@@ -5152,7 +5208,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                     self.assertEqual('aria-label="Change claude1 color"' in markup, bool(expected))
                     if value == "#af875f":
                         self.assertEqual(conf.read("statusline").values()["account.claude1"], value)
-                        self.assertEqual(accounts.account_color(value), accounts.AccountColor("\x1b[38;2;175;135;95m", value))
+                        self.assertEqual(account_colors.account_color(value), account_colors.AccountColor("\x1b[38;2;175;135;95m", value))
                         shell = subprocess.run(["bash", "-c", 'source "$1"; conf_value statusline account.claude1',
                             "hex-reader", str(Path(__file__).resolve().parents[1] / "lib/conf.sh")],
                             capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
@@ -5413,7 +5469,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         # A reset at the reading time has passed, so claude2 offers no reset.
         targets = json.dumps([["claude1", "60.0%", "#af875f", "success", "—", "default",
                                "2026-11-16T15:00:00+00:00", "Mon 11-16 15:00 UTC"],
-                              ["claude2", "12.4%", "#b294bb", "warning", "8%", "warning", "", ""],
+                              ["claude2", "12.4%", "#b294bb", "warning", "8.4%", "warning", "", ""],
                               ["claude4", "60.0%", "", "success", "—", "default",
                                "2026-11-16T15:00:00+00:00", "Mon 11-16 15:00 UTC"]])
         self.assertIn('data-move-percent="0"', markup)
@@ -6165,7 +6221,7 @@ const codexCapacity=[{label:'codex1',left:'74.0%',picked:true},{label:'codex2',l
 const claudeCapacity=[{label:'claude1',left:'50.0%',picked:true},
  {label:'claude2',left:'74.0%',picked:false},{label:'claude3',left:'42.0%',picked:false}];
 const capacity={'claude:opus':claudeCapacity,'claude:sonnet':claudeCapacity,'codex:sol':codexCapacity,'codex:astra':codexCapacity,
- 'claude:fable':[{label:'claude2',left:'60.0%',fable:'68%',picked:true}]};
+ 'claude:fable':[{label:'claude2',left:'60.0%',fable:'68.0%',picked:true}]};
 const reply=data=>({ok:true,json:async()=>data});
 let fresh=PAGE, receipts=[], delayPreview=false, delaySubmit=false, rejectSubmit=false, respondSubmit;
 const queuedProfiles=[];
@@ -6595,7 +6651,7 @@ window.fetch=async(path,options)=>{
   choose('fbl51');await flush();
   check(accountChoices().join(',')==='claude1,claude2,claude3,codex1,codex2,codex3,' &&
    [...dialog.querySelectorAll('[name=target]:enabled')].map(input=>input.value).join(',')==='claude2' &&
-   field('[data-move-accounts]').innerText.includes('68%') &&
+   field('[data-move-accounts]').innerText.includes('68.0%') &&
    field('[data-move-accounts]').innerText.includes('Fable'),'Fable enables only the account with Fable capacity.');
   cancel.click();
 
@@ -7357,7 +7413,7 @@ window.fetch=async(path,options)=>{
               patch.object(pane_launch, "record_directory", return_value=root / "launches"),
               patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(home)),
               patch.object(accounts.SessionModelReader, "worker", return_value=model),
-              patch.object(herdr, "process_environment", return_value={}),
+              patch.object(pane_reader, "process_environment", return_value={}),
               patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK)):
             observed = accounts._read_local_role_sessions(accounts.GroupAccounts(), include_models=True)  # pyright: ignore[reportPrivateUsage]
         row = replace(status_row("claude1"), folder=str(home), roles=("workers",))

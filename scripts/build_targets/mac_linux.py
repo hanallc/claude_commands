@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING, Literal, NotRequired, TextIO, TypedDict, cast,
 from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+from scripts.build_targets import execution_transport
 from scripts.build_queue import admission_records, execution_identity
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
 from scripts.build_targets import target_config
@@ -84,8 +85,6 @@ INNER_CONNECT_STATUS = 254
 GUEST_ACCEPTED = 'mac-linux command accepted'
 INNER_CONNECT_ERROR = re.compile(
     r'ssh: connect to host [^\s]+ port [0-9]+: Connection (?:reset by peer|refused)\r?\n?')
-# Allow time for setup, cleanup, and result transfer.
-TRANSFER_ALLOWANCE_SECONDS = 120
 GUEST_REF_TIMEOUT_SECONDS = 30
 GUEST_KILL_GRACE_SECONDS = 3
 GUEST_CLEANUP_TIMEOUT_SECONDS = 25
@@ -276,11 +275,11 @@ class GuestSettings:
 
     @property
     def guest_timeout_seconds(self) -> int:
-        return self.run_time_limit_seconds + TRANSFER_ALLOWANCE_SECONDS
+        return self.run_time_limit_seconds + execution_transport.MAC_LINUX_TRANSFER_ALLOWANCE_SECONDS
 
     @property
     def transfer_timeout_seconds(self) -> int:
-        return self.guest_timeout_seconds + TRANSFER_ALLOWANCE_SECONDS
+        return self.guest_timeout_seconds + execution_transport.MAC_LINUX_TRANSFER_ALLOWANCE_SECONDS
 
     def command(self, shell: str, *, diagnose_connect: bool = True, budget_inner_connect: bool = False,
                 connect_timeout: int = SSH_CONNECT_TIMEOUT_SECONDS, pin_managed_process: bool = False) -> tuple[str, ...]:
@@ -3236,7 +3235,7 @@ def guest_bundle(repo: Path, settings: GuestSettings) -> FullBundle | DeltaBundl
     if isinstance(guest, EmptyGuestMain):
         return FullBundle(BundleReason.FIRST_RUN)
     if subprocess.run(['git', 'cat-file', '-e', f'{guest.commit}^{{commit}}'], cwd=repo,
-                      capture_output=True, timeout=TRANSFER_ALLOWANCE_SECONDS, check=False).returncode:
+                      capture_output=True, timeout=execution_transport.MAC_LINUX_TRANSFER_ALLOWANCE_SECONDS, check=False).returncode:
         return FullBundle(BundleReason.SOURCE_LACKS_BASE)
     return DeltaBundle(guest.commit)
 
