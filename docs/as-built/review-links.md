@@ -1765,6 +1765,7 @@ The row names the account if the session runs there or nate stopped the move bef
 A unit that stopped but failed to start shows **Did not start.** If the cause is unknown, the row shows **The session did not become ready.**
 A running unit with a recorded unconfirmed resume message stays in the running count and shows **Runs. The resume message is not confirmed.**
 A pending resume message shows this warning only if the record has an end mark or the writer is dead.
+Each retry uses its own writer and end mark, even when another retry ends first.
 An eligible failed move offers **Move <unit> again**.
 The Accounts POST accepts one failed member from one saved batch.
 The server starts the standard hand move command in a detached process.

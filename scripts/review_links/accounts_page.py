@@ -1880,9 +1880,10 @@ def _move_cause(move: moves.MoveProgress) -> str:
     return f"by hand · {html.escape(source)}"
 
 
-def _join_move_retries(history: Sequence[moves.MoveProgress]) -> tuple[moves.MoveProgress, ...]:
+def join_move_retries(history: Sequence[moves.MoveProgress]) -> tuple[moves.MoveProgress, ...]:
     """Show the newest attempt for each member in the original batch."""
-    batches = {move.batch_id: move for move in history}
+    records = {move.batch_id: move for move in history}
+    batches = records.copy()
     if not any(move.retry_of for move in history):
         return tuple(history)
     for retry in sorted((move for move in history if move.retry_of), key=lambda move: move.started):
@@ -1896,11 +1897,17 @@ def _join_move_retries(history: Sequence[moves.MoveProgress]) -> tuple[moves.Mov
                 or attempt.kind is moves.MoveMemberKind.REQUEST or not isinstance(retry.target, str)
                 or (not isinstance(old.state, moves.MoveQueued) and old.state.target != retry.target)):
             continue
+        original = records[parent.batch_id]
         member = replace(attempt, member=old.member, retry_batch=retry.batch_id)
-        members = tuple(member if row is old else row for row in parent.members)
-        end = max(_move_ended_at(parent), _move_ended_at(retry))
-        batches[parent.batch_id] = replace(parent, members=members, ended_at=end if not retry.active else None,
-                                           stop_allowed=parent.stop_allowed and parent.active)
+        rows = tuple(member if row is old else row for row in parent.members)
+        writers = [records[row.retry_batch] if row.retry_batch else original for row in rows]
+        members = tuple(replace(row, writer_ended=writer.ended_at is not None or writer.writer_dead)
+                        for row, writer in zip(rows, writers))
+        ended = all(row.writer_ended for row in members)
+        batches[parent.batch_id] = replace(parent, members=members,
+            ended_at=max(map(_move_ended_at, writers)) if ended else None,
+            writer_dead=ended and any(writer.writer_dead for writer in writers),
+            stop_allowed=original.stop_allowed and original.active)
         del batches[retry.batch_id]
     # Keep the position of the most recent attempt.
     visible: dict[str, moves.MoveProgress] = {}
@@ -1911,9 +1918,9 @@ def _join_move_retries(history: Sequence[moves.MoveProgress]) -> tuple[moves.Mov
     return tuple(visible.values())
 
 
-def _checked_move_history(history: Sequence[moves.MoveProgress], reading: accounts.StatusReading
+def checked_move_history(history: Sequence[moves.MoveProgress], reading: accounts.StatusReading
                           ) -> tuple[tuple[moves.MoveProgress, ...], set[tuple[str, str]]]:
-    history = _join_move_retries(history)
+    history = join_move_retries(history)
     local: list[moves.MoveProgress] = []
     remote: dict[str, list[moves.MoveProgress]] = {}
     routes = moves.recorded_move_routes({move.machine for move in history})
@@ -2092,7 +2099,7 @@ def _move_attention(move: moves.MoveProgress, zone: tzinfo, retryable: Collectio
         action = ""
         if isinstance(state, moves.MemberMoved) and (
             row.resume_message is moves.MoveResumeMessage.UNCONFIRMED
-            or (row.resume_message is moves.MoveResumeMessage.PENDING and ended)
+            or (row.resume_message is moves.MoveResumeMessage.PENDING and (ended if row.writer_ended is None else row.writer_ended))
         ):
             status = '<strong>Runs.</strong> The resume message is not confirmed.'
         elif isinstance(state, moves.MemberMoveFailed):
@@ -2132,31 +2139,36 @@ def _move_attention(move: moves.MoveProgress, zone: tzinfo, retryable: Collectio
             f'<tbody>{"".join(rows)}</tbody></table></div></details>')
 
 
-def _move_time_left(move: moves.MoveProgress, history: Sequence[moves.MoveProgress], now: datetime) -> str:
-    """Estimate the last parallel start from successful sessions in this group."""
+def _move_duration(seconds: float) -> str:
+    return f"{ceil(seconds / 60)} min" if seconds > 90 else f"{ceil(seconds)} s"
+
+
+def _move_start_seconds(move: moves.MoveProgress, history: Sequence[moves.MoveProgress]) -> float:
+    retries = {row.retry_batch for row in move.members if row.retry_batch}
+    cutoff = max((past.started for past in history if past.batch_id in retries), default=move.started)
     durations = [row.state.elapsed.total_seconds() for past in history
-                 if past.group == move.group and past.machine == move.machine and not past.active
+                 if past.group == move.group and past.machine == move.machine
                  for row in past.members if isinstance(row.state, moves.MemberMoved)
-                 and not row.state.later and row.state.elapsed > timedelta()]
-    # Each producer took 72 seconds to start in the Dec 17 automatic move.
-    usual = median(durations) if durations else 72.0
+                 and not row.state.later and row.state.elapsed > timedelta() and row.state.ended <= cutoff]
+    if durations:
+        return max(durations)
+    settings = conf.read_or_repository("shutdown", missing_keys_from_repository=True)
+    return settings.value("move.start_default_seconds", lambda raw: conf.positive_whole_seconds(raw))
+
+
+def _move_time_left(move: moves.MoveProgress, usual: float, now: datetime) -> str:
     remaining = 0.0
-    waiting = False
     for row in move.members:
         state = row.state
-        if isinstance(state, (moves.MoveQueued, moves.MemberWaiting)):
-            waiting |= isinstance(state, moves.MemberWaiting)
+        if isinstance(state, moves.MoveQueued):
             remaining = max(remaining, usual)
         elif isinstance(state, moves.MemberMoving):
             elapsed = max(0.0, (now - state.started).total_seconds())
-            longer = [duration for duration in durations if duration > elapsed]
-            estimate = median(longer) - elapsed if longer else usual - elapsed
-            remaining = max(remaining, estimate if estimate > 0 else usual / 2)
-    suffix = " after the wait" if waiting else " left"
-    return f"about {ceil(remaining)} s{suffix}"
+            remaining = max(remaining, usual - elapsed)
+    return f"about {_move_duration(remaining)} left" if remaining else ""
 
 
-def _move_member_lines(move: moves.MoveProgress) -> str:
+def _move_member_lines(move: moves.MoveProgress, usual: float, now: datetime | None) -> str:
     lines: list[str] = []
     for row in move.members:
         if row.kind is moves.MoveMemberKind.REQUEST:
@@ -2164,6 +2176,11 @@ def _move_member_lines(move: moves.MoveProgress) -> str:
         state = row.state
         if isinstance(state, moves.MemberWaiting):
             text = f"waits for {html.escape(state.holder)} to end."
+            if usual:
+                text += f" The start then takes about {_move_duration(usual)}."
+        elif isinstance(state, moves.MemberMoving) and now is not None and (now - state.started).total_seconds() > usual:
+            extra = (now - state.started).total_seconds() - usual
+            text = f"takes {_move_duration(extra)} longer than usual."
         elif row.retry_batch and isinstance(state, (moves.MemberMoving, moves.MoveQueued)):
             target = state.target if isinstance(state, moves.MemberMoving) else move.target
             text = f"starts on {html.escape(target)}." if isinstance(target, str) else "starts."
@@ -2178,7 +2195,8 @@ def _move_member_lines(move: moves.MoveProgress) -> str:
 
 
 def _move_current(move: moves.MoveProgress, zone: tzinfo, retryable: Collection[tuple[str, str]],
-                  time_left: str = "") -> str:
+                  usual: float = 0, now: datetime | None = None) -> str:
+    time_left = _move_time_left(move, usual, now) if now is not None and move.active else ""
     counts = _move_counts(move)
     total = counts.total()
     group_name = move.group.removesuffix("s") if total == 1 else move.group
@@ -2196,7 +2214,7 @@ def _move_current(move: moves.MoveProgress, zone: tzinfo, retryable: Collection[
     estimate = f'<small>{time_left}</small>' if time_left else ""
     status = f'<p class="mv-status"><strong>{_move_stage(move, zone)}</strong>{_move_count_text(counts)}{estimate}{action}</p>'
     stopped = _stopped_move_card(move, move.stopped) if move.stopped is not None else ""
-    return head + status + _move_bar(counts) + _move_member_lines(move) + _move_attention(move, zone, retryable) + stopped
+    return head + status + _move_bar(counts) + _move_member_lines(move, usual, now) + _move_attention(move, zone, retryable) + stopped
 
 
 def _move_history(history: Sequence[moves.MoveProgress], zone: tzinfo,
@@ -2253,7 +2271,8 @@ def _move_ended_at(move: moves.MoveProgress) -> datetime:
 
 def moves_board(history: Sequence[moves.MoveProgress], now: datetime, zone: tzinfo,
                 retryable: Collection[tuple[str, str]] = (), *,
-                shown_after_end: timedelta | Literal["configured"] = "configured") -> str:
+                shown_after_end: timedelta | Literal["configured"] = "configured",
+                saved: Sequence[moves.MoveProgress] | None = None) -> str:
     """Show running and recent moves. Keep earlier results available to the open page."""
     if shown_after_end == "configured":
         shown_after_end = timedelta(minutes=conf.read("review_links").whole(MOVES_SHOWN_AFTER_END_KEY))
@@ -2265,8 +2284,8 @@ def moves_board(history: Sequence[moves.MoveProgress], now: datetime, zone: tzin
     for move in history:
         if move is newest or move.active:
             active = " data-move-active" if move.active else ""
-            time_left = _move_time_left(move, history, now) if move.active else ""
-            current.append(f'<div class="mv-current"{active}>' + _move_current(move, zone, retryable, time_left) + "</div>")
+            usual = _move_start_seconds(move, history if saved is None else saved) if move.active else 0
+            current.append(f'<div class="mv-current"{active}>' + _move_current(move, zone, retryable, usual, now) + "</div>")
         elif shown_after_end > timedelta():
             result = _move_count_text(_move_counts(move))
             if not result and any(isinstance(row.state, moves.MemberMoveFailed) for row in move.members):
@@ -2525,7 +2544,8 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
     except (UnreadableQuotaState, InvalidQuotaThresholds) as error:
         reading = replace(reading, notes=(*reading.notes, str(error)), hand_steps=(*reading.hand_steps, str(error)))
         alerts = {}
-    history, retryable = _checked_move_history(moves.read_move_progress(), reading)
+    saved_moves = moves.read_move_progress()
+    history, retryable = checked_move_history(saved_moves, reading)
     profiles = _role_profiles(snapshot.text, profile_revision) if private_move else ""
     move_dialog = MOVE_DIALOG.format(profile_fields=MOVE_PROFILE_FIELDS if private_move else "",
                                      preview=MOVE_PREVIEW if private_move else "")
@@ -2534,7 +2554,7 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
                        pilot_groups=pilot_groups, pilot_enabled=pilot_enabled, account_settings=account_settings,
                        page_settings=settings, colors=colors)
     shown_after = timedelta(minutes=settings.whole(MOVES_SHOWN_AFTER_END_KEY))
-    body = (moves_board(history, reading.checked_at, reading.zone, retryable=retryable, shown_after_end=shown_after)
+    body = (moves_board(history, reading.checked_at, reading.zone, retryable=retryable, shown_after_end=shown_after, saved=saved_moves)
             + logins_board(reading, settings=account_settings, page_settings=settings, colors=colors)
             + github_unlock_board(reading, notice_days=account_settings.whole("github_unlock_notice_days"))
             + board

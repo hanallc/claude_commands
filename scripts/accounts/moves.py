@@ -1713,6 +1713,7 @@ class MoveMemberProgress:
     resume_command: str = field(default="", kw_only=True)
     waited_for: str = field(default="", kw_only=True)
     retry_batch: str = field(default="", kw_only=True, compare=False)
+    writer_ended: bool | None = field(default=None, kw_only=True, compare=False)
 
     def account_if_skipped(self, previous_group_account: str) -> str:
         if isinstance(self.state, MemberRetainedOnAccount):

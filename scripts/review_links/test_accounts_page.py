@@ -300,10 +300,53 @@ class MovesBoardTests(unittest.TestCase):
         now = AT + timedelta(seconds=45)
         active = replace(move, members=(replace(row, state=moves.MemberMoving(late, "claude1")),))
         self.assertIn("about 39 s left", accounts_page.moves_board((active,), now, timezone.utc))
-        past = replace(move, batch_id="b" * 32, members=move.members[:2])
+        success = replace(row, state=moves.MemberMoved(AT, timedelta(minutes=1), target="claude1"))
+        past = replace(move, batch_id="b" * 32, started=AT - timedelta(minutes=1), members=(success,))
         self.assertIn("about 27 s left", accounts_page.moves_board((active, past), now, timezone.utc))
         waiting = replace(active, members=(replace(row, state=moves.MemberWaiting(AT, "job")),))
-        self.assertIn("about 60 s after the wait", accounts_page.moves_board((waiting, past), now, timezone.utc))
+        self.assertIn("The start then takes about 60 s.", accounts_page.moves_board((waiting, past), now, timezone.utc))
+
+    def test_dec_17_producer_estimate_each_second(self) -> None:
+        move = replace(move_progress_fixture(), group="producers", machine="natedev")
+        durations = (18.2, 37.2, 39.0, 41.0, 41.8, 42.6, 43.1, 46.7, 48.0, 76.7, 81.3)
+        saved = tuple(replace(move, batch_id=f"{i:032x}", started=AT - timedelta(seconds=seconds),
+                              ended_at=AT, members=(replace(move.members[0], state=moves.MemberMoved(
+                                  AT, timedelta(seconds=seconds), target="claude1")),))
+                      for i, seconds in enumerate(durations))
+        long = replace(saved[0], members=(replace(move.members[0], state=moves.MemberMoved(
+            AT, timedelta(seconds=243), target="claude1")),))
+        active = replace(move, members=(replace(move.members[0], state=moves.MemberMoving(AT, "claude1")),))
+        history = (active, *saved, replace(long, group="units"), replace(long, machine="mac"))
+        for second in range(101):
+            with self.subTest(second=second):
+                card = accounts_page.moves_board(history, AT + timedelta(seconds=second), timezone.utc)
+                if second <= 81:
+                    self.assertIn(f"about {82 - second} s left", card)
+                    self.assertNotIn("longer than usual", card)
+                else:
+                    self.assertNotIn(" s left", card)
+                    self.assertIn(f"lfo takes {second - 81} s longer than usual.", card)
+        self.assertIn("about 5 min left", accounts_page.moves_board((active, long), AT, timezone.utc))
+
+    def test_a_retry_needs_its_own_writer_end_before_a_pending_warning(self) -> None:
+        move = move_progress_fixture()
+        at = AT + timedelta(minutes=2)
+        old = replace(move, members=move.members[:2], ended_at=at)
+        row = replace(old.members[1], state=moves.MemberMoved(at, timedelta(seconds=30), target="claude1"),
+                      resume_message=moves.MoveResumeMessage.PENDING)
+        retry = replace(old, batch_id="e" * 32, retry_of=old.batch_id, started=at, members=(row,),
+                        ended_at=None, initiator=moves.MoveInitiator.CONSOLE)
+        for attempt, warnings in ((retry, 0), (replace(retry, ended_at=at), 1), (replace(retry, writer_dead=True), 1),
+                                  (replace(retry, members=(replace(row, resume_message=moves.MoveResumeMessage.SENT),)), 0)):
+            history = accounts_page.join_move_retries((attempt, old))
+            card = accounts_page.moves_board(history, at, timezone.utc)
+            self.assertEqual(card.count("The resume message is not confirmed."), warnings)
+            self.assertIn('aria-label="2 running"', card)
+        other = replace(retry, batch_id="f" * 32, started=at + timedelta(seconds=1), ended_at=at + timedelta(seconds=2),
+                        members=(old.members[0],))
+        joined, = accounts_page.join_move_retries((other, retry, old))
+        self.assertIsNone(joined.ended_at)
+        self.assertNotIn("mv-attention", accounts_page.moves_board((joined,), at, timezone.utc))
 
     def test_a_success_after_the_session_read_removes_the_old_failure(self) -> None:
         move = move_progress_fixture()
@@ -318,7 +361,7 @@ class MovesBoardTests(unittest.TestCase):
         with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
               patch.object(shutdown_record, "active", return_value=False),
               patch.object(moves, "recorded_move_routes", return_value={"": moves.LocalMoveRoute()})):
-            history, actions = accounts_page._checked_move_history((retry, old), reading)  # pyright: ignore[reportPrivateUsage]
+            history, actions = accounts_page.checked_move_history((retry, old), reading)
         board = accounts_page.moves_board(history[1:], at, timezone.utc, actions)
         self.assertIn('aria-label="2 running"', board)
         self.assertNotIn("mv-attention", board)
@@ -345,12 +388,12 @@ class MovesBoardTests(unittest.TestCase):
         retry = replace(old, batch_id="e" * 32, retry_of=old.batch_id, started=at, members=(row,),
                         initiator=moves.MoveInitiator.CONSOLE)
         unrelated = replace(retry, retry_of="")
-        separate = accounts_page._join_move_retries((unrelated, old))  # pyright: ignore[reportPrivateUsage]
+        separate = accounts_page.join_move_retries((unrelated, old))
         self.assertEqual(len(separate), 2)
         for attempt, text, count in ((retry, "praxis starts on claude1.", "1 starting, 1 running"),
                                      (replace(retry, members=(replace(row, state=moves.MemberMoved(
                                          at, timedelta(seconds=30), target="claude1")),)), "praxis moved.", "2 running")):
-            history, actions = accounts_page._checked_move_history((attempt, old), sort_reading())  # pyright: ignore[reportPrivateUsage]
+            history, actions = accounts_page.checked_move_history((attempt, old), sort_reading())
             self.assertEqual([item.batch_id for item in history], [old.batch_id])
             card = accounts_page.moves_board(history, at, timezone.utc, actions)
             self.assertIn(text, card)

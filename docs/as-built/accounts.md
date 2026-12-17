@@ -1548,9 +1548,11 @@ The card uses neutral text and counts during the move. Only an ended move can sh
 
 A later success replaces the failed count and line. An older session read cannot reverse that result.
 
-The card estimates the longest remaining parallel start. It uses successful session durations for the group on the same machine.
-It uses 72 seconds without samples. A held session shows the estimate after the wait.
-When all samples are shorter than the elapsed time, the card estimates half the usual duration remains.
+The card uses the longest successful start for this group on this machine before the move or latest retry.
+Without a sample, it uses `move.start_default_seconds` in `config/shutdown.conf` (72 seconds).
+It subtracts each row's elapsed time and shows the largest time left. Above 90 seconds it shows minutes.
+A waiting row shows the expected start time after the job ends.
+A late row shows how much longer it takes than usual.
 
 The heading and attention table use the group name. Each count uses its own singular or plural form.
 
