@@ -195,15 +195,6 @@ def find_worker(record: staff.StaffSnapshot, owner: staff.StaffId, name: str) ->
     return next((row for row in record.children(owner, "worker") if name in (row.name, row.id)), None)
 
 
-def document_job_caller(record: staff.StaffSnapshot, native: str) -> staff.StaffRow:
-    """Admit an active test producer, showrunner or unit director."""
-    owner = staff.resolve_native_owner(record, native)
-    if (isinstance(owner, (staff.StaffOwner, staff.LegacyOwner)) and is_test_kind(owner.row.kind)
-            and base_kind(owner.row.kind) in ("producer", "showrunner", "unit")):
-        return owner.row
-    raise AdmissionRefused("The caller has no active test producer, showrunner or unit record.")
-
-
 def admit(name: str, run: Path, *, reference: str = "") -> WorkerStartAllowed:
     """Refuse before starting a backend or taking lifecycle, inbox or roster locks."""
     try:

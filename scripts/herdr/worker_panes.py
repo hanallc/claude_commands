@@ -2534,10 +2534,9 @@ def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | Worker
                 return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, held.blocker)
             record = staff.snapshot()
             existing = worker_admission.find_worker(record, parent, name.value)
-            if (existing is not None and is_test_kind(existing.kind)
-                    and isinstance(existing.job_binding, staff.DocumentJobBinding)):
+            if existing is not None and existing.is_document_worker:
                 return AdmissionRefused("A document job cannot resume as an ordinary worker.\n" +
-                                        "An ordinary launch does not apply the saved document access rules.")
+                                        "Run `/astra_review --retry <run folder>` or repeat the original `assign.sh` command with the same request ID.")
             if (isinstance(design_claim, staff.DesignWorkerClaim) and existing is not None
                     and existing.design_claim != design_claim):
                 return AdmissionRefused("the worker belongs to another role")
