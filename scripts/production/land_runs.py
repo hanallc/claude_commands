@@ -114,9 +114,10 @@ STAFF_ROWS_COMMAND = "~/.claude/scripts/lib/py ~/.claude/scripts/production/staf
 
 def merge_unit(registry: conf.ConfigRead | None = None,
                members: staff.StaffSnapshot | None = None) -> staff.StaffRow | None:
-    """Resolve lanes.exempt_unit, a staff ID or a unique exact name, to its staff row; give None when it is unset.
+    """Resolve lanes.exempt_unit, a staff ID or a unique exact name, to its staff row.
 
-    Raise target_config.ConfigError when no single row matches or the staff file is unreadable.
+    Give None when the value is unset or the machine has no staff file, such as an AWS gate host: no unit runs there.
+    Raise target_config.ConfigError when no single row matches or the staff file exists and is unreadable.
     """
     value = target_config.lane_exempt_staff(registry)
     if not value:
@@ -124,6 +125,8 @@ def merge_unit(registry: conf.ConfigRead | None = None,
     setting = f"{target_config.LANE_EXEMPT_UNIT_KEY}={value!r}"
     try:
         members = staff.local_snapshot() if members is None else members
+    except staff.StaffAbsent:
+        return None
     except staff.StaffUnreadable as error:
         raise target_config.ConfigError(
             f"{setting}: cannot read the staff file ({error}). Run `{STAFF_ROWS_COMMAND}` to show the rows.") from error

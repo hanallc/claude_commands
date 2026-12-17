@@ -173,7 +173,12 @@ class MergeUnitTests(unittest.TestCase):
             with self.subTest(value=value), exempt_staff(), patch.object(target_config, "lane_exempt_staff", return_value=value):
                 self.assertEqual(land_runs.merge_staff_id(), EXEMPT_ID if value else None)
 
-    def test_an_exempt_unit_with_no_row_or_no_staff_file_is_refused_with_the_key_and_the_command(self) -> None:
+    def test_a_machine_with_no_staff_file_has_no_exempt_unit(self) -> None:
+        with (patch.object(staff, "local_snapshot", side_effect=staff.StaffAbsent("no staff record")),
+              patch.object(target_config, "lane_exempt_staff", return_value=EXEMPT_NAME)):
+            self.assertIsNone(land_runs.merge_staff_id())
+
+    def test_an_exempt_unit_with_no_row_or_an_unreadable_staff_file_is_refused_with_the_key_and_the_command(self) -> None:
         cases = {"no row": (exempt_staff(), "no staff row has this ID or name"),
                  "unreadable": (patch.object(staff, "local_snapshot", side_effect=staff.StaffUnreadable("bad record")),
                                 "cannot read the staff file")}
