@@ -911,7 +911,7 @@ def claim_question(status: DeliveryStatus, delivery: VerifiedQuestionAttempt,
             lock.close()
         if not isinstance(error, Exception):
             raise
-        _finish_unstarted_question(status, path, error, record, claimed)
+        _finish_unstarted_question(path, error, record, claimed)
         return question_envelope(page, record)
 
 
@@ -920,7 +920,7 @@ def ready_and_claim_question(status: DeliveryStatus, path: Path, record: Questio
     try:
         delivery = ready_question(path, record, saved)
     except Exception as error:
-        _finish_unstarted_question(status, path, error, record)
+        _finish_unstarted_question(path, error, record)
         return question_envelope(saved.page(), record)
     return claim_question(status, delivery)
 
@@ -1072,7 +1072,7 @@ def _question_error(row: str, error: Exception) -> None:
     print(f"review-links question {row}: " + " ".join(str(error).splitlines()), file=sys.stderr)
 
 
-def _finish_unstarted_question(status: DeliveryStatus, path: Path, error: Exception,
+def _finish_unstarted_question(path: Path, error: Exception,
                                record: QuestionAttempt, *alternatives: QuestionAttempt) -> None:
     """Record one failure without scheduling another attempt."""
     closed = isinstance(error, ClosedQuestionSource)
@@ -1112,7 +1112,7 @@ def deliver_page_question(delivery: PageQuestionSend, status: DeliveryStatus) ->
             return DeliveryUnconfirmed()
         except Exception as error:
             with status.locked():
-                _finish_unstarted_question(status, path, error, job.record, sending)
+                _finish_unstarted_question(path, error, job.record, sending)
             return DeliveryUnconfirmed()
         failed = result.state is QuestionSendState.FAILED
         studio = delivery.row.startswith("List item ")
@@ -1203,7 +1203,7 @@ def recover_page_question(status: DeliveryStatus, path: Path, record: QuestionAt
             return
         except Exception as error:
             with status.locked():
-                _finish_unstarted_question(status, path, error, record)
+                _finish_unstarted_question(path, error, record)
             return
         deliver(delivery, status)
 

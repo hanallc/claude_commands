@@ -6209,7 +6209,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.next_attachment_retry: float = time.monotonic() + PAGE_ATTACHMENT_RETRY_SECONDS
         self.next_tailscale_check: float = time.monotonic() + settings.number("tailscale_check_seconds")
         self.next_sweep: float = time.monotonic() + settings.number("snapshot_sweep_seconds")
-        self.studio_notice_recovery: threading.Thread | None = None
+        self.studio_review_recovery: threading.Thread | None = None
         self.image_answer_recovery: threading.Thread | None = None
         self.image_answer_retries: dict[tuple[str, str], images.FeedbackRetry] = {}
         self.image_answer_maintenance: image_store.AnswerMaintenance = image_store.AnswerMaintenance()
@@ -6787,7 +6787,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             captures = tuple(self._capture_workers)
         # Delivery recovery also writes receipts and closeout files.
         for worker in (self.refusal_index_recovery, self._list_projection_thread, *self._startup_workers,
-                       self.image_answer_recovery, self.studio_notice_recovery, self.alert_recovery,
+                       self.image_answer_recovery, self.studio_review_recovery, self.alert_recovery,
                        self.studio_notice_recovery, *captures):
             if worker is not None:
                 worker.join(max(0, deadline - time.monotonic()))
@@ -6946,14 +6946,14 @@ class ReviewLinksServer(ThreadingHTTPServer):
                     raise CodeChanged(f"code changed: {path}")
             self.module_stamps.update(stamps)
             if (self.delivery_status.has_deferred_studio_notices()
-                    and (self.studio_notice_recovery is None or not self.studio_notice_recovery.is_alive())):
+                    and (self.studio_review_recovery is None or not self.studio_review_recovery.is_alive())):
                 def recover_studio_notices() -> None:
                     with reply_tokens.serving(self.store_folder):
                         change_page.recover_deferred_studio_notices(self.delivery_status, stopping=self._stopping.is_set)
 
-                self.studio_notice_recovery = threading.Thread(
-                    target=recover_studio_notices, name="Studio notice recovery", daemon=True)
-                self.studio_notice_recovery.start()
+                self.studio_review_recovery = threading.Thread(
+                    target=recover_studio_notices, name="Studio review notice recovery", daemon=True)
+                self.studio_review_recovery.start()
             retry_faults = now >= self.next_fault_retry and review_save_bug.has_saved_faults()
             if ((retry_faults or self.delivery_status.has_deferred_alerts())
                     and (self.alert_recovery is None or not self.alert_recovery.is_alive())):
