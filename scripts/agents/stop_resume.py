@@ -6400,6 +6400,7 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
             outcome = ResumePending(identity, target, resumed.reason)
         locked = locks[session]
         if isinstance(outcome, ClaudeUp):
+            batch.results[session] = outcome
             _complete_recovered_restart(locked, outcome, batch)
             director = deferred_workers.get(session)
             if director is not None:

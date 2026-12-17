@@ -480,7 +480,8 @@ After the wait, the move sends `SIGKILL` only to a process that still holds a pr
 If it sends no `SIGKILL`, the move checks the same process for exit again.
 Each confirmed holder exit lets the move retry that row for up to `upkeep_row_wait_seconds`.
 The move retries recovered rows one at a time. The holder check can continue while a recovered row starts.
-Once the move confirms the target account, it removes the recovered restart entry under the row lock it holds.
+The batch saves the confirmed start before it removes the restart entry under the row lock.
+A cleanup error leaves the session result and the progress record marked as moved.
 This includes a row that was already on the target account.
 If removal fails, the move reports the row and the restart record path.
 If the move cannot end a proved holder or take the row, it reports the holder when known and gives a retry command.
