@@ -3166,6 +3166,28 @@ class SendTests(SendFixture):
                     self.assertEqual(send.pending(target).count("Native queue body"), 1)
                     self.assertEqual(send.pending(target), "")
 
+    def test_incomplete_roster_keeps_a_staff_message_until_the_next_session(self) -> None:
+        self.staff_member("director-id", "sdlc")
+        member = self.staff_rows["director-id"]
+        observed = roster.Roster([], ["herdr agents:w2C:p3F: pane evidence is unknown"])
+        body = "Check the merge."
+        with (mock.patch.object(roster, "roster", return_value=observed),
+              mock.patch.object(roster, "peer_roster") as peer,
+              redirect_stdout(io.StringIO()) as output):
+            code = send.main(["--to", member.name, "--from", "natemerge", "--text", body])
+        self.assertEqual(code, 0, output.getvalue())
+        self.assertTrue(output.getvalue().startswith("KEPT: "), output.getvalue())
+        peer.assert_not_called()
+        self.assertEqual(self.relayed, [])
+        owner = send.staff_queue_key(member.id)
+        entry, = send.read_queue(send.queue_path(owner))
+        self.assertEqual((entry["to"], entry["text"]), (owner, body))
+        self.session("next-session", "new registry name")
+        self.staff_rows = {str(member.id): replace(member, current_session=staff.StaffId("next-session"))}
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "next-session"}):
+            self.assertEqual(send.pending(None).count(body), 1)
+            self.assertEqual(send.pending(None), "")
+
     def test_absent_staff_recipient_keeps_its_queue_until_claude_returns(self) -> None:
         member = self.staff_rows["recipient"]
         route = send.resolve_recipient(member.name, send.LocalOnly(), roster.Roster([], []),

@@ -2016,9 +2016,11 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
 
     def test_local_problems_prevent_unproven_bare_name_fallback_to_the_peer(self) -> None:
         director = self.row("queue", "codex:director-thread", machine="natedev")
-        self.peer([self.row("absent here", "codex:peer")])
+        self.peer([self.row("visitor", "codex:peer")])
+        # The peer fixture also registers the name locally. Only the peer knows this name.
+        del self.staff_rows["peer"]
         for target, expected_status, problems in (
-            ("absent here", 2, ["worker source unreadable"]),
+            ("visitor", 2, ["worker source unreadable"]),
             ("queue-unit", 0, ["worker source unreadable"]),
             ("queue-unit", 0, []),
         ):
@@ -2026,7 +2028,8 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
                 self.local = self.recipient_roster([director], problems)
                 status, output, errors = self.run_main(target)
                 self.assertEqual(status, expected_status, output + errors)
-                if target == "absent here":
+                if target == "visitor":
+                    self.assertIn("absence of visitor here is not proven", errors)
                     self.assertNotIn("worker source unreadable", errors)
                     self.assertIn("roster problems omitted: 1; run ~/.claude/scripts/lib/py "
                                   + "~/.claude/scripts/message/roster.py", errors)
