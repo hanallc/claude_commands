@@ -96,7 +96,7 @@ def calls(tree: ast.AST, target: str) -> list[ast.Call]:
 
 class DenyRuleReachTests(TestCase):
     def test_delegate_ask_rule_reaches_the_skill_command(self) -> None:
-        from scripts.production.delegate import DELEGATE_ASK_RULE
+        from scripts.production.delegate import DELEGATE_ASK_RULES
         from scripts.production.stall_watch import PendingTool, delegate_command
 
         root = SCRIPTS.parent
@@ -105,12 +105,55 @@ class DenyRuleReachTests(TestCase):
         match, = re.finditer(r"^\S+ \S+/delegate\.py --to .+$", skill, flags=re.MULTILINE)
         command = match.group()
         command = command.replace("<agent>", "builds").replace("<exact words>", "go check Mac")
-        self.assertEqual(DELEGATE_ASK_RULE, "Bash(*scripts/production/delegate.py*)")
-        self.assertIn(f'`"{DELEGATE_ASK_RULE}"`', guide)
-        self.assertTrue(fnmatchcase(command, DELEGATE_ASK_RULE[5:-1]))
+        expected = (
+            "Bash(~/.claude/scripts/lib/py ~/.claude/scripts/production/delegate.py *)",
+            "Bash(/home/natepiano/.claude/scripts/lib/py /home/natepiano/.claude/scripts/production/delegate.py *)",
+            "Bash(/Users/natepiano/.claude/scripts/lib/py /Users/natepiano/.claude/scripts/production/delegate.py *)",
+            "Bash(/Users/natemccoy/.claude/scripts/lib/py /Users/natemccoy/.claude/scripts/production/delegate.py *)",
+            "Bash(scripts/lib/py scripts/production/delegate.py *)",
+            "Bash(./scripts/lib/py scripts/production/delegate.py *)",
+        )
+        self.assertEqual(DELEGATE_ASK_RULES, expected)
+        for rule in expected:
+            self.assertIn(f'`"{rule}"`', guide)
+        self.assertTrue(fnmatchcase(command, expected[0][5:-1]))
         pending = PendingTool("toolu_delegate", "Bash", {"command": command}, 0)
         self.assertEqual(delegate_command(pending), (command, "builds"))
-        self.assertIsNone(delegate_command(pending._replace(input={"command": f'echo "{command}"'})))
+        self.assertIsNone(delegate_command(pending._replace(name="Edit")))
+        self.assertIsNone(delegate_command(None))
+
+    def test_delegate_rules_reach_cd_and_env_forms(self) -> None:
+        from scripts.production.delegate import DELEGATE_ASK_RULES
+        from scripts.production.stall_watch import PendingTool, delegate_command
+
+        for rule in DELEGATE_ASK_RULES:
+            glob = rule[5:-1]
+            command = glob.removesuffix("*") + "--to 'builds' --words 'go check Mac'"
+            for prefix in ("", "cd x && ", "VAR=1 ", "env ", "/usr/bin/env ", "env -C x ",
+                           "cd x && VAR=1 /usr/bin/env -C '/work tree' "):
+                wrapped = prefix + command
+                with self.subTest(command=wrapped):
+                    self.assertTrue(fnmatchcase(wrapped.removeprefix(prefix), glob))
+                    call = PendingTool("toolu_delegate", "Bash", {"command": wrapped}, 0)
+                    self.assertEqual(delegate_command(call), (wrapped, "builds"))
+
+    def test_delegate_rules_ignore_text_and_other_launchers(self) -> None:
+        from scripts.production.delegate import DELEGATE_ASK_RULES
+        from scripts.production.stall_watch import PendingTool, delegate_command
+
+        globs = tuple(rule[5:-1] for rule in DELEGATE_ASK_RULES)
+        for glob in globs:
+            command = glob.removesuffix("*") + '--to builds --words "go check Mac"'
+            for other in (
+                f"echo {command}", f"echo '{command}'", f"'{command}'", f"cd x && echo '{command}'",
+                f"grep -F 'Bash({glob})' settings.json", "grep -F 'scripts/production/delegate.py' commands/delegate.md",
+                f"{PYTHON} ~/.claude/scripts/message/send.py --to builds --text '{command}'",
+                f"{PYTHON} ~/.claude/scripts/production/the_list.py record <<'WORDS'\n{command}\nWORDS",
+                "python3 " + command.split(" ", 1)[1], "/other/scripts/lib/py " + command.split(" ", 1)[1],
+            ):
+                with self.subTest(command=other):
+                    self.assertFalse(any(fnmatchcase(other, pattern) for pattern in globs))
+                    self.assertIsNone(delegate_command(PendingTool("toolu_delegate", "Bash", {"command": other}, 0)))
 
     def test_top_priority_ask_rules_are_installed(self) -> None:
         from scripts.production.stall_watch import TOP_PRIORITY_ASK_RULES
