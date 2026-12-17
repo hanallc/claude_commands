@@ -20,6 +20,7 @@ from scripts.hooks import codex_hooks
 from scripts.lib import models_registry, process_start
 from scripts.lib.agent_program import resolve_program
 from scripts.lib.script_envelope import script_prompt
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import session_records
@@ -625,7 +626,7 @@ class DocumentJobCleanupTests(StaffTestCase):
         result = subprocess.run(
             [codex, "sandbox", "-c", 'sandbox_mode="read-only"', "--", "sh", "-c",
              "cat plan.md && echo changed > plan.md"],
-            cwd=self.root, env={**os.environ, "CODEX_HOME": str(self.root)}, capture_output=True, text=True, timeout=5,
+            cwd=self.root, env={**os.environ, "CODEX_HOME": str(self.root)}, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS,
         )
         self.assertEqual(result.stdout, "Original plan\n", result.stderr)
         self.assertNotEqual(result.returncode, 0)
