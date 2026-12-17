@@ -330,6 +330,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/aws_target/aws_target.py` | read | Duty selects the AWS cost and gate fault notices. |
 | `scripts/aws_target/cloud_gate.py` | read | Duty selects the AWS gate fault notices. |
 | `scripts/aws_target/config.py` | read | Duty is the type of the alert recipient settings. |
+| `scripts/build_targets/exempt_test_support.py` | read | StaffId, StaffRow and StaffSnapshot; the fixture patches local_snapshot with the lane exempt unit row |
 | `scripts/build_targets/working_set.py` | read | local_snapshot |
 | `scripts/build_hold/build_hold.py` | read | snapshot, initial_snapshot, by_id, by_member_reference; holder keys are fixed staff ids, and the current name, session and message address come from the row |
 | `scripts/build_hold/owning_session.py` | read | local_snapshot, OpenRun; `run_resolution` matches the run folder to a row's open run and takes its current session |
@@ -343,7 +344,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/copies/remote_copy_records.py` | read | `RetiredCopyCleanupRequest` records the staff row, retirement token, and machine for mirror removal. |
 | `scripts/build_queue/build_queue.py` | read | caller_identity |
 | `scripts/build_queue/admission_alerts.py` | read | `Duty.BUILD_QUEUE_ALERTS` selects the recipient for a source refusal. |
-| `scripts/build_queue/admission_records.py` | read | caller_identity |
+| `scripts/build_queue/admission_records.py` | read | caller_identity; local_snapshot gives the current name of the lane exempt unit |
 | `scripts/build_queue/admission_client.py` | read | snapshot, by_id, StaffId; resolve BUILDLOG_OWNER_STAFF_ID only when the caller has no session identity |
 | `scripts/build_queue/admission_service.py` | read | `local_snapshot`, `by_member_reference`, `resolve_member_reference`, `unit_by_worktree`, and `by_worktree` resolve queue owners. `Duty` selects recipients for queue reading and placement alerts. |
 | `scripts/build_queue/admission_state.py` | read | `StaffId` identifies the gate slot owner in a saved grant. |

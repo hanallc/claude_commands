@@ -86,6 +86,8 @@ from scripts.build_queue.admission_test_support import (
 from scripts.build_queue.placement_test_support import (
     PlacementFixture, aws_gate_request, local_candidate, read_aws_gate_evidence,
 )
+from scripts.build_targets import target_config
+from scripts.build_targets.exempt_test_support import EXEMPT_LINE, EXEMPT_NAME, exempt_staff
 from scripts.build_targets.target_config import ANY_ELIGIBLE_TARGET
 from scripts.build_targets.gate_targets import PARENT_RESERVATION
 
@@ -12864,7 +12866,9 @@ class ServiceTests(unittest.TestCase):
                 state.reservations[episode] = replace(record, queue_waiter={
                     **record.queue_waiter, "session_name": "", "session_id": director.current_session})
             _ = (fixture.state_dir / "state.json").write_text(wire.encode_record(state))
-            with mock.patch.object(staff, "local_snapshot", return_value=members) as read_staff:
+            # The fixture config names no lane exempt unit, so the one staff read is the restore read.
+            with (mock.patch.object(staff, "local_snapshot", return_value=members) as read_staff,
+                  mock.patch.object(target_config, "lane_exempt_staff", return_value="")):
                 fixture.restart()
             read_staff.assert_called_once_with()
             self.assertEqual([record.queue_waiter.get("session_name") for record in fixture.server.reservations.values()],
@@ -16973,13 +16977,14 @@ class VerifyRunSlotTests(unittest.TestCase):
     def test_exempt_verify_runs_locally_without_taking_a_slot(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture
 
-        with PlacementFixture() as fixture:
-            self.configure(fixture, 1)
+        with PlacementFixture() as fixture, exempt_staff():
+            fixture.configure(next_step_gap_seconds=60)
+            _ = write_config_fixture(fixture.root / "build_targets.conf", f"lanes.natedev.fixture=1\n{EXEMPT_LINE}")
             _ = self.grant(fixture, self.verify_step(fixture, unit="builds"))
-            exempt = self.verify_step(fixture, unit="natemerge")
+            exempt = self.verify_step(fixture, unit=EXEMPT_NAME)
             # Exercise an older client before its first placement request.
             legacy = wire.VerifyRunSlotRequest(wire.Owner(exempt.owner.pid, exempt.owner.start_time),
-                                               "fixture", "", unit="natemerge")
+                                               "fixture", "", unit=EXEMPT_NAME)
             self.assertEqual(fixture.server.handle_request(legacy), [wire.Ok()])
             _ = self.grant(fixture, exempt)
             self.assertEqual(len(fixture.server.verify_run_slots), 1)

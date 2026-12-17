@@ -4,6 +4,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path, PurePosixPath
+from unittest import mock
 
 from scripts.production import producer_names, staff
 
@@ -43,8 +44,11 @@ class ProducerNameTests(unittest.TestCase):
                                current_session=staff.StaffId("00000000-0000-4000-8000-0000000000f4"),
                                former_names=("linus", "report")),
                 staff.StaffRow(staff.StaffId("00000000-0000-4000-8000-0000000000f5"), "producer", "morty", parent,
-                               current_session=staff.StaffId("00000000-0000-4000-8000-0000000000f6")))
-        self.assertEqual(producer_names.session_names(staff.StaffSnapshot(rows)), frozenset({"natemerge", "linus"}))
+                               current_session=staff.StaffId("00000000-0000-4000-8000-0000000000f6")),
+                staff.StaffRow(staff.StaffId("00000000-0000-4000-8000-0000000000f7"), "unit", "fixture-host", parent,
+                               current_session=staff.StaffId("00000000-0000-4000-8000-0000000000f8")))
+        with mock.patch.object(producer_names, "machine_names", return_value=frozenset({"fixture-host"})):
+            self.assertEqual(producer_names.session_names(staff.StaffSnapshot(rows)), frozenset({"natemerge", "linus"}))
 
     def test_hits_name_the_file_and_line(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

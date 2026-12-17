@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import cast, override
 
+from scripts.build_targets import target_config
+from scripts.lib import machines
 from scripts.production import staff
 from scripts.production.development_roles import base_kind
 
@@ -76,10 +78,10 @@ def name_hits(root: Path, paths: Iterable[PurePosixPath], names: Iterable[str]) 
     return hits
 
 
-# Showrunner and unit names that also mean a machine, a repository, a branch or a common word.
+# Showrunner and unit names that also mean a repository, a branch or a common word.
 # The scan does not look for them. Each value says what the name means outside staff.
+# machine_names() gives the names that also mean a machine.
 SESSION_LEFT_OUT: dict[str, str] = {
-    "natedev": "a machine",
     "aws": "a build target and its machines",
     "hana": "a repository and its app",
     "hanadocs": "a repository",
@@ -112,10 +114,18 @@ RECORD_COPIES = frozenset({"builds_page_real_rows.json", "memory_page_proof.mjs"
                            "fake_unit_host.py", "push_catalog.py", "push_texts_reviewed.json"})
 
 
+def machine_names() -> frozenset[str]:
+    """The home machine and each configured host name, from the source that the machine name lint uses."""
+    names = [target_config.local_target().name,
+             *(name for workstation in machines.workstations() for name in workstation.host_names)]
+    return frozenset(name.casefold() for name in names if name)
+
+
 def session_names(record: staff.StaffSnapshot) -> frozenset[str]:
-    """The current and former names of every showrunner and unit row, less the names in SESSION_LEFT_OUT."""
+    """The current and former names of every showrunner and unit row, less machine names and SESSION_LEFT_OUT."""
+    left_out = machine_names() | SESSION_LEFT_OUT.keys()
     return frozenset(name for row in record.all_rows if base_kind(row.kind) in ("showrunner", "unit")
-                     for name in row.current_and_former_names if name.casefold() not in SESSION_LEFT_OUT)
+                     for name in row.current_and_former_names if name.casefold() not in left_out)
 
 
 def producer_names(record: staff.StaffSnapshot) -> frozenset[str]:
