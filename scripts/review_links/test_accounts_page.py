@@ -70,8 +70,6 @@ LOGIN_CARD_SETTINGS = (
 
 
 DOCUMENT_JOB_PROFILES = (
-    ("design_roles.codex.{role}", "[assignments]\ndesign_roles=codex\n"
-     + "[design_roles.codex]\ndesigner=astra:{effort}\nreviewer=astra:xhigh\n"),
     ("roles.{role}", "[roles]\ndesigner=codex:astra:{effort}\ndesign_reviewer=codex:astra:xhigh\n"),
 )
 
@@ -3101,8 +3099,8 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
 
     def test_accounts_refresh_gives_the_context_snapshot_to_each_registry_reader(self) -> None:
         families = "[claude.families]\nfable=fable\nopus=claude-opus-5-5\n"
-        first = "[compact_windows]\nunit=283800\n[production.claude]\ndirector=fable:high\n" + families
-        newer = "[compact_windows]\nunit=308000\n[production.claude]\ndirector=opus:high\n" + families
+        first = "[compact_windows]\nunit=283800\n[roles]\nunit=claude:fable:high\n" + families
+        newer = "[compact_windows]\nunit=308000\n[roles]\nunit=claude:opus:high\n" + families
         registry = Path(os.environ["MODELS_CONFIG_FILE"])
         physical_reads = iter((first, newer))
         read_paths: list[Path] = []
@@ -3138,8 +3136,8 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
         for source, expected in (
             (installed, {"compact_windows": {"unit": "284000", "producer": "300000"}}),
             (installed + "[roles]\nunit=claude:opus:high\n", {
-                "compact_windows": {"unit": "284000", "producer": "300000"},
-                "roles": {"unit": "claude:opus:high"},
+                'compact_windows': {'unit': '284000', 'producer': '300000'},
+                'roles': {'unit': 'claude:opus:high'},
             }),
         ):
             with self.subTest(source=source), patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "0"}):

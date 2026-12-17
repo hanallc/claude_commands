@@ -3994,6 +3994,8 @@ def group_model_families(group: ClaudeGroup) -> frozenset[refusals.ModelFamily |
         text = models_registry.registry_text(models_registry.registry_path(os.environ))
         sections = registry_rows.parse_registry(text)
         roles = registry_rows.role_values(text)
+    except registry_rows.ObsoleteRoleSection:
+        raise
     except (OSError, ValueError):
         return frozenset()
     known = refusals.registry_families(sections)
@@ -4010,19 +4012,7 @@ def group_model_families(group: ClaudeGroup) -> frozenset[refusals.ModelFamily |
             if profile.family == "claude":
                 families.add(refusals.model_family(profile.model, known))
     if ("roles", f"{role}.model") not in roles:
-        if group == "producers":
-            section, key = models_registry.PRODUCER_PROFILE_ROW
-            try:
-                profile = models_registry.parse_producer_profile(sections.get(section, {}).get(key, ""))
-            except ValueError:
-                families.add(refusals.UNKNOWN_FAMILY)
-            else:
-                if profile.family == "claude":
-                    families.add(refusals.model_family(profile.model, known))
-        else:
-            key = "director" if group == "units" else "showrunner"
-            model = sections.get("production.claude", {}).get(key, "").partition(":")[0]
-            families.add(refusals.model_family(model, known))
+        families.add(refusals.UNKNOWN_FAMILY)
     return frozenset(families)
 
 
@@ -4032,13 +4022,12 @@ def _hand_move_producer_settings(configuration: models_registry.LaunchModelConfi
     from scripts.production import staff
 
     names: tuple[str, ...] = ()
-    if registry_rows.approved_role_form(configuration.text):
-        try:
-            with settings_report_scope():
-                members = eligible_producers(staff.local_snapshot(), "claude")
-            names = tuple(dict.fromkeys(row.name for row in members))
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass
+    try:
+        with settings_report_scope():
+            members = eligible_producers(staff.local_snapshot(), "claude")
+        names = tuple(dict.fromkeys(row.name for row in members))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
     for name in names or ("",):
         try:
             yield models_registry.producer_launch_settings(name=name, configuration=configuration)
@@ -12282,7 +12271,10 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
                 print(path)
             return 0
         if options.action == "placement":
-            print(placement_report(account_config=account_config))
+            try:
+                print(placement_report(account_config=account_config))
+            except registry_rows.ObsoleteRoleSection as error:
+                raise AccountsError(str(error)) from error
             return 0
         if options.action == "exec":
             if options.bare:

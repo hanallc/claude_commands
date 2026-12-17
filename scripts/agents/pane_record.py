@@ -114,7 +114,7 @@ def producer_launch_request(row: staff.StaffRow, native: staff.StaffId, folder: 
                             pane_launch.ProducerOwnerFromStaff.CURRENT) -> pane_launch.ProducerLaunchRequest:
     """Bind a producer publication to the staff owner and launch profile."""
     if not is_test_kind(row.kind) or (not isinstance(fork, pane_launch.ProducerForkReceipt)
-                                     and not models_registry.producer_profile_is_bound(row.name, configuration, kind=row.kind)):
+                                     and not models_registry.producer_profile_is_bound(row.name, configuration)):
         return pane_launch.ProducerLaunchRequest(row.id, native, settings.kind, folder, home)
     generation = (row.ownership.generation if isinstance(row.ownership, staff.RecordedOwnership)
                   else pane_launch.ProducerOwnerFromStaff.CURRENT)

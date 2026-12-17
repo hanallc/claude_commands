@@ -71,7 +71,7 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
         _ = self.enterContext(patch.object(add_showrunner, "local_machine", return_value="natedev"))
         self.env.update(config_environment(self.root / "config"))
         registry = write_registry(self.root / "pilot-models.conf", {
-            "roles": {f"showrunner.{prefix}-{case}.model": PILOT_PROFILE for case in cases},
+            "roles": {f"showrunner.{prefix}-{case}": PILOT_PROFILE for case in cases},
         })
         cache = self.root / "pilot-models-cache.json"
         _ = cache.write_text(json.dumps({"models": [{"slug": "gpt-6-astra", "visibility": "list",
@@ -449,7 +449,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         worktree = self.unit_tree(pilot.name)
         row = self.prepare_restored_worktree(pilot.name, worktree, branch=f"{pilot.name}-worktree")
         key = staff.test_unit_profile_key(row.id)
-        _ = write_registry(pilot.registry, {"roles": {key: PILOT_PROFILE}}, update=True)
+        _ = write_registry(pilot.registry, {"roles": {key.removesuffix(".model"): PILOT_PROFILE}}, update=True)
         _ = self.git("commit", "-qam", "Save the unit model", cwd=pilot.registry.parent.parent)
         _ = self.git("push", "origin", "HEAD", cwd=pilot.registry.parent.parent)
         with patch.dict(os.environ, self.env):
@@ -514,7 +514,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                     staff.finish_unit_retirement(member.id, token)
                     with patch.object(remote, "run_remote", return_value=(0, "absent")):
                         models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
-                    self.assertNotIn(f"unit.{name}.model", models_registry.parse_registry(pilot.registry.read_text())["roles"])
+                    self.assertNotIn(f"unit.{name}", models_registry.parse_registry(pilot.registry.read_text())["roles"])
                 self.assert_fresh_codex_unit(production, name, case="reuse-retired-name", native_suffix="-reused",
                                              unit_type=unit_type)
                 with patch.dict(os.environ, self.env):
@@ -1031,7 +1031,7 @@ class AddUnitRerunTests(AddUnitTestCase):
     def test_prune_checks_peer_reservations_before_locking_the_registry(self) -> None:
         pilot = prepare_pilot_launch(self)
         key = f"unit.{pilot.name}.model"
-        registry = write_registry(self.root / "prune-models.conf", {"roles": {key: PILOT_PROFILE}})
+        registry = write_registry(self.root / "prune-models.conf", {"roles": {key.removesuffix(".model"): PILOT_PROFILE}})
         lock = registry.with_name(registry.name + ".lock")
 
         def peer_reservation(_address: registry_rows.RoleKey, _value: str, _record: staff.StaffSnapshot) -> bool:
@@ -1047,11 +1047,11 @@ class AddUnitRerunTests(AddUnitTestCase):
             with (patch.object(staff, "authority_snapshot", return_value=record),
                   patch.object(staff, "local_snapshot", return_value=record)):
                 models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=peer_reservation)
-        self.assertNotIn(key, models_registry.parse_registry(registry.read_text()).get("roles", {}))
+        self.assertNotIn(key.removesuffix(".model"), models_registry.parse_registry(registry.read_text()).get("roles", {}))
 
     def test_prune_requires_the_peer_to_confirm_the_pilot_is_absent(self) -> None:
         key = "unit.retired-test-pilot.model"
-        registry = write_registry(self.root / "prune-models.conf", {"roles": {key: PILOT_PROFILE}})
+        registry = write_registry(self.root / "prune-models.conf", {"roles": {key.removesuffix(".model"): PILOT_PROFILE}})
         identity = staff.native_id(fixture_runtime_id("remote-production"))
         parent = staff.StaffRow(identity, "test_showrunner", "remote-production", staff.StaffRoot(),
                                 current_session=identity, doc=staff.LiveDoc("mac", self.doc))
@@ -1070,7 +1070,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                     models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
                     peer.assert_called_once_with(["_pilot-intent-active", key, PILOT_PROFILE])
                     roles = models_registry.parse_registry(registry.read_text()).get("roles", {})
-                    self.assertEqual(key in roles, reply != (0, "absent"))
+                    self.assertEqual(key.removesuffix(".model") in roles, reply != (0, "absent"))
 
     def test_prune_clears_an_absent_unit_key_only_after_the_peer_checks_all_profiles(self) -> None:
         key = "unit.retired-pilot.model"
@@ -1105,7 +1105,8 @@ class AddUnitRerunTests(AddUnitTestCase):
         kept = ("unit.orphan.model", "unit.remote-production/orphan.model")
         pruned = ("unit.local-production/orphan.model", f"unit.%00/{fixture_runtime_id('retired-test-unit')}.model")
         record = staff.StaffSnapshot((peer_parent, local_parent), retired_test_model_keys=frozenset((*kept, *pruned)))
-        registry = write_registry(self.root / "prune-models.conf", {"roles": dict.fromkeys((*kept, *pruned), PILOT_PROFILE)})
+        roles = dict.fromkeys((key.removesuffix(".model") for key in (*kept, *pruned)), PILOT_PROFILE)
+        registry = write_registry(self.root / "prune-models.conf", {"roles": roles}, replace_sections=("roles",))
         environment = {**self.env, "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}
         arguments = ["prune-test-state"]
         with (patch.object(staff, "authority_snapshot", return_value=record),
@@ -1120,12 +1121,13 @@ class AddUnitRerunTests(AddUnitTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertCountEqual(result.stderr.splitlines(),
                               [f"Kept {key} because mac did not answer the pilot intent check." for key in kept])
-        self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"], dict.fromkeys(kept, PILOT_PROFILE))
+        self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"],
+                         dict.fromkeys((key.removesuffix(".model") for key in kept), PILOT_PROFILE))
         self.assertCountEqual([call.args[0][1] for call in peer.call_args_list], kept)
 
     def test_prune_reports_an_unknown_document_host_or_a_failed_intent_check(self) -> None:
         key = "unit.retired-pilot.model"
-        registry = write_registry(self.root / "prune-models.conf", {"roles": {key: PILOT_PROFILE}})
+        registry = write_registry(self.root / "prune-models.conf", {"roles": {key.removesuffix(".model"): PILOT_PROFILE}})
         identity = staff.native_id(fixture_runtime_id("remote-production"))
         environment = {**self.env, "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}
         for host, calls, reason in (
@@ -1145,12 +1147,12 @@ class AddUnitRerunTests(AddUnitTestCase):
                 models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
                 self.assertEqual(stderr.getvalue(), f"Kept {key} because {reason}.\n")
                 self.assertEqual(peer.call_count, calls)
-                self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"][key], PILOT_PROFILE)
+                self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"][key.removesuffix(".model")], PILOT_PROFILE)
 
     def test_prune_keeps_a_replaced_profile_without_a_checked_reservation(self) -> None:
         key = "unit.replaced.model"
         updated = "codex:gpt-6-astra:high"
-        registry = write_registry(self.root / "prune-models.conf", {"roles": {key: PILOT_PROFILE}})
+        registry = write_registry(self.root / "prune-models.conf", {"roles": {key.removesuffix(".model"): PILOT_PROFILE}})
 
         def peer(_address: registry_rows.RoleKey, value: str, _record: staff.StaffSnapshot) -> bool:
             self.assertEqual(value, PILOT_PROFILE)
@@ -1162,7 +1164,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             with (patch.object(staff, "authority_snapshot", return_value=record),
                   patch.object(staff, "local_snapshot", return_value=record)):
                 models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=peer)
-        self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"][key], updated)
+        self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"][key.removesuffix(".model")], updated)
 
     def test_pilot_retry_keeps_its_publication_and_pending_native_pane(self) -> None:
         pilot = prepare_pilot_launch(self)
@@ -1177,7 +1179,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                 self.assertEqual(role_map.read_role_map(fresh=True).workers, "codex2")
         intent = add_unit.unit_intent_path(production, pilot.name)
         opening = add_unit.opening_record(production, pilot.name)
-        profile_key = f"unit.{pilot.name}.model"
+        profile_key = f"unit.{pilot.name}"
         registry_checkout = pilot.registry.parent.parent
         staff_before = self.staff.staff_file.read_bytes()
 
@@ -1212,7 +1214,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                          (pilot.parent.id, pilot.name, "codex2", PILOT_PROFILE, commit))
         self.assertIs(saved["pilot_expected_absent"], True)
         self.assertEqual(saved["pilot_publication"], "confirmed")
-        self.assertEqual(saved["key"], profile_key)
+        self.assertEqual(saved["key"], profile_key + ".model")
         self.assertIn(f"{profile_key}={PILOT_PROFILE}",
                       self.git("--git-dir", str(pilot.remote), "show", f"{commit}:config/models.conf"))
         before_prune = pilot.registry.read_bytes()
@@ -1269,7 +1271,7 @@ class AddUnitRerunTests(AddUnitTestCase):
 
         published_text = pilot.registry.read_text()
         with self.subTest(problem="a local draft masks a changed shared profile"):
-            _ = write_registry(pilot.registry, {"roles": {profile_key: "codex:astra:high"}}, update=True)
+            _ = write_registry(pilot.registry, {"roles": {profile_key.removesuffix(".model"): "codex:astra:high"}}, update=True)
             _ = self.git("commit", "-qam", "Change the shared pilot profile", cwd=registry_checkout)
             _ = self.git("push", "origin", "main", cwd=registry_checkout)
             changed = self.git("--git-dir", str(pilot.remote), "rev-parse", "main")
@@ -1392,7 +1394,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             self.assertIn(["roles", "unit.model", "claude:opus:high"], cast(list[object], fields["pilot_preconditions"]))
             self.assertEqual(self.git("--git-dir", str(pilot.remote), "rev-parse", "main"), commit)
 
-            _ = write_registry(pilot.registry, {"roles": {"unit.model": "claude:sonnet:high"}}, update=True)
+            _ = write_registry(pilot.registry, {'roles': {'unit': 'claude:sonnet:high'}}, update=True)
             _ = self.git("commit", "-qam", "Change the shared unit default", cwd=registry_checkout)
             _ = self.git("push", "origin", "main", cwd=registry_checkout)
             changed_default = pilot.registry.read_bytes()

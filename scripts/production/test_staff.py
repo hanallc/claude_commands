@@ -284,13 +284,13 @@ class StaffKindTests(StaffTestCase):
                 admitted = staff.ensure("showrunner", name=member.name)
                 self.assertEqual((admitted.id, admitted.kind), (member.id, member.kind))
 
-    def test_profile_rename_recovery_uses_the_stored_kind_in_a_legacy_registry(self) -> None:
+    def test_profile_rename_recovery_checks_both_stored_kinds(self) -> None:
         live = staff.rename(fixture_member("showrunner", name="fixture-live").id, "i1716-fixture-live")
         test = fixture_member("test_showrunner", name="fixture-test")
-        with (mock.patch.object(staff, "_approved_registry_profiles", return_value=False),
-              mock.patch.object(staff, "_profile_receipts", return_value=[]) as receipts):
+        with mock.patch.object(staff, "_profile_receipts", return_value=[]) as receipts:
             self.assertIsNone(staff.pending_profile_rename(live.name, "i1716-destination"))
-            receipts.assert_not_called()
+            receipts.assert_called_once_with()
+            receipts.reset_mock()
             self.assertIsNone(staff.pending_profile_rename(test.name, "fixture-destination"))
             receipts.assert_called_once_with()
 
@@ -2354,11 +2354,10 @@ class StaffTests(StaffCommandTestCase):
         owner = models_registry.resolve_profile_owner("unit", unit.id, staff.snapshot())
         named = "unit.models.model"
         compact = "unit.models.compact_window"
-        registry = write_registry(self.root / "promotion-models.conf", {"roles": {
-            owner.key: "codex:astra:xhigh",
-            named: "claude:opus:high",
-            compact: "120k",
-        }})
+        registry = write_registry(self.root / "promotion-models.conf", {
+            "roles": {owner.key.removesuffix(".model"): "codex:astra:xhigh", "unit.models": "claude:opus:high"},
+            "compact_windows": {"unit.models": "120k"},
+        })
         document = staff.LiveDoc("natedev", self.root / "child-production.md")
         with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}):
             promoted = staff.promote_unit(unit.id, name=unit.name, parent=parent.id, doc=document)
@@ -3747,7 +3746,8 @@ class StaffTests(StaffCommandTestCase):
         bare = f"unit.{live.name}.model"
         source = f"unit.{test.name}.model"
         registry = write_registry(self.root / "rename-models.conf", {"roles": {
-            bare: "claude:haiku:high", source: "claude:opus:high",
+            bare.removesuffix(".model"): "claude:haiku:high",
+            source.removesuffix(".model"): "claude:opus:high",
         }})
         target = live.name
         target_key = f"unit.{test_parent.name}/{target}.model"
@@ -3772,7 +3772,7 @@ class StaffTests(StaffCommandTestCase):
         new_parent = "fixture-destination-parent"
         source, destination = f"{parent.name}/{child.name}", f"{new_parent}/{child.name}"
         old_key, new_key = f"unit.{source}.model", f"unit.{destination}.model"
-        registry = write_registry(self.root / "destination-models.conf", {"roles": {old_key: "claude:opus:high"}})
+        registry = write_registry(self.root / "destination-models.conf", {"roles": {old_key.removesuffix(".model"): "claude:opus:high"}})
         record_stage = staff.record_profile_stage
 
         def interrupt(operation: str, stage: staff.ProfilePublished | staff.ProfileComplete | staff.ProfileRejected) -> None:

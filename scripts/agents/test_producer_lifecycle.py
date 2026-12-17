@@ -108,7 +108,7 @@ class CreateProducerTests(unittest.TestCase):
             environment = fixture_git_environment(world.case.root)
             _ = subprocess.run(["git", "-C", str(root), "init", "-q"], env=environment, check=True)
             registry = world.case.root / "configuration/models.conf"
-            _ = write_registry(registry, {"producer_defaults": {"model": "claude:fable:high"}}, update=True)
+            _ = write_registry(registry, {'roles': {'producer': 'claude:fable:high'}}, update=True)
             ignore = world.folder / ".gitignore"
             _ = ignore.write_bytes(b"# Keep this user rule.\r\nprivate.md\r\n")
             with (patch.object(roster, "roster", return_value=roster.Roster([], [])),
@@ -150,10 +150,7 @@ class CreateProducerTests(unittest.TestCase):
         for kind, profile, account, rollout in cases:
             with self.subTest(profile=profile, rollout=rollout), producer_first_fixture(kind) as world:
                 registry = world.case.root / "configuration/models.conf"
-                other = "codex:gpt-test:high" if kind == "claude" else "claude:opus:high"
-                _ = write_registry(registry, {
-                    "producer_defaults": {"model": profile}, "roles": {"producer.dwight.model": other},
-                }, update=True)
+                _ = write_registry(registry, {"roles": {"producer": profile}}, update=True)
                 template = world.case.root / "template.md"
                 _ = template.write_text("# {name}\n\n{job}\n")
                 readme = world.folder / "README.md"
@@ -219,8 +216,8 @@ class CreateProducerTests(unittest.TestCase):
                 world.folder = world.folder.rename(world.folder.with_name(name))
                 registry = world.case.root / "configuration/models.conf"
                 profile = "claude:sonnet:high" if family == "claude" else "codex:gpt-test:"
-                _ = write_registry(registry, {"producer_defaults": {"model": "claude:opus:high"},
-                    "roles": {f"producer.{name}.model": profile}}, update=True)
+                _ = write_registry(registry, {"roles": {"producer": "claude:opus:high",
+                                                         f"producer.{name}": profile}}, update=True)
 
                 def native_arguments(pid: int) -> list[str]:
                     self.assertEqual(pid, 456)
@@ -277,7 +274,7 @@ class CreateProducerTests(unittest.TestCase):
     def test_create_retry_reuses_the_readme_and_reserved_tab(self) -> None:
         with producer_first_fixture("claude") as world:
             registry = world.case.root / "configuration/models.conf"
-            _ = write_registry(registry, {"producer_defaults": {"model": "claude:sonnet:high"}}, update=True)
+            _ = write_registry(registry, {'roles': {'producer': 'claude:sonnet:high'}}, update=True)
             template = world.case.root / "template.md"
             _ = template.write_text("# {name}\n{job}\n")
             readme = world.folder / "README.md"
@@ -353,7 +350,7 @@ class CreateProducerTests(unittest.TestCase):
     def test_create_retry_uses_proof_from_the_existing_pane(self) -> None:
         with producer_first_fixture("claude") as world:
             registry = world.case.root / "configuration/models.conf"
-            _ = write_registry(registry, {"producer_defaults": {"model": "claude:fable:high"}}, update=True)
+            _ = write_registry(registry, {'roles': {'producer': 'claude:fable:high'}}, update=True)
             template = world.case.root / "template.md"
             _ = template.write_text("# {name}\n{job}\n")
 
@@ -380,7 +377,7 @@ class CreateProducerTests(unittest.TestCase):
     def test_create_retry_keeps_prompt_proof_if_staff_admission_stops(self) -> None:
         with producer_first_fixture("claude") as world:
             registry = world.case.root / "configuration/models.conf"
-            _ = write_registry(registry, {"producer_defaults": {"model": "claude:fable:high"}}, update=True)
+            _ = write_registry(registry, {'roles': {'producer': 'claude:fable:high'}}, update=True)
             sent: list[str] = []
             with (patch.object(roster, "roster", return_value=roster.Roster([], [])),
                   opening_transcript(world, sent) as transcript):
@@ -402,7 +399,7 @@ class CreateProducerTests(unittest.TestCase):
     def test_create_retry_sends_the_missing_prompt_to_an_admitted_producer(self) -> None:
         with producer_first_fixture("claude") as world:
             registry = world.case.root / "configuration/models.conf"
-            _ = write_registry(registry, {"producer_defaults": {"model": "claude:fable:high"}}, update=True)
+            _ = write_registry(registry, {'roles': {'producer': 'claude:fable:high'}}, update=True)
             sent: list[str] = []
             with (patch.object(roster, "roster", return_value=roster.Roster([], [])),
                   opening_transcript(world, sent)):
@@ -441,7 +438,7 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.config = self.root / "configuration"
         _ = write_config_fixture(self.config / "staff.conf", f"producer_folder_root={self.root / 'documents'}\n")
         self.registry = self.config / "models.conf"
-        _ = write_registry(self.registry, {"producer_defaults": {"model": "claude:sonnet:high"}})
+        _ = write_registry(self.registry, {'roles': {'producer': 'claude:sonnet:high'}})
         _ = cast(object, self.enterContext(patch.dict(os.environ, {**config_environment(self.config),
             "HOME": str(self.root), "STAFF_FILE": str(self.root / "staff.json"),
             "SHOWRUNNER_STATE_DIR": str(self.root / "state"), "CONF_DIR": str(self.registry.parent),

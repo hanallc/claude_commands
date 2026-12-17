@@ -36,7 +36,7 @@ from scripts.production import staff
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import accounts_page, console
-from scripts.review_links.setting_controls_test_support import MODEL_CONFIG_FIXTURE
+from scripts.review_links.setting_controls_test_support import CLI_CONFIG_FIXTURE, MODEL_CONFIG_FIXTURE
 from scripts.whoami import agent_accounts, note_file, quota_state, run_out
 
 
@@ -83,7 +83,7 @@ class RoleFamilyPilotTests(unittest.TestCase):
         _ = write_registry(self.registry, {"roles": {
             "design_reviewer": "claude:sonnet:medium", "worker.review": "codex:sol:high",
         }}, base_text=MODEL_CONFIG_FIXTURE)
-        _ = (config / "cli.conf").write_text("family=codex\n", encoding="utf-8")
+        _ = (config / "cli.conf").write_text(CLI_CONFIG_FIXTURE, encoding="utf-8")
         _ = (config / "review_links.conf").write_text("""# range: 1..60
 page_refresh_seconds=15
 # range: 0..60

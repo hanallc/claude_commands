@@ -995,23 +995,19 @@ def close_recovered(state: State, notes: list[AgentNote], threshold: float,
 
 
 def registry_assignments(text: str | None = None) -> dict[str, str]:
-    """Read the family for each assignment and canonical role profile."""
+    """Read the active family for each role profile."""
     if text is None:
         text = models_registry.registry_text()
     rows = registry_rows.configuration_rows(text)
-    approved = registry_rows.approved_role_form(text)
-    assignments = {row.key: row.value for row in rows if row.section == "assignments" and row.key}
+    assignments: dict[str, str] = {}
     for row in rows:
         if row.section != "roles" or not row.key:
             continue
         role = registry_rows.parse_role_key(row.key)
         if role.setting != "model":
             continue
-        if approved:
-            _, name = registry_rows.role_write_address(role, role_first=True, approved=True)
-            assignments[name] = models_registry.parse_role_profiles(row.value)[0].family
-        else:
-            assignments[role.encoded().removesuffix(".model")] = row.value.partition(":")[0]
+        _, name = registry_rows.role_write_address(role)
+        assignments[name] = models_registry.parse_role_profiles(row.value)[0].family
     return assignments
 
 
@@ -1289,7 +1285,7 @@ def claude_next_move_push(note: AgentNote, now: datetime) -> QuotaNotice:
         if not {"units", "showrunners"}.intersection(_claude_move_groups(roles)):
             return QuotaStatusNote(note.label, "no units or showrunners use this account")
         description = _claude_reminder_roles(note, roles, now)
-    except (role_map.RoleMapUnavailable, next_moves.NextMoveError, UnicodeError) as error:
+    except (role_map.RoleMapUnavailable, next_moves.NextMoveError, registry_rows.ObsoleteRoleSection, UnicodeError) as error:
         return QuotaStatusNote(note.label, str(error))
     if description is None:
         return QuotaStatusNote(note.label, "what happens next is set up")
@@ -1602,15 +1598,15 @@ class ScheduledWorkersMove:
 type WorkersMoveTarget = next_moves.CodexWorkersTarget | next_moves.ClaudeWorkersTarget | next_moves.WorkersToClaude
 
 
+def _worker_default_profiles() -> tuple[models_registry.RoleProfile, ...]:
+    text = models_registry.registry_text()
+    profiles = registry_rows.role_values(text).get(("roles", "worker.model"))
+    return models_registry.parse_role_profiles(profiles) if profiles is not None else ()
+
+
 def _worker_family() -> str:
-    path = models_registry.registry_path()
-    text = models_registry.registry_text(path)
-    if registry_rows.approved_role_form(text):
-        snapshot = models_registry.ConfigurationSources(path, text, registry_rows.configuration_rows(text))
-        setting = models_registry.role_setting(snapshot, "worker", "", "model")
-        return models_registry.parse_role_profiles(setting.value)[0].family if isinstance(setting, models_registry.RoleSettingValue) else ""
-    assignments = registry_assignments(text)
-    return assignments.get("direct", assignments.get("worker.implement", ""))
+    profiles = _worker_default_profiles()
+    return profiles[0].family if profiles else ""
 
 
 def _set_worker_family(family: Literal["codex", "claude"]) -> WorkerFamilyKept | None:
@@ -1625,11 +1621,9 @@ def _set_worker_family(family: Literal["codex", "claude"]) -> WorkerFamilyKept |
 
 
 def _worker_default_kept(family: Literal["codex", "claude"]) -> WorkerFamilyKept | None:
-    text = models_registry.registry_text()
-    if registry_rows.approved_role_form(text) and (row := registry_rows.rows(text).get(("roles", "worker"))) is not None:
-        profiles = models_registry.parse_role_profiles(row.value)
-        if all(profile.family != family for profile in profiles):
-            return WorkerFamilyKept(f"# kept [roles] worker on {profiles[0].family}: no {family} pair for direct.impl")
+    profiles = _worker_default_profiles()
+    if profiles and all(profile.family != family for profile in profiles):
+        return WorkerFamilyKept(f"# kept [roles] worker on {profiles[0].family}: no {family} pair for direct.impl")
     return None
 
 
@@ -3362,6 +3356,8 @@ def _send_claude_expiry(note: AgentNote, readings: list[run_out.Reading],
     roles = note.get_list("role")
     try:
         description = _claude_reminder_roles(note, roles, now)
+    except registry_rows.ObsoleteRoleSection as error:
+        return [f"quota Claude expiry {label}: {error}"]
     except (next_moves.NextMoveError, UnicodeError):
         return []
     if description is None or silence.active() or not alert_allowed("quota.claude_expiry"):
