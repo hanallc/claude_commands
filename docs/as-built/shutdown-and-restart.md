@@ -431,6 +431,10 @@ A user command takes a row that another operation holds:
 5. An automatic move checks its claim before the stop. If a hand move replaced it, the automatic move skips the row.
 6. The command tries the held rows after each poll and moves a row when it becomes free.
 
+Automatic moves also keep rows that another job locks. They start the free members first.
+The scheduled move checks the remaining rows while the free members start. Each free row keeps its original batch.
+The automatic move does not stop the job that holds a row. A hand claim still has priority.
+
 A user claim is live while the process that wrote it lives, or while that process cannot be read.
 A command that cannot read its own process start after two reads records no start.
 Such a claim is live while its pid exists.
@@ -493,10 +497,9 @@ When the caller is in the batch, the detached child takes the held rows with the
 The parent waits up to 15 seconds for the child to confirm its start.
 Before the child confirms, it writes its own pid and process start into each claim of its parent.
 So each claim stays live through the handoff.
-An automatic move never waits for a busy row and never writes a request for it, also when its cause is "by hand".
-It reports a move to the same account as in progress.
-Other busy rows remain pending while the batch moves available members, and the pending result gives a retry command.
-The batch omits busy members from the self-move handoff.
+An automatic move waits for the job that holds a row lock. A live hand move has priority.
+The batch reports an existing move to the same account as in progress.
+A background completion with the cause "by hand" still reports a busy row at once.
 Each attempt reads the member's live account while it holds the row lock.
 If the read fails, the batch leaves the request file and writes no journal request.
 For a live source, the stop must prove the same PID and start time before it records the request.

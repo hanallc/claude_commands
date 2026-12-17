@@ -154,8 +154,9 @@ class WorldSession:
 class MoveWorld(ExitStack):
     """Made-up accounts and sessions in a temporary home; no real session or account changes."""
 
-    def __init__(self, start: datetime = WORLD_START) -> None:
+    def __init__(self, start: datetime = WORLD_START, *, real_admission: bool = False) -> None:
         super().__init__()
+        self.real_admission: bool = real_admission
         self.start: datetime = start
         self.home: Path = Path()
         self.sessions: dict[str, WorldSession] = {}
@@ -192,7 +193,15 @@ class MoveWorld(ExitStack):
         _ = self.enter_context(patch.object(account, "process_config_dir", side_effect=self._config_dir))
         _ = self.enter_context(patch.object(accounts, "session_started_at", side_effect=self._started_at))
         _ = self.enter_context(patch.object(stop_resume, "_run_moves", side_effect=self._run_moves))
-        _ = self.enter_context(patch.object(stop_resume, "_run_scheduled_moves", side_effect=self._run_scheduled))
+        if self.real_admission:
+            # Exercise the real row locks and batch writer. Only the session change uses the fixture.
+            def change_session(row: stop_resume.LockedMoveRow, target: str, *_args: object,
+                               **_options: object) -> stop_resume.MoveResult:
+                return self._move(row.identity, target)
+
+            _ = self.enter_context(patch.object(stop_resume, "_prepare_move", side_effect=change_session))
+        else:
+            _ = self.enter_context(patch.object(stop_resume, "_run_scheduled_moves", side_effect=self._run_scheduled))
         _ = self.enter_context(patch.object(stop_resume, "_send_move_push"))
         _ = self.enter_context(patch.object(stop_resume, "_alert_pending_moves"))
         _ = self.enter_context(patch.object(pane_record, "read_strict", return_value={}))

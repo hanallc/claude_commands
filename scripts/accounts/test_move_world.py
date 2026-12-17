@@ -1,13 +1,21 @@
 """List 2960: whole account moves in a made-up world, with the Dec 16 faults."""
 from __future__ import annotations
 
+import subprocess
+import sys
 import unittest
+from pathlib import Path
+from typing import cast
+from unittest.mock import patch
+from uuid import uuid4
 
 from datetime import datetime
 
 from scripts.accounts import accounts, moves
 from scripts.accounts.move_test_support import MoveWorld
+from scripts.agents import stop_resume
 from scripts.message import sessions
+from scripts.production import staff
 
 
 def dec16_world(world: MoveWorld, members: int) -> None:
@@ -56,6 +64,49 @@ class MoveWorldTests(unittest.TestCase):
             live = {record["sessionId"] for record in sessions.live_sessions()}
             self.assertEqual(live, set(world.sessions))
             _ = self.assert_ended(world, 15, 15)
+
+    def test_automatic_group_moves_a_row_held_by_another_process_in_the_same_batch(self) -> None:
+        code = """
+import os, sys
+from scripts.production import staff
+os.environ["STAFF_FILE"] = input()
+key = input()
+sys.argv = ["scripts/maintenance/herdr_upkeep.py", "--work"]
+with staff.slot_operation(key, "unit0"):
+    print("held", flush=True)
+    sys.stdin.readline()
+print("released", flush=True)
+"""
+        with (subprocess.Popen([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[2],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as job,
+              MoveWorld(real_admission=True) as world):
+            dec16_world(world, 2)
+            first, second = world.sessions.values()
+            operation = uuid4().hex
+            send, receive = job.stdin, job.stdout
+            assert send is not None and receive is not None
+            print(staff.record_path(), first.session_id, sep="\n", file=send, flush=True)
+            self.assertEqual(cast(str, receive.readline()).strip(), "held")
+
+            def release(_deadline: float) -> bool:
+                self.assertEqual((first.account, second.account), ("claude5", "claude1"))
+                before = moves.read_tracked_move(operation).progress
+                waiting = before.members[0].state
+                assert isinstance(waiting, moves.MemberWaiting)
+                self.assertEqual(waiting.holder, "herdr_upkeep.py")
+                self.assertEqual(before.moved_count, 1)
+                print("release", file=send, flush=True)
+                self.assertEqual(cast(str, receive.readline()).strip(), "released")
+                return True
+
+            with patch.object(stop_resume, "_await_row_operation", side_effect=release) as pause:
+                _ = stop_resume.move_sessions(list(world.sessions), "claude1", why="weekly limit", cause="auto",
+                                              intent=moves.SelectedGroupMove("units", operation), operation=operation)
+            pause.assert_called_once()
+            progress = self.assert_ended(world, 2, 2)
+            self.assertEqual(progress.batch_id, operation)
+            self.assertEqual(progress.members[0].waited_for, "herdr_upkeep.py")
+            self.assertEqual((first.account, second.account), ("claude1", "claude1"))
 
     def test_a_group_move_of_47_sessions_ends_with_all_moved(self) -> None:
         # Dec 16 13:10 +07: the automatic move of the 47 units off claude5.

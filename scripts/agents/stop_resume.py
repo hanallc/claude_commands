@@ -1391,6 +1391,8 @@ class MoveBatch:
     origin: NewMoveRequest | DetachedMoveRequest | moves.PendingMoveRequest
     target: str
     is_retry_command: bool = False
+    automatic: bool = field(default=False, kw_only=True)
+    transfer_held: bool = field(default=False, kw_only=True)
     request_id: str = field(default_factory=lambda: uuid4().hex)
     results: dict[str, MoveResult] = field(default_factory=dict)
     native_sessions: dict[str, str] = field(default_factory=dict)
@@ -4735,7 +4737,7 @@ def _show_row_wait(batch: MoveBatch, row: RowHeld, account: str) -> None:
 def _hold_row(session: str, member: ResolvedMoveMember, identity: str, target: str, reason: str, holder: str,
               blocker: SlotLockHolder | RestartRowHolder | QueueClaim | UnprovedRowHolder, *, row_locked: bool = False
               ) -> RowHeld | moves.MoveSuperseded | moves.MoveStoppedByUser:
-    """Claim a held row when the older hand move has finished."""
+    """Keep a busy row in this batch. A hand move has priority."""
     batch = _move_batch.get()
     batch.native_sessions[session] = identity
     held = RowHeld(session, member, identity, reason, holder, blocker)
@@ -4745,6 +4747,17 @@ def _hold_row(session: str, member: ResolvedMoveMember, identity: str, target: s
     began = monotonic()
     claim = _move_claim(batch, target)
     try:
+        if batch.automatic:
+            with _group_claim_lock(batch):
+                current = moves.read_latest_request(identity)
+                if (moves.hand_move_ahead(identity, batch.request_id) is not None
+                        or isinstance(current, moves.LatestMoveRequest) and moves.claim_is_live(current)
+                        or _newer_mac_request(batch, identity, current)):
+                    return moves.MoveSuperseded(identity)
+                if batch.transfer_held:
+                    moves.write_latest_request(identity, _claim_with_saved_source(batch, identity, claim, current),
+                                               name=member.name, test_role=member.test_role)
+            return held
         if identity in batch.claimed:
             return held if _owns_detached_request(identity, batch.request_id) else moves.MoveSuperseded(identity)
         # The child takes the claim of its parent before it waits.
@@ -4851,16 +4864,6 @@ def _held_row_result(session: str, member: ResolvedMoveMember, identity: str, ta
     return moves.MoveWaitingForRow(session, reason if isinstance(active, staff.RowAvailable) else busy, command)
 
 
-@overload
-def _lock_move_row(session: str, target: str, cleanup: ExitStack, admitted: Mapping[str, LockedMoveRow], *,
-                   user_command: Literal[False]) -> LockedMoveRow | MoveResult: ...
-
-
-@overload
-def _lock_move_row(session: str, target: str, cleanup: ExitStack, admitted: Mapping[str, LockedMoveRow], *,
-                   user_command: bool) -> LockedMoveRow | RowHeld | MoveResult: ...
-
-
 def _lock_move_row(session: str, target: str, cleanup: ExitStack, admitted: Mapping[str, LockedMoveRow], *,
                    user_command: bool) -> LockedMoveRow | RowHeld | MoveResult:
     batch = _move_batch.get()
@@ -4953,8 +4956,8 @@ def _lock_move_row(session: str, target: str, cleanup: ExitStack, admitted: Mapp
                     return moves.MoveSuperseded(identity)
             except (OSError, ValueError) as read_error:
                 return StopFailed(identity, str(read_error))
-        if user_command:
-            # A user command claims the row at once and waits for the operation that holds it.
+        if user_command or (batch.automatic and isinstance(error, staff.StaffSlotBusy)
+                            and not isinstance(staff.row_activity(member.row_key), staff.RowMoving)):
             blocker = SlotLockHolder(error.slot_key) if error.slot_key else UnprovedRowHolder()
             return _hold_row(session, member, identity, target, str(error), error.holder, blocker)
         return _held_row_result(session, member, identity, target, str(error), error.holder)
@@ -5298,7 +5301,7 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
                   retry_authority_admission: bool = False, operation: str = "") -> list[MoveResult]:
     """Move the selected sessions now.
 
-    A user command waits for a busy row and wins over an automatic move. An automatic move reports a busy row at once.
+    A user command has priority. Automatic moves keep busy rows in the batch.
     A newer user command waits for an older user command.
     The source_accounts map contains process evidence. A retry reads its saved source from the request.
     """
@@ -5315,7 +5318,8 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
                          and (retry_command or isinstance(request, moves.PendingMoveRequest)))
     excludes_test = _group_excludes_test_members(intent, retry=retry_test_member)
     batch = MoveBatch(members, intent, request, target, is_retry_command=retry_command,
-                      user_command=user_command, initiator=initiator, preparation=preparation)
+                      user_command=user_command, initiator=initiator, preparation=preparation,
+                      automatic=not user_command and (cause != "by hand" or initiator is moves.MoveInitiator.AUTOMATIC))
     if batch.needs_transferred_claim():
         batch.preparation = None
     if operation:
@@ -5416,6 +5420,7 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
                 caller_selected = any(member.reference == caller or (caller_row is not None and member.reference == caller_row.id)
                                       for member in members.values())
                 may_handoff = _detached_moves.get() or caller_selected
+                batch.transfer_held = batch.automatic and may_handoff and isinstance(batch.origin, NewMoveRequest)
                 if (eligible and batch.admits_one_at_a_time(cause, warn_seconds)
                         and not caller_selected):
                     results = _run_scheduled_moves(eligible, target, why=why, requester=requester,
@@ -5771,7 +5776,7 @@ class MoveHolderWatch:
 
     def watch_locally(self) -> None:
         self.local = True
-        if self.held and self.future is None:
+        if self.batch.user_command and self.held and self.future is None:
             self.future = self.pool.submit(self.at_deadline, self.batch.deadline)
 
     def take(self, session: str) -> None:
@@ -5968,7 +5973,7 @@ def _run_scheduled_moves(selected: list[str], target: str, *, why: str, requeste
         admitted: dict[str, LockedMoveRow] = {}
         source_panes = MoveSourcePanes(record)
 
-        def prepare(session: str) -> MoveStopTarget | MoveResult:
+        def prepare(session: str) -> MoveStopTarget | RowHeld | MoveResult:
             began = monotonic()
             row = _lock_move_row(session, target, access, admitted, user_command=False)
             batch.record_member_step(session, moves.MoveStep.ROW_LOCK, began)
@@ -6050,7 +6055,7 @@ def _run_move_pass(sessions: list[str], *, watch: MoveHolderWatch, aliases: dict
             locks[session] = row
         caller = os.environ.get("CLAUDE_CODE_SESSION_ID")
         force_child = _detached_moves.get()
-        if batch.user_command and held and (
+        if (batch.user_command or batch.transfer_held) and held and (
                 force_child or any(row.identity == caller for row in (*locks.values(), *held.values()))):
             chosen = {session: row.identity for session, row in locks.items()}
             chosen.update((session, row.identity) for session, row in held.items())
@@ -6246,7 +6251,7 @@ def _group_admission_preflight(batch: MoveBatch, plans: Mapping[str, MoveStopTar
 def _move_now(selected: list[str], target: str, *, why: str, requester: str,
               cause: moves.MoveCause, source_accounts: Mapping[str, str], plans: Mapping[str, MoveStopTarget],
               locks: Mapping[str, LockedMoveRow], admitted_record: StaffSnapshot, renewals: ExitStack,
-              prepare: Callable[[str], MoveStopTarget | MoveResult] | None = None) -> list[MoveResult]:
+              prepare: Callable[[str], MoveStopTarget | RowHeld | MoveResult] | None = None) -> list[MoveResult]:
     """Stop and resume each selected row independently."""
     from scripts.herdr import worker_panes
 
@@ -6585,10 +6590,28 @@ def _move_now(selected: list[str], target: str, *, why: str, requester: str,
         if prepare is None:
             start_stops(plans, pool)
         else:
-            for session in selected:
+            held: list[str] = []
+
+            def admission_order() -> Generator[str]:
+                yield from selected
+                while held:
+                    _ = _await_row_operation(batch.deadline)
+                    pending = held.copy()
+                    held.clear()
+                    yield from pending
+
+            for session in admission_order():
                 try:
                     prepared = prepare(session)
-                    if isinstance(prepared, MoveStopTarget):
+                    if isinstance(prepared, RowHeld):
+                        if _group_stop_requested(batch):
+                            result = moves.MoveStoppedByUser(prepared.identity)
+                            batch.results[session] = result
+                            _write_move_progress(batch, session, result)
+                        else:
+                            _show_row_wait(batch, prepared, target)
+                            held.append(session)
+                    elif isinstance(prepared, MoveStopTarget):
                         _write_move_progress(batch, session, moves.MemberMoving(datetime.now(timezone.utc), target))
                         start_stops({session: prepared}, pool)
                     else:
