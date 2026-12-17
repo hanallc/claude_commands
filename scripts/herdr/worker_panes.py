@@ -2198,9 +2198,13 @@ def _codex_read_only(arguments: Sequence[str], *, directory: Path | None = None)
         return False
     if _argument_values(arguments, frozenset({"--ask-for-approval", "-a"})) != ["never"]:
         return False
+    from scripts.astra import host_diagnostics
+
+    # The host diagnostics server only reads, so it keeps the launch read-only.
     other_settings = [setting for setting in _argument_values(arguments, frozenset({"-c", "--config"}))
                       if setting.partition("=")[0].strip() not in
-                      ("model_reasoning_effort", "notice.hide_rate_limit_model_nudge", "service_tier")]
+                      ("model_reasoning_effort", "notice.hide_rate_limit_model_nudge", "service_tier")
+                      and setting != host_diagnostics.codex_config()]
     return not other_settings or (directory is not None and other_settings == [trust_config(directory)])
 
 
