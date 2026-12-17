@@ -8786,9 +8786,16 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         write_text_atomic(Path(newer["log"]).with_suffix(".json"), json.dumps(newer))
         self.assertIsNotNone(staff.retire(row.id))
 
+        received: list[str] = []
+
         def accept_alert(options: send.Options) -> send.Result:
             self.assertEqual(options.to, self.fixture.parent.id)
+            if f"Detached run: {newer['run_id']}\n" in (options.text or ""):
+                self.assertIn("no exit status", options.text or "")
+                received.append(newer["run_id"])
+                return send.Result("sent", "director received the orphan result")
             self.assertIn(path.stem, options.text or "")
+            received.append(path.stem)
             self.assertIn("exit 7", options.text or "")
             self.assertNotIn(path.stem, detached_runs.prune_finished(path.parent))
             self.assertTrue(path.is_file())
@@ -8799,7 +8806,8 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
               patch.object(subprocess, "Popen") as spawn, contextlib.redirect_stderr(io.StringIO())):
             self.assertCountEqual(detached_runs.reap_orphans(str(self.run_dir)), [path.stem, newer["run_id"]])
             self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [])
-        alert.assert_called_once()
+        self.assertEqual(alert.call_count, 2)
+        self.assertCountEqual(received, [path.stem, newer["run_id"]])
         spawn.assert_not_called()
         self.assertIn(path.stem, detached_runs.prune_finished(path.parent))
 

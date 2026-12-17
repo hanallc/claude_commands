@@ -2851,7 +2851,8 @@ def _legacy_worker_wait(record: RunRecord) -> bool:
     return (record["status"] == "finished" and result_not_sent(delivery)
             and delivery not in (ORPHAN_RESULT_PENDING, DEFERRED_WORKER_RESULT + ResultPassOwnership.UNKNOWN.value)
             and not record.get("blocked_notice_accepted") and not record.get("push_alert_attempted")
-            and not record.get("push_alert_delivery") and not _cancels_pass(record))
+            and not record.get("push_alert_delivery") and not _cancels_pass(record)
+            and not _stop_canceled_before_receipt(record))
 
 
 def _needs_completion(record: RunRecord) -> bool:
