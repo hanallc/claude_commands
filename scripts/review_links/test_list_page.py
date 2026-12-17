@@ -6857,6 +6857,29 @@ window.fetch=()=>new Promise(resolve=>{
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_conversation_has_one_membership(self) -> None:
+        item = self.add("Which layout fits?", list_records.ItemState.WORKING)
+        saved = the_list.save_message(
+            MORTY.id, item.id, sender=list_exchange.Nate.USER, action=list_exchange.ConversationAction.ASK,
+            words="Does the layout fit?", request="browser-ask", recipient=DWIGHT.id)
+        assert saved is not None
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const show=value=>document.querySelector('[data-filter-row="show"] [data-filter-value="'+value+'"]');
+ const waiting=show('answering');
+ const item=row(1);
+ check(waiting.dataset.filterCount==='1','The waiting count includes the item once.');
+ check(show('answered').dataset.filterCount==='0','Answered excludes the waiting item.');
+ waiting.click();
+ await paint();
+ check(!item.hidden,'The Answering filter shows the item.');
+ show('answered').click();
+ await paint();
+ check(item.hidden,'The Answered filter hides the item.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_answered_lead_card_replaces_latest_status(self) -> None:
         pending = self.studio_team_question()
         self.file_answered_studio_question()
@@ -6978,8 +7001,8 @@ window.fetch=()=>new Promise(resolve=>{
  check(!dialog.open,'Answer leaves Questions without opening a window.');
 """)
         saved = list_records.load(MORTY.id, item.id)
-        self.assertEqual(saved.state, list_records.ItemState.WORKING)
-        exchange, = saved.filed_exchanges
+        self.assertEqual(saved.state, list_records.ItemState.CLOSED)
+        exchange, = the_list.displayed_exchanges(saved)
         assert isinstance(exchange.answer, list_exchange.ExchangeAnswer)
         self.assertEqual(exchange.answer.text, "Use the wide layout.")
 
@@ -13572,15 +13595,15 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         asked_time = f'<time datetime="{asked_at.isoformat()}">Nov 15 13:00 EST</time>'
         answer_time = f'<time datetime="{answered_at.isoformat()}">Nov 16 12:35 EST</time>'
         question_clock = Mock(wraps=datetime)
-        question_clock.configure_mock(**{"now.side_effect": (asked_at, answered_at)})
-        with patch.object(page_question, "datetime", question_clock):
+        question_clock.configure_mock(**{"now.side_effect": (answered_at,)})
+        with patch.object(the_list, "now", return_value=asked_at):
             delivery = list_page.submit(root, urlencode(fields), status)
             opened = without_scripts(self.render_card_fixture(root, status=status).decode())
             self.assertIn('data-waiting-for-answer="true"', opened)
             self.assertRegex(opened, r'<p data-waiting-note><span[^>]*data-color-text="role.producer"[^>]*>morty</span> will answer.</p>')
             status_cell = opened.split('<td data-label="State">', 1)[1].split('</td>', 1)[0]
             self.assertRegex(status_cell, r'<small data-open-question-note><span[^>]*data-color-text="role.producer"'
-                             + r' style="color:#90fe42">Producer</span> answering</small>')
+                             + r' style="color:#90fe42">morty</span> answering</small>')
             self.assertIn('<h3>Question — waiting for an answer</h3>' + asked_time, opened)
             self.assertIn("What changed in &lt;List&gt;?", opened)
             self.assertIn('name="action" value="question" disabled>Ask question</button>', opened)
@@ -14227,7 +14250,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertNotIn("Question not delivered.", body)
         self.assertNotIn('value="resend-', body)
         self.assertIn('data-unread-answer="true"', body)
-        self.assertRegex(body, r'data-filter-value="answered"[^>]*data-filter-count="1"')
+        self.assertRegex(body, r'data-filter-value="answering"[^>]*data-filter-count="1"')
         self.assertEqual(len(list_page.waiting_updates(console.NewsRequest(root))), 1)
         self.assertEqual(list_page.saved_action_state(MORTY.id, item.id, status=reopened)["unread"], "true")
         _ = the_list.mark_read(MORTY.id, item.id, source="nate")
@@ -14316,7 +14339,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertIs(chip(states.CLOSED), chips.CLOSED)
         self.assertIs(chip(states.CLOSED, unread_answer=True), chips.ANSWERED)
 
-    def test_an_open_ask_puts_a_question_item_that_awaits_a_reply_under_needs_me(self) -> None:
+    def test_an_open_approval_keeps_the_owner_turn_under_answering(self) -> None:
         root = self.root / 'reviews'
         status = change_page.DeliveryStatus(root)
         item = self.add('Check the layout', item_type=list_records.ItemType.QUESTION)
@@ -14328,15 +14351,22 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertTrue(the_list.has_open_question(saved))
 
         markup = without_scripts(list_page.render(root, include_counts=False, status=status,
-                                                  query='type=question&show=needs-me').decode())
+                                                  query='type=question&show=answering').decode())
         self.assertRegex(markup, r'data-filter-value="question"[^>]*data-filter-count="0"')
-        self.assertRegex(markup, r'data-filter-value="needs-me"[^>]*data-filter-count="1"')
-        self.assertRegex(markup, r'data-filter-value="answering"[^>]*data-filter-count="0"')
+        self.assertRegex(markup, r'data-filter-value="needs-me"[^>]*data-filter-count="0"')
+        self.assertRegex(markup, r'data-filter-value="answering"[^>]*data-filter-count="1"')
         row = re.search(rf'<tbody data-list-item[^>]+data-number="{item.number}"[^>]*>', markup)
         assert row is not None
         self.assertNotIn(' hidden', row[0])
-        self.assertIn('data-reply-chip="needs-me"', row[0])
-        self.assertEqual(list_page.action_state(MORTY.id, saved, status=status)['reply_chip'], 'needs-me')
+        self.assertIn('data-reply-chip="answering"', row[0])
+        self.assertEqual(list_page.action_state(MORTY.id, saved, status=status)['reply_chip'], 'answering')
+
+    def test_legacy_page_allows_mark_read(self) -> None:
+        self.file_answered_studio_question()
+        item, = the_list.records(MORTY.id)
+        self.assertIsNone(item.conversation)
+        _ = list_page.submit(self.root / "reviews", urlencode(self.fields(item, "read")))
+        self.assertIs(list_records.load(MORTY.id, item.id).state, list_records.ItemState.CLOSED)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_mark_read_removes_a_delivered_question_from_answered(self) -> None:
@@ -14420,6 +14450,36 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
  detail.querySelector('[value="read"]').click();
  await until(()=>item.hidden && chip('needs-me').dataset.filterCount==='1');
  check(!answer() && item.dataset.replyPill==='needs-me','Mark read clears the mark and keeps the open approval.');
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_approval_does_not_duplicate_a_returned_team_question(self) -> None:
+        item = self.studio_team_question()
+        ask = the_list.save_message(MORTY.id, item.id, sender=list_exchange.Nate.USER,
+                                    action=list_exchange.ConversationAction.ASK, request="approval-ask",
+                                    words="Will it fit?", recipient=DWIGHT.id)
+        assert ask is not None
+        reply = the_list.save_message(MORTY.id, item.id, sender=DWIGHT.id,
+                                      action=list_exchange.ConversationAction.REPLY, request="approval-reply",
+                                      words="Yes.", reply_to=ask.message.id)
+        assert reply is not None
+        self.assertTrue(list_records.unread_answer_ids(reply.item))
+        _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.APPROVAL, target=OWNER.id,
+                             what="Use the layout.", why="Check the layout.", config=False,
+                             requester=MORTY.id, source="morty")
+        body = without_scripts(list_page.render(self.root / "reviews", include_counts=False).decode())
+        for chip, count in (("question", 1), ("answered", 0), ("needs-me", 0)):
+            self.assertRegex(body, rf'data-filter-value="{chip}"[^>]*data-filter-count="{count}"')
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const item=row(1),chip=name=>document.querySelector('#filter-show-'+name);
+ check(chip('question').dataset.filterCount==='1' && chip('answered').dataset.filterCount==='0',
+  'Only Questions counts the reply.');
+ chip('question').click();await paint();
+ check(!item.hidden,'Questions shows the item.');
+ chip('answered').click();await paint();
+ check(item.hidden,'Answered excludes the item.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
