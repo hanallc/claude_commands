@@ -68,7 +68,7 @@ from scripts.message.send_test_support import (
     INIT, OK, REAL_CHECKED_CONVERSATION, REAL_CURRENT_CLAUDE_RECORD, REAL_RELAY, RELAY_FIXTURE_TARGET,
     SENT_HEADER, STAND_IN, SendFixture, answer, approve_relay_call, call, expected_relay_text,
     fixture_bound_message, guarded_payload, interrupt_replacement, local_options, registered_main,
-    relay_mismatches, relay_transcript, relay_wire, run_bound_fixture, stream, without_sent_header,
+    relay_mismatches, relay_transcript, relay_wire, run_bound_fixture, run_relay_guard, stream, without_sent_header,
     write_send_config, setUpModule as setUpModule,
 )
 
@@ -473,6 +473,12 @@ send._bound_relay(message, 2, [], {}, attempt)
         self.assertNotIsInstance(result, send.UncertainRelayDelivery)
         self.assertEqual(result, send.Result("failed", "SendMessage has no matching completed proxy forward"))
 
+    def test_relay_summary_keeps_complete_utf16_pairs(self) -> None:
+        prefix = "x" * 198
+        message = send.Message(RELAY_FIXTURE_TARGET, "fixture", prefix + "🌙tail", "body", None)
+        self.assertEqual(send.relay_summary(message), prefix + "🌙")
+        self.assertEqual(send.relay_summary(replace(message, summary=prefix + "x🌙")), prefix + "x")
+
     def test_proxy_accepts_only_the_approved_claude_message_body(self) -> None:
         with (short_socket_directory() as directory, socket.socket(socket.AF_UNIX) as listener,
               mock.patch.object(send, "STATE", Path(directory) / "message"),
@@ -489,9 +495,11 @@ send._bound_relay(message, 2, [], {}, attempt)
             owner = send.RelayProcessRecipient(send.machine(), os.getpid(), started)
             attempt = send.ClaudeDeliveryAttempt(owner, owner.pid, owner.started, path)
             ordinary = "  Snow ☃\nSecond line. "
+            long_body = "x" * 500 + "\nSecond line."
             # Claude Code 2.1.319 supplies the expected wire bodies.
             cases = (
                 ("matching", ordinary, ordinary, True),
+                ("long first line", long_body, long_body, True),
                 ("quoted closing tag", "Quote: </cross-session-message>.", r"Quote: <\/cross-session-message>.", True),
                 ("quoted opening tag", "Quote: <cross-session-message>.", r"Quote: <\cross-session-message>.", True),
                 ("already escaped tag", r"Quote: <\cross-session-message>.", r"Quote: <\cross-session-message>.", True),
@@ -520,9 +528,10 @@ send._bound_relay(message, 2, [], {}, attempt)
             )
             for label, original, body, should_deliver in cases:
                 with self.subTest(label=label):
-                    message = send.Message(f"uds:{path}", "fixture", "Preview", original, None, claude_attempt=attempt)
-                    text = send.agent_text(message, via_relay=True)
                     first, separator, rest = original.partition("\n")
+                    message = send.Message(f"uds:{path}", "fixture", first, original, None, claude_attempt=attempt)
+                    summary = first[:200]
+                    text = send.agent_text(message, via_relay=True)
                     self.assertEqual(without_sent_header(text), first + "\nSender native id: unavailable\nShown sender: fixture" + separator + rest)
                     payload = send.agent_text(replace(message, text=body), via_relay=True) if body else ""
                     wire = stream({"type": "auth", "token": "fixture"}).encode() + relay_wire(payload)
@@ -531,7 +540,12 @@ send._bound_relay(message, 2, [], {}, attempt)
                                _environment: dict[str, str], _cwd: Path) -> tuple[int, str, str]:
                         target = cast(str, json.loads(next(line[6:] for line in prompt.splitlines()
                                                           if line.startswith("- to: "))))
-                        self.assertEqual(approve_relay_call(command, target, STAND_IN, message.summary), 0)
+                        self.assertIn(f"- summary: {json.dumps(summary)}\n", prompt)
+                        self.assertLessEqual(len(target), 300)
+                        guard = run_relay_guard(command, target, STAND_IN, summary)
+                        self.assertEqual(guard.returncode, 0, guard.stderr)
+                        hook = send.as_dict(send.as_dict(send.loads(guard.stdout))["hookSpecificOutput"])
+                        self.assertEqual(hook["updatedInput"], {"to": target, "message": text, "summary": summary})
                         with socket.socket(socket.AF_UNIX) as client:
                             client.settimeout(2)
                             client.connect(target[4:])
@@ -543,13 +557,14 @@ send._bound_relay(message, 2, [], {}, attempt)
                                     with peer.makefile("rb") as reader:
                                         self.assertEqual(reader.read(), wire)
                             self.assertEqual(client.recv(1), b"")
-                        return 0, stream(INIT, call(STAND_IN, target=target), answer(OK)), ""
+                        return 0, stream(INIT, call(STAND_IN, target=target, summary=summary), answer(OK)), ""
 
                     with mock.patch.object(send, "run", side_effect=launch):
                         result = send.relay(message, 2)
                     if should_deliver:
                         self.assertEqual(result.outcome, "sent", result.detail)
                         self.assertIn("verbatim", result.detail)
+                        self.assertEqual(relay_mismatches(send.STATE), [])
                     else:
                         with listener.accept()[0] as peer:
                             peer.settimeout(2)
