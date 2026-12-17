@@ -1463,12 +1463,16 @@ When main moves, the group first runs `git merge-tree` for each pending row on t
 A row that does not merge by itself goes back at once, before any gate.
 A main check has no rows, so it cannot find such a conflict.
 Then the planner checks the new main.
-A row that failed alone on any tree in the group is a candidate after the move.
-The planner confirms each such candidate on the new main before it tests the other rows.
-A candidate that never failed alone runs first, so it can publish before main moves again.
-The split parts of the other pending rows stay, so the bisect does not start again.
+The split parts of the pending rows stay, so the bisect does not start again.
 The planner uses the saved ledger when it already has the necessary test evidence.
-The subset search limit is `merge_groups.subset_run_limit`. Its default is 30.
+
+The planner finds a red row by plain halving, one run at a time:
+
+1. It splits a red part into a first half and a second half, and tests the first half.
+2. A green first half publishes. The second half is then red without a run, because it holds the same tree as the red part.
+3. A red first half splits again.
+4. A row alone that fails twice on the same tree goes back with its stable failures.
+5. After a row goes back, the other pending rows run again as one part.
 
 Publish each green part before continuing the bisect:
 
