@@ -10766,12 +10766,21 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         _ = self.enterContext(patch.object(self.server, 'delivery_status', case.status))
         return holder, case, cache
 
-    def review_save_report(self, form: str, attempt: str, reason: str) -> tuple[int, dict[str, object]]:
+    def review_save_report(self, form: str, attempt: str, reason: str, *, retry_alert: bool = True,
+                           referral: str = "") -> tuple[int, dict[str, object]]:
+        """Repeat the browser report while the alert sender finishes. Return pending saves immediately."""
         fields = review_page.review_fields(form)
         report = urlencode({**{field: fields[field][0] for field in ('row', 'token', 'feedback')},
                             'reason': reason, 'failure_attempt': attempt})
-        status, body = self.post(review_page.SAVE_FAILURE_PATH, report, origin=f'http://127.0.0.1:{self.port}')
-        return status, cast(dict[str, object], json.loads(body))
+        origin = f'http://127.0.0.1:{self.port}'
+        headers = {'Referer': origin + referral} if referral else None
+        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+        while True:
+            status, body = self.post(review_page.SAVE_FAILURE_PATH, report, origin=origin, headers=headers)
+            result = cast(dict[str, object], json.loads(body))
+            if not retry_alert or status != 200 or result.get('alert_pending') is not True:
+                return status, result
+            self.assertLess(time.monotonic(), deadline, f'Alert for save {attempt} stayed pending.')
 
     def assert_save_fault(self, report: Mapping[str, object]) -> None:
         self.assertEqual(report['save_fault'], 'Save failed at 7:30 AM; sent to save-holder')
@@ -10794,8 +10803,6 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         key = 'page-owner/C1'
         words = 'Keep the draft words.'
         form = case.card_body(cache.get(), key, 'works', words)
-        fields = review_page.review_fields(form)
-        origin = f'http://127.0.0.1:{self.port}'
         for path, referral, page in ((review_page.PAGE_PATH, review_page.PAGE_PATH, 'Review'),
                                      (list_page.STUDIO_CARD_PATH, studio_page.PAGE_PATH, 'Studio')):
             with self.subTest(page=page):
@@ -10804,11 +10811,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                 status, body = self.post(path, re.sub(r'revision=[^&]+', 'revision=stale', form),
                                          headers={review_page.SAVE_ATTEMPT_HEADER: attempt})
                 self.assertEqual((status, json.loads(body)), (409, {'reason': reason, 'failure_attempt': attempt}))
-                request = urlencode({**{field: fields[field][0] for field in ('row', 'token', 'feedback')},
-                                     'reason': reason, 'failure_attempt': attempt})
-                status, body = self.post(review_page.SAVE_FAILURE_PATH, request, origin=origin,
-                                         headers={'Referer': origin + referral})
-                result = cast(dict[str, object], json.loads(body))
+                status, result = self.review_save_report(form, attempt, reason, referral=referral)
                 self.assertEqual((status, result), (200, {'outcome': 'refused', 'reason': reason,
                     'save_fault': 'Save failed at 7:30 AM; sent to save-holder', 'alert_pending': False}))
                 self.assert_save_fault(result)
@@ -10825,7 +10828,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep the draft words.')
         attempt, reason = secrets.token_hex(16), 'The connection dropped.'
         with patch.object(review_save_bug, '_send', return_value=review_save_bug.UNSENT):
-            status, result = self.review_save_report(form, attempt, reason)
+            status, result = self.review_save_report(form, attempt, reason, retry_alert=False)
         self.assertEqual((status, result['outcome'], result['reason']), (200, 'missing', reason))
         self.assertIs(result["alert_pending"], True)
         self.assertEqual(self.save_alerts, [])
@@ -10859,7 +10862,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                                      headers={review_page.SAVE_ATTEMPT_HEADER: attempt})
             self.assertEqual((status, json.loads(body)), (409, {"reason": review_page.REVIEW_REVISION_CHANGED,
                                                                  "failure_attempt": attempt}))
-            self.assertEqual(self.review_save_report(form, attempt, "lost"), (200, {
+            self.assertEqual(self.review_save_report(form, attempt, "lost", retry_alert=False), (200, {
                 "outcome": "refused", "reason": review_page.REVIEW_REVISION_CHANGED, "alert_pending": True}))
         self.assertEqual(self.save_alerts, [])
         self.assert_save_fault(self.review_save_report(form, attempt, "lost")[1])
