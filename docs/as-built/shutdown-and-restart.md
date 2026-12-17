@@ -995,10 +995,7 @@ Restore, named resume, and director notes use one receipt rule.
 An unsubmitted dispatch keeps the saved assign command and its saved prompt path.
 Director notes reuse shared dispatch history reads.
 A matching DONE or a finished record suppresses the resume step for that pass.
-A later detached result from that pass still requires another matching DONE.
-Resume checks the later result records in the run that owns the dispatch.
-Resume preserves DONE when every later result belongs to another pass.
-Resume reports each unreadable record once. An unreadable record for a later result keeps that worker's transcript receipt.
+A later detached result does not require another DONE.
 Restore uses the worker pane with the proved native identity for its continuation.
 It checks that the worker is idle. The prompt checks the native identity again before it sends input.
 The decision reads the record and transcript once per worker and uses the restart's shared run index.
@@ -1364,22 +1361,13 @@ A worker that stops its own run keeps its pass active.
 A stop from another caller can end the pass and notify the director.
 The shell saves the exit status before it invokes `finish`.
 `finish` loads the current code.
-The shell repeats `finish` after a retry request or a startup failure.
-If no staff row can receive the result, `finish` saves the reason and the shell exits.
+`finish` sends one ordinary `send.py` message to the worker's staff ID.
+`send.py` routes a stopped or closed worker's message to its holder.
+The supervisor does not retry the send or issue an alert.
 If the waiter dies, the next start, worker restore, or explicit `detached_runs.py reap` checks the saved command identity.
 It completes the record after the command and its processes end.
 The record, log and exit status stay in the run folder's `detached_runs` directory.
-The result goes to the worker's fixed staff row and its current conversation.
-A stopped worker's result goes to its parent. A stopped parent's result waits in its queue.
-The relay uses the sender's saved staff ID to read its current account, even after a restart.
-If the role has no account selection, the relay uses the caller account path.
-An account refusal uses the result retry and alert path.
-A failed alert send waits for `result_push_retry_seconds` before it tries to claim the transport again.
-If another caller records a failure during that pause, the next attempt requires a new pause.
-The alert can retry up to `result_push_retries` times after its first send.
-The run record saves failed alert sends across restarts.
-When the alert reaches this limit, the run retains the failed result and reports the exhausted alert in its log.
-A result in the message queue counts as accepted.
+A detached result does not require another DONE.
 
 `verify.sh final` detaches by itself only for a registered Codex worker.
 A bare call from a Claude director stays attached.
