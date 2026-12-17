@@ -304,6 +304,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/adhoc_review/shared_review.py` | read | snapshot supplies the staff names and current sessions for join |
 | `scripts/agents/codex_test_support.py` | read | CodexBackend (fixture) |
 | `scripts/agents/detached_runs.py` | read | local_snapshot, snapshot, supplied_snapshot |
+| `scripts/agents/models_conf_publish_test_support.py` | none | The registry fixture makes no staff calls. |
 | `scripts/agents/restart_support.py` | read | Kind (type only); the continuation send names the recipient kind |
 | `scripts/agents/staff_folders.py` | read | Reads published folders from the local replica for discovery. Requires a complete authority snapshot before removal. |
 | `scripts/agents/staff_record.py` | read | Defines the default staff file path and validates staff rows. Retains the staff file contents during a guard read. |
@@ -329,6 +330,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/buildlog/memory_stop.py` | read | Duty selects the memory stop notices; an agent pane stop with no session goes to the unrouted-alerts holder through duty_alert.recipient |
 | `scripts/buildlog/vault_pull.py` | read | snapshot, showrunner_rows, StaffRoot, LiveDoc; a vault stop goes to the root showrunner whose production document is in this repository |
 | `scripts/copies/copies.py` | read | `local_snapshot`, `caller_identity`, and `by_id` resolve copy owners. `snapshot` checks cleanup permission. `mirror_authority_snapshot` verifies the retirement receipt. |
+| `scripts/copies/copy_order_test_support.py` | write | `caller_identity` identifies the caller. `fixture_member` calls `ensure` in the private staff file. |
 | `scripts/copies/remote_copy_records.py` | read | `RetiredCopyCleanupRequest` records the staff row, retirement token, and machine for mirror removal. |
 | `scripts/build_queue/build_queue.py` | read | caller_identity |
 | `scripts/build_queue/admission_alerts.py` | read | `Duty.BUILD_QUEUE_ALERTS` selects the recipient for a source refusal. |
@@ -362,6 +364,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/direct/review.sh` | read | local_snapshot, StaffRow |
 | `scripts/direct/review_launcher_test_support.py` | write | local_snapshot, native_id, update_current_session |
 | `scripts/direct/verify_hold_wait_test_support.py` | read | caller_identity; fixture child runs keep the runner's session |
+| `scripts/direct/verify_routing_test_support.py` | none | The routing fixture makes no staff calls. |
 | `scripts/direct/verify_token_wait_test_support.py` | read | caller_identity; fixture child runs keep the runner's session |
 | `scripts/direct/worker_state.py` | read | StaffRow |
 | `scripts/direct/workers.py` | read | initial_snapshot, local_snapshot |
@@ -469,6 +472,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/log_backup.py` | read | none (StaffRefused, StaffUnreadable exceptions) |
 | `scripts/backup/state_backup_peer.py` | read and write | Read the test member, owner generation, receipt, open run, and delivery evidence from the staff record. Use `row_operation`, `fence_switch_owner`, and `publish_switch_owner` for managed recovery. |
 | `scripts/production/checkpoint_gate.py` | read | snapshot |
+| `scripts/production/checkpoint_run_test_support.py` | write | `showrunner_owner`, `snapshot`, and `caller_identity` read staff data. `fixture_member` calls `ensure` in the private staff file. |
 | `scripts/production/merge_checkpoint.py` | read | snapshot |
 | `scripts/production/merge_checkpoint_test_support.py` | write | native_id, update_current_session |
 | `scripts/production/bump_gate.py` | read | read_production.owner.id |

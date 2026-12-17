@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 import signal
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -93,7 +94,13 @@ class CopyOrderTests(CopyOrderFixture):
                    "sys.stdin.read(1); raise SystemExit(23)")
         for signum, expected in ((None, 23), (signal.SIGINT, 130), (signal.SIGHUP, 129), (signal.SIGTERM, 143)):
             with self.subTest(signum=signum):
-                process = self.start((sys.executable, "-c", program), real=True)
+                # Start the launcher here so the live state check can trace its PID.
+                process = subprocess.Popen(
+                    [sys.executable, "-m", "scripts.copies.copies", "run", "--repo", str(self.source),
+                     "--commit", "HEAD", "--", sys.executable, "-c", program],
+                    cwd=CHECKOUT, env=dict(os.environ), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, text=True)
+                self.processes.append(process)
                 checkout = Path(self.next_step(process)["cwd"])
                 self.assertEqual(build_folders.build_folder_state(checkout), "held")
                 owner = Path(f"/proc/{process.pid}")
