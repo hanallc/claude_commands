@@ -1644,6 +1644,13 @@ class MoveMemberKind(Enum):
     REQUEST = "request"
 
 
+class MoveResumeMessage(Enum):
+    PENDING = "pending"
+    SENT = "sent"
+    QUEUED = "queued"
+    UNCONFIRMED = "unconfirmed"
+
+
 class MoveStep(Enum):
     TRIGGER_TO_ADMISSION = "trigger_to_admission"
     MEMBER_DISCOVERY = "member_discovery"
@@ -1658,6 +1665,14 @@ class MoveStep(Enum):
     CONFIRMED_EXIT = "confirmed_exit"
     TRIGGER_TO_SIGNAL = "trigger_to_signal"
     TRIGGER_TO_EXIT = "trigger_to_exit"
+    SIGNAL_LOCK_WAIT = "signal_lock_wait"
+    CLAIM_LOCK_WAIT = "claim_lock_wait"
+    PROMPT_RETIRE = "prompt_retire"
+    PANE_PROOF = "pane_proof"
+    COMMAND_SUBMIT = "command_submit"
+    NATIVE_START = "native_start"
+    NATIVE_PROOF = "native_proof"
+    COUNT = "count"
 
 
 @dataclass(frozen=True)
@@ -1694,6 +1709,8 @@ class MoveMemberProgress:
     kind: MoveMemberKind = MoveMemberKind.NATIVE
     source_account: str | None = None
     step_times: Mapping[MoveStep, float] = field(default_factory=dict[MoveStep, float], kw_only=True)
+    resume_message: MoveResumeMessage | None = field(default=None, kw_only=True)
+    resume_command: str = field(default="", kw_only=True)
 
     def account_if_skipped(self, previous_group_account: str) -> str:
         if isinstance(self.state, MemberRetainedOnAccount):
@@ -1933,7 +1950,7 @@ def _group_stop_path(group: role_map.ClaudeGroup) -> Path:
 
 @contextmanager
 def group_admission_lock(group: role_map.ClaudeGroup) -> Generator[None]:
-    """Order selection changes, stop acceptance and first signals."""
+    """Order group selection and progress writes."""
     path = _group_stop_path(group).with_suffix(".lock")
     path.parent.mkdir(parents=True, exist_ok=True)
     with file_lock.exclusive(path):
@@ -1941,12 +1958,16 @@ def group_admission_lock(group: role_map.ClaudeGroup) -> Generator[None]:
 
 
 @contextmanager
-def remote_member_check_lock(group: role_map.ClaudeGroup) -> Generator[None]:
-    """Serialize remote checks and first signals on the member's machine."""
-    path = _group_stop_path(group).with_suffix(".signals.lock")
+def group_signal_fence(group: role_map.ClaudeGroup, *, exclusive: bool = False) -> Generator[None]:
+    """Allow concurrent signals. Close admission before a stop or selection write."""
+    path = _group_stop_path(group).with_suffix(".signal-fence.lock")
     path.parent.mkdir(parents=True, exist_ok=True)
-    with file_lock.exclusive(path):
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
         yield
+    finally:
+        os.close(descriptor)
 
 
 def request_group_stop(group: role_map.ClaudeGroup, batches: set[str], selections: set[str], *,
@@ -2234,9 +2255,10 @@ class GroupAdmissionFence:
     authority_generation: int = 0
 
 
-def save_group_member_admission(batch_id: str, reference: str, identity: str, target: str) -> bool:
+def save_group_member_admission(batch_id: str, reference: str, identity: str, target: str, *,
+                                claim_locked: bool = False) -> bool:
     """Save the recovery account while the batch owns the request."""
-    with claim_lock():
+    with nullcontext() if claim_locked else claim_lock(shared=True):
         saved = read_latest_request(identity)
         if not isinstance(saved, LatestMoveRequest) or saved.request_id != batch_id:
             return False
@@ -2632,23 +2654,27 @@ def _progress_member(value: object, target: MoveDestination) -> MoveMemberProgre
     if not isinstance(elapsed, (int, float)) or isinstance(elapsed, bool) or not 0 <= elapsed < timedelta.max.total_seconds():
         raise ValueError("invalid move duration")
     ended, duration = _progress_time(fields.get("ended")), timedelta(seconds=elapsed)
+    message = next((item for item in MoveResumeMessage if item.value == fields.get("resume_message")), None)
+    command = fields.get("resume_command", "")
+    if not isinstance(command, str):
+        raise ValueError("invalid resume command")
+    result: MemberMoved | MemberAlreadyOnTarget | MemberMoveFailed
     if state == "moved" and isinstance(holder := fields.get("recovered_holder", ""), str):
-        return MoveMemberProgress(member, MemberMoved(ended, duration, "task" if holder == "operation" else holder,
-                                                       destination, later=fields.get("later") is True), kind, source_account,
-                                  step_times=step_times)
-    if state == "already on target" and isinstance(destination, str):
-        return MoveMemberProgress(member, MemberAlreadyOnTarget(ended, duration, destination), kind, source_account,
-                                  step_times=step_times)
-    if state == "failed" and isinstance(reason := fields.get("reason"), str):
+        result = MemberMoved(ended, duration, "task" if holder == "operation" else holder,
+                             destination, later=fields.get("later") is True)
+    elif state == "already on target" and isinstance(destination, str):
+        result = MemberAlreadyOnTarget(ended, duration, destination)
+    elif state == "failed" and isinstance(reason := fields.get("reason"), str):
         failure = move_failure_reason(reason)
         if isinstance(account := fields.get("retained_account"), str) and account:
-            return MoveMemberProgress(member, MemberRetainedOnAccount(ended, duration, failure, destination,
-                                                                      account=account), kind, source_account, step_times=step_times)
-        return MoveMemberProgress(member, MemberMoveFailed(ended, duration, failure, destination,
-                                                           stopped=fields.get("stopped") is True,
-                                                           failure_kind=_read_failure_kind(fields, reason)), kind, source_account,
-                                  step_times=step_times)
-    raise ValueError("invalid move member state")
+            result = MemberRetainedOnAccount(ended, duration, failure, destination, account=account)
+        else:
+            result = MemberMoveFailed(ended, duration, failure, destination, stopped=fields.get("stopped") is True,
+                                      failure_kind=_read_failure_kind(fields, reason))
+    else:
+        raise ValueError("invalid move member state")
+    return MoveMemberProgress(member, result, kind, source_account, step_times=step_times,
+                              resume_message=message, resume_command=command)
 
 
 def _encode_member(row: MoveMemberProgress) -> dict[str, object]:
@@ -2657,6 +2683,10 @@ def _encode_member(row: MoveMemberProgress) -> dict[str, object]:
         fields["source_account"] = row.source_account
     if row.step_times:
         fields["step_times"] = _encode_step_times(row.step_times)
+    if row.resume_message is not None:
+        fields["resume_message"] = row.resume_message.value
+    if row.resume_command:
+        fields["resume_command"] = row.resume_command
     state = row.state
     if isinstance(state, MoveQueued):
         return fields | {"state": "queued"}
@@ -3251,13 +3281,13 @@ def latest_request_path(native_session: str) -> Path:
 
 
 @contextmanager
-def claim_lock() -> Generator[None]:
+def claim_lock(*, shared: bool = False) -> Generator[None]:
     """Make each read, check and write of the latest-request files one atomic step."""
     path = latest_request_path("").parent.with_name("latest-requests.lock")
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        fcntl.flock(descriptor, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
         yield
     finally:
         os.close(descriptor)
