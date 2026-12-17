@@ -2969,7 +2969,7 @@ class WorkerCommandTests(unittest.TestCase):
         for outcome in ("new worker", "old helper arguments", "helper import failure", "exit zero without a byte",
                         "missing startup deadline", "failure before input", "failure after input",
                         "receipt with failed confirmation", "compacted", "timeout with proof", "no proof", "timeout", "no receipt", "first staff read",
-                        "prior start", "start only", "completed item",
+                        "prior start", "start only", "completed item", "missing transcript",
                         "hook write",
                         "reply write", "notice failure", "attached", "admission waits for dispatch",
                         "live detached run", "busy twice", "confirmed before notice", "replaced before notice",
@@ -3539,6 +3539,11 @@ class WorkerCommandTests(unittest.TestCase):
                         return read_confirmation(run, instance, completion)
 
                     with ExitStack() as failures:
+                        if outcome == "missing transcript":
+                            _ = failures.enter_context(patch.object(worker, "dispatch_receipt",
+                                return_value=worker.DispatchNotSubmitted()))
+                            _ = failures.enter_context(patch.object(worker_admission, "transcript_source",
+                                side_effect=ValueError("no source transcript found")))
                         if outcome == "first staff read":
                             _ = failures.enter_context(patch.object(staff, "snapshot", side_effect=staff_read))
                         if outcome == "hook write":
@@ -3555,6 +3560,12 @@ class WorkerCommandTests(unittest.TestCase):
                         if outcome == "reply write":
                             _ = failures.enter_context(patch.object(worker, "save_reply", side_effect=OSError("reply write failed")))
                         code = worker.main(commands[0][2:])
+                if outcome == "missing transcript":
+                    self.assertEqual(len(self.agent.submitted), before)
+                    self.assertEqual(len(self.agent.compactions), compacted)
+                    self.assertEqual(code, worker.ExitCode.REFUSED)
+                    self.assertEqual(errors.getvalue().splitlines(), [
+                        f"{current.row.name}: compaction failed: no source transcript found; no prompt sent"])
                 if outcome in {"prior start", "start only"}:
                     self.assertEqual(len(self.agent.submitted), before)
                     self.assertEqual(code, worker.ExitCode.REFUSED)

@@ -25,6 +25,8 @@ Workers compact between assignments when their recorded context exceeds the conf
 The launcher returns when a child accepts that dispatch through `scripts.lib.detached.start_detached`.
 The child uses a separate session, so a signal to the caller's process group does not stop it.
 `worker_compact_seconds` sets the deadline for `/compact --wait --timeout` and the following turn-end wait.
+The detached helper must read the transcript again before it decides whether compaction is still necessary.
+If it cannot read the transcript after the receipt check, it refuses delivery and sends no prompt.
 Only a new record of completed compaction in the transcript proves completion.
 For a nested `contextCompaction` item, only `item_completed` proves completion.
 An `item_started` event cannot reset the token count or permit prompt delivery.

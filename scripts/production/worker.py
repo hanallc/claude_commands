@@ -1071,13 +1071,15 @@ def _compaction_finished(record: rollouts.RolloutRecordJson) -> bool:
             or (event == "item_completed" and rollouts.is_compaction(record)))
 
 
-def _compaction_plan(row: staff.StaffRow) -> CompactionRequired | CompactionNotRequired:
+def _compaction_plan(row: staff.StaffRow, *, require_transcript: bool = False) -> CompactionRequired | CompactionNotRequired:
     backend = staff.backend(row)
     if not isinstance(backend, staff.CodexBackend):
         return CompactionNotRequired.SKIP
     try:
         source = worker_admission.transcript_source(row, backend)
     except ValueError:
+        if require_transcript:
+            raise
         return CompactionNotRequired.SKIP
     tokens = 0
     with open_transcript(source) as stream, io.TextIOWrapper(stream, encoding="utf-8") as transcript:
@@ -1095,9 +1097,10 @@ def _compaction_plan(row: staff.StaffRow) -> CompactionRequired | CompactionNotR
             else CompactionNotRequired.SKIP)
 
 
-def _compact_before_dispatch(client: herdr.Herdr, current: worker_panes.OpenWorker) -> None:
+def _compact_before_dispatch(client: herdr.Herdr, current: worker_panes.OpenWorker, *,
+                             require_transcript: bool) -> None:
     """Compact a large Codex conversation between assignments."""
-    plan = _compaction_plan(current.row)
+    plan = _compaction_plan(current.row, require_transcript=require_transcript)
     if not isinstance(plan, CompactionRequired):
         return
     deadline = time.monotonic() + conf.read("direct").number("worker_compact_seconds")
@@ -1473,6 +1476,7 @@ COMPACTION_STARTED_TEXT = "compaction runs detached; the prompt follows"
 
 class AttachedCompaction(Enum):
     RUN = "run compaction in this process"
+    DEFERRED = "the launcher requested compaction"
 
 
 def _accept_dispatch(parent: StaffId, row: staff.StaffRow, run: Path, instance: str, completion_id: str) -> None:
@@ -2244,7 +2248,7 @@ def dispatch_turn(parent: StaffId, started: worker_panes.OpenWorker, client: her
         if callable(defer_compaction) and isinstance(_compaction_plan(current.row), CompactionRequired):
             defer_compaction()
             return DispatchSubmission.SUBMITTED
-        _compact_before_dispatch(client, current)
+        _compact_before_dispatch(client, current, require_transcript=defer_compaction is AttachedCompaction.DEFERRED)
     except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
         reason = " ".join(str(error).splitlines())
         try:
@@ -2492,6 +2496,7 @@ def _finish_dispatch(parent: StaffId, identity: StaffId, run: Path, instance: st
                                        retry=RetryingAssignment(run.resolve(), instance, delivery))
                 result = dispatch_turn(parent, current, _client(), delivery.line, completion_id, run=run,
                                        instance_id=instance, before_input=before_input,
+                                       defer_compaction=AttachedCompaction.DEFERRED,
                                        on_submission=prompt_input_possible)
                 if result is DispatchSubmission.SUBMITTED:
                     prompt_input_possible()
