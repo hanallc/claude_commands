@@ -6166,12 +6166,14 @@ def command_drain_results(_args: argparse.Namespace) -> int:
             while True:
                 changes.arm()
                 paths = _finish_records()
-                for folder, child in list(children.items()):
-                    status = child.poll()
-                    if status is not None:
-                        del children[folder]
-                        if status == os.EX_CONFIG:
-                            blocked.add(folder)
+                with cancellation.deferred_stops():
+                    for folder, child in list(children.items()):
+                        cancellation.check()
+                        status = child.poll()
+                        if status is not None:
+                            del children[folder]
+                            if status == os.EX_CONFIG:
+                                blocked.add(folder)
                 _drain_saved_exits(paths, blocked)
                 with cancellation.deferred_stops():
                     for path in paths:
@@ -6287,16 +6289,18 @@ def command_finish_folder(args: argparse.Namespace) -> int:
                     print(f"detached_runs: {path.stem}: result completion failed: {error}", file=sys.stderr)
                     active = True
             completed = False
-            for owner, child in list(deliveries.items()):
-                status = child.poll()
-                if status is None:
-                    continue
-                del deliveries[owner]
-                completed = True
-                if status == os.EX_CONFIG:
-                    delivery_blocked = True
-                elif status not in (0, FINISH_RETRY_NOW):
-                    delivery_due[owner] = time.monotonic() + delay
+            with cancellation.deferred_stops():
+                for owner, child in list(deliveries.items()):
+                    cancellation.check()
+                    status = child.poll()
+                    if status is None:
+                        continue
+                    del deliveries[owner]
+                    completed = True
+                    if status == os.EX_CONFIG:
+                        delivery_blocked = True
+                    elif status not in (0, FINISH_RETRY_NOW):
+                        delivery_due[owner] = time.monotonic() + delay
             if completed:
                 continue
             # The oldest result keeps its place while it waits for a worker event.

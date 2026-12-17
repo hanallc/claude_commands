@@ -658,7 +658,9 @@ raise SystemExit(detached_runs.main(sys.argv[1:]))
             queue.mkdir(parents=True)
             path = self.queue_exit(caller, queue, entry, "outside")
             before = path.read_bytes()
-            with patch.dict(os.environ, private_run_roots(gate)), patch.object(subprocess, "Popen") as launch:
+            environment = private_run_roots(gate)
+            with (isolated_staff_file(gate / "staff.json", environment), patch.dict(os.environ, environment),
+                  patch.object(subprocess, "Popen") as launch):
                 detached_runs.reap_orphan(path)
                 self.assertEqual(path.read_bytes(), before)
                 self.assertEqual(path.with_suffix(".exit").read_text(), "23\n")
