@@ -471,6 +471,7 @@ class MachinePermission:
     """A producer pins one run of a staff member to one machine (List 2602).
 
     The next run of the member takes the permission before `until`. Later steps of that run keep the pin until the run ends.
+    A run or step that was in line at the grant never takes it: `older` names their run keys and episodes (L2602 part b).
     """
     member_id: str
     member: str
@@ -479,6 +480,7 @@ class MachinePermission:
     words: str
     until: float
     run: RunIdentity | NoRun = NO_RUN
+    older: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

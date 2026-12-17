@@ -805,7 +805,7 @@ raise SystemExit(codex_hooks.main())
         _ = (configuration / "staff.conf").write_text("producer_workspace=producers\n", encoding="utf-8")
         _ = (configuration / "build_folders.conf").write_text(
             f"roots.session={self.root / 'sessions'}\n", encoding="utf-8")
-        models = write_registry(configuration / "models.conf", {"producer_defaults": {"model": "codex:gpt-test:high"}})
+        models = write_registry(configuration / "models.conf", {"roles": {"producer": "codex:gpt-test:high"}})
         for family in ("claude", "codex"):
             names = ("producer", "showrunner", "unit", "worker", "designer", "reviewer")
             ids = {role: staff.native_id(fixture_runtime_id(f"{self.root.name}-{family}-{role}")) for role in names}

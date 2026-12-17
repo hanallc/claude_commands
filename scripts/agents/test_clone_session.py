@@ -143,10 +143,10 @@ class CloneCommandTests(StaffTestCase):
     def clone_producer(self, *, profile: str = "claude:opus:high", sonnet_model: str = "sonnet"
                        ) -> tuple[staff.StaffRow, staff.StaffRow]:
         registry = self.root / "models.conf"
-        _ = write_registry(registry, {"producer_defaults": {"model": profile},
-                                      "claude.families": {"sonnet": sonnet_model},
-                                      "roles": {"producer.morty.model": "codex:gpt-test:high",
-                                                "producer.morty-copy.model": "codex:gpt-test:high"}})
+        _ = write_registry(registry, {
+            'claude.families': {'sonnet': sonnet_model},
+            'roles': {'producer': profile},
+        })
         _ = self.enterContext(cast(AbstractContextManager[object], patch.dict(os.environ, {
             "MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0", "MODELS_CONFIG_TIER_ONLY": "1",
         })))
@@ -218,10 +218,8 @@ class CloneCommandTests(StaffTestCase):
                 with self.subTest(tier=tier):
                     name = f"morty-copy-{index}"
                     identity = f"019b3a40-4250-7000-8000-00000000021{index}"
-                    _ = write_registry(registry, {"producer_defaults": {"model": profile},
-                                                  "roles": {"producer.morty.model": "claude:opus:high",
-                                                            f"producer.{name}.model": "claude:opus:high"},
-                                                  "producer_defaults.options": {"codex_service_tier": tier or None}})
+                    _ = write_registry(registry, {"roles": {"producer": profile},
+                                                  "service_tiers": {"producer": tier or None}})
                     self.source("codex", self.clone_scratch / ".codex4", ["codex"], identity=producer.current_session,
                                 fork_identity=identity, fork_options=("--model", "old-model", "-c",
                                     'model_reasoning_effort="low"', "-c", 'service_tier="default"', *saved_options))
@@ -257,8 +255,7 @@ class CloneCommandTests(StaffTestCase):
                 owner = staff.ensure("producer", name=source_name, runtime_id=identity,
                                      worktree=staff.PresentWorktree("natedev", self.folder))
                 registry = write_registry(self.root / "models.conf", {
-                    "producer_defaults": {"model": "claude:opus:high"},
-                    "roles": {f"producer.{source_name}.model": "claude:opus:high"},
+                    "roles": {"producer": "claude:opus:high", f"producer.{source_name}": "claude:opus:high"},
                 })
                 self.source("claude", self.clone_scratch / ".claude4", ["claude"], identity=identity, fork_identity=fork)
                 cast(Mock, self.client.tab_sessions).return_value = [herdr.TabSession(PANE, source_name, "workspace", identity)]
@@ -317,10 +314,10 @@ class CloneCommandTests(StaffTestCase):
         producer = staff.ensure("test_producer", name=source_name, runtime_id=origin,
                                 worktree=staff.PresentWorktree("natedev", self.folder))
         registry = self.root / "models.conf"
-        profiles = {f"producer.{source_name}.model": override}
+        profiles = {"producer": default, f"producer.{source_name}": override}
         if family == "codex":
-            profiles[f"producer.{clone_name}.model"] = "codex:gpt-test:medium"
-        _ = write_registry(registry, {"producer_defaults": {"model": default}, "roles": profiles})
+            profiles[f"producer.{clone_name}"] = "codex:gpt-test:medium"
+        _ = write_registry(registry, {"roles": profiles})
         before = registry.read_bytes()
         notes = Path.home() / "account-notes"
         _ = self.enterContext(cast(AbstractContextManager[object],

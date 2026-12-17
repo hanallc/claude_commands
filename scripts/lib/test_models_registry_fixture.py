@@ -1,4 +1,4 @@
-"""Assignment scopes share the complete registry fixture's row-override API."""
+"""Test row overrides in the private model registry fixture."""
 from __future__ import annotations
 
 import io
@@ -145,7 +145,7 @@ class RegistryOverrideTests(unittest.TestCase):
 
     def test_failed_catalog_sync_warns_and_returns_the_current_configuration(self) -> None:
         environment = self._catalog_sync_environment("#!/bin/sh\nexit 9\n")
-        original = "# Keep the current configuration.\n[assignments]\ndirect=codex\n"
+        original = "# Keep the current configuration.\n[roles]\nworker=codex:gpt-test:high\n"
         _ = self.path.write_text(original)
         for factory in (models_registry.launch_configuration, models_registry.edit_base):
             with self.subTest(factory=factory.__name__), \
@@ -161,12 +161,18 @@ class RegistryOverrideTests(unittest.TestCase):
 
     def test_shell_operations_use_unexported_registry_paths_and_explicit_paths_take_precedence(self) -> None:
         selected = self.path.with_name("worker registry.conf")
-        _ = fixture.write_registry(self.path, {"assignments": {"direct": "codex"}})
+        _ = fixture.write_registry(self.path, {
+            'roles': {'worker.implement': 'codex:gpt-test:high, claude:opus:high', 'worker.test': 'codex:gpt-test:high, claude:opus:high', 'worker.fix': 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'codex:gpt-test:high, claude:opus:xhigh'},
+        })
         self.assert_shell_registry_selection('MODELS_CONFIG_FILE="$2"', selected, selected)
 
     def assert_shell_registry_selection(self, selector: str, selected: Path, argument: Path) -> None:
-        _ = fixture.write_registry(selected, {"assignments": {"direct": "claude"}})
-        other = fixture.write_registry(self.path.parent / "other.conf", {"assignments": {"direct": "codex"}})
+        _ = fixture.write_registry(selected, {
+            'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high'},
+        })
+        other = fixture.write_registry(self.path.parent / "other.conf", {
+            'roles': {'worker.implement': 'codex:gpt-test:high, claude:opus:high', 'worker.test': 'codex:gpt-test:high, claude:opus:high', 'worker.fix': 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'codex:gpt-test:high, claude:opus:xhigh'},
+        })
         source = Path(models_registry.__file__).parents[1] / "agents/models_config.sh"
         for operation, expected in (("models_launch_configuration; emit", selected),
                                     ("models_registry_edit emit", selected),
@@ -175,18 +181,22 @@ class RegistryOverrideTests(unittest.TestCase):
             with self.subTest(operation=operation):
                 result = subprocess.run(["bash", "-c", 'source "$1"; ' + selector + '; '
                     + 'emit() { printf "%s\\n" "$MODELS_REGISTRY_PATH"; '
-                    + '_models_table_section_values assignments; }; ' + operation,
+                    + '_models_table_section_values roles; }; ' + operation,
                     "fixture", str(source), str(argument), str(other)],
                     env=os.environ,
                     capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.splitlines()[0], str(expected))
-                self.assertIn("direct=" + ("claude" if expected == selected else "codex"), result.stdout.splitlines())
+                profile = ("claude:opus:high, codex:gpt-test:high" if expected == selected
+                           else "codex:gpt-test:high, claude:opus:high")
+                self.assertIn("worker.implement.model=" + profile, result.stdout.splitlines())
 
-    def test_plain_row_overrides_keep_other_default_assignments(self) -> None:
-        text = fixture.registry_text({'assignments': {'direct': 'claude'}})
-        self.assertIn('direct=claude\n', text)
-        self.assertIn('design_roles=codex\n', text)
+    def test_plain_row_overrides_keep_other_default_profiles(self) -> None:
+        text = fixture.registry_text({
+            'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high'},
+        })
+        self.assertIn('worker.implement=claude:opus:high, codex:gpt-test:high\n', text)
+        self.assertIn('designer=codex:gpt-test:high\n', text)
 
     def test_path_resolution_uses_the_default_or_the_current_override(self) -> None:
         home = self.path.parent / "live home"
@@ -198,7 +208,7 @@ class RegistryOverrideTests(unittest.TestCase):
                 self.assertEqual(models_registry.registry_path(), expected)
 
     def test_shell_cli_resolves_its_path_without_reading_stdin(self) -> None:
-        text = "# Keep this comment.\n[assignments]\ndirect = codex # active family\n[empty]\n"
+        text = "# Keep this comment.\n[roles]\nworker = codex:gpt-test:high # active family\n[empty]\n"
         for override in (False, True):
             with self.subTest(override=override):
                 selected = self.path if override else self.path.parent / ".claude/config/models.conf"
@@ -207,7 +217,7 @@ class RegistryOverrideTests(unittest.TestCase):
                 environment = {**os.environ, "HOME": str(self.path.parent),
                                "CONF_DIR": str(selected.parent) if override else ""}
                 result = subprocess.run(
-                    ["python3", str(Path(models_registry.__file__)), "shell"], input="not a registry\n",
+                    ["python3", str(Path(models_registry.__file__)), "shell", "--launch", "--no-role-projection"], input="not a registry\n",
                     env=environment, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 shell = subprocess.run(["bash", "-c", result.stdout +
@@ -217,31 +227,31 @@ class RegistryOverrideTests(unittest.TestCase):
                                        capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(shell.returncode, 0, shell.stderr)
                 self.assertEqual(shell.stdout.split("\0")[:-1],
-                                 [str(selected), text, "assignments", "assignments", "empty",
-                                  "", "direct", "", "", "codex", ""])
+                                 [str(selected), text, "roles", "empty", "roles",
+                                  "", "", "worker.model", "", "", "codex:gpt-test:high"])
 
-    def test_python_and_bash_share_the_same_spaced_assignment_and_launch_generation(self) -> None:
-        original = fixture.registry_text().replace("direct=codex", "direct = codex # chosen family")
+    def test_python_and_bash_share_the_same_spaced_profile_and_launch_generation(self) -> None:
+        original = fixture.registry_text().replace("worker=codex:gpt-test:high, claude:opus:high",
+                                                "worker = codex:gpt-test:high, claude:opus:high # active family")
         _ = self.path.write_text(original)
         configuration = models_registry.launch_configuration(os.environ)
-        _ = self.path.write_text(original.replace("direct = codex", "direct = claude"))
+        _ = self.path.write_text(original.replace("worker = codex:gpt-test:high, claude:opus:high",
+                                            "worker = claude:opus:high, codex:gpt-test:high"))
         environment = configuration.environment(os.environ)
         bash = subprocess.run(["bash", "-c", 'source "$1"; models_launch_configuration; '
                                + 'agents_resolve direct.impl; printf "%s\\n" "$AGENT_FAMILY" "$AGENT_MODEL" "$AGENT_EFFORT"',
                                "fixture", str(Path(models_registry.__file__).parents[1] / "agents/models_config.sh")],
                               env=environment, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(bash.returncode, 0, bash.stderr)
-        assignment = next(row.value for row in configuration.rows if row.section == "assignments" and row.key == "direct")
-        self.assertEqual(bash.stdout.splitlines(), [assignment, "gpt-test", "high"])
+        settings = models_registry.launch_settings("direct", "impl", configuration=configuration)
+        self.assertEqual(bash.stdout.splitlines(), [settings.kind, settings.model, settings.effort])
         self.assertEqual(configuration.text, original)
 
     def test_cli_agent_limit_uses_the_catalog_captured_before_a_replacement(self) -> None:
-        _ = fixture.write_registry(self.path, {"assignments": {"cli": "claude"},
-            "claude.agents": fixture.ExactRows({"opus": "high"})})
-        _ = write_config_fixture(self.path.with_name("cli.conf"), "merge_branch.claude.model=opus:high")
+        _ = fixture.write_registry(self.path, {'claude.agents': fixture.ExactRows({'opus': 'high'})})
+        _ = write_config_fixture(self.path.with_name("cli.conf"), "merge_branch.family=claude\nmerge_branch.claude.model=opus:high")
         configuration = models_registry.launch_snapshot()
-        _ = fixture.write_registry(self.path, {"assignments": {"cli": "claude"},
-            "claude.agents": fixture.ExactRows({"sonnet": "high"})})
+        _ = fixture.write_registry(self.path, {'claude.agents': fixture.ExactRows({'sonnet': 'high'})})
         expected = models_registry.LaunchSettings("claude", "opus", "high", "")
         self.assertEqual(models_registry.launch_settings("cli", "merge_branch", configuration=configuration), expected)
         result = subprocess.run(["bash", "-c",
@@ -253,40 +263,33 @@ class RegistryOverrideTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "opus.*not allowed"):
             _ = models_registry.launch_settings("cli", "merge_branch")
 
-    def test_exact_assignment_rows_keep_the_complete_catalog_and_role_defaults(self) -> None:
-        text = fixture.registry_text({'assignments': fixture.ExactRows({
-            'direct': 'codex', 'cli': 'codex', 'removed': None})})
-        self.assertEqual(text.partition('[assignments]\n')[2].partition('\n\n')[0],
-                         'direct=codex\ncli=codex')
-        self.assertIn('[direct.codex]\nimpl=gpt-test:high\n', text)
+    def test_exact_role_rows_keep_the_complete_catalog(self) -> None:
+        text = fixture.registry_text({'roles': fixture.ExactRows({
+            'worker': 'codex:gpt-test:high', 'producer': 'claude:opus:high', 'removed': None})})
+        self.assertEqual(models_registry.parse_registry(text)['roles'],
+                         {'worker': 'codex:gpt-test:high', 'producer': 'claude:opus:high'})
         self.assertIn('[codex.agents]\n', text)
         self.assertIn('[claude.agents]\n', text)
 
-    def test_exact_empty_assignments_remove_the_section(self) -> None:
-        text = fixture.registry_text({'assignments': fixture.ExactRows({})})
-        self.assertNotIn('[assignments]', text)
-        self.assertIn('[direct.codex]', text)
+    def test_exact_empty_roles_remove_the_section(self) -> None:
+        text = fixture.registry_text({'roles': fixture.ExactRows({})})
+        self.assertNotIn('[roles]', text)
+        self.assertIn('[codex.agents]', text)
 
-    def test_exact_role_rows_do_not_inherit_other_default_tasks(self) -> None:
-        text = fixture.registry_text({'direct.codex': fixture.ExactRows({'impl': 'gpt-test:high'})})
-        self.assertEqual(text.partition('[direct.codex]\n')[2].partition('\n\n')[0],
-                         'impl=gpt-test:high')
-        self.assertIn('[direct.claude]\n', text)
-
-    def test_updating_a_fixture_keeps_its_explicit_assignment_scope(self) -> None:
-        _ = fixture.write_registry(self.path, {'assignments': fixture.ExactRows({'direct': 'codex'})})
-        _ = fixture.write_registry(self.path, {'assignments': {'direct': 'claude'}}, update=True)
-        self.assertEqual(self.path.read_text().partition('[assignments]\n')[2].partition('\n\n')[0],
-                         'direct=claude')
+    def test_updating_a_fixture_keeps_its_explicit_role_scope(self) -> None:
+        _ = fixture.write_registry(self.path, {'roles': fixture.ExactRows({'worker': 'codex:gpt-test:high'})})
+        _ = fixture.write_registry(self.path, {'roles': {'worker': 'claude:opus:high'}}, update=True)
+        self.assertEqual(models_registry.parse_registry(self.path.read_text())['roles'],
+                         {'worker': 'claude:opus:high'})
 
     def test_shell_replacement_uses_the_same_exact_section_semantics(self) -> None:
         result = subprocess.run([
-            'bash', '-c', 'source "$1"; write_test_registry "$2" --replace-section assignments assignments/direct=codex',
+            'bash', '-c', 'source "$1"; write_test_registry "$2" --replace-section roles roles/worker=codex:gpt-test:high',
             'fixture', str(Path(fixture.__file__).with_suffix('.sh')), str(self.path),
         ], capture_output=True, text=True, env={**os.environ, 'MODELS_CONFIG_PUBLISH': '0'}, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.path.read_text(), fixture.registry_text({
-            'assignments': fixture.ExactRows({'direct': 'codex'})}))
+            'roles': fixture.ExactRows({'worker': 'codex:gpt-test:high'})}))
 
 
 if __name__ == '__main__':

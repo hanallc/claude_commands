@@ -4680,7 +4680,7 @@ window.fetch=()=>new Promise(resolve=>{
  words.setSelectionRange(5,15);
  words.dispatchEvent(new Event('input',{bubbles:true}));
 """)
-            self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
+            self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS), 'The validation request did not finish delivery.')
             validation = status.slots(page, 'C1').validation
             assert isinstance(validation, change_page.ValidationRequested)
             result = change_review.save_verdict(page.review_list, 'C1', 'works: The window stays open.', page.production,
@@ -6344,7 +6344,7 @@ window.fetch=()=>new Promise(resolve=>{
         identity = f"L{row.number}"
         path = list_records.folder(row.keeper) / f"{identity}.md"
         working = re.sub(r'^eta: .+$', 'eta: "Waiting for nate"', path.read_text(), count=1, flags=re.MULTILINE)
-        _ = conf.path("the_list").write_text("# whole: 1..\nmax_chars.latest_status=200\n")
+        _ = write_config_fixture(conf.path("the_list"), "max_chars.latest_status=200\n")
         status = change_page.DeliveryStatus(self.root / "reviews")
         news = console.NewsRequest(status.root)
         updates = (
@@ -8983,6 +8983,15 @@ document.body.append(result);
         self.assertEqual(cell(row(closed_rows, 4), "Next step"), "—")
         self.assertEqual(cell(row(closed_rows, 4), "ETA").count(">—<"), 2)
 
+    def test_studio_cache_query_preserves_first_values_and_sorts_keys(self) -> None:
+        self.assertEqual(
+            list_page.studio_cache_query("show=parked&key=b&key=a&key=b&show=open&delivery=one"),
+            list_page.studio_cache_query("key=a&show=parked&key=b&delivery=two"),
+        )
+        self.assertNotEqual(list_page.studio_cache_query("show=open&show=parked"),
+                            list_page.studio_cache_query("show=parked&show=open"))
+        self.assertEqual(list_page.studio_cache_query("q=&q=old"), "q=&q=old")
+
     def test_text_search_skips_pasted_file_paths(self) -> None:
         request = ('Enhancement: "/Users/n/Library/Application Support/CleanShot/media/media_0H5d749vtV/Shot 23.59.png"'
                    " and ~/scratch/run749/log.txt - show the region in the tooltip; use /new_item for each\n"
@@ -9705,6 +9714,12 @@ document.body.append(result);
             _ = seen.write_text("{")
             self.assertEqual(list_page.delivered_seen(root), frozenset())
             self.assertEqual(seen.read_text(), "{")
+
+    def test_delivered_seen_skips_unrelated_files_on_the_first_scan(self) -> None:
+        delivery = self.add("Current delivery", the_list.ItemState.DELIVERED)
+        _ = (the_list.folder(MORTY.id) / "Lnotes.md").write_text("Notes")
+        key = list_page.ListRecord(MORTY.id, delivery).delivery_key
+        self.assertEqual(list_page.delivered_seen(self.root / "reviews"), frozenset({key}))
 
     def test_delivered_seen_defers_the_baseline_until_all_deliveries_are_readable(self) -> None:
         root = self.root / "reviews"
@@ -10737,8 +10752,13 @@ window.fetch=(url,options)=>{
         self.assertEqual(moved.producer, MORTY.id)
         log = self.render_card_fixture(root, include_counts=False).decode().split('<ol class="list-log">', 1)[1]
         self.assertIn("Feedback for dwight", without_role_colors(log.split("</ol>", 1)[0]))
-        with patch.object(change_page, "send_to_staff") as send:
+        quiet = self.add("No pending feedback")
+        with (patch.object(change_page, "send_to_staff") as send,
+              patch.object(the_list, "_load", wraps=the_list._load) as read):  # pyright: ignore[reportPrivateUsage]
             list_page.recover_pending(self.root / "reviews")
+        read_ids = {call.args[1] for call in read.call_args_list}
+        self.assertIn(item.id, read_ids)
+        self.assertNotIn(quiet.id, read_ids)
         self.assertEqual(send.call_count, 1)
         self.assertEqual(send.call_args.args[0], DWIGHT.id)
 
@@ -13712,7 +13732,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                                           owner=OWNER.id, members=staff.snapshot())
         question = list_records.load(row.keeper, f"L{row.number}")
         with patch.object(staff, "caller_identity", return_value=OWNER.current_session):
-            _ = conf.path("the_list").write_text("# whole: 1..\nmax_chars.latest_status=200\n")
+            _ = write_config_fixture(conf.path("the_list"), "max_chars.latest_status=200\n")
             self.assertEqual(the_list.main(["update", "--id", question.id, "--latest-status", "The layout fits."]), 0)
             stale_status = self.rendered_list_read(question, status)
             self.assertEqual(the_list.main(["update", "--id", question.id, "--latest-status", "The labels fit."]), 0)

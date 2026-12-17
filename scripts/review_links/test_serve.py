@@ -23277,7 +23277,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                  "opus", (200, {"state": "saved"})),
                 ("[roles]\nproducer=claude:opus:high\nproducer.active-producer=claude:fable:high\n",
                  "fable", (400, fable_refusal)),
-                ("[producer_defaults]\nmodel=claude:fable:high\n",
+                ("[roles]\nproducer=claude:fable:high\n",
                  "fable", (400, fable_refusal)),
             ):
                 with self.subTest(group="producers", model_rows=model_rows):

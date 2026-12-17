@@ -528,8 +528,18 @@ def mark_delivered_seen(root: Path, shown: frozenset[str]) -> None:
 def delivered_seen(root: Path) -> frozenset[str]:
     """Save the first delivery baseline after a complete List scan."""
     def current() -> frozenset[str]:
-        scanned = list_records.scan_list_records()
-        return _delivered_item_keys(ListRecord(row.keeper, row.item) for row in scanned)
+        failures = record_store.RecordReadFailures()
+        errors: dict[Path, Exception] = {}
+        keys = the_list.display_projected_list_records(
+            lambda row: delivered_key(row.summary.key, row.summary.state, row.studio.facts["state_entered"]),
+            lambda keeper, item, _: ListRecord(keeper, item).delivery_key,
+            sources=failures, on_read_error=errors.__setitem__)
+        if errors:
+            path, error = next(iter(errors.items()))
+            raise list_records.IncompleteListScan(f"{path}: {error}") from error
+        if failures.unavailable:
+            raise list_records.IncompleteListScan("The List folder is unavailable.")
+        return frozenset(filter(None, keys))
 
     return console.seen_items(root, DELIVERED_NEWS_SCOPE, current, recover_invalid=True)
 
@@ -4951,11 +4961,31 @@ def _go_sends_notice(ledger: Path, keeper: staff.StaffId, feedback: list_records
     return entry["sent"].get(recipient) is False or recipient in entry.get("words_unconfirmed", ())
 
 
+def _retry_feedback(feedback: list_records.PageFeedback) -> bool:
+    return feedback.can_deliver() and (feedback.state == "pending" or feedback.action_words_unconfirmed
+                                       or feedback.state == "alerted" and feedback.studio_save_notice)
+
+
+def _feedback_needs_preparation(feedback: list_records.PageFeedback) -> bool:
+    priority = feedback.priority
+    return isinstance(priority, list_records.PriorityWordsRequest) and priority.save is list_records.PriorityWordsSave.PREPARED
+
+
+def _records_for_feedback_recovery() -> list[ListRecord]:
+    """Skip full reads when a current projection rules out feedback recovery."""
+    def skip_finished(row: the_list.ListProjection) -> tuple[ListRecord, ...] | None:
+        return () if row.studio.facts.get("feedback_recovery") is False else None
+
+    groups = the_list.display_projected_list_records(
+        skip_finished, lambda keeper, item, _: (ListRecord(keeper, item),))
+    return sorted((entry for group in groups for entry in group), key=lambda entry: the_list.order(entry.item))
+
+
 def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery], object] = deliver,
                     stopping: Callable[[], bool] = lambda: False) -> None:
     """Retry pending notices and unconfirmed words at server start."""
     status = change_page.DeliveryStatus(ledger)
-    for entry in records(include_closed=True):
+    for entry in _records_for_feedback_recovery():
         if stopping():
             return
         if entry.item.conversation is not None:
@@ -4974,15 +5004,13 @@ def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
             if stopping():
                 return
             try:
-                if isinstance(feedback.priority, list_records.PriorityWordsRequest) and feedback.priority.save is list_records.PriorityWordsSave.PREPARED:
+                if _feedback_needs_preparation(feedback):
                     notice = the_list.recover_priority_words(entry.keeper, entry.item.id,
                                                              feedback.request.removesuffix("-words"), wait=True)
                     if not isinstance(notice, list_records.PageFeedback):
                         continue
                     feedback = notice
-                if (feedback.can_deliver() and (feedback.state == "pending" or feedback.action_words_unconfirmed
-                                                     or feedback.state == "alerted" and feedback.studio_save_notice)
-                        and not _go_sends_notice(ledger, entry.keeper, feedback)):
+                if _retry_feedback(feedback) and not _go_sends_notice(ledger, entry.keeper, feedback):
                     if feedback.action_words_unconfirmed:
                         _ = deliver_with_outcome(ListFeedbackDelivery(entry.keeper, entry.item.id, feedback.request), retry_words=True)
                     else:
@@ -5054,6 +5082,24 @@ def read_tag_query(value: str) -> tuple[str, ...]:
     # An old link can name '#gpuhana'; a tag name has no '#' now (List 2517).
     return tuple(dict.fromkeys(tag.lstrip("#") for tag in cast(list[object], tags)
                                if isinstance(tag, str) and tag.lstrip("#") and not list_records.tag_character_error(tag)))
+
+
+def studio_cache_query(query: str) -> str:
+    """Keep only query values that affect the Studio document."""
+    if not query:
+        return ""
+    fields = parse_qs(query, keep_blank_values=True)
+    # The render also uses the presence of a query to show its empty message.
+    selected: list[tuple[str, str]] = []
+    for name in sorted(set(fields).intersection(LIST_QUERY_FIELDS)):
+        values = fields[name]
+        if name == "key":
+            selected.extend((name, key) for key in sorted(set(values)))
+        elif name == "q":
+            selected.extend((name, term) for term in values)
+        else:
+            selected.append((name, values[0]))
+    return urlencode(selected) or "_="
 
 
 @dataclass(frozen=True)
@@ -5189,13 +5235,26 @@ def list_changes(root: Path, entries: Iterable[ListRecord], members: staff.Staff
 
 def read_search_words() -> dict[str, tuple[str, str]]:
     """Read request text and Closed sort text only for a search or sort."""
-    return row_search_words(records(include_closed=True))
+    def read_legacy(keeper: staff.StaffId, item: list_records.ListItem, row: the_list.ListProjection | None
+                    ) -> tuple[str, tuple[str, str]]:
+        words = search_words_for_item(item)
+        if row is not None:
+            row.studio.facts["search_words"] = words
+        return f"{keeper}/{item.id}", words
+
+    rows = the_list.display_projected_list_records(
+        lambda row: (row.summary.key, words) if (words := row.studio.facts.get("search_words")) is not None else None,
+        read_legacy)
+    return dict(rows)
 
 
 def row_search_words(entries: Iterable[ListRecord]) -> dict[str, tuple[str, str]]:
-    return {entry.key: (normalize_search_text(request_search_words(entry.item)),
-                        entry.item.next_step.casefold() if entry.item.state is list_records.ItemState.CLOSED else "")
-            for entry in entries}
+    return {entry.key: search_words_for_item(entry.item) for entry in entries}
+
+
+def search_words_for_item(item: list_records.ListItem) -> tuple[str, str]:
+    return (normalize_search_text(request_search_words(item)),
+            item.next_step.casefold() if item.state is list_records.ItemState.CLOSED else "")
 
 
 def closed_search_text(entry: ListRecord, owner_display: Callable[[list_records.ItemOwner], tuple[str, str, str]],
@@ -5234,10 +5293,10 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
     """Derive the Studio row from the full List record during publication."""
     entry = ListRecord(keeper, item)
     numbers, tags = prose_references(entry)
+    names = staff_names.StaffNames(staff.StaffSnapshot(()), read_colors=False)
     pictures: dict[str, None] = {}
     if any(has_picture_link_text(source.text) for source in item_link_sources(item, item.log, item.next_step)):
         moment = datetime.now(UTC)
-        names = staff_names.StaffNames(staff.StaffSnapshot(()))
         log = item_log(entry, moment, names, frozenset())
         for source in sorted(item_link_sources(item, log.url_candidates, item.next_step), key=lambda source: source.time):
             for link in item_url_matches(source.text):
@@ -5259,7 +5318,7 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
     replies = [(identity.source_key, identity.exchange_id, moment.isoformat(), words.get(identity, ""))
                if isinstance(identity, list_records.ReturnedAnswerId) else ("", identity, moment.isoformat(), "")
                for identity, moment in times.items()]
-    progress = item_progress(item, staff_names.StaffNames(staff.StaffSnapshot(())), schedule_display(item))
+    progress = item_progress(item, names, schedule_display(item))
     facts: the_list.StudioRowFacts = {
         "revision": revision,
         "unread_at": item.unread_at.isoformat() if isinstance(item.unread_at, datetime) else "",
@@ -5279,6 +5338,9 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
         "question_updates": question_updates,
         "question_read_updates": question_read_updates,
         "replies": replies,
+        "search_words": search_words_for_item(item),
+        "feedback_recovery": any(_feedback_needs_preparation(notice) or _retry_feedback(notice)
+                                 for notice in the_list.feedback_requests(item).values()),
     }
     if item.state is not list_records.ItemState.CLOSED:
         return facts, None
@@ -5420,7 +5482,8 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
     today = datetime.now(zone)
     secret = form_secret(root)
     owner_display = owner_displays(names)
-    folder_links = projected_folder_links(scan.rows, held_unlinks)
+    folder_identity = cache(list_records.list_folder_identity)
+    folder_links = projected_folder_links(scan.rows, held_unlinks, folder_identity)
     pictures = PictureLinkStore(root)
     keys = {key for row in closed for key in row.summary.reviews}
     changes = review_page.read_linked_changes(root, keys, members, zone=zone)
@@ -5428,7 +5491,7 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
                 and not any(True for change, _ in _linked_changes(row.summary.keeper, row.summary, changes).items
                             for _ in review_page.unread_linked_change_answers(change)))
     body = ''.join(closed_row(row, display, index, names=names, today=today, secret=secret,
-                              pictures=pictures, owner_display=owner_display, links=folder_links[list_records.list_folder_identity(row.summary.keeper)])
+                              pictures=pictures, owner_display=owner_display, links=folder_links[folder_identity(row.summary.keeper)])
                    for index, (row, display) in enumerate(selected)).encode()
     if scan.unindexed:
         body += b"<template data-closed-rows-pending></template>"
@@ -5436,10 +5499,11 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
 
 
 def projected_folder_links(rows: Iterable[the_list.ListProjection],
-                           held_unlinks: HeldSequenceUnlinks | None) -> dict[Path, ListLinks]:
+                           held_unlinks: HeldSequenceUnlinks | None,
+                           folder_identity: Callable[[staff.StaffId], Path]) -> dict[Path, ListLinks]:
     by_folder: dict[Path, list[the_list.ListProjection]] = {}
     for row in rows:
-        by_folder.setdefault(list_records.list_folder_identity(row.summary.keeper), []).append(row)
+        by_folder.setdefault(folder_identity(row.summary.keeper), []).append(row)
     links: dict[Path, ListLinks] = {}
     for folder, grouped in by_folder.items():
         index = the_list.projection_links(tuple(grouped))
@@ -5476,12 +5540,13 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     names = staff_names.StaffNames(members)
     folder_aliases: dict[Path, list[staff.StaffId]] = {}
     failures = record_store.RecordReadFailures()
+    folder_identity = cache(list_records.list_folder_identity)
     if rows_from is StudioRows.PUBLISHED:
         scan = the_list.list_projections(sources=failures, aliases=folder_aliases, source_stamps=source_stamps)
         snapshot = [ListRecord(row.summary.keeper, row.studio.display)
                     for row in sorted(scan.rows, key=lambda row: the_list.order(row.summary))]
         facts = {row.summary.key: row.studio.facts for row in scan.rows}
-        folder_links = projected_folder_links(scan.rows, held_unlinks)
+        folder_links = projected_folder_links(scan.rows, held_unlinks, folder_identity)
         request_text = read_search_words() if parse_qs(query).get("q") else {}
         search_url = f' data-row-search-url="{studio_page.PAGE_PATH}?{ROW_SEARCH_QUERY}"'
         unindexed = scan.unindexed
@@ -5504,7 +5569,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
               and not projected_replies(facts[entry.key], item_changes(entry, changes))]
     hidden_closed_keys = {entry.key for entry in closed}
     items = [entry for entry in snapshot if entry.key not in hidden_closed_keys]
-    targets = {(list_records.list_folder_identity(entry.keeper), number)
+    targets = {(folder_identity(entry.keeper), number)
                for entry in snapshot for number in linked_numbers(entry.item)}
     if status == "standalone":
         status = change_page.DeliveryStatus(root)
@@ -5613,7 +5678,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                         open_ask=open_ask, agent_question=agent_question, visibility=visibility,
                         replies=replies, schedule=schedule, mark=mark,
                         hidden=not (visible or linked),
-                        links=folder_links.get(list_records.list_folder_identity(entry.keeper), NO_LINKS),
+                        links=folder_links.get(folder_identity(entry.keeper), NO_LINKS),
                         change_keys=change_keys, change_versions=linked_changes.items,
                         inline_targets=inline_question_targets(entry, review_records),
                         reply=reply, unparked_reply=unparked_reply, facts=row_facts)
@@ -5632,10 +5697,10 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                                 "owner": entry.item.owner, "producer": entry.item.producer},
                 selection.selected, chip_totals, staff_filters=STAFF_FILTERS, count_eligible=matches_tags)
         # A link can open its Closed item before the Closed rows load.
-        if the_list.destination_key(entry.destination) in targets or selection.reveals(entry, False):
+        if (folder_identity(entry.keeper), entry.item.number) in targets or selection.reveals(entry, False):
             rows.append(linked_closed_row(entry, index, names=names, today=today, secret=secret, pictures=pictures,
                                    owner_display=owner_display,
-                                   links=folder_links.get(list_records.list_folder_identity(entry.keeper), NO_LINKS),
+                                   links=folder_links.get(folder_identity(entry.keeper), NO_LINKS),
                                    facts=facts[entry.key]))
     closed_rows = closed_filter_rows(closed, owner_display, request_text)
     search_version = hashlib.sha256("".join(row["revision"] for row in facts.values()).encode()).hexdigest()[:24]
