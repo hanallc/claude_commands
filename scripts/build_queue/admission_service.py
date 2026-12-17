@@ -2720,6 +2720,10 @@ class NoMacBusyRefusal:
     pass
 
 
+# A run that cleans up kept leftovers reports busy once by design, so a copy gets one retry after busy.
+COPY_BUSY_REFUSAL_LIMIT = 2
+
+
 def _mac_busy_refusal(destination: placement.PlacementDestination,
                       report: placement.TerminalAttemptReport | placement.NoTerminalReport
                       ) -> MacBusyRefusal | NoMacBusyRefusal:
@@ -9360,6 +9364,16 @@ done
                         if copy_holder is not None:
                             candidate_waits[destination] = PlacementAssignmentWait(copy_holder)
                             continue
+                        if self._copy_busy_refusals(request.episode, destination) >= COPY_BUSY_REFUSAL_LIMIT:
+                            candidate_waits[destination] = PlacementPassWait("the copy was refused busy twice")
+                            continue
+                        if any(isinstance(step.purpose, placement.NormalStep) and any(
+                                    choice.destination == destination and isinstance(choice.eligibility, placement.AllowedHost)
+                                    for choice in self.placement_eligibility.get(step.episode, ()))
+                               for step_owner, step in owners.items() if step_owner not in removed):
+                            # A copy is speculative: a step that can take this target now goes first.
+                            candidate_waits[destination] = PlacementPassWait("a waiting step has priority")
+                            continue
                         competing = [copy for copy in copies if any(
                             choice.destination == destination and (isinstance(choice.eligibility, placement.AllowedHost)
                                 or (copy.episode, destination) in shared_free_at)
@@ -9947,6 +9961,12 @@ done
         if holder.pid == owner.pid and holder.start_time == owner.start_time:
             return True
         return holder.pid in gate.process_tree({owner.pid: owner.start_time}, processes)
+
+    def _copy_busy_refusals(self, episode: str, destination: placement.PlacementDestination) -> int:
+        """Count the busy refusals of one copy's attempts on one destination."""
+        return sum(1 for saved in self.assignments.values()
+                   if saved.assignment.episode == episode and saved.assignment.destination == destination
+                   and isinstance(_mac_busy_refusal(destination, saved.terminal_report), MacBusyRefusal))
 
     def _refresh_after_mac_busy_refusal(self, destination: placement.PlacementDestination,
                                         report: placement.TerminalAttemptReport) -> None:

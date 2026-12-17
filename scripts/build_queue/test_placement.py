@@ -8475,6 +8475,50 @@ class MacOrderTests(unittest.TestCase):
             self.assertEqual(self.assigned(fixture, older, first, newest), [newest.episode])
 
     @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
+    def test_a_waiting_step_takes_a_free_mac_before_an_older_copy(self) -> None:
+        with PlacementFixture() as fixture:
+            parent = fixture.request(run=fixture.run_owner())
+            _ = only_admitted(fixture.connect(parent).replies())
+            now = fixture.clock.now()
+            copy = replace(placement_request(fixture, since=now - 60, session=OwningSession("older-copy")),
+                           purpose=placement.SpeculativeCopy(parent.episode, now - 60))
+            self.assertIsInstance(fixture.connect(copy).replies()[-1], wire.PlacementWait)
+            step = placement_request(fixture, since=now - 10, session=OwningSession("younger-step"))
+            self.assertIsInstance(fixture.connect(step).replies()[-1], wire.PlacementWait)
+
+            _ = publish_candidate(fixture, copy)
+            _ = publish_candidate(fixture, step)
+            _ = fixture.run_pass()
+            self.assertEqual(self.assigned(fixture, copy, step), [step.episode])
+
+    @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
+    def test_a_copy_refused_busy_twice_does_not_get_the_mac_again(self) -> None:
+        with PlacementFixture() as fixture:
+            parent = fixture.request(run=fixture.run_owner())
+            _ = only_admitted(fixture.connect(parent).replies())
+            now = fixture.clock.now()
+            copy = replace(placement_request(fixture, since=now - 60, session=OwningSession("busy-copy")),
+                           purpose=placement.SpeculativeCopy(parent.episode, now - 60))
+            self.assertIsInstance(fixture.connect(copy).replies()[-1], wire.PlacementWait)
+            for refusal in ("first", "second"):
+                fixture.clock.advance(1)
+                _ = publish_candidate(fixture, copy)
+                assignment = assignment_for(fixture, copy)
+                refused, = fixture.server.handle_request(wire.ExecutionReport(
+                    f"copy-busy-{refusal}", assignment, placement.assigned_claim_reference(assignment),
+                    execution_identity.ExecutionNotStarted(), placement.PrelaunchRefused("busy"),
+                    placement.DispatchPathSettled()))
+                assert isinstance(refused, wire.DispatchStatus), refused
+                self.assertEqual(refused.state, placement.ClosedAssignment("busy"))
+
+            fixture.clock.advance(1)
+            _ = publish_candidate(fixture, copy)
+            _ = fixture.run_pass()
+            waiting, = fixture.server.handle_request(copy)
+            self.assertIsInstance(waiting, wire.PlacementWait)
+            self.assertEqual(self.assigned(fixture, copy), [])
+
+    @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
     def test_two_contenders_expedite_the_same_busy_reading_once(self) -> None:
         with PlacementFixture() as fixture:
             older, first = self.queue_pair(fixture)
