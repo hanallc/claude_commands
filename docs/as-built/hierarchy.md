@@ -257,8 +257,8 @@ Fixed remote paths such as `~/.cache` do not provide that lifetime.
 
 ## Calibration and gotchas
 
-1. Read detached-command limits from `config/detached_runs.conf`. The current per-worker limit is three, and a live twin takes precedence.
-2. The same config limits each result line to 300 characters and each result message to 2,000 characters.
+1. Each successful `start` creates a separate run for the worker.
+2. `config/detached_runs.conf` limits each result line to 300 characters and each result message to 2,000 characters.
 3. Keep the 48-hour answer replay separate from any long-term response-time measure.
 4. Keep `unit_runs.py` top-level imports within the standard library. The Mac usage collector ships this file without sibling modules.
 5. Retain the supported `delegate` run-root fallback until its removal condition holds. A calendar date alone does not prove that old runs ended.

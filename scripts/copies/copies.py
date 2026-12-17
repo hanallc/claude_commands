@@ -5531,8 +5531,8 @@ def run_type_check(args: CopyArguments) -> int:
     return status
 
 
-# These exits of detached_runs.py start end the call: started, at the live-run limit, or refused by its gate.
-DETACH_END_STATUSES = (0, 4, 125, 126)
+# A successful start or a failed pin transfer ends the call.
+DETACH_END_STATUSES = (0, 125, 126)
 # detached_runs.py start exit 3: the caller is not a worker, unit director or showrunner.
 RUN_ATTACHED_STATUS = 3
 
