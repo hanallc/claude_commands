@@ -3122,6 +3122,15 @@ def linked_change_exchange(item: ReviewItem, source: review_items.ChangeSource, 
                                     staff.StaffId(feedback_reply.who)))
         else:
             body.append(answer_html(feedback.answer, source.answered_at, source.answered_by))
+    if (target := inputs.linked_change) is not None:
+        authors = dict(target.answerers)
+        for saved in target.questions:
+            body.append('<h3>Question from nate</h3>' + time(datetime.fromisoformat(saved.asked_at))
+                        + change_browser.answer_html(saved.words))
+            if saved.answer is not None:
+                body.append(answer_html(saved.answer.text, datetime.fromisoformat(saved.answer.answered_at),
+                                        authors.get(saved.question_id, saved.recipient_id(target.keeper)),
+                                        unread=saved.question_id in target.unread_questions))
     return '<section class="page-question" data-change-exchange>' + ''.join(body) + '</section>' if body else ''
 
 
@@ -3751,10 +3760,11 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
     if isinstance(source, review_items.InvestigationSource):
         delivery, answer = review_actions.investigation_action(
             item, outcome, words, status, verify_revision=validate, feedback_revision=revision,
-            exact_copy=selected is not None)
+            question_request=request, exact_copy=selected is not None)
     else:
         delivery, answer = review_actions.decision_action(
-            item, outcome, words, status, assignee=assignee, verify_revision=validate, feedback_revision=revision)
+            item, outcome, words, status, assignee=assignee, verify_revision=validate, feedback_revision=revision,
+            question_request=request)
     return ReviewActionSave(delivery, 'feedback sent' if outcome == 'feedback' else answer,
                             words_saved=bool(words.strip()))
 

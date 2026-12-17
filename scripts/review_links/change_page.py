@@ -399,6 +399,9 @@ class LinkedChange:
     item: str
     owner: staff.StaffId
     producer: staff.StaffId
+    questions: tuple[question_record.Question, ...] = ()
+    unread_questions: tuple[str, ...] = ()
+    answerers: tuple[tuple[str, staff.StaffId], ...] = ()
 
     @property
     def fault_recipients(self) -> tuple[staff.StaffId, ...]:
@@ -2986,9 +2989,28 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
             if linked is not None and outcome in ("question", "validate"):
                 if reviewed_fault:
                     change_review.reopen_linked_fault(page.review_list, current, message_page.production)
+                # TEMPORARY: removed in List 2973 phase 4
                 retain_linked_exchange(status, page, current, slots, message_page.production)
-                if outcome == "validate":
-                    current = answer_row(page, row_id)
+                current = answer_row(page, row_id)
+            if outcome == "question":
+                from scripts.production import the_list
+
+                ask_work = cast(Callable[[staff.StaffId, str, str, staff.StaffId, str, DeliveryStatus],
+                                         MessageDelivery | NoMessageDelivery],
+                                import_module("scripts.review_links.list_question_delivery").ask_work)
+
+                key = page.review_list.stem.removeprefix(change_review.PREFIX) + "/" + row_id
+                if not recipients:
+                    raise question_record.AnswerRefused("The change has no question recipient.")
+                if linked is not None:
+                    return ask_work(linked.keeper, linked.item, key, recipients[0], feedback, status)
+                if current.get(change_review.ITEM):
+                    destination = the_list.review_fallback_destination(key)
+                    if (not isinstance(destination, list_destination.ListDestination)
+                            or current[change_review.ITEM] != f"L{destination.number}"):
+                        raise question_record.AnswerRefused("Open the change on its List item.")
+                    return ask_work(destination.keeper, f"L{destination.number}", key,
+                                    recipients[0], feedback, status)
             destination = file_work(current)
             if outcome == "validate":
                 _ = next_item.move_to_end(next_item.CHANGE, page.production, key=queue_key(page, row_id), prepared=prepared)
@@ -4831,6 +4853,7 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
     return changed
 
 
+# TEMPORARY: removed in List 2973 phase 4
 def answer_item(key: str, words: str, question_id: str, status: DeliveryStatus) -> bool:
     from scripts.review_links import decision_store, efficiency_reviews, review_items, review_submissions
     if key.startswith(review_submissions.KEY_PREFIX):

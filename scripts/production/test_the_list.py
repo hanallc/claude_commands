@@ -194,7 +194,7 @@ class TheListTests(unittest.TestCase):
         settings = {**LIST_TEXT_LIMITS, "series_run_limit": 730, "confirm_wait_minutes": 15, "max_tags": 3,
                     "question_answer.owner_minutes": 10, "question_answer.producer_minutes": 10}
         text_settings = "".join(f"# whole: 1..\n{key}={limit}\n" for key, limit in settings.items())
-        _ = self.list_config.write_text(LIST_CACHE_SETTINGS + text_settings)
+        _ = self.list_config.write_text(LIST_CACHE_SETTINGS + text_settings + "late_working_time=23:59\n")
         _ = self.enterContext(patch.object(the_list, "now", return_value=START))
         self.enterContext(accepting_console_text())
         _ = self.send_patch.start()
@@ -374,6 +374,47 @@ class TheListTests(unittest.TestCase):
             with patch.object(the_list, "now", return_value=START + timedelta(hours=2)):
                 the_list.remind_unanswered_questions(store, members)
             self.assertEqual(sent, [])
+
+    def test_late_working_reason(self) -> None:
+        item = replace(self.add(), state=list_records.ItemState.WORKING)
+        self.assertEqual(the_list.late_reason(replace(item, eta=START - timedelta(seconds=1)), START),
+                         "Late: the ETA passed")
+        self.assertEqual(the_list.late_reason(replace(item, eta=list_records.EtaStatus.NO_ETA_YET), START),
+                         "Late: no ETA")
+        for eta in (START, START + timedelta(hours=1), START.date()):
+            self.assertEqual(the_list.late_reason(replace(item, eta=eta), START), "")
+        self.assertEqual(the_list.late_reason(replace(item, state=list_records.ItemState.NEW), START), "")
+
+    def test_daily_late_working_notice(self) -> None:
+        store = list_records.item_store(MORTY.id)
+        members = staff.snapshot()
+        item = replace(self.add("First"), state=list_records.ItemState.WORKING, producer=MORTY.id,
+                       eta=list_records.EtaStatus.NO_ETA_YET)
+        rows = [item, replace(item, number=2, title="Second", eta=START),
+                replace(item, number=3, title="Third", producer=BOB.id)]
+
+        def record_late(recipient: staff.StaffRow, text: str, *, once_key: str, accept_deferred: bool) -> None:
+            self.assertTrue(accept_deferred)
+            self.assertEqual(once_key, f"list-late:2026-11-16:{recipient.id}")
+            self.assertTrue(text.startswith("Late Working items for 2026-11-16"))
+            self.notices.append((recipient.id, text))
+
+        with (patch.object(the_list, "display_projected_list_records", return_value=rows),
+              patch.object(the_list, "_send_assignment_notice", side_effect=record_late)):
+            the_list.remind_late_producers(store, members, START)
+            self.assertEqual(self.notices, [])
+            due = START + timedelta(hours=10, minutes=59)
+            the_list.remind_late_producers(store, members, due)
+            the_list.remind_late_producers(store, members, due)
+            self.assertEqual([recipient for recipient, _ in self.notices], [MORTY.id, BOB.id])
+            self.assertIn("L1 First — Late: no ETA", self.notices[0][1])
+            self.assertIn("L2 Second — Late: the ETA passed", self.notices[0][1])
+            self.assertNotIn("Third", self.notices[0][1])
+            self.assertIn("L3 Third", self.notices[1][1])
+            rows.clear()
+            rows.append(replace(item, eta=due + timedelta(days=2)))
+            the_list.remind_late_producers(store, members, due + timedelta(days=1))
+            self.assertEqual(len(self.notices), 2)
 
     def test_question_reminder_reads_a_time_with_no_offset_as_utc_and_skips_a_parked_item(self) -> None:
         """List 2495: a time with no offset never stops the run, and a Parked item gets no order."""

@@ -2778,6 +2778,25 @@ class PlacementTests(unittest.TestCase):
                         placement.CandidateEligibility(guest.destination, placement.TemporaryExclusion("the guest is off")),
                         placement.CandidateEligibility(local_candidate(fixture).destination, ALLOWED_HOST)))
 
+    def test_one_allowed_candidate_keeps_the_local_admission_reason(self) -> None:
+        with PlacementFixture() as fixture:
+            _ = only_admitted(fixture.server.handle_request(fixture.request(need=GIB)))
+            fixture.allow_next_start()
+            fixture.hold_starts()
+            step = placement_request(fixture)
+            _ = publish_candidate(fixture, step, placement.TemporaryExclusion("busy"))
+            candidates = (local_candidate(fixture), *step.constraints.candidates)
+            request = replace(step, constraints=replace(step.constraints, candidates=candidates))
+            reply, = fixture.connect(request).replies()
+            assert isinstance(reply, wire.PlacementWait), reply
+            assert isinstance(reply.wait, wire.Wait), reply.wait
+            self.assertIsInstance(reply.eligibility[0].eligibility, placement.AllowedHost)
+            self.assertIsNone(placement.all_targets_excluded(reply.eligibility))
+            view, = fixture.connect(wire.ViewRequest()).replies()
+            assert isinstance(view, wire.ViewReply), view
+            row, = view.reading.view.waiting
+            self.assertIsInstance(limits_view.waiting_cause(row), records.MemoryPressure)
+
     def test_a_placement_wait_row_waits_for_a_machine_choice_not_a_reading(self) -> None:
         with PlacementFixture() as fixture:
             backoff = mac_linux_fixture(fixture)

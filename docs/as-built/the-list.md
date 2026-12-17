@@ -34,6 +34,8 @@ The shared Console text check allows one model refusal per draft. Use the feedba
 The fixed text rules and length limits apply on each call. A successful save clears the refusal.
 Review answers use the saved item and exchange as the draft identity.
 Image captions, change text, nightly candidates, and For You decision text also use the shared check.
+The image caption check covers the title, Look for lines, picture names, and all three review answers together.
+Only the linked List number can appear in the caption.
 The List commands save the unit name when `add` or `update` receives a known unit staff ID.
 The List keeps any other unit text as written.
 Studio and List show the staff name for a stored unit ID when the staff snapshot has that row.
@@ -70,6 +72,12 @@ The item shows when it entered its current state.
 
 Studio reuses each producer's availability check for `list.producer_availability_seconds`.
 A session change requires a new check.
+A question on a linked work card uses the same conversation as a question on the List item.
+The List saves the words and the recipient before delivery.
+The recipient uses `the_list.py answer` with the item, keeper and question ID.
+The conversation gives the recipient the turn until the reply arrives.
+An open question on another card can keep the turn with its recipient.
+
 Ask checks live availability before it saves a new question.
 It uses the producer when available and the List keeper otherwise.
 Ask a follow-up sends to the item owner. If the owner is unavailable, it sends to the List keeper.

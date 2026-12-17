@@ -346,7 +346,7 @@ class ServiceState:
 GUEST_SETTLEMENT_REQUESTED = placement.AttemptDeclined("Mac Linux settlement requested")
 
 
-CLOUD_SLOTS_FULL = placement.TemporaryExclusion("cloud slots full")
+CLOUD_SLOTS_FULL = placement.TemporaryExclusion(placement.CLOUD_SLOTS_FULL_REASON)
 
 
 GUEST_CLEANUP_UNCONFIRMED = "cleanup unconfirmed"

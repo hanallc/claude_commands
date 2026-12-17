@@ -1,6 +1,7 @@
 """Question and answer history filed on a List item."""
 from __future__ import annotations
 
+import hashlib
 import json
 from collections import defaultdict
 from collections.abc import Iterable
@@ -542,6 +543,20 @@ def project_exchanges(exchanges: Iterable[FiledExchange]) -> tuple[Message, ...]
             message.reply_to and positions[message.reply_to] >= index for index, message in enumerate(messages)):
         return None
     return tuple(messages)
+
+
+def work_prefix(key: str) -> str:
+    return "work/" + hashlib.sha256(key.encode()).hexdigest() + "/"
+
+
+def work_questions(item_questions: tuple[question_record.Question, ...], conversation: Conversation | None,
+                   key: str) -> tuple[question_record.Question, ...]:
+    if conversation is None:
+        return ()
+    prefix = work_prefix(key)
+    ids = {message.local_question for message in conversation.messages
+           if message.request.startswith(prefix) and message.id not in conversation.cancelled}
+    return tuple(question for question in item_questions if question.question_id in ids)
 
 
 def project_questions(

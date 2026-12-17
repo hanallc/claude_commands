@@ -4874,7 +4874,7 @@ def main(arguments: list[str] | None = None) -> int:
         else:
             owner = record.by_id(StaffId(args.parent)) if args.parent else record.by_current_session(staff.runtime_id())
         if owner is None or base_kind(owner.kind) not in ("unit", "showrunner"):
-            print("staff: caller: not opened: caller is not a unit or showrunner", file=sys.stderr)
+            print(f"staff: caller: not opened: caller is not a unit or showrunner. {staff.ASTRA_REVIEW_HELP}", file=sys.stderr)
             return ExitCode.REFUSED
         named = worker_admission.find_worker(record, owner.id, args.name) if args.name else None
         if named is not None:

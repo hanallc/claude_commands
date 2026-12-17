@@ -263,11 +263,6 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_group_signal_that_bash_drops_still_ends_the_step_wait",
          'if b"verify_helper.py" in Path(f"/proc/{child}/cmdline").read_bytes():'),
     )),
-    *kept_sites("scripts/direct/test_verify_mac_copy_ownership.py", Access.PROCESS, Effect.READ,
-                "Find the watcher that started the fixture copy.", (
-        ("test_natedev_finishing_first_stops_the_copy_and_its_result_stands",
-         'status = (Path("/proc") / str(copy) / "status").read_text().splitlines()'),
-    )),
     *kept_sites("scripts/direct/test_verify_token_renew.py", Access.PROCESS, Effect.READ,
                 "Reads the runner parent's PID for a rejected renewal.", (
         ("test_renew_requires_the_matching_holder_pid",
@@ -630,12 +625,14 @@ STAFF_CASES = frozenset({
     "WorkerPaneTests", "HeldRolePaneCase", "AddShowrunnerFixture", "AddUnitTestCase",
     "AssignClaudeLauncherFixture", "FolderRenameFixture", "ShutdownFolderRenameFixture",
     "UnitRenameFixture", "UnitTransferFixture", "UnitConfigFixture", "ProducerFixture", "ReviewPageTests",
-    "MergeGateFixture", "MergeCheckpointFixture", "LifecycleFixture", "StylePlanFixture",
+    "MergeGateFixture", "MergeCheckpointFixture", "CheckpointMergeFixture", "StallWatchFixture",
+    "LifecycleFixture", "StylePlanFixture",
     "RegistrationFixture", "ReportFixture", "ChangePageTests", "HookAssignmentFixture",
     "ReviewLinksServerFixture", "ReviewPageFixture",
     "ReviewLinksServerTests", "WorkerCommandTests", "ListPageFixture", "SendFixture",
 })
 CONFIG_CASES = frozenset({
+    "StallWatchFixture",
     "RetireUnitFixture", "MemoryFeedFixture", "StandingCopyFixture",
     "AwsSettingsFixture", "CostFixture", "PageCostFixture", "ConfiguredTestCase", "ShutdownRepositoryFixture",
     "WorkerPaneTests", "ChangePageTests", "NixFixture", "CodexZeroEpisodeFixture", "FolderRenameFixture",

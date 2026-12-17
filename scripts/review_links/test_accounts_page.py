@@ -1892,7 +1892,6 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
               patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected SSH")),
               patch.object(accounts, "_read_local_role_sessions",
                            return_value=accounts.LocalRoleSessions({}, {}, (), (), (), False, frozenset())),
-              patch.object(accounts, "_start_session_counts_fetch", return_value=False),
               patch.object(subprocess, "Popen", side_effect=AssertionError("unexpected process")),
               patch.object(time, "monotonic", return_value=100),
               patch.object(accounts_page, "render_with_facts", side_effect=render_fixture)):
@@ -2560,7 +2559,6 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
               patch.object(accounts, "group_accounts", return_value=accounts.GroupAccounts()),
               patch.object(accounts, "_read_local_role_sessions",
                            return_value=accounts.LocalRoleSessions({}, {}, (), (), (), False, frozenset())),
-              patch.object(accounts, "_start_session_counts_fetch", return_value=False),
               patch.object(agent_accounts, "codex_credits_setting", return_value=agent_accounts.CreditsOff()),
               patch.object(usage_store, "load", wraps=usage_store.load) as load,
               patch.object(accounts_page, "logins_board", side_effect=refresh_store) as refresh):
@@ -4719,7 +4717,6 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
               patch.object(accounts, "_status_workers_account",
                            return_value=accounts.CodexWorkersAccount("codex1", codex)),
               patch.object(accounts, "group_accounts", return_value=accounts.GroupAccounts()),
-              patch.object(accounts, "_start_session_counts_fetch", return_value=False),
               patch.object(accounts, "_codex_home_login", return_value=""),
               patch.object(role_map, "is_role_map_host", return_value=True),
               patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected SSH"))):
@@ -4728,7 +4725,7 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
                 _ = render.enter_context(patch.object(transcripts, "open_transcript",
                                         side_effect=AssertionError("render opened a transcript")))
                 for name in ("_read_local_role_sessions", "account_statuses", "codex_statuses", "_codex_home_login",
-                             "_default_claude_login", "_start_session_counts_fetch"):
+                             "_default_claude_login"):
                     _ = render.enter_context(patch.object(accounts, name, side_effect=AssertionError(f"render called {name}")))
                 page = accounts_page.page()
             launched.return_value = replace(launch, started="new launch")
@@ -5315,13 +5312,10 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         config = conf.path("accounts")
         journal = live_settings.journal_path()
         arguments = ["--why", "Fixture reason.", "--user-words", "Fixture approval."]
-        peer_inventory = json.dumps({"accounts": [{"tool": "claude", "label": "claude3"},
-                                                   {"tool": "codex", "label": "codex1"}]})
         with (patch.object(main_publish, "checkout_of", return_value=config.parent),
               patch.object(waiting_rows.LockedJournal, "restore", autospec=True),
               patch.object(accounts, "claude_status_labels", return_value=frozenset(("claude1", "claude2"))),
-              patch.object(remote, "other_machine", return_value="mac"),
-              patch.object(role_map, "ssh_role_map", return_value=peer_inventory) as peer,
+              patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected inventory read")) as peer,
               patch.object(platform, "system", return_value="Linux"),
               patch.object(live_settings, "start_readers", return_value=[]),
               patch.object(live_settings, "write_mac", return_value="Mac saved.") as mac,
@@ -5332,30 +5326,18 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                 self.assertEqual(agent_accounts.claude_credits_setting(label), agent_accounts.CreditsOn())
             self.assertEqual(console_tune.main(["claude1", "on", *arguments]), 0)
             self.assertFalse(journal.exists())
-            for order, label, state, expected in ((1, "claude1", "off", "claude2 claude3"),
-                    (2, "claude2", "off", "claude3"), (3, "claude3", "off", "none"), (4, "claude1", "on", "claude1")):
+            for order, label, state, expected in ((1, "claude1", "off", "claude2"),
+                    (2, "claude2", "off", "none"), (3, "claude1", "on", "claude1")):
                 with self.subTest(label=label, state=state):
                     self.assertEqual(console_tune.main([label, state, *arguments]), 0)
                     self.assertEqual(conf.read("accounts").text("claude_credit_accounts"), expected)
                     self.assertEqual(agent_accounts.claude_credits_setting(label),
                                      agent_accounts.CreditsOn() if state == "on" else agent_accounts.CreditsOff())
                     mac.assert_called_with("accounts", "claude_credit_accounts", expected, order=order)
-            peer.assert_called_once_with(("status", "--stored", "--json"), machine="mac")
-            self.assertEqual(mac.call_count, 4)
+            peer.assert_not_called()
+            self.assertEqual(mac.call_count, 3)
             publish.assert_not_called()
         self.assertEqual(conf.read("accounts").text("codex_credit_accounts"), "codex2")
-
-    def test_claude_credit_switch_keeps_all_if_the_peer_inventory_is_unavailable(self) -> None:
-        config = conf.path("accounts")
-        with (patch.object(main_publish, "checkout_of", return_value=config.parent),
-              patch.object(waiting_rows.LockedJournal, "restore", autospec=True),
-              patch.object(accounts, "claude_status_labels", return_value=frozenset(("claude1",))),
-              patch.object(remote, "other_machine", return_value="mac"),
-              patch.object(role_map, "ssh_role_map", side_effect=OSError("fixture peer unavailable"))):
-            with self.assertRaisesRegex(conf.Unusable, "Cannot read the Claude account inventory on mac"):
-                _ = live_settings.stage_credit_use("claude1", False, describe=lambda old, new: f"{old} to {new}")
-        self.assertEqual(conf.read("accounts").text("claude_credit_accounts"), "all")
-        self.assertFalse(live_settings.journal_path().exists())
 
     def test_claude_credit_saves_refuse_mixed_and_invalid_values(self) -> None:
         config = conf.path("accounts")
@@ -5363,7 +5345,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         invalid = ("all claude2", "none claude2", "all none", "codex2", "claude02", "")
         with (patch.object(main_publish, "checkout_of", return_value=config.parent),
               patch.object(waiting_rows.LockedJournal, "restore", autospec=True),
-              patch.object(accounts, "claude_status_labels_on_both_machines") as peer):
+              patch.object(accounts, "claude_status_labels") as labels):
             for value in invalid:
                 with self.subTest(value=value):
                     _ = write_config_fixture(config, f"{key}=all\n")
@@ -5379,7 +5361,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                     _ = live_settings.stage_credit_use("claude2", enabled, describe=lambda old, new: f"{old} to {new}")
             self.assertEqual(config.read_bytes(), before)
             self.assertFalse(live_settings.journal_path().exists())
-        peer.assert_not_called()
+        labels.assert_not_called()
 
     def test_claude_credit_switch_forwards_the_action_from_the_mac(self) -> None:
         args = ["claude1", "off", "--why", "Fixture reason.", "--user-words", "Fixture approval."]
@@ -7525,35 +7507,16 @@ window.fetch=async(path,options)=>{
                               reviewer.current_session: accounts.DocumentJobSession("reviewer", reviewer.name)})
         rows = (fixture, replace(status_row("codex2"), tool="codex", roles=("spare",),
                                  role_counts=(accounts.NoRoleCount(),)))
-        peer_file = self.review_root.parent / "peer-counts.json"
-        _ = peer_file.write_text(json.dumps({"machine": "mac", "at": AT.isoformat(), "accounts": {
-            "codex2": {"spare": {"busy": 1, "idle": 0, "paused": 0, "exited": 0, "total": 1}}}}), encoding="utf-8")
-        machine_counts = cast(Callable[[tuple[accounts.StatusRow, ...], datetime], accounts.MachineRoleCounts],
-                              getattr(accounts, "_machine_role_counts"))
-        with (patch.object(remote, "other_machine", return_value="mac"),
-              patch.object(accounts, "_session_counts_cache", return_value=peer_file),
-              patch.object(accounts, "_start_session_counts_fetch", return_value=True)):
-            with_peer = machine_counts(rows, AT)
-            peer_file.unlink()
-            without_peer = machine_counts(rows, AT)
-        with self.subTest(finding="F009"):
-            self.assertEqual(with_peer.rows[1].role_counts_by_machine["mac"]["spare"]["total"], 1)
-            self.assertNotIn("mac", without_peer.rows[1].role_counts_by_machine)
-            self.assertIn("mac unavailable: counts are natedev only", without_peer.problems)
+        local_reading = accounts.StatusReading(rows, (), (), timezone.utc, AT)
 
-        def render(counts: accounts.MachineRoleCounts, *, capacity: bool,
+        def render(reading: accounts.StatusReading, *, capacity: bool,
                    document_jobs: accounts.LocalRoleSessions = observed) -> str:
-            reading = accounts.StatusReading(counts.rows, counts.problems, (), timezone.utc, AT)
             with (patch.object(accounts, "read_status", return_value=reading),
                   patch.object(quota_state, "no_worker_mode", return_value=not capacity)):
                 return accounts_page.page(document_jobs=document_jobs).decode()
 
-        available = render(with_peer, capacity=True)
-        unavailable = render(without_peer, capacity=True)
-        no_capacity = render(without_peer, capacity=False)
-        peer_row = replace(with_peer.rows[1], role_counts_by_machine={
-            "mac": {"designer": {"busy": 1, "idle": 0, "paused": 0, "exited": 0, "total": 1}},
-        })
+        available = render(local_reading, capacity=True)
+        no_capacity = render(local_reading, capacity=False)
 
         def render_page() -> accounts_page.AccountsRender:
             return accounts_page.AccountsRender(accounts_page.page(), .1, time.time())
@@ -7569,8 +7532,8 @@ window.fetch=async(path,options)=>{
                                            **completed_states},
             })
             self.assertEqual(local.document_workers, observed.document_workers)
-            counted, _ = accounts._count_role_sessions((with_peer.rows[0],), local, include_test=True)  # pyright: ignore[reportPrivateUsage]
-            return accounts.StatusReading((*counted, peer_row), without_peer.problems, (), timezone.utc, AT,
+            counted, _ = accounts._count_role_sessions((rows[0],), local, include_test=True)  # pyright: ignore[reportPrivateUsage]
+            return accounts.StatusReading((*counted, rows[1]), (), (), timezone.utc, AT,
                                           local_sessions=local)
 
         panes = {parent.id: [worker_panes.OpenWorker(member, pane, "", herdr.AgentStatus.WORKING)
@@ -7617,7 +7580,7 @@ window.fetch=async(path,options)=>{
         live, move_form = pages
         self.assertNotIn('<section class="card role-profiles"', live)
         self.assertIn('<section class="card role-profiles"', move_form)
-        expected_move_form = render(without_peer, capacity=True, document_jobs=replace(
+        expected_move_form = render(local_reading, capacity=True, document_jobs=replace(
             observed, counts={
                 (folder, "workers"): observed.counts[folder, "workers"],
                 (folder, "test_worker"): {designer.current_session: "busy", reviewer.current_session: "paused",
@@ -7631,7 +7594,6 @@ window.fetch=async(path,options)=>{
         for heading in ("Roles", "Models"):
             table = re.compile(rf'<table\b[^>]* aria-label="{heading}">.*?</table>', re.S)
             visible, = cast(list[str], table.findall(available))
-            self.assertEqual([visible], cast(list[str], table.findall(unavailable)))
             self.assertNotIn(peer.name, visible)
             live_table, = cast(list[str], table.findall(live))
             self.assertNotIn(">designer<", live_table)
@@ -7655,13 +7617,13 @@ window.fetch=async(path,options)=>{
         )
         for label, row in incomplete_counts:
             with self.subTest(worker_reading=label):
-                partial = render(replace(without_peer, rows=(row, without_peer.rows[1])), capacity=True)
+                partial = render(replace(local_reading, rows=(row, rows[1])), capacity=True)
                 for heading in ("Roles", "Models"):
                     table = re.compile(rf'<table\b[^>]* aria-label="{heading}">.*?</table>', re.S)
-                    self.assertEqual(table.findall(partial), table.findall(unavailable))
+                    self.assertEqual(table.findall(partial), table.findall(available))
 
         no_worker_role = replace(fixture, roles=(), role_counts=(), selected_roles=())
-        partial = render(replace(without_peer, rows=(no_worker_role, without_peer.rows[1])), capacity=True)
+        partial = render(replace(local_reading, rows=(no_worker_role, rows[1])), capacity=True)
         for role, member in (("designer", designer), ("reviewer", reviewer)):
             with self.subTest(missing_worker_role=role):
                 cell = (f'id="model-count-{astra.model}-{astra.effort}-{role}" tabindex="0"'

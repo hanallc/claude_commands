@@ -50,7 +50,6 @@ def set_fixture_test_route(home: Path, *, claude: str, codex: str = "codex2") ->
 
 def setUpModule() -> None:
     install_signal_pid_guard()
-    _ = unittest.enterModuleContext(patch.object(accounts, "_start_session_counts_fetch", return_value=True))
 
 
 class RoleMapReadTime(datetime):

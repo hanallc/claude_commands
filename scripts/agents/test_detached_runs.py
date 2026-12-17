@@ -39,7 +39,7 @@ from importlib import import_module
 from pathlib import Path
 from threading import Barrier, Event, current_thread
 from types import SimpleNamespace
-from typing import IO, Literal, cast, override
+from typing import IO, BinaryIO, Literal, cast, override
 from unittest.mock import ANY, MagicMock, call, patch
 
 from scripts.build_hold.owning_session import NoOwningSession
@@ -56,7 +56,7 @@ from scripts.build_hold import build_hold, hold_enforcer, shared_state_defaults
 from scripts.direct import progress_history, recorder_state
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib import (atomic_file, conf, file_lock, module_budget, process_group, process_start, process_stop, session_call,
-                         transcripts, unit_runs)
+                         testing_marker, transcripts, unit_runs)
 from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.conf_fixture import write_session_retries_fixture
@@ -696,6 +696,27 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertEqual(len(errors.getvalue().splitlines()), 1)
         self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
         self.assertEqual(self.sent, [])
+
+    def test_start_names_the_copy_variable_that_excludes_the_director_run(self) -> None:
+        source = (self.root / "install").resolve()
+        entry = source / "scripts/agents/detached_runs.py"
+        runs = self.session.resolve() / detached_runs.DETACHED_RUNS_DIR
+        director = detached_runs.DirectorCaller(self.unit.name, self.unit.id)
+        for lease, variable in (("3", "COPIES_COMMAND_LEASE_FDS"), ("", "NUMBERED_COPY_LOCK_FD")):
+            with (self.subTest(variable=variable),
+                  patch.dict(os.environ, {"DEVTOOLS_TEST_RUN_FOLDER": "", "GATE_MODULE_TEMP_DIR": "",
+                                          "COPIES_COMMAND_LEASE_FDS": lease, "NUMBERED_COPY_LOCK_FD": "4"}),
+                  patch.object(testing_marker, "active_test_run_folder", return_value=None),
+                  patch.object(detached_runs, "__file__", str(entry)),
+                  patch.object(detached_runs, "caller_from_environment", return_value=director),
+                  patch.object(detached_runs, "director_run_folder", return_value=self.session),
+                  patch.object(subprocess, "Popen") as launch,
+                  contextlib.redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(detached_runs.main(["start", "--", "true"]), 2)
+                self.assertEqual(errors.getvalue(), f"detached_runs: {runs} is outside the private run root {source} "
+                                 + f"(set by {variable}). Started nothing.\n")
+                launch.assert_not_called()
+                self.assertFalse(runs.exists())
 
     def test_start_refuses_read_only_reviewers_before_writing(self) -> None:
         roles: tuple[staff.WorkerRole, ...] = ("review", "astra-reviewer")
@@ -1828,6 +1849,117 @@ class DetachedRunsTests(unittest.TestCase):
             reply = {"type": "assistant", "message": {"role": "assistant", "content": "I read the result."}}
             _ = stream.write((json.dumps(reply) + "\n").encode())
         self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+
+    def test_an_accepted_result_retries_completion_beside_the_next_delivery(self) -> None:
+        first = self.finished_run("first", delivery=f"sent: worker {WORKER} at w1:p1", completion_pending=True)
+        self.assert_folder_retry_order(first, ["first", "later", "first"])
+
+    def test_an_undelivered_result_retries_before_the_next_delivery(self) -> None:
+        first = self.finished_run("older")
+        self.assert_folder_retry_order(first, ["older", "older", "later"])
+
+    def test_acceptance_during_delivery_releases_the_worker_before_the_completion_retry(self) -> None:
+        first = self.finished_run("older")
+        self.assert_folder_retry_order(first, ["older", "later", "older"], accept_on_first_attempt=True)
+
+    def test_acceptance_releases_the_worker_while_the_child_still_runs(self) -> None:
+        first = self.finished_run("older")
+        second = self.finished_run("later", finished_at="2099-01-01T00:00:00+00:00")
+        queue = self.root / "state" / detached_runs.FINISH_QUEUE_NAME
+        queue.mkdir(parents=True, exist_ok=True)
+        for path in (first, second):
+            (queue / path.with_suffix(".delivery-job").name).symlink_to(path)
+        starts: list[Path] = []
+        passes = 0
+
+        def first_status() -> int | None:
+            nonlocal passes
+            passes += 1
+            if second not in starts:
+                self.assertLess(passes, 3, "The first child still holds the worker slot")
+                return None
+            (queue / first.with_suffix(".delivery-job").name).unlink()
+            return 0
+
+        def launch(path: Path) -> SimpleNamespace:
+            starts.append(path)
+            if path == first:
+                self.update_record(first, delivery=f"sent: worker {WORKER} at w1:p1", completion_pending=True)
+                return SimpleNamespace(poll=first_status)
+            (queue / second.with_suffix(".delivery-job").name).unlink()
+            return SimpleNamespace(poll=lambda: 0)
+
+        with ((first.parent / detached_runs.FOLDER_FINISH_LOCK).open("a") as lock,
+              patch.object(detached_runs, "_wait_for_results", return_value=None),
+              patch.object(detached_runs, "_launch_finished_delivery", side_effect=launch)):
+            self.assertEqual(detached_runs.main(["finish-folder", str(first.parent), str(lock.fileno())]), 0)
+        self.assertEqual(starts, [first, second])
+
+    def test_the_finisher_reads_the_finished_version_only_once(self) -> None:
+        path = self.record(["fixture"])
+        self.update_record(path, pid=0)
+        queue = self.root / "state" / detached_runs.FINISH_QUEUE_NAME
+        queue.mkdir(parents=True, exist_ok=True)
+        (queue / path.name).symlink_to(path)
+        path.with_suffix(".exit").touch()
+        job = queue / path.with_suffix(".delivery-job").name
+
+        def finish(target: Path) -> int:
+            self.update_record(target, status="finished", finished_at=OLD_END, exit_code=0)
+            target.with_suffix(".exit").unlink()
+            (queue / target.name).unlink()
+            job.symlink_to(target)
+            return 0
+
+        running = True
+
+        def status() -> int | None:
+            nonlocal running
+            if running:
+                running = False
+                return None
+            job.unlink()
+            return 0
+
+        with ((path.parent / detached_runs.FOLDER_FINISH_LOCK).open("a") as lock,
+              patch.object(detached_runs, "_finish_queued", side_effect=finish),
+              patch.object(detached_runs, "_wait_for_results", return_value=None),
+              patch.object(detached_runs, "_launch_finished_delivery", return_value=SimpleNamespace(poll=status)),
+              patch.object(detached_runs, "read_detached_record_if_present",
+                           wraps=detached_run_record.read_detached_record_if_present) as read):
+            self.assertEqual(detached_runs.main(["finish-folder", str(path.parent), str(lock.fileno())]), 0)
+        self.assertEqual(read.call_args_list, [call(path), call(path)])
+
+    def assert_folder_retry_order(self, first: Path, expected: list[str], *, accept_on_first_attempt: bool = False) -> None:
+        second = self.finished_run("later", finished_at="2099-01-01T00:00:00+00:00")
+        queue = self.root / "state" / detached_runs.FINISH_QUEUE_NAME
+        queue.mkdir(parents=True, exist_ok=True)
+        for path in (first, second):
+            (queue / path.with_suffix(".delivery-job").name).symlink_to(path)
+        attempts: list[str] = []
+        now = 0.0
+
+        def launch(path: Path) -> SimpleNamespace:
+            attempts.append(path.stem)
+            if attempts == [first.stem]:
+                if accept_on_first_attempt:
+                    self.update_record(first, delivery=f"sent: worker {WORKER} at w1:p1", completion_pending=True)
+                return SimpleNamespace(poll=lambda: detached_runs.FINISH_RETRY)
+            (queue / path.with_suffix(".delivery-job").name).unlink()
+            return SimpleNamespace(poll=lambda: 0)
+
+        def advance_to_retry(changes: object, children: object, delay: float) -> None:
+            nonlocal now
+            del changes
+            if not children:
+                now += delay
+
+        with ((first.parent / detached_runs.FOLDER_FINISH_LOCK).open("a") as lock,
+              patch.object(time, "monotonic", side_effect=lambda: now),
+              patch.object(detached_runs, "_wait_for_results", side_effect=advance_to_retry),
+              patch.object(detached_runs, "_launch_finished_delivery", side_effect=launch)):
+            self.assertEqual(detached_runs.main(["finish-folder", str(first.parent), str(lock.fileno())]), 0)
+        self.assertEqual(attempts, expected)
 
     def test_start_cleanup_skips_a_locked_folder_and_reads_only_new_transcript_bytes(self) -> None:
         transcript = self.save_pass_stage()
@@ -3451,6 +3583,22 @@ sys.exit(1)
         saved = worker_lifecycle.read_json_object(path)
         self.assertNotIn("scope_attempted", saved)
         self.assertNotIn("exit_code", saved)
+
+    def test_stop_names_the_private_root_for_an_outside_record_path_or_run_id(self) -> None:
+        path = self.record(["true"], run_id="outside").resolve()
+        _ = staff.set_run(self.unit.id, staff.OpenRun(self.session))
+        root = self.root / "private"
+        for argument in (str(path), path.stem):
+            with (self.subTest(argument=argument),
+                  patch.dict(os.environ, {"DEVTOOLS_TEST_RUN_FOLDER": str(root)}),
+                  patch.object(subprocess, "Popen") as launch,
+                  patch.object(detached_runs, "stop_command") as stop,
+                  contextlib.redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(detached_runs.main(["stop", "--reason", "fixture stop", argument]), 1)
+                self.assertEqual(errors.getvalue(), f"detached_runs: {path} is outside the private run root {root} "
+                                 + "(set by DEVTOOLS_TEST_RUN_FOLDER). Started nothing.\n")
+                launch.assert_not_called()
+                stop.assert_not_called()
 
     def test_stop_finds_the_record_of_a_bare_run_id_supervised_from_a_scripts_copy(self) -> None:
         # List 1194: widget passed the bare run id of a run that verify.sh supervised from a session copy.
@@ -5975,7 +6123,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
             else:
                 changed.append(True)
 
-        transcript_records = worker_admission.transcript_records
+        stream_records = worker_admission.transcript_stream_records
         transport = self.fixture.world.run
         readiness = self.fixture.world.readiness
 
@@ -5986,7 +6134,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
         reads = 0
 
-        def read_transcript(source: Path, *, offset: int = 0,
+        def read_transcript(stream: BinaryIO, *, offset: int = 0,
                             boundary: worker_admission.TranscriptRecordBoundary =
                                 worker_admission.TranscriptRecordBoundary.ALL_RECORDS,
                             ) -> Generator[dict[str, object] | worker_admission.TornTranscriptRecord]:
@@ -5995,7 +6143,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 reads += 1
                 if (step == "before boundary" and reads == 1) or (step == "during confirmation" and reads == 2):
                     advance_stage()
-            yield from transcript_records(source, offset=offset, boundary=boundary)
+            yield from stream_records(stream, offset=offset, boundary=boundary)
 
         def during_transport(*arguments: str, deadline: float = math.inf) -> str:
             if arguments[:3] == ("agent", "prompt", pane):
@@ -6013,7 +6161,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
             if step == "before check":
                 _ = stack.enter_context(patch.object(self.fixture.world, "readiness", new=before_check))
             elif step in ("before boundary", "during confirmation"):
-                _ = stack.enter_context(patch.object(worker_admission, "transcript_records", new=read_transcript))
+                _ = stack.enter_context(patch.object(worker_admission, "transcript_stream_records", new=read_transcript))
             elif step == "during transport":
                 _ = stack.enter_context(patch.object(self.fixture.world, "run", new=during_transport))
             else:
@@ -9739,20 +9887,19 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         self.fixture.world.add(row, "w1:p1", family="codex")
         record = self.record(row)
         self.defer_transcript = True
-        read_records = worker_admission.transcript_records
+        read_records = worker_admission.transcript_stream_records
 
-        # Publish pending input only after a reader has listed the transcript.
-        # The receipt and the submission confirmation both read records through this function.
-        def delayed_records(source: Path, *, offset: int = 0,
+        # Publish the input after the confirmation scan reaches the end of the stream.
+        def delayed_records(stream: BinaryIO, *, offset: int = 0,
                             boundary: worker_admission.TranscriptRecordBoundary = worker_admission.TranscriptRecordBoundary.ALL_RECORDS,
                             ) -> Iterator[dict[str, object] | worker_admission.TornTranscriptRecord]:
-            records = list(read_records(source, offset=offset, boundary=boundary))
+            yield from read_records(stream, offset=offset, boundary=boundary)
             for pending_source, entry in self.pending_transcripts:
                 write_text_atomic(pending_source, pending_source.read_text() + entry)
             self.pending_transcripts.clear()
-            yield from records
 
-        with patch.object(worker_admission, "transcript_records", delayed_records), ThreadPoolExecutor(max_workers=2) as pool:
+        with (patch.object(worker_admission, "transcript_stream_records", delayed_records),
+              ThreadPoolExecutor(max_workers=2) as pool):
             futures = (pool.submit(detached_runs.deliver, record, detached_runs.CompletedCommand(0)), pool.submit(detached_runs.deliver, record, detached_runs.CompletedCommand(0)))
             results = [future.result() for future in futures]
         self.assertEqual(len(self.inputs), 1)
@@ -10045,10 +10192,10 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         path = Path(record["log"]).with_suffix(".json")
         attempts = 0
         reads_failed: list[int] = []
-        read_transcript = worker_admission.transcript_records
+        read_transcript = worker_admission.transcript_stream_records
         boundaries = worker_admission.TranscriptRecordBoundary
 
-        def transcript_records(source: Path, *, offset: int = 0,
+        def transcript_records(stream: BinaryIO, *, offset: int = 0,
                                boundary: worker_admission.TranscriptRecordBoundary = boundaries.ALL_RECORDS,
                                ) -> Generator[dict[str, object] | worker_admission.TornTranscriptRecord]:
             if attempts == 1 and boundary is boundaries.ALL_RECORDS:
@@ -10061,7 +10208,7 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
                 reads_failed.append(attempts)
                 yield worker_admission.TornTranscriptRecord()
                 return
-            yield from read_transcript(source, offset=offset, boundary=boundary)
+            yield from read_transcript(stream, offset=offset, boundary=boundary)
 
         def before_retry(_seconds: float) -> None:
             nonlocal attempts
@@ -10078,7 +10225,7 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
             self.fixture.world.locations[pane]["agent_status"] = "idle"
 
         with (patch.object(turn_end, "run_finished", return_value=detached_runs.CompletionReplay.RETRY),
-              patch.object(worker_admission, "transcript_records", new=transcript_records),
+              patch.object(worker_admission, "transcript_stream_records", new=transcript_records),
               patch.object(time, "sleep", side_effect=before_retry)):
             self.assertEqual(waiter_fixture.run_and_finish(path), 0)
         self.assertEqual(self.notices, [])
