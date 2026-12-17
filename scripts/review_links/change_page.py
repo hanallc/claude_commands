@@ -4087,8 +4087,11 @@ def defer_studio_review(status: DeliveryStatus, delivery: MessageDelivery, inten
                 message = words + "\n\nThe Question status is unavailable."
             status.record_studio_failure_locked(delivery, failures, tries, message=message)
     except (OSError, ValueError) as error:
-        retry = False
-        _defer_question_error(status, status.path(page, row), row, error, delivery=delivery)
+        if isinstance(page, UserQuestionPage) and page.saved.get("kind") == "answer":
+            print(f"review-links delivery alert {row}: {error}", file=sys.stderr)
+        else:
+            retry = False
+            _defer_question_error(status, status.path(page, row), row, error, delivery=delivery)
     finally:
         status.release_owned_claims((delivery.attempt,))
         if retry:
@@ -4352,6 +4355,7 @@ def recover_pending(status: DeliveryStatus, *, retry_paths: frozenset[Path] | No
     if not paths:
         return
     snapshots: dict[Path, change_review.ReviewListSnapshot] = {}
+    listing_errors: dict[Path, Exception] = {}
     for listing in listings:
         if stopping():
             return
@@ -4360,7 +4364,8 @@ def recover_pending(status: DeliveryStatus, *, retry_paths: frozenset[Path] | No
         try:
             snapshots[listing] = change_review.review_snapshot(listing)
         except (OSError, ValueError, change_review.ChangeReviewError) as error:
-            status.retry_error(listing, error)
+            listing_errors[listing] = error
+    unmatched: set[Path] = set(paths) if listing_errors else set()
     routing: change_routing.StaffRouting | None = None
     for listing, snapshot in snapshots.items():
         for row in (*snapshot.pending, *snapshot.reviewed):
@@ -4369,6 +4374,7 @@ def recover_pending(status: DeliveryStatus, *, retry_paths: frozenset[Path] | No
             if targeted and row["#"] != only.row:
                 continue
             path = change_routing.delivery_path(status.root, listing, row["#"])
+            unmatched.discard(path)
             if retry_paths is not None and listing not in retry_listings and path not in retry_paths:
                 continue
             if path not in paths or path in unready or path.is_symlink() or not status.can_read(path):
@@ -4445,6 +4451,11 @@ def recover_pending(status: DeliveryStatus, *, retry_paths: frozenset[Path] | No
                 status.retry_error(path, error)
             finally:
                 status.release_owned_claims(recovered_attempts)
+    for listing, error in listing_errors.items():
+        if unmatched:
+            status.retry_error(listing, error)
+        else:
+            print(f"review-links recovery {listing}: {error}", file=sys.stderr)
 
 
 def stored_record(path: Path) -> object:
