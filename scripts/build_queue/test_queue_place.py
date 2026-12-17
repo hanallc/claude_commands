@@ -482,6 +482,27 @@ class QueuePlaceTests(unittest.TestCase):
                 queue.cleanup_queue_place_folders()
             self.assertFalse(place.exists())
 
+    def test_placement_logs_exclusions_once_per_change(self) -> None:
+        from scripts.build_queue import placement
+        from scripts.build_queue.placement_test_support import local_candidate, placement_request
+
+        with AdmissionFixture() as fixture:
+            request = placement_request(fixture)
+            mac = placement.CandidateEligibility(request.constraints.candidates[0].destination,
+                                                 placement.TemporaryExclusion(placement.LANE_CLOSED))
+            local = placement.CandidateEligibility(local_candidate(fixture).destination,
+                                                   placement.FixedExclusion("the fixture lane on natedev is 0"))
+            wait = wire.PlacementWait(request.episode, request.since, 1, (mac, local))
+            changed = replace(wait, eligibility=(replace(mac, eligibility=placement.TemporaryExclusion("off")), local))
+            pending = replace(wait, eligibility=(replace(mac, eligibility=placement.EvidenceNeeded("reading")), local))
+            answers = [wait, replace(wait, position=2), changed, changed, pending, wait, client.LeftQueue()]
+            with (mock.patch.object(queue, "time", fixture.clock),
+                  mock.patch.object(client, "acquire_placement", side_effect=answers),
+                  mock.patch.object(client, "cancel_placement"), redirect_stderr(io.StringIO()) as log):
+                self.assertIsInstance(queue.wait_for_placement(request, "caller left"), client.LeftQueue)
+            first = "queue: all targets excluded · mac: repository lane is closed · natedev: the fixture lane on natedev is 0"
+            self.assertEqual(log.getvalue().splitlines(), [first, first.replace(placement.LANE_CLOSED, "the target is off"), first])
+
     def test_wait_for_placement_uses_the_timer_after_queue_json_changes(self) -> None:
         from scripts.build_queue.placement_test_support import placement_request
 

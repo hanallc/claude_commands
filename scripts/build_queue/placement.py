@@ -690,6 +690,32 @@ def candidate_reason_words(reason: str) -> str:
     return PLACEMENT_REASON_TEXT.get(reason, GATE_SPENDING_REASONS.get(reason, reason))
 
 
+@dataclass(frozen=True)
+class TargetExclusion:
+    target: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class AllTargetsExcluded:
+    exclusions: tuple[TargetExclusion, ...]
+
+    def text(self) -> str:
+        details = " · ".join(f"{item.target}: {candidate_reason_words(item.reason)}" for item in self.exclusions)
+        return f"all targets excluded · {details}"
+
+
+def all_targets_excluded(candidates: tuple[CandidateEligibility, ...]) -> AllTargetsExcluded | None:
+    """An empty reading or pending evidence cannot establish that every target is excluded."""
+    exclusions: list[TargetExclusion] = []
+    for candidate in candidates:
+        state = candidate.eligibility
+        if not isinstance(state, (FixedExclusion, TemporaryExclusion)):
+            return None
+        exclusions.append(TargetExclusion(candidate.destination.target, state.reason))
+    return AllTargetsExcluded(tuple(dict.fromkeys(exclusions))) if exclusions else None
+
+
 TARGET_HELD = "build hold"
 # The launch asks again on the next pass while a target hold changes.
 TARGET_HOLD_CHANGING = "build hold changing"

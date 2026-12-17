@@ -6208,7 +6208,7 @@ class AdmissionServer:
             candidates = self.placement_eligibility.get(request.episode, ()) if request is not None else ()
             targets = tuple(dict.fromkeys(item.destination.target for item in candidates
                 if item.destination.provider != "local" and not isinstance(item.eligibility, placement.FixedExclusion)))
-            reason = held_reasons.get(owner, records.ReadyForAdmission())
+            reason = held_reasons.get(owner) or placement.all_targets_excluded(candidates) or records.ReadyForAdmission()
             if (request is not None and not isinstance(reason, records.HomeHeld)
                     and self._local_placement_eligibility(request) == placement.TemporaryExclusion("blocked")):
                 holder = self.local_hold_holders.get(request.episode)
