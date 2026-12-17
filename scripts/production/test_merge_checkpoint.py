@@ -42,7 +42,7 @@ from scripts.worktree import worktrees
 from scripts.production import showrunners
 from scripts.production import change_review, production_doc
 
-from scripts.lib import build_folders, conf_fixture, main_publish, output_sweep_request, process_stop, scratch, step_report
+from scripts.lib import build_folders, conf_fixture, main_publish, output_sweep_request, process_start, process_stop, scratch, step_report
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 
@@ -2679,7 +2679,9 @@ class GateScopeTests(unittest.TestCase):
 
         _ = subprocess.run(["systemctl", "--user", "stop", caller], capture_output=True, timeout=60, check=True)
 
-        self.assertFalse(Path(f"/proc/{held_text}").exists())
+        # List 2778: the stop returns once the scope is empty. The ended held process can still be a zombie
+        # until its new parent reaps it, so its /proc entry can remain for a short time.
+        self.assertIsInstance(process_start.process_start(int(held_text)), (process_start.Gone, process_start.Zombie))
         self.assertIn(f"/{private}/{unit}", Path(f"/proc/{gate_text}/cgroup").read_text())
 
 
