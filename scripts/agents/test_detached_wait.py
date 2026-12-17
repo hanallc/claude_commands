@@ -672,18 +672,12 @@ raise SystemExit(detached_runs.main(sys.argv[1:]))
                 self.assertFalse((path.parent / ".start.lock").exists())
                 launch.assert_not_called()
 
-    def test_a_worker_receives_the_waiting_result_before_its_next_result(self) -> None:
+    def test_a_worker_receives_both_results_in_order_without_a_wake(self) -> None:
         with tempfile.TemporaryDirectory(prefix="finisher-", dir="/tmp") as directory:
             root = Path(directory)
             queue = root / "state" / detached_runs.FINISH_QUEUE_NAME
             queue.mkdir(parents=True)
-            entry = self.delivery_fixture(root, f"""
-with Path({str(root / "order")!r}).open("a") as out:
-    out.write(path.stem + chr(10))
-if path.stem == "first" and not record.get("delivery"):
-    detached_runs._save_delivery(path, detached_runs.WORKER_READINESS_PENDING, if_current="")
-    return detached_runs.FINISH_RETRY
-""")
+            entry = self.delivery_fixture(root, "pass")
             config = root / "conf"
             config.mkdir()
             _ = copy_config_file_fixture(CONFIG, config / CONFIG.name)
@@ -692,13 +686,9 @@ if path.stem == "first" and not record.get("delivery"):
                 owner = staff.StaffId("fixture")
                 paths = [self.queue_exit(root, queue, entry, name, owner=owner) for name in ("first", "second")]
                 _ = subprocess.run([sys.executable, str(entry), "drain-results"], check=True, timeout=30)
-                self.assertEqual((root / "order").read_text().splitlines(), ["first"])
-                self.assertFalse((root / "delivered").exists())
-                self.assertEqual(detached_run_record.read_detached_record(paths[0]).get("delivery"),
-                                 detached_runs.WORKER_READINESS_PENDING)
-                detached_runs.resume_pending_worker_results(root, owner)
                 self.wait_for_folder_cleanup(paths, queue)
-                self.assertEqual((root / "order").read_text().splitlines(), ["first", "first", "second"])
+                for path in paths:
+                    self.assertEqual(detached_run_record.read_detached_record(path).get("delivery"), "delivered to fixture")
                 self.assertEqual((root / "delivered").read_text().splitlines(), ["first", "second"])
 
     def test_a_finish_configuration_error_stops_other_workers_in_the_folder(self) -> None:
