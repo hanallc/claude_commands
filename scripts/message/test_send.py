@@ -3045,6 +3045,62 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertIn("Saved report.", self.batch_text(delivered))
         self.assertIn("Urgent report.", delivered.text)
 
+    def test_urgent_producer_retries_the_key_check_and_queue_order_outside_the_conversation(self) -> None:
+        _ = self.producer_batch()
+        identity = self.staff_rows["recipient"].id
+        shared = send.STATE / ".lock"
+        pause = review_hold.pause_lock
+        acquire = file_lock.exclusive_within
+        flock = fcntl.flock
+
+        def check_lock(stream: int | TextIO, operation: int) -> None:
+            fd = stream if isinstance(stream, int) else stream.fileno()
+            if operation & fcntl.LOCK_EX and os.path.samestat(os.fstat(fd), shared.stat()):
+                self.assertTrue(operation & fcntl.LOCK_NB, "The urgent send waited under the conversation lock.")
+            flock(stream, operation)
+
+        for grouped in (False, True):
+            with self.subTest(grouped=grouped), ExitStack() as holder:
+                if grouped:
+                    self.assertEqual(self.send_producer("Saved report.").outcome, "kept")
+                attempts = 0
+                waited = False
+
+                @contextmanager
+                def contend(member: staff.StaffId, **options: float) -> Generator[None]:
+                    nonlocal attempts
+                    with pause(member, **options):
+                        attempts += 1
+                        if attempts == 1:
+                            _ = holder.enter_context(file_lock.exclusive(shared))
+                            with mock.patch.object(fcntl, "flock", side_effect=check_lock):
+                                yield
+                        else:
+                            yield
+
+                def wait_outside(target: Path, seconds: float) -> AbstractContextManager[file_lock.LockResult]:
+                    nonlocal waited
+                    if target == shared and attempts == 1:
+                        self.assertGreater(seconds, 0)
+                        self.assertLessEqual(seconds, send.delivery_timeout())
+                        with review_hold.try_pause_lock(identity) as available:
+                            self.assertTrue(available)
+                        holder.close()
+                        waited = True
+                    return acquire(target, seconds)
+
+                flags = ("--key", "urgent-report", "--repeat-minutes", "30") if grouped else ()
+                with (mock.patch.object(review_hold, "pause_lock", side_effect=contend),
+                      mock.patch.object(file_lock, "exclusive_within", side_effect=wait_outside)):
+                    result = self.send_producer(f"Urgent report {grouped}.", "--urgent", *flags)
+                self.assertTrue(waited)
+                self.assertEqual(result.outcome, "sent", result.detail)
+                delivered, = self.relayed
+                self.assertEqual(delivered.text.count(f"Urgent report {grouped}."), 1)
+                if grouped:
+                    self.assertIn("Saved report.", self.batch_text(delivered))
+                self.relayed.clear()
+
     def test_urgent_producer_keeps_the_group_when_the_shared_lock_wait_expires(self) -> None:
         at = self.producer_batch()
         self.assertEqual(self.send_producer("Saved report.").outcome, "kept")

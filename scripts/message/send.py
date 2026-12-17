@@ -10314,6 +10314,20 @@ def kept_for_batch(name: str, release: review_hold.ProducerReleaseTime | review_
     return BatchHandoff("kept", reason + "; release time unavailable")
 
 
+class UrgentStateBusy(Exception):
+    """The urgent send needs shared state before it can save or deliver the message."""
+
+
+@contextmanager
+def urgent_state_check() -> Generator[None]:
+    """Retry only checks that precede acceptance."""
+    try:
+        with review_hold.producer_release():
+            yield
+    except review_hold.DirectorReleaseLockBusy as error:
+        raise UrgentStateBusy(str(error)) from error
+
+
 def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableRecipient,
                        attempt: StableRecipient, started: datetime, window: timedelta | None, *,
                        urgent: bool, wait: review_hold.BatchWait = review_hold.BatchWait.GROUP,
@@ -10328,8 +10342,9 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
             _ = release_director_batch(str(row.current_session), wait_for_message_state=False)
         elif not urgent:
             _ = release_producer_batch(batch_key)
-        prior = recorded_delivery(replace(message, to=stable.value), window, started,
-                                  aliases=(attempt.value, staff_queue_key(row.id)))
+        with urgent_state_check() if urgent else nullcontext():
+            prior = recorded_delivery(replace(message, to=stable.value), window, started,
+                                      aliases=(attempt.value, staff_queue_key(row.id)))
         if isinstance(prior, RepeatAccepted):
             return prior.skipped(review_delivery=message.review_delivery)
         if isinstance(prior, RepeatPending):
@@ -10431,8 +10446,6 @@ def release_legacy_before_send(route: DeliveryRoute, recipient: ClaudeRecipientI
 def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                       delivery_access: ExitStack, notices: ExitStack, *,
                       owner: staff.StaffOwner | UnqualifiedStaffLookup = UnqualifiedStaffLookup.LEGACY) -> Result:
-    from scripts.message import roster
-
     if options.to == USER and not options.text_id:
         return Result("refused", push_texts.TEMPLATE_REQUIRED)
     if options.to == USER:
@@ -10443,6 +10456,36 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     text = body_text(options).rstrip("\n")
     if not text.strip() and not options.text_id:
         usage_error("the message is empty")
+    deadline = (time.monotonic() + options.timeout
+                if options.urgent or text.startswith(review_hold.URGENT_PREFIX) else math.inf)
+    while True:
+        with ExitStack() as attempt:
+            try:
+                result = _send_review_text(options, text, membership, attempt, notices, owner, deadline)
+            except UrgentStateBusy as error:
+                if time.monotonic() >= deadline:
+                    return Result("failed", str(error))
+            except review_hold.DirectorReleaseLockBusy as error:
+                if not (options.urgent or text.startswith(review_hold.URGENT_PREFIX)):
+                    raise
+                # A relay can already have accepted the message. Never replay it here.
+                return Result("failed", str(error))
+            else:
+                _ = delivery_access.enter_context(attempt.pop_all())
+                return result
+        # Release the conversation before waiting. Check the group and the key again on retry.
+        try:
+            with review_hold.lock_message_state(STATE, timeout=max(0.0, deadline - time.monotonic())):
+                pass
+        except TimeoutError as error:
+            return Result("failed", str(error))
+
+
+def _send_review_text(options: Options, text: str, membership: staff.StaffSnapshot,
+                      delivery_access: ExitStack, notices: ExitStack,
+                      owner: staff.StaffOwner | UnqualifiedStaffLookup, deadline: float) -> Result:
+    from scripts.message import roster
+
     first = next(iter(text.strip().splitlines()), options.summary or "")
     if not options.summary and len(first) > 60:
         boundary = re.match(r".{1,59}(?=\s)", first)
@@ -10656,7 +10699,14 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     key_check = partial(staff_key_before_wait, message, options, director, recipient, attempt_recipient,
                         stable, window, started, eligible=ordinary_delivery)
     report = partial(report_routed_send, options, message, plan, started, native_address=native_address, fixed=fixed)
-    if (prior := key_check()) is not None:
+    urgent_producer = (ordinary_delivery and options.kept_entry is None and wait is review_hold.BatchWait.GROUP
+                       and (options.urgent or text.startswith(review_hold.URGENT_PREFIX)))
+    try:
+        with review_hold.limit_message_wait(deadline) if urgent_producer else nullcontext():
+            prior = key_check()
+    except review_hold.DirectorReleaseLockBusy as error:
+        return Result("failed", str(error))
+    if prior is not None:
         return report(prior)
     if ordinary_delivery and options.kept_entry is None:
         release_legacy_before_send(route, recipient, membership)
@@ -10667,12 +10717,15 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
             and (key is not None or not announcement_to_open_session)):
         try:
             try:
-                _ = conversation_lock.enter_context(review_hold.pause_lock(director.id, timeout=options.timeout))
+                timeout = max(0.0, deadline - time.monotonic()) if urgent_producer else options.timeout
+                _ = conversation_lock.enter_context(review_hold.pause_lock(director.id, timeout=timeout))
             except TimeoutError as error:
                 if (prior := key_check(after_wait=True)) is not None:
                     return report(prior)
                 return keep_after_busy_lock(message, options, director, membership, started, str(error),
                                             keeps=not batch_delivery and pause_delivery is PauseDelivery.ORDINARY)
+            if urgent_producer:
+                _ = conversation_lock.enter_context(review_hold.producer_release())
             current = staff.authority_snapshot().by_id(director.id)
             waits_for_input = (
                 wait is review_hold.BatchWait.WHILE_TYPING and batch_key is not None
@@ -10809,7 +10862,9 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
             and isinstance(director, staff.StaffRow) and batch_key is not None
             and (wait is review_hold.BatchWait.GROUP or wait is review_hold.BatchWait.WHILE_TYPING and waits_for_input)):
         urgent = options.urgent or text.startswith(review_hold.URGENT_PREFIX)
-        if not urgent or review_hold.has_producer_batch(batch_key) and urgent_joins_group(batch_key):
+        with urgent_state_check() if urgent else nullcontext():
+            join_group = not urgent or review_hold.has_producer_batch(batch_key) and urgent_joins_group(batch_key)
+        if join_group:
             producer_recipient = (stable if isinstance(options.recipient_identity, LogicalRecipientIdentity)
                                   else StableRecipient(staff_queue_key(director.id)))
             result = keep_producer_send(message, director, producer_recipient, attempt_recipient, started, window,
@@ -10836,7 +10891,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     if isinstance(route, CodexPaneRecipient):
         pane_aliases = (*legacy_aliases, attempt_recipient.value,
                         *(staff_queue_key(row.id) for row in membership.rows if row.current_session == route.thread_id))
-    order = new_queue_order() if options.to != USER else LEGACY_QUEUE_ORDER
+    with urgent_state_check() if urgent_producer else nullcontext():
+        order = new_queue_order() if options.to != USER else LEGACY_QUEUE_ORDER
     # An emergency push repeats on the phone until the user acknowledges it, it is retired, or it
     # expires: with no --repeat-minutes, a send with its key inside that lifetime is skipped.
     live = emergency and options.repeat_minutes is None

@@ -123,6 +123,10 @@ def lock_message_state(directory: Path, *, timeout: float | None = None) -> Gene
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / ".lock"
     wait = _director_message_lock_wait.get()
+    deadline = _message_deadline.get()
+    if deadline is not None:
+        remaining = max(0.0, deadline - monotonic())
+        wait = remaining if wait is None else min(wait, remaining)
     if timeout is not None:
         wait = timeout if wait is None else min(timeout, wait)
     if (wait is not None or _producer_release.get()) and _pause_locks.get():
@@ -501,6 +505,18 @@ def _batch_directory() -> Path:
 
 def held_file(key: BatchRecipientKey) -> Path:
     return _legacy_hold_directory() / (key.value + ".held.md")
+
+
+_message_deadline: ContextVar[float | None] = ContextVar("message_deadline", default=None)
+
+
+@contextmanager
+def limit_message_wait(deadline: float) -> Generator[None]:
+    token = _message_deadline.set(deadline)
+    try:
+        yield
+    finally:
+        _message_deadline.reset(token)
 
 
 _producer_release: ContextVar[bool] = ContextVar("producer_release", default=False)
