@@ -3741,6 +3741,22 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         self.assertTrue(any(marker.get("relay_failed") for marker in
                             send.pending_deliveries(send.read_key_states()[key]).values()))
 
+    def test_pause_error_preserves_a_failed_owner_check(self) -> None:
+        self.session("recipient", "recipient")
+        failure = unit_lookup.ClaudeOwnerMismatch("the socket owner changed")
+        for address in ("session:recipient", f"uds:{self.root / 'recipient.sock'}"):
+            with (self.subTest(address=address),
+                  mock.patch.object(send, "relay_plan", return_value=send.ClaudeRoutingFailed(failure)),
+                  mock.patch.object(review_hold, "director_pause",
+                                    side_effect=OSError(errno.EBADF, "Bad file descriptor")) as pause,
+                  mock.patch.object(review_hold, "start_kept_delivery") as start):
+                result = send.send(local_options(["--to", address, "--from", "fixture", "--text", "Notice."]))
+                pause.assert_called_once()
+                self.assertEqual(result, send.RecipientNotReached("failed", failure.reason))
+                start.assert_not_called()
+                self.assertEqual(self.kept_entries(self.staff_rows["recipient"]), [])
+                self.assertEqual(self.relayed, [])
+
     def test_pause_check_with_a_bad_descriptor_keeps_the_socket_notice(self) -> None:
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")

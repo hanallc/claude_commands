@@ -11103,6 +11103,8 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                 timeout = max(0.0, deadline - time.monotonic()) if urgent_producer and not urgent_wait.defer else options.timeout
                 _ = conversation_lock.enter_context(review_hold.pause_lock(director.id, timeout=timeout))
             except TimeoutError as error:
+                if isinstance(route, (RecipientLookupFailed, RecipientClosed, RecipientAbsent)):
+                    raise
                 if (prior := key_check(after_wait=True)) is not None:
                     return report(prior)
                 return keep_after_busy_lock(message, options, director, membership, started, str(error),
@@ -11231,6 +11233,10 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             elif pause_delivery is PauseDelivery.CONTINUATION:
                 return Result("skipped", ONCE_ACCEPTED)
         except (OSError, ValueError) as error:
+            if isinstance(route, RecipientLookupFailed):
+                return report(RecipientNotReached("failed", route.reason))
+            if isinstance(route, (RecipientClosed, RecipientAbsent)):
+                return route.as_result()
             if (isinstance(error, OSError) and error.errno in (errno.EBADF, errno.EAGAIN, errno.EINTR, errno.EBUSY)
                     and _can_keep_transport(options, message, pause_delivery)
                     and (not isinstance(member, staff.StaffRow) or member.id == director.id)):

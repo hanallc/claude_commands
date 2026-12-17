@@ -6,6 +6,7 @@ from scripts.production import list_records
 from scripts.lint.memory_test_support import commit_config_fixture, write_config_fixture
 import io
 import builtins
+import errno
 import fcntl
 import hashlib
 import json
@@ -1563,6 +1564,21 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 self.assertEqual(requests, [thread])
                 self.assertIn("resume message relay failed: thread/queue/add: fixture queue rejection", error.getvalue())
                 self.assertEqual([row for path in (self.root / "queue").glob("*.jsonl") for row in send.read_queue(path)], [])
+
+    def test_busy_codex_socket_keeps_one_copy_for_the_receiver_hook(self) -> None:
+        for number in (errno.EAGAIN, errno.EBUSY):
+            thread = f"busy-{number}"
+            address = f"codex:{thread}"
+            row = self.daemon_row(thread)
+            with (self.subTest(number=number),
+                  mock.patch.object(roster, "roster", return_value=roster.Roster([row], [])),
+                  mock.patch.object(codex_daemon, "_DaemonClient", side_effect=OSError(number, "fixture"))):
+                result = send.send(local_options(["--to", address, "--from", "fixture", "--text", "Report ready."]))
+                self.assertEqual(result.outcome, "kept", result.detail)
+                entry, = send.read_queue(send.queue_for(address))
+                self.assertEqual(entry["text"], "Report ready.")
+                self.assertIn("Report ready.", send.pending(address))
+                self.assertEqual(send.pending(address), "")
 
     def test_codex_disconnect_keeps_one_copy_for_the_receiver_hook(self) -> None:
         for close_frame in (False, True):

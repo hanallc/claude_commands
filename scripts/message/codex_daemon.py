@@ -8,6 +8,7 @@ except FileNotFoundError:
     pass
 
 import base64
+import errno
 import json
 import os
 import socket
@@ -416,7 +417,8 @@ def _queue_socket(socket_path: Path, thread_id: str, text: str, timeout: float,
             return QueueFailed(reason)
         if message_id and submitted:
             return QueueUnconfirmed(reason)
-        if isinstance(error, ConnectionError):
+        if isinstance(error, ConnectionError) or (
+                isinstance(error, OSError) and error.errno in (errno.EAGAIN, errno.EBUSY)):
             return QueueDisconnected(reason)
         return QueueFailed(reason)
     finally:
