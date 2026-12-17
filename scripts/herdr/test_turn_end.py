@@ -870,7 +870,10 @@ class TurnEndTests(unittest.TestCase):
             notice = cast(send.Options, report.call_args.args[0])
             self.assertEqual(notice.key, f"worker-turn-ended:{row.id}:{instance}")
             self.assertIn(str(self.case.fixture.parent.id), str(notice.selection))
-            self.assertIn(f"Detached run check. {worker.TURN_ERROR_LINE}Turn failed.", notice.text)
+            self.assertEqual(notice.text,
+                f"{row.name}: the last turn of pass {instance} ended with no DONE. "
+                f"Detached run check. {worker.TURN_ERROR_LINE}Turn failed.\n"
+                f"Run worker.py end {row.name} to save this in the reply file and end the pass.")
             self.case.agent.append(pane, "user", "Continue the check.")
             self.assertEqual(turn_end.report_ended_turns(), [])
             report.assert_called_once()
