@@ -5826,8 +5826,17 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 claimed = list_question_delivery.ask_question(MORTY.id, item.id, pending, status)
                 asked = list_records.load(MORTY.id, item.id)
                 if works:
-                    closed = the_list.check_report(MORTY.id, item.id, list_records.ReportVerdict.WORKS, "",
-                                                   request="works", revision=asked.repair_revision)
+                    source = list_records.item_store(MORTY.id).path(item.id)
+                    save = the_list._save  # pyright: ignore[reportPrivateUsage]
+
+                    def check_save(*_args: object, **_kwargs: object) -> object:
+                        with file_lock.exclusive(question_record.lock_path(source, "Q2"), wait=False) as lock:
+                            self.assertIs(lock, file_lock.LockResult.BUSY)
+                        return cast(object, mock.DEFAULT)
+
+                    with patch.object(the_list, "_save", wraps=save, side_effect=check_save):
+                        closed = the_list.check_report(MORTY.id, item.id, list_records.ReportVerdict.WORKS, "",
+                                                       request="works", revision=asked.repair_revision)
                 else:
                     closed = the_list.close(MORTY.id, item.id, "The report is retired.", source="nate")
                 self.assertIs(closed.state, list_records.ItemState.CLOSED)

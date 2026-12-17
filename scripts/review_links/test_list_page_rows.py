@@ -1098,7 +1098,10 @@ class ListPageTests(ListPageFixture):
                         change_page.recover_review_messages(status)
                     else:
                         list_page.deliver(asked)
-                with self.subTest(check="delivery"):
+                if recover:
+                    send.assert_not_called()
+                    self.assertIs(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.FAILED)
+                else:
                     send.assert_called_once_with(DWIGHT.id, claimed.message, claimed.message_id)
                     self.assertIs(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.SENT)
                 command = claimed.message.split("Answer with this command: ", 1)[1].splitlines()[0]
@@ -1115,7 +1118,7 @@ class ListPageTests(ListPageFixture):
                 self.assertEqual(answered.log[-1].source, DWIGHT.name)
                 self.assertEqual(answered.unread_since, NOW)
 
-    def test_restart_recovers_an_old_question_through_mortys_list_link(self) -> None:
+    def test_restart_fails_an_old_unsent_question_through_mortys_list_link(self) -> None:
         status = change_page.DeliveryStatus(self.root / "reviews")
         folder = list_records.folder(MORTY.id)
         linked = list_records.folder(OTHER.id)
@@ -1143,8 +1146,8 @@ class ListPageTests(ListPageFixture):
 
         with patch.object(change_page, "send_question", return_value=question_outcome()) as send:
             change_page.recover_review_messages(change_page.DeliveryStatus(status.root))
-        send.assert_called_once_with(DWIGHT.id, claimed.message, claimed.message_id)
-        self.assertIs(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.SENT)
+        send.assert_not_called()
+        self.assertIs(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.FAILED)
 
     def test_item_action_notices_go_to_the_keeper_when_the_producer_differs(self) -> None:
         root = self.root / "reviews"

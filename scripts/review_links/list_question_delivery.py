@@ -210,8 +210,10 @@ def ask_work(keeper: staff.StaffId, identity: str, key: str, recipient: staff.St
     if not words or not recipient:
         raise question_record.AnswerRefused("Enter a question and select a recipient.")
     try:
+        retry = False
         previous = work_questions(list_records.load(keeper, identity), key) if replace_wait else ()
-        guarded = frozenset(q.question_id for q in previous if q.answer is None)
+        guarded = frozenset(q.question_id for q in previous if q.answer is None
+                            and (q.words != words or q.recipient_id(keeper) != recipient))
         with the_list.lock_work_questions(keeper, identity, guarded) as locked:
             item = list_records.load(keeper, identity)
             if item.state is list_records.ItemState.CLOSED:
@@ -222,12 +224,17 @@ def ask_work(keeper: staff.StaffId, identity: str, key: str, recipient: staff.St
             questions = work_questions(item, key)
             repeated = next((question for question in questions if question.answer is None
                              and question.words == words and question.recipient_id(keeper) == recipient), None)
+            receipt = list_records.PageRequest(request, "question", words)
+            if prior is None and isinstance(the_list.previous_page_request(item, receipt), list_records.QuestionRequestReceipt):
+                return change_page.NoMessageDelivery()
             if prior is not None:
                 if prior.words != words or prior.intent is None or prior.intent.recipient != recipient:
                     raise question_record.AnswerRefused("This question request has different words or a different recipient.")
                 message = prior
             elif repeated is not None and item.conversation is not None:
                 message = next(entry for entry in item.conversation.messages if entry.local_question == repeated.question_id)
+                the_list.ListQuestionStore(keeper, receipt, ask_recipient=recipient).save_request(item, receipt, repeated)
+                retry = True
             else:
                 supersedes = frozenset(q.question_id for q in questions if replace_wait and q.answer is None)
                 if not supersedes <= guarded:
@@ -242,7 +249,7 @@ def ask_work(keeper: staff.StaffId, identity: str, key: str, recipient: staff.St
                 item, message = saved.item, saved.message
     except (list_records.ListError, FileNotFoundError) as error:
         raise question_record.AnswerRefused(str(error)) from error
-    return claim_saved_question(keeper, item, message, status)
+    return claim_saved_question(keeper, item, message, status, retry=retry)
 
 
 def saved_question(item: list_records.ListItem, request: str) -> list_exchange.Message | None:
@@ -252,6 +259,7 @@ def saved_question(item: list_records.ListItem, request: str) -> list_exchange.M
 
 def claim_saved_question(
     keeper: staff.StaffId, item: list_records.ListItem, message: list_exchange.Message, status: change_page.DeliveryStatus,
+    *, retry: bool = False,
 ) -> change_page.MessageDelivery | change_page.NoMessageDelivery:
     intent = message.intent
     question = next((question for question in item.questions if question.question_id == message.local_question), None)
@@ -270,8 +278,14 @@ def claim_saved_question(
         if isinstance(previous, delivery_state.QuestionAttempt):
             if not saved.matches(previous):
                 return change_page.NoMessageDelivery()
-            if isinstance(view, change_page.QuestionSendPermitted) and not view.state is delivery_state.QuestionSendState.FAILED:
-                return change_page.ready_and_claim_question(status, path, previous, saved)
+            if isinstance(view, change_page.QuestionSendPermitted):
+                if view.state is not delivery_state.QuestionSendState.FAILED:
+                    return change_page.ready_and_claim_question(status, path, previous, saved)
+                if retry:
+                    fresh = delivery_state.QuestionAttempt(saved.source, saved.recipient, saved.message,
+                        previous.revision + 1, delivery_state.QuestionSendState.PREPARED, secrets.token_hex(32))
+                    change_page.advance_question_attempt(path, previous, fresh)
+                    return change_page.ready_and_claim_question(status, path, fresh, saved)
             return change_page.question_envelope(page, previous)
         if path.exists():
             return change_page.NoMessageDelivery()

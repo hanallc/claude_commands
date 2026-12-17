@@ -2775,7 +2775,7 @@ The saved attempt ID names the sender lock.
 List, Mockups, and Review send a question once to each recipient.
 Send, answer, Close and replacement use the same question lock.
 The sender releases the Review and store locks before it calls `send.py`.
-Startup can claim an unsent question. A read error gives one failure line and schedules no retry.
+Startup sends no question. An unsent question gets one failure line and an alert.
 A repeated Ask during or after a successful send starts no new send.
 A kept or queued copy can arrive after the answer.
 The server sends the refusal alert before it writes the result. It reports the refusal and any write error on one line.
@@ -2824,7 +2824,7 @@ The sender checks that the keeper's item still resolves to that path.
 An older attempt can name the keeper only in its saved answer command.
 The sender checks that this keeper's item resolves to the saved path.
 For a command without `--keeper`, the sender can use the recipient, the source path, or Morty to locate the keeper.
-Recovery sends the original command.
+Recovery preserves the original command.
 A close preserves the delivery result of a send already in progress.
 Recovery skips closed or answered questions.
 Startup skips a question when another sender holds its lock.
@@ -2939,10 +2939,9 @@ The transport can confirm `sent`, `queued`, or `failed`.
 A missing confirmation leaves the outcome `unknown`.
 Recovery takes the row lock, the saved attempt lock, and the lock named by the saved job ID without waiting.
 Recovery creates missing lock files.
-If a lock is busy, recovery queues the attempt for another pass.
-If a lock fails to open, recovery queues the attempt and logs one line.
-Recovery verifies the saved question and keeps all locks through the send and result write.
-If a sender stopped after it wrote the send marker, recovery reuses the same message ID.
+Recovery skips a busy lock. If a lock fails to open, recovery logs one line.
+Recovery verifies the saved question before it reports an unsent attempt.
+A send marker prevents another send.
 A closed item or a question that has an answer requires no send.
 The server clears that claim without a failure notice.
 If the server cannot start the send for another reason, it clears the claim and logs the error.
@@ -3077,7 +3076,7 @@ Console words use the urgent send route, so a producer gets them at once and not
 A kept message, a queued message, a batched message, a send with no result header and a busy key leave delivery unconfirmed.
 For a staff recipient, such a result is held: the sender has the words of the key.
 A held send gets no second try, and it stays held until the staff receipt of the key (List 3052).
-Only `send.py` manages a pending question after the first send.
+Only `send.py` manages a pending question after the first send. Startup never sends a question.
 When the relay reports that it used all tries without a receipt, the review server records a failure.
 It alerts once and removes the delivery from recovery.
 A restart cannot start another round for that delivery.
@@ -4619,7 +4618,7 @@ An open question stores `question_id`, `text`, and `delivery`.
 The delivery contains its attempt ID and state or `null` after delivery.
 An answered question stores `question_id`, `text`, and `answer`.
 The command replaces the open question with the answered question under the delivery lock.
-Only a new Ask from the user after a final failure can send the same open question again.
+After a final failure, a new Ask with the same words starts one send. The same request ID cannot start another send.
 A fresh question after an answer gets a new ID.
 Before the verdict write, the server stores a pending intent with a new attempt ID.
 If this intent write fails, the server refuses the verdict write.
@@ -4697,8 +4696,7 @@ If only the destination changed, startup recovery keeps that copy.
 If both copies changed or a digest is missing, recovery reports the refusal and keeps both copies and the journal.
 The completed move retains the original delivery path if the filing receipt is missing.
 Recovery preserves attempts that a live request owns.
-Recovery starts only List and Mockups questions that have no send marker.
-It uses the saved message ID.
+Recovery never sends a question. It reports an unsent question once and alerts the team.
 Recovery scans each review list once and finds each record through `change_routing.delivery_path`.
 It ignores the `page` field in legacy records.
 The browser and recovery use `StaffRouting.owner_and_production` for the same owner and production document.

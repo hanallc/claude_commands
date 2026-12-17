@@ -3766,7 +3766,8 @@ def _file_locked_exchange_row(source: LockedExchangeSource, store: record_store.
                               members: staff.StaffSnapshot, *, question_filing: QuestionFiling,
                               unresolved_reply_ids: frozenset[str],
                               submission_question: NativeQuestionItem | NoQuestionItem = NoQuestionItem.ORDINARY,
-                              withdrawal: QuestionCloseOnFiling, closing_source: str = "the List"
+                              withdrawal: QuestionCloseOnFiling, closing_source: str = "the List",
+                              guarded: frozenset[str] | None = None
                               ) -> ListItem:
     """Save the exchange and close under the already held keeper lock."""
     key, reservation = source.key, source.reservation
@@ -3811,7 +3812,7 @@ def _file_locked_exchange_row(source: LockedExchangeSource, store: record_store.
             write_bytes_atomic(pending_path, list_exchange.encode(staged).encode(), mode=0o600)
             pending = staged
     if isinstance(row, ExistingExchangeRow) and isinstance(changed, ExistingExchangeRow):
-        item = _save_linked_exchanges(store, row.item, changed.item)
+        item = _save_linked_exchanges(store, row.item, changed.item, guarded)
     else:
         item = _save_new_exchanges(store, destination.number, title, owner, report_route(owner, members),
                                    candidate, question_filing, members, closing_source=closing_source)
@@ -3860,9 +3861,15 @@ def _closing_staff_question(key: str, exchanges: tuple[list_exchange.FiledExchan
     return update_registration.MissingStaffQuestion.ABSENT
 
 
-def _save_linked_exchanges(store: record_store.NumberedRecords, item: ListItem, changed: ListItem) -> ListItem:
+def _save_linked_exchanges(store: record_store.NumberedRecords, item: ListItem, changed: ListItem,
+                           guarded: frozenset[str] | None) -> ListItem:
     if changed != item:
-        with _keep_list_projection_on_error(store, store.path(item.id)):
+        path = store.path(item.id)
+        closing = item.state is not ItemState.CLOSED and changed.state is ItemState.CLOSED
+        ids = open_question_ids(item) if closing else open_question_ids(item) - open_question_ids(changed)
+        if guarded:
+            ids -= guarded
+        with _question_locks(path, ids, wait=False), _keep_list_projection_on_error(store, path):
             _save(store, changed)
     else:
         sync_folder(store.folder())
@@ -4055,7 +4062,9 @@ def allocate_saved_question(record: update_registration.QuestionRecord, members:
                               replace(item, number=destination.number, producer=route.producer, unit=route.unit))
                     _require_active_producers((public.producer,), staff.authority_snapshot())
                     receipt = source.reservation.with_suffix(".saved")
-                    with _keep_list_projection_on_error(store, path), record_store.keep_file_on_error(receipt):
+                    ids = open_question_ids(existing) if existing is not None and public != existing else frozenset[str]()
+                    with (_question_locks(path, ids, wait=False), _keep_list_projection_on_error(store, path),
+                          record_store.keep_file_on_error(receipt)):
                         if public is not existing:
                             _save(store, public)
                         lines = [_exchange_receipt_line(destination, entry) for entry in public.filed_exchanges]
@@ -4757,7 +4766,10 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                                         for entry in entries):
                 entries.append(ItemChange(moment, _action_words_feedback(item, request.request, item.producer, action_words),
                                           PAGE_SOURCE))
-        with (_assign_review_keys(store, identity, review_keys) if review_keys else nullcontext()):
+        read_closes = question_move is QuestionMove.READ and changed.state is ItemState.CLOSED
+        ids = open_question_ids(item) if read_closes else frozenset[str]()
+        with (_question_locks(store.path(identity), ids, wait=False),
+              _assign_review_keys(store, identity, review_keys) if review_keys else nullcontext()):
             if not entries:
                 return UnchangedEdit(item)
             if isinstance(item.question_kind, QuestionItemKind):
@@ -4825,7 +4837,11 @@ def check_report(keeper: staff.StaffId, identity: str, verdict: ReportVerdict, w
         if len(words) > 10000:
             raise RepairCheckRefused(request, "Use at most 10,000 characters for Not fixed.")
 
+    guarded = open_question_ids(list_records.load(keeper, identity)) if verdict is ReportVerdict.WORKS else frozenset[str]()
+
     def check(item: ListItem, moment: datetime) -> ListItem:
+        if verdict is ReportVerdict.WORKS and not open_question_ids(item) <= guarded:
+            raise RepairCheckRefused(request, "The open question changed. Check the item again.")
         if not isinstance(revision, RepairRevision) or revision != item.repair_revision:
             raise RepairCheckRefused(request, "The repair changed. Open the item and check it again.")
         bug = item_type(item) is ItemType.BUG
@@ -4863,7 +4879,8 @@ def check_report(keeper: staff.StaffId, identity: str, verdict: ReportVerdict, w
 
     action = (PageItemNotice(request, words, ReportVerdict.NOT_FIXED, origin=PageNoticeOrigin.STUDIO)
               if verdict is ReportVerdict.NOT_FIXED else PageRequest(request, ReportVerdict.WORKS, words))
-    result = _change(keeper, identity, check, event, PAGE_SOURCE, unread=False, page_action=action, follow=works_words)
+    with _question_locks(item_store(keeper).path(identity), guarded):
+        result = _change(keeper, identity, check, event, PAGE_SOURCE, unread=False, page_action=action, follow=works_words)
     return result.item
 
 
@@ -8352,7 +8369,7 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
                 _ = _file_locked_exchange_row(locked, store, destination, ExistingExchangeRow(item), filed,
                                               item.title, owner, members,
                                               question_filing=QuestionFiling.LIVE,
-                                              unresolved_reply_ids=accepted.conflicting_ids, withdrawal=filing_close)
+                                              unresolved_reply_ids=accepted.conflicting_ids, withdrawal=filing_close, guarded=guarded)
                 changed = list_records.load(keeper, identity)
                 if unanswered and isinstance(filing_close, update_registration.ListQuestionWithdrawal) and update_registration.list_question_path(record.path):
                     update_registration.record_question_history(update_registration.outstanding_path_for_owner(record.owner),

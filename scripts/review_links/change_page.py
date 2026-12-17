@@ -1092,6 +1092,26 @@ def _finish_unstarted_question(path: Path, error: Exception,
         print(f"review-links question {record.source.row}: " + " ".join(str(error).splitlines()), file=sys.stderr)
 
 
+UNSENT_QUESTION = "The server stopped before it sent the question. Ask again."
+
+
+def _alert_question_failure(status: DeliveryStatus, delivery: MessageDelivery, failures: list[DeliveryFailure],
+                            *, studio: bool, owner: staff.StaffId | None = None) -> str:
+    """Alert the team before the result write can fail."""
+    reason = failures[-1].error
+    try:
+        if studio:
+            _ = status.alert_studio_failure(delivery, failures, 1, item_owner=owner)
+        else:
+            recipients = review_alert_showrunners(owner) if owner is not None else ()
+            if any(alert_recipient(recipient).staff_id != failures[-1].recipient for recipient in recipients):
+                _ = alert_delivery_failures(failures, 1, source=delivery.page.review_list, row=delivery.row,
+                                            message=delivery.message, recipients=recipients, attempt=delivery.attempt)
+    except (OSError, ValueError) as error:
+        reason += f" (alert failed: {error})"
+    return reason
+
+
 def deliver_page_question(delivery: PageQuestionSend, status: DeliveryStatus) -> DeliveryOutcome:
     """Publish the send marker before calling the transport."""
     job = delivery.job
@@ -1116,18 +1136,8 @@ def deliver_page_question(delivery: PageQuestionSend, status: DeliveryStatus) ->
         studio = delivery.row.startswith("List item ")
         reason = result.error
         if failed:
-            owner = job.delivery.saved.alert_owner
-            failures = [DeliveryFailure(result.recipient_id, reason)]
-            try:
-                if studio:
-                    _ = status.alert_studio_failure(delivery, failures, 1, item_owner=owner)
-                else:
-                    recipients = review_alert_showrunners(owner) if owner is not None else ()
-                    if any(alert_recipient(recipient).staff_id != result.recipient_id for recipient in recipients):
-                        _ = alert_delivery_failures(failures, 1, source=delivery.page.review_list, row=delivery.row,
-                                                    message=delivery.message, recipients=recipients, attempt=delivery.attempt)
-            except (OSError, ValueError) as error:
-                reason += f" (alert failed: {error})"
+            reason = _alert_question_failure(status, delivery, [DeliveryFailure(result.recipient_id, reason)],
+                                             studio=studio, owner=job.delivery.saved.alert_owner)
         try:
             with status.locked():
                 advance_question_attempt(path, sending, result)
@@ -1174,7 +1184,7 @@ def _read_image_question_source(status: DeliveryStatus, record: QuestionAttempt)
 
 
 def recover_page_question(status: DeliveryStatus, path: Path, record: QuestionAttempt) -> None:
-    """Check the source before recovery claims an unsent question."""
+    """Fail an unsent question after the last sender releases its locks."""
     if record.earlier_unconfirmed or record.state not in (
             QuestionSendState.PREPARED, QuestionSendState.READY, QuestionSendState.CLAIMED, QuestionSendState.SENDING):
         return
@@ -1196,14 +1206,22 @@ def recover_page_question(status: DeliveryStatus, path: Path, record: QuestionAt
                 record = _repair_question_job_id(path, record)
                 if record.state in (QuestionSendState.SENDING, QuestionSendState.UNKNOWN):
                     return
-            delivery = _claim_recovered_page_question(status, record, source_path, lock)
+            saved = _unsent_question_source(status, record, source_path)
+            if saved is None:
+                return
+            if not saved.matches(record):
+                raise ValueError("The saved question does not match this delivery.")
         except StaleQuestionAttempt:
             return
         except Exception as error:
             with status.locked():
                 _finish_unstarted_question(path, error, record)
             return
-        deliver(delivery, status)
+        delivery = question_envelope(page, record)
+        reason = _alert_question_failure(status, delivery, [DeliveryFailure(record.recipient_id, UNSENT_QUESTION)],
+                                         studio=source.row.startswith("List item "), owner=saved.alert_owner)
+        with status.locked():
+            _finish_unstarted_question(path, ValueError(reason), record)
 
 
 def _decode_question_for_recovery(fields: dict[str, object]) -> QuestionAttempt:
@@ -1241,8 +1259,8 @@ def _repair_question_job_id(path: Path, expected: QuestionAttempt) -> QuestionAt
     return current
 
 
-def _claim_recovered_page_question(status: DeliveryStatus, record: QuestionAttempt,
-                                   source_path: Path, lock: IO[str]) -> MessageDelivery | NoMessageDelivery:
+def _unsent_question_source(status: DeliveryStatus, record: QuestionAttempt,
+                            source_path: Path) -> SavedQuestionDelivery | None:
     source = record.source
     if (source.row == f"{IMAGE_QUESTION_ROW_PREFIX}{source.item_id}/{source.question_id}"
             and source_path.name == image_store.RECORD):
@@ -1251,7 +1269,7 @@ def _claim_recovered_page_question(status: DeliveryStatus, record: QuestionAttem
             questions = tuple(question_record.read(question) for question in image.get("questions", []))
             question = _verify_open_question(record, questions)
             saved = image_question_target(source_path, image).saved(question)
-            return _recover_saved_question(status, saved, record, lock)
+            return saved
     elif source.row == f"List item {source.item_id.removeprefix('L')}/{source.question_id}":
         listing = _list_question_store(record)
         with status.locked(), listing.locked():
@@ -1267,14 +1285,8 @@ def _claim_recovered_page_question(status: DeliveryStatus, record: QuestionAttem
                 target = list_question_target(source_path, fields["id"], number, fields["title"],
                                               record.recipient_id, keeper=listing.owner, alert_owner=alert_owner)
                 saved = target.saved(question)
-            return _recover_saved_question(status, saved, record, lock)
-    return NoMessageDelivery()
-
-
-def _recover_saved_question(status: DeliveryStatus, saved: SavedQuestionDelivery,
-                            record: QuestionAttempt, lock: IO[str]) -> PageQuestionSend:
-    path = status.path(saved.page(), saved.source.row)
-    return claim_question(status, ready_question(path, record, saved), lock=lock)
+            return saved
+    return None
 
 
 def stored_intent(intent: DeliveryIntent) -> StoredDeliveryIntent:
@@ -3735,13 +3747,18 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
             _question_error(row, error)
             return defer_studio_review(status, delivery, intent, [DeliveryFailure(recipients[0], str(error))], 1)
         if studio and failures:
-            with status.locked():
-                slots = status.slots(page, row)
-                if intent in slots.intents():
-                    status.record_studio_failure_locked(delivery, failures, 1, message=studio_question_message(delivery, status))
-                    status.finish_intent_locked(delivery, slots, intent)
-            status.send_pending_alerts(status.closeout_path(page, row))
-            return FailedDelivery(intent.attempt, page.review_list, row, failures[-1].error)
+            reason = _alert_question_failure(status, replace(delivery, message=outbound.text), failures, studio=True)
+            refusal = FailedDelivery(intent.attempt, page.review_list, row, failures[-1].error)
+            try:
+                with status.locked():
+                    slots = status.slots(page, row)
+                    if intent in slots.intents() and review_open_question(page, slots, intent) == question:
+                        status.record_result_locked(delivery, refusal, (), question_id=question.question_id)
+                        status.finish_intent_locked(delivery, slots, intent)
+            except (OSError, ValueError) as failure:
+                reason += f" (result write failed: {failure})"
+            _question_error(row, ValueError(reason))
+            return refusal
         ended = next((failure for failure in failures if relay_failed(failure.error)), None)
         if unknown and not failures and error is None:
             with status.locked():
@@ -4130,6 +4147,44 @@ def recover_verdict_cleanups(status: DeliveryStatus, intents: tuple[Path, ...],
     return unready
 
 
+def _recover_delivery(delivery: MessageDelivery, status: DeliveryStatus, intent: DeliveryIntent) -> None:
+    """Keep ordinary notice recovery. Fail an unsent Ask without a transport call."""
+    page, row = delivery.page, delivery.row
+    with status.locked():
+        slots = status.slots(page, row)
+        if intent not in slots.intents():
+            return
+        question = review_open_question(page, slots, intent)
+        if isinstance(question, OpenQuestion):
+            if not status.start_review_dispatch_locked(delivery, slots, intent, question=True):
+                return
+    if isinstance(question, NoQuestion):
+        deliver(delivery, status)
+        return
+    failures = [DeliveryFailure(recipient, UNSENT_QUESTION) for recipient in dict.fromkeys(delivery.recipients)]
+    if not failures:
+        failures.append(DeliveryFailure(MissingRecipient(), UNSENT_QUESTION))
+    reason = UNSENT_QUESTION
+    try:
+        if studio_review_delivery(page):
+            reason = _alert_question_failure(status, delivery, failures, studio=True)
+        else:
+            recipients: tuple[AlertTarget, ...] = delivery.alert_recipients
+            if isinstance(page, (ReviewMessagePage, UserQuestionPage)):
+                recipients = review_alert_showrunners(staff.StaffId(page.saved["owner"]))
+            _ = alert_delivery_failures(failures, 1, source=page.review_list, row=row, message=delivery.message,
+                                        recipients=recipients, attempt=intent.attempt, errors=(Exception,))
+        with status.locked():
+            slots = status.slots(page, row)
+            if intent in slots.intents() and review_open_question(page, slots, intent) == question:
+                failure = FailedDelivery(intent.attempt, page.review_list, row, UNSENT_QUESTION)
+                status.record_result_locked(delivery, failure, (), question_id=question.question_id)
+                status.finish_intent_locked(delivery, slots, intent)
+    except (OSError, ValueError) as error:
+        reason += f" ({error})"
+    _question_error(row, ValueError(reason))
+
+
 def recover_pending(status: DeliveryStatus, *,
                     only: change_review.PendingVerdictCleanup | change_review.NoVerdictCleanup = change_review.NO_VERDICT_CLEANUP,
                     stopping: Callable[[], bool] = lambda: False) -> None:
@@ -4243,8 +4298,8 @@ def recover_pending(status: DeliveryStatus, *,
                                                  f"User feedback: {verdict}")
                     alerts = recipients if validation_question else owner.showrunner_recipients
                     show_delivery_result = intent.kind == "verdict" and test_delivery_recipient(routing.record, recipients)
-                    deliver(MessageDelivery(page, row["#"], recipients, message, intent.attempt, alerts,
-                                            show_delivery_result=show_delivery_result), status)
+                    _recover_delivery(MessageDelivery(page, row["#"], recipients, message, intent.attempt, alerts,
+                                            show_delivery_result=show_delivery_result), status, intent)
             except (OSError, ValueError, KeyError, TypeError, StopIteration, RecursionError) as error:
                 print(f"review-links recovery {path.name}: {error}", file=sys.stderr)
             finally:
@@ -4318,8 +4373,8 @@ def recover_review_messages(status: DeliveryStatus, *, stopping: Callable[[], bo
             for intent in slots.intents():
                 if stopping():
                     return
-                deliver(MessageDelivery(page,row,intent.recipients,saved['message'],intent.attempt,
-                                        (staff.StaffId(saved['owner']),)),status)
+                _recover_delivery(MessageDelivery(page,row,intent.recipients,saved['message'],intent.attempt,
+                                        (staff.StaffId(saved['owner']),)), status, intent)
         except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
             print(f'review-links recovery {path.name}: {error}',file=sys.stderr)
         finally:
@@ -4380,7 +4435,7 @@ def recover_question_answers(status: DeliveryStatus, *, stopping: Callable[[], b
                 delivery = MessageDelivery(page, row, intent.recipients, saved["message"], intent.attempt,
                                            (staff.StaffId(saved["owner"]),))
                 try:
-                    deliver(delivery, status)
+                    _recover_delivery(delivery, status, intent)
                 except (OSError, ValueError) as error:
                     if not studio_review_delivery(page):
                         raise
