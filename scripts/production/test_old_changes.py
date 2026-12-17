@@ -150,10 +150,11 @@ class LinkRowsTest(unittest.TestCase):
 
 
 class OnMainCellTest(unittest.TestCase):
-    def test_a_whole_item_row_shows_a_dash_and_reads_no_merge(self) -> None:
+    def test_a_whole_item_row_shows_on_main_and_reads_no_merge(self) -> None:
+        # nate, Dec 17: the work of an item closed before Dec 16 is on main, so its row says on main.
         main = change_review.MainReader()
         with mock.patch.object(change_review.MainReader, "on_main", side_effect=AssertionError("read main")):
-            self.assertEqual(list_page.on_main_cell(old_changes.WHOLE_ITEM, main), list_page.WHOLE_ITEM_ON_MAIN)
+            self.assertEqual(list_page.on_main_cell(old_changes.WHOLE_ITEM, main), list_page.ON_MAIN)
 
 
 if __name__ == "__main__":

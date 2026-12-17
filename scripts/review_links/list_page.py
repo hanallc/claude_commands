@@ -2552,7 +2552,7 @@ SEQUENCE_PICKER = ('<div class="link-add" data-link-add hidden><span class="link
                    + ' aria-label="Find an item by number or words" autocomplete="off" role="combobox" aria-expanded="false"/>'
                    + '<ul class="link-add-matches" data-link-add-matches role="listbox" hidden></ul></span></div>')
 NOT_ON_MAIN = '<span class="link-main not-yet">not yet</span>'
-WHOLE_ITEM_ON_MAIN = '<span class="link-main">—</span>'
+ON_MAIN = '<span class="link-main">on main</span>'
 # List 1126: the wait after the items before an item, in hours. The approved mockup sets these choices; Custom takes any.
 START_DELAYS = ((0, "At once"), (1, "1 hour later"), (24, "1 day later"), (48, "2 days later"), (168, "1 week later"))
 DELAY_UNITS = ((1, "hours"), (24, "days"), (168, "weeks"))
@@ -2782,10 +2782,13 @@ def change_verdict_cell(state: review_items.ReviewState,
 
 
 def on_main_cell(merged: str, main: change_review.MainReader) -> str:
-    """Say if the row's merge is on main. A whole-item row has no merge, so it shows a dash (List 2929)."""
+    """Say if the row's work is on main.
+
+    A whole-item row stands for the work of an item closed before Dec 16, which is on main (nate, List 2929).
+    """
     if merged == old_changes.WHOLE_ITEM:
-        return WHOLE_ITEM_ON_MAIN
-    return '<span class="link-main">on main</span>' if main.on_main(merged) else NOT_ON_MAIN
+        return ON_MAIN
+    return ON_MAIN if main.on_main(merged) else NOT_ON_MAIN
 
 
 def render_item_changes(item: list_records.ListItem, changes: ItemChangesSection, browser: change_page.ReviewBrowser | None,
