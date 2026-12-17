@@ -1222,12 +1222,12 @@ def records(keeper: staff.StaffId, *, include_closed: bool = False,
             sources: list[Path] | None = None,
             on_read_error: Callable[[Path, Exception], None] | None = None,
             only_items: frozenset[str] | AllItems = AllItems.INCLUDED,
-            tolerate_read_errors: bool = False) -> list[ListItem]:
+            tolerate_read_errors: bool = False, zone: ZoneInfo | None = None) -> list[ListItem]:
     """Read the selected List rows. Use the tolerant mode for display."""
     if only_items is not AllItems.INCLUDED and not only_items:
         return []
     store = item_store(keeper)
-    zone = kept_zone()
+    zone = zone if zone is not None else kept_zone()
 
     items: list[ListItem] = []
     for path in issues.source_paths(store.folder(), "L*.md", sources=sources if sources is not None else []):
@@ -1278,6 +1278,8 @@ class ListReviewRow(ScannedListRow):
 def display_list_records(*, include_closed: bool, sources: list[Path] | None = None,
                          aliases: dict[Path, list[staff.StaffId]] | None = None,
                          on_read_error: Callable[[Path, Exception], None] | None = None,
+                         on_folder_read: Callable[[Path], None] | None = None,
+                         zone: ZoneInfo | None = None,
                          only_items: frozenset[str] | AllItems = AllItems.INCLUDED) -> list[ScannedListRow]:
     """Read each available List folder once for display."""
     if only_items is not AllItems.INCLUDED and not only_items:
@@ -1286,14 +1288,16 @@ def display_list_records(*, include_closed: bool, sources: list[Path] | None = N
     def read_rows(keeper: staff.StaffId) -> list[ScannedListRow]:
         return [ScannedListRow(keeper, item) for item in records(
             keeper, include_closed=include_closed, sources=sources, on_read_error=on_read_error,
-            only_items=only_items, tolerate_read_errors=True)]
+            only_items=only_items, tolerate_read_errors=True, zone=zone)]
 
-    return _display_list_folders(read_rows, sources=sources, aliases=aliases, on_read_error=on_read_error)
+    return _display_list_folders(read_rows, sources=sources, aliases=aliases, on_read_error=on_read_error,
+                                 on_folder_read=on_folder_read)
 
 
 def _display_list_folders[T](read: Callable[[staff.StaffId], list[T]], *, sources: list[Path] | None = None,
                              aliases: dict[Path, list[staff.StaffId]] | None = None,
-                             on_read_error: Callable[[Path, Exception], None] | None = None) -> list[T]:
+                             on_read_error: Callable[[Path, Exception], None] | None = None,
+                             on_folder_read: Callable[[Path], None] | None = None) -> list[T]:
     found: list[T] = []
     seen: set[Path] = set()
     root = record_store.state_root()
@@ -1310,6 +1314,8 @@ def _display_list_folders[T](read: Callable[[staff.StaffId], list[T]], *, source
         if isinstance(sources, record_store.RecordReadFailures):
             sources.unavailable.add(root)
         return found
+    if on_folder_read is not None:
+        on_folder_read(root)
     for owner in owners:
         keeper = staff.StaffId(owner.name)
         path = folder(keeper)
@@ -1327,6 +1333,7 @@ def _display_list_folders[T](read: Callable[[staff.StaffId], list[T]], *, source
             if physical in seen:
                 continue
             items = read(keeper)
+            folder_read = on_folder_read is not None and path.is_dir()
         except (OSError, ValueError) as error:
             print(f"List folder {path}: {error}", file=sys.stderr)
             if on_read_error is not None:
@@ -1336,6 +1343,8 @@ def _display_list_folders[T](read: Callable[[staff.StaffId], list[T]], *, source
             continue
         seen.add(physical)
         found.extend(items)
+        if folder_read and on_folder_read is not None:
+            on_folder_read(path)
     return found
 
 
@@ -2078,10 +2087,15 @@ def _read_handoff_index() -> HandoffIndex | None:
     return _decoded_handoff_index(text)
 
 
-def _scanned_handoff_index(*, on_read_error: Callable[[Path, Exception], None]) -> HandoffIndex:
+def _scanned_handoff_index(*, on_read_error: Callable[[Path, Exception], None],
+                           on_read_success: Callable[[Path], None] | None = None,
+                           zone: ZoneInfo | None = None) -> HandoffIndex:
     rows: dict[str, HandoffIndexRow] = {}
     # A source collector makes the folder reader report errors that Path.glob skips.
-    for entry in display_list_records(include_closed=True, sources=[], on_read_error=on_read_error):
+    for entry in display_list_records(include_closed=True, sources=[], on_read_error=on_read_error,
+                                      on_folder_read=on_read_success, zone=zone):
+        if on_read_success is not None:
+            on_read_success(folder(entry.keeper) / f"{entry.item.id}.md")
         if (row := _handoff_row(entry.keeper, entry.item)) is not None:
             rows[_handoff_key(entry.keeper, entry.item.id)] = row
     return {"version": HANDOFF_INDEX_VERSION, "rows": rows}
@@ -2098,34 +2112,44 @@ def _write_handoff_index(index: HandoffIndex) -> None:
     write_bytes_atomic(path, text.encode())
 
 
-def _rebuilt_handoff_index(failures: list[tuple[Path, Exception]]) -> HandoffIndex:
+def _rebuilt_handoff_index(failures: list[tuple[Path, Exception]],
+                           on_read_success: Callable[[Path], None] | None = None, *,
+                           zone: ZoneInfo | None = None) -> HandoffIndex:
     # Stamp before the scan: a write during the scan then shows as a changed stamp at the next read.
     stamps = _list_folder_stamps()
-    index = _scanned_handoff_index(on_read_error=lambda path, error: failures.append((path, error)))
+    index = _scanned_handoff_index(on_read_error=lambda path, error: failures.append((path, error)),
+                                   on_read_success=on_read_success, zone=zone)
     if not failures:
         _write_handoff_index(index)
         _write_handoff_stamps(stamps)
     return index
 
 
-def _current_handoff_index(on_read_error: HandoffReadErrorHandler) -> HandoffIndex:
+def _current_handoff_index(on_read_error: HandoffReadErrorHandler,
+                           on_read_success: Callable[[Path], None] | None = None, *,
+                           zone: ZoneInfo | None = None) -> HandoffIndex:
     index = _read_handoff_index()
     if index is None:
         # The first List save writes the index. A render that made the file would change the watched state
         # folder and expire its own cache.
         return _scanned_handoff_index(
-            on_read_error=lambda path, error: on_read_error(path, error, SavedHandoffMatch.UNKNOWN))
+            on_read_error=lambda path, error: on_read_error(path, error, SavedHandoffMatch.UNKNOWN),
+            on_read_success=on_read_success, zone=zone)
     if _read_handoff_stamps() == _list_folder_stamps():
         return index
     failures: list[tuple[Path, Exception]] = []
+    successes: list[Path] = []
     with exclusive(_handoff_index_lock()):
         saved = _read_handoff_index()
         if saved is not None and _read_handoff_stamps() == _list_folder_stamps():
             return saved
-        index = _rebuilt_handoff_index(failures)
-    # A callback can file a List bug that needs the same lock.
+        index = _rebuilt_handoff_index(failures, None if on_read_success is None else successes.append, zone=zone)
+    # Send alerts after releasing the index lock.
     if failures:
         _report_handoff_failures(failures, saved, on_read_error)
+    if on_read_success is not None:
+        for path in successes:
+            on_read_success(path)
     return index
 
 
@@ -2194,26 +2218,51 @@ class ReviewHandoffIndex:
     def projection_limit(self) -> int:
         return _projection_cache_limit()
 
-    @cached_property
-    def _current(self) -> tuple[HandoffIndex, tuple[tuple[Path, Exception, SavedHandoffMatch], ...]]:
-        failures: list[tuple[Path, Exception, SavedHandoffMatch]] = []
-        index = _current_handoff_index(lambda path, error, match: failures.append((path, error, match)))
-        return index, tuple(failures)
+    def __init__(self, zone: ZoneInfo | None = None) -> None:
+        self.zone: ZoneInfo | None = zone
+        self._current: tuple[HandoffIndex, list[tuple[Path, Exception, SavedHandoffMatch]], list[Path]] | None = None
 
-    def read(self, on_read_error: HandoffReadErrorHandler) -> HandoffIndex:
-        index, failures = self._current
+    def _scan(self, recover: bool) -> tuple[HandoffIndex, list[tuple[Path, Exception, SavedHandoffMatch]], list[Path]]:
+        failures: list[tuple[Path, Exception, SavedHandoffMatch]] = []
+        successes: list[Path] = []
+        index = _current_handoff_index(lambda path, error, match: failures.append((path, error, match)),
+                                       successes.append if recover else None, zone=self.zone)
+        return index, failures, successes
+
+    def read(self, on_read_error: HandoffReadErrorHandler,
+             on_read_success: Callable[[Path], None] | None = None) -> HandoffIndex:
+        if self._current is None:
+            self._current = self._scan(on_read_success is not None)
+        index, failures, successes = self._current
         for path, error, match in failures:
             on_read_error(path, error, match)
+        if on_read_success is not None:
+            for path in successes:
+                on_read_success(path)
         return index
 
 
 def review_handoff_list_records(keys: Collection[str], exchange_keys: Collection[str], zone: ZoneInfo, *,
                                 sources: list[Path] | None,
                                 on_read_error: HandoffReadErrorHandler,
+                                on_read_success: Callable[[Path], None] | None = None,
                                 index: ReviewHandoffIndex) -> list[ReviewHandoffRow]:
-    return _handoff_list_records(keys, lambda keeper, identity: read_review_handoff(
+    scanned: list[Path] = []
+    failed: set[Path] = set()
+
+    def report_error(path: Path, error: Exception, match: SavedHandoffMatch) -> None:
+        failed.add(path)
+        on_read_error(path, error, match)
+
+    rows = _handoff_list_records(keys, lambda keeper, identity: read_review_handoff(
         keeper, identity, zone, exchange_keys=exchange_keys, sources=sources, projection_limit=index.projection_limit),
-        sources=sources, on_read_error=on_read_error, read_index=index.read)
+        sources=sources, on_read_error=report_error,
+        read_index=lambda report: index.read(report, None if on_read_success is None else scanned.append))
+    if on_read_success is not None:
+        for path in scanned:
+            if path not in failed:
+                on_read_success(path)
+    return rows
 
 
 def _handoff_list_records[T: ScannedListRow](keys: Collection[str], read_row: Callable[[staff.StaffId, str], T], *,

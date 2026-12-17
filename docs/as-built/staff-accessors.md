@@ -34,6 +34,8 @@ Alert settings name duties. An unknown name causes a refusal that names the key 
 Alerts with a console fallback go to the staff row in `console.conf` under `owner.default` when the duty has no holder.
 The fallback message names the missing duty and gives the `agents duty move` command.
 The Accounts fault alert requires a current duty holder.
+If no one holds the save-faults duty, Review sends the Save failed alert to the console owner.
+Review retries if neither recipient can receive the alert.
 
 | Duty | Setting or use |
 | --- | --- |
@@ -46,6 +48,7 @@ The Accounts fault alert requires a current duty holder.
 | `unrouted-alerts` | `review_links.conf` `unrouted_alert_recipient` |
 | `change-record-alerts` | `change_review.conf` `change_record_alert_recipient` |
 | `account-faults` | Accounts fault alert 75 |
+| `save-faults` | Review and Studio save and load alert 79 |
 | `unit-anomalies` | `production.conf` `unit_anomalies_to` |
 | `showrunner-faults` | `showrunners.conf` `faults_to` |
 | `settings-key-notices` | `settings.conf` `local_key_notice_to` |
@@ -558,7 +561,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/repair_list_1669.py` | read | `snapshot` supplies the staff rows for proposal lookup and List filing. |
 | `scripts/review_links/review_items.py` | read | snapshot, by_id and parent_of resolve the Review owner and source unit |
 | `scripts/review_links/review_actions.py` | read | snapshot names the owner showrunner in a proposal or efficiency Approve outcome |
-| `scripts/review_links/review_save_bug.py` | read | snapshot and supplied_snapshot give the Review save Bug filer one staff record |
+| `scripts/review_links/review_save_bug.py` | read | `duty_alert.recipient` routes alert 79. `staff.snapshot` supplies the recipient name at send time. |
 | `scripts/review_links/review_page.py` | read | snapshot resolves the Review owner and source unit for the table and actions |
 | `scripts/review_links/review_submissions.py` | read | snapshot and by_id find the active recipient and locate the saved record for retries and replies. |
 | `scripts/review_links/new_item.py` | read | snapshot, active, by_current_session and caller_identity resolve the /new_item assignee and this session, name the active producers, and guess a name that is not known |
