@@ -1111,6 +1111,10 @@ class RecipientNotReached(Result):
     """The send attempt transmitted no message bytes to the recipient."""
 
 
+class RelayNotStarted(RecipientNotReached, RelayTransportFailure):
+    """The transport failed before the first byte reached the receiver."""
+
+
 class ConfirmedSocketMiss(RecipientNotReached):
     """No message bytes reached the selected socket."""
 
@@ -5604,7 +5608,9 @@ def _transient_socket_error(reason: str) -> bool:
 
 
 def _relay_transport_failure(forward: RelayForward, reason: str) -> Result:
-    if isinstance(forward, (RelayRequestNotForwarded, RelayPrefixOnly)):
+    if isinstance(forward, RelayRequestNotForwarded):
+        return RelayNotStarted("failed", reason)
+    if isinstance(forward, RelayPrefixOnly):
         return RelayTransportFailure("failed", reason)
     return _unaccepted_relay(forward, reason)
 
@@ -6457,7 +6463,7 @@ def relay(message: Message, timeout: float) -> Result:
         return ConfirmedSocketMiss("queued", observed.reason)
     if isinstance(observed, unit_lookup.SocketUnavailable):
         if _transient_socket_error(observed.reason.removeprefix("cannot check the messaging socket: ")):
-            return RelayTransportFailure("failed", observed.reason)
+            return RelayNotStarted("failed", observed.reason)
         return RecipientNotReached("failed", observed.reason)
     if isinstance(observed, Result):
         return observed
@@ -6659,7 +6665,7 @@ def deliver_codex(
     never_submitted = isinstance(acceptance, StaffTransportAcceptance) and not acceptance.started
     if isinstance(queued, codex_daemon.QueueTimedOut):
         if never_submitted:
-            return RelayTransportFailure("failed", f"timed out before queue submission after {queued.seconds:g} s")
+            return RelayNotStarted("failed", f"timed out before queue submission after {queued.seconds:g} s")
         if message.once_per_key:
             return UncertainRelayDelivery("failed", f"timed out after {queued.seconds:g} s")
         if isinstance(acceptance, MovePromptAcceptance):

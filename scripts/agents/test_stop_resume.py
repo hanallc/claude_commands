@@ -6183,7 +6183,16 @@ class StopResumeTests(unittest.TestCase):
         _ = write_config_fixture(self.root / "configuration/send.conf")
         self.live.return_value = sessions.LiveSessionProcess(123)
         self.process.side_effect = self.alive_until_kill
-        with patch.object(review_hold, "_run_timer", return_value=True):
+        release = send.release_director_batch
+        results: list[send.Result] = []
+
+        def record_release(session: str, *, force: bool, stopped: bool) -> send.Result:
+            result = release(session, force=force, stopped=stopped)
+            results.append(result)
+            return result
+
+        with (patch.object(send, "release_director_batch", side_effect=record_release),
+              patch.object(review_hold, "_run_timer", return_value=True)):
             _ = review_hold.keep_producer_message(key, review_hold.ReviewMessage("fixture", 1, "Saved report."),
                                                   urgent=False, wait=review_hold.BatchWait.DIRECTOR)
             for lock_path in (key.state_path.with_suffix(".lock"), state / ".lock"):
@@ -6196,7 +6205,11 @@ class StopResumeTests(unittest.TestCase):
                     self.assertEqual(stop_resume.stop(identity, deadline=began + 0.5),
                                      stop_resume.Stopped(identity, 123))
                     self.assertLess(time.monotonic() - began, 1)
-                    self.assertIn(lock_path.name, errors.getvalue())
+                    self.assertEqual(errors.getvalue(), "")
+                    result = results.pop()
+                    self.assertIsInstance(result, send.DirectorBatchLockBusy)
+                    self.assertEqual(result.outcome, "kept")
+                    self.assertIn(lock_path.name, result.detail)
                     self.kill.assert_any_call(123, signal.SIGTERM)
                 self.assertTrue(review_hold.has_producer_batch(key))
                 self.assertIn("Saved report.", key.state_path.read_text())
