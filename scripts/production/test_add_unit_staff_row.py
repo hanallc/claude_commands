@@ -11,7 +11,7 @@ from typing import override
 from unittest.mock import patch
 
 from scripts.agents import pane_record
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.production import staff
 from scripts.production.staff_test_support import isolated_staff_file, unit_membership, fixture_runtime_id
 from scripts.production.add_unit_test_support import AddUnitTestCase, configure_test_zone, fixture_claude_pane_launch
@@ -99,11 +99,11 @@ class AddUnitStaffRowTests(AddUnitTestCase):
                                                                 f"{bare}=claude:sonnet:medium"))
             return apply(edit, current)
 
-        native_process = herdr.native_process
+        native_process = pane_reader.native_process
         native_arguments = pane_record.process_arguments
 
-        def fixture_process(pid: int, kind: str, reported: str | herdr.PaneNotRead = herdr.PANE_NOT_READ
-                            ) -> herdr.NativeAgentProcess:
+        def fixture_process(pid: int, kind: str, reported: str | pane_reader.PaneNotRead = pane_reader.PANE_NOT_READ
+                            ) -> pane_reader.NativeAgentProcess:
             observed = native_process(pid, kind, reported)
             if kind == "claude" and str(pid) == self.env.get("FAKE_CLAUDE_PID"):
                 return replace(observed, environment={**observed.environment, **self.pane_environment()})
@@ -119,7 +119,7 @@ class AddUnitStaffRowTests(AddUnitTestCase):
             (self.state / f"herdr-live-{herdr.SHARED_SESSION}").unlink(missing_ok=True)
 
         reset_pane()
-        with (patch.object(herdr, "native_process", side_effect=fixture_process),
+        with (patch.object(pane_reader, "native_process", side_effect=fixture_process),
               patch.object(pane_record, "process_arguments", side_effect=fixture_arguments)):
             with self.subTest(launch="first namesake"):
                 with (patch.object(self, "production_name", parent), patch.object(self, "checkout", first_checkout)):

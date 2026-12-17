@@ -15,7 +15,7 @@ from unittest.mock import ANY, Mock, call, patch
 
 from scripts.accounts.test_role_map import set_fixture_test_route
 from scripts.agents import member_account, pane_record, restart, shutdown, shutdown_record, stop_resume
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.lib import build_folders, conf, copy_record, models_registry, scratch, session_folder
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
@@ -79,7 +79,7 @@ class CloneCommandTests(StaffTestCase):
         _ = self.enterContext(patch.object(sessions, "transcript_locations", return_value=[]))
         _ = self.enterContext(patch.object(self.client, "tab_sessions",
                               return_value=[herdr.TabSession(PANE, "alpha", "workspace", SOURCE)]))
-        self.place = cast(Mock, self.enterContext(patch.object(herdr, "herdr_place_of", return_value=herdr.HerdrPlace("fixture", PANE))))
+        self.place = cast(Mock, self.enterContext(patch.object(pane_reader, "herdr_place_of", return_value=herdr.HerdrPlace("fixture", PANE))))
         self.processes = cast(Mock, self.enterContext(patch.object(sessions, "session_processes", return_value=sessions.SessionProcesses(()))))
         self.conversation = cast(Mock, self.enterContext(patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation())))
         self.visible = cast(Mock, self.enterContext(patch.object(self.client, "run")))
@@ -105,8 +105,8 @@ class CloneCommandTests(StaffTestCase):
         key = "CLAUDE_CONFIG_DIR" if kind == "claude" else "CODEX_HOME"
         account = {"HOME": str(home.parent)} if implicit_account else {key: str(home)}
         clone_account = {key: str(clone_home or home)} if clone_home or clone_uses_explicit_account else account
-        origin = herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), started, {**account, "STAFF_ID": SOURCE})
-        fork = herdr.NativeAgentProcess(herdr.PaneSessionReport(fork_identity), "fork-start", clone_account)
+        origin = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), started, {**account, "STAFF_ID": SOURCE})
+        fork = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(fork_identity), "fork-start", clone_account)
 
         def foreground_launch(pane: str, _kind: str) -> herdr.ForegroundLaunch:
             if pane == PANE:
@@ -335,10 +335,10 @@ class CloneCommandTests(StaffTestCase):
         cast(Mock, self.native).return_value = destination
         cast(Mock, self.client.tab_sessions).return_value = [herdr.TabSession(PANE, source_name, "workspace", origin)]
 
-        def native_process(pid: int, kind: Literal["claude", "codex"]) -> herdr.NativeAgentProcess:
+        def native_process(pid: int, kind: Literal["claude", "codex"]) -> pane_reader.NativeAgentProcess:
             foreground = self.client.foreground_launch(FORK_PANE, kind)
             self.assertEqual(pid, foreground.pid)
-            return herdr.NativeAgentProcess(foreground.process.identity, foreground.process.started,
+            return pane_reader.NativeAgentProcess(foreground.process.identity, foreground.process.started,
                 {**foreground.process.environment, "HERDR_PANE_ID": FORK_PANE, "HERDR_SESSION": self.client.session})
 
         def arguments(pid: int) -> list[str]:
@@ -347,7 +347,7 @@ class CloneCommandTests(StaffTestCase):
             return foreground.arguments
 
         with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_TIER_ONLY": "1"}),
-              patch.object(herdr, "native_process", side_effect=native_process),
+              patch.object(pane_reader, "native_process", side_effect=native_process),
               patch.object(pane_record, "process_arguments", side_effect=arguments)):
             self.assertEqual(shutdown.main(["clone", source_name, clone_name]), 0)
             record = staff.initial_snapshot()
@@ -406,12 +406,12 @@ class CloneCommandTests(StaffTestCase):
         folder = clone.worktree.path
         pane = "w1:p3"
         identity = "019b3a40-4250-7000-8000-000000000207"
-        process = herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "resume-start", {
+        process = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), "resume-start", {
             "CODEX_HOME": str(home), "HERDR_SESSION": self.client.session, "HERDR_PANE_ID": pane})
 
-        def pane_row(selected: str) -> herdr.PaneIdentity | herdr.NoPane:
+        def pane_row(selected: str) -> pane_reader.PaneIdentity | pane_reader.NoPane:
             if selected != pane:
-                return herdr.NoPane(selected)
+                return pane_reader.NoPane(selected)
             return {"pane_id": pane, "terminal_id": "fixture-terminal", "workspace_id": "w1", "session_id": identity}
 
         def foreground_launch(_pane: str, _kind: str) -> herdr.ForegroundLaunch:
@@ -426,7 +426,7 @@ class CloneCommandTests(StaffTestCase):
               patch.object(self.client, "run_in_pane"),
               patch.object(herdr, "start_agent", return_value=herdr.PromptSubmissionNotRequired()) as started,
               patch.object(self.client, "foreground_launch", side_effect=foreground_launch),
-              patch.object(herdr, "native_process", return_value=process)):
+              patch.object(pane_reader, "native_process", return_value=process)):
             self.assertEqual(shutdown.main(["resume", clone.name]), 0, errors.getvalue())
         stop.assert_called_once_with(clone.current_session, "claude")
         started.assert_called_once()
@@ -698,7 +698,7 @@ class CloneCommandTests(StaffTestCase):
 
     def test_clone_refuses_unproved_source_placement(self) -> None:
         self.source("claude", self.clone_scratch / ".claude4", ["claude"], footer="Opus 4.8 high")
-        cast(Mock, self.place).return_value = herdr.UnprovedHerdrPlacement("cannot prove the source placement")
+        cast(Mock, self.place).return_value = pane_reader.UnprovedHerdrPlacement("cannot prove the source placement")
         self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 2)
         cast(Mock, self.client_factory).assert_not_called()
         cast(Mock, self.launch).assert_not_called()

@@ -28,6 +28,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import IO, TYPE_CHECKING, cast, final, override
 from unittest import mock
+from scripts.mac_test import command_capture
 from scripts.copies import remote_copy_records
 from scripts.build_queue import execution_identity
 from scripts.build_targets import build_targets
@@ -322,7 +323,7 @@ class RunnerCompletionTests(unittest.TestCase):
                     _ = launch.enter_context(controller.own_captures())
                 try:
                     with (mock.patch.object(subprocess, "Popen", return_value=child),
-                          mock.patch.object(offload, registration, side_effect=KeyboardInterrupt) as register,
+                          mock.patch.object(command_capture, registration, side_effect=KeyboardInterrupt) as register,
                           mock.patch.object(process_group, "send_process_group",
                                             wraps=process_group.send_process_group) as kill_group):
                         with self.assertRaises(KeyboardInterrupt):
@@ -333,7 +334,7 @@ class RunnerCompletionTests(unittest.TestCase):
                             kill_group.assert_called_once_with(child.pid, signal.SIGKILL)
                         else:
                             kill_group.assert_not_called()
-                        self.assertIs(controller.active, offload.IDLE_PROCESS)
+                        self.assertIs(controller.active, command_capture.IDLE_PROCESS)
                 finally:
                     child.kill()
 
@@ -627,8 +628,8 @@ class RunnerCompletionTests(unittest.TestCase):
             wait = mock.Mock(side_effect=reap)
             process = mock.Mock(stdout=stdout, stderr=stderr, communicate=communicate, wait=wait)
             with mock.patch.object(subprocess, "Popen", return_value=process):
-                result = controller.capture(arguments, offload.CommandTimeLimit(1))
-            self.assertIsInstance(result, offload.CommandTimedOut)
+                result = controller.capture(arguments, command_capture.CommandTimeLimit(1))
+            self.assertIsInstance(result, command_capture.CommandTimedOut)
             communicate.assert_called_once_with(timeout=1)
             wait.assert_called_once_with()
             self.assertFalse(controller.attempt_evidence.traffic.transfers[0]["complete"])
@@ -676,7 +677,7 @@ subprocess.run([sys.executable, "-I", "-S", "-c", sys.argv[2], str(fd)], pass_fd
                 return process
 
             with mock.patch.object(subprocess, "Popen", side_effect=start):
-                result = offload.release_claim(controller, deadline=offload.CommandTimeLimit(1))
+                result = offload.release_claim(controller, deadline=command_capture.CommandTimeLimit(1))
 
             self.assertIsInstance(result, offload.ClaimReleaseUnconfirmed)
             self.assertEqual(controller.claim_identity, identity)
@@ -933,7 +934,7 @@ class OffloadSettingsTests(unittest.TestCase):
         controller = offload.ProcessController()
 
         def capture(arguments: Sequence[str],
-                    deadline: offload.CommandDeadline = offload.NO_COMMAND_TIME_LIMIT) -> offload.CapturedCommandResult:
+                    deadline: command_capture.CommandDeadline = command_capture.NO_COMMAND_TIME_LIMIT) -> command_capture.CapturedCommandResult:
             del deadline
             name = "nextest" if arguments[:2] == ["cargo", "nextest"] else "mend" if arguments[0] == "cargo" else arguments[0]
             return offload.CommandOutput(0, versions[name], "")
@@ -996,12 +997,12 @@ class OffloadSettingsTests(unittest.TestCase):
         _ = write_config_fixture(self.settings, "host=other-mac\nconnect_timeout_s=2\nprobe_timeout_s=3\n", template="mac_test")
         config = eligibility.read_config(self.settings)
         controller = offload.ProcessController()
-        calls: list[tuple[list[str], offload.CommandDeadline]] = []
+        calls: list[tuple[list[str], command_capture.CommandDeadline]] = []
 
         def capture(
             arguments: list[str],
-            deadline: offload.CommandDeadline = offload.NO_COMMAND_TIME_LIMIT,
-        ) -> offload.CapturedCommandResult:
+            deadline: command_capture.CommandDeadline = command_capture.NO_COMMAND_TIME_LIMIT,
+        ) -> command_capture.CapturedCommandResult:
             calls.append((arguments, deadline))
             return offload.CommandOutput(0, "", "")
 
@@ -1015,16 +1016,16 @@ class OffloadSettingsTests(unittest.TestCase):
         ])
         self.assertEqual(arguments[-1], "true")
         self.assertNotRegex(arguments[-1], r"\b(?:mkdir|touch|tee|rm|mv|cp)\b|[>]")
-        self.assertEqual(deadline, offload.CommandTimeLimit(3.0))
+        self.assertEqual(deadline, command_capture.CommandTimeLimit(3.0))
         self.assertFalse((self.root / "state").exists())
 
     def test_failed_reachability_command_reports_unreachable(self) -> None:
         config = eligibility.read_config(self.settings)
-        failures: tuple[offload.CapturedCommandResult, ...] = (
+        failures: tuple[command_capture.CapturedCommandResult, ...] = (
             offload.CommandOutput(255, "", "connection refused"),
             offload.CommandOutput(1, "", "remote command failed"),
-            offload.COMMAND_TIMED_OUT,
-            offload.COMMAND_COULD_NOT_START,
+            command_capture.COMMAND_TIMED_OUT,
+            command_capture.COMMAND_COULD_NOT_START,
         )
         for failure in failures:
             with self.subTest(result=type(failure).__name__):
@@ -1140,7 +1141,7 @@ class OffloadSettingsTests(unittest.TestCase):
         _ = assignment_file.write_text(wire.encode_reply(assigned))
         _ = self.enterContext(fixture.serving())
         destination = self.root / "result"
-        responses = [offload.COMMAND_COULD_NOT_START, offload.CommandOutput(0, "", "")]
+        responses = [command_capture.COMMAND_COULD_NOT_START, offload.CommandOutput(0, "", "")]
         history_key = "https://fixture.invalid/hana"
         mirror = claim_state.ResolvedMacMirror(history_key, "hana", "hana.json", "hana", str(self.root))
         saved = mirror.claim_repository(history_key=claim_state.KnownMacHistoryKey(history_key))
@@ -1190,11 +1191,11 @@ print("build_folder_cleared", flush=True)
         self.assertRegex(errors.getvalue(), r"^mac_test: could not reach the Mac: .*could not start.*2\.5.*\n$")
         start_process.assert_called_once()
         self.assertEqual(capture.call_count, 2)
-        arguments, deadline = cast(tuple[list[str], offload.CommandDeadline], capture.call_args_list[0].args)
+        arguments, deadline = cast(tuple[list[str], command_capture.CommandDeadline], capture.call_args_list[0].args)
         directory_check, = (line for line in arguments[-1].splitlines() if line.startswith("test -d "))
         self.assertEqual(shlex.split(directory_check), ["test", "-d", str(checkout), "||", "exit", "1"])
         self.assertNotIn(str(checkout), arguments[-1])
-        self.assertEqual(deadline, offload.CommandTimeLimit(2.5))
+        self.assertEqual(deadline, command_capture.CommandTimeLimit(2.5))
         self.assertEqual(destination.read_text().splitlines()[:2], ["mac=declined", "reason=unreachable"])
         self.assertTrue((self.root / "state" / "unreachable_until").exists())
 
@@ -3414,8 +3415,8 @@ exec(compile(program, "<fixture fence>", "exec"))
         capture = offload.ProcessController.capture_copy
 
         def interrupt_copy(controller: offload.ProcessController, arguments: Sequence[str],
-                           deadline: offload.CommandDeadline = offload.NO_COMMAND_TIME_LIMIT
-                           ) -> offload.CapturedCommandResult:
+                           deadline: command_capture.CommandDeadline = command_capture.NO_COMMAND_TIME_LIMIT
+                           ) -> command_capture.CapturedCommandResult:
             if arguments[0] == "rsync":
                 self.assertEqual(holder.read_text(), "held")
                 self.assertTrue(self.claim_file.exists())
@@ -3489,7 +3490,7 @@ select.select([], [], [], 2)
         capture = controller.capture
 
         def capture_transfer(arguments: Sequence[str],
-                             deadline: offload.CommandDeadline) -> offload.CapturedCommandResult:
+                             deadline: command_capture.CommandDeadline) -> command_capture.CapturedCommandResult:
             if arguments[0] == "git":
                 if "ls-files" in arguments:
                     return offload.CommandOutput(0, "scripts/mac_test/linux_runner.py\0", "")
@@ -4296,7 +4297,7 @@ select.select([], [], [], 2)
         commands: list[list[str]] = []
 
         def capture(arguments: Sequence[str],
-                    deadline: offload.CommandDeadline = offload.NO_COMMAND_TIME_LIMIT) -> offload.CapturedCommandResult:
+                    deadline: command_capture.CommandDeadline = command_capture.NO_COMMAND_TIME_LIMIT) -> command_capture.CapturedCommandResult:
             del deadline
             argv = list(arguments)
             commands.append(argv)
@@ -4329,7 +4330,7 @@ select.select([], [], [], 2)
         _ = ssh.write_text("#!/bin/bash\n/bin/sh -c \"${!#}\"\nexit 0\n")
         ssh.chmod(0o755)
 
-        def capture(arguments: Sequence[str], _deadline: offload.CommandDeadline) -> offload.CommandOutput:
+        def capture(arguments: Sequence[str], _deadline: command_capture.CommandDeadline) -> offload.CommandOutput:
             if arguments[0] == "ssh":
                 result = subprocess.run([str(ssh), *arguments[1:]], env={**os.environ, "HOME": str(home)},
                                         capture_output=True, text=True, check=False, timeout=5)

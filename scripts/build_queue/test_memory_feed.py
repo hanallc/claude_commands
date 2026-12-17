@@ -73,7 +73,8 @@ from scripts.build_queue.admission_test_support import (
 from scripts.build_queue.queue_fixture import ci_step, fixture_reservation, write_process, write_scope
 from scripts.build_queue.scope_activity import (RunningServiceJob, IdleService, LiveBuildRun, NoLiveBuildRun, NotServiceSlice,
                                                 ScopeProcess, ScopeProcesses)
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader
+from scripts.herdr.place import HerdrPlace
 from scripts.lint import test_memory_admit as memory_tests
 from scripts.lint.memory_test_support import write_pressure_reading
 from scripts.mac_test import mac_cpu
@@ -652,7 +653,7 @@ class MemoryFeedTests(unittest.TestCase):
         foreground_reads: list[str] = []
         pane_reads: list[str] = []
 
-        def result(client: herdr.Herdr, *arguments: str) -> dict[str, object]:
+        def result(client: pane_reader.HerdrReader, *arguments: str) -> dict[str, object]:
             if arguments == ("pane", "list"):
                 pane_reads.append(client.session)
                 if client.session == "unrelated":
@@ -677,7 +678,7 @@ class MemoryFeedTests(unittest.TestCase):
         environment = {**outside_queue_fixture_groups(self.root), "XDG_CONFIG_HOME": str(config)}
         with (mock.patch.dict(os.environ, environment),
               mock.patch.object(sessions, "process_start", side_effect=str),
-              mock.patch.object(herdr.Herdr, "result", new=result),
+              mock.patch.object(pane_reader.HerdrReader, "result", new=result),
               mock.patch.object(Path, "read_text", new=count_host_reads)):
             rows = memory_feed.outside_queue_processes(inputs, owners, for_table=True)
             self.assertEqual({row["pid"]: row["owner"] for row in rows},
@@ -750,8 +751,8 @@ class MemoryFeedTests(unittest.TestCase):
             {"pid": 8101, "argv": ["/bin/codex", "resume", worker.current_session]}]}}
         with (mock.patch.dict(os.environ, outside_queue_fixture_groups(self.root)),
               mock.patch.object(sessions, "process_start", return_value="8101"),
-              mock.patch.object(herdr, "process_placement", return_value=herdr.HerdrPlace("agents", "w1:p1")),
-              mock.patch.object(herdr.Herdr, "result", return_value=evidence),
+              mock.patch.object(pane_reader, "process_placement", return_value=HerdrPlace("agents", "w1:p1")),
+              mock.patch.object(pane_reader.HerdrReader, "result", return_value=evidence),
               mock.patch.object(staff, "snapshot", return_value=members),
               mock.patch.object(memory_feed, "host_name", return_value="natedev"),
               mock.patch.object(admission_client, "view", return_value=reading),
@@ -774,8 +775,8 @@ class MemoryFeedTests(unittest.TestCase):
         members = write_outside_queue_fixture(self.root)
         inputs = captured_reading().explanation.decided_from
         with (mock.patch.dict(os.environ, outside_queue_fixture_groups(self.root)),
-              mock.patch.object(herdr, "process_environment", side_effect=PermissionError) as read,
-              mock.patch.object(herdr, "herdr_places", wraps=herdr.herdr_places) as places):
+              mock.patch.object(pane_reader, "process_environment", side_effect=PermissionError) as read,
+              mock.patch.object(pane_reader, "herdr_places", wraps=pane_reader.herdr_places) as places):
             scan = memory_feed.OutsideQueueScan(inputs, memory_feed.outside_process_table(),
                 memory_feed.FeedStaff(members), self.root / "cgroup/user/builds.slice", for_table=True)
             scan.herdr_pids.add(8101)
@@ -5806,6 +5807,8 @@ const refresh = createPageRefresh(tick);
             "scripts.build_queue.admission_service",
             "scripts.build_targets.mac_linux",
             "scripts.copies.copies",
+            "scripts.herdr.herdr",
+            "scripts.mac_test.offload",
             "scripts.production.the_list",
             "scripts.review_links.console",
         }
@@ -5819,6 +5822,9 @@ const refresh = createPageRefresh(tick);
             _ = target.write_text("fixture\n")
         cases = (
             ("scripts/build_queue/memory_feed.py", True),
+            ("scripts/herdr/pane_reader.py", True),
+            ("scripts/mac_test/command_capture.py", True),
+            ("scripts/mac_test/offload.py", True),
             ("scripts/buildlog/charts.py", True),
             ("scripts/buildlog/holds.py", True),
             ("scripts/production/hold_words.py", True),

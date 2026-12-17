@@ -24,7 +24,7 @@ from scripts.accounts import accounts, moves, role_map
 from scripts.agents import clone_session, member_launch, pane_record, producer_creation, producer_lifecycle, remote, stop_resume
 from scripts.astra import astra_work
 from scripts.direct import claude_worker
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.hooks import codex_hooks
 from scripts.lib import agent_program, models_registry, nix_env, relaunch, session_folder
@@ -1303,7 +1303,7 @@ gpt-test=medium,high
 
     def test_clone_fork_hands_the_builders_arguments_and_source_home_to_herdr(self) -> None:
         environment = {"CODEX_HOME": str(self.root / ".codex2")}
-        process = herdr.NativeAgentProcess(herdr.PaneSessionReport(self.conversation), "fixture", environment)
+        process = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(self.conversation), "fixture", environment)
         foreground = herdr.ForegroundLaunch(process, 42, str(self.unit), ["codex"])
         source = clone_session.CloneSource("fixture", "w1:p2", "codex", foreground, staff.NotAClone())
         client = Mock(spec=herdr.Herdr, session="fixture", foreground_launch=Mock(return_value=foreground))
