@@ -1787,7 +1787,7 @@ The producer runs it only on Nate's own message in that session.
 The Bash prompt shows the target and words.
 Nate answers it in the producer pane.
 
-Nate replaces the old leading-star rule with these six entries in `permissions.ask` in `~/.claude/settings.json` by hand.
+The tracked `settings.json` holds these six entries in `permissions.ask`.
 
 - `"Bash(~/.claude/scripts/lib/py ~/.claude/scripts/production/delegate.py *)"`
 - `"Bash(/home/natepiano/.claude/scripts/lib/py /home/natepiano/.claude/scripts/production/delegate.py *)"`
