@@ -1537,6 +1537,10 @@ The page hides the card when it has no lines.
 
 ## Moves card and dialog
 
+The card estimates the longest remaining parallel start. It uses successful session durations for the group on the same machine.
+It uses 72 seconds without samples. A held session shows the estimate after the wait.
+When all samples are shorter than the elapsed time, the card estimates half the usual duration remains.
+
 The heading and attention table use the group name. Each count uses its own singular or plural form.
 
 The card and dialog read the same move progress records during each refresh.

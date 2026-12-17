@@ -293,6 +293,18 @@ class MovesBoardTests(unittest.TestCase):
             self.assertIn(f"<small>{words.rsplit(' ', 1)[0]} ·", card)
             self.assertIn('class="left">producer</th>', card)
 
+    def test_move_time_left_uses_the_last_parallel_start_and_successful_durations(self) -> None:
+        move = move_progress_fixture()
+        row = move.members[0]
+        late = AT + timedelta(seconds=12)
+        now = AT + timedelta(seconds=45)
+        active = replace(move, members=(replace(row, state=moves.MemberMoving(late, "claude1")),))
+        self.assertIn("about 39 s left", accounts_page.moves_board((active,), now, timezone.utc))
+        past = replace(move, batch_id="b" * 32, members=move.members[:2])
+        self.assertIn("about 27 s left", accounts_page.moves_board((active, past), now, timezone.utc))
+        waiting = replace(active, members=(replace(row, state=moves.MemberWaiting(AT, "job")),))
+        self.assertIn("about 60 s after the wait", accounts_page.moves_board((waiting, past), now, timezone.utc))
+
     def test_current_move_shows_origin_counts_and_only_stopped_failures(self) -> None:
         move = move_progress_fixture()
         board = accounts_page.moves_board((move,), AT + timedelta(seconds=60), ZoneInfo("America/Los_Angeles"),

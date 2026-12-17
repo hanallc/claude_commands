@@ -2095,7 +2095,32 @@ def _move_attention(move: moves.MoveProgress, zone: tzinfo, retryable: Collectio
             f'<tbody>{"".join(rows)}</tbody></table></div></details>')
 
 
-def _move_current(move: moves.MoveProgress, zone: tzinfo, retryable: Collection[tuple[str, str]]) -> str:
+def _move_time_left(move: moves.MoveProgress, history: Sequence[moves.MoveProgress], now: datetime) -> str:
+    """Estimate the last parallel start from successful sessions in this group."""
+    durations = [row.state.elapsed.total_seconds() for past in history
+                 if past.group == move.group and past.machine == move.machine and not past.active
+                 for row in past.members if isinstance(row.state, moves.MemberMoved)
+                 and not row.state.later and row.state.elapsed > timedelta()]
+    # Each producer took 72 seconds to start in the Dec 17 automatic move.
+    usual = median(durations) if durations else 72.0
+    remaining = 0.0
+    waiting = False
+    for row in move.members:
+        state = row.state
+        if isinstance(state, (moves.MoveQueued, moves.MemberWaiting)):
+            waiting |= isinstance(state, moves.MemberWaiting)
+            remaining = max(remaining, usual)
+        elif isinstance(state, moves.MemberMoving):
+            elapsed = max(0.0, (now - state.started).total_seconds())
+            longer = [duration for duration in durations if duration > elapsed]
+            estimate = median(longer) - elapsed if longer else usual - elapsed
+            remaining = max(remaining, estimate if estimate > 0 else usual / 2)
+    suffix = " after the wait" if waiting else " left"
+    return f"about {ceil(remaining)} s{suffix}"
+
+
+def _move_current(move: moves.MoveProgress, zone: tzinfo, retryable: Collection[tuple[str, str]],
+                  time_left: str = "") -> str:
     counts = _move_counts(move)
     total = counts.total()
     group_name = move.group.removesuffix("s") if total == 1 else move.group
@@ -2110,7 +2135,8 @@ def _move_current(move: moves.MoveProgress, zone: tzinfo, retryable: Collection[
         else:
             group = html.escape(move.group, quote=True)
             action = f'<button type="button" class="mv-action mv-stop" data-stop-move="{group}">Stop move</button>'
-    status = f'<p class="mv-status"><strong>{_move_stage(move, zone)}</strong>{_move_count_text(counts)}{action}</p>'
+    estimate = f'<small>{time_left}</small>' if time_left else ""
+    status = f'<p class="mv-status"><strong>{_move_stage(move, zone)}</strong>{_move_count_text(counts)}{estimate}{action}</p>'
     stopped = _stopped_move_card(move, move.stopped) if move.stopped is not None else ""
     return head + status + _move_bar(counts) + _move_attention(move, zone, retryable) + stopped
 
@@ -2181,7 +2207,8 @@ def moves_board(history: Sequence[moves.MoveProgress], now: datetime, zone: tzin
     for move in history:
         if move is newest or move.active:
             active = " data-move-active" if move.active else ""
-            current.append(f'<div class="mv-current"{active}>' + _move_current(move, zone, retryable) + "</div>")
+            time_left = _move_time_left(move, history, now) if move.active else ""
+            current.append(f'<div class="mv-current"{active}>' + _move_current(move, zone, retryable, time_left) + "</div>")
         elif shown_after_end > timedelta():
             result = _move_count_text(_move_counts(move))
             if not result and any(isinstance(row.state, moves.MemberMoveFailed) for row in move.members):
