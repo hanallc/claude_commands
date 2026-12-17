@@ -492,6 +492,7 @@ class ToolAccess(Enum):
     SHOWRUNNER_REVIEW = "permit Claude read tools only"
     BOUND_DESIGN = "permit edits to the bound plan files"
     DOCUMENT_REVIEW = "permit access to review inputs"
+    HOST_DIAGNOSTICS = "add the read-only host diagnostics tools"
 
 
 @dataclass(frozen=True)
@@ -667,7 +668,7 @@ def rename_workers(owner: staff.StaffRow, client: herdr.Herdr) -> None:
 
 
 def agent_inventory(client: herdr.Herdr) -> list[herdr.AgentOccupant]:
-    """Read agent status for worker and freestanding displays."""
+    """Read the status of all agents in the panes."""
     return client.agents()
 
 
@@ -1188,6 +1189,12 @@ def _index_worker_passes(fields: dict[str, object], record: staff.StaffSnapshot)
     return newest
 
 
+def worker_passes(run: Path, record: staff.StaffSnapshot, *,
+                  read: Callable[[Path], dict[str, object]] = run_state) -> dict[StaffId, dict[str, object]]:
+    """Read the newest pass for each worker in one run."""
+    return _index_worker_passes(_run_state(run, read), record)
+
+
 def worker_pass(row: staff.StaffRow, run: Path, *,
                 record: staff.StaffSnapshot | None = None) -> dict[str, object]:
     """Select the fixed participant after checking its current staff parent."""
@@ -1251,15 +1258,35 @@ def transcript_stream(row: staff.StaffRow, source: Path) -> str:
     return f"{row.current_session}:{uncompressed_path(source.resolve())}"
 
 
+def result_cursor_path(stream: str, receipt: str = "") -> Path:
+    from scripts.message import review_hold
+
+    name = hashlib.sha256((stream + "\0" + receipt).encode()).hexdigest()
+    return review_hold.message_state_directory() / "result-cursors" / name
+
+
+def result_record_digest(previous: str, data: bytes) -> str:
+    """Link each result record to all earlier records with a finalized digest."""
+    return hashlib.sha256(bytes.fromhex(previous) + data).hexdigest()
+
+
 def transcript_record_cursors[T: str | dict[str, object] | worker_admission.TornTranscriptRecord](
     entries: Iterable[T], stream: str,
 ) -> Generator[tuple[T, TranscriptCursor]]:
     """Identify each record by its position and the hash of the transcript prefix."""
     prefix = hashlib.sha256()
+    chain = prefix.hexdigest()
     for position, entry in enumerate(entries, 1):
         data = None if isinstance(entry, worker_admission.TornTranscriptRecord) else entry
-        prefix.update(json.dumps(data, sort_keys=True).encode() + b"\n")
-        yield entry, TranscriptCursor(stream, position, prefix.hexdigest())
+        encoded = json.dumps(data, sort_keys=True).encode() + b"\n"
+        prefix.update(encoded)
+        chain = result_record_digest(chain, encoded)
+        digest = prefix.hexdigest()
+        if b"Detached run: " in encoded:
+            # Older receipts and all other turns still use the original prefix digest.
+            if result_cursor_path(stream, chain).is_file():
+                digest = chain
+        yield entry, TranscriptCursor(stream, position, digest)
 
 
 def transcript_turn_boundary(fields: dict[str, object]) -> bool:
@@ -1685,7 +1712,7 @@ def _restored_pass_can_close(worker: OpenWorker | StoppedWorker | ClosedWorker, 
             or pass_recorder.assignment_delivery_state(passed, delivery.completion_id)
             is not pass_recorder.AssignmentDeliveryState.ACCEPTED):
         return False
-    handoff = worker_admission._restored_handoff(directory, worker.row.id)  # pyright: ignore[reportPrivateUsage]
+    handoff = worker_admission.restored_handoff(directory, worker.row.id)
     if not isinstance(handoff, worker_admission.CatchUpHandoff) or str(handoff.context) != recovery.get("catch_up_file"):
         return False
     hashes = pass_recorder.object_dict(recovery.get("artifact_hashes")) or {}
@@ -1907,13 +1934,14 @@ def parked_launch_policy(row: staff.StaffRow, passed: dict[str, object]
             or saved.thread != row.current_session):
         return progress_history.ParkedLaunchUnavailable.MISSING
     settings = models_registry.LaunchSettings(saved.family, saved.model, saved.effort, saved.service_tier)
-    return replace(_launch_policy(settings, saved.sandbox, member=row), permission=saved.permission)
+    role = row.role.value if isinstance(row.role, staff.KnownWorkerRole) else ""
+    return replace(_launch_policy(settings, saved.sandbox, member=row, role=role), permission=saved.permission)
 
 
 def astra_review_policy(model: str, effort: str) -> LaunchPolicy:
-    """Use the supplied review settings with fixed read-only Codex access."""
+    """Use the supplied review settings with read-only Codex access and the host diagnostics tools."""
     settings = models_registry.LaunchSettings("codex", model, effort, "")
-    return LaunchPolicy(settings, READ_ONLY_SANDBOX, "plan", ())
+    return LaunchPolicy(settings, READ_ONLY_SANDBOX, "plan", (), tools=ToolAccess.HOST_DIAGNOSTICS)
 
 
 def worker_policy(settings: models_registry.LaunchSettings) -> LaunchPolicy:
@@ -1926,7 +1954,9 @@ def _launch_policy(settings: models_registry.LaunchSettings, sandbox: str,
                    member: staff.StaffRow | None = None, role: str = "") -> LaunchPolicy:
     permission = "plan" if sandbox == READ_ONLY_SANDBOX else "bypassPermissions"
     if settings.kind == "codex":
-        return LaunchPolicy(settings, sandbox, permission, ())
+        # Every Astra consult reads host processes and locks (List 3004).
+        tools = ToolAccess.HOST_DIAGNOSTICS if role == "astra-reviewer" else ToolAccess.ROLE_DEFAULT
+        return LaunchPolicy(settings, sandbox, permission, (), tools=tools)
     configuration = models_registry.optional_launch_snapshot() if configuration is None else configuration
     window = models_registry.compact_window_arguments(
         "worker", configuration=configuration, member=member, worker_kind=role)
@@ -2001,7 +2031,13 @@ def kept_settings(settings: models_registry.LaunchSettings, arguments: Sequence[
 
 def launch_arguments(policy: LaunchPolicy, identity: str, directory: Path | str) -> list[str]:
     if policy.settings.kind == "codex":
-        return member_launch.codex_command(operation="resume" if identity else "start", identity=identity,
+        from scripts.astra import host_diagnostics
+
+        # The sandbox hides host processes; the MCP server runs outside it and only reads.
+        # A held Astra reviewer has DOCUMENT_REVIEW access; it is a consult too.
+        consult = policy.tools in (ToolAccess.HOST_DIAGNOSTICS, ToolAccess.DOCUMENT_REVIEW)
+        tools = ("-c", host_diagnostics.codex_config()) if consult else ()
+        return member_launch.codex_command(tools, operation="resume" if identity else "start", identity=identity,
             settings=policy.settings, sandbox=policy.sandbox, trust_folder=directory).arguments
     launch = ["--resume", identity] if identity else []
     return launch + _policy_arguments(policy)
@@ -2188,9 +2224,13 @@ def _codex_read_only(arguments: Sequence[str], *, directory: Path | None = None)
         return False
     if _argument_values(arguments, frozenset({"--ask-for-approval", "-a"})) != ["never"]:
         return False
+    from scripts.astra import host_diagnostics
+
+    # The host diagnostics server only reads, so it keeps the launch read-only.
     other_settings = [setting for setting in _argument_values(arguments, frozenset({"-c", "--config"}))
                       if setting.partition("=")[0].strip() not in
-                      ("model_reasoning_effort", "notice.hide_rate_limit_model_nudge", "service_tier")]
+                      ("model_reasoning_effort", "notice.hide_rate_limit_model_nudge", "service_tier")
+                      and setting != host_diagnostics.codex_config()]
     return not other_settings or (directory is not None and other_settings == [trust_config(directory)])
 
 
@@ -2529,10 +2569,9 @@ def start_or_resume(parent: StaffId, name: WorkerName, role: WorkerRole | Worker
                 return StartRefused(StartRefusal.BUSY_ROLE_CHANGE, held.blocker)
             record = staff.snapshot()
             existing = worker_admission.find_worker(record, parent, name.value)
-            if (existing is not None and is_test_kind(existing.kind)
-                    and isinstance(existing.job_binding, staff.DocumentJobBinding)):
+            if existing is not None and existing.is_document_worker:
                 return AdmissionRefused("A document job cannot resume as an ordinary worker.\n" +
-                                        "An ordinary launch does not apply the saved document access rules.")
+                                        "Run `/astra_review --retry <run folder>` or repeat the original `assign.sh` command with the same request ID.")
             if (isinstance(design_claim, staff.DesignWorkerClaim) and existing is not None
                     and existing.design_claim != design_claim):
                 return AdmissionRefused("the worker belongs to another role")

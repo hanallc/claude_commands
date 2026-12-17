@@ -1993,11 +1993,12 @@ class PlacementWaitNotice:
     started: float
     last_reasons: tuple[str, ...]
     last_position: int
-    last_reply: wire.Wait | wire.PlacementResourceWait
+    last_reply: wire.Wait | wire.PlacementResourceWait | wire.PlacementEvidenceWait
     elapsed_memory_seconds: float = 0.0
     provider_diagnostics: tuple[placement.BusyProviderDiagnostic, ...] = ()
     sampled_at: float | None = None
     episode: str = ""
+    exclusion_line: str = ""
 
 
 def first_hana_image_notice() -> bool:
@@ -2108,6 +2109,7 @@ class WaitOutput:
     deadline_reached: bool = False
     held: bool = False
     last_reasons: tuple[str, ...] = ()
+    exclusion_line: str = ""
     last_position: int = 0
     last_holder: records.WaitHolder | UnseenWaitHolder = field(default_factory=UnseenWaitHolder)
     on_event: Callable[[str], None] = field(default=lambda _event: None)
@@ -2174,6 +2176,11 @@ class WaitOutput:
                 self.on_event("disk " + ",".join(reply.mac_disk_exclusions))
         if isinstance(reply, wire.PlacementWait):
             self.retry_notices(reply.retry_notices, placement_events=placement_events)
+            excluded = placement.all_targets_excluded(reply.eligibility)
+            line = f"queue: {excluded.text()}" if excluded else ""
+            if line and line != self.exclusion_line:
+                self.status(line)
+            self.exclusion_line = line
         elif (isinstance(reply, (wire.Assignment, wire.LocalPlacementGranted)) and reply.hana_image_stale
               and not self.announced_hana_image_stale):
             self.announced_hana_image_stale = True
@@ -2201,7 +2208,7 @@ class WaitOutput:
                 "holder": holder}, separators=(",", ":")))
             aws = aws_gate_state_text(reply.aws_gate_refusal)
             aws_changed = isinstance(previous, wire.PlacementResourceWait) and previous.aws_gate_refusal != reply.aws_gate_refusal
-            if (self.local_reason or aws or aws_changed
+            if not self.exclusion_line and (self.local_reason or aws or aws_changed
                   or reply.reason in (placement.MAC_OUTAGE_WAIT, placement.HANA_GPU_RUN_LIMIT_WAIT)
                   or (reply.resource, reply.reason) == ("mac", "busy")):
                 parts = (f"waiting for {reply.resource}: {reply.reason}", aws,
@@ -2349,18 +2356,20 @@ def resume_wait_output(output: WaitOutput, saved: PlacementWaitNotice) -> None:
     output.last_position = saved.last_position
     output.elapsed_memory_seconds = saved.elapsed_memory_seconds
     output.last_provider_diagnostics = saved.provider_diagnostics
+    output.exclusion_line = saved.exclusion_line
     if isinstance(saved.last_reply, wire.Wait):
         output.last_holder = saved.last_reply.snapshot.holder
     else:
         output.last_resource = saved.last_reply
-    output.held = True
+    output.held = not isinstance(saved.last_reply, wire.PlacementEvidenceWait)
 
 
-def save_wait_notice(path: Path, output: WaitOutput, last_wait: wire.Wait | wire.PlacementResourceWait,
+def save_wait_notice(path: Path, output: WaitOutput,
+                     last_wait: wire.Wait | wire.PlacementResourceWait | wire.PlacementEvidenceWait,
                      sampled_at: float, episode: str) -> None:
     notice = PlacementWaitNotice(output.started, output.last_reasons, output.last_position, last_wait,
                                  output.elapsed_memory_seconds, output.last_provider_diagnostics,
-                                 sampled_at=sampled_at, episode=episode)
+                                 sampled_at=sampled_at, episode=episode, exclusion_line=output.exclusion_line)
     write_text_atomic(path, wire.encode_record(notice), new_file_mode=0o600)
 
 
@@ -2506,8 +2515,11 @@ def step_request(argv: list[str], cwd: str, owner: wire.Owner, since: float, sid
     call = os.environ.get("BUILDLOG_CALL_ID", "")
     caller = records.request_owner(estimate.profile.worktree or os.getcwd())
     refuse_unowned(caller)
+    verify = verify_call()
+    run_kind = (placement.MERGE_TEST_RUN if isinstance(verify, records.VerifyCall)
+                and os.environ.get(placement.MERGE_TEST_RUN_ENV) == "1" else placement.STANDARD_RUN)
     identity = replace(owned_identity(estimate.profile.step, estimate.profile.worktree, caller),
-                       verify=verify_call(), item=recorded_item)
+                       verify=verify, item=recorded_item, run_kind=run_kind)
     if isinstance(estimate.profile, records.ProgramProfile):
         identity = replace(identity, folder=estimate.profile.worktree)
     return wire.AdmitRequest(episode, owner, tuple(argv), cwd, since, sidecar,
@@ -2725,7 +2737,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
     pinned_refusal_reported = False
     wait_result = os.environ.get("BUILDLOG_PLACEMENT_WAIT_RESULT", "") if args.wait_events else ""
     reported_elapsed = 0
-    last_wait: wire.Wait | wire.PlacementResourceWait | None = None
+    last_wait: wire.Wait | wire.PlacementResourceWait | wire.PlacementEvidenceWait | None = None
     finished_elapsed: int | None = None
 
     try:
@@ -2752,6 +2764,7 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                 reported_elapsed = output.elapsed_seconds(at=saved.sampled_at)
                 if saved.episode != episode:
                     # The lint judgment starts a new episode after formatting.
+                    output.exclusion_line = ""
                     output.started += CLOCK.monotonic() - saved.sampled_at
         if queued_episode_state.exists():
             try:
@@ -2851,6 +2864,8 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
                     last_wait = answer.wait
                 elif isinstance(answer.wait, wire.PlacementResourceWait):
                     output.resource_wait(answer.wait)
+                    last_wait = answer.wait
+                elif isinstance(answer.wait, wire.PlacementEvidenceWait) and output.exclusion_line and last_wait is None:
                     last_wait = answer.wait
                 sampled_at = CLOCK.monotonic()
                 if last_wait is not None:

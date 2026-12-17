@@ -7928,13 +7928,21 @@ class WorkerCommandTests(unittest.TestCase):
                 self.assertEqual(len(self.agent.submitted), 2)
                 self.assertEqual(passes()["review"], held)
 
-    def test_add_uses_the_lowest_free_name(self) -> None:
-        _ = self.opened("impl")
-        _ = self.opened("impl3")
+    def test_add_uses_the_lowest_free_name_when_every_worker_works(self) -> None:
+        for name in ("impl", "impl3"):
+            self.fixture.world.locations[self.opened(name).pane]["agent_status"] = "working"
         added = worker.add(self.fixture.parent.id, "impl")
         self.assertIsInstance(added, worker_panes.OpenWorker)
         assert isinstance(added, worker_panes.OpenWorker)
         self.assertEqual(added.row.name, "impl2")
+
+    def test_add_gives_an_idle_worker_before_a_new_name(self) -> None:
+        idle = self.opened("impl")
+        added = worker.add(self.fixture.parent.id, "impl")
+        self.assertIsInstance(added, worker_panes.OpenWorker)
+        assert isinstance(added, worker_panes.OpenWorker)
+        self.assertEqual((added.row.name, added.row.id), ("impl", idle.row.id))
+        self.assertEqual([row.name for row in staff.snapshot().children(self.fixture.parent.id, "worker")], ["impl"])
 
     def test_first_standard_assignment_creates_the_default_team(self) -> None:
         default_team = {"impl", "fix", "review", "test"}
@@ -9928,6 +9936,7 @@ class WorkerCommandTests(unittest.TestCase):
             code, output, errors = self.command("add", "review")
         self.assertEqual((code, output), (2, ""))
         self.assertIn("caller is not a unit or showrunner", errors)
+        self.assertIn(staff.ASTRA_REVIEW_HELP, errors)
         self.assertEqual(len(staff.snapshot().find(kind="worker", parent=self.fixture.parent.id)), 1)
 
     def test_add_and_assign_refuse_in_no_worker_mode(self) -> None:

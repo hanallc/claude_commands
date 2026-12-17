@@ -18,7 +18,7 @@ from typing import cast
 from unittest import mock
 
 from scripts.message import send, session_send
-from scripts.notify import gpu_xid, push_texts, pushover
+from scripts.notify import gpu_xid, push_samples, push_texts, pushover
 from scripts.notify.push_texts import ActionTemplate, PushExample, PushText, SessionTemplate
 from scripts.notify.user_action import ActionRequired, NO_SESSION_LINE, NoActionRequired, SessionLine
 from scripts.production import nightly_schedule
@@ -184,7 +184,7 @@ class PushTextTests(unittest.TestCase):
         entry = next(entry for entry in push_texts.catalog() if entry.id == "hana_shot.mac_locked")
         example, = entry.examples
         self.assertEqual(example.name, "typical")
-        push = push_texts.render_entry(entry, example.values)
+        push = push_texts.render_entry(entry, push_samples.fill(example.values, "phases"))
         self.assertEqual(push.need, "blocked")
         self.assertEqual(push.title, "Mac lock blocks a Hana app screenshot")
         self.assertEqual(push.action, ActionRequired("Unlock the Mac or log in. This clears the alert."))
@@ -349,11 +349,12 @@ class PushTextTests(unittest.TestCase):
 
     def test_decision_choices_builds_the_approved_rows_and_keeps_structured_values(self) -> None:
         entry = next(entry for entry in push_texts.catalog() if entry.id == "decision.choices")
-        push = push_texts.render_entry(entry, entry.examples[0].values)
+        values = push_samples.fill(entry.examples[0].values, "hana")
+        push = push_texts.render_entry(entry, values)
         self.assertEqual(push.title, "Assembly opening stalls on cable routes")
         self.assertEqual(push.action, ActionRequired("On natedev, reply in the hana terminal: fix now or wait."))
         self.assertIn("Choices:\nFix now: cables-unit makes this small fix, then returns to its hold. Assemblies open without this stall.\nWait: cables-unit remains on hold. The stall remains until its cable work resumes.", push.body)
-        self.assertEqual(push.values, entry.examples[0].values)
+        self.assertEqual(push.values, values)
         self.assertTrue(push_texts.agent_written(push.id))
         self.assertTrue(push_texts.approval_date(push.id))
 
@@ -444,19 +445,21 @@ class PushTextTests(unittest.TestCase):
         entry = entries["shutdown.restart_failed"]
         expected = {
             "typical": ("trunk did not start on claude4", "trunk --to claude4"),
-            "one_long_name": ("account-migration… did not start on claude3", "account-migration-verification --to claude3"),
+            "one_long_name": ("trunk-account-migr… did not start on claude3",
+                              "trunk-account-migration-verification --to claude3"),
             "unnamed": ("A session did not start on codex2", "019b3a40-4250-7000-8000-000000000103 --to codex2"),
         }
         self.assertEqual({example.name for example in entry.examples}, expected.keys())
         for example in entry.examples:
             with self.subTest(example=example.name):
-                push = push_texts.render_entry(entry, example.values)
+                values = push_samples.fill(example.values, "trunk")
+                push = push_texts.render_entry(entry, values)
                 title, arguments = expected[example.name]
                 self.assertEqual(push.title, title)
                 self.assertLessEqual(len(push.title), 44)
                 self.assertEqual(push.message, f"Action: In the natedev session, run: /agents resume {arguments}")
                 self.assertEqual(push.body, "")
-                self.assertEqual(push.values, example.values)
+                self.assertEqual(push.values, values)
 
         push = push_texts.render_entry(entry, entry.examples[0].values | {"session": "migration review"})
         self.assertEqual(push.title, "migration review did not start on claude4")
@@ -499,7 +502,7 @@ class PushTextTests(unittest.TestCase):
     def test_shown_prints_the_template_then_its_first_example_as_sent(self) -> None:
         entry = replace(self.entry(), session=SessionTemplate("{version}"))
         push = push_texts.render_entry(entry, {"version": "1.2"})
-        self.assertEqual(push_texts.shown(entry),
+        self.assertEqual(push_texts.shown(entry, {"version": "1.2"}),
                          "test  Test.\n\nTemplate:\nTitle: Choose {version}\nSession: {version}\nAction: Reply upgrade or wait.\n\n"
                          + "The check passed on {version}.\n\nExample (typical):\nTitle: Choose 1.2\n" + push.phone_message)
 
@@ -542,7 +545,8 @@ class PushTextTests(unittest.TestCase):
     def test_auto_mode_refusal_says_what_happened_and_what_to_type(self) -> None:
         entry = next(entry for entry in push_texts.catalog() if entry.id == "auto_mode.refused")
         self.assertEqual(entry.need, "decision")
-        typical, one_with_rule, no_waits = entry.examples
+        typical, one_with_rule, no_waits = (PushExample(example.name, push_samples.fill(example.values, name))
+                                            for example, name in zip(entry.examples, ("modules", "messaging", "demo")))
         modules_message = "Session: modules\nAction: On natedev, in the modules pane, type: Go: run the refused commands"
         for example, title, message in (
             (typical, "modules: 2 commands refused; its build waits", modules_message),
@@ -598,7 +602,7 @@ class PushTextTests(unittest.TestCase):
         ):
             with self.subTest(example=example):
                 values = next(case.values for case in entry.examples if case.name == example)
-                push = push_texts.render_entry(entry, values)
+                push = push_texts.render_entry(entry, push_samples.fill(values, title.split()[0]))
                 self.assertEqual(push.title, title)
                 self.assertEqual(push.message, message)
 

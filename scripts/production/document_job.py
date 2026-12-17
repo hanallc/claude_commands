@@ -1,4 +1,4 @@
-"""Launch, record, and recover test document jobs."""
+"""Launch, record, and recover document jobs."""
 from __future__ import annotations
 
 import hashlib
@@ -18,11 +18,21 @@ from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch, worker_p
 from scripts.lib import atomic_file, conf, file_lock, models_registry, process_start, transcripts
 from scripts.message import session_send
 from scripts.production import staff, worker_admission
-from scripts.production.development_roles import is_test_kind
+from scripts.production.development_roles import document_job_caller_kind, is_test_kind
 from scripts.whoami import quota_state
 
 if TYPE_CHECKING:
     from scripts.production import worker
+    from scripts.agents import member_launch
+
+
+def verified_document_job_caller(record: staff.StaffSnapshot, native: str) -> staff.StaffRow:
+    """Check the caller before reading or starting a document job."""
+    owner = staff.resolve_native_owner(record, native)
+    if isinstance(owner, (staff.StaffOwner, staff.LegacyOwner)) and document_job_caller_kind(owner.row.kind):
+        return owner.row
+    raise worker_admission.AdmissionRefused(
+        f"Document jobs require a verified producer, showrunner or unit. {staff.DOCUMENT_JOB_STAFF_HELP}")
 
 def outcome_exit_code(status: Literal["completed", "interrupted"]) -> int:
     return 0 if status == "completed" else 1
@@ -36,32 +46,40 @@ def explicit_astra_review_settings() -> models_registry.LaunchSettings:
     return settings
 
 
-def document_job_profile(role: staff.DocumentJobRole, name: str, *, explicit_astra: bool = False
-                         ) -> astra_work.JobProfile:
+def _document_job_account(settings: models_registry.LaunchSettings, *, test_account: bool) -> member_launch.ConfiguredLaunch:
     from scripts.agents import member_launch
 
+    if test_account:
+        return member_launch.document_job_account(settings)
+    return member_launch.live_worker_account(settings)
+
+
+def document_job_profile(role: staff.DocumentJobRole, name: str, *, explicit_astra: bool = False,
+                         test_account: bool = True) -> astra_work.JobProfile:
     if explicit_astra:
         settings = explicit_astra_review_settings()
     else:
         configuration = models_registry.current_launch_snapshot()
         selected = models_registry.resolve_profile(role, name, "", "", "", configuration)
         settings = selected.settings
-    account = member_launch.document_job_account(settings).account
+    account = _document_job_account(settings, test_account=test_account).account
     return astra_work.JobProfile(settings.kind, settings.model, settings.effort, settings.service_tier, account.label)
 
 
-def document_job_launch_options(job: astra_work.DocumentJob, folder: Path) -> tuple[dict[str, str], list[str]]:
-    _, environment, arguments = _document_job_launch(job, folder)
+def document_job_launch_options(job: astra_work.DocumentJob, folder: Path, *,
+                                caller_kind: staff.Kind) -> tuple[dict[str, str], list[str]]:
+    _, environment, arguments = _document_job_launch(job, folder, caller_kind)
     return environment, arguments
 
 
-def _document_job_launch(job: astra_work.DocumentJob, folder: Path) -> tuple[astra_work.JobProfile, dict[str, str], list[str]]:
+def _document_job_launch(job: astra_work.DocumentJob, folder: Path,
+                         caller_kind: staff.Kind) -> tuple[astra_work.JobProfile, dict[str, str], list[str]]:
     from scripts.agents import member_launch
     from scripts.hooks import codex_hooks
 
     profile = job.profile
     settings = models_registry.LaunchSettings(profile.family, profile.model, profile.effort, profile.service_tier)
-    configured = member_launch.document_job_account(settings)
+    configured = _document_job_account(settings, test_account=is_test_kind(caller_kind))
     profile = replace(profile, account=configured.account.label)
     selected = accounts.configured_launch_account(configured)
     home = (selected.dir if isinstance(selected, accounts.NamedAccount) else selected.home).resolve()
@@ -87,6 +105,11 @@ def _document_job_launch(job: astra_work.DocumentJob, folder: Path) -> tuple[ast
             if source.is_file():
                 documents.append(source.read_text(encoding="utf-8"))
         options = ["--disable", "shell_tool", "--disable", "unified_exec", "-c", "mcp_servers={}"]
+        if job.brief.role != "designer":
+            from scripts.astra import host_diagnostics
+
+            # Every Astra consult reads host processes and locks (List 3004); the server only reads.
+            options.extend(("-c", host_diagnostics.codex_config()))
         if documents:
             context = "\n\n".join(documents)
             _ = atomic_file.create_text_atomic(context_path, context)
@@ -143,12 +166,16 @@ def open_document_job(folder: Path, brief: astra_work.DocumentBrief, caller: sta
     try:
         profile = astra_work.read_document_job(folder).profile
     except FileNotFoundError:
-        profile = document_job_profile(brief.role, brief.profile_name, explicit_astra=explicit_astra)
+        if is_test_kind(caller.kind):
+            profile = document_job_profile(brief.role, brief.profile_name, explicit_astra=explicit_astra)
+        else:
+            profile = document_job_profile(brief.role, brief.profile_name, explicit_astra=explicit_astra, test_account=False)
     else:
         if explicit_astra:
             settings = explicit_astra_review_settings()
             if (profile.family, profile.model, profile.effort, profile.service_tier) != settings:
-                raise ValueError("The saved profile does not match the explicit Astra review profile.")
+                raise ValueError("The saved profile does not match the explicit Astra review profile. "
+                                 + "Run `/astra_review <document path>` to start a review with the current profile.")
     job = astra_work.reserve_document_job(folder, brief, profile)
     guide = design_roles.designer_instructions() if brief.role == "designer" else ""
     task = ("Produce a high-end design. Edit only the named plan paths." if brief.role == "designer" else
@@ -172,7 +199,12 @@ def open_document_job(folder: Path, brief: astra_work.DocumentBrief, caller: sta
             raise ValueError("The saved document job inputs changed.")
         task += " Use the named documents supplied with this prompt."
     finish = f"End your final reply with DONE {job.id}.\nPut the marker on a line by itself. Omit the period.\n"
-    prompt = f"{task}\n\n{context}\n\n{guide}\n\n{brief.prompt}\n\n{finish}"
+    header = ""
+    request = brief.prompt
+    if explicit_astra and request.startswith("<!-- astra_work "):
+        heading, _, request = request.partition("\n")
+        header = heading + "\n"
+    prompt = f"{header}{task}\n\n{context}\n\n{guide}\n\n{request}\n\n{finish}"
     if len(prompt.encode("utf-8")) > 32_768:
         full_brief = folder / "full-brief.md"
         _ = atomic_file.create_text_atomic(full_brief, prompt)
@@ -180,7 +212,7 @@ def open_document_job(folder: Path, brief: astra_work.DocumentBrief, caller: sta
             raise ValueError("The saved full document job brief changed.")
         instruction = ("Use the full job brief supplied with this prompt." if job.profile.family == "codex"
                        else f"Read the full job brief in {full_brief}.")
-        prompt = f"{instruction}\n{finish}"
+        prompt = f"{header}{instruction}\n{finish}"
     brief_path = folder / "brief.md"
     _ = atomic_file.create_text_atomic(brief_path, prompt)
     if brief_path.read_text(encoding="utf-8") != prompt:
@@ -207,7 +239,7 @@ def start_document_job(folder: Path, caller: staff.StaffRow) -> astra_work.Docum
             for revision in job.brief.documents:
                 if astra_work.job_input_revision(checkout, folder, revision.path) != revision:
                     raise ValueError("A document revision changed before launch.")
-            profile, environment, arguments = _document_job_launch(job, folder)
+            profile, environment, arguments = _document_job_launch(job, folder, caller.kind)
             prepared = herdr.prepare_agent_environment(str(checkout), environment)
             if isinstance(prepared, nix_env.Refused):
                 raise ValueError(str(prepared))
@@ -243,18 +275,24 @@ def start_document_job(folder: Path, caller: staff.StaffRow) -> astra_work.Docum
                 return job
             pane = launched.pane
         else:
-            from scripts.agents import member_launch
-
             attempt = job.launch
             if not staff.same_worktree_host(attempt.host, remote.local_machine()):
                 return job
-            profile = job.profile
-            settings = models_registry.LaunchSettings(profile.family, profile.model, profile.effort, profile.service_tier)
-            configured = member_launch.document_job_account(settings)
-            selected = accounts.configured_launch_account(configured)
-            home = selected.dir if isinstance(selected, accounts.NamedAccount) else selected.home
-            if Path(attempt.account_home) != home.resolve():
-                raise ValueError(f"The saved document job home does not match the {profile.family} test account {selected.label}.")
+            home = Path(attempt.account_home)
+            retry = (f"Run `/astra_review --retry {folder}`." if job.brief.request_id == str(folder)
+                     else "Repeat the original `assign.sh` command with the same request ID.")
+            if is_test_kind(caller.kind):
+                profile = job.profile
+                settings = models_registry.LaunchSettings(profile.family, profile.model, profile.effort, profile.service_tier)
+                selected = accounts.configured_launch_account(_document_job_account(settings, test_account=True))
+                test_home = selected.dir if isinstance(selected, accounts.NamedAccount) else selected.home
+                if home != test_home.resolve():
+                    raise ValueError(f"The saved document job home does not match the {profile.family} test account "
+                                     + f"{selected.label}. Restore the original test account. {retry}")
+            pending = _job_pending_path(job.id)
+            if (not home.is_absolute() or home.resolve() != home or not pending.is_file()
+                    or pending.read_text(encoding="utf-8").strip() != str(folder)):
+                raise ValueError(f"The document job has no matching launch record. Restore the saved pointer at {pending}. {retry}")
             client = herdr.Herdr(attempt.herdr_session)
             matches = [row for row in client.panes() if row.get("label") == job.name]
             if len(matches) != 1:
@@ -514,7 +552,8 @@ def recover_document_job(folder: Path, *,
                     job = replace(job, outcome=interruption)
                     astra_work.write_document_job(folder, job)
                 caller = staff.StaffId(job.brief.caller)
-                bound = next((row for row in staff.snapshot().rows if row.name == job.name
+                record = staff.snapshot()
+                bound = next((row for row in record.rows if row.name == job.name
                               and isinstance(row.job_binding, staff.DocumentJobBinding)
                               and row.job_binding.job_id == job.id and row.reports_to(caller)), None)
                 source = bound.current_session if bound is not None else staff.DocumentJobStartupExit(launch.host, job.brief.digest)
@@ -583,7 +622,8 @@ def recover_document_job(folder: Path, *,
                 if entry.get("session_id") != launch.native_id or entry.get("config_dir") != launch.account_home:
                     return job
                 pane_launch.retire_launch(records, launch.pane, entry)
-            if not staff.retire_document_job(staff.native_id(launch.native_id), job.id):
+            native = staff.native_id(launch.native_id)
+            if not staff.retire_document_job(native, job.id):
                 return job
             outcome = replace(outcome, cleaned=True)
             job = replace(job, outcome=outcome)
@@ -609,7 +649,7 @@ def _deliver_document_job_notice(folder: Path, job: astra_work.DocumentJob,
     if staff.delivery_recorded(caller, outcome.notice_id):
         return True
     target = staff.resolve_owner(staff.snapshot(), caller)
-    if not isinstance(target, (staff.StaffOwner, staff.LegacyOwner)) or not is_test_kind(target.row.kind):
+    if not isinstance(target, (staff.StaffOwner, staff.LegacyOwner)) or not document_job_caller_kind(target.row.kind):
         return False
     script = Path(__file__).resolve().parents[1]
     host = job.launch.host if isinstance(job.launch, astra_work.DocumentJobClient) else remote.local_machine()
@@ -626,7 +666,7 @@ def _deliver_document_job_notice(folder: Path, job: astra_work.DocumentJob,
 
 
 def retry_document_jobs() -> None:
-    """Read only the pending documents recorded by the test job launcher."""
+    """Recover pending jobs from the launcher's records."""
     root = astra_work.document_jobs_root()
     for pending in (root / "pending").iterdir() if (root / "pending").is_dir() else ():
         try:

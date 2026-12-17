@@ -334,6 +334,16 @@ class ListReply(NamedTuple):
     state_pill: ListChip | None
 
 
+def conversation_membership(item: list_records.ListItem) -> list_exchange.ConversationMembership | None:
+    if item.conversation is None:
+        return None
+    membership = item.conversation.membership()
+    if (membership is list_exchange.ConversationMembership.CLOSED
+            and item.question_kind is list_records.NoQuestionItem.ORDINARY and item.state is not list_records.ItemState.CLOSED):
+        return None
+    return membership
+
+
 def item_reply(item: list_records.ListItem, *, parked: bool, unread_reply: bool,
                open_question: bool, open_ask: bool, agent_question: bool,
                open_followup: bool | None = None, answered_to_nate: bool | None = None) -> ListReply:
@@ -341,6 +351,10 @@ def item_reply(item: list_records.ListItem, *, parked: bool, unread_reply: bool,
     question_state = item.state if is_question(item) else list_records.NoQuestionItem.ORDINARY
     if not parked and (the_list.answered_question_to_nate(item) if answered_to_nate is None else answered_to_nate):
         question_state = list_records.NoQuestionItem.ORDINARY
+    if (membership := conversation_membership(item)) is not None:
+        chip = ListChip.PARKED if parked and not unread_reply and membership is not list_exchange.ConversationMembership.CLOSED else ListChip(membership)
+        pill = ListChip.NEEDS_ME if open_ask else ListChip(membership)
+        return ListReply(chip, reply_pill(item, pill))
     if open_followup is None:
         open_followup = the_list.has_open_followup(item)
     state_reply = ListChip.CLOSED if item.state is list_records.ItemState.CLOSED else the_list.reply_chip(
@@ -370,15 +384,18 @@ def shown_state(item: list_records.ListItem, pill: ListChip | None) -> str:
 
 def count_list_row(entry: ListRecord, chip: ListChip, selected: Mapping[str, str],
                    counts: Mapping[str, Counter[str]], *, open_ask: bool, agent_question: bool,
-                   open_followup: bool, parked: bool, matches_tags: bool) -> bool:
+                   open_followup: bool, parked: bool, matches_tags: bool, late: bool = False) -> bool:
     chips = (chip,)
-    if agent_question and entry.item.state is not list_records.ItemState.CLOSED:
+    membership = conversation_membership(entry.item)
+    if membership is None and agent_question and entry.item.state is not list_records.ItemState.CLOSED:
         if open_ask and chip is ListChip.NEEDS_ME:
             chips = (chip, ListChip.QUESTION)
         elif chip is ListChip.ANSWERED and (open_ask or not parked):
             chips = (chip, ListChip.NEEDS_ME, ListChip.QUESTION) if open_ask else (chip, ListChip.QUESTION)
-    if open_followup and not parked and chip is not ListChip.ANSWERING:
+    if membership is None and open_followup and not parked and chip is not ListChip.ANSWERING:
         chips += (ListChip.ANSWERING,)
+    if late:
+        chips += (ListChip.LATE,)
     effective = next((choice for choice in chips if choice == selected["show"]), chip)
     show_counts = counts["show"]
     before = show_counts["all"]
@@ -400,7 +417,7 @@ def show_chips(counts: Counter[str], *, item_type: str, show: str, show_closed: 
     The selected chip always shows. Closed is left out when the Studio setting hides closed items.
     """
     question_type = item_type == type_value(list_records.ItemType.QUESTION)
-    question_chips = (*QUESTION_TYPE_CHIPS, *(chip for chip in (ListChip.NEEDS_ME, ListChip.DELIVERED) if counts[chip]))
+    question_chips = (*QUESTION_TYPE_CHIPS, *(chip for chip in (ListChip.NEEDS_ME, ListChip.DELIVERED, ListChip.LATE) if counts[chip]))
     return [record_table.Chip(chip.value, chip.label, counts[chip],
                               hidden=chip != show and ((chip not in question_chips) if question_type
                                                        else chip in QUESTION_CHIPS and not counts[chip]))
@@ -1599,6 +1616,10 @@ def producer_answering_note(names: staff_names.StaffNames) -> str:
 
 def question_answering_note(entry: ListRecord, names: staff_names.StaffNames, *, followup: bool | None = None) -> str:
     item = entry.item
+    if item.conversation is not None and item.conversation.membership() is list_exchange.ConversationMembership.WAITING:
+        recipient = staff.StaffId(item.conversation.turn)
+        label = names.html(recipient, owner_name(names.members, recipient))
+        return f'<small data-open-question-note>{label} answering</small>'
     if followup is None:
         followup = the_list.has_open_followup(item)
     if item.question_kind is not list_records.QuestionItemKind.TO_NATE and not followup:
@@ -1824,7 +1845,7 @@ def filed_exchange_cards(item: list_records.ListItem, today: datetime, names: st
     filing = the_list.item_filing(item)
     cards: list[QuestionCard] = []
     open_cards: set[str] = set()
-    for exchange in item.filed_exchanges:
+    for exchange in the_list.displayed_exchanges(item):
         if exchange.source is list_exchange.Source.LIST or exchange.source_key in change_keys:
             continue
         asker = names.html(exchange.asker, owner_name(names.members, staff.StaffId(exchange.asker)))
@@ -2533,7 +2554,7 @@ SEQUENCE_PICKER = ('<div class="link-add" data-link-add hidden><span class="link
                    + ' aria-label="Find an item by number or words" autocomplete="off" role="combobox" aria-expanded="false"/>'
                    + '<ul class="link-add-matches" data-link-add-matches role="listbox" hidden></ul></span></div>')
 NOT_ON_MAIN = '<span class="link-main not-yet">not yet</span>'
-WHOLE_ITEM_ON_MAIN = '<span class="link-main">—</span>'
+ON_MAIN = '<span class="link-main">on main</span>'
 # List 1126: the wait after the items before an item, in hours. The approved mockup sets these choices; Custom takes any.
 START_DELAYS = ((0, "At once"), (1, "1 hour later"), (24, "1 day later"), (48, "2 days later"), (168, "1 week later"))
 DELAY_UNITS = ((1, "hours"), (24, "days"), (168, "weeks"))
@@ -2763,10 +2784,13 @@ def change_verdict_cell(state: review_items.ReviewState,
 
 
 def on_main_cell(merged: str, main: change_review.MainReader) -> str:
-    """Say if the row's merge is on main. A whole-item row has no merge, so it shows a dash (List 2929)."""
+    """Say if the row's work is on main.
+
+    A whole-item row stands for the work of an item closed before Dec 16, which is on main (nate, List 2929).
+    """
     if merged == old_changes.WHOLE_ITEM:
-        return WHOLE_ITEM_ON_MAIN
-    return '<span class="link-main">on main</span>' if main.on_main(merged) else NOT_ON_MAIN
+        return ON_MAIN
+    return ON_MAIN if main.on_main(merged) else NOT_ON_MAIN
 
 
 def render_item_changes(item: list_records.ListItem, changes: ItemChangesSection, browser: change_page.ReviewBrowser | None,
@@ -2786,7 +2810,7 @@ def render_item_changes(item: list_records.ListItem, changes: ItemChangesSection
         key = html.escape(change.key, quote=True)
         identity = html.escape(f'{target.keeper}-{target.item}-{change.key}', quote=True)
         state = review_page.linked_change_state(change)
-        marker = question_path.NEW_ANSWER_HTML if change.key in unread else ''
+        marker = question_path.NEW_ANSWER_HTML if target.unread_questions or change.key in unread else ''
         actions = review_page.linked_change_actions(change) if browser is not None else ()
         source = change.source
         assert isinstance(source, review_items.ChangeSource)
@@ -3207,7 +3231,7 @@ def render_review_updates(root: Path, members: staff.StaffSnapshot, review_recor
     notice = list_read_notice(f'List record {path.name}' for path in sorted(failures.unavailable))
     if not entries:
         return notice
-    sources = review_items.LinkedReviewSourceStamps(review_save_bug.file_source_failure)
+    sources = review_items.LinkedReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
     reviews_by_row = linked_review_rows(root, members, review_records, (entry.item for entry in entries),
                                        disk_cache=disk_cache, sources=sources)
     today = the_list.now()
@@ -3495,7 +3519,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
               change_keys: frozenset[str] = NO_CHANGE_KEYS,
               change_versions: tuple[tuple[review_items.ReviewItem, change_page.LinkedChange], ...] = (),
               inline_targets: tuple[item_links.ItemLinkTarget, ...] = (),
-              reply: ListReply, unparked_reply: ListReply, facts: the_list.StudioRowFacts) -> str:
+              reply: ListReply, unparked_reply: ListReply, facts: the_list.StudioRowFacts, late_reason: str = "") -> str:
     item = entry.item
     pill = reply.state_pill
     producer = owner_name(names.members, item.producer)
@@ -3532,6 +3556,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         "title": search_text.title, "owner-name": search_text.owner,
         "order": str(index), "sort-values": json.dumps(values, ensure_ascii=False),
     }
+    if conversation_membership(item) is not None:
+        attributes["conversation-chip"] = reply.chip.value
     if delivery := delivered_key(key, item.state, facts["state_entered"]):
         attributes["delivery-key"] = delivery
     for name, active in (
@@ -3575,7 +3601,10 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         title = TOP_ITEM_MARK + title
     question_late = the_list.question_late(item, entry.keeper)
     state = item_state_badges(item, pill, show_saved_answer=False, question_late=question_late) + waits_html(item, links)
-    if reply.chip is ListChip.ANSWERED:
+    if late_reason:
+        attributes["late-reason"] = late_reason
+        state += f'<small class="warning" data-late-reason>{html.escape(late_reason)}</small>'
+    if reply.chip is ListChip.ANSWERED or (item.conversation is not None and replies.list_ids):
         state += question_path.NEW_ANSWER_HTML
     if pill is None or state_pill_hidden(item):
         state += state_note_html(item)
@@ -3747,6 +3776,7 @@ class NoTagRemoval(Enum):
 
 
 class SavedActionState(TypedDict):
+    late_reason: str
     unread: str
     unread_sort: float
     item_state: str
@@ -3796,6 +3826,7 @@ class SavedActionState(TypedDict):
     type_icon_html: NotRequired[str]
     description: NotRequired[str]
     description_html: NotRequired[str]
+    conversation_chip: NotRequired[str]
 
 
 def saved_action_state(keeper: str, identity: str, *, status: change_page.DeliveryStatus | None = None,
@@ -3855,6 +3886,7 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
     saved: SavedActionState = {"unread": str(isinstance(unread, datetime)).lower(),
                                "unread_sort": unread.timestamp() if isinstance(unread, datetime) else 0,
                                "item_state": item.state.value,
+                               "late_reason": the_list.late_reason(item, local_today, zone=zone),
                                "item_marks": json.dumps(list_records.ordered_marks(item.marks)),
                                "parked": str(parked).lower(), "parked_until": parked_until,
                                "check_html": check_row_html(item, local_today, parked=parked or scheduled),
@@ -3870,6 +3902,8 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
                                "unread_delivery": str(the_list.unread_delivery(item)).lower(),
                                "unread_answer": str(bool(replies.list_ids)).lower(),
                                "change_answer_time": stamp.timestamp() if (stamp := replies.change_time) else 0}
+    if item.conversation is not None:
+        saved["conversation_chip"] = reply.chip.value if conversation_membership(item) is not None else ""
     if open_question and (item.question_kind is list_records.QuestionItemKind.TO_NATE or the_list.has_open_followup(item)):
         saved["question_note_html"] = question_answering_note(entry, staff_names.StaffNames(members))
     if include_detail and item.question_kind is not list_records.NoQuestionItem.ORDINARY:
@@ -4010,6 +4044,16 @@ def _submit_ask(keeper: staff.StaffId, identity: str, request: list_records.Page
             return list_question_delivery.ask_question(keeper, identity, request, status, shown=shown, seen=seen)
         if not receipt.request.matches(request):
             raise list_records.ListError("this request already has a different action or words")
+        message = list_question_delivery.saved_question(item, request.request)
+        if message is not None and message.intent is not None:
+            question = next((q for q in item.questions if q.question_id == message.local_question), None)
+            if question is not None and question.answer is None:
+                saved = list_question_delivery.list_question_target(keeper, item, message.intent.recipient).saved(question)
+                with status.locked():
+                    if not status.path(saved.page(), saved.source.row).exists():
+                        if message.words != request.words:
+                            raise list_records.ListError("this request already has a different action or words")
+                        return list_question_delivery.claim_saved_question(keeper, item, message, status)
         return _replay_ask(keeper, item, receipt, status)
 
 
@@ -4954,6 +4998,18 @@ def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
     for entry in _records_for_feedback_recovery():
         if stopping():
             return
+        if entry.item.conversation is not None:
+            current = list_records.load(entry.keeper, entry.item.id)
+            messages = current.conversation.messages if current.conversation is not None else ()
+            for message in messages:
+                if stopping():
+                    return
+                if message.local_question and message.intent is not None:
+                    try:
+                        pending = list_question_delivery.claim_saved_question(entry.keeper, current, message, status)
+                        change_page.deliver(pending, status)
+                    except (OSError, ValueError) as error:
+                        print(f"List question recovery {entry.key}: {error}", file=sys.stderr)
         for feedback in the_list.feedback_requests(entry.item).values():
             if stopping():
                 return
@@ -5530,7 +5586,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     reviews_by_row: dict[str, ReviewRecords] = {}
     defer_reviews = review_records is LinkedReviewRead.AFTER_RENDER
     review_links_unavailable = False
-    review_sources = review_items.LinkedReviewSourceStamps(review_save_bug.file_source_failure)
+    review_sources = review_items.LinkedReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
     review_rows = [entry for entry in items if review_detail_keys(entry.item, original_question=facts[entry.key]["question_review_key"])]
     if review_rows and review_records is not LinkedReviewRead.AFTER_RENDER:
         try:
@@ -5606,13 +5662,14 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                                  request_text.get(entry.key, ("", ""))[0])
         tags = {tag.text for tag in entry.item.tags}
         matches_tags = selected_tags <= tags
+        late_reason = the_list.late_reason(entry.item, today, zone=zone)
         matches_other_filters = (
             (show_closed or chip is not ListChip.CLOSED)
             and selection.eligible(entry, search_text, search, parked=parked, pill=reply.state_pill)
             and count_list_row(entry, chip, selection.selected, chip_totals, open_ask=open_ask,
                                agent_question=agent_question, open_followup=open_followup,
                                parked=parked and not asked_after_park,
-                               matches_tags=matches_tags))
+                               matches_tags=matches_tags, late=bool(late_reason)))
         visible = matches_other_filters and matches_tags
         linked = not visible and selection.reveals(entry, open_question)
         shown += visible
@@ -5635,7 +5692,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                         links=folder_links.get(folder_identity(entry.keeper), NO_LINKS),
                         change_keys=change_keys, change_versions=linked_changes.items,
                         inline_targets=inline_question_targets(entry, review_records),
-                        reply=reply, unparked_reply=unparked_reply, facts=row_facts)
+                        reply=reply, unparked_reply=unparked_reply, facts=row_facts, late_reason=late_reason)
         if linked:
             linked_row = row
         else:
@@ -6187,6 +6244,7 @@ overflow-wrap:anywhere}
 .list-state.state-new{color:light-dark(#4f4f4f,#d2d2d2);background:light-dark(#f0f0f0,rgb(255 255 255/.06))}
 .list-state.state-working{color:light-dark(#1f5fae,#5aa8ff);background:light-dark(#e8f1fd,rgb(90 168 255/.13))}
 .list-state.state-needs-me{color:light-dark(#835600,#edc46d);background:light-dark(#fdf3dc,rgb(237 196 109/.15))}
+.list-table small[data-late-reason]{color:var(--warning)}
 .list-state-note{display:block;font-weight:600}
 .list-state-note[hidden]{display:none}
 .list-state-note.state-blocked{color:light-dark(#b42323,#ff7070)}
@@ -6953,8 +7011,9 @@ function listRowChip(data){
 function listFilterChips(data){
  if(data.undoPending==='true' || data.sendHeld!==undefined) return [];
  const chip=listRowChip(data);
- if(data.state==='Closed') return [chip];
- const chips=[chip],parked=isParked(data) && data.askedAfterPark!=='true';
+ const chips=data.lateReason && data.state==='Working' ? [chip,'late'] : [chip];
+ if(data.conversationChip || data.state==='Closed') return chips;
+ const parked=isParked(data) && data.askedAfterPark!=='true';
  if(data.agentQuestion==='true'){
   if(chip==='answered' && data.openAsk==='true') chips.push('needs-me','question');
   else if((chip==='needs-me' && data.openAsk==='true') || (chip==='answered' && !parked)) chips.push('question');
@@ -6979,7 +7038,7 @@ function showQuestionChips(type){
 function questionRuleHides(button,type){
  const value=filterControl.value(button);
  return type===questionType ? !questionTypeChips.has(value) &&
-  !(['needs-me','delivered'].includes(value) && Number(button.dataset.filterCount)>0)
+  !(['needs-me','delivered','late'].includes(value) && Number(button.dataset.filterCount)>0)
   : questionChips.has(value) && button.dataset.filterCount==='0';
 }
 /** Keep a selected Show chip that the question rule hides; another hidden chip falls back to All. */
@@ -7608,7 +7667,7 @@ function syncSuggestedAction(item,form){
 function syncNewAnswer(item){
  const state=item.querySelector('.list-row [data-label="State"]');
  const answerMark=state.querySelector('[data-new-answer]');
- if(listRowChip(item.dataset)==='answered'){
+ if(listRowChip(item.dataset)==='answered' || (item.dataset.conversationChip && item.dataset.unreadAnswer==='true')){
   if(!answerMark){
    const after=state.querySelector('[data-list-waits]') ?? [...state.querySelectorAll('.list-state')].at(-1);
    after.insertAdjacentHTML('afterend',newAnswerMarkup);
@@ -7825,7 +7884,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
     row.dataset.listCardVersion=snapshot.dataset.listCardVersion;
     row.dataset.listProseVersion=snapshot.dataset.listProseVersion;
     for(const name of ['unreadChange','changeAnswerTime','unreadAnswer','unreadDelivery','openQuestion',
-        'waitingForAnswer','openAsk','agentQuestion','openFollowup','replyChip','replyPill','questionUpdate',
+        'waitingForAnswer','openAsk','agentQuestion','openFollowup','replyChip','replyPill','conversationChip','questionUpdate',
         'questionReadUpdates','unparkReplyChip','unparkReplyPill']){
      if(name in snapshot.dataset) row.dataset[name]=snapshot.dataset[name];
      else delete row.dataset[name];
@@ -7904,7 +7963,9 @@ async function refreshRefusedListOverlay(item,view,{changeKey,questionKey,reason
 }
 
 function applyListReply(item,result){
+ if(typeof result.late_reason==='string') item.dataset.lateReason=result.late_reason;
  if(typeof result.reply_chip==='string') item.dataset.replyChip=result.reply_chip;
+ if(typeof result.conversation_chip==='string') item.dataset.conversationChip=result.conversation_chip;
  if(typeof result.reply_pill==='string') item.dataset.replyPill=result.reply_pill;
 }
 
@@ -7933,6 +7994,14 @@ function showListState(item,value,marks=item.dataset.marks){
   pills.append(pill);
  }
  cell.querySelectorAll(':scope > .list-state').forEach(pill=>pill.remove());
+ cell.querySelector('small[data-late-reason]')?.remove();
+ if(value==='Working' && item.dataset.lateReason){
+  const late=document.createElement('small');
+  late.className='warning';
+  late.dataset.lateReason='';
+  late.textContent=item.dataset.lateReason;
+  pills.append(late);
+ }
  cell.prepend(pills);
  const note=cell.querySelector('[data-state-note]');
  if(note) note.hidden=Boolean(visibleReply) || !savedMarks.includes(note.dataset.stateNote);
@@ -8796,7 +8865,7 @@ function bindFeedbackForm(form,view=tableView){
   const waitingForm=form.hasAttribute('data-waiting-actions');
   const zone=content.dataset.zone;
   const confirmation=()=>({state:item.dataset.state,marks:item.dataset.marks,parked:item.dataset.parked,askedAfterPark:item.dataset.askedAfterPark,
-   replyChip:item.dataset.replyChip,replyPill:item.dataset.replyPill,unread:item.dataset.unread==='true',
+   conversationChip:item.dataset.conversationChip,replyChip:item.dataset.replyChip,replyPill:item.dataset.replyPill,unread:item.dataset.unread==='true',
    unreadDelivery:item.dataset.unreadDelivery,unreadAnswer:item.dataset.unreadAnswer,
    unreadSort:JSON.parse(item.dataset.sortValues)[7]});
   let confirmed=confirmation();
@@ -8804,6 +8873,7 @@ function bindFeedbackForm(form,view=tableView){
    item.dataset.state=confirmed.state;
    if(confirmed.marks!==undefined) item.dataset.marks=confirmed.marks;
    item.dataset.parked=confirmed.parked;
+   if(confirmed.conversationChip!==undefined) item.dataset.conversationChip=confirmed.conversationChip;
    if(confirmed.replyChip!==undefined) item.dataset.replyChip=confirmed.replyChip;
    if(confirmed.replyPill!==undefined) item.dataset.replyPill=confirmed.replyPill;
    if(confirmed.askedAfterPark!==undefined) item.dataset.askedAfterPark=confirmed.askedAfterPark;
@@ -8839,12 +8909,14 @@ function bindFeedbackForm(form,view=tableView){
     confirmed.unread=unread;
     confirmed.unreadSort=unread ? (result.unread_sort ?? confirmed.unreadSort) : 0;
    }
+   if(typeof result.conversation_chip==='string') confirmed.conversationChip=result.conversation_chip;
    if(typeof result.reply_chip==='string') confirmed.replyChip=result.reply_chip;
    if(typeof result.reply_pill==='string') confirmed.replyPill=result.reply_pill;
    if(typeof result.unpark_reply_chip==='string') item.dataset.unparkReplyChip=result.unpark_reply_chip;
    if(typeof result.unpark_reply_pill==='string') item.dataset.unparkReplyPill=result.unpark_reply_pill;
    if(['true','false'].includes(result.open_ask)) item.dataset.openAsk=result.open_ask;
    if(['true','false'].includes(result.agent_question)) item.dataset.agentQuestion=result.agent_question;
+   if(typeof result.late_reason==='string') item.dataset.lateReason=result.late_reason;
    syncConfirmed(metadataOnly);
    const stateCell=showListState(item,confirmed.state,confirmed.marks);
    if(typeof result.sequence_state_html==='string'){
@@ -9349,7 +9421,8 @@ function bindFeedbackForm(form,view=tableView){
        if(!reviewReceiptSavedWords(result)){
         if(result.outcome==='missing' || result.outcome==='refused'){
          draft.message=saveFailureMessage;
-         showResult({kind:'failure',message:draft.message,hiddenMessage:label+': '+draft.message});
+         const message=draft.saveFault || draft.message;
+         showResult({kind:'failure',message,hiddenMessage:label+': '+message});
         }
         if(currentForm) showListReadFailure(currentForm.querySelector('[data-send-status]'),draft);
         return;
@@ -10346,8 +10419,7 @@ const savedReviews=new Set(),returnedReviews=[],linkedReviewDrafts=new Map();
 const latestListRequests=new Map();
 function showListReadFailure(notice,draft){
  if(!draft?.listRead || latestListRequests.get(draft.request.key)!==draft.request) return;
- showActionFailure(notice,draft.filedBug ? saveFailureMessage : draft.message);
- showSaveBug(notice,draft.filedBug);
+ showActionFailure(notice,draft.saveFault || draft.message);
 }
 const linkedReviewSaveReports=createReviewSaveReports(linkedReviewDrafts,listRequestSignal,(key,draft,result)=>{
  if(draft.listRead){draft.settle(result);return;}

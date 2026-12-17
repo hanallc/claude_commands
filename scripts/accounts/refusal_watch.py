@@ -570,7 +570,7 @@ class NoExchange:
     """The transcript has no readable exchange or turn start."""
 
 
-def _entries_newest_first(path: Path, chunk_bytes: int) -> Generator[dict[str, object]]:
+def entries_newest_first(path: Path, chunk_bytes: int) -> Generator[dict[str, object]]:
     """Read decoded transcript entries from the end; an unreadable file ends the read."""
     try:
         with open_transcript(path) as source:
@@ -592,7 +592,7 @@ def _entries_newest_first(path: Path, chunk_bytes: int) -> Generator[dict[str, o
 
 def _newest_exchange(path: Path, chunk_bytes: int) -> NewestExchange | NoExchange:
     """Read the newest exchange or turn start and ignore later bookkeeping."""
-    for entry in _entries_newest_first(path, chunk_bytes):
+    for entry in entries_newest_first(path, chunk_bytes):
         if entry.get("type") in ("user", "assistant"):
             return NewestExchange(cast(TranscriptEntry, cast(object, entry)))
         payload = entry.get("payload")
@@ -629,19 +629,41 @@ def entry_model_family(entry: Mapping[str, object], families: frozenset[str]) ->
 
 def _session_family(path: Path, chunk_bytes: int, families: frozenset[str]) -> refusals.ModelFamily | refusals.UnknownFamily:
     """Name the family of the newest real assistant entry before the refusal, even when it is unknown."""
-    for entry in _entries_newest_first(path, chunk_bytes):
+    for entry in entries_newest_first(path, chunk_bytes):
         if (family := entry_model_family(entry, families)) is not None:
             return family
     return refusals.UNKNOWN_FAMILY
 
 
-def transcript_refusal(session_id: str, *, config_dir: Path | None = None, screen_text: str = "", account_config: conf.ConfigRead | accounts.ReadCurrentAccountSettings = accounts.CURRENT_ACCOUNT_SETTINGS) -> TranscriptRefusal | NoSessionRefusal:
+class CodexTranscripts:
+    """List each Codex folder once per report. Prefer plain files to archives."""
+
+    def __init__(self) -> None:
+        self.folders: dict[Path, dict[str, list[Path]]] = {}
+
+    def paths(self, home: Path, identity: str) -> list[Path]:
+        matches: list[Path] = []
+        for folder in ("sessions", "archived_sessions"):
+            root = (home / folder).resolve()
+            if root not in self.folders:
+                index: dict[str, list[Path]] = {}
+                for path in transcript_paths(root):
+                    index.setdefault(uncompressed_path(path).stem[-36:], []).append(path)
+                self.folders[root] = index
+            matches.extend(self.folders[root].get(identity, ()))
+        return sorted(matches, key=lambda path: path.stat().st_mtime, reverse=True)
+
+
+def transcript_refusal(session_id: str, *, config_dir: Path | None = None, screen_text: str = "",
+                       codex: CodexTranscripts | None = None, account_config: conf.ConfigRead | accounts.ReadCurrentAccountSettings = accounts.CURRENT_ACCOUNT_SETTINGS) -> TranscriptRefusal | NoSessionRefusal:
     """Read transcript evidence first. Use supplied pane text only without transcript evidence."""
     account_config = accounts.read_account_settings(account_config)
     root = config_dir if config_dir is not None else Path.home() / ".claude"
     try:
         paths = transcript_paths(root / "projects", "*/" + session_id + ".jsonl")
-        if not paths:
+        if not paths and codex is not None and config_dir is not None:
+            paths = codex.paths(config_dir, session_id)
+        elif not paths:
             homes = [config_dir] if config_dir is not None else agent_accounts.codex_homes(agent_accounts.codex_home())
             paths = [path for home in homes for folder in ("sessions", "archived_sessions")
                      for path in transcript_paths(home / folder, f"**/*{session_id}.jsonl")]

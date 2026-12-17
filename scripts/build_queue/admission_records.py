@@ -823,6 +823,7 @@ class Waiter(TypedDict):
     verify: NotRequired[VerifyCall]
     job: NotRequired[StepJob]
     gate_targets: NotRequired[placement.GateTargets]
+    run_kind: NotRequired[placement.RunKind]
     # The caller's own text for the work, such as the mac_queue_run --what text.
     what: NotRequired[str]
     item: NotRequired[ItemRecord]
@@ -1383,7 +1384,7 @@ class MachineChoiceWait(_FieldlessTag):
 
 
 # Only a queue row waits for a machine choice. An admission reply never carries it.
-WaitingStepReason = WaitReason | MachineChoiceWait
+WaitingStepReason = WaitReason | MachineChoiceWait | placement.AllTargetsExcluded
 
 
 def held_text(wait: HomeHeld) -> str:
@@ -2897,6 +2898,8 @@ def blocking_wait_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingSte
 
 def reason_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep]) -> str:
     match reason:
+        case placement.AllTargetsExcluded():
+            return reason.text()
         case MachineChoiceWait():
             return "waits for a machine choice"
         case TokenWaitingWaiter():

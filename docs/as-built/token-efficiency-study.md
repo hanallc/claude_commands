@@ -20,7 +20,7 @@ The status line's `For you:` row shows how many efficiency proposals wait on the
 - Rebuild items combine system comparisons with open needs. See [Rebuild needs](rebuild-needs.md#status-line) for the cache and evaluation rules.
 - `scripts/statusline/adhoc_items.py` reads one number from `~/.local/state/adhoc_review/<staff-id>`. Pink text shows the count during `/adhoc_review`. The number is bold. A zero count stays on disk and hides the row.
 - `scripts/hooks/showrunner_footer.py` and `scripts/statusline/counts_row.py` pass `FooterCounts` through without change.
-- Tests: `scripts/production/test_footer_counts.py` covers the parser, missing and non-UTF-8 ledgers, sources and render order. `scripts/statusline/test_statusline.py` covers the adhoc row end to end in the status line.
+- Tests: `scripts/production/test_footer_counts.py` covers the parser, missing and non-UTF-8 ledgers, sources and render order. `scripts/statusline/test_statusline.py` checks the adhoc row. `test_statusline_branches.py` checks branch labels. `test_statusline_identity.py` checks staff identity and timer precedence.
 
 Review counts and holds use the staff ID from the current staff row.
 A session without a staff row uses its session ID.

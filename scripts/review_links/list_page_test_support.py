@@ -1456,6 +1456,9 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
             key = review_items.submission_review_key(sent)
             _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
             snapshot = review_page.build_snapshot(root)
+            response = snapshot.records[key]
+            self.assertEqual(response.type, review_items.ReviewType.RESPONSE)
+            self.assertEqual(response.state, review_items.ReviewState.OPEN)
             page = self.render_card_fixture(root, include_counts=False, review_records=snapshot.records)
             card = complete_studio_detail(snapshot.body(key, view=review_page.ReviewBodyView.CARD).decode()).encode()
         return page, card
@@ -1806,6 +1809,30 @@ window.fixtureRefreshList=async()=>{
         assert isinstance(action.delivery, change_page.MessageDelivery)
         status.record(action.delivery)
 
+    def seed_old_change_ask(self, page: change_page.ReviewPage, status: change_page.DeliveryStatus,
+                            row: str, words: str) -> None:
+        """Keep the phase 4 migration tests on the previous record format."""
+        question = change_page.OpenQuestion("list-" + uuid4().hex[:8], words, change_page.NoDelivery())
+        with status.locked():
+            slots = status.slots(page, row)
+            change_page.retain_linked_exchange(status, page, change_page.answer_row(replace(page, rows=(row,)), row),
+                                               slots, page.production)
+            status.write_slots(page, row, replace(slots, question=question))
+        change_review.record_review_log(page.review_list, row, "question: " + words, page.production,
+                                        feedback_request_id=question.question_id)
+
+    def open_work_question(self, item: list_records.ListItem, row: str) -> question_record.Question:
+        saved = list_records.load(MORTY.id, item.id)
+        question, = [entry for entry in list_question_delivery.work_questions(saved, "sdlc/" + row)
+                     if entry.answer is None]
+        return question
+
+    def reply_to_work_question(self, item: list_records.ListItem, row: str, words: str) -> None:
+        question = self.open_work_question(item, row)
+        with patch.object(staff, "caller_identity", return_value=OWNER.current_session), redirect_stdout(io.StringIO()):
+            self.assertEqual(the_list.main(["answer", item.id, "--keeper", MORTY.id,
+                                            "--question", question.question_id, "--text", words]), 0)
+
     def seed_linked_change_question(self, page: change_page.ReviewPage, status: change_page.DeliveryStatus) -> None:
         words = 'Does the window stay open?'
         question = change_page.OpenQuestion('window-question', words, change_page.NoDelivery())
@@ -1897,7 +1924,7 @@ window.fixtureRefreshList=async()=>{
  const unknown=reply=>reply(Response.json({state:'read'}));
  const saved=reply=>reply(Response.json({words_saved:true}));
  const missing=reply=>reply(Response.json({outcome:'missing',reason:'The save was missing.',
-  bug:{label:'Bug 42',href:'/console/studio.html#item=morty%2FL42'}}));
+  save_fault:'Save failed at 7:30 AM; sent to save-holder'}));
  const checkReports=async count=>{
   await paint();
   if(reports.length!==count) throw new Error('Expected '+count+' reports. Received '+reports.length+'.');

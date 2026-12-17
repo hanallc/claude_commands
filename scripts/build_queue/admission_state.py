@@ -63,6 +63,7 @@ class WaiterPlace:
     ci_job_start: records.CiJobStart = field(default=records.NO_JOB_START, kw_only=True)
     lost_launch_at: float | NoLostLaunch = field(default=NoLostLaunch(), kw_only=True)
     item: records.ItemRecord | None = field(default=None, kw_only=True)
+    run_kind: placement.RunKind = field(default=placement.STANDARD_RUN, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -345,7 +346,7 @@ class ServiceState:
 GUEST_SETTLEMENT_REQUESTED = placement.AttemptDeclined("Mac Linux settlement requested")
 
 
-CLOUD_SLOTS_FULL = placement.TemporaryExclusion("cloud slots full")
+CLOUD_SLOTS_FULL = placement.TemporaryExclusion(placement.CLOUD_SLOTS_FULL_REASON)
 
 
 GUEST_CLEANUP_UNCONFIRMED = "cleanup unconfirmed"

@@ -23,6 +23,9 @@ from scripts.notify.user_action import (ActionRequired, NoActionRequired, UserAc
 Need = Literal["note", "decision", "blocked"]
 REVIEWED_FILE = Path(__file__).with_name("push_texts_reviewed.json")
 TEMPLATE_REQUIRED = "phone pushes require --text-id: decision.choices for choices, alert.blocked for emergencies, or nate.adhoc for notes"
+# An example stores this marker, not an agent name. The fingerprint covers the marker, so a new holder of the
+# sample duty or a rename ends no approval. push_samples puts in the name of the current holder (List 3021).
+SAMPLE_AGENT = "sample-agent"
 
 
 @dataclass(frozen=True)
@@ -223,15 +226,15 @@ def listing(entries: tuple[PushText, ...]) -> str:
     return "\n".join(f"{entry.id:<{width}}  {entry.purpose}" for entry in ordered)
 
 
-def shown(entry: PushText) -> str:
-    """The entry's template with its placeholders, then its first example as the phone shows it."""
+def shown(entry: PushText, values: dict[str, str]) -> str:
+    """The entry's template with its placeholders, then its first example, filled with the values, as the phone shows it."""
     template = RenderedPush(entry.id, entry.sender, entry.need, entry.title,
                             ActionRequired(entry.action.text) if isinstance(entry.action, ActionTemplate) else NoActionRequired(),
                             entry.body, {},
                             SessionLine(entry.session.text) if isinstance(entry.session, SessionTemplate) else NO_SESSION_LINE,
                             entry.header, entry.one_line)
     example = entry.examples[0]
-    filled = render_entry(entry, example.values)
+    filled = render_entry(entry, values)
     return (f"{entry.id}  {entry.purpose}\n\n"
             + f"Template:\n{shown_title(template)}\n{template.phone_message}\n\n"
             + f"Example ({example.name}):\n{shown_title(filled)}\n{filled.phone_message}")

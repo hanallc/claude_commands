@@ -616,6 +616,74 @@ class ManualSpendingReader(service.InProcessScalerReader):
 
 
 class AwsGatePlacementTests(unittest.TestCase):
+    def test_moves_report_the_order_after_merge_tests_keep_first_place(self) -> None:
+        from scripts.build_queue.test_queue_order import move_line
+
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            now = fixture.clock.now()
+            for index, kind in enumerate((placement.STANDARD_RUN, placement.MERGE_TEST_RUN,
+                                          placement.STANDARD_RUN, placement.MERGE_TEST_RUN)):
+                request = fixture.request(since=now + index)
+                request = replace(request, identity=replace(request.identity, run_kind=kind))
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+            line = move_line(fixture)
+            merge_first, merge_second, standard_first, standard_second = [row.row_id for row in line.members]
+            moved, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "standard-to-head", standard_second, line.revision, wire.QueueHeadDrop()))
+            assert isinstance(moved, wire.QueueMoved)
+            self.assertEqual([row.row_id for row in moved.line.members],
+                             [merge_first, merge_second, standard_second, standard_first])
+            self.assertEqual(moved.new_place, 3)
+            self.assertEqual(move_line(fixture), moved.line)
+            dropped, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "merge-to-tail", merge_first, moved.line.revision, wire.QueueDrop(standard_first, "after")))
+            assert isinstance(dropped, wire.QueueMoved)
+            self.assertEqual([row.row_id for row in dropped.line.members],
+                             [merge_second, merge_first, standard_second, standard_first])
+            self.assertEqual(dropped.new_place, 2)
+            self.assertEqual(move_line(fixture), dropped.line)
+
+    def test_cross_group_moves_keep_every_row(self) -> None:
+        from scripts.build_queue.test_queue_order import move_line
+
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            now = fixture.clock.now()
+            for index, kind in enumerate((placement.MERGE_TEST_RUN, placement.MERGE_TEST_RUN,
+                                          placement.STANDARD_RUN, placement.STANDARD_RUN)):
+                request = fixture.request(since=now + index)
+                request = replace(request, identity=replace(request.identity, run_kind=kind))
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+            line = move_line(fixture)
+            merge_a, merge_b, standard_a, standard_b = [row.row_id for row in line.members]
+            first, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "merge-after-standard", merge_a, line.revision, wire.QueueDrop(standard_b, "after")))
+            assert isinstance(first, wire.QueueMoved)
+            second, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "standard-after-merge", standard_b, first.line.revision, wire.QueueDrop(merge_a, "after")))
+            assert isinstance(second, wire.QueueMoved)
+            self.assertEqual([row.row_id for row in second.line.members], [merge_b, merge_a, standard_b, standard_a])
+            self.assertEqual(move_line(fixture), second.line)
+            self.assertEqual((first.new_place, second.new_place), (2, 3))
+            self.assertIn("group", first.notice)
+            self.assertIn("group", second.notice)
+            self.assertEqual(wire.parse_reply(wire.encode_reply(second)), second)
+            cycle = (admission_state.QueuePin(merge_a, admission_state.QueueRowAnchor(standard_b)),
+                     admission_state.QueuePin(standard_b, admission_state.QueueRowAnchor(merge_a)))
+            order = [merge_a, merge_b, standard_a, standard_b]
+            self.assertCountEqual(service.pinned_order(order, cycle), order)
+
+    def test_merge_kind_round_trips_and_old_requests_use_the_standard_kind(self) -> None:
+        with PlacementFixture() as fixture:
+            standard = scaler_gate_request(fixture)
+            merge = replace(standard, identity=replace(standard.identity, run_kind=placement.MERGE_TEST_RUN))
+            self.assertNotIn('"run_kind"', wire.encode_request(standard))
+            self.assertEqual(wire.parse_request(wire.encode_request(standard)), standard)
+            self.assertEqual(wire.parse_request(wire.encode_request(merge)), merge)
+
     def test_an_aws_grant_needs_a_spending_answer_for_the_current_grants(self) -> None:
         """The pass never waits for the check, and a new grant makes the earlier answer unusable."""
         with PlacementFixture() as fixture:
@@ -2709,6 +2777,25 @@ class PlacementTests(unittest.TestCase):
                     self.assertEqual(running.placement_candidates, (
                         placement.CandidateEligibility(guest.destination, placement.TemporaryExclusion("the guest is off")),
                         placement.CandidateEligibility(local_candidate(fixture).destination, ALLOWED_HOST)))
+
+    def test_one_allowed_candidate_keeps_the_local_admission_reason(self) -> None:
+        with PlacementFixture() as fixture:
+            _ = only_admitted(fixture.server.handle_request(fixture.request(need=GIB)))
+            fixture.allow_next_start()
+            fixture.hold_starts()
+            step = placement_request(fixture)
+            _ = publish_candidate(fixture, step, placement.TemporaryExclusion("busy"))
+            candidates = (local_candidate(fixture), *step.constraints.candidates)
+            request = replace(step, constraints=replace(step.constraints, candidates=candidates))
+            reply, = fixture.connect(request).replies()
+            assert isinstance(reply, wire.PlacementWait), reply
+            assert isinstance(reply.wait, wire.Wait), reply.wait
+            self.assertIsInstance(reply.eligibility[0].eligibility, placement.AllowedHost)
+            self.assertIsNone(placement.all_targets_excluded(reply.eligibility))
+            view, = fixture.connect(wire.ViewRequest()).replies()
+            assert isinstance(view, wire.ViewReply), view
+            row, = view.reading.view.waiting
+            self.assertIsInstance(limits_view.waiting_cause(row), records.MemoryPressure)
 
     def test_a_placement_wait_row_waits_for_a_machine_choice_not_a_reading(self) -> None:
         with PlacementFixture() as fixture:

@@ -194,7 +194,7 @@ class TheListTests(unittest.TestCase):
         settings = {**LIST_TEXT_LIMITS, "series_run_limit": 730, "confirm_wait_minutes": 15, "max_tags": 3,
                     "question_answer.owner_minutes": 10, "question_answer.producer_minutes": 10}
         text_settings = "".join(f"# whole: 1..\n{key}={limit}\n" for key, limit in settings.items())
-        _ = self.list_config.write_text(LIST_CACHE_SETTINGS + text_settings)
+        _ = self.list_config.write_text(LIST_CACHE_SETTINGS + text_settings + "late_working_time=23:59\n")
         _ = self.enterContext(patch.object(the_list, "now", return_value=START))
         self.enterContext(accepting_console_text())
         _ = self.send_patch.start()
@@ -228,6 +228,36 @@ class TheListTests(unittest.TestCase):
         rows = the_list.display_list_records(include_closed=True, only_items=selected)
         self.assertEqual([row.item for row in rows], [second])
         self.assertEqual(the_list.display_list_records(include_closed=True, only_items=frozenset()), [])
+
+    def test_conversation_saves_once_and_waits_for_both_replies(self) -> None:
+        item = self.add()
+
+        def ask(request: str) -> the_list.SavedMessage:
+            saved = the_list.save_message(
+                MORTY.id, item.id, sender=list_exchange.Nate.USER, action=list_exchange.ConversationAction.ASK,
+                words="What changed?", request=request, recipient=RUNNER.id, notify=True)
+            assert saved is not None
+            return saved
+
+        first = ask("first")
+        repeated = ask("first")
+        self.assertTrue(repeated.repeated)
+        self.assertEqual(first.message, repeated.message)
+        second = ask("second")
+        self.assertNotEqual(first.message.id, second.message.id)
+        for index, question in enumerate((second, first)):
+            result = the_list.save_message(
+                MORTY.id, item.id, sender=RUNNER.id, action=list_exchange.ConversationAction.REPLY,
+                words="The gate passed.", request=f"reply-{index}", reply_to=question.message.id)
+            assert result is not None and result.item.conversation is not None
+            expected = (list_exchange.ConversationMembership.WAITING if index == 0
+                        else list_exchange.ConversationMembership.ANSWERED)
+            self.assertIs(result.item.conversation.membership(), expected)
+        saved = list_records.load(MORTY.id, item.id)
+        assert saved.conversation is not None
+        self.assertEqual(len(saved.conversation.messages), 4)
+        self.assertEqual(saved.conversation.messages[0].intent, first.message.intent)
+        self.assertEqual([question.answer is not None for question in saved.questions], [True, True])
 
     def test_the_detail_cache_evicts_records_by_bytes_and_forgets_deleted_records(self) -> None:
         first, second = self.add("First"), self.add("Later")
@@ -344,6 +374,47 @@ class TheListTests(unittest.TestCase):
             with patch.object(the_list, "now", return_value=START + timedelta(hours=2)):
                 the_list.remind_unanswered_questions(store, members)
             self.assertEqual(sent, [])
+
+    def test_late_working_reason(self) -> None:
+        item = replace(self.add(), state=list_records.ItemState.WORKING)
+        self.assertEqual(the_list.late_reason(replace(item, eta=START - timedelta(seconds=1)), START),
+                         "Late: the ETA passed")
+        self.assertEqual(the_list.late_reason(replace(item, eta=list_records.EtaStatus.NO_ETA_YET), START),
+                         "Late: no ETA")
+        for eta in (START, START + timedelta(hours=1), START.date()):
+            self.assertEqual(the_list.late_reason(replace(item, eta=eta), START), "")
+        self.assertEqual(the_list.late_reason(replace(item, state=list_records.ItemState.NEW), START), "")
+
+    def test_daily_late_working_notice(self) -> None:
+        store = list_records.item_store(MORTY.id)
+        members = staff.snapshot()
+        item = replace(self.add("First"), state=list_records.ItemState.WORKING, producer=MORTY.id,
+                       eta=list_records.EtaStatus.NO_ETA_YET)
+        rows = [item, replace(item, number=2, title="Second", eta=START),
+                replace(item, number=3, title="Third", producer=BOB.id)]
+
+        def record_late(recipient: staff.StaffRow, text: str, *, once_key: str, accept_deferred: bool) -> None:
+            self.assertTrue(accept_deferred)
+            self.assertEqual(once_key, f"list-late:2026-11-16:{recipient.id}")
+            self.assertTrue(text.startswith("Late Working items for 2026-11-16"))
+            self.notices.append((recipient.id, text))
+
+        with (patch.object(the_list, "display_projected_list_records", return_value=rows),
+              patch.object(the_list, "_send_assignment_notice", side_effect=record_late)):
+            the_list.remind_late_producers(store, members, START)
+            self.assertEqual(self.notices, [])
+            due = START + timedelta(hours=10, minutes=59)
+            the_list.remind_late_producers(store, members, due)
+            the_list.remind_late_producers(store, members, due)
+            self.assertEqual([recipient for recipient, _ in self.notices], [MORTY.id, BOB.id])
+            self.assertIn("L1 First — Late: no ETA", self.notices[0][1])
+            self.assertIn("L2 Second — Late: the ETA passed", self.notices[0][1])
+            self.assertNotIn("Third", self.notices[0][1])
+            self.assertIn("L3 Third", self.notices[1][1])
+            rows.clear()
+            rows.append(replace(item, eta=due + timedelta(days=2)))
+            the_list.remind_late_producers(store, members, due + timedelta(days=1))
+            self.assertEqual(len(self.notices), 2)
 
     def test_question_reminder_reads_a_time_with_no_offset_as_utc_and_skips_a_parked_item(self) -> None:
         """List 2495: a time with no offset never stops the run, and a Parked item gets no order."""
@@ -4603,6 +4674,20 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                      the_list.SavedHandoffMatch.KNOWN)])
         self.assertEqual(printed.getvalue(), f"List item {MORTY.id}/{held.id}: damaged row\n")
 
+    def test_review_handoff_scan_reports_an_empty_folder_and_a_read_row(self) -> None:
+        row = self.add("Read this List row")
+        empty = the_list.folder(staff.StaffId("fixture-empty"))
+        empty.mkdir(parents=True)
+        the_list.handoff_index_path().unlink(missing_ok=True)
+        found: list[Path] = []
+        failed = Mock()
+        _ = the_list.review_handoff_list_records(
+            {"runner/C11"}, set(), ZoneInfo("UTC"), sources=[], on_read_error=failed,
+            on_read_success=found.append, index=the_list.ReviewHandoffIndex())
+        failed.assert_not_called()
+        self.assertIn(empty, found)
+        self.assertIn(the_list.folder(MORTY.id) / f"{row.id}.md", found)
+
     def test_unreadable_handoff_row_matches_the_index_that_selected_it(self) -> None:
         item = self.add("Report item")
         key = "runner/C11"
@@ -6558,13 +6643,14 @@ the_list.fire_scheduled(timedelta(minutes=2))
         assert isinstance(answer, question_record.Answer)
         self.assertEqual(answer.text, words)
         self.assertEqual(saved.questions, (replace(closed.questions[0], answer=answer),))
-        exchange, = saved.filed_exchanges
-        self.assertIs(exchange.source, list_exchange.Source.LIST)
-        self.assertEqual(exchange.question, closed.questions[0].words)
-        self.assertEqual(exchange.answer, list_exchange.ExchangeAnswer(
-            words, datetime.fromisoformat(answer.answered_at), list_exchange.AnswerRead.UNREAD))
+        assert saved.conversation is not None
+        question, reply = saved.conversation.messages
+        self.assertEqual((question.local_question, question.words), ("Q1", closed.questions[0].words))
+        self.assertEqual((reply.reply_to, reply.words, reply.time),
+                         (question.id, words, datetime.fromisoformat(answer.answered_at)))
+        self.assertEqual(list_records.unread_answer_ids(saved), {"Q1"})
         self.assertEqual(replace(saved, updated=closed.updated, unread_since=closed.unread_since,
-                                 log=closed.log, questions=closed.questions, filed_exchanges=closed.filed_exchanges), closed)
+                                 log=closed.log, questions=closed.questions, conversation=None), closed)
 
         for read, key, keys, unread in (
             (False, "runner/C11", ("runner/C11",), answered_at),

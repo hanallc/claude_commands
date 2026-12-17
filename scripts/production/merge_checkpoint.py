@@ -1818,8 +1818,9 @@ def run_checkpoint_tests(production: ProductionDocument, paths: tuple[str, ...],
     With a base tip, check a red on that tip with the tested main merge.
     """
     try:
-        return checkpoint_gate.run_checkpoint_test_steps(production, paths, merge_tests, flakes, flaky_tests, log,
-                                                         ledger=ledger, merge_head=merge_head)
+        with checkpoint_gate.merge_test_run():
+            return checkpoint_gate.run_checkpoint_test_steps(production, paths, merge_tests, flakes, flaky_tests, log,
+                                                             ledger=ledger, merge_head=merge_head)
     except checkpoint_gate.RedCheckpointTests as error:
         undo_unpushed_merge(production, merge_head, before_merge_tip)
         if not base_tip:
@@ -1852,8 +1853,9 @@ def base_red_check(production: ProductionDocument, red: checkpoint_gate.RedCheck
         if main_commit is not None:
             merge_main_commit(production, main_commit)
         base = good(git(checkout, "rev-parse", "HEAD"), "red")
-        split = checkpoint_gate.split_base_red(red, checkpoint_gate.test_steps(production, paths, merge_tests), log,
-                                              merge_head=base)
+        with checkpoint_gate.merge_test_run():
+            split = checkpoint_gate.split_base_red(red, checkpoint_gate.test_steps(production, paths, merge_tests), log,
+                                                  merge_head=base)
     except MainConflict:
         return red
     finally:
@@ -3610,8 +3612,10 @@ def _test_group_tip(production: ProductionDocument, paths: tuple[str, ...],
         try:
             item = item_for_step(step) if item_for_step is not None else None
             with copies.export_item(item) if item is not None else nullcontext():
-                (run,) = checkpoint_gate.run_test_steps(production, (step,), frozenset(), frozenset(), log,
-                                                        retry_failed_steps=False, merge_head=tip, run_to_end=True)
+                # A land group tests a merge: mark its gates as merge test runs (List 1670).
+                with checkpoint_gate.merge_test_run():
+                    (run,) = checkpoint_gate.run_test_steps(production, (step,), frozenset(), frozenset(), log,
+                                                            retry_failed_steps=False, merge_head=tip, run_to_end=True)
         except (checkpoint_gate.Stop, OSError, ValueError) as error:
             results[command] = merge_bisect.NoVerdict(str(error))
         else:
@@ -3731,11 +3735,12 @@ def run_batch_tests(reference: MergeRequest, paths: tuple[str, ...],
     main_tip = main.stdout.strip() if main.returncode == 0 else ""
     try:
         reports: list[str] = []
-        for item, group in _test_item_groups(steps, item_for_step):
-            with copies.export_item(item) if item is not None else nullcontext():
-                reports.append(checkpoint_gate.run_test_steps(reference.parent_production, group, reference.flakes,
-                                                              reference.flaky_tests, log, retry_failed_steps=False,
-                                                              merge_head=rollback.expected_tip))
+        with checkpoint_gate.merge_test_run():
+            for item, group in _test_item_groups(steps, item_for_step):
+                with copies.export_item(item) if item is not None else nullcontext():
+                    reports.append(checkpoint_gate.run_test_steps(reference.parent_production, group, reference.flakes,
+                                                                  reference.flaky_tests, log, retry_failed_steps=False,
+                                                                  merge_head=rollback.expected_tip))
         return ", ".join(reports)
     except checkpoint_gate.Stop as error:
         _ = require_tested_tip(reference.production, rollback.expected_tip)
@@ -3835,7 +3840,8 @@ def run_batch_probes(red: BatchRed, commits: Sequence[str]) -> tuple[subprocess.
                 assert command is not None
                 # Check the targets before starting the probes.
                 _ = checkpoint_gate.checkpoint_gate_targets(command, tree)
-                submitted = checkpoint_gate.gate_step_command(command, tree, locks)
+                with checkpoint_gate.merge_test_run():
+                    submitted = checkpoint_gate.gate_step_command(command, tree, locks)
                 probes.append((commit, checkpoint_gate.CheckpointTestStep("batch module probe", command, tree),
                                checkpoint_gate.GateStepLaunch(submitted, tree, locks, dict(os.environ))))
             results = checkpoint_gate.run_gate_step_commands([launch for _, _, launch in probes])

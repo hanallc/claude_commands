@@ -2722,16 +2722,8 @@ def select_worker(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot
     candidates = worker_panes.observe_selected(parent, record, names)
     candidates.sort(key=lambda item: _assignment_role_number(item.row, role))
     reusable = [item for item in candidates if worker_panes.worker_state(item) == "idle"]
-    if reusable:
-        runs = (_assignment_runs(record, parent, role, additional=additional_runs)
-                if runs is None else runs)
-        detached = _worker_detached_work(record, runs, (item.row.id for item in reusable))
-        directories = dict.fromkeys(run for paths in detached.launcher_runs.by_worker.values() for run in paths)
-        with progress_history.dispatch_reads(record, directories):
-            for item in reusable:
-                state = _assignment_hold(item.row, record, detached, retry=AssignmentCheckStage.SELECTION)
-                if isinstance(state, worker_panes.CloseAllowed):
-                    return WorkerName.parse(item.row.name)
+    if (chosen := _first_reusable(parent, role, record, reusable, runs=runs, additional_runs=additional_runs)) is not None:
+        return chosen
     for item in candidates:
         if isinstance(item, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
             return item
@@ -2739,6 +2731,23 @@ def select_worker(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot
         unavailable = ", ".join(item.row.name for item in candidates)
         return worker_panes.StartRefused(worker_panes.StartRefusal.BUSY_ROLE_CHANGE, f"workers unavailable: {unavailable}")
     return _free_name(parent, role, record)
+
+
+def _first_reusable(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot,
+                    reusable: list[worker_panes.WorkerPane], *, runs: unit_runs.LauncherRunDirectories | None,
+                    additional_runs: tuple[Path, ...]) -> WorkerName | None:
+    """Return the first idle worker that no open pass, live run or running status holds."""
+    if not reusable:
+        return None
+    runs = _assignment_runs(record, parent, role, additional=additional_runs) if runs is None else runs
+    detached = _worker_detached_work(record, runs, (item.row.id for item in reusable))
+    directories = dict.fromkeys(run for paths in detached.launcher_runs.by_worker.values() for run in paths)
+    with progress_history.dispatch_reads(record, directories):
+        for item in reusable:
+            state = _assignment_hold(item.row, record, detached, retry=AssignmentCheckStage.SELECTION)
+            if isinstance(state, worker_panes.CloseAllowed):
+                return WorkerName.parse(item.row.name)
+    return None
 
 
 def _free_name(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot) -> WorkerName:
@@ -2771,8 +2780,10 @@ def add(parent: StaffId, role: WorkerRole, *, name: str = "",
         configuration: models_registry.LaunchModelConfiguration | None = None) -> worker_panes.WorkerStart:
     with staff.row_operation(parent):
         if not name:
+            # An idle worker takes the work first; a new name only when none is free (List 2996).
             record = staff.snapshot()
-            name = _free_name(parent, role, record).value
+            chosen = select_worker(parent, role, record)
+            name = (chosen if isinstance(chosen, WorkerName) else _free_name(parent, role, record)).value
         return worker_panes.start_or_resume(parent, WorkerName.parse(name), role, configuration=configuration)
 
 
@@ -4863,7 +4874,7 @@ def main(arguments: list[str] | None = None) -> int:
         else:
             owner = record.by_id(StaffId(args.parent)) if args.parent else record.by_current_session(staff.runtime_id())
         if owner is None or base_kind(owner.kind) not in ("unit", "showrunner"):
-            print("staff: caller: not opened: caller is not a unit or showrunner", file=sys.stderr)
+            print(f"staff: caller: not opened: caller is not a unit or showrunner. {staff.ASTRA_REVIEW_HELP}", file=sys.stderr)
             return ExitCode.REFUSED
         named = worker_admission.find_worker(record, owner.id, args.name) if args.name else None
         if named is not None:

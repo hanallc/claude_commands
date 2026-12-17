@@ -81,6 +81,21 @@ class MoveWorldTests(unittest.TestCase):
             self.assertIsInstance(failed[stuck.session_id], moves.MemberMoveFailed)
             self.assertEqual(stuck.account, "claude5")
 
+    def test_a_member_that_does_not_start_keeps_the_others_moved(self) -> None:
+        # List 2959 isolates member failures: an error in one start ends that member only, and the others stay moved.
+        with MoveWorld() as world:
+            dec16_world(world, 15)
+            broken = next(iter(world.sessions.values()))
+            broken.starts = False
+            _ = world.move_group("units", "claude1")
+            world.settle()
+            progress = self.assert_ended(world, 14, 15)
+            failed = {row.member.reference: row.state for row in progress.members
+                      if not isinstance(row.state, moves.MemberMoved)}
+            self.assertEqual(list(failed), [broken.session_id])
+            self.assertIsInstance(failed[broken.session_id], moves.MemberMoveFailed)
+            self.assertNotIn(broken.session_id, {record["sessionId"] for record in sessions.live_sessions()})
+
 
 if __name__ == "__main__":
     _ = unittest.main()

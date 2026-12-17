@@ -3166,6 +3166,8 @@ def need_in_next_part(steps: Sequence[admission_records.RunningStep]) -> bool:
 def wait_why(reason: admission_records.WaitingStepReason) -> str:
     """Name the resource or queue action that a waiter needs."""
     match reason:
+        case placement.AllTargetsExcluded():
+            return reason.text()
         case admission_records.MachineChoiceWait():
             return "machine choice"
         case admission_records.NeedsMemory(attempt=admission_records.RetryAfterMemoryStop()):
@@ -3300,6 +3302,8 @@ def aws_first_lines(step: admission_records.WaitingStep) -> tuple[str, ...]:
 
 def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
     """Pair each candidate with the reason from the completed queue pass."""
+    if isinstance(step.reason, placement.AllTargetsExcluded):
+        return step.reason.text()
     reasons: dict[str, str] = {}
     aws = admission_records.aws_gate_state_text(step.aws_gate_refusal)
     mac_assignment_wait = False
@@ -5758,6 +5762,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             reason = admission_client.memory_safety_floor_text(cause.reserve)
         elif isinstance(cause, admission_records.HomeHeld):
             reason = home_hold_reason(cause)
+        elif isinstance(cause, placement.AllTargetsExcluded):
+            reason = cause.text()
         elif targets:
             reason = f"waiting for {target_text}"
         elif isinstance(cause, admission_records.BehindHead):
@@ -6219,6 +6225,7 @@ def main(argv: Sequence[str]) -> int:
     timeline_refresh = None
     timeline_due = False
     body = ""
+    report_costs: aws_costs.AwsCosts | None = None
     feed_names = staff_names.FeedStaffNames()
     limit_refresh = limits_view.LimitsRefresh(configuration.report_refresh_seconds, configuration.token_dump_seconds)
     mac_refresh = limits_view.MacRefresh(configuration.interval_seconds)
@@ -6247,7 +6254,16 @@ def main(argv: Sequence[str]) -> int:
             requested = ""
         refresh_report = now >= next_report_at or requested != last_refresh_request
         if refresh_report:
-            body = report_body(report_reading(configuration.history_days), aws_costs.read_saved_costs(int(time.time())))
+            report_sections = report_reading(configuration.history_days)
+            instant = int(time.time())
+            try:
+                report_costs = aws_costs.read_saved_costs(instant)
+            except aws_costs.SPEND_READ_ERRORS as error:
+                print(f"Builds: cannot read AWS costs: {error}", file=sys.stderr)
+                if report_costs is None:
+                    report_costs = aws_costs.empty_costs(instant)
+            body = report_body(report_sections, report_costs)
+            del report_sections
             last_refresh_request = requested
             next_report_at = now + configuration.report_refresh_seconds
         # Keep the refresh due while the previous read is pending.
