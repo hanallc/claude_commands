@@ -6465,7 +6465,7 @@ raise SystemExit(2)
                     "uncommitted": (4, f"{tree} kept: dirty worktree: ?? notes.txt. The producer and the showrunner decide; "
                                        + "finish --discard drops the work and both branches."),
                     "pushed": (3, f"{tree} kept: the branch is on origin and not on main: "
-                                  + f"{case}: work has not reached main (local, origin): {tip}. Send this line to bob."),
+                                  + f"{case}: work has not reached main (local, origin): {tip}. Send this line to the producer."),
                     "local": (1, f"{tree} kept: {case}: work has not reached main (local): {tip}"),
                     "in-use": (1, f"{tree} kept: a process works in the checkout"),
                 }[case]

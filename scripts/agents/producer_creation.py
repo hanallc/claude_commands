@@ -57,10 +57,6 @@ def retry(name: str) -> str:
 
 
 def check_name(name: str) -> None:
-    keeper_id = staff.list_keeper_id()
-    keeper = staff.snapshot().by_id(keeper_id) if keeper_id is not None else None
-    if keeper is not None and name.casefold() in (held.casefold() for held in keeper.current_and_former_names):
-        raise ValueError(f"{name}: reserved producer name")
     staff.validate_name("producer", name)
     if name in {".", ".."} or any(mark in name for mark in "#[]="):
         raise ValueError(f"{name!r}: invalid producer name")
