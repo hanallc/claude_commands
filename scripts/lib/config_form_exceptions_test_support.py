@@ -283,6 +283,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Claude Code caps relay requests at one Mi UTF-16 code units.",
     ),
     ExternalLiteral(
+        "scripts/message/send.py", "SEND_MESSAGE_SUMMARY_LIMIT",
+        "Claude Code measures the SendMessage summary limit in UTF-16 code units.",
+    ),
+    ExternalLiteral(
         "scripts/notify/phone_footer.py", "MESSAGE_MAX",
         "The Pushover Message API sets the message character limit.",
     ),
