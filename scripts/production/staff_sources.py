@@ -28,7 +28,7 @@ from scripts.production.development_roles import base_kind  # noqa: E402
 from scripts.herdr import pane_launch  # noqa: E402
 from scripts.herdr.place import HerdrPlace  # noqa: E402
 from scripts.lib import agent_program, unit_runs  # noqa: E402
-from scripts.message import morty_identity, sessions  # noqa: E402
+from scripts.message import list_keeper_identity, sessions  # noqa: E402
 from scripts.agents import remote  # noqa: E402
 
 
@@ -162,9 +162,9 @@ class CodexProcessThreads:
         self.conversations: dict[HerdrPlace, herdr.ProvedMatch[str] | pane_reader.UnknownPaneOwner] = {}
 
     @cached_property
-    def morty(self) -> morty_identity.MortyHolder | morty_identity.NoMortyHolder:
+    def list_keeper(self) -> list_keeper_identity.KeeperHolder | list_keeper_identity.NoKeeperHolder:
         """One staff read serves every process of a report."""
-        return morty_identity.holder()
+        return list_keeper_identity.holder()
 
     def _foreground(self, place: HerdrPlace) -> pane_reader.ForegroundPaneAgent | pane_reader.ObservedEmpty | pane_reader.UnknownPaneOwner:
         from scripts.herdr import pane_reader, herdr
@@ -225,7 +225,7 @@ class CodexProcessThreads:
             except (OSError, ValueError, herdr_types.HerdrFailure):
                 pass
         return session_staff.ReportProcessIdentity(
-            native, bool(native) and self.morty == morty_identity.MortyHolder(staff.StaffId(native)))
+            native, bool(native) and self.list_keeper == list_keeper_identity.KeeperHolder(staff.StaffId(native)))
 
 
 @dataclass(frozen=True)
@@ -326,7 +326,7 @@ class _WorkerSources:
                         self.codex_scan_incomplete = True
                         _problem(f"Codex process {process.pid}", reason, pid=process.pid)
                     case herdr.ProvedMatch(owner=native):
-                        if (not session_staff.report_process(process.pid, native).is_morty
+                        if (not session_staff.report_process(process.pid, native).is_list_keeper
                                 and record.by_current_session(native) is not None):
                             self.native_running[native] = {"codex": native}
                     case NoStandaloneCodexThread():

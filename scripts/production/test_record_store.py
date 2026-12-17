@@ -6,13 +6,17 @@ import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stderr
+from dataclasses import replace
+from io import StringIO
 from pathlib import Path
 from typing import cast
 from unittest.mock import patch
 
 from scripts.agents.remote import local_machine
+from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import issues, record_store, staff
+from scripts.production import issues, record_store, staff, the_list
 from scripts.production.issues import Issue
 
 
@@ -26,8 +30,64 @@ class NumberedRecordsTests(unittest.TestCase):
             "SHOWRUNNER_STATE_DIR": str(directory), "CONF_DIR": str(configuration)}))
         return directory
 
+    def test_an_unavailable_list_keeper_names_the_key_the_id_the_cause_and_a_command(self) -> None:
+        keeper = staff.StaffId("01a00000-0000-7000-8000-000000000001")
+        _ = self.list_directory(keeper)
+        settings = conf.read("console")
+        producer = staff.StaffRow(keeper, "producer", "keeper", staff.StaffRoot(), current_session=keeper)
+        exited = staff.Exited("2026-12-17T00:00:00+00:00", "fixture", "an exit request")
+        cases = ((staff.StaffSnapshot(()), "no staff row has this ID"),
+                 (staff.StaffSnapshot((replace(producer, kind="showrunner"),)), "the row is a showrunner, not a producer"),
+                 (staff.StaffSnapshot((producer,), pending_retire=(keeper,)), "the row waits for retirement"),
+                 (staff.StaffSnapshot((replace(producer, exited=exited),)), "the row has an exit record"),
+                 (staff.StaffSnapshot((replace(producer, doc=staff.WrappedDoc("natedev", Path("/fixture/doc.md"))),)),
+                  "the row has a wrapped document"),
+                 (staff.StaffSnapshot((replace(producer, worktree=staff.RemovedWorktree("natedev", Path("/fixture/tree"))),)),
+                  "the row has a removed worktree"))
+        for members, cause in cases:
+            with self.subTest(cause=cause):
+                self.assertIsNone(record_store.list_keeper(settings, members))
+                with self.assertRaises(ValueError) as raised:
+                    _ = record_store.list_keeper_row(settings, members)
+                self.assertEqual(str(raised.exception), f"The List keeper is unavailable: page.list.owner is {keeper}, and {cause}. "
+                                 + f"Check the row with: {staff.row_check(keeper)}")
+        self.assertEqual(record_store.list_keeper_row(settings, staff.StaffSnapshot((producer,))), producer)
+
+    def test_the_key_reader_refuses_an_empty_value_or_a_value_that_is_not_a_staff_id(self) -> None:
+        keeper = staff.StaffId("01a00000-0000-7000-8000-000000000001")
+        _ = self.list_directory(keeper)
+        check = "Check it with: ~/.claude/scripts/lib/py ~/.claude/scripts/lib/conf.py get console page.list.owner"
+        for value, cause in (("", "page.list.owner='': value is empty"), ("morty", "'morty' is not a staff ID"),
+                             ("01a00000-0000", "'01a00000-0000' is not a staff ID")):
+            _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "console.conf", f"page.list.owner={value}\n")
+            with self.subTest(value=value), self.assertRaises(staff.ListKeeperUnset) as raised:
+                _ = staff.list_keeper_id()
+            text = str(raised.exception)
+            self.assertTrue(text.startswith("page.list.owner in config/console.conf gives no List producer staff ID: "), text)
+            self.assertTrue(text.endswith(f"{cause}. {check}"), text)
+            with self.assertRaisesRegex(ValueError, "^The List keeper is unavailable: page.list.owner in config/console.conf"):
+                _ = record_store.list_keeper_row(conf.read("console"), staff.StaffSnapshot(()))
+
+    def test_the_list_producer_row_counts_a_row_with_an_exit_record(self) -> None:
+        keeper = staff.StaffId("01a00000-0000-7000-8000-000000000001")
+        _ = self.list_directory(keeper)
+        row = staff.StaffRow(keeper, "producer", "morty", staff.StaffRoot(), current_session=keeper,
+                             exited=staff.Exited("2026-12-17T00:00:00+00:00", "fixture", "an exit request"))
+        members = staff.StaffSnapshot((row,))
+        self.assertEqual(the_list.list_producer_row(members), row)
+        self.assertEqual(the_list.list_sender_name(members), "morty")
+        self.assertIsNone(record_store.list_keeper(conf.read("console"), members))
+
+    def test_the_sender_label_without_a_list_producer_writes_one_anomaly_line(self) -> None:
+        keeper = staff.StaffId("01a00000-0000-7000-8000-000000000001")
+        _ = self.list_directory(keeper)
+        with redirect_stderr(StringIO()) as errors:
+            self.assertEqual(the_list.list_sender_name(staff.StaffSnapshot(())), "the List producer")
+        self.assertEqual(errors.getvalue(), 'anomaly: the sender label is "the List producer": No current producer row has '
+                         + f"the List producer ID {keeper} from page.list.owner. Check the row with: {staff.row_check(keeper)}\n")
+
     def test_list_sequence_starts_from_records_and_the_migration_log(self) -> None:
-        keeper = staff.StaffId("keeper")
+        keeper = staff.StaffId("01a00000-0000-7000-8000-000000000001")
         directory = self.list_directory(keeper)
         store = record_store.NumberedRecords(keeper, "list", "L", "list item", ValueError)
         morty = staff.StaffRow(store.owner, "producer", "morty", staff.StaffRoot(), current_session=store.owner)
@@ -55,9 +115,9 @@ class NumberedRecordsTests(unittest.TestCase):
                 _ = store.next_number()
 
     def test_second_keeper_cannot_allocate_a_list_number(self) -> None:
-        keeper = staff.StaffId("keeper")
+        keeper = staff.StaffId("01a00000-0000-7000-8000-000000000001")
         _ = self.list_directory(keeper)
-        second = staff.StaffId("second")
+        second = staff.StaffId("01a00000-0000-7000-8000-000000000002")
         members = staff.StaffSnapshot((
             staff.StaffRow(keeper, "producer", "morty", staff.StaffRoot(), current_session=keeper),
             staff.StaffRow(second, "producer", "second", staff.StaffRoot(), current_session=second),

@@ -11,7 +11,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from scripts.production import change_review, list_destination, list_records, old_changes, staff, the_list
+from scripts.production import change_review, list_destination, list_records, old_changes, producer_names, staff, the_list
 from scripts.review_links import list_page
 
 
@@ -37,20 +37,33 @@ def _item(*, title: str = "Bug: the page stops", done_when: str = "", closing_wo
 class RowTextTest(unittest.TestCase):
     def test_a_check_with_the_words_of_the_change_says_no_check(self) -> None:
         item = _item(done_when="A test run starts again.")
-        row = old_changes._merge_row(item, "4f67de50aa", old_changes.MergeText(True, "", ""), "sdlc")  # pyright: ignore[reportPrivateUsage]
+        row = old_changes._merge_row(item, "4f67de50aa", old_changes.MergeText(True, "", ""), "sdlc", frozenset())  # pyright: ignore[reportPrivateUsage]
         self.assertEqual((row.change, row.check), ("A test run starts again.", old_changes.NO_CHECK))
 
     def test_a_subject_row_takes_the_done_when_line_as_its_check(self) -> None:
         item = _item(done_when="A test run starts again.")
-        row = old_changes._merge_row(item, "4f67de50aa", old_changes.MergeText(True, "Cost read", ""), "sdlc")  # pyright: ignore[reportPrivateUsage]
+        row = old_changes._merge_row(item, "4f67de50aa", old_changes.MergeText(True, "Cost read", ""), "sdlc", frozenset())  # pyright: ignore[reportPrivateUsage]
         self.assertEqual((row.change, row.check), ("Cost read", "A test run starts again."))
 
     def test_a_whole_item_never_shows_the_bare_fault_title(self) -> None:
-        self.assertEqual(old_changes.whole_item_change(_item(closing_words="Closed by nate on the Studio.")),
+        self.assertEqual(old_changes.whole_item_change(_item(closing_words="Closed by nate on the Studio."), frozenset()),
                          "Repaired: the page stops")
         self.assertEqual(old_changes.whole_item_change(_item(title="Bring the tool up to date",
-                                                             item_type=list_records.ItemType.TASK)),
+                                                             item_type=list_records.ItemType.TASK), frozenset()),
                          "Done: Bring the tool up to date")
+
+    def test_a_close_note_from_a_renamed_producer_is_a_note_by_either_name(self) -> None:
+        owner = staff.StaffId("01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a")
+        producer = staff.StaffRow(owner, "producer", "ada", staff.StaffRoot(), current_session=owner, former_names=("morty",))
+        unit = staff.StaffRow(staff.StaffId("unit-id"), "unit", "grace", staff.ReportsTo(owner), current_session=owner)
+        names = producer_names.producer_names(staff.StaffSnapshot((producer, unit)))
+        self.assertEqual(names, frozenset(("ada", "morty")))
+        for note in ("Ada closed it after the check.", "morty: delivered on the Studio page."):
+            self.assertEqual(old_changes.whole_item_change(_item(closing_words=note), names), "Repaired: the page stops")
+        self.assertEqual(old_changes.whole_item_change(_item(closing_words="Grace kept the order."), names),
+                         "Grace kept the order.")
+        self.assertEqual(old_changes.whole_item_change(_item(closing_words="Adapters keep the order."), names),
+                         "Adapters keep the order.")
 
 
 class NamedItemsTest(unittest.TestCase):

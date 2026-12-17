@@ -157,7 +157,7 @@ LOCAL_MACHINE = LocalMachine()
 
 @dataclass(frozen=True)
 class ScalerMachine:
-    """The cloud gate starts a new box for each run, so no transport reaches it. Bob repairs it."""
+    """The cloud gate starts a new box for each run, so no transport reaches it. The producer repairs it."""
 
 
 SCALER_MACHINE = ScalerMachine()
@@ -258,7 +258,7 @@ def transport_for(target: RegisteredTarget) -> Transport:
 
 
 def nate_repairs(transport: Transport) -> bool:
-    """Nate repairs a local or plain SSH machine that does not answer. Bob repairs a Hana or cloud gate machine."""
+    """Nate repairs a local or plain SSH machine that does not answer. The producer repairs a Hana or cloud gate machine."""
     from scripts.build_targets.execution_transport import HanaGpuNextestTransport
 
     return not isinstance(transport, HanaGpuNextestTransport | ScalerMachine)

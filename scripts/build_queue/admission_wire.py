@@ -640,7 +640,7 @@ REPLACED_REASON = "a newer run of this unit took its place"
 # A withdrawn run records itself as the run that took its place, so this reason needs no saved field (List 590).
 WITHDRAWN_REASON = "its unit withdrew this waiting run"
 # A refusal under the List 845 rule starts with this text; the client prints it as a rule, not an outage.
-# nate via bob, Dec 9 08:44 HKT (List 2602): one line, first, so the refusal never reads as a missing argument.
+# nate via the producer, Dec 9 08:44 HKT (List 2602): one line, first, so the refusal never reads as a missing argument.
 NAMED_MACHINES_RULE = "You may not ask for a machine; only a producer can authorize a named machine."
 
 
@@ -850,9 +850,6 @@ class PlacementResourceWait:
     reason: str
     holder: placement.ResourceHolder = field(default_factory=lambda: placement.ResourceHolderUnknown())
     aws_gate_refusal: records.AwsGateRefusal = field(default_factory=lambda: records.NoAwsGateRefusal(), kw_only=True)
-
-
-MAC_ASSIGNMENT_HOLD_PREFIX = "held by "
 
 
 @dataclass(frozen=True)

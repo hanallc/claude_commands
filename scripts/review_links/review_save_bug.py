@@ -191,7 +191,8 @@ def _send(message: str) -> str:
 
 
 def _repeat() -> int:
-    return conf.read_or_repository("accounts", missing_keys_from_repository=True).whole("fault_bug.repeat_minutes") * 60
+    settings = conf.read_or_repository("review_links", missing_keys_from_repository=True)
+    return settings.whole("save_fault.repeat_minutes") * 60
 
 
 def _retry_seconds() -> float:

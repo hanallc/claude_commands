@@ -249,7 +249,8 @@ An interrupted command with the same words resumes the filing until it prints th
 `investigation.py remove --id I<n>` removes the entry from Review and keeps its native record as List evidence.
 The owner or a parent in the staff chain can remove it. A parent supplies `--owner <staff ID>`.
 
-The List stores `nate`, `dwight`, or the fixed staff ID of the requester.
+The List stores `nate`, the fixed staff ID of the requester, or a filing session that has no staff row. It stores no name.
+The reader refuses a name, and the refusal names the record, the value and `repair_list_requesters.py --write`.
 Studio shows the staff name as plain text. The Added log records the same requester.
 `the_list.py add` uses the staff member in the exported session as the default requester.
 It refuses an exported session that has no current staff owner.

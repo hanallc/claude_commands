@@ -22,6 +22,7 @@ GUEST_GATE_REASON_LABEL = "mac-linux"
 SCALER_GATE_REASON_LABEL = "aws"
 GATE_REASON_LABELS = (LOCAL_GATE_REASON_LABEL, GUEST_GATE_REASON_LABEL, SCALER_GATE_REASON_LABEL)
 CLOUD_SLOTS_FULL_REASON = "cloud slots full"
+MAC_ASSIGNMENT_HOLD_PREFIX = "held by "
 HANA_GPU_RUN_LIMIT_WAIT = "All Hana GPU claims are in use"
 TARGET_READING_UNAVAILABLE = "the target reading is unavailable"
 
@@ -709,8 +710,6 @@ class AllTargetsExcluded:
 
 def waits_for_capacity(reason: str) -> bool:
     """The queue can send either a reason code or its display text."""
-    from scripts.build_queue.admission_wire import MAC_ASSIGNMENT_HOLD_PREFIX
-
     return (reason in ("busy", PLACEMENT_REASON_TEXT["busy"], "starting", "blocked", TARGET_HELD,
                        HANA_GPU_RUN_LIMIT_WAIT, CLOUD_SLOTS_FULL_REASON, "waiting for an earlier request",
                        "a newer copy has priority")

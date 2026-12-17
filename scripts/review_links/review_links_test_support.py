@@ -553,7 +553,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
 
     def list_keeper_item(self, title: str) -> tuple[staff.StaffRow, list_records.ListItem]:
         """Add an item through a morty row that only a patched staff snapshot names."""
-        morty = staff.StaffRow(staff.StaffId("fixture-morty"), "producer", "morty", staff.StaffRoot(),
+        morty = staff.StaffRow(staff.StaffId("01a00000-0000-7000-8000-0000000000f1"), "producer", "morty", staff.StaffRoot(),
                                current_session=staff.StaffId("fixture-morty-session"))
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\n")
         with patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((morty,))):

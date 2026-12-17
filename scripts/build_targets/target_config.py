@@ -151,7 +151,7 @@ LINUX_ONLY_LOCAL_REASON = "the package has Linux-only code"
 
 
 def linux_targets(registry: conf.ConfigRead) -> frozenset[str]:
-    """The configured Linux targets, AWS included; a linux-only step goes to any free one (L2602 part a, bob 11:22)."""
+    """The configured Linux targets, AWS included; a linux-only step goes to any free one (L2602 part a, producer 11:22)."""
     return frozenset(target.name for target in read_registered_targets(configuration=registry, purpose=RegistryRead.PLACEMENT)
                      if isinstance(target, ScalerTarget) or target.platform == "linux")
 

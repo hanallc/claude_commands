@@ -49,9 +49,9 @@ from scripts.agents.staff_record import (
     declares_merge_checkout as declares_merge_checkout,
     retain_local_staff_read as retain_local_staff_read,
 )
-from scripts.lib import git_files, ssh_text
+from scripts.lib import conf, git_files, ssh_text
 from scripts.production.development_roles import (
-    BaseKind, base_kind, document_job_admits, document_job_caller_kind, is_test_kind, is_test_role, staff_kind,
+    BaseKind, base_kind, document_job_caller_kind, is_test_kind, is_test_role, staff_kind,
 )
 
 # The status line imports this module on each refresh. Defer imports for other paths.
@@ -92,6 +92,8 @@ class Duty(StrEnum):
     BUILD_READING_ALERTS = "build-reading-alerts"
     ACCOUNT_FAULTS = "account-faults"
     SAVE_FAULTS = "save-faults"
+    # The receiver of the line that `worktrees.py finish` prints for a pushed branch that is not on main.
+    KEPT_BRANCHES = "kept-branches"
     # The showrunner whose name fills the agent values of push text examples (List 3021).
     SAMPLE_ALERT_MESSAGE_AGENT = "sample-alert-message-agent"
 
@@ -271,12 +273,9 @@ class StaffSlotBusy(StaffRefused):
     """Another operation holds the member slot."""
 
 
-class DocumentJobsClosed(StaffRefused):
-    """The live setting does not admit new document jobs."""
-
-
 DOCUMENT_JOB_STAFF_HELP = "Run `~/.claude/scripts/lib/py ~/.claude/scripts/production/staff.py show --live` to check the current staff rows."
-HELD_DESIGN_HELP = "Run `~/.claude/scripts/lib/py ~/.claude/scripts/astra/design_roles.py list` to find a held role."
+HELD_DESIGN_HELP = ("Use --resume only for an existing held role. Omit --resume to start a fresh job. "
+                    + "Run `~/.claude/scripts/lib/py ~/.claude/scripts/astra/design_roles.py list` to list held roles.")
 ASTRA_REVIEW_HELP = ("A producer starts an Astra designer with astra_review.py: write a brief file, then run "
                      "`~/.claude/scripts/lib/py ~/.claude/scripts/astra/astra_review.py <brief file> <focus words>` in the background.")
 
@@ -2886,8 +2885,6 @@ def _remote(arguments: list[str], *, input_text: str | None = None, machine: str
     if done.returncode == 2:
         if reason.startswith("StaffSlotBusy: "):
             raise StaffSlotBusy(reason.removeprefix("StaffSlotBusy: "))
-        if reason.startswith("DocumentJobsClosed: "):
-            raise DocumentJobsClosed(reason.removeprefix("DocumentJobsClosed: "))
         if reason.startswith("StaffRefused: "):
             raise StaffRefused(reason.removeprefix("StaffRefused: "))
         if reason.startswith("StaffAbsent: "):
@@ -4282,8 +4279,6 @@ def reserve_document_job_host(caller: StaffRow, job_id: str, digest: str, host: 
     plan_paths = _document_job_plan_paths(plan_paths)
     with file_lock.exclusive(path.parent.parent / "reserve.lock"):
         if not path.exists():
-            if not document_job_admits(current.kind):
-                raise DocumentJobsClosed(f"The staff authority uses held design roles. {HELD_DESIGN_HELP}")
             if plan_paths:
                 _require_unclaimed_document_paths(path, plan_paths)
             fields = {"digest": digest, "host": host, "request_digest": request_digest, "plan_paths": list(plan_paths)}
@@ -6233,6 +6228,56 @@ def publish_native_ids(expected: StaffSnapshot, identities: Mapping[StaffId, Sta
     return _record_transaction(edit)
 
 
+LIST_KEEPER_KEY = "page.list.owner"
+_LIST_KEEPER_CHECK = "~/.claude/scripts/lib/py ~/.claude/scripts/lib/conf.py get console page.list.owner"
+
+
+def row_check(staff_id: StaffId) -> str:
+    """The command that shows one staff row, for a refusal text."""
+    return f"~/.claude/scripts/lib/py ~/.claude/scripts/production/staff.py get {staff_id}"
+
+
+class ListKeeperUnset(StaffRefused):
+    """page.list.owner in config/console.conf gives no List producer staff ID."""
+
+    def __init__(self, cause: str) -> None:
+        super().__init__(f"{LIST_KEEPER_KEY} in config/console.conf gives no List producer staff ID: {cause}. "
+                         + f"Check it with: {_LIST_KEEPER_CHECK}")
+
+
+def list_keeper_id(settings: conf.ConfigRead | None = None) -> StaffId:
+    """The fixed staff ID of the List producer: page.list.owner in config/console.conf (List 2946).
+
+    This is the one reader of the key. Raise ListKeeperUnset when the key has no usable staff ID.
+    """
+    try:
+        configured = (conf.read_or_repository("console") if settings is None else settings).origin(LIST_KEEPER_KEY, str)
+    except (OSError, ValueError) as error:
+        raise ListKeeperUnset(str(error)) from error
+    if isinstance(configured, conf.UnavailableValue):
+        raise ListKeeperUnset(configured.reason)
+    if not configured.value.strip():
+        raise ListKeeperUnset("the value is empty")
+    if not _valid_id(configured.value):
+        raise ListKeeperUnset(f"{configured.value!r} is not a staff ID")
+    return StaffId(configured.value)
+
+
+def require_list_producer_id(rows: Iterable[StaffRow], action: str) -> StaffId:
+    """Give the List producer ID before a producer is renamed or retired (List 3016).
+
+    Refuse when page.list.owner gives no staff ID of a producer row: the change could then remove the List producer.
+    """
+    try:
+        keeper = list_keeper_id()
+    except ListKeeperUnset as error:
+        raise StaffRefused(f"No producer can be {action}: {error}") from error
+    if not any(row.id == keeper and base_kind(row.kind) == "producer" for row in rows):
+        raise StaffRefused(f"No producer can be {action}: {LIST_KEEPER_KEY} is {keeper}, and no producer row has this ID. "
+                           + f"Check the row with: {row_check(keeper)}")
+    return keeper
+
+
 # A rename keeps the old name of these kinds, so a send to the old name can name the new one.
 FORMER_NAME_KINDS = frozenset(("unit", "producer", "showrunner"))
 
@@ -6259,7 +6304,7 @@ def rename(staff_id: StaffId, new_name: str, *,
                 validate_unit_name_for_write(new_name)
             elif base_kind(row.kind) == "producer":
                 validate_name(row.kind, new_name)
-                if row.name.casefold() == "morty" or row.awaits_legacy_removal:
+                if row.id == require_list_producer_id(rows, "renamed") or row.awaits_legacy_removal:
                     raise StaffRefused(f"{row.name}: this producer cannot be renamed")
                 _require_available_current_name(new_name, others)
                 require_available_name(new_name, others)

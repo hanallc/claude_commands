@@ -1,10 +1,11 @@
 # Fresh designer and reviewer jobs
 
-A test producer, showrunner, or unit director can start a fresh job for a document.
-A live caller can start a fresh job when its host and the staff authority read `new_open=false`.
-The setting `new_open.<host>` overrides `new_open` on that host.
-If either host keeps held roles, the fresh job command refuses new live requests.
-In that case, `/astra_review` uses a held reviewer when one exists or uses its legacy launch route.
+Producers, showrunners and unit directors start a fresh job by default. This includes test callers.
+A fresh job leaves existing held roles intact.
+Use `/astra_review --resume <document>` for a held reviewer.
+Use `assign.sh --role designer --resume --document <path> --prompt <file>` for a held designer.
+Use `--role reviewer` for a held reviewer. Supply exactly one document.
+Both commands refuse the request if the document lacks the requested held role.
 The caller can start a job with or without an open unit phase.
 A call for a designer or a reviewer asks for a high end design or a high end review.
 Use `worker.review` for the normal code review of a unit.

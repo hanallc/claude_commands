@@ -2744,6 +2744,25 @@ class RosterTests(unittest.TestCase):
 
 
 
+    def test_codex_pane_replaces_the_daemon_row_for_the_same_thread(self) -> None:
+        home = self.account_note(2)
+        owner = codex_daemon.CodexDaemon(home, home / "app-server-control" / "daemon.sock")
+        session = self._daemon_sessions()[1]
+        address = f"codex:{session.thread_id}"
+        place = herdr.HerdrPlace("native", "w2C:p1K")
+        pane = roster.RosterEntry(
+            machine="natedev", kind="codex", role="freestanding", name="", status="working",
+            reach=roster.Messageable(address), cwd=session.cwd, showrunner=roster.NoShowrunner(),
+            director=roster.NoDirector(), assignment=roster.NotAWorker(), thread=roster.CodexThread(session.thread_id),
+            account=roster.AccountLabel("codex2"), pane=place,
+        )
+        with (mock.patch.object(codex_daemon, "read_daemons", return_value=[codex_daemon.DaemonRead(owner, [session])]),
+              mock.patch.object(roster, "_herdr_codex_panes", return_value=roster.Roster([pane], []))):
+            found = roster.roster(os.environ, roster.ThisMachine())
+        route = send.resolve_recipient(address, send.LocalOnly(), found)
+        self.assertEqual(route, send.CodexPaneRecipient(address, place, session.thread_id))
+        self.assertEqual([entry for entry in found.entries if entry.thread == pane.thread], [pane])
+
     def test_daemon_rows_use_the_home_holding_the_socket(self) -> None:
         home = self.account_note(1)
         _ = self.account_note(2)

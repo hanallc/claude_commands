@@ -273,7 +273,7 @@ class PushoverTests(unittest.TestCase):
         return code, urllib.parse.parse_qs(sent[0].decode()) if sent else {}
 
     def go_item(self) -> list_records.ListItem:
-        keeper = staff.StaffId("morty-fixture")
+        keeper = staff.StaffId("01a00000-0000-7000-8000-0000000000f5")
         member = staff.StaffRow(keeper, "producer", "morty", staff.StaffRoot(), current_session=keeper)
         members = staff.StaffSnapshot((member,))
         for reader in ("snapshot", "authority_snapshot"):

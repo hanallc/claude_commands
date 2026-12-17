@@ -499,7 +499,6 @@ TEST_CONFIG_DEFAULTS = {
     ),
     "design_roles.conf": (
         "host=natedev\n"
-        "new_open=true\n"
         "# Interrupt a document job after this many minutes without transcript activity.\n"
         "# whole: 1..\n"
         "document_job_idle_limit_minutes=30\n"
