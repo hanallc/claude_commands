@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, cast
 from uuid import uuid4
 
-from scripts.notify import push_reference, push_texts, reply_asks, text_asks
+from scripts.notify import push_reference, push_samples, push_texts, reply_asks, text_asks
 
 from scripts.lib.user_zone import user_zone, user_zone_name, zone_label  # noqa: E402
 from scripts.lib import agent_program, conf, installed_tools, models_registry, nix_env, session_folder
@@ -2557,7 +2557,7 @@ def texts(ids: list[str], approve: bool = False, *, runner: ProcessRunner = run_
                 print(f"{entry.id} approved with the words {response.words!r}.")
                 continue
         for example in entry.examples:
-            rendered = push_texts.render_entry(entry, example.values)
+            rendered = push_texts.render_entry(entry, push_samples.example_values(example))
             draft = Draft(rendered.sender, {"note": "0", "decision": "1", "blocked": "2"}[rendered.need],
                           rendered.posted_title, rendered.action, rendered.posted_body, False, rendered.session)
             if timeout_seconds is None:
@@ -2593,7 +2593,12 @@ def ask_text(text_id: str) -> int:
     if entry is None:
         print(f"review: unknown push text ID {text_id}.", file=sys.stderr)
         return 2
-    examples = [(example.name, push_texts.render_entry(entry, example.values)) for example in entry.examples]
+    try:
+        examples = [(example.name, push_texts.render_entry(entry, push_samples.example_values(example)))
+                    for example in entry.examples]
+    except push_samples.SampleAgentMissing as error:
+        print(f"review: {error}", file=sys.stderr)
+        return 2
     try:
         text_asks.open_ask(entry.id, push_texts.fingerprint(entry), session, pane, datetime.now().astimezone())
     except OSError as error:
@@ -2615,7 +2620,12 @@ def show_text(text_id: str) -> int:
     entries = push_texts.catalog()
     for entry in entries:
         if entry.id == text_id:
-            print(push_texts.shown(entry))
+            try:
+                values = push_samples.example_values(entry.examples[0])
+            except push_samples.SampleAgentMissing as error:
+                print(f"review: {error}", file=sys.stderr)
+                return 2
+            print(push_texts.shown(entry, values))
             return 0
     print(f"No template named {text_id}.\n\n{push_texts.listing(entries)}")
     return 1
