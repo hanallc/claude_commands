@@ -16,10 +16,17 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, Self, cast, override
 from unittest.mock import patch
-from scripts.accounts import moves
-from scripts.agents import stop_resume
+from scripts.accounts import moves, refusal_watch
+from scripts.agents import restart, stop_resume
 from scripts.agents.stop_results import ClaudeStartState
-from scripts.production import staff
+from scripts.herdr import herdr, pane_reader, worker_panes
+from scripts.lib.fsync_test_support import fsync_skipped
+from scripts.message import send
+from scripts.production import showrunners, staff, unit_lookup
+from scripts.review_links import accounts_page
+
+# A move imports these on first use. The world imports them with the test module, so a test times only its move.
+_MOVE_MODULES = (refusal_watch, restart, worker_panes, send, showrunners, unit_lookup, accounts_page)
 
 
 _NO_SOURCES: Mapping[str, str] = MappingProxyType({})
@@ -145,10 +152,16 @@ class WorldSession:
     pid: int
     launched: datetime
     stops: bool = True
+    starts: bool = True
 
     @property
     def proc_start(self) -> str:
         return f"world-{self.pid}"
+
+    @property
+    def running(self) -> bool:
+        """A stopped session keeps pid 0 until a start gives it a new process."""
+        return self.pid != 0
 
 
 class MoveWorld(ExitStack):
@@ -161,6 +174,7 @@ class MoveWorld(ExitStack):
         self.sessions: dict[str, WorldSession] = {}
         self.logins: dict[str, str] = {}
         self._next_pid: int = 40_000
+        self._snapshot: staff.StaffSnapshot = staff.StaffSnapshot(())
 
     @override
     def __enter__(self) -> Self:
@@ -180,19 +194,25 @@ class MoveWorld(ExitStack):
         from scripts.whoami import account
 
         self.home = self.enter_context(world_home("Asia/Ho_Chi_Minh", "home@example.invalid"))
+        _ = self.enter_context(fsync_skipped())
         (self.home / ".claude/projects/world").mkdir(parents=True)
         WorldTime.at = self.start
         for module in self._clocked_modules():
             _ = self.enter_context(patch.object(module, "datetime", WorldTime))
-        # The process edge: a made-up pid table stands in for processes, sockets, panes and the stop and start.
+        # The process edge: a made-up pid table stands in for processes and sockets, and the per-member signal and start.
         for module in (session_records, status_sessions):
             _ = self.enter_context(patch.object(module, "process_start", side_effect=self._process_start))
             _ = self.enter_context(patch.object(module, "running_session", side_effect=self._running))
             _ = self.enter_context(patch.object(module, "messaging_socket_exists", side_effect=self._running))
         _ = self.enter_context(patch.object(account, "process_config_dir", side_effect=self._config_dir))
         _ = self.enter_context(patch.object(accounts, "session_started_at", side_effect=self._started_at))
-        _ = self.enter_context(patch.object(stop_resume, "_run_moves", side_effect=self._run_moves))
-        _ = self.enter_context(patch.object(stop_resume, "_run_scheduled_moves", side_effect=self._run_scheduled))
+        _ = self.enter_context(patch.object(pane_reader, "run_program", side_effect=self._herdr))
+        # The world has no Herdr panes to prove a unit restart from, so it grants that proof, as test_stop_move does.
+        _ = self.enter_context(patch.object(stop_resume, "_unit_restart_refusals", return_value={}))
+        _ = self.enter_context(patch.object(pane_reader, "native_process", side_effect=self._native_process))
+        _ = self.enter_context(patch.object(herdr, "check_native_target", side_effect=self._native_target))
+        _ = self.enter_context(patch.object(stop_resume, "_signal_process", side_effect=self._signal))
+        _ = self.enter_context(patch.object(stop_resume, "_resume_move", side_effect=self._resume))
         _ = self.enter_context(patch.object(stop_resume, "_send_move_push"))
         _ = self.enter_context(patch.object(stop_resume, "_alert_pending_moves"))
         _ = self.enter_context(patch.object(pane_record, "read_strict", return_value={}))
@@ -201,7 +221,7 @@ class MoveWorld(ExitStack):
         _ = self.enter_context(patch.object(staff, "initial_snapshot", side_effect=self._staff))
         for name in ("run", "Popen"):
             _ = self.enter_context(patch.object(subprocess, name, side_effect=AssertionError("the world runs no process")))
-        _ = self.enter_context(patch.object(os, "kill", side_effect=AssertionError("the world signals no process")))
+        _ = self.enter_context(patch.object(os, "kill", side_effect=self._kill))
         _ = self.enter_context(patch.object(role_map, "ssh_role_map", side_effect=AssertionError("the world uses no ssh")))
         for name in ("create_connection", "getaddrinfo"):
             _ = self.enter_context(patch.object(socket, name, side_effect=AssertionError("the world uses no network")))
@@ -255,6 +275,8 @@ class MoveWorld(ExitStack):
     def settle(self) -> None:
         """Write updatedAt in each starting record, as Claude does soon after a start."""
         for session in self.sessions.values():
+            if not session.running:
+                continue
             path = self.home / "sessions" / f"{session.pid}.json"
             record = cast(dict[str, object], json.loads(path.read_text()))
             if "updatedAt" not in record:
@@ -310,14 +332,17 @@ class MoveWorld(ExitStack):
         _ = (self.home / "sessions" / f"{session.pid}.json").write_text(json.dumps(record))
 
     def _staff(self) -> staff.StaffSnapshot:
-        return staff.StaffSnapshot(tuple(staff.StaffRow(
-            staff.StaffId(session.session_id), session.kind, session.name, staff.StaffRoot(),
-            current_session=staff.StaffId(session.session_id),
-            unit_type=staff.UnitDetails("direct") if session.kind == "unit" else staff.NotUnit())
-            for session in self.sessions.values()))
+        """One staff row for each session; a move changes no row, so the snapshot is built once per session set."""
+        if len(self._snapshot.rows) != len(self.sessions):
+            self._snapshot = staff.StaffSnapshot(tuple(staff.StaffRow(
+                staff.StaffId(session.session_id), session.kind, session.name, staff.StaffRoot(),
+                current_session=staff.StaffId(session.session_id),
+                unit_type=staff.UnitDetails("direct") if session.kind == "unit" else staff.NotUnit())
+                for session in self.sessions.values()))
+        return self._snapshot
 
     def _by_pid(self, pid: int) -> WorldSession | None:
-        return next((session for session in self.sessions.values() if session.pid == pid), None)
+        return next((session for session in self.sessions.values() if session.running and session.pid == pid), None)
 
     def _process_start(self, pid: int) -> str:
         session = self._by_pid(pid)
@@ -326,6 +351,13 @@ class MoveWorld(ExitStack):
     def _running(self, record: Mapping[str, object], **_options: object) -> bool:
         session = self._by_pid(cast(int, record["pid"]))
         return session is not None and session.proc_start == record.get("procStart")
+
+    def _kill(self, pid: int, signal_number: int) -> None:
+        """Answer a liveness probe (signal 0) from the pid table; send no real signal."""
+        if signal_number != 0:
+            raise AssertionError("the world signals no process")
+        if self._by_pid(pid) is None:
+            raise ProcessLookupError(pid)
 
     def _config_dir(self, pid: int) -> object:
         from scripts.accounts import accounts
@@ -342,19 +374,41 @@ class MoveWorld(ExitStack):
             return accounts.NoRunningSessionStart()
         return session.launched
 
-    def _move(self, identity: str, target: str) -> stop_resume.MoveResult:
+    @staticmethod
+    def _herdr(argv: list[str], *_options: object, **_named: object) -> subprocess.CompletedProcess[str]:
+        """The made-up Herdr has no workspaces, tabs or panes."""
+        kind, action = (argv[3:5] + ["", ""])[:2]
+        if action != "list":
+            raise AssertionError(f"the world Herdr has no {kind} {action}")
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {f"{kind}s": []}}), "")
+
+    def _native_process(self, pid: int, _kind: str, *_options: object) -> pane_reader.NativeAgentProcess:
+        """The Claude runtime of a made-up process names its conversation, as the real environment does."""
+        session = self._by_pid(pid)
+        if session is None:
+            raise ProcessLookupError(pid)
+        return pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(session.session_id), session.proc_start, {})
+
+    def _native_target(self, pid: int, kind: str, expected: pane_reader.NativeAgentProcess) -> bool:
+        return self._native_process(pid, kind) == expected
+
+    def _signal(self, pid: int, number: int) -> None:
+        """A stop signal ends the made-up process; a session that does not stop refuses the signal."""
+        session = self._by_pid(pid)
+        if session is None:
+            raise ProcessLookupError(pid)
+        if not session.stops:
+            raise PermissionError(f"signal {number} to pid {pid}: operation not permitted")
+        (self.home / "sessions" / f"{session.pid}.json").unlink()
+        session.pid = 0
+
+    def _resume(self, identity: str, target: str, *_options: object) -> stop_resume.ClaudeUp | stop_resume.ResumeFailed:
+        """Start one stopped member on the target account, with a starting registry record."""
         session = self.sessions.get(identity)
         if session is None:
-            return stop_resume.StopFailed(identity, "not a made-up session")
-        if not session.stops:
-            return stop_resume.StopFailed(identity, "the session did not stop")
-        (self.home / "sessions" / f"{session.pid}.json").unlink()
+            return stop_resume.ResumeFailed(identity, "not a made-up session")
+        if not session.starts:
+            raise OSError("the made-up launch failed")
         session.pid, session.account, session.launched = self._pid(), target, WorldTime.at
         self._write_record(session, starting=True)
         return stop_resume.ClaudeUp(identity, "w1:p1", target, pid=session.pid)
-
-    def _run_moves(self, selected: list[str], target: str, **_options: object) -> list[stop_resume.MoveResult]:
-        return [self._move(identity, target) for identity in selected]
-
-    def _run_scheduled(self, selected: list[str], target: str, **_options: object) -> list[stop_resume.MoveResult]:
-        return [self._move(identity, target) for identity in selected]
