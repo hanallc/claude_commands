@@ -1316,6 +1316,11 @@ def locate_native_submission(address: SubmissionAddress, hint: RequestFile,
     """Find the request by its native identity, using the receipt as a hint."""
     paths = _hint_paths(address, hint)
     owner = hint.owner if paths and isinstance(hint, NativeSubmissionDestination) else address.recipient_id
+    if (paths and isinstance(hint, NativeSubmissionDestination) and address.kind == SubmissionKind.QUESTION
+            and hint.path.parent.name == "unallocated-list" and not hint.path.exists()):
+        current = update_registration.numbered_question(owner, hint.id, request_id=address.request_id)
+        if current is not None:
+            paths = (current.path, *paths)
     unreadable: OSError | None = None
     for path in paths:
         try:

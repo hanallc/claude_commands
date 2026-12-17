@@ -1198,6 +1198,11 @@ class QuestionRecord:
     read_snapshot: Outstanding | ParseQuestionFromFields = field(
         default=ParseQuestionFromFields(), repr=False, compare=False)
 
+    source_name: str = field(default="", compare=False)
+    pending_id: str = ""
+    delivery_id: str = field(default="", compare=False)
+    reply_unavailable: str = field(default="", compare=False)
+    supersedes: str = field(default="", compare=False)
     answer_words: str = field(default="", compare=False)
     check_owner: Callable[[list_records.ItemOwner], None] | None = field(default=None, compare=False)
     guard_action: QuestionAction | None = field(default=None, compare=False)
@@ -1260,10 +1265,15 @@ def _list_issue(path: Path, sources: list[Path] | None = None) -> Issue:
     pending = next((message for message in reversed(asks.values())
                     if message.id not in replies and message.id not in conversation.cancelled), None)
     if pending is not None and isinstance(pending.time, datetime):
+        if pending is not conversation.messages[0]:
+            fields["waiting_why"] = pending.words
         fields["followup"] = {"text": pending.words, "sent": pending.time.isoformat(timespec="minutes"), "recipient": pending.recipient}
     else:
         _ = fields.pop("followup", None)
-    exchanges = [{"followup": asks[key].words, "reply": reply.words} for key, reply in replies.items() if key in asks]
+    exchanges = [{"followup": asks[key].words, "reply": reply.words,
+                  **({"review_unavailable": reply.review_unavailable} if reply.review_unavailable else {}),
+                  **({"question_id": asks[key].source_slot} if asks[key].source_slot else {})}
+                 for key, reply in replies.items() if key in asks]
     if exchanges:
         fields["followups"] = exchanges
         events = list(review_events.decode(str(fields.get("review_log", ""))))
@@ -1280,13 +1290,16 @@ def _list_issue(path: Path, sources: list[Path] | None = None) -> Issue:
         latest = next(reply for key, reply in reversed(replies.items()) if key in asks)
         if isinstance(latest.time, datetime):
             fields["answered_at"] = latest.time.isoformat()
-    return Issue(path, {"record_type": ["question"], "status": [status], "production_id": [owner],
+    name = path.name
+    if isinstance(row.native_question, list_records.NativeQuestionItem) and row.native_question.source_key.startswith("question/"):
+        name = row.native_question.source_key.rsplit("/", 1)[-1]
+    return Issue(path, {"record_type": ["question"], "source_name": [name], "status": [status],
+                        "pending_id": [pending.id if pending else ""], "production_id": [owner],
                         "asked_by": [str(fields["asked_by"])], "registration": [json.dumps(fields)]})
 
 
 def _allocate_question(record: QuestionRecord, members: staff.StaffSnapshot) -> QuestionRecord:
-    if ("review_submission" in record.item and
-            record_store.list_keeper(conf.read_or_repository("console"), members) is None):
+    if record_store.list_keeper(conf.read_or_repository("console"), members) is None:
         store = list_records.UnallocatedQuestions(record.owner)
         return replace(record, path=store.path("L" + _numbered_question_id(record)[1:]))
     allocate = cast(Callable[[staff.StaffId, staff.StaffSnapshot], Path], _list_module().allocate_question)
@@ -1301,7 +1314,7 @@ def _create_question(record: QuestionRecord, members: staff.StaffSnapshot) -> No
 
 def staff_question_source_key(record: QuestionRecord) -> str:
     """Identify the native question in the List."""
-    return f"question/{record.owner}/{record.path.name}"
+    return f"question/{record.owner}/{record.source_name or record.path.name}"
 
 
 def question_records(production: QuestionScope, identities: QuestionStaff, *, strict: bool = False) -> list[QuestionRecord]:
@@ -1490,7 +1503,9 @@ def _question_records(issues: list[Issue], *, legacy_owner: str = "") -> list[Qu
         if closed_by:
             item["closed_by"] = closed_by
         owner = record_store.record_owner(record_store.RecordKind.QUESTION, issue, legacy_owner)
-        records.append(QuestionRecord(path, owner, staff.StaffId(asker), item, status, parsed))
+        records.append(QuestionRecord(path, owner, staff.StaffId(asker), item, status, parsed,
+                                      source_name=issue.value("source_name") if list_question_path(path) else "",
+                                      pending_id=issue.value("pending_id") if list_question_path(path) else ""))
     return records
 
 
@@ -2132,7 +2147,10 @@ def _save_refusal_question(path: Path, owner: staff.StaffId, asker: staff.StaffR
     record = QuestionRecord(path, owner, asker.id, item, "open")
     members = staff.snapshot()
     with wrap_question_locks(owner, wait=False), question_numbers(wait=False) as numbers:
-        identity = numbers.next_id(path.parent)
+        try:
+            identity = numbers.next_id(path.parent)
+        except OSError as error:
+            raise OSError(f"cannot assign a question number: {error}") from error
         record.item["review_id"] = identity
         record = _allocate_question(record, members)
         with numbers.write(record.path, identity, owner, folder=path.parent, new_record=True):
@@ -2956,9 +2974,9 @@ def keyed_question(production: QuestionScope, identities: QuestionStaff, key: re
     return matches[0] if matches else None
 
 
-def numbered_question(owner: staff.StaffId, identity: str, *folders: Path) -> QuestionRecord | None:
+def numbered_question(owner: staff.StaffId, identity: str, *folders: Path, request_id: str = "") -> QuestionRecord | None:
     """Read one staff question by its fixed owner and number."""
-    return _find_question(owner, identity, "questions", *folders)
+    return _find_question(owner, identity, "questions", *folders, request_id=request_id)
 
 def _ask_recipient(production: QuestionScope, text: str, parts: QuestionParts,
                    identities: QuestionStaff, outgoing: QuestionFromReview) -> QuestionRecord:
@@ -3332,7 +3350,8 @@ def _write_selected_item(selected: OpenItemRecord, zone: ZoneInfo, action: Quest
                     current.item["closed_by"] = closed_by
                 save_history = None if history is None else lambda: history(path, current.item, now)
                 saved = replace(current, status="closed" if close else current.status,
-                                guard_action=action if protect_followup else None, answer_words=answer_words)
+                                guard_action=action if protect_followup else None, answer_words=answer_words,
+                                delivery_id=selected.delivery_id)
                 # TEMPORARY: removed in List 2973 phase 2
                 _ = _publish_question(saved, record_history=save_history)
             if action in ("answer", "withdraw"):
@@ -3535,7 +3554,7 @@ def read_filed_staff_question(owner: staff.StaffId, filename: str, members: staf
             raise
         folders = (record_store.default_question_folder(owner),)
     candidates = dict.fromkeys(_matching_question_paths(folders, lambda name: name == filename))
-    candidates.update(dict.fromkeys(path for path in list_question_paths(owner) if path.name == filename))
+    candidates.update(dict.fromkeys(path for path in list_question_paths(owner) if path.name == filename or (filename.startswith("Q") and _list_issue(path).value("source_name") == filename)))
     paths = [path for path in candidates if stat.S_ISREG(path.stat().st_mode)]
     records = selected_question_records(paths, (), None, owner=owner, strict=True)
     if len(records) > 1:
@@ -3608,6 +3627,9 @@ def save_list_question_withdrawal(record: QuestionRecord, withdrawal: ListQuesti
         item["list_withdrawal"] = fields
         item["closed_by"] = withdrawal.source
         saved = replace(current, item=item, status="closed")
+        if list_question_path(current.path):
+            # The caller saves the registration with the close under the List lock.
+            return saved
         if current.status == "closed":
             text = current.path.read_text(encoding="utf-8", newline="")
             # TEMPORARY: removed in List 2973 phase 2
@@ -3707,6 +3729,7 @@ def review_sent_question(record: QuestionRecord, scope: QuestionScope,
             details = new_item_dialog.read_submission(fields)
             wait = details.next_reply_wait(current.item.get("review_id", ""), proof)
             current.item["review_submission"] = {**fields, "reply_wait_revision": wait.reply_wait_revision}
+            current = replace(current, supersedes=current.pending_id)
         # TEMPORARY: removed in List 2973 phase 2
         write_question_record(current)
 
@@ -3767,8 +3790,9 @@ def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKe
             if current != selected:
                 raise record_store.SubmissionError("The selected Question changed.")
             if (followup := current.item.get("followup")) is not None:
-                saved_reply = _save_list_reply(current, staff.snapshot(), words=settled.words,
-                                               question_id=key.request_id, prompt=followup["text"])
+                saved_reply = _save_list_reply(replace(current, reply_unavailable=settled.unavailable or ""),
+                                               staff.snapshot(), words=settled.words,
+                                               question_id=current.pending_id or key.request_id, prompt=followup["text"])
                 if saved_reply is not None:
                     console_text.clear_refusal(review_key)
                     return saved_reply
@@ -3798,6 +3822,17 @@ def _native_reply_target(record: QuestionRecord, text: str, question_id: str
     if "review_submission" in current.item:
         raise RegistrationFailure("reply", "Use the scoped reply from the Review item.")
     exchange = change_routing.delivery_slots(delivery).question
+    if question_id and list_question_path(current.path):
+        conversation = list_records.load_question_item(current.path).conversation
+        if conversation is None:
+            raise RegistrationFailure("reply", "The selected Question changed.")
+        ask = next((message for message in conversation.messages
+                    if message.action is list_exchange.ConversationAction.ASK and message.recipient is not None
+                    and question_id in (message.id, message.source_slot) and message.id not in conversation.cancelled), None)
+        if ask is None or ask.id in conversation.replies():
+            raise RegistrationFailure("reply", "The selected Question is not open.")
+        current.item["followup"] = PendingFollowup(text=ask.words, sent="")
+        return current, delivery_state.NoQuestion()
     if question_id or isinstance(exchange, delivery_state.OpenQuestion):
         saved = console_text.saved_form(text.strip(), reply_review_key(current, question_id))
         _ = delivery_state.question_exchange_for_reply(exchange, question_id, saved)
@@ -3807,7 +3842,7 @@ def _native_reply_target(record: QuestionRecord, text: str, question_id: str
 
 
 def _repeated_native_reply(record: QuestionRecord, text: str, question_id: str) -> bool:
-    """Return True when the newest saved reply is these words or their saved simple form."""
+    """Check the selected Ask or the replies since the latest Ask for a repeat."""
     identity = _numbered_question_id(record)
     try:
         # TEMPORARY: removed in List 2973 phase 4
@@ -3819,8 +3854,24 @@ def _repeated_native_reply(record: QuestionRecord, text: str, question_id: str) 
         return False
     if list_question_path(current.path):
         conversation = list_records.load_question_item(current.path).conversation
-        if conversation is None or conversation.messages[-1].action is not list_exchange.ConversationAction.REPLY:
+        if conversation is None:
             return False
+        saved = console_text.saved_form(text.strip(), reply_review_key(current, question_id))
+        asks = {ask.id for ask in conversation.messages
+                if ask.action is list_exchange.ConversationAction.ASK and ask.recipient is not None
+                and ask.id not in conversation.cancelled
+                and (not question_id or question_id in (ask.id, ask.source_slot))}
+        replies = conversation.replies()
+        matches: set[str] = set()
+        for message in reversed(conversation.messages):
+            # A new Ask permits the same words again. Read marks do not start a new Ask.
+            if not question_id and message.id in asks:
+                break
+            if message.reply_to in asks and replies.get(message.reply_to) == message and message.words == saved:
+                matches.add(message.reply_to)
+        if len(matches) > 1:
+            raise RegistrationFailure("reply", "More than one Ask has this reply. Give the Ask ID.")
+        return bool(matches)
     elif "followup" in current.item:
         return False
     return exchanges[-1]["reply"] == console_text.saved_form(text.strip(), reply_review_key(current, question_id))
@@ -3851,8 +3902,9 @@ def prepare_reply_record(record: QuestionRecord, text: str, who: str, *,
             if (current, current_exchange) != (selected, exchange):
                 raise RegistrationFailure("reply", "The selected Question changed.")
             if not isinstance(exchange, delivery_state.AnsweredQuestion) and (followup := current.item.get("followup")) is not None:
-                identity = question_id or staff_question_exchange_id(current.item)
-                saved_reply = _save_list_reply(current, identities.record, words=settled.words,
+                identity = question_id or current.pending_id or staff_question_exchange_id(current.item)
+                saved_reply = _save_list_reply(replace(current, reply_unavailable=settled.unavailable or ""),
+                                               identities.record, words=settled.words,
                                                question_id=identity, prompt=followup["text"])
                 if saved_reply is not None:
                     console_text.clear_refusal(review_key)

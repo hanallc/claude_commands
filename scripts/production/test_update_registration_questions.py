@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from scripts.production.question_test_support import legacy_question_store
 from scripts.production import list_records
 from scripts.agents import remote
 
@@ -180,6 +181,7 @@ class RegistrationTests(RegistrationFixture):
         with silence.locked():
             return question_pushes.bind_locked(push_reference.PushIdentity("Override sender", "custom key", reference), emergency=True)
 
+    @legacy_question_store()
     def test_question_push_retirement_follows_terminal_writes(self) -> None:
         self.isolate_pushes()
         identities = registration.QuestionStaff.read()
@@ -223,6 +225,7 @@ class RegistrationTests(RegistrationFixture):
                     cancel.assert_called_once_with(binding.identity)
                     self.assertFalse(question_pushes.binding_path(binding.identity.sender, binding.identity.key).exists())
 
+    @legacy_question_store()
     def test_failed_question_push_retirement_keeps_the_saved_answer_and_retries(self) -> None:
         self.isolate_pushes()
         title = "Choose the layout"
@@ -245,6 +248,7 @@ class RegistrationTests(RegistrationFixture):
             self.assertEqual(question_pushes.drain(), 0)
         self.assertEqual(cancel.call_count, 2)
 
+    @legacy_question_store()
     def test_question_push_survives_rollback_after_the_notifier_reads(self) -> None:
         self.isolate_pushes()
         title = "Choose the layout"
@@ -272,6 +276,7 @@ class RegistrationTests(RegistrationFixture):
             self.assertEqual(push_reference.read_question(path).status, "closed")
             self.assertFalse(binding_file.exists())
 
+    @legacy_question_store()
     def test_f079_new_question_keeps_the_answer_at_a_late_collision(self) -> None:
         identities = registration.QuestionStaff.read()
         scope = registration.question_scope(self.owner_id, identities.record)
@@ -312,6 +317,7 @@ class RegistrationTests(RegistrationFixture):
         identity = reply_proofs.SubmissionIdentity("Q2", details.request_id)
         self.assertTrue(reply_proofs.read(identity).reply == proof)
 
+    @legacy_question_store()
     def test_f072_question_numbering_scans_the_former_folder(self) -> None:
         identities = registration.QuestionStaff.read()
         scope = registration.question_scope(self.owner_id, identities.record)
@@ -372,6 +378,7 @@ class RegistrationTests(RegistrationFixture):
                     self.assertEqual(self.question_record_path("Choose the layout").read_bytes(), before)
                     self.assertEqual([row["text"] for row in self.open_rows()], ["Choose the layout"])
 
+    @legacy_question_store()
     def test_replacement_names_legacy_invalid_titles_and_keeps_their_records(self) -> None:
         for title in ("x" * 101, "Choose the layout\nFull context"):
             with self.subTest(title=title):
@@ -396,6 +403,7 @@ class RegistrationTests(RegistrationFixture):
                 result = self.run_command("answer", "--item", title)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    @legacy_question_store()
     def test_record_writer_refuses_changed_title_and_ask_without_changing_the_file(self) -> None:
         with mock.patch.object(review, "review_question", return_value=review.QuestionAccepted("Keep the layout?")):
             _ = self.run_ask("Choose the layout", "Keep the layout?")
@@ -417,6 +425,7 @@ class RegistrationTests(RegistrationFixture):
                     registration.write_question_record(changed)
                 self.assertEqual(path.read_bytes(), before)
 
+    @legacy_question_store()
     def test_record_writer_keeps_a_legacy_title_but_refuses_a_changed_long_ask(self) -> None:
         with mock.patch.object(review, "review_question", return_value=review.QuestionAccepted("Keep the layout?")):
             _ = self.run_ask("Choose the layout", "Keep the layout?")
@@ -453,10 +462,11 @@ class RegistrationTests(RegistrationFixture):
         done = self.run_command('answer','--item','Choose the layout')
         self.assertEqual(done.returncode,0,done.stdout+done.stderr)
         self.assertEqual(registration.answered_items(self.outstanding(),datetime.now(timezone.utc)+timedelta(days=3)),[])
-        saved = frontmatter(path)
-        self.assertEqual(saved['status'],['closed'])
-        self.assertIn('Keep the plain layout.',saved['registration'][0])
+        saved = registration.read_question_record(path, self.owner_id)
+        self.assertEqual(saved.status, 'closed')
+        self.assertIn('Keep the plain layout.', saved.item.get('review_log', ''))
 
+    @legacy_question_store()
     def test_shared_proposals_and_questions_follow_staff_rename_and_transfer_without_rewrites(self) -> None:
         owner_id = self.owner_id
         unit_id = self.fixture_staff_id("alpha")
@@ -520,13 +530,13 @@ class RegistrationTests(RegistrationFixture):
             original = self.open_rows()[0]
             answered = self.run_command("answer", "--item", title)
             self.assertEqual(answered.returncode, 0, answered.stdout + answered.stderr)
-            self.assertIn("status: closed", path.read_text().splitlines())
+            self.assertEqual(registration.read_question_record(path, self.owner_id).status, "closed")
             moment = first + timedelta(minutes=minutes)
             _ = self.run_ask(title, "Keep this layout?")
         reopened = self.open_rows()[0]
         self.assertNotEqual(self.question_record_path(title), path)
         self.assertEqual((original["review_id"], reopened["review_id"]), ("Q1", "Q2"))
-        self.assertIn("status: closed", path.read_text().splitlines())
+        self.assertEqual(registration.read_question_record(path, self.owner_id).status, "closed")
         return original["since"], reopened["since"]
 
     def test_reopening_a_question_in_a_later_minute_changes_since(self) -> None:
@@ -537,6 +547,7 @@ class RegistrationTests(RegistrationFixture):
         first, reopened = self.check_question_reopening(0)
         self.assertEqual(reopened, first)
 
+    @legacy_question_store()
     def test_question_from_a_linked_checkout_uses_the_showrunner_relative_proposals_folder(self) -> None:
         main = self.checkout
         relative = self.doc.relative_to(main)
@@ -591,9 +602,9 @@ class RegistrationTests(RegistrationFixture):
             result = self.run_command("ask", "--text", "Choose the layout", "--ask", "Keep this layout?",
                                       "--unit", str(asker_id))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        question, = (self.root / "issues").glob("question-*.md")
-        self.assertIn(f"production_id: {first}", question.read_text().splitlines())
-        self.assertNotIn(f"production_id: {second}", question.read_text().splitlines())
+        question, = registration.list_question_paths(first)
+        self.assertEqual(registration.read_question_record(question, first).owner, first)
+        self.assertFalse(list(registration.list_question_paths(second)))
         self.assertEqual(staff_file.read_bytes(), before)
 
     def test_footer_sources_reports_ambiguous_document_ownership_without_a_traceback(self) -> None:
@@ -650,11 +661,11 @@ class RegistrationTests(RegistrationFixture):
                 listed = self.run_command("questions-table")
                 self.assertEqual(listed.returncode, 0, listed.stdout + listed.stderr)
                 self.assertIn(title, listed.stdout)
-        records = list((self.root / "issues").glob("question-*.md"))
+        records = list(registration.list_question_paths(owner_id))
         self.assertEqual(len(records), len(cases))
-        for record in records:
-            self.assertIn(f"asked_by: {asker_id}", record.read_text().splitlines())
-            self.assertIn(f"production_id: {owner_id}", record.read_text().splitlines())
+        for path in records:
+            record = registration.read_question_record(path, owner_id)
+            self.assertEqual((record.asker, record.owner), (asker_id, owner_id))
         self.assertEqual(staff_file.read_bytes(), before)
 
     def test_ask_with_parts_stores_them_beside_the_joined_text_and_a_later_list_keeps_them(self) -> None:
@@ -691,6 +702,7 @@ class RegistrationTests(RegistrationFixture):
         self.assertIn("--ask", old_form.stderr)
         self.assertEqual(len(self.open_rows()), 1)
 
+    @legacy_question_store()
     def test_question_without_a_proposals_line_can_be_filed_listed_and_answered(self) -> None:
         _ = self.doc.write_text("\n".join(line for line in self.doc.read_text().splitlines()
                                          if not line.startswith("- **Proposals:**")) + "\n")
@@ -727,7 +739,6 @@ class RegistrationTests(RegistrationFixture):
         showrunner = staff.snapshot().by_id(self.owner_id)
         assert showrunner is not None
         showrunner_environment = {**environment, "CLAUDE_CODE_SESSION_ID": showrunner.current_session}
-        folder = self.state / "showrunner" / producer.id / "questions"
 
         def run(*arguments: str, env: dict[str, str] = environment) -> subprocess.CompletedProcess[str]:
             return invoke_cli(registration, registration.main, list(arguments), env, self.checkout, production_state=True)
@@ -754,7 +765,7 @@ class RegistrationTests(RegistrationFixture):
                 self.assertNotIn(title, listed_after_close.stdout)
                 records = registration.question_records_for_document(producer, registration.QuestionStaff.read())
                 record, = (record for record in records if record.item["text"] == title)
-                self.assertEqual(record.path.parent, folder)
+                self.assertTrue(registration.list_question_path(record.path))
                 self.assertEqual(record.status, "closed")
 
     def test_ask_refuses_to_replace_an_open_legacy_question_from_the_same_asker(self) -> None:
@@ -795,6 +806,7 @@ class RegistrationTests(RegistrationFixture):
         self.assertEqual(list(folder.glob("question-*.md")), records)
         self.assertEqual({path: (path.read_bytes(), path.stat().st_mtime_ns) for path in paths}, before)
 
+    @legacy_question_store()
     def test_stopped_list_rewrites_keep_prior_questions_and_ask_retry_registers_once(self) -> None:
         for action in ("ask", "mark-important", "questions"):
             with self.subTest(action=action):

@@ -349,14 +349,9 @@ class RegistrationFixture(unittest.TestCase):
             return registration.read_open_items(path or self.outstanding(), document=self.doc)
 
     def question_record_path(self, title: str) -> Path:
-        paths: list[Path] = []
-        for path in (self.root / "issues").glob("*.md"):
-            lines = path.read_text().splitlines()
-            if "record_type: question" in lines and "status: open" in lines:
-                fields = cast(dict[str, str], json.loads(next(line.removeprefix("registration: ")
-                              for line in lines if line.startswith("registration: "))))
-                if fields["text"] == title:
-                    paths.append(path)
+        with mock.patch.dict(os.environ, self.env), production_paths(self.env):
+            records = registration.question_records(read_production("example"), registration.QuestionStaff.read())
+            paths = [record.path for record in records if record.status == "open" and record.item["text"] == title]
         self.assertEqual(len(paths), 1, title)
         return paths[0]
 

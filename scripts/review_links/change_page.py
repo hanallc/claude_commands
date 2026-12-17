@@ -4783,11 +4783,14 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
         if changed:
             if question.text != selected.text:
                 raise update_registration.RegistrationFailure("reply", "The selected Question changed.")
-            # Only the first tracked Ask can start an import. All tracked replies use an existing conversation.
-            allow_import = latest_slot and not slots.earlier_questions and not current.item.get("followups")
+            # A legacy delivery needs its answer in the original slot until List 2973 phase 5.
+            first = latest_slot and not slots.earlier_questions and not current.item.get("followups")
             saved_reply = save_source_reply(current, members, words=saved_words, question_id=question_id,
-                                            prompt=question.text, allow_import=allow_import)
+                                            prompt=question.text, allow_import=first, allow_create=False)
             if saved_reply is not None:
+                if latest_slot:
+                    answered = AnsweredQuestion(question_id, question.text, saved_words)
+                    status.write_slots(status.metadata_page(page), row, replace(slots, question=answered))
                 console_text.clear_refusal(review_key)
                 return saved_reply
             events = review_events.decode(current.item.get("review_log", ""))

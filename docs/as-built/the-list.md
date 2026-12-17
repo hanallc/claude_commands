@@ -198,14 +198,23 @@ See the history move instructions in `review-links.md`.
 
 Staff, Studio and refusal cards use the List writer when they create a question.
 The item stores the Q number and the first message together.
+If the system cannot assign a Q number, the refusal command reports the error and stops.
+The refusal stays pending. Retry the command after you correct the error.
 The owner index at `list-question-links/<owner>/Q<number>` contains the store owner and filename.
 Without a List keeper, Review saves the List item in the recipient’s `unallocated-list` folder under its Q number.
-The same writer records replies there. Review gives no public List receipt for that item.
+The same writer records replies there. Review gives no public List receipt while the keeper is absent.
+When the keeper returns, recovery publishes the conversation under one reserved List number and updates the Q number link.
+A retry keeps public messages and adds missing private messages.
+If two copies disagree on a message, recovery reports the conflict and keeps both copies.
+An invalid registration does not stop recovery of other questions.
 Answer and withdraw check pending questions under the List lock.
 The question queue saves the answer words before delivery.
 Studio reads the pending question and replies from the conversation.
-The original staff command selects the latest open follow-up.
-If the last message is the same reply, the command reports success without another write.
+A reply with an Ask ID selects that Ask, even when another Ask has the same words.
+Without an ID, the staff command checks all replies since the latest active Ask.
+If several Asks have that reply, the command requires the Ask ID.
+If none match, the command selects the latest open follow-up.
+A read mark does not change the reply target. A repeat succeeds without another write.
 A new Ask lets the command accept the same words again.
 For old Q numbers, the command checks the legacy record and files a missing List item when it can verify the link.
 List and Review reuse a saved send intent when the request has a stable ID.

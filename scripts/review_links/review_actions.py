@@ -1018,6 +1018,11 @@ def _ensure_studio_question_filing(saved: review_submissions.SavedSubmission,
                                    record: update_registration.QuestionRecord) -> None:
     from scripts.review_links import answer_sources
 
+    if record.path.parent.name == "unallocated-list":
+        members = staff.snapshot()
+        if record_store.list_keeper(conf.read_or_repository("console"), members) is not None:
+            the_list.allocate_saved_question(record, members)
+            return
     with update_registration.wrap_question_locks(record.owner):
         reservation = review_submissions.list_filing_reservation(saved)
         path = reservation.with_name("list-filing.json")
@@ -1316,6 +1321,17 @@ def recover_interrupted_list_reports(*, stopping: Callable[[], bool] = lambda: F
 def recover_submission_deliveries(status: change_page.DeliveryStatus, review_path: str, *,
                                   stopping: Callable[[], bool] = lambda: False) -> None:
     """Claim the first messages that were interrupted before the claim saved."""
+    for path in record_store.state_root().glob("*/unallocated-list/Q*.md"):
+        if stopping():
+            return
+        try:
+            members = staff.snapshot()
+            if record_store.list_keeper(conf.read_or_repository("console"), members) is None:
+                break
+            record = update_registration.read_question_record(path, path.parent.parent.name)
+            the_list.allocate_saved_question(record, members)
+        except (OSError, ValueError, RuntimeError, staff.StaffRefused, update_registration.RegistrationFailure) as error:
+            print(f"List question recovery {path}: {error}", file=sys.stderr)
     for pending in review_submissions.pending_initial_deliveries(status.root, stopping=stopping):
         if stopping():
             return
