@@ -1564,6 +1564,88 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 self.assertIn("resume message relay failed: thread/queue/add: fixture queue rejection", error.getvalue())
                 self.assertEqual([row for path in (self.root / "queue").glob("*.jsonl") for row in send.read_queue(path)], [])
 
+    def test_codex_disconnect_keeps_one_copy_for_the_receiver_hook(self) -> None:
+        for close_frame in (False, True):
+            with self.subTest(close_frame=close_frame):
+                owner = replace(self.daemon_owner(), socket=self.root / f"disconnect-{close_frame}.sock")
+                thread = f"thread-{close_frame}"
+                row = daemon_session_row(owner, thread, thread)
+
+                def disconnect(connection: socket.socket) -> None:
+                    reply(connection, receive_frame(connection), {})
+                    self.assertEqual(receive_frame(connection)["method"], "initialized")
+                    self.assertEqual(receive_frame(connection)["method"], "thread/queue/add")
+                    if close_frame:
+                        connection.sendall(bytes((0x88, 0)))
+
+                address = f"codex:{thread}"
+                with (FakeDaemon(owner.socket, disconnect),
+                      mock.patch.object(roster, "roster", return_value=roster.Roster([row], []))):
+                    result = send.send(local_options(["--to", address, "--from", "fixture", "--text", "Report ready."]))
+                self.assertEqual(result.outcome, "kept", result.detail)
+                self.assertEqual(len(send.read_queue(send.queue_for(address))), 1)
+                self.assertIn("Report ready.", send.pending(address))
+                self.assertEqual(send.pending(address), "")
+
+    def test_staff_daemon_rejection_and_timeout_have_distinct_receipts(self) -> None:
+        _ = write_config_fixture(self.root / "config/staff.conf", "# range: 1..\ndelivery_receipt_days=7\n")
+        staff_path = self.root / "staff.json"
+        with (isolated_staff_file(staff_path, {"NOTIFIER_SESSIONS_DIR": str(self.root / "sessions")}),
+              mock.patch.object(staff, "snapshot", staff.mirror_authority_snapshot),
+              mock.patch.object(staff, "local_snapshot", staff.mirror_authority_snapshot),
+              mock.patch.object(staff, "authority_snapshot", staff.mirror_authority_snapshot)):
+            for reject in (True, False):
+                prefix = f"i1716-{uuid4().hex[:8]}-1"
+                owner = replace(self.daemon_owner(), socket=self.root / f"staff-{reject}.sock")
+                name = f"{prefix}-showrunner"
+                identity = staff.StaffId(fixture_runtime_id(f"{prefix}-staff"))
+                thread = staff.native_id(fixture_runtime_id(f"{prefix}-thread"))
+                member = staff.StaffRow(identity, "test_showrunner", name, staff.StaffRoot(), current_session=thread)
+                write_text_atomic(staff_path, json.dumps({"schema": 2, "rows": [member.to_json()]}))
+                _ = staff.publish_owner(member, thread, "codex", send.machine(), started_at=datetime.now(timezone.utc))
+                entry = daemon_session_row(owner, thread, name)
+                key = f"{prefix}-notice"
+                options = local_options(["--to", f"staff:{identity}", "--from", "fixture", "--text", "Staff notice.",
+                                         "--timeout", "1", "--delivery-id", key])
+
+                def respond(connection: socket.socket) -> None:
+                    reply(connection, receive_frame(connection), {})
+                    self.assertEqual(receive_frame(connection)["method"], "initialized")
+                    if not reject:
+                        self.assertEqual(connection.recv(1), b"")
+                        return
+                    request = receive_frame(connection)
+                    self.assertEqual(request["method"], "thread/queue/add")
+                    send_frame(connection, {"id": request["id"], "error": {"code": -32000, "message": "thread is closed"}})
+
+                call = codex_daemon._DaemonClient.call  # pyright: ignore[reportPrivateUsage]
+
+                def submit(client: codex_daemon._DaemonClient, method: str, params: dict[str, object], *,  # pyright: ignore[reportPrivateUsage]
+                           before_write: Callable[[], None] | None = None) -> dict[str, object]:
+                    if not reject and method == "thread/queue/add":
+                        assert before_write is not None
+                        before_write()
+                        raise TimeoutError
+                    return call(client, method, params, before_write=before_write)
+
+                address = f"codex:{thread}"
+                with (self.subTest(reject=reject), FakeDaemon(owner.socket, respond),
+                      mock.patch("scripts.message.codex_daemon._DaemonClient.call", autospec=True, side_effect=submit),
+                      mock.patch.object(roster, "roster", return_value=roster.Roster([entry], []))):
+                    result = send.send(options)
+                    if reject:
+                        self.assertEqual(result.outcome, "failed", result.detail)
+                        self.assertIn("thread is closed", result.detail)
+                        self.assertFalse(staff.delivery_recorded(identity, key))
+                        self.assertEqual(send.read_queue(send.queue_for(address)), [])
+                    else:
+                        self.assertEqual(result.outcome, "kept", result.detail)
+                        self.assertTrue(staff.delivery_recorded(identity, key))
+                        self.assertEqual(send.send(options).outcome, "skipped")
+                        self.assertEqual(len(send.read_queue(send.queue_for(address))), 1)
+                        self.assertIn("Staff notice.", send.pending(address))
+                        self.assertEqual(send.pending(address), "")
+
     def test_staff_once_key_retries_expired_receipts_and_keeps_the_legacy_skip(self) -> None:
         _ = write_config_fixture(self.root / "config/staff.conf", "# range: 1..\ndelivery_receipt_days=7\n")
         staff_path = self.root / "staff.json"
