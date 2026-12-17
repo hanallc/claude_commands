@@ -290,7 +290,7 @@ def reserve_trial(worker: cloud_gate.GateWorker, requests: Sequence[dict[str, ob
             cloud_gate.save(stop, {'booked_usd': str(booked), 'new_reservation_usd': str(estimate)})
             raise GateRefused('The new reservation would exceed the $2 CPU trial spend limit')
     else:
-        state = worker.book.read_snapshot()
+        state = worker.book.read_spend_evidence(policy, now)
         costs = ledger.costs_from_evidence(state, policy, now)
         daily_future, monthly_future = ledger.gate_future_costs(state, policy, now)
         daily_room = policy.daily_limit_usd - costs.daily.usd - daily_future
@@ -338,8 +338,8 @@ def cpu_trial_charge(reservation: ledger.GateReservation, minimum_seconds: int, 
 
 
 def cpu_trial_total(book: ledger.CostLedger, scope: str, minimum_seconds: int, now: int) -> Decimal:
-    state = book.priced_snapshot(now)
-    return sum((cpu_trial_charge(row, minimum_seconds, now) for row in state.gate_reservations if row.mode == scope),
+    state = book.priced_trial_snapshot(ledger.CpuTrialScope(scope), now)
+    return sum((cpu_trial_charge(row, minimum_seconds, now) for row in state.gate_reservations),
                Decimal(0))
 
 
@@ -348,10 +348,10 @@ def trial_cost(book: ledger.CostLedger, attempts: set[str], settings_path: Path,
     policy = read_settings(settings_path)
     total = Decimal(0)
     complete = True
-    state = book.priced_snapshot(now)
+    state = book.priced_trial_snapshot(ledger.TrialAttempts(frozenset(attempts)), now)
     intervals = ledger.gate_compute_intervals(state, now, policy.box_minimum_seconds, reserve=True)
     for reservation in state.gate_reservations:
-        if reservation.attempt not in attempts or isinstance(reservation.state, ledger.GateAbsent):
+        if isinstance(reservation.state, ledger.GateAbsent):
             continue
         confirmed = isinstance(reservation.state, ledger.GateTerminated)
         complete = complete and confirmed
