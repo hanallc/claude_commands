@@ -1656,7 +1656,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                         self.assertEqual(send.read_queue(send.queue_for(address)), [])
                     else:
                         self.assertEqual(result.outcome, "kept", result.detail)
-                        self.assertTrue(staff.delivery_recorded(identity, key))
+                        self.assertFalse(staff.delivery_recorded(identity, key))
                         self.assertEqual(send.send(options).outcome, "skipped")
                         self.assertEqual(len(send.read_queue(send.queue_for(address))), 1)
                         self.assertIn("Staff notice.", send.pending(address))

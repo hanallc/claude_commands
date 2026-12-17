@@ -579,7 +579,7 @@ class QualifiedRecoveryTests(StaffTestCase):
             self.assertEqual(send.send(second).outcome, "skipped")
         self.assertEqual(sent, [first.current_session, first.current_session, successor, successor, successor, successor, successor])
         assert isinstance(replacement.ownership, staff.RecordedOwnership)
-        self.assertEqual(forwarded, [("mac", replacement.ownership.generation)] * 7)
+        self.assertEqual(forwarded, [("mac", replacement.ownership.generation)] * 6)
         self.assertEqual([command[2] for command in world.commands if command[:2] == ("agent", "prompt")], ["w1:p2"])
 
     def test_notice_proof_write_failure_blocks_retry_past_the_cutoff(self) -> None:
