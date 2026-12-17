@@ -324,6 +324,10 @@ def replace_older_copies(root: Path, record: image_store.ImageRecord) -> tuple[s
                     or older.get("list_item") != record.get("list_item") or older["title"] != record["title"]
                     or "feedback_at" in older or older.get("questions")):
                 continue
+            if "list_item" in older:
+                item = ImageListRecords().read(older, older["list_item"])
+                if item is ImageListReading.UNAVAILABLE or _picture_questions(older, item):
+                    continue
             saved = _image_answers(directory, older)
             if saved["attempts"]:
                 continue
@@ -1016,7 +1020,7 @@ def image_form(body: str, token: str) -> tuple[str, str, dict[str, list[str]]]:
     fields = parse_qs(body, keep_blank_values=True, strict_parsing=True)
     # A page loaded before Send feedback existed posts only the image and its token, which means delete.
     if not {"image", "token"} <= set(fields) <= {
-            "image", "token", "feedback", "action", "feedback_round", "retry_key", "draft_action",
+            "image", "token", "feedback", "action", "feedback_round", "retry_key", "draft_action", "question_request",
             "producer", "recipients", "receiver", "owner_reference"} or any(
             len(value) != 1 for value in fields.values()):
         raise question_record.AnswerRefused("use the form on this page")
@@ -1030,7 +1034,7 @@ def image_form(body: str, token: str) -> tuple[str, str, dict[str, list[str]]]:
     if action == "not approved":
         # A card loaded before I21 can still show the removed button.
         raise question_record.AnswerRefused("Not Approved was removed. Use Send Feedback.")
-    if (action not in ACTIONS or ("producer" in fields and action not in ANSWERS)
+    if (action not in ACTIONS or ("question_request" in fields and action != "question") or ("producer" in fields and action not in ANSWERS)
             or ({"recipients", "receiver"} & fields.keys() and action != "retry" and action not in ANSWERS)):
         raise question_record.AnswerRefused("use the form on this page")
     return identity, action, fields
@@ -1079,7 +1083,7 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus, *, save_on
         raise question_record.AnswerRefused("use the form on this page")
     if action == 'question':
         return ask_question(root, identity, fields.get('feedback', [''])[0], status,
-                            round_id=fields.get('feedback_round', [''])[0])
+                            attempt=fields.get('question_request', [''])[0])
     if action in ANSWERS:
         round_id = fields["feedback_round"][0] if "feedback_round" in fields else None
         producer = staff.StaffId(fields["producer"][0]) if "producer" in fields else ImageRecipientReading.CURRENT
@@ -1099,15 +1103,18 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus, *, save_on
     return change_page.NoMessageDelivery()
 
 
-def ask_question(root: Path, identity: str, words: str, status: change_page.DeliveryStatus, *, round_id: str = ""
+def ask_question(root: Path, identity: str, words: str, status: change_page.DeliveryStatus, *, attempt: str = ""
                  ) -> change_page.MessageDelivery | change_page.NoMessageDelivery:
     store = image_store.ImageQuestionStore(images_root(root))
     folder = store.folder(identity)
     record = image_store.read_record(folder)
     if "list_item" in record:
         item = record["list_item"]
+        # TEMPORARY: removed in List 2973 phase 4
+        reserved = tuple(question["question_id"] for question in record.get("questions", []))
         return list_question_delivery.ask_work(_linked_image_keeper(record, item), item, f"image/{identity}",
-                                               staff.StaffId(record["owner"]), words, status, round_id=round_id)
+                                               staff.StaffId(record["owner"]), words, status,
+                                               attempt=attempt, reserved_questions=reserved)
     target = change_page.image_question_target(folder / image_store.RECORD, record)
     return page_question.ask(store, target, words, status)
 
@@ -1916,10 +1923,10 @@ function pictureState(image) {
   return pictureStates.get(image);
 }
 try {
-  for (const [image, {words, token, round, retryAction, retryRound, title, ownerReference, error}] of
+  for (const [image, {words, token, round, questionRequest, retryAction, retryRound, title, ownerReference, error}] of
        JSON.parse(sessionStorage.getItem(draftStorageKey) || '[]')) {
     const state = pictureState(image);
-    state.draft = {words, token, round, retryAction, retryRound, title, ownerReference};
+    state.draft = {words, token, round, questionRequest, retryAction, retryRound, title, ownerReference};
     state.draftError = typeof error === 'string' ? error : '';
   }
 } catch { /* The browser may block storage. */ }
@@ -2187,8 +2194,12 @@ async function submit(event) {
     body.set('recipients', recipients);
     body.set('receiver', sendReceiver(event.submitter) ?? '');
   }
-  if (question && form.dataset.questionRound) body.set('feedback_round', form.dataset.questionRound);
-  if (!question) {
+  if (question) {
+    draft.questionRequest ??= Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      byte => byte.toString(16).padStart(2, '0')).join('');
+    body.set('question_request', draft.questionRequest);
+    if (form.dataset.questionRound) body.set('feedback_round', form.dataset.questionRound);
+  } else {
     if (draft.ownerReference) body.set('owner_reference', draft.ownerReference);
     body.set('feedback_round', draft.retryAction === action ? draft.retryRound ?? draft.round : draft.round);
     draft.retryAction = action;

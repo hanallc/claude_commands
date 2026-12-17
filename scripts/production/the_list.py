@@ -432,7 +432,7 @@ def save_message(
     source: tuple[list_exchange.FiledExchange, ...] | None = None,
     unavailable_producer: staff.StaffId | None = None,
     outbound_words: str = "", log_source: str = "", answered_at: datetime | None = None,
-    supersede: frozenset[str] | None = None,
+    supersede: frozenset[str] | None = None, reserved_questions: tuple[str, ...] = (),
     locked_store: _LockedListStore | None = None,
 ) -> SavedMessage | None:
     """Save the conversation before a caller claims delivery."""
@@ -466,6 +466,7 @@ def save_message(
                      for message in conversation.messages) or reply_to in replies or reply_to in conversation.cancelled:
             raise ListError("The selected question has no open reply.")
         question_ids = [question.question_id for question in item.questions]
+        question_ids.extend(reserved_questions)
         question_ids.extend(entry.what.question.question_id for entry in item.log
                             if isinstance(entry.what, QuestionClosed))
         local_id = f"Q{1 + max((int(key[1:]) for key in question_ids), default=0)}" if opened else ""

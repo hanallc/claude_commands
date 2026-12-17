@@ -194,7 +194,7 @@ def work_questions(item: list_records.ListItem, key: str) -> tuple[question_reco
 
 def ask_work(keeper: staff.StaffId, identity: str, key: str, recipient: staff.StaffId,
              words: str, status: change_page.DeliveryStatus, *,
-             round_id: str | None = None, replace_wait: bool = False
+             attempt: str = "", replace_wait: bool = False, reserved_questions: tuple[str, ...] = ()
              ) -> change_page.MessageDelivery | change_page.NoMessageDelivery:
     """Save the question on its work item. Reuse an open request from the same card."""
     words = words.strip()
@@ -206,14 +206,14 @@ def ask_work(keeper: staff.StaffId, identity: str, key: str, recipient: staff.St
             if item.state is list_records.ItemState.CLOSED:
                 raise question_record.AnswerRefused("This List item is closed.")
             prefix = list_exchange.work_prefix(key)
-            token = secrets.token_hex(16) if round_id is None else hashlib.sha256(
-                json.dumps([round_id, recipient, words]).encode()).hexdigest()
-            request = prefix + token
+            request = prefix + (hashlib.sha256(attempt.encode()).hexdigest() if attempt else secrets.token_hex(16))
             prior = saved_question(item, request)
             questions = work_questions(item, key)
             repeated = next((question for question in questions if question.answer is None
                              and question.words == words and question.recipient_id(keeper) == recipient), None)
             if prior is not None:
+                if prior.words != words or prior.intent is None or prior.intent.recipient != recipient:
+                    raise question_record.AnswerRefused("This question request has different words or a different recipient.")
                 message = prior
             elif repeated is not None and item.conversation is not None:
                 message = next(entry for entry in item.conversation.messages if entry.local_question == repeated.question_id)
@@ -222,7 +222,7 @@ def ask_work(keeper: staff.StaffId, identity: str, key: str, recipient: staff.St
                     keeper, identity, sender=list_exchange.Nate.USER, action=list_exchange.ConversationAction.ASK,
                     words=words, request=request, recipient=recipient,
                     supersede=frozenset(q.question_id for q in questions if replace_wait and q.answer is None),
-                    notify=True, locked_store=locked)
+                    notify=True, reserved_questions=reserved_questions, locked_store=locked)
                 if saved is None:
                     raise question_record.AnswerRefused("The List cannot verify the earlier conversation.")
                 item, message = saved.item, saved.message

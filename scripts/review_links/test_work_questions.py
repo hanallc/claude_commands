@@ -15,7 +15,7 @@ from scripts.review_links.test_page_question import FakeQuestionTransport, quest
 from scripts.production import investigation, list_destination, list_exchange, list_records
 from scripts.production.issues import Issue
 from scripts.production.staff_test_support import fixture_member
-from scripts.review_links import change_page, images, image_store, review_actions, review_items
+from scripts.review_links import change_page, images, image_store, question_record, review_actions, review_items
 from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, NOW, OWNER
 
 
@@ -26,7 +26,7 @@ class WorkQuestionTests(ListPageFixture):
         question, = saved.conversation.messages
         self.assertEqual(question.words, "Which check failed?")
         self.assertEqual(saved.conversation.turn, OWNER.id)
-        self.answer_studio_followup(saved, words="The window check failed.", minutes_ago=0)
+        self.answer_studio_followup(saved, question_id=question.id, words="The window check failed.", minutes_ago=0)
         updated = list_records.load(MORTY.id, item.id)
         assert updated.conversation is not None
         ask, reply = updated.conversation.messages
@@ -72,11 +72,52 @@ class WorkQuestionTests(ListPageFixture):
 
     def test_picture_retry_after_reply(self) -> None:
         item, record, status = self.picture_case()
-        _ = images.ask_question(status.root, record["id"], "Which check failed?", status)
+        _ = images.ask_question(status.root, record["id"], "Which check failed?", status, attempt="first")
         self.check_reply(item)
-        retry = images.ask_question(status.root, record["id"], "Which check failed?", status)
+        retry = images.ask_question(status.root, record["id"], "Which check failed?", status, attempt="first")
         self.assertIsInstance(retry, change_page.NoMessageDelivery)
         self.assertEqual(len(list_records.load(MORTY.id, item.id).questions), 1)
+
+    def test_picture_reserves_legacy_ids(self) -> None:
+        item, record, status = self.picture_case()
+        identity = record["id"]
+        legacy = question_record.Question("Q1", NOW.isoformat(), "Earlier?", question_record.Answer("Yes.", NOW.isoformat()))
+        record["questions"] = [question_record.stored(legacy)]
+        image_store.write_record(images.images_root(status.root) / identity, record)
+        delivery = images.ask_question(status.root, identity, "Which check failed?", status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        self.assertIn("--question Q2", delivery.message)
+        self.check_reply(item)
+        shown = images.image_review(status, record).record
+        self.assertEqual(images.answered_question_ids(shown), {"Q1", "Q2"})
+        with patch.object(images, "records", return_value=[record]):
+            self.assertEqual(images.waiting_images(console.NewsRequest(status.root)), {identity + ":Q2"})
+
+    def test_picture_keeps_both_pending_deliveries(self) -> None:
+        _, record, status = self.picture_case()
+        identity = record["id"]
+        record["questions"] = [question_record.stored(question_record.Question("Q1", NOW.isoformat(), "Earlier?"))]
+        image_store.write_record(images.images_root(status.root) / identity, record)
+        _ = images.ask_question(status.root, identity, "Which check failed?", status)
+        self.assertEqual(set(images.image_review(status, record).open_questions), {"Q1", "Q2"})
+
+    def test_picture_replacement_preserves_linked_questions(self) -> None:
+        _, record, status = self.picture_case()
+        _ = images.ask_question(status.root, record["id"], "Which check failed?", status)
+        with patch.object(images, "records", return_value=[record]):
+            self.assertEqual(images.replace_older_copies(status.root, {**record, "id": "abcdef123456"}), ())
+
+    def test_proposal_new_attempt_after_reply(self) -> None:
+        item, review, status = self.review_case(review_items.ReviewType.PROPOSAL)
+
+        def ask() -> change_page.MessageDelivery | change_page.NoMessageDelivery:
+            return review_actions.decision_action(review, "question", "Which check failed?", status,
+                                                  feedback_revision="same")[0]
+
+        _ = ask()
+        self.check_reply(item)
+        self.assertIsInstance(ask(), change_page.MessageDelivery)
+        self.assertEqual(len(list_records.load(MORTY.id, item.id).questions), 2)
 
     def test_picture_failure_shows_the_delivery_error(self) -> None:
         _, record, status = self.picture_case()
@@ -171,8 +212,8 @@ class WorkQuestionTests(ListPageFixture):
     def test_proposal_retry_after_receipt_failure(self) -> None:
         item, review, status = self.review_case(review_items.ReviewType.PROPOSAL)
         with patch.object(change_page, "publish_question_attempt", side_effect=OSError("receipt")), self.assertRaises(OSError):
-            _ = review_actions.decision_action(review, "question", "Which check failed?", status)
-        delivery, _ = review_actions.decision_action(review, "question", "Which check failed?", status)
+            _ = review_actions.decision_action(review, "question", "Which check failed?", status, question_request="first")
+        delivery, _ = review_actions.decision_action(review, "question", "Which check failed?", status, question_request="first")
         assert isinstance(delivery, change_page.MessageDelivery)
         self.assertIn("--question Q1", delivery.message)
 
@@ -195,7 +236,8 @@ class WorkQuestionTests(ListPageFixture):
         self.assertTrue(repeated.repeated)
         assert repeated.item.conversation is not None
         self.assertEqual([message.reply_to for message in repeated.item.conversation.messages], ["", "Q1"])
-        retry, _ = review_actions.decision_action(review, "question", "Which check failed?", status)
+        retry, result = review_actions.decision_action(review, "question", "Which check failed?", status, question_request="first")
+        self.assertEqual(result, "question saved")
         self.assertIsInstance(retry, change_page.NoMessageDelivery)
         self.assertEqual(len(list_records.load(MORTY.id, item.id).questions), 1)
 
@@ -223,6 +265,9 @@ class LinkedReviewTests(unittest.TestCase):
                     self.assertIn(owner.id, delivery.recipients)
                     with patch.object(staff, "caller_identity", return_value=owner.current_session):
                         self.assertEqual(the_list.main(["answer", *args[:args.index("--text")], "--text", "Done."]), 0)
+                    answered = next(row for row in review_items.read(case.root) if row.key == key)
+                    self.assertEqual(answered.state, review_items.ReviewState.OPEN)
+                    self.assertNotIn(answered.waiting_why, ("First?", "Second?"))
                     _ = investigation.review_action(report.owner, report.id, "question", "Native?")
                     self.assertEqual(investigation.answer(report.owner, report.id, "Yes.").answer, "Yes.")
                 finally:
