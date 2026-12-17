@@ -6469,8 +6469,9 @@ class HerdrTests(unittest.TestCase):
                 timeouts.append(timeout)
             return run_program(argv, timeout=timeout, environment=environment)
 
-        with (patch.object(herdr, "time", SimpleNamespace(monotonic=lambda: 0.0)),
-              patch.object(pane_reader, "time", herdr.time),
+        timer = SimpleNamespace(monotonic=lambda: 0.0)
+        with (patch.object(herdr, "time", timer),
+              patch.object(pane_reader, "time", timer),
               patch.object(pane_reader, "run_program", read)):
             reader = STARTUP_PROCESS_READER(0.75)
             self.assertEqual(reader.arguments(11), ["/opt/bin/claude"])
@@ -6501,8 +6502,9 @@ class HerdrTests(unittest.TestCase):
                 raise subprocess.TimeoutExpired(argv, timeout)
             return self.run_fake(argv, timeout, environment=environment)
 
-        with (patch.object(herdr, "time", SimpleNamespace(monotonic=lambda: clock.elapsed)),
-              patch.object(pane_reader, "time", herdr.time),
+        timer = SimpleNamespace(monotonic=lambda: clock.elapsed)
+        with (patch.object(herdr, "time", timer),
+              patch.object(pane_reader, "time", timer),
               patch.object(pane_reader, "run_program", read)):
             activity = STARTUP_PROCESSES(herdr.PaneShell(10), "claude", set(), timeout=0.25)
         self.assertEqual(activity, herdr.PaneProcessesUnreadable())
