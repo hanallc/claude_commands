@@ -1361,63 +1361,6 @@ def transcript_turn_events(source: Path, identity: str, since: float) -> tuple[T
         return None
 
 
-def turn_error_after(events: tuple[TranscriptTurnEvent, ...], since: float) -> str:
-    """Give the error that ended the last turn after a time; "" when that turn ended without one or still runs."""
-    error = ""
-    for event in events:
-        if event.at > since:
-            error = event.error or ""
-    return error
-
-
-def transcript_shows_turn_end_without_result(source: Path, identity: str, run_id: str, attempted_at: float) -> bool:
-    """Check the transcript that the send recorded for a later turn end and no receipt."""
-    if not source.is_absolute() or not identity:
-        return False
-    marker = f"Detached run: {run_id}"
-    ended = False
-    try:
-        if file_lock.device_key(source) != identity:
-            return False
-        records = worker_admission.transcript_records(
-            source, boundary=worker_admission.TranscriptRecordBoundary.COMPLETE_LINES_WITH_TAIL)
-        for fields in records:
-            if isinstance(fields, worker_admission.TornTranscriptRecord):
-                return False
-            if fields.get("isMeta") is True:
-                continue
-            entry = worker_admission.transcript_entry(fields, set())
-            if entry.startswith("user:\n") and marker in entry.splitlines()[1:]:
-                return False
-            if transcript_turn_boundary(fields):
-                at = rollouts.parse_timestamp(fields.get("timestamp"))
-                ended |= at is not None and at.timestamp() > attempted_at
-        return ended and file_lock.device_key(source) == identity
-    except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
-        return False
-
-
-def transcript_quiet_since(source: Path, identity: str, attempted_at: float) -> bool:
-    """Check that the transcript the send recorded has no entry after the attempt."""
-    if not source.is_absolute() or not identity:
-        return False
-    try:
-        if file_lock.device_key(source) != identity:
-            return False
-        records = worker_admission.transcript_records(
-            source, boundary=worker_admission.TranscriptRecordBoundary.COMPLETE_LINES_WITH_TAIL)
-        for fields in records:
-            if isinstance(fields, worker_admission.TornTranscriptRecord):
-                return False
-            # Entries without a time are session metadata, never input.
-            at = rollouts.parse_timestamp(fields.get("timestamp"))
-            if at is not None and at.timestamp() > attempted_at:
-                return False
-        return file_lock.device_key(source) == identity
-    except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
-        return False
-
-
 def _transcript_messages(row: staff.StaffRow) -> list[str] | Kept:
     try:
         backend = staff.backend(row)

@@ -2000,7 +2000,7 @@ def report_quota_refusals() -> list[str]:
 
 
 def _possible_missing_reply(source: Path, line: str, chunk_bytes: int) -> bool:
-    """Read backwards to the last reply or the dispatch. Verify possible empty turns with the full receipt."""
+    """Check the full receipt for a turn with an error or no reply."""
     from scripts.accounts import refusal_watch
 
     prompts = (line.strip(), script_prompt(line).strip())
@@ -2015,6 +2015,8 @@ def _possible_missing_reply(source: Path, line: str, chunk_bytes: int) -> bool:
             if ended or entry.removeprefix("user:\n").strip() in prompts:
                 return ended
         elif worker_panes.transcript_turn_boundary(fields):
+            if not ended and worker_panes.transcript_turn_error(fields):
+                return True
             ended = True
     return ended
 

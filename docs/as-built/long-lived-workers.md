@@ -864,6 +864,8 @@ The memory test samples the waiter and its descendants and excludes the workload
 Each sample measures the sum of Pss and swap. The limit is `waiter.memory_limit_kb`.
 The sender makes one attempt for a worker. An uncertain submission can trigger an alert to the director.
 The folder finisher can retry a refused director relay or a failed alert.
+If another process holds the worker lock, the result stays at `RESULT_RELAY_PENDING`.
+The folder finisher tries again after `result_push_retry_seconds`.
 The alert holds the delivery lock through submission and records the outcome after sender acceptance or a logged failure.
 The next reap can recover an alert if the process exits before the record saves its outcome.
 A rare exit or a retirement can repeat the alert once. It never repeats the result.
@@ -1137,6 +1139,8 @@ Parking closes the pane and keeps the pass, launch settings, and conversation.
 A failed close keeps the park marker while the pass waits only on live runs.
 A later event retries the close.
 When the run ends, the sender restores the parked pane with its saved launch settings and sends one ordinary message.
+If another process holds the worker lock, the result stays at `RESULT_RELAY_PENDING`.
+The folder finisher tries again after `result_push_retry_seconds`.
 If the pane cannot resume, the holder receives the result.
 A live detached run also keeps a stopped worker's pane at the shell, so the Codex capacity stop cannot close it.
 When that run ends, its run-end event checks whether the stopped pane can close.

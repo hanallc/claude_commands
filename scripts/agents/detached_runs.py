@@ -1589,6 +1589,8 @@ class OrphanReapResult:
                 elif current.get("push_alert_delivery") or _needs_push_retry(current):
                     _alert_failed_push(path, check_receipt=True)
                 replay = completion_wait == CompletionPaneWait.READY_NOW and _needs_completion(current)
+                if current.get("delivery") == RESULT_RELAY_PENDING and _delivery_job(path).is_symlink():
+                    continue
                 if replay or _waiter_result_retry_pending(current):
                     _resume_orphan_result(path, replay_completion=replay)
             except (SystemExit, worker_lifecycle.WorkerStateUnreadable) as error:
@@ -1786,6 +1788,9 @@ def _replay_completion(path: Path, record: RunRecord, *,
                 if path.with_suffix(".exit").exists():
                     return CompletionReplay.RETRY
                 delivery = deliver(record, command_result(record), pane_wait=pane_wait)
+                if delivery == RESULT_RELAY_PENDING:
+                    _queue_delivery(path)
+                    _ = _wake_finisher(record=path)
                 if _worker_result_pending(delivery):
                     return CompletionReplay.RETRY
             if (not record.get("ended_pass_result_released")
@@ -4220,11 +4225,11 @@ def _continue_orphan_result(path: Path, *, replay_completion: bool) -> None:
             if record is None:
                 return
         if _needs_external_result_delivery(record):
-            _ = deliver(record, command_result(record))
+            delivery = deliver(record, command_result(record))
             outcome = _read_record(path)
-            if _waits_for_worker(outcome):
+            if delivery != RESULT_RELAY_PENDING and _waits_for_worker(outcome):
                 return
-            if _waiter_result_retry_pending(outcome):
+            if delivery == RESULT_RELAY_PENDING or _waiter_result_retry_pending(outcome):
                 _queue_delivery(path)
                 _ = _wake_finisher(record=path)
                 return

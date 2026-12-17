@@ -5575,11 +5575,18 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual((code, errors), (worker.ExitCode.OK, ""))
         self.assertIn(str(self.reply), output)
         self.assertEqual(progress_history.pass_for_finalization(self.run_dir, instance)["status"], "canceled")
-        saved = self.reply.read_text()
-        self.assertIn(worker.TURN_ERROR_LINE + "Turn failed.", saved)
-        self.assertIn("Detached run: late-result\n", saved)
-        self.assertIn("private verification", saved)
-        self.assertIn(worker.END_AFTER_TURN, saved)
+        limit = conf.read("detached_runs").whole("result_line_chars")
+        self.assertEqual(self.reply.read_text(), "\n".join([
+            "The check is running.", "",
+            "The turn ended with an error: Turn failed.", "",
+            "Detached run: late-result",
+            "Run finished: private verification",
+            "Result: PASS (exit 0)",
+            f"Log: {record['log']}", "",
+            f"Last log lines (lines over {limit} characters are cut):",
+            "private verification passed", "",
+            "The director ended the pass; the last turn ended with no DONE.", "",
+        ]))
 
     def test_end_gives_no_answer_step_while_a_detached_run_is_live(self) -> None:
         self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)

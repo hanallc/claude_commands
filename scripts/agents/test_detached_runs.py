@@ -8581,18 +8581,20 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
 
         with (patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": director.current_session}),
               patch.object(subprocess, "Popen", return_value=SimpleNamespace(pid=0, wait=lambda: 0)) as spawn,
+              patch.object(detached_runs, "_wake_finisher") as wake,
               patch.object(send, "send", return_value=send.Result("sent", "director received the message")) as push):
             self.assertEqual(detached_runs.main(["start", "--session-dir", str(self.run_dir), "--", "true"]), 0)
             push.assert_not_called()
             self.assertEqual(worker_lifecycle.read_json_object(path)["push_alert_delivery"], failure)
             self.assertEqual(worker_lifecycle.read_json_object(relay_path)["delivery"], detached_runs.RESULT_RELAY_PENDING)
-            supervisor, alert_helper, relay_helper = spawn.call_args_list
+            supervisor, alert_helper = spawn.call_args_list
             self.assertEqual(Path(cast(str, supervisor.args[0][0])).name, "detached_wait.sh")
-            for helper, expected in ((alert_helper, [str(path)]), (relay_helper, [str(relay_path), "--complete"])):
-                self.assertTrue(helper.kwargs["start_new_session"])
-                argv = cast(list[str], helper.args[0])
-                self.assertEqual(argv[2:], ["deliver-deferred", *expected])
-                self.assertEqual(detached_runs.main(argv[2:]), 0)
+            self.assertTrue(alert_helper.kwargs["start_new_session"])
+            argv = cast(list[str], alert_helper.args[0])
+            self.assertEqual(argv[2:], ["deliver-deferred", str(path)])
+            self.assertEqual(detached_runs.main(argv[2:]), 0)
+            wake.assert_any_call(record=relay_path)
+            self.assertEqual(detached_runs.main(["deliver-finished", str(relay_path), "--automatic"]), 0)
         self.assertEqual(push.call_count, 2)
         self.assertNotIn("push_alert_delivery", worker_lifecycle.read_json_object(path))
         saved_relay = worker_lifecycle.read_json_object(relay_path)

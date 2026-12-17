@@ -390,11 +390,12 @@ class _TranscriptReceiptState:
 
     def turn_ended(self, cursor: TranscriptCursor | NoMatchingDone, error: str = "") -> None:
         if self.submitted and self.responding and isinstance(self.reply, (DispatchSubmitted, DispatchAwaitingReply)):
-            error = "" if self.turn_has_reply else error
-            if not self.turn_has_reply and isinstance(cursor, TranscriptCursor):
+            if self.turn_has_reply and isinstance(self.reply, DispatchAwaitingReply) and error:
+                self.reply = replace(self.reply, turn=self.latest_reply, turn_error=error)
+            elif not self.turn_has_reply and isinstance(cursor, TranscriptCursor):
                 self.reply = replace(self.reply, turn=TranscriptTurn(cursor, ""), turn_error=error)
-            elif self.reply.turn_error != error:
-                self.reply = replace(self.reply, turn_error=error)
+            else:
+                self.reply = replace(self.reply, turn_error="" if self.turn_has_reply else error)
         self.turn_has_reply = False
         self.result_message = NoTranscriptTurn.UNRECORDED
 
