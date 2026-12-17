@@ -55,7 +55,7 @@ from scripts.feature_log import feature_log
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.statusline import assignment, rebuild_row
 from scripts.review_links.review_links_test_support import (
-    ROLE_COLOR_CONFIG, HttpReply, setUpModule as setUpModule, capture_sender, ReviewLinksServerTests as ReviewLinksServerFixture,
+    ROLE_COLOR_CONFIG, HttpReply, setUpModule as setUpModule, capture_sender, ReviewLinksServerFixture,
 )
 
 

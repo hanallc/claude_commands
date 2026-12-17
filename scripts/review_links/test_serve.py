@@ -56,7 +56,7 @@ from scripts.maintenance.schedule import IntervalHistory, locked_history
 from scripts.whoami import agent_accounts, run_out, usage_store
 from scripts.review_links.review_links_test_support import (
     write_server_config, setUpModule as setUpModule, new_item_notice_log as new_item_notice_log,
-    read_new_item_notices as read_new_item_notices, HandlerCalls as HandlerCalls, ReviewLinksServerTests as ReviewLinksServerFixture,
+    read_new_item_notices as read_new_item_notices, HandlerCalls as HandlerCalls, ReviewLinksServerFixture,
 )
 
 

@@ -332,7 +332,7 @@ class FailedHoldDelivery(NamedTuple):
     retry: str
 
 
-class ReviewLinksServerTests(unittest.TestCase):
+class ReviewLinksServerFixture(unittest.TestCase):
     root: Path = Path()
 
     outside: Path = Path()
@@ -513,8 +513,8 @@ class ReviewLinksServerTests(unittest.TestCase):
         self.finish_background_writes()
 
     def review_fixture(self, *, changes: int = 0, feature_project: bool = False,
-                       list_keeper: bool = True) -> ReviewPageTests:
-        case = ReviewPageTests('runTest')
+                       list_keeper: bool = True) -> ReviewPageFixture:
+        case = ReviewPageFixture('runTest')
         case.fixture = test_change_page.ChangePageTests("runTest")
         self.addCleanup(case.doCleanups)
         case.addCleanup(case.fixture.doCleanups)
@@ -685,7 +685,7 @@ class ReviewLinksServerTests(unittest.TestCase):
         if delivery is not None:
             delivery.result(timeout=TEST_HANG_GUARD_SECS)
 
-    def held_new_item(self) -> tuple[ReviewPageTests, staff.StaffRow, bytes]:
+    def held_new_item(self) -> tuple[ReviewPageFixture, staff.StaffRow, bytes]:
         case = self.review_fixture()
         owner = case.ready_submission_recipient()
         other = fixture_member("producer", name="another-recipient")
@@ -1442,7 +1442,7 @@ class ReviewLinksServerTests(unittest.TestCase):
               started_review_server(("127.0.0.1", 0), self.root, initialize_review=True) as server):
             self.assertGreater(server.server_port, 0)
 
-    def approve_proposal_with_source_failure(self, case: ReviewPageTests, condition: str) -> None:
+    def approve_proposal_with_source_failure(self, case: ReviewPageFixture, condition: str) -> None:
         proposal, _ = case.decisions()
         path = case.fixture.temporary/'unrelated.md'
         if condition == 'prerequisite':
@@ -1470,7 +1470,7 @@ class ReviewLinksServerTests(unittest.TestCase):
                 self.assertEqual(status, 200, body)
                 self.assertNotIn(proposal, cache.get().records)
 
-    def review_save_bug_fixture(self) -> tuple[staff.StaffRow, ReviewPageTests, review_page.ReviewSnapshotCache]:
+    def review_save_bug_fixture(self) -> tuple[staff.StaffRow, ReviewPageFixture, review_page.ReviewSnapshotCache]:
         case = self.review_fixture(changes=2)
         morty = fixture_member('producer', name='morty')
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
@@ -1541,7 +1541,7 @@ class ReviewLinksServerTests(unittest.TestCase):
             self.assertIsInstance(restarted.outcome(attempt, self.server.delivery_status), serve.SavedReviewAttempt)
         self.assertEqual(investigation.records(morty.id), [])
 
-    def answered_review_submission(self, case: ReviewPageTests, cache: review_page.ReviewSnapshotCache,
+    def answered_review_submission(self, case: ReviewPageFixture, cache: review_page.ReviewSnapshotCache,
                                    *, recipient: staff.StaffRow | None = None
                                    ) -> tuple[str, staff.StaffRow, review_page.ReviewSnapshot]:
         owner = recipient or fixture_member('producer', name='item-producer')
@@ -1699,7 +1699,7 @@ class ReviewLinksServerTests(unittest.TestCase):
         retry = urlencode({'row': key, 'token': fields['token'][0], 'failure_attempt': attempts[1]})
         return FailedHoldDelivery(morty, owner, form, words, attempts, hold_id, original_key, retry)
 
-    def filed_studio_team_question(self, *, changes: int = 0) -> tuple[ReviewPageTests, str, list_page.ListRecord]:
+    def filed_studio_team_question(self, *, changes: int = 0) -> tuple[ReviewPageFixture, str, list_page.ListRecord]:
         case = self.review_fixture(changes=changes)
         key = case.question()
         members = staff.snapshot()
@@ -1729,7 +1729,7 @@ class ReviewLinksServerTests(unittest.TestCase):
         self.assertEqual((recipient, sender), (row.item.owner, change_page.SENDER))
         self.assertIn(words, message)
 
-    def save_studio_question_for_recovery(self, case: ReviewPageTests, key: str,
+    def save_studio_question_for_recovery(self, case: ReviewPageFixture, key: str,
                                           row: list_page.ListRecord, action: Literal["question", "answer"],
                                           words: str) -> change_page.MessageDelivery:
         cache = self.server.review_cache
@@ -1917,7 +1917,7 @@ class ReviewLinksServerTests(unittest.TestCase):
         self.assertEqual(row.keeper, keeper)
         return list_records.load(keeper, f"L{row.number}")
 
-    def assert_stale_review_actions(self, case: ReviewPageTests,
+    def assert_stale_review_actions(self, case: ReviewPageFixture,
                                     scenarios: tuple[tuple[str, str], ...]) -> None:
         for key, outcome in scenarios:
             with self.subTest(key=key, outcome=outcome):
@@ -1928,7 +1928,7 @@ class ReviewLinksServerTests(unittest.TestCase):
                     cache.close()
                     review_later.path().unlink(missing_ok=True)
 
-    def assert_conflict_after_a_new_later_time(self, case: ReviewPageTests,
+    def assert_conflict_after_a_new_later_time(self, case: ReviewPageFixture,
                                                cache: review_page.ReviewSnapshotCache, key: str, outcome: str) -> None:
         read = review_items.read_current
         until = datetime.fromisoformat('2031-12-01T18:30:00-05:00')
@@ -2317,7 +2317,7 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
             r'<button [^>]*data-filter-value="([^"]+)" aria-pressed="([^"]+)" data-filter-count="([^"]+)"', row[2])}
         return visible, chips
 
-    def unrouted_change_fixture(self) -> ReviewPageTests:
+    def unrouted_change_fixture(self) -> ReviewPageFixture:
         case = self.review_fixture(changes=1)
         listing = case.fixture.review_list
         original = listing.read_text(encoding='utf-8')
@@ -2332,7 +2332,7 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
             ['git', '-C', str(root), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
              '-c', 'commit.gpgsign=false', *words], check=True, capture_output=True, text=True).stdout.strip()
 
-    def studio_former_proposal(self) -> tuple[ReviewPageTests, str, str]:
+    def studio_former_proposal(self) -> tuple[ReviewPageFixture, str, str]:
         case = self.review_fixture()
         document = case.fixture.production
         root = document.parent
@@ -3180,7 +3180,7 @@ class ReviewWatchFixtureCache(review_page.ReviewSnapshotCache):
         self._stop.clear()
 
 
-class ReviewPageTests(unittest.TestCase):
+class ReviewPageFixture(unittest.TestCase):
     fixture: test_change_page.ChangePageTests = test_change_page.ChangePageTests("runTest")
 
     browser_session: ClassVar[tuple[Callable[..., object], ExitStack] | None] = None
@@ -4279,7 +4279,7 @@ STEPS
         """Use a fresh record for each action and check the displaced answer."""
         for action in actions:
             with self.subTest(kind=kind, wait=wait, action=action):
-                case = ReviewPageTests('runTest')
+                case = ReviewPageFixture('runTest')
                 case.setUp()
                 try:
                     if kind == review_items.ReviewType.QUESTION:

@@ -39,7 +39,7 @@ from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, newer_
 from scripts.statusline import counts_row
 from scripts.review_links.review_links_test_support import (
     unpack_index, NEXT_FRAME_SCRIPT, CONTROL_SAVE_TIMEOUT, EXPIRE_SAVE, WAIT_FOR_BROWSER_STATE, snapshot_probe_page,
-    patch_snapshot_records, browser_markup, ReviewWatchFixtureCache, ReviewPageTests as ReviewPageFixture,
+    patch_snapshot_records, browser_markup, ReviewWatchFixtureCache, ReviewPageFixture,
 )
 
 

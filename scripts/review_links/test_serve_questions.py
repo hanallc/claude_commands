@@ -33,7 +33,7 @@ from scripts.review_links import (
 )
 from scripts.lib import atomic_file, conf, process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.review_links.review_links_test_support import setUpModule as setUpModule, ReviewLinksServerTests as ReviewLinksServerFixture
+from scripts.review_links.review_links_test_support import setUpModule as setUpModule, ReviewLinksServerFixture
 
 
 class ReviewLinksServerTests(ReviewLinksServerFixture):

@@ -21,7 +21,7 @@ from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, assert
 from scripts.review_links.test_record_table import save_notice_failures
 from scripts.review_links.review_links_test_support import (
     NEXT_FRAME_SCRIPT, WAIT_FOR_BROWSER_STATE, patch_snapshot_records, browser_markup, old_review_report_rows,
-    old_review_markup, browser_pages, ReviewPageTests as ReviewPageFixture,
+    old_review_markup, browser_pages, ReviewPageFixture,
 )
 
 

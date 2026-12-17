@@ -61,7 +61,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.review_links.review_links_test_support import (
     png_chunk, HttpReply, fake_firefox, FIXTURE_CAPTURE, FIXTURE_CAPTURE_LIMIT, FIXTURE_DOCUMENT, live_capture,
     capture_fields, setUpModule as setUpModule, capture_sender, new_item_notice_log, read_new_item_notices,
-    ReviewLinksServerTests as ReviewLinksServerFixture,
+    ReviewLinksServerFixture,
 )
 
 
