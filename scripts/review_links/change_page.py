@@ -1410,6 +1410,7 @@ class DeliveryStatus:
         self.startup_recovery_pending: threading.Event = threading.Event()
         self.deferred_questions: dict[Path, MessageDelivery | None] = {}
         self.deferred_reads: set[Path] = set()
+        self.remaining_reads: dict[Path, int] = {}
         self.deferred_alerts: set[Path] = set()
         self.sending_alerts: set[Path] = set()
         self.deferred_delivery_lock: threading.Lock = threading.Lock()
@@ -1418,10 +1419,23 @@ class DeliveryStatus:
         with self.deferred_delivery_lock:
             return bool(self.deferred_questions or self.deferred_reads)
 
+    def can_read(self, path: Path) -> bool:
+        """Skip the other readers after a read fails in this pass."""
+        with self.deferred_delivery_lock:
+            return path not in self.deferred_reads and self.remaining_reads.get(path) != 0
+
     def defer_read(self, path: Path, error: Exception) -> None:
         if isinstance(error, OSError) and not isinstance(error, FileNotFoundError):
+            limit = conf.read("review_links").whole("delivery_tries")
             with self.deferred_delivery_lock:
-                self.deferred_reads.add(path)
+                remaining = self.remaining_reads.get(path, limit) - 1
+                self.remaining_reads[path] = max(0, remaining)
+                if remaining > 0:
+                    self.deferred_reads.add(path)
+                    return
+            print(f"review-links recovery {path.name}: read failed after {limit} attempts: "
+                  + " ".join(str(error).splitlines()), file=sys.stderr)
+            return
         print(f"review-links recovery {path.name}: {error}", file=sys.stderr)
 
     def defer_question(self, path: Path, delivery: MessageDelivery | None = None) -> None:
@@ -1635,8 +1649,10 @@ class DeliveryStatus:
             if dispatch is not None and dispatch["attempt"] == intent.attempt and dispatch["state"] in ("started", "unknown"):
                 # Retry with the saved message ID.
                 return True
-            started: StoredDeliveryCloseout = {**fields, "question_dispatch": {
-                "attempt": intent.attempt, "state": "started"}}
+            start: StoredQuestionDispatch = {"attempt": intent.attempt, "state": "started"}
+            if dispatch is not None and dispatch["attempt"] == intent.attempt and "confirmed" in dispatch:
+                start["confirmed"] = dispatch["confirmed"]
+            started: StoredDeliveryCloseout = {**fields, "question_dispatch": start}
             self.save_dispatch_start(page, row, fields, started)
             return True
         dispatch = fields.get("review_dispatch")
@@ -1685,6 +1701,8 @@ class DeliveryStatus:
         if question_id or (question is not None and question["attempt"] == delivery.attempt):
             state = "failed" if isinstance(result, FailedDelivery) and not question_relayed else "finished"
             updated: StoredQuestionDispatch = {"attempt": delivery.attempt, "state": state}
+            if question is not None and question["attempt"] == delivery.attempt and "confirmed" in question:
+                updated["confirmed"] = question["confirmed"]
             if question_id:
                 updated["question_id"] = question_id
             if isinstance(result, FailedDelivery):
@@ -3795,35 +3813,34 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
             return QuestionSendState.SENT
         if recipient in exhausted:
             return DeliveryFailure(recipient, exhausted[recipient])
+        # Save the uncertainty before transport. A failed result write must keep it.
+        if recipient not in pending:
+            dispatch["pending"] = sorted(pending | {recipient})
+            status.write_closeout(status.closeout_path(page, row), fields)
+        result: DeliveryFailure | QuestionSendState
         try:
             outcome = outbound.send(recipient, SENDER, key)
         except Exception as error:
             reason = outbound.redact(str(error))
             if relay_failed(reason):
-                pending.discard(recipient)
                 exhausted[recipient] = reason
             elif recipient in pending:
                 return QuestionSendState.UNKNOWN
-            else:
-                return DeliveryFailure(recipient, reason)
+            result = DeliveryFailure(recipient, reason)
         else:
             if isinstance(outcome, DeliveryUnconfirmed):
-                if recipient in pending:
-                    return QuestionSendState.UNKNOWN
-                pending.add(recipient)
-            else:
-                pending.discard(recipient)
-                confirmed.add(recipient)
-                # The final result saves the receipt before the closeout.
-                if intent.kind == "question" and confirmed.issuperset(delivery.recipients):
-                    return QuestionSendState.SENT
+                return QuestionSendState.UNKNOWN
+            confirmed.add(recipient)
+            # The final result saves the receipt before the closeout.
+            if intent.kind == "question" and confirmed.issuperset(delivery.recipients):
+                return QuestionSendState.SENT
+            result = QuestionSendState.SENT
+        pending.discard(recipient)
         dispatch["pending"] = sorted(pending)
         dispatch["confirmed"] = sorted(confirmed)
         dispatch["exhausted"] = exhausted
         status.write_closeout(status.closeout_path(page, row), fields)
-        if recipient in exhausted:
-            return DeliveryFailure(recipient, exhausted[recipient])
-        return QuestionSendState.UNKNOWN if recipient in pending else QuestionSendState.SENT
+        return result
 
     try:
         delivery, question = restore_review_ask_save(delivery, status, intent, question)
@@ -4252,7 +4269,10 @@ def recover_pending(status: DeliveryStatus, *, retry_paths: frozenset[Path] | No
     targeted = isinstance(only, change_review.PendingVerdictCleanup)
     unreadable: set[Path] = set()
     unready: set[Path] = set()
+    retry_listings = frozenset(path for path in retry_paths or () if path.suffix == ".md")
     if retry_paths is None and not targeted:
+        with status.deferred_delivery_lock:
+            status.remaining_reads = {path: count for path, count in status.remaining_reads.items() if count}
         for path in status.root.glob(CLOSEOUT_PREFIX + "*.json"):
             if stopping():
                 return
@@ -4264,28 +4284,30 @@ def recover_pending(status: DeliveryStatus, *, retry_paths: frozenset[Path] | No
             return
         unready = recover_verdict_cleanups(status, intents, unreadable, stopping=stopping)
     if not targeted:
-        recover_question_answers(status, stopping=stopping, paths=retry_paths)
-        recover_review_messages(status, stopping=stopping, paths=retry_paths)
+        records = None if retry_paths is None else retry_paths - retry_listings
+        recover_question_answers(status, stopping=stopping, paths=records)
+        recover_review_messages(status, stopping=stopping, paths=records)
     if stopping():
         return
     if targeted:
         paths = frozenset({change_routing.delivery_path(status.root, only.path, only.row)})
         listings: Iterable[Path] = (only.path,)
     else:
-        paths = status.read_view().paths if retry_paths is None else retry_paths
-        listings = change_review.lists_directory().resolve().glob(change_review.PREFIX+"*.md")
+        paths = status.read_view().paths if retry_paths is None or retry_listings else retry_paths
+        listings = (retry_listings if retry_paths == retry_listings else
+                    change_review.lists_directory().resolve().glob(change_review.PREFIX+"*.md"))
     if not paths:
         return
     snapshots: dict[Path, change_review.ReviewListSnapshot] = {}
     for listing in listings:
         if stopping():
             return
-        if listing in unreadable:
+        if listing in unreadable or not status.can_read(listing):
             continue
         try:
             snapshots[listing] = change_review.review_snapshot(listing)
         except (OSError, ValueError, change_review.ChangeReviewError) as error:
-            print(f"review-links recovery {listing}: {error}", file=sys.stderr)
+            status.defer_read(listing, error)
     routing: change_routing.StaffRouting | None = None
     for listing, snapshot in snapshots.items():
         for row in (*snapshot.pending, *snapshot.reviewed):
@@ -4294,7 +4316,9 @@ def recover_pending(status: DeliveryStatus, *, retry_paths: frozenset[Path] | No
             if targeted and row["#"] != only.row:
                 continue
             path = change_routing.delivery_path(status.root, listing, row["#"])
-            if path not in paths or path in unready or path.is_symlink():
+            if retry_paths is not None and listing not in retry_listings and path not in retry_paths:
+                continue
+            if path not in paths or path in unready or path.is_symlink() or not status.can_read(path):
                 continue
             recovered_attempts: tuple[str, ...] = ()
             try:
@@ -4380,6 +4404,10 @@ def recover_deferred_questions(status: DeliveryStatus, *, stopping: Callable[[],
     deliveries = status.take_deferred_questions()
     if reads:
         recover_pending(status, retry_paths=frozenset(reads), stopping=stopping)
+        with status.deferred_delivery_lock:
+            for path in reads - status.deferred_reads:
+                if status.remaining_reads.get(path):
+                    _ = status.remaining_reads.pop(path)
     for path, delivery in deliveries.items():
         if stopping():
             return
@@ -4401,6 +4429,8 @@ def recover_review_messages(status: DeliveryStatus, *, paths: frozenset[Path] | 
     for path in status.read_view().paths if paths is None else paths:
         if stopping():
             return
+        if not status.can_read(path):
+            continue
         claimed: tuple[str,...] = ()
         try:
             fields = delivery_state.read_fields(path)
@@ -4458,6 +4488,8 @@ def recover_question_answers(status: DeliveryStatus, *, paths: frozenset[Path] |
     for path in status.read_view().paths if paths is None else paths:
         if stopping():
             return
+        if not status.can_read(path):
+            continue
         claimed: tuple[str, ...] = ()
         try:
             with status.locked():

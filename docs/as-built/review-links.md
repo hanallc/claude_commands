@@ -2815,10 +2815,14 @@ The loop checks the saved source and recipient before each attempt.
 The sender keeps the answer lock from the check through the send.
 For a List item, only the question lock stays in use during the send.
 The sender releases the locks before each retry delay.
-If a directory sync fails, recovery checks both the previous record and the new READY record.
-A later refusal cannot replace an unconfirmed result until the relay gives a final result.
-Review saves each recipient's result and skips confirmed recipients after a restart.
-The server retries a temporary read error during startup on the next recovery pass.
+If the READY write fails, the error handler checks the old revision and the READY revision.
+It records a failure for an unsent question or schedules recovery for an earlier unconfirmed send.
+Review marks each recipient pending before the send.
+A refusal cannot cancel an earlier pending send. A final relay result clears it.
+Review keeps confirmed recipients when the alert fails. Recovery skips those recipients.
+Startup retries a delivery record or a Review listing after a read error.
+The server counts the first read toward `delivery_tries` in `review_links.conf`.
+At the limit, the server stops automatic reads for that path and writes one failure line to stderr.
 New List attempts save the keeper and the resolved item path.
 The sender checks that the keeper's item still resolves to that path.
 An older attempt can name the keeper only in its saved answer command.

@@ -5357,6 +5357,83 @@ class ChangePageTests(unittest.TestCase):
         alert.assert_called_once()
         self.assertEqual(transport.call_count, 3 * count)
 
+    def test_pending_survives_an_unwritable_closeout(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.submit(self.page, urlencode(self.answer(outcome="question", feedback="Which groups?")), status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        sent = False
+        write = status.write_closeout
+
+        def send(*_args: str, **_kwargs: str) -> change_page.DeliveryUnconfirmed:
+            nonlocal sent
+            sent = True
+            return change_page.DeliveryUnconfirmed()
+
+        def save(path: Path, fields: change_page.StoredDeliveryCloseout) -> None:
+            if sent:
+                raise OSError("Cannot save the result.")
+            write(path, fields)
+
+        with (patch.object(status, "write_closeout", side_effect=save),
+              patch.object(change_page, "send_to_staff", side_effect=send)):
+            change_page.deliver(delivery, status)
+        self.assertTrue(sent)
+        restarted = change_page.DeliveryStatus(self.root)
+        with (patch.object(change_page, "send_to_staff", side_effect=RuntimeError("No route.")),
+              patch.object(change_page, "alert_delivery_failures", return_value=False) as alert):
+            change_page.recover_pending(restarted)
+        self.assertTrue(restarted.has_deferred_questions())
+        alert.assert_not_called()
+
+    def test_failed_alert_preserves_confirmed_question_recipient(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        recipients = (self.showrunner_id, self.unit.id)
+        job = status.ask(self.page, "C1", "Which groups?", recipients=recipients)
+        assert isinstance(job, change_page.QuestionDelivery)
+        delivery = change_page.MessageDelivery(self.page, "C1", recipients, job.text, job.attempt)
+        calls: list[staff.StaffId] = []
+
+        def send(recipient: staff.StaffId, *_args: str, **_kwargs: str) -> change_page.DeliveryConfirmed:
+            calls.append(recipient)
+            if recipient == self.unit.id:
+                raise RuntimeError("No route.")
+            return change_page.DeliveryConfirmed()
+
+        with (patch.object(change_page, "send_to_staff", side_effect=send),
+              patch.object(change_page, "alert_delivery_failures", return_value=False)):
+            change_page.deliver(delivery, status)
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as retry:
+            change_page.recover_pending(change_page.DeliveryStatus(self.root))
+        self.assertEqual(calls.count(self.showrunner_id), 1)
+        self.assertEqual([call.args[0] for call in retry.call_args_list], [self.unit.id])
+
+    def test_recovery_stops_after_the_configured_read_limit(self) -> None:
+        self.write_delivery_config(tries=2)
+        status = change_page.DeliveryStatus(self.root)
+        _ = status.ask(self.page, "C1", "Which groups?", recipients=(self.showrunner_id,))
+        restarted = change_page.DeliveryStatus(self.root)
+        with (patch.object(delivery_state, "read_fields", side_effect=PermissionError("Cannot read.")) as read,
+              redirect_stderr(StringIO()) as errors):
+            change_page.recover_pending(restarted)
+            self.assertTrue(restarted.has_deferred_questions())
+            change_page.recover_deferred_questions(restarted)
+            self.assertFalse(restarted.has_deferred_questions())
+            change_page.recover_deferred_questions(restarted)
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertIn("Cannot read.", errors.getvalue())
+
+    def test_recovery_retries_a_temporary_snapshot_error(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        _ = status.ask(self.page, "C1", "Which groups?", recipients=(self.showrunner_id,))
+        restarted = change_page.DeliveryStatus(self.root)
+        with patch.object(change_review, "review_snapshot", side_effect=OSError("Cannot read the listing.")):
+            change_page.recover_pending(restarted)
+        self.assertTrue(restarted.has_deferred_questions())
+        change_page.recover_deferred_questions(restarted)
+        self.assertEqual(len(self.messages), 1)
+        self.assertFalse(restarted.has_deferred_questions())
+
     def test_review_pending_survives_a_refusal_and_restart(self) -> None:
         status = change_page.DeliveryStatus(self.root)
         pending = self.showrunner_id
@@ -5455,7 +5532,8 @@ class ChangePageTests(unittest.TestCase):
             change_page.deliver(delivery, status)
         self.assertEqual(self.messages, [])
         closeout = status.closeout_fields(delivery.page, delivery.row)
-        self.assertEqual(closeout.get('question_dispatch'), {'attempt': delivery.attempt, 'state': 'started'})
+        self.assertEqual(closeout.get('question_dispatch'), {
+            'attempt': delivery.attempt, 'state': 'started', 'pending': [delivery.recipients[0]]})
         pending = status.slots(delivery.page, delivery.row).question
         assert isinstance(pending, change_page.OpenQuestion)
         assert isinstance(pending.delivery, change_page.DeliveryIntent)
