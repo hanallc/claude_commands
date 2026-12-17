@@ -2175,7 +2175,10 @@ class SendTests(SendFixture):
                             queued, = send.read_queue(send.queue_for("session:recipient"))
                             self.assertEqual((queued.get("stable_recipient"), queued["key"]),
                                              ("session:recipient", "overlap-relay-queue"))
-                self.assertEqual(outcomes, ["failed"] if transport == "relay-owner-died"
+                if transport == "relay-owner-died":
+                    self.assertIn("body", send.pending("session:recipient"))
+                    self.assertEqual(send.pending("session:recipient"), "")
+                self.assertEqual(outcomes, ["kept"] if transport == "relay-owner-died"
                                  else ["pending", "failed", "skipped"] if transport == "relay-retry-failed"
                                  else ["pending", "skipped"] if transport in ("relay-completed", "relay-queue", "relay-logical", "relay-address") else ["pending"])
                 self.assertEqual(len(texts), 0 if transport == "relay-absent" else 2 if transport == "relay-retry-failed" else 1)
@@ -2330,8 +2333,9 @@ class SendTests(SendFixture):
                         shutil.rmtree(self.root / "postmaster" / folder, ignore_errors=True)
                     with (mock.patch.object(process_start, "process_start", return_value=process_start.Started("replacement-owner")),
                           redirect_stdout(io.StringIO()) as output):
-                        self.assertEqual(send.main(options), 3)
-                    self.assertIn("the message may already have arrived", output.getvalue())
+                        self.assertEqual(send.main(options), 0)
+                    self.assertTrue(output.getvalue().startswith("KEPT: "), output.getvalue())
+                    self.assertIn("body", send.pending("session:recipient"))
                 self.assertEqual(len(texts), 0 if mode == "accepted" else 1)
                 if mode == "accepted":
                     self.assertEqual(len(self.relayed), 1)
