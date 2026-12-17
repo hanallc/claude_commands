@@ -169,7 +169,7 @@ def codex_foreground_cases(
         ("unrelated foreground process", [codex, claude, {"pid": 458, "name": "editor", "argv": ["editor"]}], False),
         ("two Codex processes", [codex, claude, {**codex, "pid": 460}], False),
     ))
-    read_stat = pane_reader.linux_process_stat  # pyright: ignore[reportPrivateUsage]
+    read_stat = pane_reader.linux_process_stat
 
     def process_stat(pid: int) -> list[str]:
         if pid in (457, 458):
@@ -1448,7 +1448,7 @@ class WaitingAgentCLI:
 def scope_probe() -> list[str]:
     return ["--user", "--scope", "--quiet", "--collect", "--slice=app-agents.slice",
             *agent_memory_properties(), "--", "true"]
-PROCESS_SESSIONS = pane_reader.process_sessions  # pyright: ignore[reportPrivateUsage]
+PROCESS_SESSIONS = pane_reader.process_sessions
 STARTUP_PROCESSES = herdr._startup_processes  # pyright: ignore[reportPrivateUsage]
 STARTUP_PROCESS_READER = herdr._startup_process_reader  # pyright: ignore[reportPrivateUsage]
 PROMPT_RECIPIENT_PROCESS = herdr.prompt_recipient_process
@@ -6017,7 +6017,7 @@ class HerdrTests(unittest.TestCase):
                     return {"shell_pid": shell, "foreground_process_group_id": leader,
                             "foreground_processes": processes or []}
 
-                info = pane_reader.PaneProcessInfoRead(  # pyright: ignore[reportPrivateUsage]
+                info = pane_reader.PaneProcessInfoRead(
                     {"shell_pid": shell, "foreground_process_group_id": leader, "foreground_processes": reported},
                     again)
                 with (patch.object(pane_reader, "_PLATFORM", "linux"), patch.object(Path, "read_bytes", read_process_file)):
@@ -6778,7 +6778,7 @@ class HerdrTests(unittest.TestCase):
             f"40 {ghostty} --working-directory '/work folder'\n41 {drive} --auto_restart_count=1\n" +
             f"42 {herdr_path} --session writing\n43 (herdr)\n44 changed-executable --session writing\n" +
             f"45 {herdr_path} 'unterminated\n")
-        rows = pane_reader.darwin_processes()  # pyright: ignore[reportPrivateUsage]
+        rows = pane_reader.darwin_processes()
         self.assertEqual([row.executable for row in rows], [ghostty, drive, *([herdr_path] * 4)])
         self.assertEqual(rows[0].arguments, pane_reader.ReadProcessArguments((ghostty, "--working-directory", "/work folder")))
         self.assertEqual(rows[1].arguments, pane_reader.ReadProcessArguments((drive, "--auto_restart_count=1")))
@@ -6812,7 +6812,7 @@ class HerdrTests(unittest.TestCase):
 
                 with (patch.object(herdr, "time", SimpleNamespace(monotonic=lambda: clock.elapsed)),
                       patch.object(pane_reader, "run_program", read)):
-                    rows = pane_reader.darwin_processes(timeout=0.75)  # pyright: ignore[reportPrivateUsage]
+                    rows = pane_reader.darwin_processes(timeout=0.75)
                 self.assertEqual([row.pid for row in rows], [42] if fallback_times_out else [42, 43])
                 self.assertEqual(rows[0].arguments, pane_reader.ReadProcessArguments(("/opt/bin/herdr", "--session", "writing")))
                 self.assertEqual(budgets, [0.75, 0.75, 0.75])
@@ -7929,7 +7929,7 @@ class HerdrTests(unittest.TestCase):
         server = self.process(30, 1, ["herdr", "server"], {})
         shell = self.process(11, 30, ["zsh"], {})
         with patch.object(pane_reader, "agents_slice", side_effect=AssertionError("no scope read")) as setting:
-            self.assertEqual(pane_reader.process_sessions([server, shell], {30: "writing"}),  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(pane_reader.process_sessions([server, shell], {30: "writing"}),
                              {11: "writing"})
         setting.assert_not_called()
 
@@ -7945,7 +7945,7 @@ class HerdrTests(unittest.TestCase):
         _ = (unrelated / "cgroup").write_text("0::/app.slice/app-agents.slice/run-p20.scope\n")
         with (patch.object(pane_reader, "agents_slice", return_value="app-agents.slice") as setting,
               patch.object(pane_reader, "_pane_shell_pids", return_value=[11])):
-            self.assertEqual(pane_reader.process_sessions([server, shell, claude, survivor, unrelated], {30: "writing"}),  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(pane_reader.process_sessions([server, shell, claude, survivor, unrelated], {30: "writing"}),
                              {11: "writing", 12: "writing", 13: "writing"})
         setting.assert_called_once_with()
 
@@ -8871,7 +8871,7 @@ class HerdrTests(unittest.TestCase):
             self.assertEqual([pane["pane_id"] for pane in panes("fixture")], ["after"])
 
     def test_darwin_shared_listener_is_a_placement_scan_failure(self) -> None:
-        processes = [pane_reader.UserProcess(pid, 1, "herdr", pane_reader.ReadProcessArguments(("herdr",)))  # pyright: ignore[reportPrivateUsage]
+        processes = [pane_reader.UserProcess(pid, 1, "herdr", pane_reader.ReadProcessArguments(("herdr",)))
                      for pid in (10, 20)]
         path = self.root / "config/herdr/herdr.sock"
         listeners = [pane_reader._BoundUnixSocket(pid, path) for pid in (10, 20)]  # pyright: ignore[reportPrivateUsage]
