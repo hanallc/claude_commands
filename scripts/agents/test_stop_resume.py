@@ -9064,7 +9064,7 @@ class StopResumeTests(unittest.TestCase):
 
     def test_a_live_move_keeps_its_result_after_the_start_window(self) -> None:
         from scripts.message import review_hold
-        from scripts.message.test_send import STAND_IN, approve_relay_call, expected_relay_text, relay_wire
+        from scripts.message.send_test_support import STAND_IN, approve_relay_call, expected_relay_text, relay_wire
         from scripts.production import session_staff
         from scripts.whoami import mac_fallback_token
 
