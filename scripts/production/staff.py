@@ -6237,6 +6237,11 @@ LIST_KEEPER_KEY = "page.list.owner"
 _LIST_KEEPER_CHECK = "~/.claude/scripts/lib/py ~/.claude/scripts/lib/conf.py get console page.list.owner"
 
 
+def row_check(staff_id: StaffId) -> str:
+    """The command that shows one staff row, for a refusal text."""
+    return f"~/.claude/scripts/lib/py ~/.claude/scripts/production/staff.py get {staff_id}"
+
+
 class ListKeeperUnset(StaffRefused):
     """page.list.owner in config/console.conf gives no List producer staff ID."""
 
@@ -6258,15 +6263,24 @@ def list_keeper_id(settings: conf.ConfigRead | None = None) -> StaffId:
         raise ListKeeperUnset(configured.reason)
     if not configured.value.strip():
         raise ListKeeperUnset("the value is empty")
+    if not _valid_id(configured.value):
+        raise ListKeeperUnset(f"{configured.value!r} is not a staff ID")
     return StaffId(configured.value)
 
 
-def list_keeper_id_if_set(settings: conf.ConfigRead | None = None) -> StaffId | None:
-    """Give list_keeper_id, or None when the key gives no staff ID: for a match test that needs no List producer."""
+def require_list_producer_id(rows: Iterable[StaffRow], action: str) -> StaffId:
+    """Give the List producer ID before a producer is renamed or retired (List 3016).
+
+    Refuse when page.list.owner gives no staff ID of a producer row: the change could then remove the List producer.
+    """
     try:
-        return list_keeper_id(settings)
-    except ListKeeperUnset:
-        return None
+        keeper = list_keeper_id()
+    except ListKeeperUnset as error:
+        raise StaffRefused(f"No producer can be {action}: {error}") from error
+    if not any(row.id == keeper and base_kind(row.kind) == "producer" for row in rows):
+        raise StaffRefused(f"No producer can be {action}: {LIST_KEEPER_KEY} is {keeper}, and no producer row has this ID. "
+                           + f"Check the row with: {row_check(keeper)}")
+    return keeper
 
 
 # A rename keeps the old name of these kinds, so a send to the old name can name the new one.
@@ -6295,7 +6309,7 @@ def rename(staff_id: StaffId, new_name: str, *,
                 validate_unit_name_for_write(new_name)
             elif base_kind(row.kind) == "producer":
                 validate_name(row.kind, new_name)
-                if row.id == list_keeper_id_if_set() or row.awaits_legacy_removal:
+                if row.id == require_list_producer_id(rows, "renamed") or row.awaits_legacy_removal:
                     raise StaffRefused(f"{row.name}: this producer cannot be renamed")
                 _require_available_current_name(new_name, others)
                 require_available_name(new_name, others)

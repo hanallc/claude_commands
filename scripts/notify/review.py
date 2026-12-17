@@ -2537,7 +2537,7 @@ def texts(ids: list[str], approve: bool = False, *, runner: ProcessRunner = run_
     approvals: dict[str, dict[str, TextApproval]] = {}
     if approve and push_texts.REVIEWED_FILE.exists():
         approvals = text_approvals(cast(object, json.loads(push_texts.REVIEWED_FILE.read_text(encoding="utf-8"))))
-    failed = False
+    failed = sample_missing = False
     timeout_seconds: float | None = None
     for entry in entries:
         if ids and entry.id not in ids:
@@ -2562,7 +2562,8 @@ def texts(ids: list[str], approve: bool = False, *, runner: ProcessRunner = run_
                 values = push_samples.example_values(example)
             except push_samples.SampleAgentMissing as error:
                 print(f"review: {error}", file=sys.stderr)
-                return 2
+                sample_missing = True
+                break
             rendered = push_texts.render_entry(entry, values)
             draft = Draft(rendered.sender, {"note": "0", "decision": "1", "blocked": "2"}[rendered.need],
                           rendered.posted_title, rendered.action, rendered.posted_body, False, rendered.session)
@@ -2582,11 +2583,14 @@ def texts(ids: list[str], approve: bool = False, *, runner: ProcessRunner = run_
                                                for failure in outcome.failures]
                                               if not isinstance(outcome, Approved) else [])
                 approvals.setdefault(entry.id, {})[example.name] = approval
+        if sample_missing:
+            break
+    # A missing sample holder stops the reviews; the approvals before it are saved, so a printed "approved" is kept.
     if approve:
         scratch = push_texts.REVIEWED_FILE.with_suffix(".tmp")
         _ = scratch.write_text(json.dumps(approvals, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         _ = scratch.replace(push_texts.REVIEWED_FILE)
-    return int(failed)
+    return 2 if sample_missing else int(failed)
 
 
 def ask_text(text_id: str) -> int:

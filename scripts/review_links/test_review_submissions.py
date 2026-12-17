@@ -44,7 +44,7 @@ from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import change_browser, change_page, image_store, new_item_dialog, page_frame, question_record, reply_proofs, reply_tokens, review_actions, review_events, review_items, review_later, review_page, review_submissions as submissions
 
 OWNER = staff.StaffId("builds-staff")
-PRODUCER = staff.StaffId("producer-staff")
+PRODUCER = staff.StaffId("01a00000-0000-7000-8000-0000000000f6")
 PNG = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAHUlEQVQ4y2O0bH/6n4ECwESJ5lEDRg0YNWAwGQAA9/QCxAu8SdgAAAAASUVORK5CYII="
 IMAGE = submissions.PastedImage("image/png", PNG)
 EVIDENCE = submissions.BuildStepEvidence(

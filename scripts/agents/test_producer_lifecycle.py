@@ -506,6 +506,20 @@ class ProducerLifecycleTests(unittest.TestCase):
               self.assertRaisesRegex(ValueError, "cannot check live session names")):
             producer_lifecycle.require_free_name("free", staff.snapshot())
 
+    def test_rename_and_retire_are_refused_while_page_list_owner_names_no_producer_row(self) -> None:
+        row = self.producer("dwight")
+        runner = fixture_member("showrunner", name="runner")
+        unset = "page.list.owner in config/console.conf gives no List producer staff ID"
+        cases = (("page.list.owner=\n", unset), ("page.list.owner=dwight\n", "'dwight' is not a staff ID"),
+                 (f"page.list.owner={runner.id}\n", f"page.list.owner is {runner.id}, and no producer row has this ID."))
+        for setting, cause in cases:
+            _ = write_config_fixture(self.config / "console.conf", setting)
+            for action, arguments in (("renamed", ("rename", row.name, "new")), ("retired", ("retire", row.name))):
+                with self.subTest(setting=setting, action=action):
+                    errors = command(*arguments)[2]
+                    self.assertIn(f"No producer can be {action}: ", errors)
+                    self.assertIn(cause, errors)
+
     def test_rename_keeps_identity_and_moves_the_doc(self) -> None:
         old = self.producer("dwight")
         _ = self.list_producer()

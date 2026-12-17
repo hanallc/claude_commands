@@ -183,7 +183,7 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
         showrunner = staff.StaffRow(staff.StaffId("showrunner-staff"), "showrunner", "natedev", staff.STAFF_ROOT,
                                     current_session=staff.StaffId("showrunner-session"),
                                     doc=staff.LiveDoc(local_machine(), production))
-        producer = staff.StaffRow(staff.StaffId("producer-staff"), "producer", "morty", staff.STAFF_ROOT,
+        producer = staff.StaffRow(staff.StaffId("01a00000-0000-7000-8000-0000000000f3"), "producer", "morty", staff.STAFF_ROOT,
                                   current_session=staff.StaffId("producer-session"))
         owners = {
             page: producer if page in ("list", "studio") else staff.StaffRow(
@@ -588,7 +588,7 @@ addEventListener('load',async()=>{
         }, "/console/?page=review", "firefox"), [[]])
 
         with self.subTest(studio="open with an unsaved description"):
-            keeper = staff.StaffId("keeper")
+            keeper = staff.StaffId("01a00000-0000-7000-8000-0000000000f2")
             producer = staff.StaffRow(keeper, "producer", "keeper", staff.StaffRoot(), current_session=keeper)
             members = staff.StaffSnapshot((producer,))
             root = self.root / "snapshots"

@@ -1660,7 +1660,18 @@ def read_requester(value: str) -> ListRequester:
         session = value.removesuffix(new_item_dialog.NO_STAFF_ROW)
         if new_item_dialog.valid_filing_session(session):
             return SessionRequester(value)
-    raise ListError("invalid requester")
+    raise ListError(f"invalid requester {value!r}: give nate, a staff ID or a filing session")
+
+
+REQUESTER_REPAIR = "~/.claude/scripts/lib/py ~/.claude/scripts/production/repair_list_requesters.py --write"
+
+
+def _saved_requester(value: str) -> ListRequester:
+    """Read a saved requester; the refusal names the repair of an old record that holds a producer name (List 3016)."""
+    try:
+        return read_requester(value)
+    except ListError as error:
+        raise ListError(f"{error}. The List producer repairs old records with: {REQUESTER_REPAIR}") from None
 
 
 def _validate_unit(value: str) -> None:
@@ -2074,7 +2085,7 @@ def _read_log_fields(raw: object, number: int, read_schedule: Callable[[object],
                 case "item_type":
                     values[field] = read_item_type(text)
                 case "requested_by":
-                    values[field] = read_requester(text)
+                    values[field] = _saved_requester(text)
                 case "next_check":
                     values[field] = next_check_value(text)
                 case "parked_until":
@@ -2606,7 +2617,7 @@ def decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bod
                     read_eta(eta, eta_kind),
                     time_value(fields["unread_since"]), parking_value(fields["parked_until"]),
                     read_dependencies(cast(object, json.loads(fields["blocked_by"]))),
-                    read_related_items(cast(object, json.loads(fields["related_to"]))), read_requester(fields["requested_by"]),
+                    read_related_items(cast(object, json.loads(fields["related_to"]))), _saved_requester(fields["requested_by"]),
                     time_value(fields["opened"]), time_value(fields["updated"]), closed,
                     closing_words, texts[0], texts[1], texts[2], texts[3], changes,
                     read_review_keys(cast(object, json.loads(fields.get("reviews", "[]")))),

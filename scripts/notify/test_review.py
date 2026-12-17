@@ -2686,6 +2686,30 @@ class LocalReviewTests(unittest.TestCase):
         reviewed.assert_not_called()
         self.assertIn("session.needs_go", saved.read_text(encoding="utf-8"))
 
+    def test_a_missing_sample_holder_after_a_typed_approval_saves_the_approval_and_returns_2(self) -> None:
+        missing = push_samples.SampleAgentMissing(push_samples.missing_text())
+        _ = cast(object, self.enterContext(mock.patch.object(push_samples, "sample_name", side_effect=missing)))
+        reviewed = cast(mock.MagicMock, self.enterContext(mock.patch.object(review, "_review")))
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        saved = folder / "push_texts_reviewed.json"
+        _ = saved.write_text("{}\n", encoding="utf-8")
+        _ = cast(object, self.enterContext(mock.patch.object(push_texts, "REVIEWED_FILE", saved)))
+        catalog = push_texts.catalog()
+        index = next(index for index, entry in enumerate(catalog) if entry.id == "session.needs_go" and index)
+        first, second = catalog[index - 1], catalog[index]
+        typed = text_asks.Approved(first.id, push_texts.fingerprint(first), "yes", "session-1", "pane-1", "2026-12-17", "typed")
+
+        def approval(text_id: str, _fingerprint: str) -> text_asks.Approved | text_asks.NoUsableApproval:
+            return typed if text_id == first.id else text_asks.NoUsableApproval()
+
+        _ = cast(object, self.enterContext(mock.patch.object(text_asks, "approval_for", side_effect=approval)))
+        with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(review.texts([first.id, second.id], True), 2)
+        self.assertIn(f"{first.id} approved", output.getvalue())
+        self.assertEqual(errors.getvalue(), f"review: {push_samples.missing_text()}\n")
+        reviewed.assert_not_called()
+        self.assertIn(first.id, cast(dict[str, object], json.loads(saved.read_text(encoding="utf-8"))))
+
     def test_list_and_show_cli_print_the_catalog(self) -> None:
         _ = cast(object, self.enterContext(mock.patch.object(push_samples, "sample_name", return_value="trunk")))
         listing = push_texts.listing(push_texts.catalog())

@@ -41,7 +41,7 @@ from scripts.production.investigation import InvestigationKind
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
     answer_sources, change_browser, change_page, for_you, page_frame, review_items, review_page, review_link,
-    decision_items, repair_list_1669, for_you_page, list_page, efficiency_reviews, new_item_dialog, review_events,
+    decision_items, for_you_page, list_page, efficiency_reviews, new_item_dialog, review_events,
     review_later, review_submissions,
 )
 from scripts.review_links.refusal_answer_index import RefusalAnswerSending
@@ -2589,27 +2589,6 @@ function installCardTransport(view){
         _ = self.assert_filed_decision(snapshot, key, list_records.ReportKind.PROPOSAL)
         self.assertEqual(snapshot.records[key].text, f'{title}\n{ledger}')
         self.assertEqual(snapshot.records[key].actions, ())
-
-    def test_repair_list_1669_dry_run_checks_the_saved_link_without_writing(self) -> None:
-        proposal, _ = self.decisions()
-        members = staff.snapshot()
-        source = next(item for item in review_items.read(self.root, members=members) if item.key == proposal)
-        selected = [replace(source, id=repair_list_1669.NEW_PROPOSAL),
-                    replace(source, id="fixture-producer/" + repair_list_1669.LINKED_NUMBER)]
-        keeper = record_store.list_keeper(conf.read("console"), members)
-        assert keeper is not None
-        row = the_list.add(keeper.id, "Read the linked proposal", owner=source.owner, source="fixture",
-                           changes={}, number=2246)
-        _ = the_list.link(keeper.id, row.id, (source.key,), source="fixture")
-        output = io.StringIO()
-        with (patch.object(review_items, "read", return_value=selected),
-              patch.object(decision_items, "file_item") as file, redirect_stdout(output)):
-            self.assertEqual(repair_list_1669.main([]), 0)
-        file.assert_not_called()
-        self.assertIn("cargo-liner/P815", output.getvalue())
-        self.assertIn("fixture-producer/P814", output.getvalue())
-        self.assertIn("L2246", output.getvalue())
-        self.assertIs(list_records.load(keeper.id, row.id).report, list_records.NoListReport.ABSENT)
 
     def test_review_scope_after_an_action_and_reply(self) -> None:
         proposal, efficiency = self.decisions()

@@ -195,15 +195,16 @@ def _forget_producer_creation(row: staff.StaffRow) -> None:
                 path.unlink(missing_ok=True)
 
 
-def _list_keeper_id() -> staff.StaffId:
+def _list_keeper_id(record: staff.StaffSnapshot, action: str) -> staff.StaffId:
+    """Refuse the producer change when page.list.owner gives no staff ID of a producer row (List 3016)."""
     try:
-        return staff.list_keeper_id()
-    except staff.ListKeeperUnset as error:
+        return staff.require_list_producer_id(record.rows, action)
+    except staff.StaffRefused as error:
         raise ValueError(str(error)) from error
 
 
-def _protect_list_producer(row: staff.StaffRow) -> None:
-    if row.id == _list_keeper_id():
+def _protect_list_producer(row: staff.StaffRow, record: staff.StaffSnapshot, action: str) -> None:
+    if row.id == _list_keeper_id(record, action):
         raise ValueError(f"{row.name}: keep the List producer")
 
 
@@ -257,7 +258,7 @@ def rename(old: str, new: str, repair_displays: Callable[[staff.StaffRow, str], 
                 raise ValueError(f"{path}: the saved rename no longer matches its producer")
         if base_kind(row.kind) != "producer" or row.awaits_legacy_removal:
             raise ValueError(f"{old}: no active producer")
-        _protect_list_producer(row)
+        _protect_list_producer(row, record, "renamed")
         _require_local(row)
         with (staff.slot_operation("producer-first-" + previous, previous),
               staff.slot_operation("producer-first-" + new, new),
@@ -510,7 +511,7 @@ def retire(reference: str, *, to: str | None, duty_to: str | None = None,
         if row is None:
             _require_no_admission(reference)
             raise ValueError(f"{reference}: no producer row")
-        _protect_list_producer(row)
+        _protect_list_producer(row, record, "retired")
         _require_local(row)
         path = _path("retire", row.id)
         name = row.name
@@ -588,10 +589,11 @@ def _retire(row: staff.StaffRow, record: staff.StaffSnapshot, path: Path, to: st
         raise ValueError(str(error)) from error
     if questions:
         raise ValueError(f"{row.name}: close its open questions before retirement")
-    keeper_id = _list_keeper_id()
+    keeper_id = _list_keeper_id(record, "retired")
     keeper = record.by_id(keeper_id)
     if keeper is None:
-        raise ValueError(f"no staff row has the List producer ID {keeper_id} from {staff.LIST_KEEPER_KEY}")
+        raise ValueError(f"no staff row has the List producer ID {keeper_id} from {staff.LIST_KEEPER_KEY}. "
+                         + f"Check the row with: {staff.row_check(keeper_id)}")
     saved: dict[str, object] = _read(path)
     if saved and (session := _text(saved, "session")) != row.current_session:
         raise ValueError(f"{row.name}: retirement belongs to session {session}. Current session is {row.current_session}.")
