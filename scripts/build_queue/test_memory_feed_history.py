@@ -1744,6 +1744,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             self.assertEqual(row["pid"], request.owner.pid)
             self.assertEqual(row.get("runs_on"), "mac")
             self.assertEqual(row.get("targets"), ["mac"])
+            self.assertEqual(row["reason"], "waiting for mac")
 
     def test_verify_wait_at_the_natedev_limit_keeps_its_mac_route(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request, publish_candidate
