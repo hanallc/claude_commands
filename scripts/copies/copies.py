@@ -5175,16 +5175,45 @@ def watch_copy_owner(owner: int, verify: int) -> None:
                 pass
 
 
+@dataclass(frozen=True)
+class RecoveredRemovalAuthority:
+    """The receive can retire this authority once the transfer succeeds."""
+
+    name: str
+    identity: os.stat_result
+
+
+class ReceiveAuthorityUnchanged(Enum):
+    KEEP = "the receive has no authority to retire"
+
+
+@dataclass(frozen=True)
+class ReceiveContext:
+    """Keep the checked directories and authority for the prepared receive."""
+
+    parent: build_folders.AuthorizedRemovalParent
+    checkout: build_folders.AuthorizedRemovalParent
+    authority: RecoveredRemovalAuthority | ReceiveAuthorityUnchanged
+
+    def finish(self) -> None:
+        if isinstance(self.authority, RecoveredRemovalAuthority):
+            name = self.authority.name
+            if not os.path.samestat(self.authority.identity, self.parent.check_entry(name)):
+                raise build_folders.RemovalTreeChanged(f"{self.parent.path / name}: the recovery authority changed")
+            self.parent.unlink(name)
+
+
 def receive_metadata(tree: Path, args: CopyArguments) -> None:
-    with mirror_removal_parent(tree) as parent, hold_mirror_removal(tree, parent) as (stage, _, _hold):
-        with _receive_metadata(tree, args, parent, stage):
-            pass
+    with (mirror_removal_parent(tree) as parent,
+          hold_mirror_removal(tree, parent) as (stage, _, _hold),
+          _receive_metadata(tree, args, parent, stage) as received):
+        received.finish()
 
 
 @contextmanager
 def _receive_metadata(tree: Path, args: CopyArguments, parent: build_folders.AuthorizedRemovalParent, stage: Path
-                      ) -> Generator[build_folders.AuthorizedRemovalParent]:
-    """Finish pending removal and publish all metadata before deleting its authority."""
+                      ) -> Generator[ReceiveContext]:
+    """Recover the saved stage and publish the receiver's intent."""
     from scripts.mac_test import floor_claims
 
     authority = floor_claims.removal_authority_path(tree).name
@@ -5212,9 +5241,10 @@ def _receive_metadata(tree: Path, args: CopyArguments, parent: build_folders.Aut
         mark_mirror(tree, cast(str, previous.get("owner", args.owner)),
                     cast(str, previous.get("repo", args.repository)), args.session,
                     checked_tree=child, last_use=time.time(), process_group=os.getpgrp())
-        if not keep_authority:
-            parent.unlink(authority)
-        yield child
+        recovered: RecoveredRemovalAuthority | ReceiveAuthorityUnchanged = ReceiveAuthorityUnchanged.KEEP
+        if not keep_authority and parent.contains(authority):
+            recovered = RecoveredRemovalAuthority(authority, parent.check_entry(authority))
+        yield ReceiveContext(parent, child, recovered)
 
 
 def receiver_channel_closed(channel: int, lifetime: int) -> bool:
@@ -5239,27 +5269,121 @@ def receiver_channel_closed(channel: int, lifetime: int) -> bool:
     return any(descriptor == channel for descriptor, _ in events.poll())
 
 
+def active_process_groups() -> set[int]:
+    """Require a complete scan that includes the receiver's own group."""
+    try:
+        table = subprocess.check_output(["ps", "-A", "-o", "pgid=", "-o", "stat="],
+                                        text=True, timeout=REMOTE_MIRROR_PROBE_TIMEOUT_S)
+        groups: set[int] = set()
+        for row in table.splitlines():
+            number, state = row.split()
+            if not state.startswith("Z"):
+                groups.add(int(number))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise CopyError(f"cannot inspect receiver process groups: {error}") from error
+    if os.getpgrp() not in groups:
+        raise CopyError("cannot inspect receiver process groups: incomplete process table")
+    return groups
+
+
+def finish_receiver_group(group: int, disconnected: bool) -> bool:
+    """Return whether a disconnect interrupted the transfer."""
+    from scripts.lib import process_group
+
+    deadline = math.inf
+    while group in active_process_groups():
+        if time.monotonic() >= deadline:
+            raise CopyError(f"cannot confirm the exit of receiver group {group}")
+        if deadline == math.inf and (disconnected or receiver_disconnected(0)):
+            with suppress(ProcessLookupError):
+                process_group.send_process_group(group, signal.SIGKILL)
+            deadline = time.monotonic() + process_group.STOP_WAIT_SECONDS
+        time.sleep(process_group.LEADER_CHECK_SECONDS)
+    return deadline != math.inf
+
+
+def receiver_disconnected(channel: int) -> bool:
+    mode = os.fstat(channel).st_mode
+    if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)):
+        return False
+    if sys.platform == "darwin":
+        with closing(select.kqueue()) as queue:
+            kind = select.KQ_FILTER_WRITE if stat.S_ISFIFO(mode) else select.KQ_FILTER_READ
+            change = select.kevent(channel, kind, select.KQ_EV_ADD)
+            return any(event.flags & select.KQ_EV_EOF for event in queue.control([change], 1, 0))
+    events = select.poll()
+    events.register(channel, select.POLLRDHUP)
+    return bool(events.poll(0))
+
+
+def receiver_lease_keeper(descriptors: tuple[int, ...]) -> subprocess.Popen[bytes]:
+    """Keep independent copies of the leases if the receiver cannot prove group exit."""
+    from scripts.lib import process_group
+
+    # A zero signal checks for group existence even when ps fails. Never signal a reused ID.
+    program = process_group.process_group_signal_source() + """
+import os, sys, time
+print("ready", flush=True)
+line = sys.stdin.buffer.readline()
+if line and sys.stdin.buffer.read(1) != b"D":
+    group = int(line)
+    while True:
+        try:
+            send_process_group(group, 0)
+        except ProcessLookupError:
+            break
+        except OSError:
+            pass
+        time.sleep(float(sys.argv[1]))
+"""
+    keeper = subprocess.Popen([sys.executable, "-IS", "-c", program, str(process_group.LEADER_CHECK_SECONDS)],
+                              pass_fds=descriptors, start_new_session=True, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd="/")
+    assert keeper.stdout is not None and keeper.stdin is not None
+    with keeper.stdout:
+        if keeper.stdout.readline() != b"ready\n":
+            keeper.stdin.close()
+            _ = keeper.wait()
+            raise CopyError("cannot start the receiver lease keeper")
+    return keeper
+
+
 def run_mirror_receiver(command: list[str], descriptors: tuple[int, ...], environment: dict[str, str]) -> int:
     """Keep the mirror lease through cleanup of the receiver group."""
+    from threading import Thread
     from scripts.lib import process_group
 
     reading, writing = os.pipe()
     with (os.fdopen(reading, "rb", buffering=0) as lifetime, os.fdopen(writing, "wb") as inherited,
-          build_folders.child_publication_descriptors((), (*descriptors, writing)) as held):
-        with subprocess.Popen(command, pass_fds=held, env=environment, process_group=0) as child:
-            group = child.pid
-            inherited.close()
-            disconnected = True
-            try:
-                disconnected = receiver_channel_closed(0, reading)
-            finally:
-                if disconnected:
-                    # Keep the leader PID until after the signal, so the group ID cannot be reused.
+          build_folders.child_publication_descriptors((), descriptors) as held):
+        keeper = receiver_lease_keeper(held)
+        assert keeper.stdin is not None
+        try:
+            with keeper.stdin:
+                child = subprocess.Popen(command, pass_fds=(*held, writing), env=environment, process_group=0)
+                group = child.pid
+                try:
+                    _ = keeper.stdin.write(f"{group}\n".encode())
+                    keeper.stdin.flush()
+                    inherited.close()
+                    disconnected = receiver_channel_closed(0, reading)
+                    if not disconnected:
+                        _ = lifetime.read(1)
+                    interrupted = finish_receiver_group(group, disconnected)
+                except BaseException:
+                    # The unreaped leader reserves the group ID through this signal.
                     with suppress(ProcessLookupError):
                         process_group.send_process_group(group, signal.SIGKILL)
-                # Every inherited pipe writer must close before the lease can end.
-                _ = lifetime.read(1)
-            return child.wait()
+                    Thread(target=child.wait, daemon=True).start()
+                    raise
+                status = child.wait()
+                _ = keeper.stdin.write(b"D")
+        except BaseException:
+            # EOF without proof leaves the leases with the keeper until the kernel reports no group.
+            Thread(target=keeper.wait, daemon=True).start()
+            raise
+        _ = keeper.wait()
+        return 1 if interrupted and status == 0 else status
 
 
 def is_rsync_receiver(command: list[str]) -> bool:
@@ -5267,55 +5391,323 @@ def is_rsync_receiver(command: list[str]) -> bool:
             and "--sender" not in command)
 
 
-def checked_rsync_receiver(command: list[str], tree: Path, checkout: build_folders.AuthorizedRemovalParent) -> list[str]:
-    """Start rsync in the held checkout and give it a relative destination."""
+def checked_receiver_executable(command: list[str], tree: Path) -> Path:
+    """Find the executable before the receiver can change the destination."""
+    executable = shutil.which(command[0]) if command else None
+    if executable is None:
+        name = command[0] if command else ""
+        raise FileNotFoundError(f"{tree}: receiver command is unavailable: {name}")
+    return Path(executable).absolute()
+
+
+def check_rsync_destination(command: list[str], requested: Path, canonical: Path) -> None:
+    """Check the destination before a receive can recover an old stage."""
     from scripts.mac_test import floor_claims
 
-    if len(command) < 4 or command[-2] != ".":
-        raise CopyError(f"{tree}: rsync must name one mirror destination")
-    if floor_claims.mirror_local_path(command[-1]) not in (tree, checkout.path):
-        raise CopyError(f"{tree}: rsync names a different mirror destination")
-    launch = "import os, sys; os.fchdir(int(sys.argv[1])); os.close(int(sys.argv[1])); os.execvp(sys.argv[2], sys.argv[2:])"
-    return [sys.executable, "-IB", "-c", launch, str(checkout.directory), *command[:-1], "."]
+    if len(command) < 4 or command[-2] != "." or "." in command[2:-2]:
+        raise CopyError(f"{requested}: rsync must name one mirror destination")
+    if floor_claims.mirror_local_path(command[-1]) not in (requested, canonical):
+        raise CopyError(f"{requested}: rsync names a different mirror destination")
+
+
+RECEIVER_LAUNCH = """\
+import os, sys
+
+descriptor = int(sys.argv[1])
+requested, path, executable, *command = sys.argv[2:]
+os.fchdir(descriptor)
+os.close(descriptor)
+if os.getcwd() != path or os.path.realpath(requested) != path:
+    sys.exit(f"{requested}: the mirror moved before receiver startup")
+os.execv(executable, command)
+"""
+
+
+def pinned_receiver(command: list[str], executable: Path, tree: Path,
+                    checkout: build_folders.AuthorizedRemovalParent) -> list[str]:
+    """Start the command in the checked checkout."""
+    arguments = [*command[:-1], "."] if is_rsync_receiver(command) else command
+    return [sys.executable, "-IB", "-c", RECEIVER_LAUNCH, str(checkout.directory),
+            str(tree), str(checkout.path), str(executable), *arguments]
+
+
+@dataclass(frozen=True)
+class ReceiveDestination:
+    """Keep the verified ancestor open until the receiver has its leases."""
+
+    requested: Path
+    canonical: Path
+    boundary: Path
+    checked_name: Path
+    parent: build_folders.AuthorizedRemovalParent
+
+    def receive_names(self) -> tuple[build_folders.PublicationName, ...]:
+        names = tuple(name for name in mirror_publication_names(self.requested, self.requested)
+                      if name.path == self.canonical)
+        if not names:
+            raise CopyError(f"{self.requested}: the receiver has no publication name for the move lease")
+        return names
+
+    def verify_activation(self) -> None:
+        from scripts.lib import folder_publication
+
+        names = self.receive_names()
+        state = folder_publication.publication_state(tuple(name.root for name in names), paths=(self.canonical,))
+        record = state / "mirror-receive"
+        expected = folder_publication.receive_activation()
+        try:
+            descriptor = os.open(record, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(descriptor, "rb") as stream:
+                info = os.fstat(descriptor)
+                if (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o022
+                        and stream.read(len(expected) + 1) == expected and record.resolve() == record
+                        and os.path.samestat(info, record.lstat())):
+                    return
+        except OSError:
+            pass
+        raise CopyError(f"{self.requested}: unverified mover version or receive activation")
+
+    def verify_hold(self, publication: build_folders.PublicationHold) -> None:
+        if not all(publication.covers(key) for key in build_folders.publication_keys(self.receive_names())):
+            raise CopyError(f"{self.requested}: missing move lease")
+        self.verify_activation()
+
+    def recheck(self) -> None:
+        self.parent.recheck(self.checked_name)
+        if self.requested != self.canonical and self.requested.resolve() != self.canonical:
+            raise build_folders.RemovalTreeChanged(f"{self.requested}: the configured mirror root changed")
+
+
+@contextmanager
+def check_receive_destination(tree: Path) -> Generator[ReceiveDestination]:
+    """Walk the destination without creating directories or following links."""
+    canonical, boundary = mirror_removal_location(tree)
+    if ".." in tree.parts:
+        raise build_folders.RemovalTreeChanged(f"{tree}: a mirror path cannot contain '..'")
+    build = build_folders.build_root().absolute().resolve()
+    if build.is_relative_to(canonical):
+        raise CopyError(f"{tree}: mirror-receive cannot replace the build root")
+    if isinstance(boundary, UseConfiguredValue):
+        from scripts.lib import folder_publication
+
+        roots = (build, build_folders.inherited_temporary_parent().absolute(),
+                 *folder_publication.configured_removal_roots(
+                     "scratch", "copies", "workspace", "session", "temporary", "system"))
+        configured_root = next((root for root in roots if root in canonical.parents), None)
+        if configured_root is None:
+            raise build_folders.RemovalTreeChanged(f"{tree}: the mirror is outside the configured roots")
+        boundary = configured_root
+    with ExitStack() as opened:
+        checked_name = canonical
+        try:
+            parent = opened.enter_context(build_folders.authorized_removal_parent(canonical, root=boundary))
+        except FileNotFoundError as error:
+            filename = cast(object, error.filename)
+            if not isinstance(filename, str):
+                raise
+            checked_name = Path(filename)
+            if checked_name not in canonical.parents:
+                raise
+            root = boundary if boundary in checked_name.parents else UseConfiguredValue.CURRENT
+            parent = opened.enter_context(build_folders.authorized_removal_parent(checked_name, root=root))
+        if parent.canonical(checked_name) != checked_name:
+            raise build_folders.RemovalTreeChanged(f"{tree}: an unconfigured mirror alias")
+        try:
+            info = parent.check_entry(checked_name.name)
+        except FileNotFoundError:
+            pass
+        else:
+            with parent.open_child(checked_name.name, info):
+                pass
+        selected = ReceiveDestination(tree, canonical, boundary, checked_name, parent)
+        selected.recheck()
+        yield selected
+
+
+@contextmanager
+def mirror_receive_parent(destination: ReceiveDestination) -> Generator[build_folders.AuthorizedRemovalParent]:
+    """Open the destination parent after the read-only walk."""
+    destination.recheck()
+    if destination.checked_name == destination.canonical:
+        yield destination.parent
+        return
+    tree = destination.canonical
+    # Reserve the name before making its missing parents.
+    names = mirror_publication_names(destination.requested, destination.checked_name, tree)
+    with ExitStack() as opened:
+        with build_folders.hold_publication_names(names, extend=True) as publication:
+            destination.verify_hold(publication)
+            destination.recheck()
+            parent = opened.enter_context(
+                build_folders.authorized_removal_parent(tree, root=destination.boundary, create=True))
+            if parent.canonical(tree) != tree:
+                raise build_folders.RemovalTreeChanged(f"{tree}: the mirror parent changed")
+        destination.recheck()
+        yield parent
+
+
+@dataclass(frozen=True)
+class FixedReceiveAuthorization:
+    """Bind a receive to the checkout and fence of its confirmed holder."""
+
+    receipt: Path
+    fence: int
+    checkout: os.stat_result
+
+    def recheck(self, tree: Path, parent: build_folders.AuthorizedRemovalParent) -> None:
+        fence = self.receipt.with_suffix(".lock")
+        current = parent.check_entry(tree.name)
+        if (not build_folders.inherited_flock_matches(self.fence, fence.lstat(), exclusive=True)
+                or not fixed_receipt_names_checkout(self.receipt, tree)
+                or not os.path.samestat(current, self.checkout)
+                or not build_folders.is_fixed_build_folder(tree, parent=parent)):
+            raise CopyError(f"{tree}: the confirmed holder checkout changed")
+
+
+class UnboundReceive(Enum):
+    NO_HOLDER = "no fixed receive holder"
+
+
+def fixed_receipt_names_checkout(receipt: Path, tree: Path) -> bool:
+    """Read the confirmed checkout from the holder receipt."""
+    descriptor = os.open(receipt, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(descriptor)
+        expected = os.fsencode(tree) + b"\n"
+        return (stat.S_ISREG(info.st_mode) and os.read(descriptor, len(expected) + 1) == expected
+                and os.path.samestat(receipt.lstat(), info))
+    finally:
+        os.close(descriptor)
+
+
+def receive_holder(destination: ReceiveDestination) -> FixedReceiveAuthorization | UnboundReceive:
+    """Check the exact holder receipt before taking any destination lock."""
+    from scripts.mac_test import floor_claims
+
+    tree = destination.canonical
+    value = os.environ.get(floor_claims.FIXED_RECEIVE_RECEIPT, "")
+    if not value:
+        parent = destination.parent if destination.checked_name == tree else None
+        if ((build_folders.mac_build_host() or tree.name == "mac-linux")
+                and build_folders.is_fixed_build_folder(tree, parent=parent)):
+            raise CopyError(f"{tree}: a fixed receive needs its confirmed holder receipt")
+        return UnboundReceive.NO_HOLDER
+    receipt = Path(value)
+    state = Path.home().resolve() / ".local/state"
+    if not receipt.is_relative_to(state) or receipt.resolve() != receipt or receipt.suffix != ".folder":
+        raise CopyError(f"{tree}: invalid fixed receive holder receipt")
+    relative = receipt.relative_to(state)
+    parts = relative.parts
+    if (len(parts) != 4 or parts[:2] != ("mac-test", "dispatch-fences")) and (
+            len(parts) != 5 or parts[0] != "build-targets" or parts[2] != "dispatch-fences"):
+        raise CopyError(f"{tree}: invalid fixed receive holder receipt")
+    if not fixed_receipt_names_checkout(receipt, tree):
+        raise CopyError(f"{tree}: the holder receipt names a different checkout")
+    if destination.checked_name != tree or destination.requested != tree:
+        raise CopyError(f"{tree}: the confirmed holder checkout is unavailable")
+    fence = receipt.with_suffix(".lock")
+    identity = fence.lstat()
+    if stat.S_ISREG(identity.st_mode):
+        for descriptor in floor_claims.inherited_mirror_descriptors():
+            if build_folders.inherited_flock_matches(descriptor, identity, exclusive=True):
+                authorization = FixedReceiveAuthorization(receipt, descriptor, destination.parent.check_entry(tree.name))
+                authorization.recheck(tree, destination.parent)
+                return authorization
+    raise CopyError(f"{tree}: the fixed receive has no held dispatch fence")
+
+
+class RetryExclusiveReceive(Exception):
+    """The remote launcher must release its inherited shared descriptor before recovery."""
+
+    def __init__(self, descriptor: int) -> None:
+        super().__init__("recovery needs the exclusive group lease")
+        self.descriptor: int = descriptor
 
 
 def _receive_mirror(tree: Path, args: CopyArguments, command: list[str]) -> int:
     from scripts.mac_test import floor_claims
 
+    mode = build_folders.MacMirrorHold.SHARED
+    while True:
+        executable = checked_receiver_executable(command, tree)
+        with check_receive_destination(tree) as destination:
+            if is_rsync_receiver(command):
+                check_rsync_destination(command, tree, destination.canonical)
+            holder = receive_holder(destination)
+            destination.verify_activation()
+            _ = active_process_groups()
+            try:
+                return _receive_at_destination(destination, args, command, executable, holder, mode)
+            except RetryExclusiveReceive as retry:
+                # Close only the launcher copy. Another owner must still block recovery.
+                keep = [str(fd) for fd in floor_claims.inherited_mirror_descriptors() if fd != retry.descriptor]
+                os.environ[floor_claims.MIRROR_LEASE_FDS] = ",".join(keep)
+                os.close(retry.descriptor)
+                mode = build_folders.MacMirrorHold.EXCLUSIVE
+
+
+def _receive_at_destination(destination: ReceiveDestination, args: CopyArguments, command: list[str],
+                            executable: Path, holder: FixedReceiveAuthorization | UnboundReceive,
+                            mode: build_folders.MacMirrorHold) -> int:
+    from scripts.mac_test import floor_claims
+
+    tree = destination.requested
     authority = floor_claims.removal_authority_path(tree).name
-    with mirror_removal_parent(tree, create=True) as parent:
-        recover = parent.contains(authority)
-        while True:
-            with ExitStack() as opened:
-                floor = opened.enter_context(build_folders.mac_mirror_hold(
-                    tree, build_folders.MacMirrorHold.SHARED, removal_parent=parent))
-                if isinstance(floor, int) and recover:
+    checked_parent = destination.parent if destination.checked_name == destination.canonical else None
+    recover = checked_parent is not None and checked_parent.contains(authority)
+    while True:
+        with ExitStack() as opened:
+            destination.recheck()
+            floor = opened.enter_context(build_folders.mac_mirror_hold(
+                tree, mode, removal_parent=checked_parent))
+            if mode is build_folders.MacMirrorHold.EXCLUSIVE and not isinstance(floor, int):
+                raise CopyError(f"{tree}: the recovery group changed")
+            if isinstance(floor, int) and recover and mode is build_folders.MacMirrorHold.SHARED:
+                if floor in floor_claims.inherited_mirror_descriptors():
+                    if not build_folders.inherited_flock_held(floor, exclusive=True):
+                        raise RetryExclusiveReceive(floor)
+                else:
                     _ = opened.enter_context(build_folders.mac_mirror_hold(
-                        tree, build_folders.MacMirrorHold.UPGRADE, shared=floor, removal_parent=parent))
-                parent.check_current(tree)
-                fixed = build_folders.is_fixed_build_folder(tree, parent=parent)
-                enclosing, name = opened.enter_context(_mirror_lease_parent(tree, parent))
-                stage, _, publication = opened.enter_context(hold_mirror_removal(tree, parent, enclosing.path / name))
-                _ = opened.enter_context(build_folders.use_selected_removal_parent(tree, parent))
-                _ = opened.enter_context(local_mirror_lease(tree, args.session, create_tree=False,
-                                                           ignore_system_processes=True))
-                with mirror_metadata_locks(tree, parent=parent):
-                    if isinstance(floor, int) and not recover and parent.contains(authority):
-                        recover = True
-                        continue
-                    checkout = opened.enter_context(_receive_metadata(tree, args, parent, stage))
-                descriptors = COMMAND_LOCKS.get()
-                if fixed:
-                    descriptors = (*descriptors, *floor_claims.inherited_mirror_descriptors())
-                if isinstance(floor, int):
-                    descriptors = (*descriptors, floor)
-                descriptors = tuple(dict.fromkeys((*descriptors, *publication.descriptors)))
-                environment = {**os.environ, floor_claims.MIRROR_LEASE_FDS: ",".join(map(str, descriptors))}
-                _ = environment.pop(floor_claims.MIRROR_REFUSAL_KEY, None)
-                if is_rsync_receiver(command):
-                    return run_mirror_receiver(checked_rsync_receiver(command, tree, checkout),
-                                               (*descriptors, checkout.directory), environment)
-                return run_mirror_receiver(command, descriptors, environment)
+                        tree, build_folders.MacMirrorHold.UPGRADE, shared=floor, removal_parent=checked_parent))
+            parent = opened.enter_context(mirror_receive_parent(destination))
+            parent.recheck(destination.canonical)
+            fixed = build_folders.is_fixed_build_folder(tree, parent=parent)
+            enclosing, name = opened.enter_context(_mirror_lease_parent(tree, parent))
+            stage, _, publication = opened.enter_context(hold_mirror_removal(tree, parent, enclosing.path / name))
+            destination.verify_hold(publication)
+            _ = opened.enter_context(build_folders.use_selected_removal_parent(tree, parent))
+            _ = opened.enter_context(local_mirror_lease(tree, args.session, create_tree=False,
+                                                       ignore_system_processes=True))
+            with mirror_metadata_locks(tree, parent=parent):
+                if isinstance(floor, int) and not recover and parent.contains(authority):
+                    recover = True
+                    continue
+                destination.recheck()
+                parent.recheck(destination.canonical)
+                if isinstance(holder, FixedReceiveAuthorization):
+                    holder.recheck(tree, parent)
+                elif fixed and (build_folders.mac_build_host() or tree.name == "mac-linux"):
+                    raise CopyError(f"{tree}: a fixed receive needs its confirmed holder receipt")
+                received = opened.enter_context(_receive_metadata(tree, args, parent, stage))
+            checkout = received.checkout
+            descriptors = COMMAND_LOCKS.get()
+            if fixed:
+                descriptors = (*descriptors, *floor_claims.inherited_mirror_descriptors())
+            if isinstance(floor, int):
+                descriptors = (*descriptors, floor)
+            descriptors = tuple(dict.fromkeys((*descriptors, *publication.descriptors)))
+            environment = {**os.environ, floor_claims.MIRROR_LEASE_FDS: ",".join(map(str, descriptors))}
+            _ = environment.pop(floor_claims.MIRROR_REFUSAL_KEY, None)
+            _ = environment.pop(floor_claims.FIXED_RECEIVE_RECEIPT, None)
+            launch = pinned_receiver(command, executable, tree, checkout)
+            status = run_mirror_receiver(launch, (*descriptors, checkout.directory), environment)
+            if status == 0:
+                destination.recheck()
+                checkout.recheck(checkout.path / floor_claims.MIRROR_RECORD)
+                if isinstance(received.authority, RecoveredRemovalAuthority):
+                    with mirror_metadata_locks(tree, parent=parent):
+                        received.finish()
+            return status
 
 
 def mirror_run(args: CopyArguments) -> int:
@@ -5326,8 +5718,6 @@ def mirror_run(args: CopyArguments) -> int:
     if not command:
         raise CopyError("remote mirror requires a command")
     if args.action == "mirror-receive":
-        if build_folders.build_root().resolve().is_relative_to(tree.resolve()):
-            raise CopyError(f"{tree}: mirror-receive cannot replace the build root")
         return _receive_mirror(tree, args, command)
     with ExitStack() as leases:
         floor = leases.enter_context(build_folders.mac_mirror_hold(tree, build_folders.MacMirrorHold.SHARED))
