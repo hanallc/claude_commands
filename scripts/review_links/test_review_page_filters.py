@@ -47,7 +47,7 @@ from scripts.review_links.browser_test_support import firefox_probe_results
 from scripts.statusline import counts_row
 from scripts.review_links.review_links_test_support import (
     unpack_index, NEXT_FRAME_SCRIPT, snapshot_probe_page, patch_snapshot_records, browser_markup, retained_body,
-    old_review_markup, browser_pages, ReviewPageFixture,
+    old_review_markup, browser_pages, ReviewPageTests as ReviewPageFixture,
 )
 
 

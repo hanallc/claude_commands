@@ -556,6 +556,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/question_record.py` | read | StaffId (type) identifies the saved recipient of a question. |
 | `scripts/review_links/repair_list_1669.py` | read | `snapshot` supplies the staff rows for proposal lookup and List filing. |
 | `scripts/review_links/review_items.py` | read | snapshot, by_id and parent_of resolve the Review owner and source unit |
+| `scripts/review_links/review_links_test_support.py` | write | The Review fixtures read `snapshot`, create staff with `fixture_member`, and assign duties with `move_duty`. |
 | `scripts/review_links/review_actions.py` | read | snapshot names the owner showrunner in a proposal or efficiency Approve outcome |
 | `scripts/review_links/review_save_bug.py` | read | snapshot and supplied_snapshot give the Review save Bug filer one staff record |
 | `scripts/review_links/review_page.py` | read | snapshot resolves the Review owner and source unit for the table and actions |

@@ -49,7 +49,7 @@ from scripts.review_links.review_links_test_support import (
     unpack_index as unpack_index, BODY_READY_SCRIPT as BODY_READY_SCRIPT,
     CONTROL_SAVE_TIMEOUT as CONTROL_SAVE_TIMEOUT, EXPIRE_SAVE as EXPIRE_SAVE, snapshot_probe_page,
     browser_markup as browser_markup, retained_body as retained_body, old_review_report_rows, browser_pages,
-    ReviewPageFixture,
+    ReviewPageTests as ReviewPageFixture,
 )
 
 

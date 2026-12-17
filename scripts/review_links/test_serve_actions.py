@@ -55,7 +55,7 @@ from scripts.feature_log import feature_log
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.statusline import assignment, rebuild_row
 from scripts.review_links.review_links_test_support import (
-    ROLE_COLOR_CONFIG, HttpReply, setUpModule as setUpModule, capture_sender, ReviewLinksServerFixture,
+    ROLE_COLOR_CONFIG, HttpReply, setUpModule as setUpModule, capture_sender, ReviewLinksServerTests as ReviewLinksServerFixture,
 )
 
 
@@ -1366,7 +1366,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         fields['followup'] = update_registration.PendingFollowup(text='Which layout works?', sent='2026-11-12T12:01')
         lines[index] = 'registration: '+json.dumps(fields)+'\n'
         _ = path.write_text(''.join(lines))
-        self.assertFalse((investigation.state_root() / 'record-ids' / 'question.water').exists())
+        self.assertFalse(case.question_sequence_path().exists())
         record, = update_registration.selected_question_records([path], (), None)
         identities = update_registration.QuestionStaff.for_record(staff.snapshot())
         native_write = update_registration.write_question_record

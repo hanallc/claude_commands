@@ -39,7 +39,7 @@ from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, newer_
 from scripts.statusline import counts_row
 from scripts.review_links.review_links_test_support import (
     unpack_index, NEXT_FRAME_SCRIPT, CONTROL_SAVE_TIMEOUT, EXPIRE_SAVE, WAIT_FOR_BROWSER_STATE, snapshot_probe_page,
-    patch_snapshot_records, browser_markup, ReviewWatchFixtureCache, ReviewPageFixture,
+    patch_snapshot_records, browser_markup, ReviewWatchFixtureCache, ReviewPageTests as ReviewPageFixture,
 )
 
 
@@ -628,7 +628,7 @@ class ReviewPageTests(ReviewPageFixture):
         path = self.question_path(key)
         legacy = path.read_bytes()
         modified = path.stat().st_mtime_ns
-        sequence = record_store.state_root() / 'record-ids' / 'question.water'
+        sequence = self.question_sequence_path()
         self.assertNotIn(b'"review_id"', legacy)
         opened = next(item for item in review_items.read_open(self.root) if item.key == key)
         self.assertEqual(opened.id, 'page-owner/'+path.stem)

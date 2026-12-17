@@ -58,7 +58,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.review_links.review_links_test_support import (
     console_probe, retired_delivered_page, setUpModule as setUpModule, capture_sender, CONSOLE_EXIT_POLL_SECS,
-    ReviewLinksServerFixture,
+    ReviewLinksServerTests as ReviewLinksServerFixture,
 )
 
 
