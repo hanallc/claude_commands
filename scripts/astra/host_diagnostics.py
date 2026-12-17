@@ -28,6 +28,7 @@ PROC = Path("/proc")
 SCRIPTS = Path(__file__).resolve().parents[1]
 # lslocks reads only /proc/locks and the mount table; a longer run means a stuck host.
 LSLOCKS_TIMEOUT_SECONDS = 10
+LOCK_COLUMNS = ("COMMAND", "PID", "TYPE", "MODE", "M", "PATH")
 
 
 class ToolText(TypedDict):
@@ -89,13 +90,13 @@ def list_locks(arguments: Mapping[str, object]) -> str:
     program = shutil.which("lslocks")
     if program is None:
         raise ToolUnavailable("lslocks is not installed")
-    command = [program, "--notruncate", "--output", "COMMAND,PID,TYPE,MODE,M,PATH"]
+    command = [program, "--raw", "--noheadings", "--output", ",".join(LOCK_COLUMNS)]
     if pid is not None:
         command += ["--pid", str(_pid(pid))]
     result = subprocess.run(command, capture_output=True, text=True, timeout=LSLOCKS_TIMEOUT_SECONDS, check=False)
     if result.returncode:
         raise ToolUnavailable(result.stderr.strip() or f"lslocks exited {result.returncode}")
-    return result.stdout.rstrip("\n")
+    return "\n".join([" ".join(LOCK_COLUMNS), *result.stdout.splitlines()])
 
 
 def _pid(value: object) -> int:

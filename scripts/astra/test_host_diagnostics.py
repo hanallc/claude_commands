@@ -1,11 +1,13 @@
 """The host diagnostics MCP server reads host processes and locks and gives Codex consultations its tools."""
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from typing import cast
@@ -53,10 +55,14 @@ class HostDiagnosticsTests(unittest.TestCase):
         self.assertTrue(host_diagnostics.call("delete_file", {})["isError"])
 
     @unittest.skipUnless(shutil.which("lslocks"), "lslocks is not installed")
-    def test_list_locks_has_the_lslocks_header(self) -> None:
-        listed = host_diagnostics.call("list_locks", {"pid": os.getpid()})
+    def test_list_locks_shows_a_lock_this_process_holds(self) -> None:
+        with tempfile.TemporaryFile() as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            listed = host_diagnostics.call("list_locks", {"pid": os.getpid()})
         self.assertFalse(listed["isError"], text(listed))
-        self.assertTrue(text(listed).startswith("COMMAND"))
+        lines = text(listed).splitlines()
+        self.assertEqual(lines[0], "COMMAND PID TYPE MODE M PATH")
+        self.assertIn([str(os.getpid()), "FLOCK", "WRITE"], [line.split()[1:4] for line in lines[1:]])
 
     def test_the_server_answers_over_stdio(self) -> None:
         requests = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
