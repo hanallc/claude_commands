@@ -1544,10 +1544,11 @@ def execute_document_job(args: Arguments, role: staff.DocumentJobRole) -> int:
     from scripts.astra import astra_work
     from scripts.herdr import herdr_types
     from scripts.production import document_job, staff, worker_admission
+    from scripts.production.development_roles import document_job_admits
 
     try:
         record = staff.snapshot()
-        parent = worker_admission.document_job_caller(record, staff.runtime_id())
+        parent = document_job.verified_document_job_caller(record, staff.runtime_id())
         identity = astra_work.document_job_id(parent.id, args.request_id)
         folder = astra_work.job_folder(identity)
         checkout = Path(args.cwd).expanduser().resolve()
@@ -1582,6 +1583,9 @@ def execute_document_job(args: Arguments, role: staff.DocumentJobRole) -> int:
                 if not staff.same_worktree_host(saved_host.host, remote.local_machine()):
                     print(f"Document job {identity} is recorded on {saved_host.host} at {folder}.")
                     return 0
+            elif not document_job_admits(parent.kind):
+                refuse("Fresh document jobs require an admitted producer, showrunner or unit. "
+                       + f"This host uses held design roles. {staff.HELD_DESIGN_HELP}")
             revisions = dict(inputs)
             for path in allowed:
                 revisions[path] = astra_work.job_revision(checkout, path)

@@ -170,7 +170,9 @@ def record_path(folder: Path) -> Path | None:
         record = read_record(path)
         if isinstance(record, Registered) and record.task.startswith("gate:"):
             return path
-    if folder.parent == root().resolve():
+    from scripts.lib.session_folder import in_session_folder
+
+    if folder.parent == root().resolve() or in_session_folder(folder):
         path = folder / RECORD
         record = read_record(path)
         if isinstance(record, Registered) and record.fields.get("test_hana_clone") is True:

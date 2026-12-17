@@ -100,6 +100,12 @@ def session_root(environment: Mapping[str, str] = os.environ) -> Path | None:
     return root if root.is_dir() and os.access(root, os.W_OK | os.X_OK) else None
 
 
+def in_session_folder(path: Path) -> bool:
+    """Check whether the path is a direct child of a session folder."""
+    root = session_root()
+    return root is not None and path.parent.parent == root
+
+
 def former_root() -> Path:
     return Path(os.environ.get(FORMER_ROOT_ENV) or FORMER_ROOT)
 

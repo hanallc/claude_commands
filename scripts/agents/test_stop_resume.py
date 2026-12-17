@@ -10723,12 +10723,18 @@ HOLDER_END_WAIT_SECONDS = 120
 @final
 class FreshJobStopTests(StaffTestCase):
     def test_stop_interrupts_and_cleans_a_test_job_without_a_restart(self) -> None:
+        self.check_stop_and_resume_of_document_job("test_showrunner")
+
+    def test_live_document_job_refuses_ordinary_resume_and_stops_with_cleanup(self) -> None:
+        self.check_stop_and_resume_of_document_job("showrunner")
+
+    def check_stop_and_resume_of_document_job(self, kind: Literal["showrunner", "test_showrunner"]) -> None:
         from scripts.astra import astra_work
         from scripts.lib import process_start
         from scripts.production import document_job
         from scripts.usage import collect
 
-        parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
+        parent = fixture_member(kind, name="document-job-parent" if kind == "showrunner" else f"i1716-{uuid4().hex[:8]}-parent")
         brief = astra_work.DocumentBrief(parent.id, "fixture-stop-job", "designer", "", str(self.root), "Work.", (), ())
         folder = astra_work.job_folder(astra_work.document_job_id(parent.id, brief.request_id))
         profile = astra_work.JobProfile("claude", "opus", "high", "", "claude1")
@@ -10740,17 +10746,18 @@ class FreshJobStopTests(StaffTestCase):
         launch = astra_work.JobLaunchProved("natedev", started.isoformat(), "fixture-herdr", str(home), native,
                                            "w1:p1", "fixture-terminal", "", 123)
         astra_work.write_document_job(folder, replace(job, launch=launch))
+        configuration = Path(os.environ["CONF_DIR"]) / "design_roles.conf"
+        _ = write_config_fixture(configuration, "new_open=false\n")
+        _ = staff.reserve_document_job_host(parent, job.id, brief.digest, "natedev")
         row = staff.publish_document_job(parent, native, job.name, staff.SessionHome(home),
             staff.NativeOwnerStart("claude", "natedev", started), job.id, brief.role)
-        from scripts.agents.launch_names import LaunchNames
-
         names = LaunchNames(staff.snapshot())
         with patch.object(herdr, "launch_prepared_agent", side_effect=AssertionError("ordinary client started")):
             resume_from_names = stop_resume._resume_from_names  # pyright: ignore[reportPrivateUsage]
             resumed = resume_from_names(row.id, names, why="fixture", to=None, requester="",
                                        keep_workers=False, client=herdr.LaunchClientSource.NEW)
         self.assertEqual(resumed, stop_resume.ResumeFailed(row.id, "a fresh document job cannot resume as a continuing worker\n" +
-            "A continuing worker does not use the saved job brief and access rules."))
+            "Run `/astra_review --retry <run folder>` or repeat the original `assign.sh` command with the same request ID."))
         pane: pane_reader.PaneIdentity = {"pane_id": launch.pane, "terminal_id": launch.terminal, "workspace_id": "w1",
                                    "session_id": native}
         with (patch.dict(os.environ, {"USAGE_STATE_DIR": str(self.root / "usage")}),

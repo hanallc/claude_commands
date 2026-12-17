@@ -998,6 +998,23 @@ class RunCopyTests(unittest.TestCase):
                 self.assertNotEqual(status, 0)
                 prepare.assert_not_called()
 
+    def test_merge_test_flag_refuses_commands_that_do_not_run_tests(self) -> None:
+        tree = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        script = ["python3", "scripts/production/gate.py"]
+        for action in ("run", "gate-step"):
+            for command in (["cargo", "test"], [*script, "--promote-only", "--merge-branch", "fixture"],
+                            [*script, "nightly-check"], [*script, "--types-only", "--merge-branch", "fixture"],
+                            [*script, "--tests-only", "--help"]):
+                with (self.subTest(action=action, command=command), redirect_stderr(io.StringIO()) as errors,
+                      mock.patch.object(copies, "detach_run", return_value=None),
+                      mock.patch.object(copies, "caller_owner", side_effect=copies.CopyError("reached copy")),
+                      mock.patch.object(first_step, "gate_targets", side_effect=copies.CopyError("reached placement"))):
+                    source = ["--commit", "HEAD"] if action == "run" else []
+                    status = copies.main([action, "--repo", str(tree), *source, "--merge-test", "--", *command])
+                    self.assertEqual(status, copies.COPY_ERROR_STATUS)
+                    # gate-step refuses a command that is not a gate before it reads the mark.
+                    self.assertRegex(errors.getvalue(), "(--merge-test requires a test gate|gate-step requires a gate command)")
+
     def test_remote_copy_commands_keep_the_plain_path_in_argv(self) -> None:
         for path, path_word in (
             ("state/mac's mirrors/cargo-liner", """'state'/'mac'"'"'s mirrors'/'cargo-liner'"""),

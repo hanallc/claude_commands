@@ -2155,7 +2155,7 @@ def _stop_recorded(session: str, kind: str = "", *,
         return StopFailed(session, "the fenced source changed before the stop")
     if isinstance(idle_restart, herdr.IdleRestartSource) and (row is None or row.current_session != idle_restart.identity):
         return StopFailed(session, "The staff binding changed before the stop")
-    if row is not None and development_roles.is_test_kind(row.kind) and isinstance(row.job_binding, staff.DocumentJobBinding):
+    if row is not None and row.is_document_worker:
         return stop_document_job(record, row)
     before = None
     if row is not None and base_kind(row.kind) == "worker" and not isinstance(idle_restart, herdr.IdleRestartSource):
@@ -2216,7 +2216,9 @@ def stop_document_job(record: StaffSnapshot, row: StaffRow) -> StopResult:
 
     active = staff.resolve_document_job(record, row.current_session)
     if not isinstance(active, staff.ActiveDocumentJob):
-        return StopFailed(row.current_session, "the document job owner is unproved")
+        return StopFailed(row.current_session, ("The document job owner is unproved. The job start publishes it: "
+                           + "run `/astra_review --retry <run folder>` or repeat the original `assign.sh` command "
+                           + f"with the same request ID, then run `agents stop {row.id}` again."))
     try:
         folder = astra_work.job_folder(active.binding.job_id)
         pointer = folder.parent / "pending" / active.binding.job_id
@@ -2230,7 +2232,7 @@ def stop_document_job(record: StaffSnapshot, row: StaffRow) -> StopResult:
     if (isinstance(saved.outcome, astra_work.DocumentJobOutcome) and saved.outcome.cleaned
             and isinstance(saved.launch, astra_work.DocumentJobClient)):
         return Stopped(row.current_session, saved.launch.pid)
-    return StopFailed(row.current_session, "the document job cleanup is pending")
+    return StopFailed(row.current_session, f"Document job cleanup is pending. Retry `agents stop {row.id}`.")
 
 
 def _stop_backend(identity: str) -> Literal["claude", "codex", ""]:
@@ -3139,9 +3141,9 @@ def _resume_from_names(session: str, names: LaunchNames, *, why: str, to: str | 
         return ResumeFailed(session, f"ambiguous name; candidates: {candidates}")
     if matches:
         member = matches[0]
-        if development_roles.is_test_kind(member.kind) and isinstance(member.job_binding, staff.DocumentJobBinding):
+        if member.is_document_worker:
             return ResumeFailed(session, "a fresh document job cannot resume as a continuing worker\n" +
-                                "A continuing worker does not use the saved job brief and access rules.")
+                                "Run `/astra_review --retry <run folder>` or repeat the original `assign.sh` command with the same request ID.")
         if isinstance(member.worktree, staff.RemovedWorktree):
             return ResumeFailed(session, f"{member.name} is retired. Use agents retire {member.id} to remove the record.")
         machine = member_machine(member)
