@@ -950,7 +950,7 @@ The native Question identifies the pending Ask if a stop advances the delivery s
 The Review card shows on-time replies above their Asks in newest-first order.
 The card places a late reply below its Ask.
 Review uses the Ask ID to place a reply, including when two Asks have the same words.
-Review saves a reply from an earlier delivery slot even when it cannot identify the Ask in the log.
+The List writer uses the Ask ID for a reply. A read mark does not change that ID.
 For older replies, Review uses the saved exchange and any saved reply position.
 Review can match words to one unused Ask without an ID.
 An older reply with an ID and no position goes after the other replies to its Ask.
@@ -3603,8 +3603,9 @@ A Question report filed by `move-review-waits` keeps its ordinary List workflow.
 
 - `_native_question_exchanges` calls the resolver during both staff and submitted question planning.
 - `_reload_review` uses that path again during apply and live Review filing.
-- `file_saved_question` and `file_list_submission_question` use that path for live saves and recovery.
-- `file_list_submission_question` also calls the resolver before it reserves a number for a New item.
+- New questions use the List writer. A private Q record holds the conversation when the List has no keeper.
+- When the keeper returns, recovery reserves one List number and moves the conversation with its replies.
+- Legacy Question notes use the resolver in `file_saved_question` and `file_list_submission_question` until List 2973 phase 5.
 - `move-review-waits` calls the resolver under the question and exchange locks before it files a Question report.
 - `_keyless_question_origin` and the final migration pass call it through `_resolved_question_origin`.
 

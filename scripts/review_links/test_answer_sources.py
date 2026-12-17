@@ -1727,15 +1727,71 @@ class AnswerSourceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "closed"):
             _ = push_reference.admission_reference("decision.choices", str(saved.path))
 
-    def test_studio_creates_one_list_item_and_scoped_reply(self) -> None:
+    def studio_record(self) -> update_registration.QuestionRecord:
         request = f"r6-{'7' * 32}-question-{OWNER.id}"
         submission = origin(request)
         parts = update_registration.QuestionParts(ask="Which plan?", context="", items=[], recommend="", choices=[])
-        saved = update_registration._file_question(  # pyright: ignore[reportPrivateUsage]
+        return update_registration._file_question(  # pyright: ignore[reportPrivateUsage]
             update_registration.QuestionRecord(record_store.default_question_folder(OWNER.id) / "sent.md",
                 OWNER.id, OWNER.id, {"since": FILED, "text": "Choose a plan", "question": "Which plan?",
                 "asked_by": OWNER.id, "parts": parts, "followup": {"text": "Which plan?", "sent": FILED},
                 "review_submission": new_item_dialog.stored_submission(submission)}, "open"))
+
+    def test_registered_close(self) -> None:
+        from scripts.lib.file_lock import wait_limit
+        saved = self.registered_staff_question()
+        with wait_limit(2):
+            row = the_list.close(KEEPER.id, saved.path.stem, "Resolved.", source=OWNER.name,
+                                 assigned_to=the_list.ListCloseCaller(OWNER, False))
+        self.assertEqual(row.closing_words, "Resolved.")
+        self.assertEqual(update_registration.read_question_record(saved.path, OWNER.id).status, "closed")
+
+    def two_asks(self, first: str) -> update_registration.QuestionRecord:
+        record = self.registered_staff_question()
+        for request, words in (("first", first), ("second", "How long?")):
+            self.assertIsNotNone(the_list.save_message(KEEPER.id, record.path.stem, sender=list_exchange.Nate.USER,
+                action=list_exchange.ConversationAction.ASK, words=words, request=request, recipient=OWNER.id))
+        return record
+
+    def test_identical_asks(self) -> None:
+        record = self.two_asks("How long?")
+        self.assertTrue(answer_sources.save_source_reply(record, MEMBERS, words="Two minutes.",
+                                                         question_id="Q1", prompt="How long?"))
+        conversation = list_records.load_question_item(record.path).conversation
+        assert conversation is not None
+        self.assertEqual(tuple(conversation.replies()), ("Q1",))
+
+    def test_read_retry(self) -> None:
+        record = self.two_asks("How much?")
+        scope = update_registration.ProducerQuestions(OWNER)
+        with accepting_console_text(), redirect_stdout(io.StringIO()):
+            update_registration.reply(scope, record.item["text"], "Two minutes.")
+            _ = the_list.mark_read(KEEPER.id, record.path.stem, source=list_records.PAGE_SOURCE,
+                                   page_request=list_records.PageRequest("ack", "read", "Thanks."))
+            update_registration.reply(scope, record.item["text"], "Two minutes.")
+        conversation = list_records.load_question_item(record.path).conversation
+        assert conversation is not None
+        self.assertEqual(tuple(conversation.replies()), ("Q2",))
+
+    def test_keeper_returns(self) -> None:
+        with patch.object(record_store, "list_keeper", return_value=None):
+            record = self.studio_record()
+            assert "review_submission" in record.item
+            request = new_item_dialog.read_submission(record.item["review_submission"]).request_id
+            self.assertTrue(answer_sources.save_source_reply(record, MEMBERS, words="Plan A.",
+                                                             question_id=request, prompt="Which plan?"))
+        for _ in range(2):
+            review_actions.recover_submission_deliveries(change_page.DeliveryStatus(self.review), "/review")
+        item, = the_list.records(KEEPER.id)
+        self.assertFalse(record.path.exists())
+        self.assertEqual(list(update_registration.list_question_paths(OWNER.id)), [list_records.item_store(KEEPER.id).path(item.id)])
+        assert item.conversation is not None
+        self.assertEqual([message.words for message in item.conversation.messages], ["Which plan?", "Plan A."])
+
+    def test_studio_creates_one_list_item_and_scoped_reply(self) -> None:
+        saved = self.studio_record()
+        assert "review_submission" in saved.item
+        request = new_item_dialog.read_submission(saved.item["review_submission"]).request_id
         item, = the_list.records(KEEPER.id)
         self.assertEqual(saved.path, list_records.item_store(KEEPER.id).path(item.id))
         self.assertFalse(list(record_store.default_question_folder(OWNER.id).glob("*.md")))

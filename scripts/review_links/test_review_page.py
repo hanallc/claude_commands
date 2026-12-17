@@ -1,5 +1,6 @@
 """Check the shared review records, signed actions and table behavior."""
 from __future__ import annotations
+from scripts.production.question_test_support import legacy_question_store
 from scripts.production import list_destination
 from scripts.production import list_records
 from scripts.console_text.test_support import accepting_console_text
@@ -540,6 +541,7 @@ class ReviewPageTests(unittest.TestCase):
             self.assertIn(b'>Close #2461</button>', body)
             self.assertIn(b'Verify the result in <a ', body)
 
+    @legacy_question_store()
     def test_for_you_hides_a_closed_studio_refusal_with_an_open_source(self) -> None:
         question = self.file_refusal(self.fixture.unit)
         key = review_items.question_record_key(question)
@@ -562,6 +564,7 @@ class ReviewPageTests(unittest.TestCase):
         snapshot = review_page.build_snapshot(self.root)
         self.assertIn(f'data-review-item-link="" aria-haspopup="dialog" href="{href}"'.encode(), snapshot.body(key))
 
+    @legacy_question_store()
     def test_studio_actions_keep_or_close_the_native_refusal(self) -> None:
         source = list_records.PAGE_SOURCE
         now = the_list.now()
@@ -610,6 +613,7 @@ class ReviewPageTests(unittest.TestCase):
                 elif action == 'Turn into':
                     self.assertIs(list_records.item_type(item), list_records.ItemType.BUG)
 
+    @legacy_question_store()
     def test_studio_converts_a_refusal_with_a_missing_source_and_closes_its_prompt(self) -> None:
         question = self.file_refusal(self.fixture.unit)
         key = review_items.question_record_key(question)
@@ -661,6 +665,7 @@ class ReviewPageTests(unittest.TestCase):
         self.assertEqual(update_registration.read_question_record(question.path, question.owner).status, 'closed')
         self.assertIs(list_records.load(keeper, identity).state, list_records.ItemState.CLOSED)
 
+    @legacy_question_store()
     def test_refusal_scan_files_a_saved_studio_close_after_filing_fails(self) -> None:
         question = self.file_refusal(self.fixture.unit)
         key = review_items.question_record_key(question)
@@ -693,6 +698,7 @@ class ReviewPageTests(unittest.TestCase):
             update_registration.file_open_refusal_in_studio(saved, members)
         file_question.assert_not_called()
 
+    @legacy_question_store()
     def test_refusal_scan_files_a_saved_studio_answer_after_filing_fails(self) -> None:
         question = self.file_refusal(self.fixture.unit)
         key = review_items.question_record_key(question)
@@ -766,6 +772,7 @@ class ReviewPageTests(unittest.TestCase):
         tags = re.findall(rb'<details class="refusal-command"[^>]*>', body)
         self.assertEqual(tags, [b'<details class="refusal-command">'])
 
+    @legacy_question_store()
     def test_unfiled_refusal_stays_a_native_question_in_review(self) -> None:
         members = staff.snapshot()
         with patch.object(answer_sources, 'file_saved_question', return_value=None):
@@ -800,6 +807,7 @@ class ReviewPageTests(unittest.TestCase):
         self.assertEqual(row.question_href, href)
         self.assertEqual(body.count(b'value="answer"'), 2)
 
+    @legacy_question_store()
     def test_studio_opens_a_refusal_before_the_snapshot_sees_the_filing(self) -> None:
         with patch.object(answer_sources, 'file_saved_question'):
             question = self.file_refusal(self.fixture.unit)
@@ -842,6 +850,7 @@ class ReviewPageTests(unittest.TestCase):
         self.assertEqual(send.call_args.args[0], unit.id)
         self.assertIn(words, cast(str, send.call_args.args[2]))
 
+    @legacy_question_store()
     def test_refusal_after_transfer_keeps_the_first_answer(self) -> None:
         unit = self.fixture.unit
         words = 'Keep both files.'
@@ -902,6 +911,7 @@ class ReviewPageTests(unittest.TestCase):
         answer_sources.file_saved_question(item, staff.snapshot())
         return item
 
+    @legacy_question_store()
     def test_reopen_recovers_a_saved_refusal_answer_after_filing_fails(self) -> None:
         unit = self.fixture.unit
         moment = datetime.now(user_zone())
@@ -922,6 +932,7 @@ class ReviewPageTests(unittest.TestCase):
         self.assertEqual(initial.question, previous.question)
         self.assertIs(current.answer, list_exchange.QuestionWithoutAnswer.OPEN)
 
+    @legacy_question_store()
     def test_reopen_recovers_the_source_answer_without_a_prior_studio_item(self) -> None:
         with patch.object(answer_sources, 'file_saved_question', return_value=None):
             first = self.file_refusal(self.fixture.unit, 'first')
@@ -942,6 +953,7 @@ class ReviewPageTests(unittest.TestCase):
                                                                       list_exchange.AnswerRead.NOT_TRACKED))
         self.assertIs(current.answer, list_exchange.QuestionWithoutAnswer.OPEN)
 
+    @legacy_question_store()
     def test_list_withdrawal_closes_the_reopened_refusal_and_keeps_the_first_answer(self) -> None:
         unit = self.fixture.unit
         moment = datetime.now(user_zone())
@@ -973,6 +985,7 @@ class ReviewPageTests(unittest.TestCase):
         self.assertIs(current.answer, list_exchange.QuestionWithoutAnswer.CLOSED)
         self.assertEqual(the_list.confirmed_exchanges(key, destination, (current,)), frozenset({current}))
 
+    @legacy_question_store()
     def test_refiling_an_open_refusal_keeps_a_working_followup(self) -> None:
         unit = self.fixture.unit
         first = self.file_refusal(unit, 'first')
@@ -996,6 +1009,7 @@ class ReviewPageTests(unittest.TestCase):
         answer_sources.file_saved_question(pending, staff.snapshot())
         self.assertEqual(list_records.load(destination.keeper, waiting.id), waiting)
 
+    @legacy_question_store()
     def test_refusal_answers_in_the_question_queue_keep_the_reopening_id(self) -> None:
         unit = self.fixture.unit
         words = 'Keep both files.'
@@ -1235,7 +1249,11 @@ class ReviewPageTests(unittest.TestCase):
         for kind, recipient, review_type in cases:
             with self.subTest(kind=kind):
                 request = self.submission_request(kind, recipient.id)
-                created = cache.create_submission(request)
+                if kind == new_item_dialog.SubmissionKind.QUESTION:
+                    with patch.object(record_store, "list_keeper", return_value=None):
+                        created = cache.create_submission(request)
+                else:
+                    created = cache.create_submission(request)
                 published.append(created)
                 snapshot = cache.get()
                 row = snapshot.records[created.key]
@@ -1271,6 +1289,7 @@ class ReviewPageTests(unittest.TestCase):
                          [review_items.ReviewType.RESPONSE, *[case[2] for case in cases[1:]]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    @patch.object(record_store, "list_keeper", new=lambda *_args, **_kwargs: None)
     def test_old_review_tab_refreshes_a_response_as_a_question(self) -> None:
         owner = self.ready_submission_recipient()
         request = self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id)
@@ -11623,6 +11642,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                 change_page.recover_pending(change_page.DeliveryStatus(self.root))
                 self.assertEqual(sum(words in message for _, _, message in self.fixture.messages), 1)
 
+    @legacy_question_store()
     def test_recovery_alerts_the_showrunner_after_a_failed_send_and_completion_write(self) -> None:
         producer = fixture_member("producer", name="bob")
         _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, self.fixture.showrunner_id)
@@ -11676,6 +11696,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                 self.assertIn('Last error: fixture recipient offline', message)
                 self.assertIsInstance(self.status.slots(delivery.page, delivery.row).verdict, change_page.NoDelivery)
 
+    @legacy_question_store()
     def test_recovery_reuses_the_send_key_when_the_result_write_fails(self) -> None:
         sent: dict[str, str] = {}
         for case in ("investigation", "change", "response"):
@@ -11812,6 +11833,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                 self.assertEqual(self.fixture.review_list.read_bytes(), listing)
                 self.assertEqual(review_later.times(), times_before)
 
+    @legacy_question_store()
     def test_review_projects_legacy_and_positioned_answers(self) -> None:
         _ = self.enterContext(patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed.")))
         now = datetime.now(user_zone())
@@ -12897,6 +12919,7 @@ window.fetch=async(url,options={})=>{
                 markup = page.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>', 1)
                 self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
 
+    @patch.object(record_store, "list_keeper", new=lambda *_args, **_kwargs: None)
     def new_item_filter_page(self, kind: new_item_dialog.SubmissionKind | Literal['enhancement'], *,
                              matches_filters: bool = False, hold_review_only: bool = False,
                              clears_hidden_notice: bool = False) -> bytes:

@@ -2,6 +2,7 @@
 """Tests for tidy_wrapped.py: only a wrapped production with no update timer loses its state files."""
 from __future__ import annotations
 
+from scripts.production.question_test_support import legacy_question_store
 from scripts.copies import remote_copy_records
 from scripts.console_text.test_support import accepting_console_text
 from scripts.agents import remote
@@ -380,6 +381,7 @@ class TidyWrappedTests(unittest.TestCase):
             else:
                 self.assertEqual(kept.answer, "Destination reply")
 
+    @legacy_question_store()
     def test_wrap_preserves_a_pending_scoped_question_reply(self) -> None:
         doc, child, parent = self.review_wrap_fixture()
         request = self.user_request(new_item_dialog.SubmissionKind.QUESTION, child.id)
@@ -408,6 +410,7 @@ class TidyWrappedTests(unittest.TestCase):
         self.assertNotIn("followup", replied.item)
         self.assertFalse(reply_tokens.path().exists())
 
+    @legacy_question_store()
     def test_wrap_moves_a_legacy_question_proof(self) -> None:
         doc, child, parent = self.review_wrap_fixture()
         request = self.user_request(new_item_dialog.SubmissionKind.QUESTION, child.id)

@@ -181,12 +181,14 @@ Staff, Studio and refusal cards use the List writer when they create a question.
 The item stores the Q number and the first message together.
 The owner index at `list-question-links/<owner>/Q<number>` contains the store owner and filename.
 Without a List keeper, Review saves the List item in the recipient’s `unallocated-list` folder under its Q number.
-The same writer records replies there. Review gives no public List receipt for that item.
+The same writer records replies there. Review gives no public List receipt while the keeper is absent.
+When the keeper returns, recovery publishes the conversation once and updates the Q number link.
 Answer and withdraw check pending questions under the List lock.
 The question queue saves the answer words before delivery.
 Studio reads the pending question and replies from the conversation.
-The original staff command selects the latest open follow-up.
-If the last message is the same reply, the command reports success without another write.
+A reply with an Ask ID selects that Ask, even when another Ask has the same words.
+Without an ID, the staff command checks the latest Ask for a repeat before it selects an open follow-up.
+A read mark does not change the reply target. A repeat succeeds without another write.
 A new Ask lets the command accept the same words again.
 For old Q numbers, the command checks the legacy record and files a missing List item when it can verify the link.
 List and Review reuse a saved send intent when the request has a stable ID.

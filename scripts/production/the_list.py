@@ -437,7 +437,8 @@ def save_message(
     source: tuple[list_exchange.FiledExchange, ...] | None = None,
     unavailable_producer: staff.StaffId | None = None,
     outbound_words: str = "", log_source: str = "", answered_at: datetime | None = None,
-    locked_store: _LockedListStore | None = None,
+    locked_store: _LockedListStore | None = None, source_slot: str = "", review_unavailable: str = "",
+    supersedes: str = "",
 ) -> SavedMessage | None:
     """Save the conversation before a caller claims delivery."""
     with (_LockedListStore.hold(keeper) if locked_store is None else nullcontext(locked_store)) as locked:
@@ -460,6 +461,11 @@ def save_message(
         opened = action is list_exchange.ConversationAction.ASK
         replies = conversation.replies()
         if opened:
+            if supersedes:
+                if supersedes in replies or supersedes in conversation.cancelled or not any(
+                        ask.id == supersedes and ask.recipient is not None for ask in conversation.messages):
+                    raise ListError("The previous question changed.")
+                conversation = replace(conversation, cancelled=conversation.cancelled | {supersedes})
             if recipient is None:
                 raise ListError("A question needs a recipient.")
             if reply_to and not any(message.id == reply_to for message in conversation.messages):
@@ -477,7 +483,8 @@ def save_message(
         moment = now()
         intent = list_exchange.SendIntent(recipient, secrets.token_hex(32)) if notify and recipient is not None else None
         message = list_exchange.Message(key, sender, words, answered_at or moment, reply_to, request, action,
-                                        intent, local_id, recipient if opened else None, unavailable_producer)
+                                        intent, local_id, recipient if opened else None, unavailable_producer, source_slot,
+                                        review_unavailable)
         changed = _append_message(item, conversation, message, moment)
         if outbound_words and intent is not None:
             notice = PageFeedback(intent.key, outbound_words, action="action-words", recipient=intent.recipient,
@@ -3679,7 +3686,7 @@ def allocate_question(asker: staff.StaffId, members: staff.StaffSnapshot) -> Pat
 
 
 def save_registered_reply(record: update_registration.QuestionRecord, origin: NativeQuestionItem,
-                          words: str, prompt: str) -> bool | None:
+                          words: str, prompt: str, question_id: str) -> bool | None:
     store = list_records.question_store(record.path)
     with _LockedListStore.hold(store.owner, store=store) as locked:
         item = list_records.load_question_item(record.path)
@@ -3687,14 +3694,24 @@ def save_registered_reply(record: update_registration.QuestionRecord, origin: Na
         if item.native_question != origin or not item.question_registration or conversation is None:
             return None
         replies = conversation.replies()
-        targets = [message for message in conversation.messages
-                   if message.action is list_exchange.ConversationAction.ASK and message.recipient is not None
-                   and message.words == prompt and message.id not in replies and message.id not in conversation.cancelled]
-        if len(targets) != 1:
+        asks = [ask for ask in conversation.messages
+                if ask.action is list_exchange.ConversationAction.ASK and ask.recipient is not None
+                and ask.id not in conversation.cancelled]
+        if "review_submission" in record.item and origin.source_key == f"submission/question/{question_id}":
+            question_id = record.pending_id
+        if question_id:
+            target = next((ask for ask in asks if question_id in (ask.id, ask.source_slot)), None)
+        else:
+            target = next((ask for ask in reversed(asks) if ask.id not in replies), None)
+        if target is None or target.words != prompt:
             return None
-        target, = targets
+        if target.id in replies:
+            if replies[target.id].words != words:
+                raise ListError("This question already has a different reply.")
+            return False
         saved = save_message(store.owner, item.id, sender=record.owner, action=list_exchange.ConversationAction.REPLY,
-                             words=words, reply_to=target.id, request=f"source-reply/{target.id}", locked_store=locked)
+                             words=words, reply_to=target.id, request=f"source-reply/{target.id}",
+                             locked_store=locked, review_unavailable=record.reply_unavailable)
         return None if saved is None else not saved.repeated
 
 
@@ -3720,13 +3737,14 @@ def save_question_registration(record: update_registration.QuestionRecord) -> No
             item = saved.item
         if record.status == "closed" and item.state is not ItemState.CLOSED:
             item = _move_question(_close_conversation(item), QuestionMove.FILE, ItemState.CLOSED, now(), PAGE_SOURCE)
-        elif pending is not None and item.conversation is not None and not any(
+        elif pending is not None and item.conversation is not None and (record.supersedes or not any(
                 message.recipient is not None and message.words == pending["text"]
                 and message.id not in item.conversation.replies() and message.id not in item.conversation.cancelled
-                for message in item.conversation.messages):
+                for message in item.conversation.messages)):
             saved = save_message(keeper, item.id, sender=list_exchange.Nate.USER,
                                  action=list_exchange.ConversationAction.ASK, words=pending["text"],
                                  request=secrets.token_hex(24), recipient=pending.get("recipient", record.asker),
+                                 source_slot=record.delivery_id, supersedes=record.supersedes,
                                  locked_store=locked)
             if saved is None:
                 raise ListError("Cannot save the follow-up.")
@@ -3770,6 +3788,47 @@ def create_question(record: update_registration.QuestionRecord, members: staff.S
                                     reviews=(update_registration.staff_question_source_key(record),)
                                     if planned is not None else ())
         write_text_atomic(receipt, _exchange_receipt_line(destination, exchange) + "\n", new_file_mode=0o600)
+
+
+def allocate_saved_question(record: update_registration.QuestionRecord, members: staff.StaffSnapshot) -> None:
+    """Publish a private conversation once. Keep its Q number and its original message IDs."""
+    private = list_records.question_store(record.path)
+    if not isinstance(private, list_records.UnallocatedQuestions):
+        return
+    with update_registration.wrap_question_locks(record.owner), private.locked():
+        if not record.path.exists():
+            return
+        item = list_records.load_question_item(record.path)
+        origin = item.native_question
+        if not isinstance(origin, NativeQuestionItem) or not item.question_registration:
+            raise ListError(f"Cannot verify the question at {record.path}.")
+        route = report_route(record.asker, members)
+        store = item_store(route.keeper)
+        with lock_exchange_source(origin.source_key) as source:
+            reserved = _reserve_exchange_number(store, source.reservation)
+            destination = reserved.destination
+            if destination.keeper != route.keeper or not reserved.reserved_new_item:
+                raise ListError("The reserved question destination changed.")
+            identity = f"L{destination.number}"
+            path = store.path(identity)
+            link = update_registration.question_link(record)
+            with store.locked():
+                if path.exists():
+                    public = list_records.load(store.owner, identity)
+                    if public.native_question != origin:
+                        raise ListError("Another question owns the reserved List number.")
+                if link.read_text().strip() == f"{record.owner}/{record.path.name}":
+                    public = replace(item, number=destination.number, producer=route.producer, unit=route.unit)
+                    _require_active_producers((public.producer,), staff.authority_snapshot())
+                    with _keep_list_projection_on_error(store, path):
+                        _save(store, public)
+                    lines = [_exchange_receipt_line(destination, entry) for entry in public.filed_exchanges]
+                    write_text_atomic(source.reservation.with_suffix(".saved"), "\n".join(lines) + "\n", new_file_mode=0o600)
+                    write_text_atomic(link, f"{store.owner}/{path.name}\n", new_file_mode=0o600)
+                elif not path.exists() or link.read_text().strip() != f"{store.owner}/{path.name}":
+                    raise ListError("The saved question link changed.")
+                record.path.unlink()
+                sync_folder(record.path.parent)
 
 
 def repair_question_receipt(record: update_registration.QuestionRecord) -> None:
@@ -7982,6 +8041,8 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
                     words, moment, list_state, closer_name=closer_name,
                     from_legacy_withdrawal=legacy_withdrawn and caller.member.id == initial.asker)
                 record = update_registration.save_list_question_withdrawal(record, filing_close, replaces=previous)
+                if update_registration.list_question_path(record.path):
+                    item = _close_conversation(replace(item, question_registration=update_registration.question_metadata(record)))
                 if unanswered:
                     accepted = verifier(record, user_zone(), members, history).resolve(key, ())
             else:
@@ -7997,6 +8058,9 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
                                               question_filing=QuestionFiling.LIVE,
                                               unresolved_reply_ids=accepted.conflicting_ids, withdrawal=filing_close)
                 changed = list_records.load(keeper, identity)
+                if unanswered and isinstance(filing_close, update_registration.ListQuestionWithdrawal) and update_registration.list_question_path(record.path):
+                    update_registration.record_question_history(update_registration.outstanding_path_for_owner(record.owner),
+                                                                [record.item], filing_close.closed_at, withdrawn=True)
         if skip_run:
             return save_close(SkipScheduledQuestionRun(key))
         if isinstance(answer, list_exchange.ExchangeAnswer):
@@ -8008,6 +8072,9 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
         notice_pending = isinstance(filing_close, update_registration.ListQuestionWithdrawal) and (
             _question_close_notice_pending(changed, reservation, filing_close, record.asker, members))
     if isinstance(filing_close, update_registration.ListQuestionWithdrawal):
+        if update_registration.list_question_path(record.path):
+            from scripts.notify import question_pushes
+            question_pushes.answer_saved(record.path)
         _notify_question_asker(changed, reservation, filing_close, record.asker, members)
     if requested_words != words and receipt_complete and not notice_pending:
         if ordinary_close or (isinstance(filing_close, update_registration.ListQuestionWithdrawal)

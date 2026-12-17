@@ -24,7 +24,7 @@ from scripts.lib.user_zone import shown_time, user_zone
 from scripts.production import change_review, change_routing, next_item, staff, update_registration
 from scripts.production.update_registration import question_relay as question_relay
 from scripts.production.production_doc import Production, Refusal as ProductionRefusal
-from scripts.production.issues import frontmatter, source_paths
+from scripts.production.issues import source_paths
 from scripts.production.change_routing import UnavailableProduction
 from scripts.rebuild import need
 from scripts.review_links import change_page, console, item_links, new_item_dialog, page_frame, page_version, question_record, review_events
@@ -69,7 +69,7 @@ class WaitingQuestion:
 def question_key(record: update_registration.QuestionRecord) -> str:
     if "review_submission" in record.item:
         return update_registration.open_item_key(record)
-    return "question/" + record.owner + "/" + record.path.name
+    return update_registration.staff_question_source_key(record)
 
 
 def question_order(questions: list[WaitingQuestion]) -> list[WaitingQuestion]:
@@ -1119,7 +1119,7 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
     canonical_save = not queue_save or ("permission_refusals" in item and outcome in ("answer", "feedback"))
     # The delivery lock prevents startup recovery from reading an answer during its save.
     with status.locked():
-        if queue_save and frontmatter(question.record.path).get("status") != ["open"]:
+        if queue_save and update_registration.read_question_record(question.record.path, question.owner).status != "open":
             raise change_page.QuestionAnswerRefused("this question is no longer open; refresh the page")
         previous_page = status.metadata_page(page)
         previous_slots = status.slots(page, page.rows[0])
@@ -1140,7 +1140,8 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
             else:
                 claim_delivery()
                 if checked_route or outcome == "question" or update_registration.list_question_path(question.record.path):
-                    ask = save_checked_queue_outcome(route, question, outcome, words, recipient)
+                    tracked = replace(question, record=replace(question.record, delivery_id=page.saved.get("question_id", "")))
+                    ask = save_checked_queue_outcome(route, tracked, outcome, words, recipient)
                 else:
                     saved_relay = save_outcome(production, question, outcome, words, identities)
                     recipient = question_receiver(question.owner, outcome, saved_relay)

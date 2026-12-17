@@ -1,6 +1,7 @@
 """Registration behavior against a private seeded fixture."""
 
 from __future__ import annotations
+from scripts.production.question_test_support import legacy_question_store
 from scripts.lint.memory_test_support import config_environment, copy_config_fixture
 
 import json
@@ -79,7 +80,7 @@ class ProducerQuestionTests(RegistrationFixture):
                 self.assertEqual(len(records), 1)
                 question = records[0]
                 self.assertEqual((question.owner, question.asker), (self.producer.id, self.producer.id))
-                self.assertEqual(question.path.parent, self.state / "showrunner" / self.producer.id / "questions")
+                self.assertTrue(registration.list_question_path(question.path))
                 self.assertEqual(question.item.get("reviewed"), name + "?")
                 self.assertTrue(question.item["since"].endswith("+00:00"))
                 self.assertFalse(list((self.root / "issues").glob("question-*.md")))
@@ -477,15 +478,9 @@ class QuestionIdentityTests(RegistrationFixture):
         self.assertEqual(rows[-1]["asked_by"], self.asker_id)
 
     def question_rows(self) -> list[dict[str, object]]:
-        rows: list[dict[str, object]] = []
-        for path in sorted(self.issues.glob("*.md")):
-            lines = path.read_text(encoding="utf-8").splitlines()
-            if "record_type: question" not in lines or "status: open" not in lines:
-                continue
-            saved = next(line.removeprefix("registration: ") for line in lines
-                         if line.startswith("registration: "))
-            rows.append(cast(dict[str, object], json.loads(saved)))
-        return rows
+        with mock.patch.dict(os.environ, self.env), production_paths(self.env):
+            records = registration.question_records(read_production("example"), registration.QuestionStaff.read())
+            return [dict(record.item) for record in records if record.status == "open"]
 
     @contextmanager
     def forbid_legacy_question_access(self) -> Generator[None]:
@@ -511,6 +506,7 @@ class QuestionIdentityTests(RegistrationFixture):
             self.assertEqual(json.loads(path.read_text()), [])
             path.unlink()
 
+    @legacy_question_store()
     def test_migrated_question_commands_never_access_the_legacy_list(self) -> None:
         self.file_question()
         self.migrate()
@@ -539,6 +535,7 @@ class QuestionIdentityTests(RegistrationFixture):
         self.assertEqual(after.entries[0].item,
                          "example [user], since Tue Oct 06 08:00, asked by alpha: Keep the layout?")
 
+    @legacy_question_store()
     def test_footer_counts_read_migrated_records_without_the_legacy_list(self) -> None:
         self.file_question()
         self.migrate()
@@ -552,6 +549,7 @@ class QuestionIdentityTests(RegistrationFixture):
             self.assertIn(record, sources)
 
 
+    @legacy_question_store()
     def test_showrunner_footer_reads_migrated_records_without_the_legacy_list(self) -> None:
         self.file_question()
         self.migrate()
@@ -560,6 +558,7 @@ class QuestionIdentityTests(RegistrationFixture):
         with self.forbid_legacy_question_access():
             self.assertEqual(showrunner_footer.open_questions([production]), 1)
 
+    @legacy_question_store()
     def test_rename_state_keeps_a_migrated_question_and_its_fixed_asker(self) -> None:
         self.file_question()
         self.migrate()
@@ -581,6 +580,7 @@ class QuestionIdentityTests(RegistrationFixture):
         self.assertEqual({path: path.read_bytes() for path in self.issues.glob("*.md")}, before)
         self.assertEqual(self.question_rows()[0]["asked_by"], self.asker_id)
 
+    @legacy_question_store()
     def test_tidy_removes_only_the_wrapped_productions_open_questions(self) -> None:
         self.file_question()
         self.migrate()
@@ -867,6 +867,7 @@ class QuestionIdentityTests(RegistrationFixture):
         self.assertNotIn(words, question.read_text())
         self.assertIn(other_reply, question.read_text())
 
+    @legacy_question_store()
     def test_selected_reply_refuses_an_unreadable_question_before_and_after_review(self) -> None:
         self.file_question()
         title = "Choose the layout"
@@ -986,7 +987,7 @@ class QuestionIdentityTests(RegistrationFixture):
         ]), encoding="utf-8")
         proposal_before = proposal.read_bytes()
         self.file_question()
-        records = [path for path in self.issues.glob("*.md") if path != proposal]
+        records = [self.question_record_path("Choose the layout")]
         self.assertEqual(len(records), 1)
         stored = records[0].read_text(encoding="utf-8")
         self.assertIn(str(self.asker_id), stored)

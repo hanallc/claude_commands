@@ -18,6 +18,7 @@ from unittest import mock
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from scripts.production.question_test_support import legacy_question_store
 from scripts.production import list_records
 from scripts.astra import astra_review, astra_work
 from scripts.direct import pass_record, progress_history
@@ -1189,6 +1190,7 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         self.assertEqual(behavior_check.read_record(key), behavior_check.NoReview.MISSING)
         self.assertEqual(self.cli("check", *args)[0], 1)
 
+    @legacy_question_store()
     def test_review_choice_text_maps_to_yes_and_no(self) -> None:
         _, key, waiting, question = self.filed_question()
         update_registration.write_question_record(replace(question, status="closed"))
@@ -1278,6 +1280,7 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         self.assertTrue(all(record.status == "open" for record in records))
 
 
+    @legacy_question_store()
     def test_move_restores_staff_question_retry_and_answer(self) -> None:
         _, key, waiting, question = self.filed_question()
         clean = question.path.read_text()

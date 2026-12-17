@@ -1,6 +1,7 @@
 """HTTP behavior on localhost and retention in disposable snapshot folders."""
 from __future__ import annotations
 
+from scripts.production.question_test_support import legacy_question_store
 from scripts.production import list_destination
 from scripts.production import list_records
 from scripts.review_links import console_paths
@@ -3660,7 +3661,7 @@ addEventListener('DOMContentLoaded', async () => {
                                                 answered_marker=scenario == "staff unavailable with answered marker")
 
     def test_restart_files_a_studio_question_before_claiming_its_notice(self) -> None:
-        _ = self.enterContext(self.legacy_question_store())
+        _ = self.enterContext(legacy_question_store())
         case = self.review_fixture()
         keeper = self.configure_list_keeper()
         owner = fixture_member("producer", name="layout-owner")
@@ -3695,25 +3696,8 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(notice["rows"], [item.id])
         self.assertEqual(list(review_submissions.pending_initial_deliveries(case.root)), [])
 
-    @contextmanager
-    def legacy_question_store(self) -> Generator[None]:
-        """Reproduce the split store that a restart must still recover."""
-        def legacy(record: update_registration.QuestionRecord, _members: staff.StaffSnapshot) -> None:
-            text = update_registration._question_text(record, new_record=True)  # pyright: ignore[reportPrivateUsage]
-            assert text is not None
-            record.path.parent.mkdir(parents=True, exist_ok=True)
-            record_store.create_record_text(record.path, text)
-
-        def original_path(record: update_registration.QuestionRecord, _members: staff.StaffSnapshot
-                          ) -> update_registration.QuestionRecord:
-            return record
-
-        with (patch.object(update_registration, "_allocate_question", side_effect=original_path),
-              patch.object(update_registration, "_create_question", side_effect=legacy)):
-            yield
-
     def staged_legacy_question(self, request: new_item_dialog.NewItemRequest) -> review_submissions.SavedSubmission:
-        with self.legacy_question_store():
+        with legacy_question_store():
             return review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
 
     def test_restart_defers_the_studio_notice_until_the_saved_question_returns(self) -> None:
@@ -4475,7 +4459,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual((receipt["list_number"], receipt["key"]), (row.number, row.report.evidence_key))
 
     def test_list_draft_retries_after_failed_delivery_setup(self) -> None:
-        _ = self.enterContext(self.legacy_question_store())
+        _ = self.enterContext(legacy_question_store())
         from scripts.review_links.test_review_submissions import PNG
 
         image = base64.b64decode(PNG)
@@ -9742,7 +9726,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                                 (new_item_dialog.SubmissionKind.PROPOSAL, producer.id)):
             with staff.supplied_snapshot(members):
                 for archive_inside in (True, False):
-                    with self.legacy_question_store():
+                    with legacy_question_store():
                         saved = review_submissions.submit(request(kind, f"archive-{archive_inside}", recipient=recipient))
                     self.assertEqual(saved.path.parent, issues if recipient == owner.id else
                                      record_store.state_root() / recipient / (kind.value + "s"))
@@ -9812,7 +9796,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         members = staff.StaffSnapshot((owner,))
         self.enterContext(patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)}))
         with staff.supplied_snapshot(members):
-            with self.legacy_question_store():
+            with legacy_question_store():
                 saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.QUESTION, recipient=owner.id))
         proof, token, clean = self.put_legacy_reply_proof_in_note(saved)
         owner_line = f"production_id: {owner.id}\n".encode()
@@ -9857,7 +9841,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         members = staff.StaffSnapshot((parent, child))
         self.enterContext(patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)}))
         with staff.supplied_snapshot(members):
-            with self.legacy_question_store():
+            with legacy_question_store():
                 saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.QUESTION, recipient=child.id))
         proof, token, clean = self.put_legacy_reply_proof_in_note(saved)
         old_owner = f"production_id: {child.id}\n".encode()
@@ -9922,7 +9906,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.enterContext(patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)}))
         for stage in ("enumeration", "header", "locked reread"):
             with self.subTest(stage=stage), staff.supplied_snapshot(members):
-                with self.legacy_question_store():
+                with legacy_question_store():
                     saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.QUESTION, stage, recipient=owner.id))
                 _ = self.put_legacy_reply_proof_in_note(saved)
                 self.check_vanished_proof_source(saved.path, stage)
@@ -11780,7 +11764,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         kind = new_item_dialog.SubmissionKind.QUESTION
         request = case.submission_request(kind, owner.id)
         with capture_sender('send_to_staff'):
-            with self.legacy_question_store():
+            with legacy_question_store():
                 created = self.new_item_http(self.new_item_body(request), finished=True)
         self.assertEqual(created.status, 200, created.body)
         sent = cast(dict[str, str], json.loads(created.body))
@@ -12471,7 +12455,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         return case, key, list_page.ListRecord(keeper.id, item)
 
     def test_studio_card_reads_a_refusal_filed_after_the_snapshot(self) -> None:
-        _ = self.enterContext(self.legacy_question_store())
+        _ = self.enterContext(legacy_question_store())
         case = self.review_fixture()
         with patch.object(answer_sources, "file_saved_question"):
             question = case.file_refusal(case.fixture.unit)
@@ -13938,7 +13922,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         return list_records.load(keeper, f"L{row.number}")
 
     def test_studio_marks_a_second_linked_question_read_without_closing_the_item(self) -> None:
-        _ = self.enterContext(self.legacy_question_store())
+        _ = self.enterContext(legacy_question_store())
         case = self.review_fixture()
         keeper = self.configure_list_keeper()
         item = self.working_studio_question(keeper.id, keeper.id)
@@ -14039,7 +14023,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.addCleanup(cache.close)
         with (patch.object(self.server, "review_cache", cache),
               patch.object(self.server, "delivery_status", case.status), capture_sender("send_to_staff")):
-            with self.legacy_question_store():
+            with legacy_question_store():
                 created = self.new_item_http(self.new_item_body(request), finished=True)
             self.assertEqual(created.status, 200, created.body)
         sent = cast(dict[str, str], json.loads(created.body))
@@ -14138,7 +14122,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.addCleanup(cache.close)
         with (patch.object(self.server, "review_cache", cache),
               patch.object(self.server, "delivery_status", case.status), capture_sender("send_to_staff")):
-            with self.legacy_question_store():
+            with legacy_question_store():
                 created = self.new_item_http(self.new_item_body(request), finished=True)
             self.assertEqual(created.status, 200, created.body)
         sent = cast(dict[str, str], json.loads(created.body))
@@ -18331,7 +18315,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertIn(key, {item.key for item in cache.read(case.root, members)})
 
     def test_studio_refreshes_links_after_the_default_question_folder_symlink_changes(self) -> None:
-        _ = self.enterContext(self.legacy_question_store())
+        _ = self.enterContext(legacy_question_store())
         from scripts.review_links.test_review_submissions import request
 
         case = self.review_fixture()

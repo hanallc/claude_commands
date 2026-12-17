@@ -21,6 +21,7 @@ from urllib.request import urlopen
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from scripts.production.question_test_support import legacy_question_store
 from scripts.production import list_records
 from scripts.agents.remote import local_machine
 from scripts.for_you.action import ActionListItem, ActionStore, WordDecision
@@ -703,6 +704,7 @@ document.dispatchEvent(new Event('visibilitychange'));
         self.assertEqual(closed.status, "closed")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio fault test.")
+    @legacy_question_store()
     def test_studio_filing_fault_shows_the_latest_reason_until_retry(self) -> None:
         unit, draft = self.refusal_draft()
         notifier = self.root / "notifier/refused-actions"

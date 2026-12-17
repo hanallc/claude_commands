@@ -2289,7 +2289,7 @@ def save_source_reply(record: update_registration.QuestionRecord, members: staff
                       words: str, question_id: str, prompt: str, allow_import: bool = True) -> bool | None:
     """Accept a reply after its original command verifies the source and target."""
     if update_registration.list_question_path(record.path):
-        return the_list.save_registered_reply(record, _native_question_origin(record), words, prompt)
+        return the_list.save_registered_reply(record, _native_question_origin(record), words, prompt, question_id)
     # List 2973 phase 5 removes the old command lookup.
     create = allow_import and "review_submission" not in record.item and bool(record.item.get("review_id"))
     source = conversation_source(record, members, create=create, allow_import=allow_import)
