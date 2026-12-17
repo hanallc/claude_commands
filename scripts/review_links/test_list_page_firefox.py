@@ -1097,6 +1097,8 @@ return focused.hasAttribute('data-link-add-input') ? 'picker' : focused.dataset.
         _ = review_page.submit(root, urlencode({**fields, "outcome": "answer", "feedback": words}),
                                change_page.DeliveryStatus(root), snapshot=snapshot)
         after = self.render_card_fixture(root, include_counts=False).decode()
+        self.assertTrue('data-agent-question="true"' in before, "The fixture must start with an open question.")
+        self.assertFalse('data-agent-question="true"' in after, "The answer must close the question before the refresh.")
         self.check_studio_save_with_delayed_refresh(before, after, "answer",
                                                    {"answer": words, "words_saved": True, "detail_closed": True},
                                                    card=card)
