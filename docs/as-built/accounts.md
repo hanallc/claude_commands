@@ -884,16 +884,20 @@ A session move's opening message selects only its [own worker children](shutdown
 `MoveWorld` in `scripts/accounts/move_test_support.py` runs whole account moves on made-up accounts and sessions.
 `world_home` makes its temporary home, configuration and login. `RefusalWatchTests.setUp` uses the same builder.
 
-These parts are real: the refusal watch, the session registry reader, `accounts.move_group`, `stop_resume.move_sessions`, the move batch record and the Moves list.
+These parts are real: the refusal watch, the session registry reader, `accounts.move_group`, `stop_resume.move_sessions`, `_run_moves`, `_move_now`, `_stop`, the move journal and admission, the move batch record and the Moves list.
 
 These parts are fake:
 
-- A made-up pid table stands in for processes, registry liveness and messaging sockets.
-- `stop_resume._run_moves` and `_run_scheduled_moves` stop and start each member. A member with `stops=False` gives `StopFailed`. Every other member gets a new pid on the target and a new registry record without `updatedAt`.
+- A made-up pid table stands in for processes, registry liveness (`os.kill` signal 0) and messaging sockets.
+- A made-up Herdr has no workspaces, tabs or panes. Any Herdr call other than a list fails the test.
+- `stop_resume._unit_restart_refusals` grants the unit restart proof, because the world has no panes.
+- `pane_reader.native_process` and `herdr.check_native_target` prove the conversation of a made-up pid.
+- `stop_resume._signal_process` ends the made-up process. A member with `stops=False` refuses the signal, so its stop fails.
+- `stop_resume._resume_move` starts each stopped member: a new pid on the target and a new registry record without `updatedAt`. A member with `starts=False` raises an error.
 - `WorldTime` is the one clock for the watch, the move and the readings.
-- `subprocess.run`, `subprocess.Popen`, `os.kill`, ssh and the network fail the test.
+- `subprocess.run`, `subprocess.Popen`, a real signal, ssh and the network fail the test.
 
-The fake stop and start sits above the per-member flow, so the later stay check is not part of the world.
+The fake start replaces `_resume_move`, so the stay check after a start is not part of the world.
 
 To write a move test:
 

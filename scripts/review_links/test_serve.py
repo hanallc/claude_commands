@@ -1,6 +1,7 @@
 """HTTP behavior on localhost and retention in disposable snapshot folders."""
 from __future__ import annotations
 
+from scripts.production.question_test_support import legacy_question_store
 from scripts.production import list_destination
 from scripts.production import list_records
 from scripts.review_links import console_paths
@@ -392,6 +393,7 @@ class ReviewLinksServerTests(unittest.TestCase):
 
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
+        self.save_alerts: list[str] = []
         self.review_posts: HandlerCalls = HandlerCalls()
         self.list_posts: HandlerCalls = HandlerCalls()
         self.new_item_posts: HandlerCalls = HandlerCalls()
@@ -526,6 +528,13 @@ class ReviewLinksServerTests(unittest.TestCase):
                     super().review_post()
 
             @override
+            def review_refusal(self, status: int, reason: str, error: Exception, fields: dict[str, list[str]],
+                               attempt: str, hold_id: str | serve.ReviewHoldAbsent = serve.ReviewHoldAbsent.DIRECT_SAVE, *,
+                               hold_admission: bool = False) -> None:
+                with review_posts.running():
+                    super().review_refusal(status, reason, error, fields, attempt, hold_id, hold_admission=hold_admission)
+
+            @override
             def review_delivery_retry_post(self, query: str) -> None:
                 with review_posts.running():
                     super().review_delivery_retry_post(query)
@@ -643,7 +652,9 @@ class ReviewLinksServerTests(unittest.TestCase):
 
     def assert_no_saved_submission_page(self, path: Path) -> None:
         note = Issue(path, record_store.read_header(path, strict=True))
-        if note.value("record_type") == "question":
+        if update_registration.list_question_path(path):
+            fields = update_registration.read_review_question(path).item.get("review_submission")
+        elif note.value("record_type") == "question":
             registration = cast(dict[str, object], json.loads(note.value("registration")))
             fields = registration["review_submission"]
         elif note.value("kind") in ("bug", "investigation"):
@@ -1065,6 +1076,10 @@ class ReviewLinksServerTests(unittest.TestCase):
         self.assertEqual(set(saved), {"id", "key", "version", "reply_owner"})
         self.assertEqual(saved["reply_owner"], producer.id)
         self.assertEqual(cache.get().records[saved["key"]].owner, producer.id)
+        path = review_items.source_path(cache.get().records[saved["key"]])
+        self.assertEqual(path.name, saved["id"] + ".md")
+        self.assertIsNotNone(list_records.load_question_item(path).conversation)
+        self.assertFalse(list(record_store.default_question_folder(producer.id).glob("*.md")))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_builds_bug_with_none_goes_to_morty_to_assign(self) -> None:
@@ -3290,6 +3305,7 @@ addEventListener('DOMContentLoaded', async () => {
         with (patch.object(self.server, "review_cache", cache),
               patch.object(self.server, "delivery_status", case.status),
               patch.object(send_hold, "RELEASE_GRACE_SECONDS", 0.0),
+              patch.object(review_save_bug, "_send", return_value="sent to morty") as alert,
               patch.object(change_page, "send_to_staff", side_effect=OSError("The owner is offline."))):
             status, hold, fields = self.held_http("POST", review_page.PAGE_PATH, form.encode(), headers=marked)
             self.assertEqual((status, hold), (202, "held"))
@@ -3298,7 +3314,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(answer.get("send_failure"), "Delivery failed: The owner is offline.")
             self.assertFalse(answer["delivery_pending"])
             self.assertIs(answer["words_saved"], True)
-            # The held POST files the delivery failure after its answer, so the List waits for the POST.
+            # The held POST sends the alert after its reply.
             self.assertTrue(self.review_posts.wait_until_none_run())
         rows = {row["#"]: row for row in change_review.review_rows(case.fixture.review_list)}
         self.assertEqual(rows["C1"]["Verdict"], "not works: The proof failed.")
@@ -3306,9 +3322,10 @@ addEventListener('DOMContentLoaded', async () => {
         reports = [item.report for item in items if isinstance(item.report, list_records.ListReport)]
         self.assertEqual([(report.kind, report.words) for report in reports],
                          [(list_records.ReportKind.CHANGE, 'The proof failed.')])
-        bug, = investigation.records(keeper.id)
-        self.assertIn('The owner is offline.', bug.question)
-        self.assertEqual(len(items), 2)
+        alert.assert_called_once()
+        self.assertIn('Delivery failed.', cast(str, alert.call_args.args[0]))
+        self.assertEqual(investigation.records(keeper.id), [])
+        self.assertEqual(len(items), 1)
 
     def test_a_held_send_after_the_test_body_writes_no_state(self) -> None:
         case = self.review_fixture(changes=1)
@@ -3654,6 +3671,7 @@ addEventListener('DOMContentLoaded', async () => {
                                                 answered_marker=scenario == "staff unavailable with answered marker")
 
     def test_restart_files_a_studio_question_before_claiming_its_notice(self) -> None:
+        _ = self.enterContext(legacy_question_store())
         case = self.review_fixture()
         keeper = self.configure_list_keeper()
         owner = fixture_member("producer", name="layout-owner")
@@ -3688,6 +3706,10 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual(notice["rows"], [item.id])
         self.assertEqual(list(review_submissions.pending_initial_deliveries(case.root)), [])
 
+    def staged_legacy_question(self, request: new_item_dialog.NewItemRequest) -> review_submissions.SavedSubmission:
+        with legacy_question_store():
+            return review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+
     def test_restart_defers_the_studio_notice_until_the_saved_question_returns(self) -> None:
         case = self.review_fixture()
         keeper = self.configure_list_keeper()
@@ -3696,7 +3718,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.addCleanup(cache.close)
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        saved = self.staged_legacy_question(request)
         backup = self.root / "question-backup.md"
         save_row = the_list._save  # pyright: ignore[reportPrivateUsage]
 
@@ -3737,7 +3759,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.addCleanup(cache.close)
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        saved = self.staged_legacy_question(request)
         reservation = review_submissions.list_filing_reservation(saved)
         self.assertIsInstance(review_submissions.list_filing_route(saved), dict)
         self.assertFalse(reservation.exists())
@@ -3786,7 +3808,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.addCleanup(cache.close)
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        saved = self.staged_legacy_question(request)
         reservation = review_submissions.list_filing_reservation(saved)
         route = reservation.with_name("list-filing.json")
         backup = route.rename(route.with_suffix(".bak"))
@@ -3829,7 +3851,7 @@ addEventListener('DOMContentLoaded', async () => {
             _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        saved = self.staged_legacy_question(request)
         reservation = review_submissions.list_filing_reservation(saved)
         route = reservation.with_name("list-filing.json")
         if route_state == "skipped":
@@ -3878,7 +3900,7 @@ addEventListener('DOMContentLoaded', async () => {
         owner = fixture_member("producer", name="layout-owner")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        saved = self.staged_legacy_question(request)
         reservation = review_submissions.list_filing_reservation(saved)
         route = reservation.with_name("list-filing.json")
         review_key = review_items.submission_review_key(saved)
@@ -3942,7 +3964,7 @@ addEventListener('DOMContentLoaded', async () => {
         owner = fixture_member("producer", name="layout-owner")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        saved = self.staged_legacy_question(request)
         reservation = review_submissions.list_filing_reservation(saved)
         route = reservation.with_name("list-filing.json")
         review_key = review_items.submission_review_key(saved)
@@ -3996,7 +4018,7 @@ addEventListener('DOMContentLoaded', async () => {
         owner = fixture_member("producer", name="layout-owner")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        saved = self.staged_legacy_question(request)
         reservation = review_submissions.list_filing_reservation(saved)
         route = reservation.with_name("list-filing.json")
         before = route.read_bytes()
@@ -4035,7 +4057,7 @@ addEventListener('DOMContentLoaded', async () => {
         owner = fixture_member("producer", name="layout-owner")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        saved = self.staged_legacy_question(request)
         reservation = review_submissions.list_filing_reservation(saved)
         route = reservation.with_name("list-filing.json")
         original_route = route.read_bytes()
@@ -4077,7 +4099,7 @@ addEventListener('DOMContentLoaded', async () => {
         owner = fixture_member("producer", name="layout-owner")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        saved = self.staged_legacy_question(request)
         review_actions.ensure_submission_list_item(saved.address)
         original, = the_list.records(keeper.id, include_closed=True)
         self.assertEqual(original.number, 1)
@@ -4107,7 +4129,7 @@ addEventListener('DOMContentLoaded', async () => {
                 owner = fixture_member("producer", name="layout-owner")
                 request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                                   page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-                saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+                saved = self.staged_legacy_question(request)
                 reservation = review_submissions.list_filing_reservation(saved)
                 destination = list_destination.ListDestination(keeper.id, 1)
                 pending, = review_submissions.pending_initial_deliveries(case.root)
@@ -4145,7 +4167,7 @@ addEventListener('DOMContentLoaded', async () => {
         owner = fixture_member("producer", name="layout-owner")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        saved = self.staged_legacy_question(request)
         review_actions.ensure_submission_list_item(saved.address)
         row, = the_list.records(keeper.id, include_closed=True)
         reservation = review_submissions.list_filing_reservation(saved)
@@ -4189,7 +4211,7 @@ addEventListener('DOMContentLoaded', async () => {
         owner = fixture_member("producer", name="layout-owner")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        saved = self.staged_legacy_question(request)
         reservation = review_submissions.list_filing_reservation(saved)
         route = reservation.with_name("list-filing.json")
         before = route.read_bytes()
@@ -4247,7 +4269,7 @@ addEventListener('DOMContentLoaded', async () => {
         _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        saved = self.staged_legacy_question(request)
         reservation = review_submissions.list_filing_reservation(saved)
         self.assertIsInstance(review_submissions.list_filing_route(saved), review_submissions.ListFilingUnavailable)
         pending, = review_submissions.pending_initial_deliveries(case.root)
@@ -4295,7 +4317,7 @@ addEventListener('DOMContentLoaded', async () => {
         _ = legacy_producer_fixture(keeper.id, "claude:sonnet:high")
         request = replace(case.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id),
                           page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        saved = self.staged_legacy_question(request)
         reservation = review_submissions.list_filing_reservation(saved)
         marker = reservation.with_name("first-message.json")
         pending = marker.read_bytes()
@@ -4447,6 +4469,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual((receipt["list_number"], receipt["key"]), (row.number, row.report.evidence_key))
 
     def test_list_draft_retries_after_failed_delivery_setup(self) -> None:
+        _ = self.enterContext(legacy_question_store())
         from scripts.review_links.test_review_submissions import PNG
 
         image = base64.b64decode(PNG)
@@ -9713,7 +9736,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                                 (new_item_dialog.SubmissionKind.PROPOSAL, producer.id)):
             with staff.supplied_snapshot(members):
                 for archive_inside in (True, False):
-                    saved = review_submissions.submit(request(kind, f"archive-{archive_inside}", recipient=recipient))
+                    with legacy_question_store():
+                        saved = review_submissions.submit(request(kind, f"archive-{archive_inside}", recipient=recipient))
                     self.assertEqual(saved.path.parent, issues if recipient == owner.id else
                                      record_store.state_root() / recipient / (kind.value + "s"))
                     proof, token, clean = self.put_legacy_reply_proof_in_note(saved)
@@ -9782,7 +9806,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         members = staff.StaffSnapshot((owner,))
         self.enterContext(patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)}))
         with staff.supplied_snapshot(members):
-            saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.QUESTION, recipient=owner.id))
+            with legacy_question_store():
+                saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.QUESTION, recipient=owner.id))
         proof, token, clean = self.put_legacy_reply_proof_in_note(saved)
         owner_line = f"production_id: {owner.id}\n".encode()
         self.assertTrue(owner_line in clean)
@@ -9826,7 +9851,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         members = staff.StaffSnapshot((parent, child))
         self.enterContext(patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)}))
         with staff.supplied_snapshot(members):
-            saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.QUESTION, recipient=child.id))
+            with legacy_question_store():
+                saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.QUESTION, recipient=child.id))
         proof, token, clean = self.put_legacy_reply_proof_in_note(saved)
         old_owner = f"production_id: {child.id}\n".encode()
         new_owner = f"production_id: {parent.id}\n".encode()
@@ -9890,7 +9916,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.enterContext(patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)}))
         for stage in ("enumeration", "header", "locked reread"):
             with self.subTest(stage=stage), staff.supplied_snapshot(members):
-                saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.QUESTION, stage, recipient=owner.id))
+                with legacy_question_store():
+                    saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.QUESTION, stage, recipient=owner.id))
                 _ = self.put_legacy_reply_proof_in_note(saved)
                 self.check_vanished_proof_source(saved.path, stage)
                 self.assertFalse(saved.path.exists())
@@ -10737,30 +10764,48 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertFalse(item.unread_answer)
         self.assertNotIn('These words are still a draft.', [event.words for event in item.log])
 
-    def review_save_bug_fixture(self) -> tuple[staff.StaffRow, test_review_page.ReviewPageTests, review_page.ReviewSnapshotCache]:
+    def review_save_fault_fixture(self) -> tuple[staff.StaffRow, test_review_page.ReviewPageTests, review_page.ReviewSnapshotCache]:
         case = self.review_fixture(changes=2)
-        morty = fixture_member('producer', name='morty')
+        holder = fixture_member('producer', name='save-holder')
+        _ = staff.move_duty(staff.Duty.SAVE_FAULTS, holder.id)
+        _ = write_config_fixture(conf.path('accounts'))
+        self.save_alerts.clear()
+
+        def capture_alert(message: str) -> str:
+            self.save_alerts.append(message)
+            return "sent to save-holder"
+
+        _ = self.enterContext(patch.object(review_save_bug, "_time", return_value="7:30 AM"))
+
+        _ = self.enterContext(patch.object(review_save_bug, '_send', side_effect=capture_alert))
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         _ = self.enterContext(patch.object(self.server, 'review_cache', cache))
         _ = self.enterContext(patch.object(self.server, 'delivery_status', case.status))
-        return morty, case, cache
+        return holder, case, cache
 
-    def review_save_report(self, form: str, attempt: str, reason: str) -> tuple[int, dict[str, object]]:
+    def review_save_report(self, form: str, attempt: str, reason: str, *, retry_alert: bool = True,
+                           referral: str = "") -> tuple[int, dict[str, object]]:
+        """Repeat the browser report while the alert sender finishes. Return pending saves immediately."""
         fields = review_page.review_fields(form)
         report = urlencode({**{field: fields[field][0] for field in ('row', 'token', 'feedback')},
                             'reason': reason, 'failure_attempt': attempt})
-        status, body = self.post(review_page.SAVE_FAILURE_PATH, report, origin=f'http://127.0.0.1:{self.port}')
-        return status, cast(dict[str, object], json.loads(body))
+        origin = f'http://127.0.0.1:{self.port}'
+        headers = {'Referer': origin + referral} if referral else None
+        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+        while True:
+            status, body = self.post(review_page.SAVE_FAILURE_PATH, report, origin=origin, headers=headers)
+            result = cast(dict[str, object], json.loads(body))
+            if not retry_alert or status != 200 or result.get('alert_pending') is not True:
+                return status, result
+            self.assertLess(time.monotonic(), deadline, f'Alert for save {attempt} stayed pending.')
 
-    @staticmethod
-    def review_bug_link(bug: investigation.Investigation) -> serve.FiledReviewSaveBug:
-        key = review_items.investigation_record_key(bug)
-        item, = (row for row in the_list.records(bug.owner) if key in row.reviews)
-        return {'label': f'Bug {item.number}',
-                'href': studio_page.PAGE_PATH + list_page.item_link(bug.owner, item.number, only_item=True)}
+    def assert_save_fault(self, report: Mapping[str, object]) -> None:
+        self.assertEqual(report['save_fault'], 'Save failed at 7:30 AM; sent to save-holder')
+        self.assertIs(report['alert_pending'], False)
+        self.assertNotIn('bug', report)
 
     def test_a_review_save_report_without_a_manifest_leaves_the_store_absent(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
+        morty, case, cache = self.review_save_fault_fixture()
         form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep these words.')
         removed_root = self.root / 'removed'
         empty_cache = review_page.ReviewSnapshotCache(removed_root, start_worker=False)
@@ -10770,221 +10815,114 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertFalse(removed_root.exists())
         self.assertEqual(investigation.records(morty.id), [])
 
-    def test_review_refusal_arrives_while_the_bug_store_is_locked(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
-        key, words = 'page-owner/C1', 'Keep the stale verdict words.'
+    def test_a_refused_save_alerts_the_duty_holder_on_review_and_studio(self) -> None:
+        holder, case, cache = self.review_save_fault_fixture()
+        key = 'page-owner/C1'
+        words = 'Keep the draft words.'
         form = case.card_body(cache.get(), key, 'works', words)
-        form = re.sub(r'revision=[^&]+', 'revision=stale', form)
-        attempt = secrets.token_hex(16)
-        with contextlib.closing(HTTPConnection('127.0.0.1', self.port, timeout=3)) as connection:
-            try:
-                with investigation.recipient_locks(morty.id):
-                    connection.request('POST', review_page.PAGE_PATH, form, {
-                        'Content-Type': 'application/x-www-form-urlencoded', review_page.SAVE_ATTEMPT_HEADER: attempt})
-                    reply = connection.getresponse()
-                    self.assertEqual((reply.status, json.loads(reply.read())),
-                                     (409, {'reason': review_page.REVIEW_REVISION_CHANGED, 'failure_attempt': attempt}))
-                    self.assertEqual(investigation.records(morty.id), [])
-            finally:
-                self.assertTrue(self.review_posts.wait_until_none_run())
-        bug, = investigation.records(morty.id)
-        status, report = self.review_save_report(form, attempt, review_page.REVIEW_REVISION_CHANGED)
-        self.assertEqual((status, report['bug']), (200, self.review_bug_link(bug)))
-        self.assertEqual(investigation.records(morty.id), [bug])
-
-    def test_a_refused_review_save_files_a_bug_for_morty(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
-        _ = the_list.add(morty.id, 'An unrelated item', owner=morty.id, source='nate', changes={}, number=555)
-        cases = (
-            (review_page.PAGE_PATH, review_page.PAGE_PATH, 556),
-            (list_page.STUDIO_CARD_PATH, studio_page.PAGE_PATH, 557),
-        )
-        for path, page, number in cases:
-            with self.subTest(path=path):
-                before = {bug.id for bug in investigation.records(morty.id)}
-                key = 'page-owner/C1'
-                words = 'Keep the title.\nMove the button.'
-                form = case.card_body(cache.get(), key, 'works', words)
-                attempt, reason = secrets.token_hex(16), review_page.REVIEW_REVISION_CHANGED
+        for path, referral, page in ((review_page.PAGE_PATH, review_page.PAGE_PATH, 'Review'),
+                                     (list_page.STUDIO_CARD_PATH, studio_page.PAGE_PATH, 'Studio')):
+            with self.subTest(page=page):
+                attempt = secrets.token_hex(16)
+                reason = review_page.REVIEW_REVISION_CHANGED
                 status, body = self.post(path, re.sub(r'revision=[^&]+', 'revision=stale', form),
                                          headers={review_page.SAVE_ATTEMPT_HEADER: attempt})
                 self.assertEqual((status, json.loads(body)), (409, {'reason': reason, 'failure_attempt': attempt}))
-                bug, = (bug for bug in investigation.records(morty.id) if bug.id not in before)
-                fields = review_page.review_fields(form)
-                report = urlencode({**{field: fields[field][0] for field in ('row', 'token', 'feedback')},
-                                    'reason': reason, 'failure_attempt': attempt})
-                origin = f'http://127.0.0.1:{self.port}'
-                status, report_body = self.post(review_page.SAVE_FAILURE_PATH, report, origin=origin,
-                                                headers={'Referer': origin + page})
-                result = cast(dict[str, object], json.loads(report_body))
-                self.assertEqual(status, 200)
-                self.assertEqual((bug.kind, bug.owner, bug.state),
-                                 (investigation.InvestigationKind.BUG, morty.id, investigation.InvestigationState.OPEN))
-                link = cast(serve.FiledReviewSaveBug, result['bug'])
-                target = urlsplit(link['href'])
-                self.assertEqual((link['label'], target.path), (f'Bug {number}', studio_page.PAGE_PATH))
-                list_key = f'{morty.id}/L{number}'
-                self.assertEqual(parse_qs(target.fragment), {'item': [list_key], 'key': [list_key]})
-                self.assertNotEqual(bug.id, 'I556')
-                item = list_records.load(morty.id, f'L{number}')
-                self.assertEqual((item.title, item.owner, item.producer, item.reviews),
-                                 (bug.title, morty.id, morty.id, (review_items.investigation_record_key(bug),)))
-                self.assertEqual(item.latest_status, bug.question)
-                listing = self.request(target.path)
-                self.assertEqual(listing.status, 200)
-                self.assertIn(f'aria-label="Show item {number}"'.encode(), listing.body)
-                self.assertIn(f'Page: {page}\n', bug.question)
-                self.assertIn(f'Card: {key} · Numbered moves\n', bug.question)
-                self.assertIn(f'Refusal: "{result["reason"]}"\n', bug.question)
-                self.assertTrue(bug.question.endswith(words))
-                with self.subTest("The filed Bug links to its Studio card"):
-                    evidence = urlsplit(item.evidence)
-                    self.assertEqual(evidence.path, "/console/")
-                    self.assertEqual(parse_qs(evidence.query), {
-                        "page": ["studio"],
-                        "at.studio": ["/console/studio/card?" + urlencode({"body": item.reviews[0]})],
-                    })
+                status, result = self.review_save_report(form, attempt, reason, referral=referral)
+                self.assertEqual((status, result), (200, {'outcome': 'refused', 'reason': reason,
+                    'save_fault': 'Save failed at 7:30 AM; sent to save-holder', 'alert_pending': False}))
+                self.assert_save_fault(result)
+                self.assertIn(f'Page: {page}.', self.save_alerts[-1])
+                self.assertIn(key, self.save_alerts[-1])
+                self.assertIn(reason, self.save_alerts[-1])
+                self.assertNotIn(words, self.save_alerts[-1])
+        self.assertEqual(len(self.save_alerts), 2)
+        self.assertEqual(investigation.records(holder.id), [])
+        self.assertEqual(the_list.records(holder.id), [])
 
-    def test_review_save_report_completes_the_list_row_after_a_failed_write(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
-        form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep these words.')
+    def test_missing_save_retries_after_restart_without_another_report(self) -> None:
+        _, case, cache = self.review_save_fault_fixture()
+        form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep the draft words.')
         attempt, reason = secrets.token_hex(16), 'The connection dropped.'
-        with patch.object(the_list, 'add_review_item', side_effect=OSError('The List is unavailable.')):
-            self.assertEqual(self.review_save_report(form, attempt, reason),
-                             (200, {'outcome': 'missing', 'reason': reason, 'bug_pending': True}))
-        bug, = investigation.records(morty.id)
-        self.assertEqual(the_list.records(morty.id), [])
-        status, report = self.review_save_report(form, attempt, reason)
-        self.assertEqual((status, report['bug']), (200, self.review_bug_link(bug)))
-        self.assertEqual(self.review_save_report(form, attempt, reason), (status, report))
-        self.assertEqual(investigation.records(morty.id), [bug])
+        with patch.object(review_save_bug, '_send', return_value=review_save_bug.UNSENT):
+            status, result = self.review_save_report(form, attempt, reason, retry_alert=False)
+        self.assertEqual((status, result), (200, {'outcome': 'missing', 'reason': reason,
+            'save_fault': 'Save failed at 7:30 AM. ' + review_save_bug.UNSENT, 'alert_pending': True}))
+        self.assertEqual(self.save_alerts, [])
+        with (patch.object(self.server, "delivery_status", change_page.DeliveryStatus(case.root)),
+              patch.object(review_save_bug, "datetime", wraps=datetime) as clock):
+            clock.now = Mock(return_value=datetime.now(timezone.utc) + timedelta(hours=1))
+            self.server.recover_alerts(True)
+            self.server.recover_alerts(True)
+        self.assertEqual(len(self.save_alerts), 1)
+        self.assert_save_fault(self.review_save_report(form, attempt, reason)[1])
 
-    def test_repeated_review_save_refusals_append_one_line_per_attempt(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
-        first = case.card_body(cache.get(), 'page-owner/C1', 'works', 'First words.')
-        second = case.card_body(cache.get(), 'page-owner/C2', 'works', 'Second words.\nKeep this line.')
-        first_attempt, attempt = secrets.token_hex(16), secrets.token_hex(16)
-        with patch.object(cache, 'save', side_effect=review_items.ReviewRecordChanged('The card changed.')):
-            first_status, first_reply = self.post(review_page.PAGE_PATH, first,
-                                                 headers={review_page.SAVE_ATTEMPT_HEADER: first_attempt})
-            replies = [self.post(review_page.PAGE_PATH, second, headers={review_page.SAVE_ATTEMPT_HEADER: attempt})
-                       for _ in range(2)]
-        bug, = investigation.records(morty.id)
-        for (status, reply), failed_attempt in zip([(first_status, first_reply), *replies],
-                                                   (first_attempt, attempt, attempt), strict=True):
-            self.assertEqual((status, json.loads(reply)),
-                             (409, {'reason': 'The card changed.', 'failure_attempt': failed_attempt}))
-        status, report = self.review_save_report(second, attempt, 'The card changed.')
-        self.assertEqual((status, report['bug']), (200, self.review_bug_link(bug)))
-        self.assertEqual(investigation.records(morty.id), [bug])
-        self.assertEqual(len(bug.log), 2)
-        self.assertIn('page-owner/C2', bug.log[-1].words)
-        self.assertIn(r'Second words.\nKeep this line.', bug.log[-1].words)
-        self.assertNotIn('\n', bug.log[-1].words)
-
-    def test_repeated_review_save_refusal_replaces_a_closed_list_bug(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
-        first = case.card_body(cache.get(), 'page-owner/C1', 'works', 'First words.')
-        second = case.card_body(cache.get(), 'page-owner/C2', 'works', 'Second words.')
-        third = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Third words.')
-        first_attempt, second_attempt, third_attempt = (secrets.token_hex(16) for _ in range(3))
-        reason = 'The card changed.'
-
-        def refuse(form: str, attempt: str) -> tuple[int, dict[str, object]]:
-            with patch.object(cache, 'save', side_effect=review_items.ReviewRecordChanged(reason)):
-                status, body = self.post(review_page.PAGE_PATH, form,
-                                         headers={review_page.SAVE_ATTEMPT_HEADER: attempt})
-            self.assertEqual((status, json.loads(body)), (409, {'reason': reason, 'failure_attempt': attempt}))
-            return self.review_save_report(form, attempt, reason)
-
-        status, first_report = refuse(first, first_attempt)
-        original, = investigation.records(morty.id)
-        item, = the_list.records(morty.id)
-        self.assertEqual((status, first_report['bug']), (200, self.review_bug_link(original)))
-        _ = the_list.close(morty.id, item.id, 'Removed by nate on the List page.', source=list_records.PAGE_SOURCE)
-        self.assertEqual(investigation.load(morty.id, original.id).state, investigation.InvestigationState.OPEN)
-
-        status, second_report = refuse(second, second_attempt)
-        self.assertNotEqual(second_report['bug'], first_report['bug'])
-        old, replacement = investigation.records(morty.id)
-        self.assertEqual(old, original)
-        self.assertTrue(replacement.question.endswith('Second words.'))
-        new_row, = the_list.records(morty.id)
-        self.assertGreater(new_row.number, item.number)
-        self.assertEqual((status, second_report['bug']), (200, self.review_bug_link(replacement)))
-        self.assertEqual(self.review_save_report(second, second_attempt, reason), (status, second_report))
-        self.assertEqual(self.review_save_report(first, first_attempt, reason),
-                         (200, {'outcome': 'refused', 'reason': reason}))
-
-        status, third_report = refuse(third, third_attempt)
-        old, repeated = investigation.records(morty.id)
-        self.assertEqual(old, original)
-        self.assertEqual((status, third_report), (200, second_report))
-        self.assertEqual(repeated.id, replacement.id)
-        self.assertIn(f'Save {third_attempt}:', repeated.log[-1].words)
-
-    def test_a_different_review_save_refusal_files_a_separate_bug(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
-        form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Check the answer.')
-        attempts = (secrets.token_hex(16), secrets.token_hex(16))
-        with patch.object(cache, 'save', side_effect=(ValueError('First refusal.'), ValueError('Second refusal.'))):
-            replies = [self.post(review_page.PAGE_PATH, form, headers={review_page.SAVE_ATTEMPT_HEADER: attempt})
-                       for attempt in attempts]
-        bugs = investigation.records(morty.id)
-        self.assertEqual(len(bugs), 2)
-        for (status, reply), bug, reason, attempt in zip(replies, bugs, ('First refusal.', 'Second refusal.'),
-                                                        attempts, strict=True):
-            self.assertEqual((status, json.loads(reply)), (400, {'reason': reason, 'failure_attempt': attempt}))
-            self.assertIn(f'Refusal: "{reason}"', bug.question)
-
-    def test_review_save_refusal_survives_a_failed_bug_write(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
-        form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep these words.')
-        attempt, reason = secrets.token_hex(16), 'Review refused the save.'
-        with (patch.object(cache, 'save', side_effect=ValueError(reason)),
-              patch.object(review_submissions, 'submit', side_effect=OSError('The Bug store is unavailable.'))):
-            status, reply = self.post(review_page.PAGE_PATH, form, headers={review_page.SAVE_ATTEMPT_HEADER: attempt})
-            self.assertEqual((status, json.loads(reply)), (400, {'reason': reason, 'failure_attempt': attempt}))
-            self.assertEqual(self.review_save_report(form, attempt, reason),
-                             (200, {'outcome': 'refused', 'reason': reason, 'bug_pending': True}))
-        self.assertEqual(investigation.records(morty.id), [])
-
-    def test_missing_review_save_report_retries_after_a_failed_bug_write(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
-        words = 'Keep the words from the lost request.'
-        form = case.card_body(cache.get(), 'page-owner/C1', 'works', words)
-        attempt, reason = uuid4().hex, 'The connection dropped.'
-        with patch.object(review_submissions, 'submit', side_effect=OSError('The Bug store is unavailable.')):
-            self.assertEqual(self.review_save_report(form, attempt, reason),
-                             (200, {'outcome': 'missing', 'reason': reason, 'bug_pending': True}))
-        self.assertEqual(investigation.records(morty.id), [])
-        status, result = self.review_save_report(form, attempt, reason)
-        bug, = investigation.records(morty.id)
-        self.assertEqual((status, result), (200, {'outcome': 'missing', 'reason': reason, 'bug': self.review_bug_link(bug)}))
-        self.assertTrue(bug.question.endswith(words))
-
-    def test_review_save_report_recovers_the_bug_after_a_lost_refusal_reply(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
-        key = 'page-owner/C1'
-        form = case.card_body(cache.get(), key, 'works', 'Keep my words.')
+    def test_review_refusal_arrives_while_the_fault_store_is_locked(self) -> None:
+        _, case, cache = self.review_save_fault_fixture()
+        form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep the words.')
         attempt = secrets.token_hex(16)
-        with patch.object(cache, 'save', side_effect=OSError('The disk could not write.')):
+        lock = record_store.state_root() / ".review-save-faults" / "state.lock"
+        lock.parent.mkdir(exist_ok=True)
+        with file_lock.exclusive(lock):
+            status, body = self.post(review_page.PAGE_PATH, re.sub(r'revision=[^&]+', 'revision=old', form),
+                                     headers={review_page.SAVE_ATTEMPT_HEADER: attempt}, wait_for_delivery=False)
+            self.assertEqual((status, json.loads(body)), (409, {"reason": review_page.REVIEW_REVISION_CHANGED,
+                                                                 "failure_attempt": attempt}))
+            self.assertEqual(self.save_alerts, [])
+        self.assertTrue(self.review_posts.wait_until_none_run())
+        self.assertEqual(len(self.save_alerts), 1)
+
+    def test_review_save_refusal_survives_a_failed_fault_write(self) -> None:
+        _, case, cache = self.review_save_fault_fixture()
+        form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep the words.')
+        attempt = secrets.token_hex(16)
+        with patch.object(review_save_bug, "_write", side_effect=OSError("disk full")):
+            status, body = self.post(review_page.PAGE_PATH, re.sub(r'revision=[^&]+', 'revision=old', form),
+                                     headers={review_page.SAVE_ATTEMPT_HEADER: attempt})
+            self.assertEqual((status, json.loads(body)), (409, {"reason": review_page.REVIEW_REVISION_CHANGED,
+                                                                 "failure_attempt": attempt}))
+            self.assertEqual(self.review_save_report(form, attempt, "lost", retry_alert=False), (200, {
+                "outcome": "refused", "reason": review_page.REVIEW_REVISION_CHANGED, "alert_pending": True}))
+        self.assertEqual(self.save_alerts, [])
+        self.assert_save_fault(self.review_save_report(form, attempt, "lost")[1])
+
+    def test_repeated_review_save_refusals_count_each_attempt_once(self) -> None:
+        _, case, cache = self.review_save_fault_fixture()
+        form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep the words.')
+        stale = re.sub(r'revision=[^&]+', 'revision=old', form)
+        _ = write_config_fixture(conf.path("accounts"), "fault_bug.repeat_minutes=2\n")
+        with patch.object(review_save_bug, "datetime", wraps=datetime) as clock:
+            for minute in (0, 1, 2):
+                clock.now = Mock(return_value=datetime(2026, 6, 3, 12, tzinfo=timezone.utc) + timedelta(minutes=minute))
+                attempt = secrets.token_hex(16)
+                status, body = self.post(review_page.PAGE_PATH, stale, headers={review_page.SAVE_ATTEMPT_HEADER: attempt})
+                self.assertEqual((status, json.loads(body)), (409, {"reason": review_page.REVIEW_REVISION_CHANGED,
+                                                                     "failure_attempt": attempt}))
+                self.assert_save_fault(self.review_save_report(form, attempt, "lost")[1])
+        self.assertEqual(len(self.save_alerts), 2)
+        self.assertIn("2 more since 7:30 AM", self.save_alerts[1])
+
+    def test_successful_review_save_clears_a_refusal_alert(self) -> None:
+        _, case, cache = self.review_save_fault_fixture()
+        key, reason = 'page-owner/C1', 'The disk could not write.'
+        form = case.card_body(cache.get(), key, 'works', 'Keep the verdict.')
+        attempt = secrets.token_hex(16)
+        with patch.object(cache, 'save', side_effect=OSError(reason)):
             status, reply = self.post(review_page.PAGE_PATH, form, headers={review_page.SAVE_ATTEMPT_HEADER: attempt})
         self.assertEqual((status, json.loads(reply)),
                          (503, {'reason': 'The answer could not be saved.', 'failure_attempt': attempt}))
-        bug, = investigation.records(morty.id)
         status, report = self.review_save_report(form, attempt, 'The connection dropped.')
-        self.assertEqual((status, report['bug']), (200, self.review_bug_link(bug)))
-        self.assertEqual(investigation.records(morty.id), [bug])
-        status, report = self.review_save_report(form, secrets.token_hex(16), 'The connection dropped.')
+        self.assertEqual((status, report['outcome']), (200, 'refused'))
+        self.assert_save_fault(report)
+        status, _ = self.post(review_page.PAGE_PATH, form,
+                              headers={review_page.SAVE_ATTEMPT_HEADER: secrets.token_hex(16)})
         self.assertEqual(status, 200)
-        original, lost = investigation.records(morty.id)
-        self.assertEqual(original.id, bug.id)
-        self.assertEqual(report['bug'], self.review_bug_link(lost))
-        self.assertIn('The connection dropped.', lost.question)
+        first, clear = self.save_alerts
+        self.assertIn('The answer could not be saved.', first)
+        self.assertIn('Review saves work again since', clear)
 
-    def test_held_review_save_refusal_recovers_the_bug_after_a_lost_result(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
+    def test_held_review_save_refusal_recovers_the_alert_after_a_lost_result(self) -> None:
+        _, case, cache = self.review_save_fault_fixture()
         _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=1\n')
         key, words = 'page-owner/C1', 'Keep my held words.'
         form = case.card_body(cache.get(), key, 'works', words)
@@ -10995,22 +10933,20 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         with patch.object(send_hold, 'RELEASE_GRACE_SECONDS', 0.0):
             status, hold, fields = self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=marked)
             self.assertEqual((status, hold), (202, 'held'))
-            self.assertEqual(investigation.records(morty.id), [])
             status, hold, reply = self.held_http('GET', f"{send_hold.HOLD_PATH}/{fields['hold']}")
         self.assertEqual((status, hold), (409, ''))
         self.assertEqual(reply, {'reason': review_page.REVIEW_REVISION_CHANGED, 'failure_attempt': attempt})
         self.assertTrue(self.review_posts.wait_until_none_run())
-        bug, = investigation.records(morty.id)
         with patch.object(self.server.send_holds, 'result', return_value=send_hold.HoldState.MISSING):
             status, hold, expired = self.held_http('GET', f"{send_hold.HOLD_PATH}/{fields['hold']}")
         self.assertEqual((status, hold, expired), (404, '', {
             'reason': 'This send was undone or its result expired.', 'hold_state': 'missing'}))
         status, report = self.review_save_report(form, attempt, cast(str, expired['reason']))
-        self.assertEqual((status, report['bug']), (200, self.review_bug_link(bug)))
-        self.assertEqual(investigation.records(morty.id), [bug])
+        self.assertEqual(status, 200)
+        self.assert_save_fault(report)
 
     def test_lost_review_replies_wait_for_their_own_outcomes(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
+        _, case, cache = self.review_save_fault_fixture()
         first = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep the first words.')
         second = case.card_body(cache.get(), 'page-owner/C2', 'works', 'Keep the second words.')
         first_attempt, second_attempt = secrets.token_hex(16), secrets.token_hex(16)
@@ -11035,26 +10971,24 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                     self.assertEqual(self.review_save_report(form, attempt, lost), (202, {'outcome': 'pending'}))
                     reopened = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
                     self.assertIs(reopened.outcome(attempt, self.server.delivery_status), serve.ReviewSaveAttemptState.PENDING)
-                self.assertEqual(investigation.records(morty.id), [])
                 release[first].set()
                 self.assertEqual(requests[0].result(TEST_HANG_GUARD_SECS)[0], 409)
                 status, report = self.review_save_report(first, first_attempt, lost)
-                bug, = investigation.records(morty.id)
-                self.assertEqual((status, report), (200, {
-                    'outcome': 'refused', 'reason': 'The first card changed.', 'bug': self.review_bug_link(bug)}))
+                self.assertEqual((status, report['outcome'], report['reason']),
+                                 (200, 'refused', 'The first card changed.'))
+                self.assert_save_fault(report)
                 self.assertEqual(self.review_save_report(second, second_attempt, lost), (202, {'outcome': 'pending'}))
-                self.assertEqual(investigation.records(morty.id), [bug])
             finally:
                 for ready in release.values():
                     ready.set()
             self.assertEqual(requests[1].result(TEST_HANG_GUARD_SECS)[0], 409)
             self.assertTrue(self.review_posts.wait_until_none_run())
-        first_bug, second_bug = investigation.records(morty.id)
-        self.assertIn('Refusal: "The first card changed."', first_bug.question)
-        self.assertIn('Refusal: "The second card changed."', second_bug.question)
+        alert, = self.save_alerts
+        self.assertIn('Check the failed operation on the page.', alert)
+        self.assertNotIn('The first card changed.', alert)
 
-    def test_lost_review_reply_uses_the_existing_refusal_bug(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
+    def test_lost_review_reply_uses_the_existing_refusal_alert(self) -> None:
+        _, case, cache = self.review_save_fault_fixture()
         first = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep these words.')
         second = case.card_body(cache.get(), 'page-owner/C2', 'works', 'Keep the other words.')
         attempt, existing_attempt = secrets.token_hex(16), secrets.token_hex(16)
@@ -11078,21 +11012,17 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                                       headers={review_page.SAVE_ATTEMPT_HEADER: existing_attempt}, wait_for_delivery=False)
                 self.assertEqual(status, 409)
                 self.assertEqual(self.review_save_report(second, existing_attempt, refused)[0], 200)
-                existing, = investigation.records(morty.id)
             finally:
                 release.set()
             self.assertEqual(pending.result(TEST_HANG_GUARD_SECS)[0], 409)
             self.assertTrue(self.review_posts.wait_until_none_run())
         status, report = self.review_save_report(first, attempt, lost)
-        self.assertEqual((status, report), (200, {
-            'outcome': 'refused', 'reason': refused, 'bug': self.review_bug_link(existing)}))
-        bug, = investigation.records(morty.id)
-        self.assertEqual(bug.question, existing.question)
-        self.assertIn('Keep these words.', bug.log[-1].words)
-        self.assertEqual(len(bug.log), 2)
+        self.assertEqual((status, report['outcome'], report['reason']), (200, 'refused', refused))
+        self.assert_save_fault(report)
+        self.assertEqual(len(self.save_alerts), 1)
 
-    def test_review_hold_size_refusal_reports_the_full_words(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
+    def test_review_hold_size_refusal_keeps_draft_words_out_of_the_alert(self) -> None:
+        _, case, cache = self.review_save_fault_fixture()
         _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=1\n'
                                  + '# whole: 1..3\nnew_item.max_total_image_bytes=3\n'
                                  + '# whole: 1..64\nnew_item.max_page_data_bytes=64\n'
@@ -11108,34 +11038,32 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         status, report = self.review_save_report(form, cast(str, refusal.get('failure_attempt', attempt)), reason)
         self.assertEqual(status, 200)
         self.assertEqual(refusal['failure_attempt'], attempt)
-        bug, = investigation.records(morty.id)
-        self.assertEqual(report['bug'], self.review_bug_link(bug))
-        self.assertIn(reason, bug.question)
-        self.assertTrue(bug.question.endswith(words))
+        self.assert_save_fault(report)
+        self.assertIn(reason, self.save_alerts[0])
+        self.assertNotIn(words, self.save_alerts[0])
 
-    def test_lost_review_reply_without_a_receipt_files_the_connection_bug(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
+    def test_lost_review_reply_without_a_receipt_sends_the_connection_alert(self) -> None:
+        _, case, cache = self.review_save_fault_fixture()
         words = 'Keep the words from the request that did not arrive.'
         form = case.card_body(cache.get(), 'page-owner/C1', 'works', words)
         lost = 'The connection dropped.'
         attempt = secrets.token_hex(16)
         status, report = self.review_save_report(form, attempt, lost)
-        bug, = investigation.records(morty.id)
-        self.assertEqual((status, report), (200, {'outcome': 'missing', 'reason': lost, 'bug': self.review_bug_link(bug)}))
-        self.assertIn(f'Refusal: "{lost}"', bug.question)
-        self.assertTrue(bug.question.endswith(words))
+        self.assertEqual((status, report['outcome'], report['reason']), (200, 'missing', lost))
+        self.assert_save_fault(report)
+        self.assertIn(lost, self.save_alerts[0])
+        self.assertNotIn(words, self.save_alerts[0])
         with patch.object(cache, 'save') as save:
             status, _ = self.post(review_page.PAGE_PATH, form, headers={review_page.SAVE_ATTEMPT_HEADER: attempt})
         self.assertEqual(status, 404)
         save.assert_not_called()
         status, repeated = self.review_save_report(form, secrets.token_hex(16), lost)
-        self.assertEqual((status, repeated), (200, report))
-        grouped, = investigation.records(morty.id)
-        self.assertEqual(grouped.question, bug.question)
-        self.assertEqual(len(grouped.log), 2)
+        self.assertEqual((status, repeated['outcome'], repeated['reason']), (200, 'missing', lost))
+        self.assert_save_fault(repeated)
+        self.assertEqual(len(self.save_alerts), 1)
 
-    def test_lost_review_reply_after_a_save_files_no_bug(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
+    def test_lost_review_reply_after_a_save_sends_no_alert(self) -> None:
+        _, case, cache = self.review_save_fault_fixture()
         form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep the saved verdict words.')
         attempt = secrets.token_hex(16)
         status, _ = self.post(review_page.PAGE_PATH, form, headers={review_page.SAVE_ATTEMPT_HEADER: attempt})
@@ -11146,7 +11074,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         with patch.object(self.server, 'review_attempts', reopened):
             self.assertEqual(self.review_save_report(form, attempt, 'The connection dropped.'),
                              (200, {'outcome': 'saved', 'words_saved': True}))
-        self.assertEqual(investigation.records(morty.id), [])
+        self.assertEqual(self.save_alerts, [])
 
     def test_review_receipts_end_after_the_retention_time(self) -> None:
         _ = write_config_fixture(conf.path('review_links'), 'snapshot_retention_seconds=604800\nsnapshot_sweep_seconds=3600\n')
@@ -11200,7 +11128,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         sweep(stays - {path(active)} | missing)
 
     def test_lost_review_mark_read_reply_confirms_the_action_without_the_words(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
+        _, case, cache = self.review_save_fault_fixture()
         key = case.change_with_unread_answer()
         words = 'Keep these unsent words.'
         snapshot, _ = cache.publish_record(cache.get(), key)
@@ -11215,10 +11143,10 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         with patch.object(self.server, 'review_attempts', reopened):
             self.assertEqual(self.review_save_report(form, attempt, 'The connection dropped.'),
                              (200, {'outcome': 'saved', 'words_saved': False}))
-        self.assertEqual(investigation.records(morty.id), [])
+        self.assertEqual(self.save_alerts, [])
 
     def test_review_refuses_to_save_when_the_pending_receipt_cannot_persist(self) -> None:
-        _, case, cache = self.review_save_bug_fixture()
+        _, case, cache = self.review_save_fault_fixture()
         key = 'page-owner/C1'
         form = case.card_body(cache.get(), key, 'works', 'Keep these verdict words.')
         attempt = secrets.token_hex(16)
@@ -11247,7 +11175,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                 self.check_review_save_with_lost_completion(held=held)
 
     def check_review_save_with_lost_completion(self, *, held: bool) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
+        _, case, cache = self.review_save_fault_fixture()
         key = 'page-owner/C1'
         form = case.card_body(cache.get(), key, 'works', 'Keep these saved words.')
         respaced = case.card_body(cache.get(), key, 'works', ' Keep  these\nsaved words. ')
@@ -11293,11 +11221,11 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         restarted = serve.ReviewSaveAttempts(attempts.folder)
         with patch.object(self.server, 'review_attempts', restarted):
             self.assertIsInstance(restarted.outcome(attempt, self.server.delivery_status), serve.SavedReviewAttempt)
-        self.assertEqual(investigation.records(morty.id), [])
+        self.assertEqual(self.save_alerts, [])
 
 
     def test_lost_held_review_reply_uses_the_saved_outcome_after_expiry(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
+        _, case, cache = self.review_save_fault_fixture()
         _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
         form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep the held verdict words.')
         attempt = secrets.token_hex(16)
@@ -11313,10 +11241,10 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         with patch.object(self.server.send_holds, 'result', return_value=send_hold.HoldState.MISSING):
             self.assertEqual(self.review_save_report(form, attempt, reason),
                              (200, {'outcome': 'saved', 'words_saved': True, 'hold': hold_id}))
-        self.assertEqual(investigation.records(morty.id), [])
+        self.assertEqual(self.save_alerts, [])
 
     def test_accepted_review_hold_survives_a_lost_reply_and_receipt_write_failure(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
+        _, case, cache = self.review_save_fault_fixture()
         _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
         form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep the held verdict.')
         attempt = secrets.token_hex(16)
@@ -11359,10 +11287,10 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             self.assertEqual(self.held_http('GET', f'{send_hold.HOLD_PATH}/{hold_id}')[0], 200)
         rows = {row['#']: row for row in change_review.review_rows(case.fixture.review_list)}
         self.assertEqual(rows['C1']['Verdict'], 'works: Keep the held verdict.')
-        self.assertEqual(investigation.records(morty.id), [])
+        self.assertEqual(self.save_alerts, [])
 
     def test_review_refuses_a_hold_when_its_id_cannot_persist(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
+        _, case, cache = self.review_save_fault_fixture()
         _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
         form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep these verdict words.')
         attempt = secrets.token_hex(16)
@@ -11375,12 +11303,13 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             'reason': 'The server could not record the hold.', 'failure_attempt': attempt}))
         hold.assert_not_called()
         self.assertEqual(self.hold_states(), [])
+        self.assertTrue(self.review_posts.wait_until_none_run())
         _, report = self.review_save_report(form, attempt, 'The admission reply was lost.')
-        bug, = investigation.records(morty.id)
-        self.assertEqual((report['outcome'], report['bug']), ('refused', self.review_bug_link(bug)))
+        self.assertEqual(report['outcome'], 'refused')
+        self.assert_save_fault(report)
 
-    def test_hold_refusal_finishes_its_bug_write_before_cleanup(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
+    def test_hold_refusal_finishes_its_alert_before_cleanup(self) -> None:
+        _, case, cache = self.review_save_fault_fixture()
         _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
         form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep these verdict words.')
         attempt = secrets.token_hex(16)
@@ -11388,7 +11317,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                    review_page.SAVE_ATTEMPT_HEADER: attempt}
         started, release, finished = threading.Event(), threading.Event(), threading.Event()
         handler = cast(type[serve.ReviewLinksHandler], self.server.RequestHandlerClass)
-        file_failure = handler.file_review_failure
+        report_failure = handler.report_review_failure
         stop_if_idle = self.server.send_holds.stop_if_idle
         stop_results: list[bool] = []
 
@@ -11397,7 +11326,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             started.set()
             try:
                 self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
-                file_failure(active, reason, fields, failure_attempt)
+                report_failure(active, reason, fields, failure_attempt)
             finally:
                 finished.set()
 
@@ -11408,24 +11337,24 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             return idle
 
         with (patch.object(self.server.review_attempts, '_persist_pending', side_effect=OSError('Receipt write failed.')),
-              patch.object(handler, 'file_review_failure', delayed_failure)):
+              patch.object(handler, 'report_review_failure', delayed_failure)):
             try:
                 status, marker, _ = self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers)
                 self.assertEqual((status, marker), (503, 'refused'))
                 self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
                 with patch.object(self.server.send_holds, 'stop_if_idle', try_to_stop):
                     self.finish_background_writes()
-                self.assertFalse(stop_results[0], 'Cleanup accepted a hold with a Bug write in progress.')
+                self.assertFalse(stop_results[0], 'Cleanup accepted a hold with a save alert in progress.')
                 self.assertTrue(finished.is_set())
             finally:
                 release.set()
                 if started.is_set():
                     self.assertTrue(finished.wait(TEST_HANG_GUARD_SECS))
-        bug, = investigation.records(morty.id)
-        self.assertIn('The server could not record the hold.', bug.question)
+        alert, = self.save_alerts
+        self.assertIn('The server could not record the hold.', alert)
 
     def test_review_hold_release_write_failure_records_a_refusal_before_replay(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
+        _, case, cache = self.review_save_fault_fixture()
         _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
         key, attempt = 'page-owner/C1', secrets.token_hex(16)
         words = 'Keep the unsent verdict.'
@@ -11448,15 +11377,14 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             status, report = self.review_save_report(form, attempt, 'The held reply was lost.')
             self.assertEqual(status, 200)
             self.assertEqual(reply, {'reason': reason, 'failure_attempt': attempt})
-            bug, = investigation.records(morty.id)
-            self.assertEqual(report, {'outcome': 'refused', 'reason': reason, 'bug': self.review_bug_link(bug)})
-            self.assertTrue(bug.question.endswith(words))
+            self.assertEqual((report['outcome'], report['reason']), ('refused', reason))
+            self.assert_save_fault(report)
+            self.assertNotIn(words, self.save_alerts[0])
             self.assertEqual(self.review_save_report(form, attempt, 'The held reply was lost.'), (status, report))
-        self.assertEqual(investigation.records(morty.id), [bug])
         self.assertEqual(cache.get().records[key].state, review_items.ReviewState.OPEN)
 
     def test_review_records_a_refusal_when_the_replay_connection_cannot_open(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
+        _, case, cache = self.review_save_fault_fixture()
         _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
         key, attempt = 'page-owner/C1', secrets.token_hex(16)
         words = 'Keep the verdict after the connection refusal.'
@@ -11482,13 +11410,12 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         with patch.object(self.server, 'review_attempts', reopened):
             status, report = self.review_save_report(form, attempt, 'The held reply was lost.')
         self.assertEqual((status, report['outcome']), (200, 'refused'))
-        bug, = investigation.records(morty.id)
-        self.assertEqual(report['bug'], self.review_bug_link(bug))
-        self.assertTrue(bug.question.endswith(words))
+        self.assert_save_fault(report)
+        self.assertNotIn(words, self.save_alerts[0])
         self.assertEqual(cache.get().records[key].state, review_items.ReviewState.OPEN)
 
     def test_read_only_hold_folder_records_the_refusal_and_blocks_recovery(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
+        _, case, cache = self.review_save_fault_fixture()
         _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
         key, attempt = 'page-owner/C1', secrets.token_hex(16)
         words = 'Keep the verdict when the hold is read-only.'
@@ -11511,9 +11438,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             self.assertEqual(self.server.send_holds.result(hold_id, wait=0), result)
         finally:
             folder.chmod(0o700)
-        bug, = investigation.records(morty.id)
-        self.assertEqual(report['bug'], self.review_bug_link(bug))
-        self.assertTrue(bug.question.endswith(words))
+        self.assert_save_fault(report)
+        self.assertNotIn(words, self.save_alerts[0])
         self.assertIsInstance(result, send_hold.HeldResponse)
         self.assertFalse(self.server.send_holds.send_now(hold_id))
         self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
@@ -11532,11 +11458,10 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                 restarted.expire()
             self.assertEqual(self.hold_states(), [])
             self.assertIs(restarted.result(hold_id, wait=0), send_hold.HoldState.MISSING)
-        self.assertEqual(investigation.records(morty.id), [bug])
         self.assertEqual(cache.get().records[key].state, review_items.ReviewState.OPEN)
 
     def test_review_records_an_unknown_outcome_when_replay_transmission_fails(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
+        _, case, cache = self.review_save_fault_fixture()
         _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
         form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep the unconfirmed verdict.')
         attempt = secrets.token_hex(16)
@@ -11560,7 +11485,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         with patch.object(self.server, 'review_attempts', reopened):
             self.assertEqual(self.review_save_report(form, attempt, 'The held reply was lost.'),
                              (200, {'outcome': 'unknown'}))
-        self.assertEqual(investigation.records(morty.id), [])
+        self.assertEqual(self.save_alerts, [])
 
     def test_interrupted_review_save_reads_only_the_question_in_the_attempt(self) -> None:
         case = self.review_fixture()
@@ -11649,7 +11574,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertEqual((status, report.get('outcome'), report.get('words_saved')), (200, 'saved', True), report)
 
     def test_review_restart_recovers_an_interrupted_hold_replay_as_unknown(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
+        _, case, cache = self.review_save_fault_fixture()
         _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
         key, attempt = 'page-owner/C1', secrets.token_hex(16)
         hold_id = send_hold.new_hold_id()
@@ -11685,10 +11610,10 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                              (202, 'held', {'hold': hold_id, 'seconds': 0}))
             self.assertFalse(restarted.send_now(hold_id))
         self.assertEqual(cache.get().records[key].state, review_items.ReviewState.OPEN)
-        self.assertEqual(investigation.records(morty.id), [])
+        self.assertEqual(self.save_alerts, [])
 
     def test_review_retries_a_refused_hold_with_a_new_id(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
+        _, case, cache = self.review_save_fault_fixture()
         _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
         key = 'page-owner/C1'
         form = case.card_body(cache.get(), key, 'works', 'Keep the unsent verdict.')
@@ -11701,6 +11626,9 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertEqual((status, marker, reply), (503, 'refused', {
             'reason': 'The server could not record the hold.', 'failure_attempt': attempt}))
         self.assertEqual(self.hold_states(), [])
+        self.assertTrue(self.review_posts.wait_until_none_run())
+        _, report = self.review_save_report(form, attempt, 'The admission reply was lost.')
+        self.assert_save_fault(report)
         next_attempt, next_hold = secrets.token_hex(16), send_hold.new_hold_id()
         with patch.object(send_hold, 'write_text_atomic', wraps=atomic_file.write_text_atomic) as write:
             self.assertEqual(self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers),
@@ -11718,11 +11646,11 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(self.review_save_report(form, next_attempt, 'The held reply was lost.'),
                          (200, {'outcome': 'saved', 'words_saved': True, 'hold': next_hold}))
         _, report = self.review_save_report(form, attempt, 'The admission reply was lost.')
-        bug, = investigation.records(morty.id)
-        self.assertEqual(report['bug'], self.review_bug_link(bug))
+        self.assertEqual(report, {'outcome': 'refused', 'reason': 'The server could not record the hold.'})
+        self.assertIn('Review saves work again since', self.save_alerts[-1])
 
     def test_review_undo_stays_confirmed_after_the_hold_expires(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
+        _, case, cache = self.review_save_fault_fixture()
         _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
         key, attempt = 'page-owner/C1', secrets.token_hex(16)
         form = case.card_body(cache.get(), key, 'works', 'Keep the unsent words.')
@@ -11738,7 +11666,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                              (200, {'outcome': 'undone'}))
             hold_result.assert_not_called()
         self.assertEqual(cache.get().records[key].state, review_items.ReviewState.OPEN)
-        self.assertEqual(investigation.records(morty.id), [])
+        self.assertEqual(self.save_alerts, [])
 
     def answered_review_submission(self, case: test_review_page.ReviewPageTests, cache: review_page.ReviewSnapshotCache,
                                    *, recipient: staff.StaffRow | None = None
@@ -11747,7 +11675,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         kind = new_item_dialog.SubmissionKind.QUESTION
         request = case.submission_request(kind, owner.id)
         with capture_sender('send_to_staff'):
-            created = self.new_item_http(self.new_item_body(request), finished=True)
+            with legacy_question_store():
+                created = self.new_item_http(self.new_item_body(request), finished=True)
         self.assertEqual(created.status, 200, created.body)
         sent = cast(dict[str, str], json.loads(created.body))
         key = sent['key']
@@ -11760,8 +11689,25 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         snapshot, _ = cache.publish_record(cache.get(), key)
         return key, owner, snapshot
 
-    def test_direct_response_delivery_failure_files_the_bug_after_reply(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
+    def test_two_response_saves_with_failed_delivery_send_one_alert(self) -> None:
+        _, case, cache = self.review_save_fault_fixture()
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        owner = fixture_member("producer", name="response-owner")
+        for words in ("First reply.", "Second reply."):
+            key, _, snapshot = self.answered_review_submission(case, cache, recipient=owner)
+            form = case.card_body(snapshot, key, "read", words)
+            headers = {send_hold.HOLD_HEADER: "1", review_page.SAVE_ATTEMPT_HEADER: secrets.token_hex(16)}
+            with patch.object(change_page, "send_to_staff", side_effect=OSError("The owner is offline.")):
+                status, reply = self.post(review_page.PAGE_PATH, form, headers=headers)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(reply)["send_failure"], "Delivery failed: The owner is offline.")
+            self.assertEqual(len(self.save_alerts), 1)
+        self.assertIn("Delivery failed.", self.save_alerts[0])
+
+    def test_direct_response_delivery_failure_sends_the_alert_after_reply(self) -> None:
+        _, case, cache = self.review_save_fault_fixture()
+        lock = record_store.state_root() / ".review-save-faults" / "state.lock"
+        lock.parent.mkdir(exist_ok=True)
         key, _, snapshot = self.answered_review_submission(case, cache)
         words = 'Thank you for the answer.\nKeep this line.'
         form = case.card_body(snapshot, key, 'read', words)
@@ -11770,20 +11716,18 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         headers = {send_hold.HOLD_HEADER: '1', review_page.SAVE_ATTEMPT_HEADER: attempt}
         with patch.object(change_page, 'send_to_staff', side_effect=OSError('The owner is offline.')):
             try:
-                with investigation.recipient_locks(morty.id):
+                with file_lock.exclusive(lock):
                     status, reply = self.post(review_page.PAGE_PATH, form, headers=headers, wait_for_delivery=False)
                     self.assertEqual(status, 200)
-                    self.assertEqual(investigation.records(morty.id), [])
+                    self.assertEqual(self.save_alerts, [])
             finally:
                 self.assertTrue(self.review_posts.wait_until_none_run())
         result = cast(dict[str, object], json.loads(reply))
         self.assertEqual(result['send_failure'], 'Delivery failed: The owner is offline.')
         self.assertIs(result['retry_delivery'], True)
-        bug, = investigation.records(morty.id)
-        self.assertTrue(bug.question.endswith(words))
+        self.assertNotIn(words, self.save_alerts[0])
         _, report = self.review_save_report(form, attempt, 'The reply was lost.')
-        self.assertEqual(report['bug'], self.review_bug_link(bug))
-        self.assertEqual(investigation.records(morty.id), [bug])
+        self.assert_save_fault(report)
 
     @contextmanager
     def lose_first_staff_delivery_reply(self, identity: staff.StaffId) -> Generator[list[str]]:
@@ -11816,7 +11760,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(accepted, calls[:1])
 
     def test_saved_review_retry_preserves_the_accepted_delivery_after_transfer(self) -> None:
-        _, case, cache = self.review_save_bug_fixture()
+        _, case, cache = self.review_save_fault_fixture()
         member = fixture_member("test_producer", name=f"i1716-{uuid4().hex[:8]}-4-review-owner")
         member = staff.publish_owner(member, member.current_session, "claude", "natedev", started_at=datetime.now(timezone.utc))
         key, _, snapshot = self.answered_review_submission(case, cache, recipient=member)
@@ -11840,7 +11784,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(calls, calls[:1] * 2)
 
     def test_reopened_review_card_uses_the_current_test_owner(self) -> None:
-        _, case, cache = self.review_save_bug_fixture()
+        _, case, cache = self.review_save_fault_fixture()
         _ = write_config_fixture(conf.path("machines"))
         _ = write_registry(conf.path("models"))
         prefix = f"i1716-{uuid4().hex[:8]}-4"
@@ -11920,7 +11864,9 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertNotEqual(before[1], after[1])
 
     def test_lost_held_response_reply_reports_the_delivery_failure_after_expiry(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
+        _, case, cache = self.review_save_fault_fixture()
+        lock = record_store.state_root() / ".review-save-faults" / "state.lock"
+        lock.parent.mkdir(exist_ok=True)
         key, owner, snapshot = self.answered_review_submission(case, cache)
         form = case.card_body(snapshot, key, 'read', 'Thank you for the answer.')
         _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
@@ -11942,10 +11888,10 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
 
         with patch.object(change_page, 'send_to_staff', side_effect=fail_delivery):
             try:
-                with investigation.recipient_locks(morty.id):
+                with file_lock.exclusive(lock):
                     self.assertTrue(self.server.send_holds.send_now(hold_id))
                     status, _, reply = self.held_http('GET', f'{send_hold.HOLD_PATH}/{hold_id}')
-                    self.assertEqual(investigation.records(morty.id), [])
+                    self.assertEqual(self.save_alerts, [])
             finally:
                 self.assertTrue(self.review_posts.wait_until_none_run())
         self.assertEqual(status, 200)
@@ -11953,16 +11899,17 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertEqual(reply['hold'], hold_id)
         self.assertIs(reply['words_saved'], True)
         self.assertEqual(reply['send_failure'], 'Delivery failed: The owner is offline.')
-        bug, = investigation.records(morty.id)
-        self.assertIn('Thank you for the answer.', bug.question)
-        self.assertIn('Delivery failed: The owner is offline.', bug.question)
+        self.assertNotIn('Thank you for the answer.', self.save_alerts[0])
+        self.assertIn('Delivery failed.', self.save_alerts[0])
         reopened = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
         with (patch.object(self.server, 'review_attempts', reopened),
               patch.object(self.server.send_holds, 'result', return_value=send_hold.HoldState.MISSING)):
-            self.assertEqual(self.review_save_report(form, attempt, 'The held reply was lost.'),
-                             (200, {'outcome': 'saved', 'words_saved': True, 'hold': hold_id,
-                                    'send_failure': reply['send_failure'], 'retry_delivery': True,
-                                    'bug': self.review_bug_link(bug)}))
+            status, report = self.review_save_report(form, attempt, 'The held reply was lost.')
+            self.assertEqual(status, 200)
+            self.assert_save_fault(report)
+            self.assertEqual({key: value for key, value in report.items() if key not in ('save_fault', 'alert_pending')},
+                             {'outcome': 'saved', 'words_saved': True, 'hold': hold_id,
+                              'send_failure': reply['send_failure'], 'retry_delivery': True})
             self.assertNotIn(key, cache.get().records)
             fields = review_page.review_fields(form)
             retry = urlencode({'row': key, 'token': fields['token'][0], 'failure_attempt': attempt})
@@ -11995,10 +11942,11 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                 send.assert_called_once_with(owner.id, change_page.SENDER, ANY, key=original_key)
                 self.assertIn('Thank you for the answer.', cast(str, send.call_args.args[2]))
             self.assertEqual(native_path.read_bytes(), closed_response)
-        self.assertEqual(investigation.records(morty.id), [bug])
 
-    def test_failed_got_it_retry_replies_while_the_bug_store_is_locked(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
+    def test_failed_got_it_retry_reports_its_failure(self) -> None:
+        _, case, cache = self.review_save_fault_fixture()
+        lock = record_store.state_root() / ".review-save-faults" / "state.lock"
+        lock.parent.mkdir(exist_ok=True)
         key, _, snapshot = self.answered_review_submission(case, cache)
         form = case.card_body(snapshot, key, 'read', 'Thank you for the answer.')
         attempt = secrets.token_hex(16)
@@ -12006,24 +11954,26 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         headers = {send_hold.HOLD_HEADER: '1', review_page.SAVE_ATTEMPT_HEADER: attempt}
         with patch.object(change_page, 'send_to_staff', side_effect=OSError('The owner is offline.')):
             self.assertEqual(self.post(review_page.PAGE_PATH, form, headers=headers)[0], 200)
-        original, = investigation.records(morty.id)
+        self.assertEqual(len(self.save_alerts), 1)
         fields = review_page.review_fields(form)
         retry = urlencode({'row': key, 'token': fields['token'][0], 'failure_attempt': attempt})
         origin = f'http://127.0.0.1:{self.port}'
         with (patch.object(change_page, 'send_to_staff', side_effect=OSError('The relay stopped.')),
               ThreadPoolExecutor(max_workers=1) as worker):
-            with investigation.recipient_locks(morty.id):
+            with file_lock.exclusive(lock):
                 reply = worker.submit(self.post, review_page.DELIVERY_RETRY_PATH, retry, origin=origin)
                 status, body = reply.result(timeout=2)
-                self.assertEqual(investigation.records(morty.id), [original])
             self.assertTrue(self.review_posts.wait_until_none_run())
         self.assertEqual(status, 200)
         result = cast(dict[str, object], json.loads(body))
         self.assertEqual(result['send_failure'], 'Delivery failed: The relay stopped.')
         self.assertNotIn('bug', result)
-        _, latest = investigation.records(morty.id)
-        self.assertEqual(self.review_save_report(form, attempt, 'The retry reply was lost.'), (200, {
-            **result, 'bug': self.review_bug_link(latest)}))
+        status, report = self.review_save_report(form, attempt, 'The retry reply was lost.')
+        self.assertEqual(status, 200)
+        self.assert_save_fault(report)
+        self.assertEqual(report, {**result, "save_fault": "Save failed at 7:30 AM; sent to save-holder",
+                                  "alert_pending": False})
+        self.assertEqual(len(self.save_alerts), 1)
 
     def test_restart_confirms_a_delivery_outside_response_feedback(self) -> None:
         for outcome in ('works', 'question'):
@@ -12048,7 +11998,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertTrue(refused)
 
     def check_saved_delivery_with_lost_completion(self, outcome: str, *, delivered: bool) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
+        _, case, cache = self.review_save_fault_fixture()
         key, snapshot = 'page-owner/C1', cache.get()
         if outcome == 'question':
             key, _, snapshot = self.answered_review_submission(case, cache)
@@ -12062,8 +12012,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             self.assertEqual(self.post(review_page.PAGE_PATH, form,
                                        headers={review_page.SAVE_ATTEMPT_HEADER: attempt})[0], 200)
             self.assertTrue(self.review_posts.wait_until_none_run())
-        bugs = investigation.records(morty.id)
-        self.assertEqual(len(bugs), 0 if delivered else 1)
+        self.assertEqual(len(self.save_alerts), 0 if delivered else 1)
         for _ in range(2):
             reopened = serve.ReviewSaveAttempts(folder)
             with patch.object(self.server, 'review_attempts', reopened):
@@ -12071,16 +12020,16 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             self.assertEqual(status, 200)
             self.assertEqual((report['outcome'], report['words_saved'], 'retry_delivery' in report), ('saved', True, False))
             self.assertEqual(report.get('send_failure'), None if delivered else 'Delivery failed: The owner is offline.')
-        self.assertEqual(investigation.records(morty.id), bugs)
+        self.assertEqual(len(self.save_alerts), 0 if delivered else 1)
 
     def test_response_delivery_survives_post_save_receipt_write_failures(self) -> None:
         self.check_response_delivery_with_lost_receipt(preparation_fails=True)
 
-    def test_response_recovery_confirms_delivery_before_filing_a_bug(self) -> None:
+    def test_response_recovery_confirms_delivery_before_sending_an_alert(self) -> None:
         self.check_response_delivery_with_lost_receipt(preparation_fails=False)
 
     def check_response_delivery_with_lost_receipt(self, *, preparation_fails: bool) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
+        _, case, cache = self.review_save_fault_fixture()
         key, owner, snapshot = self.answered_review_submission(case, cache)
         form = case.card_body(snapshot, key, 'read', 'Thank you for the answer.')
         attempt = secrets.token_hex(16)
@@ -12123,10 +12072,10 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             with patch.object(self.server, 'review_attempts', reopened):
                 self.assertEqual(self.review_save_report(form, attempt, 'The save reply was lost.'),
                                  (200, {'outcome': 'saved', 'words_saved': True}))
-        self.assertEqual(investigation.records(morty.id), [])
+        self.assertEqual(self.save_alerts, [])
 
     def test_review_restart_can_retry_when_the_delivery_result_write_fails(self) -> None:
-        morty, case, cache = self.review_save_bug_fixture()
+        _, case, cache = self.review_save_fault_fixture()
         key, _, snapshot = self.answered_review_submission(case, cache)
         form = case.card_body(snapshot, key, 'read', 'Thank you for the answer.')
         _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
@@ -12163,7 +12112,6 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertIs(hold_payload['review_save_record'], True)
         self.assertTrue({'words_saved', 'send_failure', 'retry_delivery', 'hold'}.isdisjoint(hold_payload))
         self.assertNotIn(key, cache.get().records)
-        bug, = investigation.records(morty.id)
         with (patch.object(self.server, 'review_attempts', serve.ReviewSaveAttempts(folder)),
               patch.object(self.server.send_holds, 'result', wraps=self.server.send_holds.result) as hold_result,
               patch.object(change_page, 'send_to_staff', return_value='sent') as send):
@@ -12171,7 +12119,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             self.assertEqual(status, 200)
             self.assertIs(report.get('retry_delivery'), True)
             self.assertIs(report['words_saved'], True)
-            self.assertEqual((report['send_failure'], report['bug']), (reply['send_failure'], self.review_bug_link(bug)))
+            self.assertEqual(report['send_failure'], reply['send_failure'])
+            self.assert_save_fault(report)
             fields = review_page.review_fields(form)
             retry = urlencode({'row': key, 'token': fields['token'][0], 'failure_attempt': attempt})
             status, result = self.post(review_page.DELIVERY_RETRY_PATH, retry, origin=f'http://127.0.0.1:{self.port}')
@@ -12179,10 +12128,9 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                              (200, {'outcome': 'saved', 'words_saved': True, 'hold': hold_id}))
             hold_result.assert_not_called()
             send.assert_called_once()
-        self.assertEqual(investigation.records(morty.id), [bug])
 
     def failed_delivery_on_one_hold(self) -> FailedHoldDelivery:
-        morty, case, cache = self.review_save_bug_fixture()
+        morty, case, cache = self.review_save_fault_fixture()
         key, owner, snapshot = self.answered_review_submission(case, cache)
         words = 'Thank you for the answer.\nKeep this line.'
         form = case.card_body(snapshot, key, 'read', words)
@@ -12205,7 +12153,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
 
     def test_good_retry_with_a_lost_completion_clears_the_failure_of_both_hold_attempts(self) -> None:
         failed = self.failed_delivery_on_one_hold()
-        bugs = investigation.records(failed.morty.id)
+        alerts = tuple(self.save_alerts)
         with self.lost_completed_receipts(), patch.object(change_page, 'send_to_staff', return_value='sent'):
             self.assertEqual(self.post(review_page.DELIVERY_RETRY_PATH, failed.retry,
                                        origin=f'http://127.0.0.1:{self.port}')[0], 200)
@@ -12214,12 +12162,12 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             for attempt in failed.attempts:
                 self.assertEqual(self.review_save_report(failed.form, attempt, 'The held reply was lost.'),
                                  (200, {'outcome': 'saved', 'words_saved': True, 'hold': failed.hold_id}))
-        self.assertEqual(investigation.records(failed.morty.id), bugs)
+        self.assertEqual(tuple(self.save_alerts), alerts)
 
-    def test_review_failed_retries_file_for_each_cause_and_update_both_hold_attempts(self) -> None:
-        morty, owner, form, words, attempts, hold_id, original_key, retry = self.failed_delivery_on_one_hold()
-        first, = investigation.records(morty.id)
-        self.assertIn('The owner is offline.', first.question)
+    def test_review_failed_retries_share_an_alert_and_update_both_hold_attempts(self) -> None:
+        _, owner, form, _, attempts, hold_id, original_key, retry = self.failed_delivery_on_one_hold()
+        first, = self.save_alerts
+        self.assertIn('Delivery failed.', first)
         origin = f'http://127.0.0.1:{self.port}'
         with patch.object(change_page, 'send_to_staff', side_effect=OSError('The relay stopped.')) as send:
             for _ in range(2):
@@ -12229,22 +12177,17 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                 self.assertEqual(failure['send_failure'], 'Delivery failed: The relay stopped.')
                 self.assertNotIn('bug', failure)
                 self.assertTrue(self.review_posts.wait_until_none_run())
-                _, latest = investigation.records(morty.id)
                 _, report = self.review_save_report(form, attempts[1], 'The retry reply was lost.')
-                self.assertEqual(report['bug'], self.review_bug_link(latest))
+                self.assert_save_fault(report)
             self.assertTrue(all(call.kwargs['key'] == original_key for call in send.call_args_list
                                 if call.args[0] == owner.id))
-        _, latest = investigation.records(morty.id)
-        self.assertNotEqual(latest.id, first.id)
-        self.assertTrue(latest.question.endswith(words))
-        repeats = [event for event in latest.log if event.words.startswith('Save ')]
-        self.assertEqual(len(repeats), 1)
+        self.assertEqual(self.save_alerts, [first])
         reopened = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
         with patch.object(self.server, 'review_attempts', reopened):
             for attempt in attempts:
                 _, report = self.review_save_report(form, attempt, 'The held reply was lost.')
-                self.assertEqual((report['send_failure'], report['bug']),
-                                 ('Delivery failed: The relay stopped.', self.review_bug_link(latest)))
+                self.assertEqual(report['send_failure'], 'Delivery failed: The relay stopped.')
+                self.assert_save_fault(report)
         with patch.object(change_page, 'send_to_staff', return_value='sent') as send:
             self.assertEqual(self.post(review_page.DELIVERY_RETRY_PATH, retry, origin=origin)[0], 200)
             send.assert_called_once_with(owner.id, change_page.SENDER, ANY, key=original_key)
@@ -12437,6 +12380,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         return case, key, list_page.ListRecord(keeper.id, item)
 
     def test_studio_card_reads_a_refusal_filed_after_the_snapshot(self) -> None:
+        _ = self.enterContext(legacy_question_store())
         case = self.review_fixture()
         with patch.object(answer_sources, "file_saved_question"):
             question = case.file_refusal(case.fixture.unit)
@@ -13550,14 +13494,14 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             self.assertIn(b"Use the wide layout.", card.body)
             self.assertNotIn(b"<dialog data-list-review-dialog ", card.body)
 
-    def test_studio_mark_read_restart_files_a_bug_when_the_hold_has_no_list_receipt(self) -> None:
+    def test_studio_mark_read_restart_alerts_when_the_hold_has_no_list_receipt(self) -> None:
         self.check_studio_mark_read_restart(list_saved=False)
 
     def test_studio_mark_read_restart_recovers_an_existing_list_receipt(self) -> None:
         self.check_studio_mark_read_restart(list_saved=True)
 
     def check_studio_mark_read_restart(self, *, list_saved: bool) -> None:
-        morty, _, _ = self.review_save_bug_fixture()
+        morty, _, _ = self.review_save_fault_fixture()
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
         _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
         key = "submission/question/interrupted"
@@ -13622,9 +13566,10 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             self.assertIs(list_records.load(keeper, item.id).state, list_records.ItemState.CLOSED)
             return
         self.assertEqual((first[0], first[2]["outcome"]), (200, "missing"))
-        bug, = investigation.records(morty.id)
-        self.assertEqual(first[2]["bug"], self.review_bug_link(bug))
-        self.assertTrue(bug.question.endswith(words))
+        self.assert_save_fault(first[2])
+        alert, = self.save_alerts
+        self.assertIn('Page: Studio.', alert)
+        self.assertNotIn(words, alert)
         self.assertEqual(list_records.load(keeper, item.id), item)
 
     def test_studio_question_returns_as_answered_and_mark_read_sends_words_once(self) -> None:
@@ -13903,6 +13848,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         return list_records.load(keeper, f"L{row.number}")
 
     def test_studio_marks_a_second_linked_question_read_without_closing_the_item(self) -> None:
+        _ = self.enterContext(legacy_question_store())
         case = self.review_fixture()
         keeper = self.configure_list_keeper()
         item = self.working_studio_question(keeper.id, keeper.id)
@@ -14003,7 +13949,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.addCleanup(cache.close)
         with (patch.object(self.server, "review_cache", cache),
               patch.object(self.server, "delivery_status", case.status), capture_sender("send_to_staff")):
-            created = self.new_item_http(self.new_item_body(request), finished=True)
+            with legacy_question_store():
+                created = self.new_item_http(self.new_item_body(request), finished=True)
             self.assertEqual(created.status, 200, created.body)
         sent = cast(dict[str, str], json.loads(created.body))
         key = sent["key"]
@@ -14101,7 +14048,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.addCleanup(cache.close)
         with (patch.object(self.server, "review_cache", cache),
               patch.object(self.server, "delivery_status", case.status), capture_sender("send_to_staff")):
-            created = self.new_item_http(self.new_item_body(request), finished=True)
+            with legacy_question_store():
+                created = self.new_item_http(self.new_item_body(request), finished=True)
             self.assertEqual(created.status, 200, created.body)
         sent = cast(dict[str, str], json.loads(created.body))
         key = sent["key"]
@@ -14623,6 +14571,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
 
     def test_review_skips_one_change_when_its_delivery_record_is_unreadable(self) -> None:
         case = self.review_fixture(changes=2)
+        _ = write_config_fixture(conf.path('accounts'))
         key = 'page-owner/C1'
         _ = review_page.submit(case.root, case.body(key, 'question', 'What did you see?'), case.status)
         before = review_page.build_snapshot(case.root)
@@ -14636,6 +14585,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             return read_text(source, *args, **kwargs)
 
         with (patch.object(Path, 'read_text', read),
+              patch.object(review_save_bug, '_send', return_value="sent to morty") as alert,
               self.assertLogs(review_items.__name__, level='WARNING') as log):
             snapshot = review_page.build_snapshot(case.root)
             repeated = review_page.build_snapshot(case.root)
@@ -14644,17 +14594,16 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertIn(html.escape(str(path)).encode() + b' (C1).', legacy_page)
         self.assertIn(b'data-retry-review-read>Retry', legacy_page)
         morty = the_list.producer_id(staff.snapshot(), 'morty')
-        bug, = investigation.records(morty)
-        self.assertEqual(bug.kind, investigation.InvestigationKind.BUG)
-        self.assertIn('The fixture delivery record is unreadable.', bug.question)
-        report, = the_list.records(morty)
-        bug_key = review_items.investigation_record_key(bug)
-        self.assertEqual(report.reviews, (bug_key,))
+        alert.assert_called_once()
+        self.assertIn(review_save_bug.LOAD_TITLE, cast(str, alert.call_args.args[0]))
+        self.assertNotIn('The fixture delivery record is unreadable.', cast(str, alert.call_args.args[0]))
+        self.assertEqual(investigation.records(morty), [])
+        self.assertEqual(the_list.records(morty), [])
         self.assertEqual(log.output, [
             f'WARNING:{review_items.__name__}:Review source: Could not load {path} (C1): '
             + 'The fixture delivery record is unreadable.',
         ])
-        self.assertEqual(snapshot.records.keys() - {bug_key}, before.records.keys() - {key})
+        self.assertEqual(snapshot.records.keys(), before.records.keys() - {key})
         self.assertEqual(repeated.records.keys(), snapshot.records.keys())
         self.assertTrue(any('C1' in notice for notice in snapshot.notices), snapshot.notices)
 
@@ -18293,6 +18242,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertIn(key, {item.key for item in cache.read(case.root, members)})
 
     def test_studio_refreshes_links_after_the_default_question_folder_symlink_changes(self) -> None:
+        _ = self.enterContext(legacy_question_store())
         from scripts.review_links.test_review_submissions import request
 
         case = self.review_fixture()

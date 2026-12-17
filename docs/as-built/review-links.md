@@ -950,7 +950,7 @@ The native Question identifies the pending Ask if a stop advances the delivery s
 The Review card shows on-time replies above their Asks in newest-first order.
 The card places a late reply below its Ask.
 Review uses the Ask ID to place a reply, including when two Asks have the same words.
-Review saves a reply from an earlier delivery slot even when it cannot identify the Ask in the log.
+The List writer uses the Ask ID for a reply. A read mark does not change that ID.
 For older replies, Review uses the saved exchange and any saved reply position.
 Review can match words to one unused Ask without an ID.
 An older reply with an ID and no position goes after the other replies to its Ask.
@@ -1113,14 +1113,22 @@ Older Changes and Questions pages clear save notices when the item leaves the pe
 The reply command reads the selected Review record directly.
 An answer to a valid Change row skips a malformed row in the same list and keeps that row.
 Review skips unreadable records and offers **Retry**.
-Each source failure logs once and uses the existing Review save path to file a Bug for morty.
-Every reader names a record by its file and row, so one failure files one Bug.
-The Bug title is "Review could not load a file", not "Review save failed".
-A Git history fault names its repository, so the documents in that repository file one Bug (List 1133).
-Each document still shows its own notice.
-The history read skips a ref to a missing object, as after a Git cleanup, and reads the other refs.
-If the Bug filer cannot read a file in its own store, it logs that error once and still files the Bug.
-That case can file a duplicate Bug.
+Review logs each source failure and shows a notice for its file and row.
+A known source failure uses alert 79 and the title “Review could not load a file.”
+The alert names the source, the read stage and the error class.
+It omits raw errors and Git output.
+Review tracks each failed read by source and stage. A summary read cannot clear a card body failure.
+A successful read clears the failure for that stage.
+A full snapshot clears a failure it once reported when it no longer reads that source, even if another reader also reported it.
+An unreadable folder keeps the failures of its files open.
+If Review still reads a missing file, the failure stays open and the alert repeats at the usual interval.
+The recovery thread clears missing files only for failures outside the full snapshot.
+Review keeps active card details until the card leaves the snapshot or the details load.
+Completed cards and Studio have separate details stages. A full snapshot cannot clear those failures.
+A source stays on the record regardless of its age.
+When no failed sources remain, Review uses the same recovery rule as a successful save.
+A List scan can clear an empty folder after it reads the folder.
+The history read skips a ref to a missing object and reads the other refs.
 Mockups and Branches show readable records and name the unavailable source beside **Retry**.
 The Units report keeps readable units and names unavailable plan or run sources.
 **Ask showrunner to check** files a Validation on the List.
@@ -3333,7 +3341,7 @@ When the receipt verifies a List item, its link opens the item in Studio and kee
 New filings save the Studio card URL as evidence.
 The URL opens the card inside the console.
 Details uses the same URL form for saved Review links in Notes and other fields.
-A failed Studio card save records the Studio page and card in the Bug.
+A failed Studio card save names the Studio page and card in the save alert.
 The shared attachment handler serves saved images at `/console/attachment` and accepts the original attachment URLs.
 
 Each row shows the item type as one icon before the title (item 941).
@@ -3541,7 +3549,9 @@ A failed save shows its reason in the queue head and reads the queue again.
 #### Question and answer inventory
 
 Review and Studio use the List conversation when they can verify the link to the List item.
-The source Question keeps its registration and original reply address.
+Staff and Studio store each new question and its registration on the List item.
+Review resolves an owner and Q number to the List item through the owner index.
+Older questions keep their original reply address until phase 4 of List 2973.
 A new Ask sends a reply command that names the List item and its question ID.
 The List item holds the new words and the send intent before the server starts delivery.
 To check older records in a private copy, run
@@ -3600,8 +3610,14 @@ A Question report filed by `move-review-waits` keeps its ordinary List workflow.
 
 - `_native_question_exchanges` calls the resolver during both staff and submitted question planning.
 - `_reload_review` uses that path again during apply and live Review filing.
-- `file_saved_question` and `file_list_submission_question` use that path for live saves and recovery.
-- `file_list_submission_question` also calls the resolver before it reserves a number for a New item.
+- New questions use the List writer. A private Q record holds the conversation when the List has no keeper.
+- When the keeper returns, recovery reserves one List number and moves the conversation with its replies.
+- A retry keeps public messages and adds missing private messages before it updates the Q number link.
+- Recovery reports each invalid registration or conflicting message and continues with the next question.
+- A registration without an `asked_by` field stops recovery of the remaining questions.
+- If the private question was withdrawn before publication ends, recovery keeps the open public copy.
+- If a refusal cannot get a Q number, filing fails and the refusal stays pending.
+- Legacy Question notes use the resolver in `file_saved_question` and `file_list_submission_question` until List 2973 phase 5.
 - `move-review-waits` calls the resolver under the question and exchange locks before it files a Question report.
 - `_keyless_question_origin` and the final migration pass call it through `_resolved_question_origin`.
 
@@ -3724,7 +3740,7 @@ It closes Nate's own question with “Read by nate” or returns a question to N
 When the action closes the question, its tooltip says “Mark read closes this question.”
 Studio refuses **Mark read** with words if the owner changed after the form opened.
 If the reply does not confirm the save, Studio uses the same **Not saved** path as Review.
-The path checks the save receipt and files a Bug for morty if the save did not reach the server.
+Studio checks the save receipt. It reports a save fault when the server confirms that the save failed.
 After a restart interrupts a held Mark read, Studio checks the List receipt.
 A missing receipt confirms that the interrupted Mark read did not save.
 A saved receipt clears the unknown outcome message.
@@ -4852,20 +4868,38 @@ The notice uses the current draft. A confirmed retry clears the refusal for that
 The **Not saved** button opens the list of unsent words. Each entry offers the original card action.
 A change to the card state, action, or recipient stops the retry.
 The entry shows **Open the card** and asks the user to choose again.
-When Review cannot save an action, it files a Bug for morty with the page, card, refusal, and submitted words.
-If delivery fails, Review sends the reply and then files a Bug for morty.
-The save report supplies a link to the Bug's List item after the first failure or a failed retry.
-The entry shows “Not saved. Bug 556 is filed.” when the report supplies a Bug.
-Without a Bug, the entry shows “Not saved.”
-The Bug number opens the List item in an overlay above Review.
-Closing the overlay returns focus to the Bug link and keeps the draft.
-The List item links to the native Bug and has its own number.
-Failures on the same page with the same cause reuse a Bug when the native Bug and its List item are open.
-Each repeat adds one line to the Bug log.
-Closing or removing the List item makes the next failure file a new Bug with a new List number.
-A repeat report for the same save attempt omits the link when its List item is closed.
-The card and its inline draft can show the refusal before Bug filing.
-If Bug filing fails, the entry stays visible and the browser retries the report.
+Review and Studio send the “Save failed” alert to the current `save-faults` duty holder.
+The server tries the first alert immediately.
+It includes the page, time, a safe card ID when available, and a fixed reason.
+The alert asks the holder to look for an open List item before making one.
+The server creates and closes no List item. The alert omits the draft words.
+A secret scan alert gives the file, line, and rule ID. It omits the secret.
+The save report shows “Save failed at <time>; sent to <holder>” in the user's time zone.
+The report names the holder who received the alert. A duty change does not change the name on that report.
+With no holder, the server logs the duty command and asks the console owner to assign the duty.
+The page reports the missing holder.
+Review saves, Studio saves, and source loads each have one key. File names, times, and IDs do not change the key.
+The server saves each pending alert before it sends the message outside the state lock.
+The Alert recovery thread retries pending alerts after a restart and without another failure report.
+After each unsuccessful send, the server waits `unrouted_alert_retry_seconds` from `review_links.conf` before it retries.
+The server keeps the time of the last unsuccessful send across restarts.
+When alert 79 is off, the server discards the alert. It sends no copy when the switch returns to on.
+The first delivered alert starts the interval in `accounts.conf` under `fault_bug.repeat_minutes` (normally 24 hours).
+A failed attempt does not start the interval.
+Each key normally allows three messages in that interval.
+
+1. The first message reports the failure.
+2. The next successful save and delivery on that page, or recovery of all sources, sends one “works again” message.
+3. If the fault returns, the server sends “fails again” and “Do not make a second List item.”
+
+If the save succeeds before the server sends “fails again”, the server cancels that message.
+If the save succeeds during delivery of “fails again”, the server confirms recovery with one more “works again” message.
+The server then sends no further messages for that key until the interval ends.
+The page keeps the name of the recipient who received the alert.
+After the interval, another failure starts a new interval on delivery.
+For a continuing fault, the alert counts further failures since the previous alert.
+If delivery fails after a save, Review sends the failure alert after it replies to the browser.
+The draft stays visible. The browser retries pending reports while the server records the alert.
 Each pending report has its own timer. The retry delay starts at two seconds and doubles to a limit of 16 seconds.
 An HTTP error or a network error keeps the report pending.
 A lost reply or an expired held result shows that the save outcome is unknown.
@@ -4874,7 +4908,7 @@ The server refuses the action if it cannot persist the pending attempt before th
 Before it admits a hold, the server records the hold ID in the pending attempt.
 Browser attempts for the same hold refer to the same record.
 If a Review hold fails before replay sends any bytes, the server records a refusal.
-The save report uses that refusal to file a Bug.
+The save report uses that refusal in the alert.
 If the hold folder rejects the release write, the server records the result in the adjacent refusal folder.
 Recovery uses this result to block replay even if the pending file remains.
 If transmission fails after it starts, Review reports an unknown outcome until the save has a confirmed result.
@@ -4882,16 +4916,16 @@ On restart, the replay guard marks an unresolved hold as interrupted.
 Review shows the interrupted outcome as unknown.
 The guard prevents another replay.
 A page refresh or reconnect can check a pending report before its timer expires.
-A report ends when the server confirms the save, refusal, missing record, or Undo and no Bug filing remains pending.
+A report ends when the server confirms the outcome and there is no pending alert.
 A confirmed hold refusal retires the hold ID. The next send uses a new ID, even when the words match.
 The server records whether it saved the words and records the delivery ID before it sends the message.
 For Response feedback, it records the delivery ID and retry target before it saves the feedback.
 The server continues delivery if the attempt record write fails after the native save.
 The server updates the record with the delivery result. The Undo result uses that record to report the outcome.
-An attempt in progress stays pending. A refused attempt uses the Bug for its refusal.
+An attempt in progress stays pending. A refused attempt shows the refusal and the alert status.
 An interrupted write stays pending if the server cannot confirm the save.
 If the delivery result write fails for Response feedback, recovery checks the native delivery status.
-A confirmed delivery updates the attempt record, clears the entry, and files no Bug.
+A confirmed delivery updates the attempt record and clears the entry.
 A failed delivery can still retry with its original delivery ID.
 If the server has no record of the attempt, Review reports the connection error.
 The server does not accept a late request for an attempt it reported missing. A retry sends a new attempt.
@@ -4901,8 +4935,8 @@ A recovered delivery failure keeps the draft and its retry action.
 The retry uses the original delivery ID. It clears the draft after delivery succeeds.
 Newer edits stay in the draft.
 The List keeps pending attempts when a linked card closes. A List refresh can check them with the card closed.
-Review reports refusals from the Undo checks with the submitted words.
-Confirmed Undo keeps the draft and files no Bug.
+Review reports refusals from the Undo checks and keeps the submitted words in the draft.
+Confirmed Undo keeps the draft.
 The New item dialog and the linked Review card reopen with the draft.
 You can open a new draft or another linked card while a send waits.
 The List keeps a separate recovery slot for each unresolved draft in the browser tab.

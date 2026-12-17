@@ -4633,6 +4633,20 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                      the_list.SavedHandoffMatch.KNOWN)])
         self.assertEqual(printed.getvalue(), f"List item {MORTY.id}/{held.id}: damaged row\n")
 
+    def test_review_handoff_scan_reports_an_empty_folder_and_a_read_row(self) -> None:
+        row = self.add("Read this List row")
+        empty = the_list.folder(staff.StaffId("fixture-empty"))
+        empty.mkdir(parents=True)
+        the_list.handoff_index_path().unlink(missing_ok=True)
+        found: list[Path] = []
+        failed = Mock()
+        _ = the_list.review_handoff_list_records(
+            {"runner/C11"}, set(), ZoneInfo("UTC"), sources=[], on_read_error=failed,
+            on_read_success=found.append, index=the_list.ReviewHandoffIndex())
+        failed.assert_not_called()
+        self.assertIn(empty, found)
+        self.assertIn(the_list.folder(MORTY.id) / f"{row.id}.md", found)
+
     def test_unreadable_handoff_row_matches_the_index_that_selected_it(self) -> None:
         item = self.add("Report item")
         key = "runner/C11"

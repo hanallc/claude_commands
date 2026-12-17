@@ -344,6 +344,12 @@ if sys.argv[1] == 'finish':
     with Path({str(attempts)!r}).open('a') as attempts:
         attempts.write('finish' + chr(10))
     detached_runs.main(['finish', sys.argv[2], '--obsolete'])
+def deliver(path, record):
+    with Path({str(root / 'delivered')!r}).open('a') as out:
+        out.write(str(record['exit_code']) + chr(10))
+    detached_runs._save_delivery(path, 'delivered to fixture', if_current='')
+    return 0
+detached_runs._attempt_finished_delivery = deliver
 raise SystemExit(detached_runs.main(sys.argv[1:]))
 """
             entry = private_waiter(root / "tools/scripts", source).with_name("detached_runs.py")
@@ -355,12 +361,12 @@ raise SystemExit(detached_runs.main(sys.argv[1:]))
             with (patch.dict(os.environ, {**private_run_roots(root), "CONF_DIR": str(config)}),
                   patch.object(detached_runs, "__file__", str(entry)), fixture_launchers()):
                 path = self.queue_exit(root, queue, entry, "bad-usage")
-                before = path.read_bytes()
                 self.assertEqual(detached_runs.main(["finish-pending"]), 0)
                 self.wait_for_folder_cleanup([path], queue)
                 self.assertEqual(detached_runs.main(["finish-pending"]), 0)
-                self.assertEqual(path.read_bytes(), before)
-                self.assertEqual(path.with_suffix(".exit").read_text(), "23\n")
+                self.assertEqual(detached_run_record.read_detached_record(path)["status"], "finished")
+                self.assertFalse(path.with_suffix(".exit").exists())
+                self.assertEqual((root / "delivered").read_text().splitlines(), ["23"])
                 self.assertEqual(attempts.read_text().splitlines(), ["finish"])
                 self.assertIn("unrecognized arguments: --obsolete", path.with_suffix(".log").read_text())
 
@@ -494,7 +500,10 @@ with (runs / '.finish.lock').open('a') as lock:
     def test_fresh_exit_notifies_within_one_minute_while_another_folder_is_blocked(self) -> None:
         self.check_blocked_delivery(other_folder=True)
 
-    def check_blocked_delivery(self, *, other_folder: bool) -> None:
+    def test_another_worker_receives_a_result_while_the_first_worker_is_blocked(self) -> None:
+        self.check_blocked_delivery(other_folder=False, other_worker=True)
+
+    def check_blocked_delivery(self, *, other_folder: bool, other_worker: bool = False) -> None:
         with tempfile.TemporaryDirectory(prefix="finisher-", dir="/tmp") as directory:
             root = Path(directory)
             queue = root / "state" / detached_runs.FINISH_QUEUE_NAME
@@ -524,13 +533,14 @@ if path.stem == 'first':
                     connection.settimeout(20)
                     self.assertEqual(connection.recv(1), b"x")
                     started = time.monotonic()
-                    second = self.queue_exit(root / ("two" if other_folder else "one"), queue, entry, "second")
+                    second = self.queue_exit(root / ("two" if other_folder else "one"), queue, entry, "second",
+                                             owner="other" if other_worker else "")
                     _ = detached_runs._wake_finisher(record=second)  # pyright: ignore[reportPrivateUsage]
                     self.wait_for_finishes([second], lambda: not second.with_suffix(".exit").exists())
                     saved = detached_run_record.read_detached_record(second)
                     self.assertEqual((saved["status"], saved.get("exit_code")), ("finished", 23))
                     self.assertFalse(second.with_suffix(".command-active").exists())
-                    if other_folder:
+                    if other_folder or other_worker:
                         self.wait_for_finishes([second], lambda: bool(
                             detached_run_record.read_detached_record(second).get("delivery")))
                         self.assertLess(time.monotonic() - started, 60)
@@ -541,7 +551,7 @@ if path.stem == 'first':
                     connection.sendall(b"x")
             self.wait_for_folder_cleanup([first, second], queue)
             notices = (root / "delivered").read_text().splitlines()
-            self.assertEqual(notices, ["second", "first"] if other_folder else ["first", "second"])
+            self.assertEqual(notices, ["second", "first"] if other_folder or other_worker else ["first", "second"])
             self.assertCountEqual((root / "finished").read_text().splitlines(), ["first", "second"])
 
     @unittest.skipUnless(Path("/proc/self/status").is_file(), "RSS measurement requires Linux.")
@@ -618,7 +628,163 @@ raise SystemExit(detached_runs.main(sys.argv[1:]))
             self.assertFalse((queue / "5bed.delivery-job").is_symlink())
             self.assertEqual(json.loads(path.read_text()), record)
 
-    def test_a_deferred_delivery_retries_in_its_own_process(self) -> None:
+    def test_a_gate_ignores_inherited_state_and_links_outside_its_private_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            caller = root / "caller"
+            gate = root / "gate"
+            entry = self.delivery_fixture(gate, "pass")
+            queue = caller / "state" / detached_runs.FINISH_QUEUE_NAME
+            queue.mkdir(parents=True)
+            path = self.queue_exit(caller, queue, entry, "outside")
+            private = gate / "state" / detached_runs.FINISH_QUEUE_NAME
+            private.mkdir(parents=True)
+            (private / path.name).symlink_to(path)
+            with (patch.dict(os.environ, {**private_run_roots(caller), "DEVTOOLS_TEST_RUN_FOLDER": str(gate)}),
+                  patch.object(detached_runs, "__file__", str(entry)), patch.object(subprocess, "Popen") as launch):
+                self.assertEqual(detached_runs.main(["finish-pending"]), 0)
+                self.assertEqual(detached_runs.main(["finish", str(path), "--save-only"]), 2)
+                launch.assert_not_called()
+            self.assertEqual(path.with_suffix(".exit").read_text(), "23\n")
+            self.assertEqual((queue / path.name).readlink(), path)
+
+    def test_direct_cleanup_cannot_reap_or_prune_outside_the_private_root(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            caller = root / "caller"
+            gate = root / "gate"
+            entry = self.delivery_fixture(gate, "pass")
+            queue = caller / "state" / detached_runs.FINISH_QUEUE_NAME
+            queue.mkdir(parents=True)
+            path = self.queue_exit(caller, queue, entry, "outside")
+            before = path.read_bytes()
+            environment = private_run_roots(gate)
+            with (isolated_staff_file(gate / "staff.json", environment), patch.dict(os.environ, environment),
+                  patch.object(subprocess, "Popen") as launch):
+                detached_runs.reap_orphan(path)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(path.with_suffix(".exit").read_text(), "23\n")
+                record = detached_run_record.read_detached_record(path)
+                record.update(status="finished", exit_code=23, delivery="sent: fixture")
+                write_text_atomic(path, json.dumps(record))
+                self.assertEqual(detached_runs.prune_finished(path.parent), [])
+                self.assertEqual(detached_run_record.read_detached_record(path), record)
+                self.assertFalse((path.parent / ".start.lock").exists())
+                launch.assert_not_called()
+
+    def test_a_worker_receives_the_waiting_result_before_its_next_result(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="finisher-", dir="/tmp") as directory:
+            root = Path(directory)
+            queue = root / "state" / detached_runs.FINISH_QUEUE_NAME
+            queue.mkdir(parents=True)
+            entry = self.delivery_fixture(root, f"""
+with Path({str(root / "order")!r}).open("a") as out:
+    out.write(path.stem + chr(10))
+if path.stem == "first" and not record.get("delivery"):
+    detached_runs._save_delivery(path, detached_runs.WORKER_READINESS_PENDING, if_current="")
+    return detached_runs.FINISH_RETRY
+""")
+            config = root / "conf"
+            config.mkdir()
+            _ = copy_config_file_fixture(CONFIG, config / CONFIG.name)
+            with (patch.dict(os.environ, private_run_roots(root)), patch.object(detached_runs, "__file__", str(entry)),
+                  fixture_launchers()):
+                owner = staff.StaffId("fixture")
+                paths = [self.queue_exit(root, queue, entry, name, owner=owner) for name in ("first", "second")]
+                _ = subprocess.run([sys.executable, str(entry), "drain-results"], check=True, timeout=30)
+                self.assertEqual((root / "order").read_text().splitlines(), ["first"])
+                self.assertFalse((root / "delivered").exists())
+                self.assertEqual(detached_run_record.read_detached_record(paths[0]).get("delivery"),
+                                 detached_runs.WORKER_READINESS_PENDING)
+                detached_runs.resume_pending_worker_results(root, owner)
+                self.wait_for_folder_cleanup(paths, queue)
+                self.assertEqual((root / "order").read_text().splitlines(), ["first", "first", "second"])
+                self.assertEqual((root / "delivered").read_text().splitlines(), ["first", "second"])
+
+    def test_a_finish_configuration_error_stops_other_workers_in_the_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            queue = root / "state" / detached_runs.FINISH_QUEUE_NAME
+            queue.mkdir(parents=True)
+            entry = self.delivery_fixture(root, "pass")
+            first = self.queue_exit(root, queue, entry, "first", owner="one")
+            second = self.queue_exit(root, queue, entry, "second", owner="two")
+            runs = first.parent
+            with (patch.dict(os.environ, {**private_run_roots(root), "CONF_DIR": str(CONFIG.parent)}),
+                  (runs / detached_runs.FOLDER_FINISH_LOCK).open("a") as lock,
+                  patch.object(detached_runs, "_finish_queued", return_value=os.EX_CONFIG) as finish,
+                  patch.object(detached_runs, "_wake_finisher") as launch):
+                self.assertEqual(detached_runs.main(["finish-folder", str(runs), str(lock.fileno())]), os.EX_CONFIG)
+                finish.assert_called_once_with(first)
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                finish.reset_mock()
+                self.assertEqual(detached_runs.main(["drain-results"]), 0)
+                finish.assert_called_once_with(first)
+                launch.assert_not_called()
+                self.assertEqual(second.with_suffix(".exit").read_text(), "23\n")
+
+    def test_a_folder_wake_reads_only_the_changed_delivery_job(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            queue = root / "state" / detached_runs.FINISH_QUEUE_NAME
+            queue.mkdir(parents=True)
+            entry = self.delivery_fixture(root, "pass")
+            paths = [self.queue_exit(root, queue, entry, name) for name in ("first", "second")]
+            runs = paths[0].parent
+            for path in paths:
+                record = detached_run_record.read_detached_record(path)
+                record.update(status="finished", exit_code=23)
+                write_text_atomic(path, json.dumps(record))
+                path.with_suffix(".exit").unlink()
+                _ = (queue / path.name).rename(queue / path.with_suffix(".delivery-job").name)
+
+            def launch(path: Path) -> SimpleNamespace:
+                (queue / path.with_suffix(".delivery-job").name).unlink()
+                return SimpleNamespace(poll=lambda: 0)
+
+            with (patch.dict(os.environ, {**private_run_roots(root), "CONF_DIR": str(CONFIG.parent)}),
+                  (runs / detached_runs.FOLDER_FINISH_LOCK).open("a") as lock,
+                  patch.object(detached_runs, "_wait_for_results"),
+                  patch.object(detached_runs, "_launch_finished_delivery", side_effect=launch) as deliver,
+                  patch.object(detached_runs, "_read_record_if_present",
+                               wraps=detached_run_record.read_detached_record) as read):
+                self.assertEqual(detached_runs.main(["finish-folder", str(runs), str(lock.fileno())]), 0)
+            self.assertEqual([item.args[0] for item in deliver.call_args_list], paths)
+            self.assertEqual([item.args[0] for item in read.call_args_list], paths)
+
+    def test_a_configuration_error_stops_new_deliveries_for_every_worker_in_the_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            queue = root / "state" / detached_runs.FINISH_QUEUE_NAME
+            queue.mkdir(parents=True)
+            entry = self.delivery_fixture(root, "pass")
+            runs = root / detached_runs.DETACHED_RUNS_DIR
+            runs.mkdir()
+
+            def ready(name: str, owner: str) -> Path:
+                path = self.queue_exit(root, queue, entry, name, owner=owner)
+                record = detached_run_record.read_detached_record(path)
+                record.update(status="finished", exit_code=23)
+                write_text_atomic(path, json.dumps(record))
+                path.with_suffix(".exit").unlink()
+                _ = (queue / path.name).rename(queue / path.with_suffix(".delivery-job").name)
+                return path
+
+            first = ready("first", "one")
+            def launch(path: Path) -> SimpleNamespace:
+                self.assertEqual(path, first)
+                _ = ready("second", "two")
+                return SimpleNamespace(poll=lambda: os.EX_CONFIG)
+
+            with (patch.dict(os.environ, {**private_run_roots(root), "CONF_DIR": str(CONFIG.parent)}),
+                  (runs / detached_runs.FOLDER_FINISH_LOCK).open("a") as lock,
+                  patch.object(detached_runs, "_wait_for_results"),
+                  patch.object(detached_runs, "_launch_finished_delivery", side_effect=launch) as spawn):
+                self.assertEqual(detached_runs.main(["finish-folder", str(runs), str(lock.fileno())]), os.EX_CONFIG)
+            spawn.assert_called_once_with(first)
+            self.assertEqual(sorted(path.stem for path in queue.glob("*.delivery-job")), ["first", "second"])
+
+    def test_the_folder_starts_a_new_process_for_each_retry(self) -> None:
         with tempfile.TemporaryDirectory(prefix="finisher-", dir="/tmp") as directory:
             root = Path(directory)
             queue = root / "state" / detached_runs.FINISH_QUEUE_NAME
@@ -640,7 +806,7 @@ if len(attempts.read_text().splitlines()) == 1:
                 self.assertEqual(detached_runs.main(["finish-pending"]), 0)
                 self.wait_for_folder_cleanup([path], queue)
                 first, second = attempts.read_text().splitlines()
-                self.assertEqual(first, second)
+                self.assertNotEqual(first, second)
                 self.assertEqual((root / "finished").read_text().splitlines(), ["deferred"])
                 self.assertEqual((root / "delivered").read_text().splitlines(), ["deferred"])
 
@@ -658,19 +824,19 @@ def deliver(path, record):
 {indent(attempt, "    ")}
     with Path({str(root / "delivered")!r}).open('a') as out:
         out.write(path.stem + chr(10))
-    detached_runs._save_delivery(path, 'delivered to fixture', if_current='')
+    detached_runs._save_delivery(path, 'delivered to fixture', if_current=record.get('delivery', ''))
     return 0
 detached_runs._attempt_finished_delivery = deliver
 raise SystemExit(detached_runs.main(sys.argv[1:]))
 """
         return private_waiter(root / "tools/scripts", source).with_name("detached_runs.py")
 
-    def queue_exit(self, session: Path, queue: Path, entry: Path, name: str) -> Path:
+    def queue_exit(self, session: Path, queue: Path, entry: Path, name: str, *, owner: str = "") -> Path:
         runs = session / detached_runs.DETACHED_RUNS_DIR
         runs.mkdir(parents=True, exist_ok=True)
         path = runs / f"{name}.json"
         record: detached_runs.RunRecord = {
-            "run_id": name, "status": "running", "session_dir": str(session), "worker": "fixture", "staff_id": "",
+            "run_id": name, "status": "running", "session_dir": str(session), "worker": "fixture", "staff_id": owner,
             "label": name, "command": ["true"], "log": str(path.with_suffix(".log")), "started_at": 0.0,
             "pid": 0, "director_dir": str(session), "done_message_file": "", "machine_finisher": True,
             "finish_source_root": str(entry.parents[2]),

@@ -15,7 +15,7 @@ import time
 from datetime import datetime
 from enum import Enum
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from functools import cache, cached_property
+from functools import cache, cached_property, partial
 from importlib import import_module
 from itertools import chain
 from pathlib import Path
@@ -707,7 +707,7 @@ class ReviewSnapshot:
         return resolve_list_reviews(
             self.records, request, members=self.members, mode=ListReviewReadMode.FILL_MISSING,
             read=lambda keys: read_requested_list_reviews(
-                root, keys, self.members, self.zone, ReviewSourceStamps(review_save_bug.file_source_failure),
+                root, keys, self.members, self.zone, ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True),
                 record_store.HistoryScope.ALL))
 
     def studio_list_review(self, root: Path, link: ListReviewLink, address: str) -> ReviewItem:
@@ -781,7 +781,7 @@ class ReviewSnapshot:
         if item is card and not list_action and surface is CardSurface.REVIEW:
             return self.body(key, view=view, list_copy=list_copy)
         if card is not None or list_action:
-            sources = ReviewSourceStamps(review_save_bug.file_source_failure)
+            sources = ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
             assets, _ = retain_record_assets(item, change_page.DeliveryStatus(root), sources)
         body = self.render_body(item, assets, view=view, list_copy=list_copy,
                                 list_action=list_action, list_item=list_item)
@@ -826,7 +826,7 @@ class ReviewSnapshot:
             copies = self.read_numbered_list_copy(link, kind, value)
         elif kind in ('proposal', 'efficiency'):
             copies = read_linked_project_records(root, kind, link.key, value, self.members, self.zone,
-                                                 ReviewSourceStamps(review_save_bug.file_source_failure))
+                                                 ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True))
         else:
             copies = read_linked_change_candidates(root, frozenset((link.key,)), self.members, zone=self.zone)
         for item in copies:
@@ -885,7 +885,7 @@ class ReviewSnapshot:
         path = review_items.source_path(item)
         if self.source_stamps.get(path) == source_stamp(path):
             return item
-        sources = ReviewSourceStamps(review_save_bug.file_source_failure)
+        sources = ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
         try:
             current = review_items.read_current(root, item, self.members, sources=sources)
         except (FileNotFoundError, review_items.ReviewRecordMissing) as error:
@@ -900,12 +900,22 @@ class ReviewSnapshot:
         entry = card_entry(item, self.members, self.names, self.zone)
         return render_card(self, entry, body.decode(), waiting_why=item.waiting_why)
 
+    @property
+    def body_sources(self) -> ReviewSourceStamps:
+        return ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
+
     def render_body(self, item: ReviewItem, assets: Mapping[str, str], *,
                     view: ReviewBodyView = ReviewBodyView.TABLE,
                     list_copy: ListReviewCopy | ListReviewCopySelection = ListReviewCopySelection.BY_KEY,
                     list_action: str = '', list_item: str = '',
                     question_route: change_browser.QuestionRoute | change_browser.QuestionRouteReading =
                         change_browser.QuestionRouteReading.RESOLVE) -> bytes:
+        if view in (ReviewBodyView.STUDIO_INLINE, ReviewBodyView.STUDIO_QUESTION) or not shows_on_review(item):
+            stage = "Studio details"
+        elif view is ReviewBodyView.LIST_HISTORY or item.state is ReviewState.DONE or item.key not in self.records:
+            stage = "history details"
+        else:
+            stage = "details"
         body = CARD_ERROR
         if view is ReviewBodyView.LIST_HISTORY or item.key not in self.unavailable_cards:
             try:
@@ -914,7 +924,12 @@ class ReviewSnapshot:
                     question_route=question_route, list_copy=list_copy,
                     list_action=list_action, list_item=list_item).encode()
             except Exception as error:
-                review_items.ReviewSourceStamps(review_save_bug.file_source_failure).skipped(review_items.source_path(item), item.id, error)
+                sources = self.body_sources
+                if stage == "details":
+                    sources.failure_reporter = partial(review_save_bug.file_source_failure, snapshot=True)
+                sources.skipped(review_items.source_path(item), item.id, error, stage=stage)
+            else:
+                self.body_sources.loaded(review_items.source_path(item), item.id, stage=stage)
         return body
 
 
@@ -1509,7 +1524,7 @@ def saved_list_reviews(root: Path, snapshot: ReviewSnapshot, previous: Mapping[L
         if path in paths:
             continue
         paths.add(path)
-        with guard_source(path, sources, skip=(FileNotFoundError, review_items.ReviewRecordMissing)):
+        with guard_source(path, sources, skip=(FileNotFoundError, review_items.ReviewRecordMissing), reports_load=True):
             fresh = review_items.read_current(root, candidate, members, sources=sources)
             if fresh.state is not ReviewState.DONE:
                 copies.append(fresh)
@@ -1542,7 +1557,7 @@ def prepare_review_questions(root: Path, *,
     """Read the Question history and prepare indexes before assembly."""
     started, read_at = time.perf_counter(), time.time()
     folder = root / change_page.CONSOLE_FOLDER
-    sources = ReviewSourceStamps(review_save_bug.file_source_failure)
+    sources = ReviewSourceStamps(partial(review_save_bug.file_source_failure, snapshot=True), recover_failures=True)
     sources.extend((folder/change_browser.MANIFEST, staff.record_path(), state_root(),
                     change_review.lists_directory(), urgency.state_dir(), conf.path('review_links'), conf.path('production'), conf.path('statusline'),
                     conf.path('user_zone'), conf.path('change_review'), conf.path('console'), conf.path('machines'),
@@ -1551,6 +1566,12 @@ def prepare_review_questions(root: Path, *,
     sources.extend(for_you.source_paths())
     actions = for_you.read(skipped_action=lambda path, error: sources.skipped(path, '', error),
                           question_headers_only=True)
+    if sources.pending_loads and not any(entry.source == "actions" for entry in actions.unavailable):
+        folder = ActionStore().folder
+        for label in tuple(sources.pending_loads):
+            path = Path(label)
+            if path.parent == folder and path.suffix == ".json" and (path, "") not in sources.notices:
+                sources.loaded(path)
     documents = review_items.local_review_documents(actions.members)
     questions = (question_queue.read(actions.members, documents, zone, sources)
                  if isinstance(question_queue, review_items.QuestionQueueCache)
@@ -1613,7 +1634,7 @@ def assemble_snapshot(root: Path, prepared: PreparedReviewQuestions) -> ReviewSn
     track_list_folders(sources)
     notices_before_handoffs = len(sources.notices)
     keys = answer_sources.ReviewHandoffKeys.from_items(items, sources)
-    handoff_index = the_list.ReviewHandoffIndex()
+    handoff_index = the_list.ReviewHandoffIndex(zone)
     handoff_rows = keys.read(sources, zone, handoff_index)
     items = answer_sources.project_review_handoffs(items, keys, handoff_rows, zone, members, sources)
     handoffs = (SnapshotListHandoffs(keys, handoff_rows, list_publication.investigation_history)
@@ -1623,22 +1644,23 @@ def assemble_snapshot(root: Path, prepared: PreparedReviewQuestions) -> ReviewSn
     native_keys = {item.key for item in items}
     for row in actions.rows:
         if not row.is_question_card and row.key not in native_keys and row.status not in ('done', 'withdrawn'):
-            with guard_source(action_folder, sources, entry=row.key):
+            with guard_source(action_folder, sources, entry=row.key, stage="action"):
                 items.append(for_you.review_item(row, members, zone=zone))
     for item in items:
         path = review_items.source_path(item)
-        with guard_source(path, sources, entry=item.id):
+        with guard_source(path, sources, entry=item.id, stage="snapshot"):
             item = review_items.normalize_times(item, zone)
             try:
                 record_assets, origin = retain_record_assets(item, status, sources, image_root=image_root)
                 validate_body_inputs(item, record_assets)
                 summary = card_entry(item, members, names, zone)
             except (UnicodeError, TypeError, ValueError, OSError, RuntimeError) as error:
-                sources.skipped(path, item.id, error)
+                sources.skipped(path, item.id, error, stage="summary")
                 unavailable_cards.add(item.key)
                 summary = card_entry(replace(item, title='Card unavailable', log=(),
                                              answer_time=question_path.NO_ANSWER_TIME), members, names, zone)
             else:
+                sources.loaded(path, item.id, stage="summary")
                 assets.update(record_assets)
                 if isinstance(origin, new_item_dialog.ReviewSubmission):
                     submission_keys[origin.request_id] = item.key
@@ -1670,7 +1692,16 @@ def assemble_snapshot(root: Path, prepared: PreparedReviewQuestions) -> ReviewSn
         numbered_reviews=numbered_reviews,
         list_detail_records=list_records.details, list_detail_sources=list_records.sources,
         item_targets=list_records.item_targets)
-    return pack_complete_snapshot(snapshot, prepared.started)
+    complete = pack_complete_snapshot(snapshot, prepared.started)
+    if sources.pending_loads and not actions.unavailable:
+        # Review reads card details only when the user opens the card.
+        retained = sources.failed_reads | {
+            review_items.stage_label(review_items.source_path(item), item.id, "details") for item in items}
+        try:
+            review_save_bug.finish_snapshot(retained, read_at)
+        except (OSError, ValueError, RuntimeError):
+            logging.getLogger(__name__).warning("Could not clear unused Review sources.")
+    return complete
 
 
 def list_handoff_path(path: Path, root: Path, index: Path) -> bool:
@@ -1721,7 +1752,7 @@ def refresh_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileSta
                 review_items.with_later([*current, *added], sources, zone=snapshot.zone), sources, snapshot.zone)
             numbered = (*retained, *ordered)
         history = review_items.LinkedInvestigationHistory(history.keys | new_links)
-    handoff_index = the_list.ReviewHandoffIndex()
+    handoff_index = the_list.ReviewHandoffIndex(snapshot.zone)
     rows = previous.keys.read(sources, snapshot.zone, handoff_index)
     replaced_list_folder = any(path != root and path.name == 'list' and stamp[:3] != snapshot.source_stamps[path][:3]
                                for path, stamp in moved.items())
@@ -1936,7 +1967,7 @@ class ReviewSnapshotCache:
             with self._save_lock, self.staff_scope():
                 current = self.get()
                 members = staff.snapshot()
-                sources = ReviewSourceStamps(review_save_bug.file_source_failure)
+                sources = ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
                 try:
                     retained = current.records.get(key) or review_items.read_reply_target(self.root, key, members)
                     source = retained.source
@@ -2004,7 +2035,7 @@ class ReviewSnapshotCache:
                     updated, item = self.publish_record(current, key)
                 else:
                     members = staff.snapshot()
-                    sources = ReviewSourceStamps(review_save_bug.file_source_failure)
+                    sources = ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
                     item = review_items.read_current(self.root, selected, members, sources=sources)
                     updated = self.publish_item(current, key, item, members, stamps=sources.before_read,
                                                 selected=selected)
@@ -2062,7 +2093,7 @@ class ReviewSnapshotCache:
         """Replace or remove one record while serving the previous version to readers."""
         if members is None:
             members = staff.snapshot()
-        sources = ReviewSourceStamps(review_save_bug.file_source_failure)
+        sources = ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
         try:
             item: ReviewItem | ReviewRecordNotPublished = review_items.read_current(
                 self.root, current.records[key], members, sources=sources)
@@ -2132,7 +2163,7 @@ class ReviewSnapshotCache:
                 previous = current.records.get(previous_key)
                 if isinstance(projected.source, review_items.ProposalSource) and previous is not None:
                     projected = replace(projected, queue_after=previous.queue_after)
-                sources = ReviewSourceStamps(review_save_bug.file_source_failure)
+                sources = ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
                 item = review_items.read_current(self.root, projected, members, sources=sources)
                 origin = review_items.submission_origin(item)
                 if not isinstance(origin, new_item_dialog.ReviewSubmission) or origin.request_id != saved.request_id:
@@ -2195,7 +2226,7 @@ class ReviewSnapshotCache:
             if isinstance(previous_origin, new_item_dialog.ReviewSubmission):
                 _ = submission_keys.pop(previous_origin.request_id, None)
         names = staff_names.StaffNames(members)
-        sources = ReviewSourceStamps(review_save_bug.file_source_failure)
+        sources = ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
         prior_list_records = current.list_detail_records
         if selected is not None:
             prior_list_records = {key: selected, **prior_list_records}
@@ -3982,17 +4013,6 @@ const reviewUnreadableSave='The server response is unreadable.';
 const saveFailureMessage='Not saved.';
 const newSaveAttempt=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),
  byte=>byte.toString(16).padStart(2,'0')).join('');
-function showSaveBug(status,bug){
- const existing=status.querySelector('[data-review-bug-link]');
- if(existing?.getAttribute('href')===bug?.href && existing?.textContent===bug?.label) return;
- existing?.parentElement.remove();
- if(!bug) return;
- const filed=status.ownerDocument.createElement('span'),link=status.ownerDocument.createElement('a');
- link.dataset.reviewBugLink='';
- link.href=bug.href;link.textContent=bug.label;
- filed.append(' ',link,' is filed.');
- status.append(filed);
-}
 function rememberReviewDeliveryRetry(draft,body){
  const attempt=body.get('failure_attempt');
  if(draft.deliveryRetry?.get('failure_attempt')===attempt) return;
@@ -4034,7 +4054,7 @@ function createReviewSaveReports(drafts,requestSignal,changed){
   const failure=reviewReplyDeliveryFailure(result);
   if(failure){
    draft.message=failure;
-   delete draft.filedBug;
+   delete draft.saveFault;
   }
   presentOutcome(key,draft,result);
   if(result.outcome==='pending' || failure){
@@ -4061,10 +4081,8 @@ function createReviewSaveReports(drafts,requestSignal,changed){
    if(!response.ok) return;
    const result=await response.json().catch(()=>null);
    if(pending.get(attempt)!==report || !['saved','refused','missing','undone'].includes(result?.outcome)) return;
-   const bug=result.bug;
-   const filedBug=typeof bug?.label==='string' && typeof bug.href==='string' ? bug : null;
-   const needsBug=result.bug_pending===true && !filedBug;
-   if(!needsBug) removeReport(attempt);
+   const alertPending=result.alert_pending===true;
+   if(!alertPending) removeReport(attempt);
    if(report.confirmItemWords){
     if(result.outcome==='saved' && typeof result.words_saved==='boolean' && !reviewReplyDeliveryFailure(result))
      report.confirmItemWords();
@@ -4073,7 +4091,7 @@ function createReviewSaveReports(drafts,requestSignal,changed){
    const key=report.body.get('row'),draft=drafts.get(key);
    if(draft?.failureAttempt!==attempt || draft.edit!==report.edit) return;
    if(!reviewReceiptSavedWords(result)){
-    draft.filedBug=filedBug;
+    draft.saveFault=typeof result.save_fault==='string' ? result.save_fault : '';
     if(report.outcomeUnknown && typeof result.reason==='string') draft.message='Not saved: '+result.reason;
     if(result.outcome==='undone') draft.message='This send was undone.';
     if(result.outcome==='saved'){
@@ -4081,7 +4099,7 @@ function createReviewSaveReports(drafts,requestSignal,changed){
      draft.message=failure || reviewWordsUnsent;
      if(!failure) delete draft.retry;
      if(result.retry_delivery===true) rememberReviewDeliveryRetry(draft,report.body);
-     if(!needsBug) delete draft.failureAttempt;
+     if(!alertPending) delete draft.failureAttempt;
     }
    }
    presentOutcome(key,draft,result);
@@ -4296,7 +4314,7 @@ function rememberReviewDraft(form,edited=false){
   delete record.retry;
   delete record.deliveryRetry;
   delete record.failureAttempt;
-  delete record.filedBug;
+  delete record.saveFault;
  }
  record.edit=edit;
  reviewDrafts.set(key,record);
@@ -4470,7 +4488,7 @@ async function saveReviewAction(data,{
    reason,failure_attempt:failedAttempt});
   if(draft && reviewDrafts.get(key)===draft && draft.edit===edit){
    draft.failureAttempt=failedAttempt;
-   delete draft.filedBug;
+   delete draft.saveFault;
    if(retryDelivery) rememberReviewDeliveryRetry(draft,body);
    reviewDraftsChanged();
   }
@@ -4665,7 +4683,7 @@ function bindCard(row,zone,settings){
    form.elements.feedback.value='';
    reviewFormEdits.delete(form);
   }
-  report(wordsSaved ? '' : draft.message);
+  report(wordsSaved ? '' : draft.saveFault || draft.message);
  };
  presentReviewSaveOutcome=settled;
  const revealDraft=()=>{
@@ -5753,11 +5771,11 @@ function renderReviewDrafts(){
   draftRows.set(key,entry);
   const title=record.title ? record.cardId+' · '+record.title : record.cardId;
   if(entry.title.textContent!==title) entry.title.textContent=title;
-  const bug=record.filedBug;
   const choice=record.message==='Not saved: '+reviewDraftChoiceChanged ? record.message : '';
   if(entry.choice.textContent!==choice) entry.choice.textContent=choice;
   entry.choice.hidden=!choice;
-  showSaveBug(entry.message,bug);
+  const failure=record.saveFault || saveFailureMessage;
+  if(entry.message.textContent!==failure) entry.message.textContent=failure;
   const words=record.edit.draft.feedback;
   if(entry.words.value!==words) entry.words.value=words;
   const action=record.deliveryRetry ? 'Got it' : record.retry?.label || 'Open the card';

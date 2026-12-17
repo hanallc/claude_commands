@@ -105,6 +105,11 @@ def _document_job_launch(job: astra_work.DocumentJob, folder: Path,
             if source.is_file():
                 documents.append(source.read_text(encoding="utf-8"))
         options = ["--disable", "shell_tool", "--disable", "unified_exec", "-c", "mcp_servers={}"]
+        if job.brief.role != "designer":
+            from scripts.astra import host_diagnostics
+
+            # Every Astra consult reads host processes and locks (List 3004); the server only reads.
+            options.extend(("-c", host_diagnostics.codex_config()))
         if documents:
             context = "\n\n".join(documents)
             _ = atomic_file.create_text_atomic(context_path, context)

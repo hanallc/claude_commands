@@ -7,13 +7,11 @@ import unittest
 from pathlib import Path
 from typing import cast
 from unittest.mock import patch
-from uuid import uuid4
 
 from datetime import datetime
 
 from scripts.accounts import accounts, moves
 from scripts.accounts.move_test_support import MoveWorld
-from scripts.agents import stop_resume
 from scripts.message import sessions
 from scripts.production import staff
 
@@ -79,32 +77,33 @@ print("released", flush=True)
 """
         with (subprocess.Popen([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[2],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as job,
-              MoveWorld(real_admission=True) as world):
+              MoveWorld() as world):
             dec16_world(world, 2)
             first, second = world.sessions.values()
-            operation = uuid4().hex
+            released: list[str] = []
+            publish = moves.write_move_progress
             send, receive = job.stdin, job.stdout
             assert send is not None and receive is not None
             print(staff.record_path(), first.session_id, sep="\n", file=send, flush=True)
             self.assertEqual(cast(str, receive.readline()).strip(), "held")
 
-            def release(_deadline: float) -> bool:
+            def release_after_free_move(record: moves.TrackedMove) -> None:
+                publish(record)
+                before = record.progress
+                if released or before.moved_count != 1:
+                    return
                 self.assertEqual((first.account, second.account), ("claude5", "claude1"))
-                before = moves.read_tracked_move(operation).progress
-                waiting = before.members[0].state
+                waiting = next(row.state for row in before.members if row.member.reference == first.session_id)
                 assert isinstance(waiting, moves.MemberWaiting)
                 self.assertEqual(waiting.holder, "herdr_upkeep.py")
-                self.assertEqual(before.moved_count, 1)
+                released.append(before.batch_id)
                 print("release", file=send, flush=True)
                 self.assertEqual(cast(str, receive.readline()).strip(), "released")
-                return True
 
-            with patch.object(stop_resume, "_await_row_operation", side_effect=release) as pause:
-                _ = stop_resume.move_sessions(list(world.sessions), "claude1", why="weekly limit", cause="auto",
-                                              intent=moves.SelectedGroupMove("units", operation), operation=operation)
-            pause.assert_called_once()
+            with patch.object(moves, "write_move_progress", side_effect=release_after_free_move):
+                _ = world.move_group("units", "claude1")
             progress = self.assert_ended(world, 2, 2)
-            self.assertEqual(progress.batch_id, operation)
+            self.assertEqual(released, [progress.batch_id])
             self.assertEqual(progress.members[0].waited_for, "herdr_upkeep.py")
             self.assertEqual((first.account, second.account), ("claude1", "claude1"))
 
@@ -131,6 +130,21 @@ print("released", flush=True)
             self.assertEqual(list(failed), [stuck.session_id])
             self.assertIsInstance(failed[stuck.session_id], moves.MemberMoveFailed)
             self.assertEqual(stuck.account, "claude5")
+
+    def test_a_member_that_does_not_start_keeps_the_others_moved(self) -> None:
+        # List 2959 isolates member failures: an error in one start ends that member only, and the others stay moved.
+        with MoveWorld() as world:
+            dec16_world(world, 15)
+            broken = next(iter(world.sessions.values()))
+            broken.starts = False
+            _ = world.move_group("units", "claude1")
+            world.settle()
+            progress = self.assert_ended(world, 14, 15)
+            failed = {row.member.reference: row.state for row in progress.members
+                      if not isinstance(row.state, moves.MemberMoved)}
+            self.assertEqual(list(failed), [broken.session_id])
+            self.assertIsInstance(failed[broken.session_id], moves.MemberMoveFailed)
+            self.assertNotIn(broken.session_id, {record["sessionId"] for record in sessions.live_sessions()})
 
 
 if __name__ == "__main__":
