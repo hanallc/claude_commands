@@ -97,7 +97,7 @@ message text as one JSON line in STATE/log.jsonl:
                  or a mac.locked push for a Mac with its switch enabled.mac off
   PENDING: why   an earlier send has not confirmed acceptance     exit 5
   QUEUED: why    a Claude recipient not reached; kept in          exit 1
-                 STATE/queue/, the latest per key, under the
+                 STATE/queue/, one per key, under the
                  recipient's Claude session id, so a rename loses
                  nothing. A known staff member without live transport
                  keeps messages under its current session id.
@@ -2518,7 +2518,7 @@ def recorded_delivery(message: Message, repeat: timedelta | None, at: datetime, 
         return RepeatCodexPanePending(CODEX_PANE_UNCONFIRMED)
     if push is not None:
         addresses = (push_slot(state, push),)
-    if not draining and (copy := waiting_copy(state, addresses, pending, at, paused=paused)):
+    if not draining and (copy := waiting_copy(message, state, addresses, pending, at, paused=paused)):
         return copy
     if repeat is not None and repeat_window_applies(message):
         for address in dict.fromkeys(addresses):
@@ -2581,7 +2581,8 @@ def save_key_handoff(state: KeyState, slot: str, timestamp: str, wait: HandoffWa
 
 def settle_queue_waits_locked(entries: Iterable[QueuedMessage], owner: staff.StaffRow | None, *,
                               wait: HandoffWait | None = None) -> None:
-    keyed = tuple(entry for entry in entries if entry["key"] and entry["to"] != USER)
+    keyed = tuple(entry for entry in entries if (key := entry["key"])
+                  and (entry.get("kept_after_busy") or entry.get("review_recipient") or key.startswith("review:")))
     if not keyed:
         return
     states = read_key_states(require_readable=True)
@@ -2671,9 +2672,12 @@ class WaitingCopy(RepeatPending):
         return forwarded_handoff("pending", self.reason, self.wait, NO_FAILED_PUSH, "")
 
 
-def waiting_copy(state: KeyState, addresses: tuple[str, ...], pending: Mapping[str, PendingDelivery],
-                 at: datetime, *, paused: bool = False) -> WaitingCopy | None:
+def waiting_copy(message: Message, state: KeyState, addresses: tuple[str, ...],
+                 pending: Mapping[str, PendingDelivery], at: datetime, *, paused: bool = False) -> WaitingCopy | None:
     """Check each recipient before applying the repeat window to completed sends."""
+    # The receipt check for a once-only send decides when recovery can proceed.
+    if message.once_per_key or not repeat_window_applies(message):
+        return None
     for address in addresses:
         last = state["last"].get(address)
         if last is None:
@@ -2683,8 +2687,9 @@ def waiting_copy(state: KeyState, addresses: tuple[str, ...], pending: Mapping[s
             return WaitingCopy(wait=wait)
         attempt = pending.get(address)
         if (attempt is not None and attempt["started"] == last and "postmaster" not in attempt
-                and not attempt.get("codex_pane_unconfirmed") and "owner_pid" not in attempt
-                and at - datetime.fromisoformat(last) < timedelta(seconds=attempt["limit_seconds"])):
+                and not attempt.get("codex_pane_unconfirmed")
+                and at - datetime.fromisoformat(last) < timedelta(seconds=attempt["limit_seconds"])
+                and not _owner_released(attempt)):
             return WaitingCopy()
     return None
 
@@ -3724,11 +3729,13 @@ def claim(message: Message, recipient: StableRecipient, repeat: timedelta | None
             if attempt is None or "owner_pid" not in attempt or attempt["started"] != state["last"].get(alias):
                 continue
             if not _owner_released(attempt):
-                return WaitingCopy()
+                if emergency or at - datetime.fromisoformat(attempt["started"]) < timedelta(seconds=attempt["limit_seconds"]):
+                    return WaitingCopy()
+                continue
             del state["last"][alias]
             if "pending" in state:
                 _ = state["pending"].pop(alias, None)
-        if copy := waiting_copy(state, addresses, pending, at):
+        if copy := waiting_copy(message, state, addresses, pending, at):
             return copy
         # An abandoned delivery must not block a window with no end.
         timestamps: list[str] = []
@@ -3773,11 +3780,12 @@ def claim(message: Message, recipient: StableRecipient, repeat: timedelta | None
         if (recipient.value == postmaster_recipient and accepted_before is not None
                 and (previous is None or previous["started"] != accepted_before)):
             attempt["accepted_before"] = accepted_before
-        if emergency:
+        if emergency or (not message.once_per_key and codex_pane_attempt is None):
             owner = process_start.process_start(os.getpid())
-            if not isinstance(owner, process_start.Started):
+            if isinstance(owner, process_start.Started):
+                attempt.update(owner_pid=os.getpid(), owner_start=owner.start)
+            elif emergency:
                 return RepeatPending("emergency owner lifetime is unknown; not yet accepted")
-            attempt.update(owner_pid=os.getpid(), owner_start=owner.start)
         if clears_when:
             clearing = Emergency(key=message.key, sender=message.sender, check=clears_when, machine=posted_on,
                                  sent=at.isoformat(), expires=(at + emergency_lifetime()).isoformat())

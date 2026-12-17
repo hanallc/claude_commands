@@ -785,7 +785,8 @@ class SendTests(SendFixture):
             reply = send_result.send_outcome(code, output.getvalue())
             assert isinstance(reply, send_result.ConfirmedSendOutcome)
             self.assertEqual(reply.header.outcome, expected)
-            self.assertIs(reply.header.wait, send_result.HandoffWait.QUEUED)
+            wait = reply.header.wait if expected == "pending" else send_result.handoff_wait(reply.header)
+            self.assertIs(wait, send_result.HandoffWait.QUEUED)
         self.assertEqual(len(self.relayed), 1)
         self.assertIn("Use a darker border.", send.pending("session:recipient"))
         with redirect_stdout(io.StringIO()) as output:

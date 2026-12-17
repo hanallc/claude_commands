@@ -1410,18 +1410,18 @@ class SendTests(SendFixture):
         self.staff_rows = {"fixed": replace(member, current_session=staff.StaffId("replacement"))}
         for target, body in (("staff:fixed", "Latest staff message"),
                              (f"uds:{self.root / 'original.sock'}", "Latest native message")):
-            self.assertEqual(self.send("--to", target, "--key", "shared", "--text", body).outcome, "queued")
+            self.assertEqual(self.send("--to", target, "--key", "shared", "--text", body).outcome, "pending")
         self.assertEqual(set(self.claims("shared")), {"staff:fixed", "session:original"})
         self.assertEqual([row["text"] for row in send.read_queue(send.queue_path("staff:fixed"))],
-                         ["Latest staff message"])
+                         ["First staff message"])
         self.assertEqual([row["text"] for row in send.read_queue(native_path)],
-                         ["Conflicting record", "Latest native message"])
+                         ["First native message", "Conflicting record"])
         staff_output = send.pending("session:replacement")
-        self.assertIn("Latest staff message", staff_output)
-        self.assertNotIn("Latest native message", staff_output)
+        self.assertIn("First staff message", staff_output)
+        self.assertNotIn("First native message", staff_output)
         native_output = send.pending("session:original")
-        self.assertIn("Latest native message", native_output)
-        self.assertNotIn("Latest staff message", native_output)
+        self.assertIn("First native message", native_output)
+        self.assertNotIn("First staff message", native_output)
         self.assertEqual(send.pending("session:replacement"), "")
         self.assertEqual(send.pending("session:original"), "")
         self.assertEqual(native_path.read_text(), json.dumps(wrong_native) + "\n" + invalid_native)
