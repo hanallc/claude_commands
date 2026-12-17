@@ -251,7 +251,7 @@ class SendTests(SendFixture):
         self.assertFalse(archive.exists())
         self.assertEqual(self.relayed, [])
 
-    def test_director_group_skips_a_malformed_legacy_sender_id(self) -> None:
+    def test_permanent_failure_retains_the_group_with_a_malformed_legacy_sender_id(self) -> None:
         at = self.director_batch()
         key = review_hold.BatchRecipientKey.director("recipient")
         self.session("second-sender", "Second sender")
@@ -270,7 +270,7 @@ class SendTests(SendFixture):
         self.assertIn(f"Group {batch.id} is undeliverable.", result.detail)
         self.assertEqual([notice.key for notice in self.relayed],
                          [f"{batch.receipt}:undeliverable:staff:{sender}" for sender in ("fixture", "second-sender")])
-        self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
+        self.assertEqual(review_hold.reserved_batch(key), batch)
 
     def test_director_group_skips_the_report_if_archive_sync_fails_after_replacement(self) -> None:
         at, key, batch, archive, address = self.prepare_expired_director_queue()
@@ -983,6 +983,7 @@ class SendTests(SendFixture):
         assert isinstance(reservation, review_hold.ReservedMessageBatch)
         self.assertFalse(key.state_path.with_suffix(".undeliverable").exists())
         self.assertFalse(send.once_accepted(reservation.receipt))
+        self.assertEqual([row["outcome"] for row in self.log() if row.get("key") == reservation.receipt], ["kept"])
         self.outcome = send.Result("sent", "fixture delivered")
         retry = send.release_director_batch("recipient", force=True)
         self.assertEqual(retry.outcome, "sent", retry.detail)

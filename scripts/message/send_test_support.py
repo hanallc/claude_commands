@@ -1396,8 +1396,13 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
             self.assertEqual(errors.getvalue(), "")
         reports = [entry["detail"] for entry in self.log() if entry.get("key") == batch.receipt]
         self.assertEqual(reports, [report] if log_written else [])
+        if not notice_sent:
+            self.assertEqual(review_hold.reserved_batch(key), batch)
+            self.assertEqual(self.relayed, [])
+            with redirect_stderr(io.StringIO()):
+                _ = send.release_director_batch("recipient")
         self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
-        notice_keys = [f"{batch.receipt}:undeliverable:staff:fixture"] if notice_sent else []
+        notice_keys = [f"{batch.receipt}:undeliverable:staff:fixture"]
         self.assertEqual([message.key for message in self.relayed], notice_keys)
         with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=1000)),
               redirect_stdout(io.StringIO()) as output):
@@ -1841,7 +1846,7 @@ with open(sys.argv[1], "a") as lock:
                                           expire_before_final if fault == "director-before-final-busy" else mark_write)),
                                       operation_deadline.within(deadline)):
                                     first = release()
-                                self.assertEqual(first.outcome, "failed", first.detail)
+                                self.assertEqual(first.outcome, "kept", first.detail)
                                 self.assertIn(detail, first.detail)
                                 if holder is not None:
                                     with file_lock.exclusive(send.STATE / ".lock", wait=False) as acquired:

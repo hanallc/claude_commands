@@ -2395,15 +2395,18 @@ class SendTests(SendFixture):
         self.outcome = send.UncertainRelayDelivery("failed", "fixture lost reply")
         forced = at + timedelta(seconds=10)
         with mock.patch.object(send, "now", return_value=forced):
-            self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "failed")
+            self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "kept")
 
         retry, = timers.active_callbacks()
         self.assertNotEqual(retry.unit, original.unit)
         self.assertIn(f"--on-active={review_hold.batch_retry_seconds():.6f}s", retry.arguments)
+        self.outcome = send.Result("sent", "fixture delivered")
         with mock.patch.object(send, "now", return_value=forced + timedelta(seconds=review_hold.batch_retry_seconds())):
-            self.assertEqual(send.main(retry.callback), send.EXIT["pending"])
-        self.assertEqual(timers.active_callbacks(), [retry])
-        self.assertEqual(len(self.relayed), 1)
+            self.assertEqual(send.main(retry.callback), send.EXIT["sent"])
+        self.assertEqual(timers.active_callbacks(), [])
+        first, second = self.relayed
+        self.assertEqual(first.key, second.key)
+        self.assertEqual(first.text, second.text)
 
     def test_forced_director_release_replaces_a_timer_due_in_10_seconds(self) -> None:
         at = self.director_batch()
@@ -2414,7 +2417,7 @@ class SendTests(SendFixture):
         forced = at + timedelta(minutes=14, seconds=50)
         self.outcome = send.UncertainRelayDelivery("failed", "fixture lost reply")
         with mock.patch.object(send, "now", return_value=forced):
-            self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "failed")
+            self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "kept")
 
         retry, = timers.active_callbacks()
         self.assertNotEqual(retry.unit, original.unit)

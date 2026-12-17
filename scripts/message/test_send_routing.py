@@ -73,7 +73,7 @@ def _ssh_host(arguments: list[str]) -> str:
 
 @final
 class SendTests(SendFixture):
-    def test_retirement_recovers_the_accepted_mailbox_without_replaying_an_uncertain_send(self) -> None:
+    def test_retirement_retries_an_uncertain_send_until_the_supervisor_accepts(self) -> None:
         from zoneinfo import ZoneInfo
 
         from scripts.agents import shutdown
@@ -107,7 +107,9 @@ class SendTests(SendFixture):
             attempts.append(message)
             if message.to.endswith("/parent.sock"):
                 return send.ConfirmedSocketMiss("queued", "the supervisor socket is stale")
-            return send.UncertainRelayDelivery("failed", "the supervisor reply was lost")
+            if len(attempts) == 2:
+                return send.UncertainRelayDelivery("failed", "the supervisor reply was lost")
+            return send.Result("sent", "the supervisor accepted the retry")
 
         authority = staff.StaffSnapshot(tuple(self.staff_rows.values()), retirement_cleanup={row.id: claim})
         saved = queue.read_bytes()
@@ -121,17 +123,16 @@ class SendTests(SendFixture):
 
             self.assertEqual(cleanup(), shutdown.RetirementResult.PENDING)
             self.assertEqual(queue.read_bytes(), saved)
-            self.assertEqual(cleanup(), shutdown.RetirementResult.PENDING)
-            self.assertEqual([message.to for message in attempts],
-                             [f"uds:{self.root / socket_name}" for socket_name in ("parent.sock", "supervisor.sock")])
-            _, uncertain = attempts
-            assert uncertain.key is not None
-            self.assertEqual(uncertain.text, original["text"])
-            send.record_once(uncertain.key)
             self.assertEqual(cleanup(), shutdown.RetirementResult.COMPLETE)
+            self.assertEqual([message.to for message in attempts],
+                             [f"uds:{self.root / socket_name}" for socket_name in ("parent.sock", "supervisor.sock")] * 2)
+            _, uncertain, _, retried = attempts
+            self.assertIsNotNone(uncertain.key)
+            self.assertEqual(uncertain.text, original["text"])
+            self.assertEqual((retried.key, retried.text), (uncertain.key, uncertain.text))
             self.assertEqual(cleanup(), shutdown.RetirementResult.COMPLETE)
         self.assertEqual(send.read_queue(queue), [])
-        self.assertEqual(len(attempts), 2)
+        self.assertEqual(len(attempts), 4)
 
     def test_director_group_checks_the_recipient_before_the_final_write_after_clear(self) -> None:
         at = self.director_batch()

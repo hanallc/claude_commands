@@ -11606,7 +11606,10 @@ def report_routed_send(options: Options, message: Message, plan: RelayAttempt | 
     if fixed and result.receiver:
         reported_to = result.receiver
     if not options.no_accounting:
-        log(replace(message, to=reported_to), result, started, log_route)
+        # The group still owns the message. Only a delivery receipt can settle it.
+        logged = (result._replace(outcome="kept") if options.director_release
+                  and isinstance(result, (UncertainRelayDelivery, RelayTransportFailure)) else result)
+        log(replace(message, to=reported_to), logged, started, log_route)
     if options.report_recipient:
         print("SEND_RECIPIENT: " + (result.receiver or reported_to), file=sys.stderr)
     return result._replace(receiver="")
