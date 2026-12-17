@@ -434,6 +434,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/message/sessions.py` | read | current_session_target |
 | `scripts/message/unit_labels.py` | read | active, snapshot, local_snapshot, OpenRun |
 | `scripts/nightly_review/candidates.py` | read | snapshot, caller_identity, by_current_session |
+| `scripts/notify/push_samples.py` | read | duty_holder gives the sample-alert-message-agent holder name for push text examples |
 | `scripts/notify/pushover.py` | read | snapshot finds the List keeper and the open Go asks for a session.needs_go push |
 | `scripts/production/add_showrunner.py` | write | by_id, cli_result, initial_snapshot, native_id, operation, update_current_session, set_home |
 | `scripts/production/add_showrunner_test_support.py` | read | staff.json path |
