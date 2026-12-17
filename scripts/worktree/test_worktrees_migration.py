@@ -29,7 +29,7 @@ from scripts.build_queue import mac_run
 from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.lib import build_folders, conf, git_exclude, git_files, scratch
 from scripts.message import sessions
-from scripts.lint import tmp_sweep
+from scripts.lint import sweep, tmp_sweep
 from scripts.lint.memory_test_support import require_prefix_before_legacy, write_config_fixture
 from scripts.production import staff
 from scripts.worktree import worktree_records, worktrees
@@ -415,7 +415,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         main, _lock = self.real_main_target()
         self.register_process(os.getpid())
         with (patch.dict(os.environ, self.environment, clear=True),
-              patch.dict(sys.modules, {"scripts.lint.sweep": None}),
+              patch.dict(sys.modules, {sweep.__name__: None}),
               patch("scripts.lint.sweep", None),
               redirect_stdout(text := StringIO())):
             status = worktrees.migrate_worktrees(None, scope=worktrees.MigrationScope.REPOSITORY,
