@@ -1456,6 +1456,9 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
             key = review_items.submission_review_key(sent)
             _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
             snapshot = review_page.build_snapshot(root)
+            response = snapshot.records[key]
+            self.assertEqual(response.type, review_items.ReviewType.RESPONSE)
+            self.assertEqual(response.state, review_items.ReviewState.OPEN)
             page = self.render_card_fixture(root, include_counts=False, review_records=snapshot.records)
             card = complete_studio_detail(snapshot.body(key, view=review_page.ReviewBodyView.CARD).decode()).encode()
         return page, card
