@@ -5063,9 +5063,22 @@ def _result_retry_pending(record: RunRecord) -> bool:
     return _needs_pane_input_retry(record) and not (_failed_pane_attempt(record) and record.get("push_alert_attempted"))
 
 
+def _missing_result_attempt(record: RunRecord) -> PaneResultAttempt | None:
+    """Only a missing result with a saved submission can use the timed retry."""
+    if (record.get("delivery") != UNCONFIRMED_WORKER_RESULT + "the worker transcript has no result receipt"
+            or record.get("self_stop") or record.get("stop_reason") or record.get("push_alert_attempted")
+            or "worker_result_receipt" in record):
+        return None
+    attempt = record.get("worker_result_attempt")
+    submitted: object = attempt.get("submitted_at") if attempt else None
+    if isinstance(submitted, (int, float)) and not isinstance(submitted, bool) and 0 < submitted < math.inf:
+        return attempt
+    return None
+
+
 def _waits_for_worker(record: RunRecord) -> bool:
-    """Only a worker event can change readiness or confirm pane input."""
-    if record.get("push_alert_delivery") or _needs_stopped_result_completion(record):
+    """Leave readiness checks to worker events. Keep a timer for missing result input."""
+    if record.get("push_alert_delivery") or _needs_stopped_result_completion(record) or _missing_result_attempt(record):
         return False
     delivery = record.get("delivery", "")
     return (_awaits_pane_receipt(record) or delivery == LEGACY_WORKER_READINESS_FAILURE
@@ -5352,7 +5365,23 @@ def _check_pane_attempt(path: Path, record: RunRecord, membership: staff.StaffSn
         return next_attempt
     if not state.status.idle:
         return PaneAttemptFollowUp.CHECK_AGAIN
-    limit = conf.read("detached_runs").whole("result_push_retries")
+    limits = conf.read("detached_runs")
+    limit = limits.whole("result_push_retries")
+    if (may_have_sent_input and isinstance(member, staff.StaffRow) and record.get("push_retries", 0) < limit
+            and (attempt := _missing_result_attempt(record))):
+        from scripts.lib import file_lock
+        from scripts.production import worker_admission
+
+        backend = membership.backends.get(member.id)
+        if (isinstance(backend, staff.CodexBackend) and member.current_session == attempt.get("session")
+                and time.time() - attempt["submitted_at"] >= limits.number("result_push_retry_seconds")):
+            source = worker_admission.transcript_source(member, backend).resolve(strict=True)
+            if str(source) == attempt.get("transcript_path") and file_lock.device_key(source) == attempt.get("transcript_identity"):
+                # The next attempt checks the transcript and the current pass again before it sends input.
+                retry = FAILED_WORKER_SUBMISSION + "the idle worker did not record the result"
+                if _save_delivery(path, retry, if_current=record.get("delivery", "")) == retry:
+                    return PaneAttemptFollowUp.RETRY_INPUT
+                return PaneAttemptFollowUp.CHECK_AGAIN
     with _delivery_lock(path), record_lock(path):
         current = _read_record(path)
         if current.get("delivery") != record.get("delivery"):
@@ -5421,6 +5450,8 @@ def _retry_result_delivery_once(path: Path) -> RunRecord | SupervisedResultPrune
                         follow_up = _check_pane_attempt(path, record, staff.snapshot())
                 except BlockingIOError:
                     return RetryResultDelivery.AGAIN
+            if follow_up is PaneAttemptFollowUp.RETRY_INPUT:
+                _ = deliver(_read_record(path), command_result(record))
             _send_staged_push_alert(path, check_receipt=True)
             if follow_up is PaneAttemptFollowUp.WORKER_GONE:
                 current = _read_record(path)

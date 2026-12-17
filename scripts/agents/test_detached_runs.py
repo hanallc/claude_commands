@@ -9903,8 +9903,66 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
             futures = (pool.submit(detached_runs.deliver, record, detached_runs.CompletedCommand(0)), pool.submit(detached_runs.deliver, record, detached_runs.CompletedCommand(0)))
             results = [future.result() for future in futures]
         self.assertEqual(len(self.inputs), 1)
-        self.assertEqual(sum(result.startswith("unconfirmed: ") for result in results), 1)
+        self.assertFalse(any(result.startswith("unconfirmed: ") for result in results), results)
+        path = Path(record["log"]).with_suffix(".json")
+        saved = worker_lifecycle.read_json_object(path)
+        receipt = detached_runs.read_worker_result_receipt(saved)
+        assert isinstance(receipt, detached_runs.WorkerResultReceipt)
+        self.assertTrue(send.worker_result_input_matches(row, staff.snapshot(), record["run_id"],
+                                                         receipt.cursor, receipt.input_digest))
         self.assertIn("already delivered", detached_runs.deliver(record, detached_runs.CompletedCommand(0)))
+
+    def test_codex_appends_the_result_after_the_transcript_watch_starts(self) -> None:
+        row = self.fixture.worker(family="codex")
+        self.fixture.world.add(row, "w1:p1", family="codex")
+        record = self.record(row)
+        self.defer_transcript = True
+        read_records = worker_admission.transcript_stream_records
+        scans = 0
+
+        def publish(stream: BinaryIO, *, offset: int = 0,
+                    boundary: worker_admission.TranscriptRecordBoundary = worker_admission.TranscriptRecordBoundary.ALL_RECORDS,
+                    ) -> Generator[dict[str, object] | worker_admission.TornTranscriptRecord]:
+            nonlocal scans
+            yield from read_records(stream, offset=offset, boundary=boundary)
+            if not self.pending_transcripts:
+                return
+            scans += 1
+            if scans == 2:
+                source, line = self.pending_transcripts.pop()
+                text = cast(str, json.loads(line)["message"]["content"])
+                item = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
+                with source.open("a") as output:
+                    _ = output.write('{"type":"event_msg","payload":{"type":"task_started"}}\n')
+                    _ = output.write(json.dumps({"type": "response_item", "payload": item}) + "\n")
+
+        with patch.object(worker_admission, "transcript_stream_records", publish):
+            _ = detached_runs.deliver(record, detached_runs.CompletedCommand(0))
+        self.assertEqual(scans, 2)
+        self.assertEqual(len(self.inputs), 1)
+        path = Path(record["log"]).with_suffix(".json")
+        self.assertIn("worker_result_receipt", worker_lifecycle.read_json_object(path))
+
+    def test_an_idle_codex_worker_retries_a_missing_result_after_the_grace_period(self) -> None:
+        row = self.fixture.worker(family="codex")
+        self.fixture.world.add(row, "w1:p1", family="codex")
+        record = self.record(row)
+        record.update(status="finished", exit_code=0)
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        self.defer_transcript = True
+        result = detached_runs.deliver(record, detached_runs.CompletedCommand(0))
+        self.assertTrue(result.startswith(detached_runs.UNCONFIRMED_WORKER_RESULT), result)
+        saved = detached_runs._read_record(path)  # pyright: ignore[reportPrivateUsage]
+        self.assertFalse(detached_runs._waits_for_worker(saved))  # pyright: ignore[reportPrivateUsage]
+        assert "worker_result_attempt" in saved
+        saved["worker_result_attempt"]["submitted_at"] -= 60
+        write_text_atomic(path, json.dumps(saved))
+        self.defer_transcript = False
+        _ = detached_runs._retry_result_delivery_once(path)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(len(self.inputs), 2)
+        self.assertEqual(self.inputs[0], self.inputs[1])
+        self.assertIn("worker_result_receipt", worker_lifecycle.read_json_object(path))
 
     def test_a_prompt_launch_failure_allows_one_retry(self) -> None:
         row = self.fixture.worker(family="codex")
