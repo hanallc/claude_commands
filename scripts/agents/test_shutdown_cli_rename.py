@@ -37,6 +37,7 @@ from scripts.production.change_review_test_support import pictured_changes
 from scripts.production.production_doc import Refusal, read_production
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.production.staff_test_support import (
+    fixture_list_producer,
     stop_at_staff_write, fixture_member, fixture_unit_saved_name, fixture_worker, StaffTestCase,
     fixture_runtime_id, CHECKOUT,
 )
@@ -754,6 +755,7 @@ print(json.dumps(profiles))
         self.assertEqual(self.resolve_profiles(owner), [[f"showrunner.{new}", "claude:opus:high", ""]])
 
     def test_producer_rename_recovers_after_the_staff_write(self) -> None:
+        _ = fixture_list_producer()
         _ = write_shutdown_fixture_setting(self.registry.parent / "machines.conf")
         _ = self.enterContext(mock.patch.object(roster, "peer_roster", return_value=roster.Roster([], [])))
         _ = self.enterContext(mock.patch.object(herdr, "live_sessions", return_value=[]))

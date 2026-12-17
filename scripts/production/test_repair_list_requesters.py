@@ -10,10 +10,8 @@ from pathlib import Path
 from typing import cast
 from unittest import mock
 
-from scripts.lint.memory_test_support import write_config_fixture
-from scripts.lib import conf
 from scripts.production import list_records, repair_list_requesters, staff, the_list
-from scripts.production.staff_test_support import StaffTestCase, fixture_member
+from scripts.production.staff_test_support import StaffTestCase, fixture_list_producer
 
 PRODUCER = staff.StaffId("00000000-0000-4000-8000-0000000000a1")
 OLD_RECORD = """---
@@ -72,8 +70,7 @@ class RequesterRepairTests(unittest.TestCase):
 
 class RepairedRecordTests(StaffTestCase):
     def test_a_record_with_a_producer_name_is_refused_until_the_repair_and_then_loads(self) -> None:
-        keeper = fixture_member("producer", name="ada")
-        _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
+        keeper = fixture_list_producer("ada")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.root / "list-state")})))
         item = the_list.add(keeper.id, "Check the repair", owner=list_records.UnassignedOwner.NATE, source="ada",
                             changes={}, requested_by=keeper.id)

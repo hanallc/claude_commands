@@ -5,7 +5,7 @@ from unittest import mock
 
 from scripts.message import list_keeper_identity
 from scripts.production import staff
-from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
+from scripts.production.staff_test_support import fixture_list_producer, StaffTestCase, fixture_member, fixture_runtime_id
 
 
 class ListKeeperIdentityTests(StaffTestCase):
@@ -20,6 +20,7 @@ class ListKeeperIdentityTests(StaffTestCase):
             self.assertEqual(list_keeper_identity.holder(), list_keeper_identity.KeeperHolder(staff.StaffId(second)))
 
     def test_a_renamed_keeper_stays_the_holder_and_another_row_is_not(self) -> None:
+        _ = fixture_list_producer()
         keeper = fixture_member("producer", name="first-name", runtime_id=fixture_runtime_id("keeper"))
         other = fixture_member("showrunner", name="other", runtime_id=fixture_runtime_id("other"))
         _ = staff.rename(keeper.id, "second-name")
