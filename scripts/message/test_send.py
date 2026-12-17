@@ -68,7 +68,7 @@ from scripts.message.send_test_support import (
     INIT, OK, REAL_CHECKED_CONVERSATION, REAL_CURRENT_CLAUDE_RECORD, REAL_RELAY, RELAY_FIXTURE_TARGET,
     SENT_HEADER, STAND_IN, SendFixture, answer, approve_relay_call, call, expected_relay_text,
     fixture_bound_message, guarded_payload, interrupt_replacement, local_options, registered_main,
-    relay_mismatches, relay_transcript, relay_wire, run_bound_fixture, stream, without_sent_header,
+    relay_mismatches, relay_transcript, relay_wire, run_bound_fixture, run_relay_guard, stream, without_sent_header,
     write_send_config, setUpModule as setUpModule,
 )
 
@@ -473,6 +473,12 @@ send._bound_relay(message, 2, [], {}, attempt)
         self.assertNotIsInstance(result, send.UncertainRelayDelivery)
         self.assertEqual(result, send.Result("failed", "SendMessage has no matching completed proxy forward"))
 
+    def test_relay_summary_keeps_complete_utf16_pairs(self) -> None:
+        prefix = "x" * 198
+        message = send.Message(RELAY_FIXTURE_TARGET, "fixture", prefix + "🌙tail", "body", None)
+        self.assertEqual(send.relay_summary(message), prefix + "🌙")
+        self.assertEqual(send.relay_summary(replace(message, summary=prefix + "x🌙")), prefix + "x")
+
     def test_proxy_accepts_only_the_approved_claude_message_body(self) -> None:
         with (short_socket_directory() as directory, socket.socket(socket.AF_UNIX) as listener,
               mock.patch.object(send, "STATE", Path(directory) / "message"),
@@ -489,9 +495,11 @@ send._bound_relay(message, 2, [], {}, attempt)
             owner = send.RelayProcessRecipient(send.machine(), os.getpid(), started)
             attempt = send.ClaudeDeliveryAttempt(owner, owner.pid, owner.started, path)
             ordinary = "  Snow ☃\nSecond line. "
+            long_body = "x" * 500 + "\nSecond line."
             # Claude Code 2.1.319 supplies the expected wire bodies.
             cases = (
                 ("matching", ordinary, ordinary, True),
+                ("long first line", long_body, long_body, True),
                 ("quoted closing tag", "Quote: </cross-session-message>.", r"Quote: <\/cross-session-message>.", True),
                 ("quoted opening tag", "Quote: <cross-session-message>.", r"Quote: <\cross-session-message>.", True),
                 ("already escaped tag", r"Quote: <\cross-session-message>.", r"Quote: <\cross-session-message>.", True),
@@ -520,9 +528,10 @@ send._bound_relay(message, 2, [], {}, attempt)
             )
             for label, original, body, should_deliver in cases:
                 with self.subTest(label=label):
-                    message = send.Message(f"uds:{path}", "fixture", "Preview", original, None, claude_attempt=attempt)
-                    text = send.agent_text(message, via_relay=True)
                     first, separator, rest = original.partition("\n")
+                    message = send.Message(f"uds:{path}", "fixture", first, original, None, claude_attempt=attempt)
+                    summary = first[:200]
+                    text = send.agent_text(message, via_relay=True)
                     self.assertEqual(without_sent_header(text), first + "\nSender native id: unavailable\nShown sender: fixture" + separator + rest)
                     payload = send.agent_text(replace(message, text=body), via_relay=True) if body else ""
                     wire = stream({"type": "auth", "token": "fixture"}).encode() + relay_wire(payload)
@@ -531,7 +540,12 @@ send._bound_relay(message, 2, [], {}, attempt)
                                _environment: dict[str, str], _cwd: Path) -> tuple[int, str, str]:
                         target = cast(str, json.loads(next(line[6:] for line in prompt.splitlines()
                                                           if line.startswith("- to: "))))
-                        self.assertEqual(approve_relay_call(command, target, STAND_IN, message.summary), 0)
+                        self.assertIn(f"- summary: {json.dumps(summary)}\n", prompt)
+                        self.assertLessEqual(len(target), 300)
+                        guard = run_relay_guard(command, target, STAND_IN, summary)
+                        self.assertEqual(guard.returncode, 0, guard.stderr)
+                        hook = send.as_dict(send.as_dict(send.loads(guard.stdout))["hookSpecificOutput"])
+                        self.assertEqual(hook["updatedInput"], {"to": target, "message": text, "summary": summary})
                         with socket.socket(socket.AF_UNIX) as client:
                             client.settimeout(2)
                             client.connect(target[4:])
@@ -543,13 +557,14 @@ send._bound_relay(message, 2, [], {}, attempt)
                                     with peer.makefile("rb") as reader:
                                         self.assertEqual(reader.read(), wire)
                             self.assertEqual(client.recv(1), b"")
-                        return 0, stream(INIT, call(STAND_IN, target=target), answer(OK)), ""
+                        return 0, stream(INIT, call(STAND_IN, target=target, summary=summary), answer(OK)), ""
 
                     with mock.patch.object(send, "run", side_effect=launch):
                         result = send.relay(message, 2)
                     if should_deliver:
                         self.assertEqual(result.outcome, "sent", result.detail)
                         self.assertIn("verbatim", result.detail)
+                        self.assertEqual(relay_mismatches(send.STATE), [])
                     else:
                         with listener.accept()[0] as peer:
                             peer.settimeout(2)
@@ -1963,22 +1978,29 @@ class SendTests(SendFixture):
             self.assertIn("FAILED: postmaster delivery is unconfirmed", ordinary.getvalue())
         self.assertEqual(len(self.relayed), 1)
 
-    def test_legacy_unconfirmed_relay_stops_at_the_configured_limit(self) -> None:
-        # Reproduce a claim from before the queue handoff.
-        _ = self.enterContext(mock.patch.object(send, "_can_keep_transport", return_value=False))
+    def test_exhausted_direct_relay_keeps_the_message_for_the_recipient(self) -> None:
         self.session("recipient", "Recipient")
         self.outcome = send.UncertainRelayDelivery("failed", "The proxy forwarded the message.")
         _ = write_config_fixture(self.root / "config/review_links.conf", "delivery_tries=2\n")
         _ = write_config_fixture(self.root / "config/detached_runs.conf", "result_push_retries=2\n")
+        address = "session:recipient"
         for key, options, limit in (("review:limit", ["--review-delivery"], 2), ("notice", [], 3)):
-            args = ["--here", "--to", "session:recipient", "--from", "Sender", "--text", key,
+            args = ["--here", "--to", address, "--from", "Sender", "--text", key,
                     "--key", key, "--recipient-key", "stable-recipient", "--repeat-minutes", "60", *options]
             with mock.patch.object(send, "_owner_released", return_value=True):
-                for attempt in range(1, limit + 3):
-                    with redirect_stdout(io.StringIO()) as output:
-                        code = send.main(args)
-                    self.assertEqual(code, 5 if options and attempt < limit else 3)
-                    self.assertEqual(send.RELAY_FAILED in output.getvalue(), attempt >= limit, output.getvalue())
+                # Reproduce a claim from before the queue handoff.
+                with mock.patch.object(send, "_can_keep_transport", return_value=False):
+                    for _ in range(limit - 1):
+                        with redirect_stdout(io.StringIO()):
+                            self.assertEqual(send.main(args), 5 if options else 3)
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(send.main(args), 0)
+                self.assertTrue(output.getvalue().startswith("KEPT: "), output.getvalue())
+                self.assertNotIn("Delivery failed", output.getvalue())
+            entry, = send.read_queue(send.queue_for(address))
+            self.assertEqual((entry["key"], entry["text"]), (key, key))
+            self.assertIn(key, send.pending(address))
+            self.assertEqual(send.pending(address), "")
         self.assertEqual(len(self.relayed), 2)
 
     def test_review_key_keeps_an_abandoned_postmaster_send_on_repeat(self) -> None:
@@ -3159,6 +3181,28 @@ class SendTests(SendFixture):
                     self.assertEqual(send.pending(target).count("Native queue body"), 1)
                     self.assertEqual(send.pending(target), "")
 
+    def test_incomplete_roster_keeps_a_staff_message_until_the_next_session(self) -> None:
+        self.staff_member("director-id", "sdlc")
+        member = self.staff_rows["director-id"]
+        observed = roster.Roster([], ["herdr agents:w2C:p3F: pane evidence is unknown"])
+        body = "Check the merge."
+        with (mock.patch.object(roster, "roster", return_value=observed),
+              mock.patch.object(roster, "peer_roster") as peer,
+              redirect_stdout(io.StringIO()) as output):
+            code = send.main(["--to", member.name, "--from", "natemerge", "--text", body])
+        self.assertEqual(code, 0, output.getvalue())
+        self.assertTrue(output.getvalue().startswith("KEPT: "), output.getvalue())
+        peer.assert_not_called()
+        self.assertEqual(self.relayed, [])
+        owner = send.staff_queue_key(member.id)
+        entry, = send.read_queue(send.queue_path(owner))
+        self.assertEqual((entry["to"], entry["text"]), (owner, body))
+        self.session("next-session", "new registry name")
+        self.staff_rows = {str(member.id): replace(member, current_session=staff.StaffId("next-session"))}
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "next-session"}):
+            self.assertEqual(send.pending(None).count(body), 1)
+            self.assertEqual(send.pending(None), "")
+
     def test_absent_staff_recipient_keeps_its_queue_until_claude_returns(self) -> None:
         member = self.staff_rows["recipient"]
         route = send.resolve_recipient(member.name, send.LocalOnly(), roster.Roster([], []),
@@ -3709,9 +3753,28 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         self.assertEqual([item.key for item in self.relayed], [key])
         self.assertEqual(self.kept_entries(member), [])
 
+    def test_next_delivery_retries_an_exhausted_direct_relay(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        key = "style-sync:cargo-liner-style"
+        args = local_options(["--to", member.name, "--from", "style_sync", "--text", "Update the style.",
+                              "--key", key, "--repeat-minutes", "30"])
+        _ = write_config_fixture(self.root / "config/detached_runs.conf", "result_push_retries=1\n")
+        self.outcome = send.UncertainRelayDelivery("failed", "The socket timed out.")
+        with mock.patch.object(send, "_can_keep_transport", return_value=False):
+            self.assertEqual(send.send(args).outcome, "failed")
+        with mock.patch.object(review_hold, "request_kept_delivery"):
+            self.assertEqual(send.send(args).outcome, "kept")
+        entry, = self.kept_entries(member)
+        self.assertEqual(entry["key"], key)
+        self.outcome = send.Result("sent", "accepted")
+        with mock.patch.object(review_hold, "start_kept_delivery"):
+            self.assertEqual(send.deliver_kept(member.id), 0)
+        self.assertEqual([(item.key, item.text) for item in self.relayed], [(key, "Update the style.")] * 2)
+        self.assertEqual(self.kept_entries(member), [])
+
     def test_legacy_kept_worker_notice_uses_a_separate_receipt_after_relay_failure(self) -> None:
         # Reproduce a claim from before the queue handoff.
-        _ = self.enterContext(mock.patch.object(send, "_can_keep_transport", return_value=False))
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")
         key = "worker-completion:exhausted:done"
@@ -3723,14 +3786,14 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         self.outcome = send.UncertainRelayDelivery("failed", "The socket timed out.")
         with (mock.patch.object(send, "_owner_released", return_value=True),
               mock.patch.object(send, "relay_transcript_received", return_value=False)):
-            self.assertEqual(send.send(args).outcome, "failed")
-            self.assertEqual(send.send(args).detail, send.RELAY_FAILED)
+            with mock.patch.object(send, "_can_keep_transport", return_value=False):
+                self.assertEqual(send.send(args).outcome, "failed")
+            with mock.patch.object(review_hold, "start_kept_delivery"):
+                self.assertEqual(send.send(args).outcome, "kept")
         self.assertEqual(len(self.relayed), 1)
         self.relayed.clear()
         self.outcome = send.Result("sent", "accepted")
         with mock.patch.object(review_hold, "start_kept_delivery"):
-            result = send.keep_failed_worker_notice(member.id, "fixture", body, send.UnavailableSender(), key)
-            self.assertEqual(result.outcome, "kept")
             self.crash_at_the_removal(member)
             self.assertEqual(send.deliver_kept(member.id), 0)
         delivered, = self.relayed
@@ -4147,6 +4210,21 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         claude_send.assert_not_called()
         daemon_send.assert_not_called()
         enqueue.assert_not_called()
+
+    def test_same_name_for_two_different_sessions_remains_ambiguous(self) -> None:
+        entries = [
+            roster.RosterEntry("machine", "claude", "freestanding", name, "running",
+                               roster.Messageable(address), "/work", roster.NoShowrunner(),
+                               roster.NoDirector(), roster.NotAWorker(), registry_name=roster.RegistryName(name))
+            for name, address in (("Morty", "session:first"), ("morty", "session:second"))
+        ]
+        with redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as raised:
+            _ = send.resolve_recipient("Morty", send.LocalOnly(), roster.Roster(entries, []),
+                                       membership=staff.StaffSnapshot(()))
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("Morty matches 2 sessions:", errors.getvalue())
+        self.assertIn("session:first", errors.getvalue())
+        self.assertIn("session:second", errors.getvalue())
 
     def test_ambiguous_name_describes_a_recipient_that_cannot_take_messages(self) -> None:
         entries = [
@@ -4588,16 +4666,14 @@ class AccountDaemonRoutingTests(unittest.TestCase):
         self.assertFalse((self.root / "state/message/queue/Morty.jsonl").exists())
         self.assert_queues_unchanged()
 
-    def test_names_that_differ_only_in_case_are_ambiguous_even_with_an_exact_match(self) -> None:
+    def test_two_names_for_the_same_thread_reach_one_daemon(self) -> None:
         with self.daemon(self.homes[0], name="Morty"), self.daemon(self.homes[1], name="morty"):
             for target in ("MORTY", "Morty", "morty"):
                 with self.subTest(target=target):
                     delivered = self.command("send.py", "--here", "--to", target, "--from", "sdlc", "--text", "hello")
-                    self.assertEqual(delivered.returncode, 2, delivered.stdout + delivered.stderr)
-                    self.assertIn(f"{target} matches 2 sessions:", delivered.stderr)
-                    for label, home in zip(("codex1", "codex2"), self.homes):
-                        self.assertIn(f"codex:account-thread (freestanding, {label}, {home})", delivered.stderr)
-        self.assertEqual(self.queued, [])
+                    self.assertEqual(delivered.returncode, 0, delivered.stdout + delivered.stderr)
+                    self.assert_daemon_payload("hello")
+                    self.queued.clear()
         self.assertFalse((self.root / "state/message/queue").exists())
         self.assert_queues_unchanged()
 
@@ -4625,15 +4701,22 @@ class AccountDaemonRoutingTests(unittest.TestCase):
         self.assertEqual(self.queued, [])
         self.assert_queues_unchanged()
 
-    def test_a_thread_loaded_in_two_accounts_is_refused_with_both_account_names(self) -> None:
+    def test_a_thread_loaded_in_two_accounts_receives_one_message(self) -> None:
         with self.daemon(self.homes[0]), self.daemon(self.homes[1]):
             delivered = self.command("send.py", "--here", "--to", "codex:account-thread", "--from", "sdlc", "--text", "reply")
-        self.assertEqual(delivered.returncode, 2)
-        self.assertIn("codex:account-thread matches 2 sessions:", delivered.stderr)
-        for label in ("codex1", "codex2"):
-            self.assertIn(label, delivered.stderr)
-        self.assertEqual(self.queued, [])
+        self.assertEqual(delivered.returncode, 0, delivered.stdout + delivered.stderr)
+        self.assert_daemon_payload("reply")
         self.assert_queues_unchanged()
+
+    def test_a_duplicate_thread_prefers_its_owning_daemon(self) -> None:
+        with self.daemon(self.homes[1]):
+            listed = self.command("roster.py", "--here", "--snapshot")
+        entry, = roster.RosterSnapshot.decode(listed.stdout).result.entries
+        duplicate = replace(entry, daemon=roster.NotDaemonSession())
+        target = send.resolve_recipient("codex:account-thread", send.LocalOnly(), roster.Roster([duplicate, entry], []),
+                                        membership=staff.StaffSnapshot(tuple(self.members)))
+        assert isinstance(target, send.CodexSessionRecipient)
+        self.assertEqual(target.daemon, entry.daemon)
 
     def test_a_process_reply_without_a_process_home_reaches_the_loaded_account_socket(self) -> None:
         with self.daemon(self.homes[1]):
