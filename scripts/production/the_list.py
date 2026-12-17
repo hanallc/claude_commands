@@ -8798,7 +8798,9 @@ def _staff_question_followup_refusal(item: ListItem | None, keeper: staff.StaffI
         for message in reversed(conversation.messages):
             if (message.recipient is not None and message.action is list_exchange.ConversationAction.ASK
                     and message.id not in replies and message.id not in conversation.cancelled):
-                return _followup_refusal(message.words, message.recipient, keeper, "morty")
+                list_producer = staff.list_keeper_id()
+                return _followup_refusal(message.words, message.recipient, keeper,
+                                         *((list_producer,) if list_producer is not None else ()))
         return ""
     pending = source.item.get("followup")
     if item is None:
