@@ -62,6 +62,7 @@ from scripts.agents.launch_names import LaunchNames
 from scripts.production import showrunners, staff, staff_sources, stall_watch, worker_admission
 from scripts.lib.resume_message import ClaudeChildResume
 from scripts.production.staff_test_support import (
+    fixture_list_producer,
     StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_worker, fixture_runtime_id, fixture_session,
     isolated_staff_file, write_staff_launch_accounts,
 )
@@ -1057,6 +1058,7 @@ class StopResumeTests(unittest.TestCase):
 
     def test_restart_gives_a_live_producer_the_launch_request(self) -> None:
         with producer_first_fixture("claude") as world:
+            _ = fixture_list_producer()
             name = "i1716-fixture-restart-5-producer"
             machine = remote.local_machine()
             row = fixture_member("producer", name="fixture-restart-5-producer", runtime_id=world.identity,

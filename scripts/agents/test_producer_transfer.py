@@ -24,7 +24,7 @@ from scripts.lib import build_folders, models_registry, folder_publication
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.lint.memory_test_support import write_config_fixture, write_private_build_roots
 from scripts.production import staff
-from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
+from scripts.production.staff_test_support import fixture_list_producer, fixture_member, fixture_runtime_id
 
 OLD_PANE = "w1:p7"
 OLD_SESSION = staff.native_id(fixture_runtime_id("previous-dwight"))
@@ -365,6 +365,7 @@ class ProducerTransferTests(unittest.TestCase):
 
     def test_transfer_refuses_the_reserved_suffix_before_stopping_the_producer(self) -> None:
         with transfer_fixture("claude", "claude:opus:high") as fixture:
+            _ = fixture_list_producer()
             name = "dwight-unit"
             _ = staff.rename(fixture.producer().id, name)
             before = fixture.state()

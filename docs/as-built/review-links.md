@@ -2401,7 +2401,8 @@ It shows under the chip for its state, then under Answered. Mark read returns it
 The log order decides which came first.
 A question that Nate asks does not change the chip.
 Saved links with the retired Show values still open: `questions` selects Needs me, and `answers` selects Answered.
-`producer-answering`, `waiting-answer`, and `morty-answering` select Working.
+`producer-answering` and `waiting-answer` select Working.
+The retired value `morty-answering` is removed: a saved link with it opens the default view (List 3016).
 `scheduled` selects New.
 `done` selects Closed.
 All includes every item, including parked and Closed items, when the Settings switch shows closed items.
@@ -4935,7 +4936,8 @@ The Alert recovery thread retries pending alerts after a restart and without ano
 After each unsuccessful send, the server waits `unrouted_alert_retry_seconds` from `review_links.conf` before it retries.
 The server keeps the time of the last unsuccessful send across restarts.
 When alert 79 is off, the server discards the alert. It sends no copy when the switch returns to on.
-The first delivered alert starts the interval in `accounts.conf` under `fault_bug.repeat_minutes` (normally 24 hours).
+The first delivered alert starts the repeat interval.
+`save_fault.repeat_minutes` in `review_links.conf` sets this interval. The default is 1440 minutes.
 A failed attempt does not start the interval.
 Each key normally allows three messages in that interval.
 

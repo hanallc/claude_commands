@@ -34,9 +34,8 @@ class SaveFaultTests(unittest.TestCase):
     def setUp(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(root), "USER_ZONE": "America/New_York"})))
-        _ = write_config_fixture(conf.path("accounts"), "fault_bug.repeat_minutes=10\n")
         _ = self.enterContext(patch.object(record_store, "state_root", return_value=root))
-        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_retry_seconds=60\n")
+        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_retry_seconds=60\nsave_fault.repeat_minutes=10\n")
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((self.holder,))))
         _ = self.enterContext(patch.object(unrouted_alert, "send_message", self.sender))
 
@@ -56,6 +55,15 @@ class SaveFaultTests(unittest.TestCase):
         self.assertIn("Jun 03, 2026, 08:00 EDT", self.alert(0))
         self.assertIn("First look for an open List item", self.alert(0))
         self.assertNotIn("first.md", self.alert(0))
+
+    def test_save_repeat_ignores_changes_to_the_accounts_interval(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "fault_bug.repeat_minutes=1\n")
+        _ = self.report_failure("Could not save.", "first")
+        _ = self.report_failure("Could not save.", "second", 1)
+        self.sender.assert_called_once()
+        _ = write_config_fixture(conf.path("accounts"), "fault_bug.repeat_minutes=20\n")
+        _ = self.report_failure("Could not save.", "third", 10)
+        self.assertEqual(self.sender.call_count, 2)
 
     def test_repeat_counts_distinct_failures_only_when_another_failure_arrives(self) -> None:
         _ = self.report_failure("Could not save the file.", "first")

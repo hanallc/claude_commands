@@ -968,22 +968,39 @@ def independent_publications() -> Generator[None]:
         folder_publication.publication_hold.reset(token)
 
 
-def _exclusive_publication_lock(descriptor: int) -> bool:
+def inherited_flock_held(descriptor: int, *, exclusive: bool = False) -> bool:
+    """Check the inherited open file's flock mode."""
     if sys.platform == "linux":
+        modes = {"WRITE"} if exclusive else {"READ", "WRITE"}
         for line in Path(f"/proc/self/fdinfo/{descriptor}").read_text().splitlines():
-            if line.startswith("lock:") and line.split()[2:5] == ["FLOCK", "ADVISORY", "WRITE"]:
+            fields = line.split()
+            if fields[:1] == ["lock:"] and fields[2:4] == ["FLOCK", "ADVISORY"] and fields[4] in modes:
                 return True
         return False
     if sys.platform == "darwin":
-        # The publication code releases its flock only by closing the descriptor.
+        # These callers release their flock by closing the descriptor.
         was_locked = 0x4000  # Darwin FWASLOCKED
         if not fcntl.fcntl(descriptor, fcntl.F_GETFL) & was_locked:
             return False
         layout = struct.Struct("=qqihh")  # Darwin struct flock
-        query = layout.pack(0, 0, 0, fcntl.F_RDLCK, os.SEEK_SET)
-        result = fcntl.fcntl(descriptor, fcntl.F_GETLK, query)
-        return layout.unpack(result) == (0, 0, -1, fcntl.F_WRLCK, os.SEEK_SET)
+        mode = fcntl.F_RDLCK if exclusive else fcntl.F_WRLCK
+        query = layout.pack(0, 0, 0, mode, os.SEEK_SET)
+        result = layout.unpack(fcntl.fcntl(descriptor, fcntl.F_GETLK, query))
+        modes = (fcntl.F_WRLCK,) if exclusive else (fcntl.F_WRLCK, fcntl.F_RDLCK)
+        return result[:3] == (0, 0, -1) and result[3] in modes and result[4] == os.SEEK_SET
     return False
+
+
+def inherited_flock_matches(descriptor: int, identity: os.stat_result, *, exclusive: bool = False) -> bool:
+    """Match the held file and the required flock mode."""
+    with suppress(OSError, OverflowError):
+        return os.path.samestat(os.fstat(descriptor), identity) and inherited_flock_held(
+            descriptor, exclusive=exclusive)
+    return False
+
+
+def _exclusive_publication_lock(descriptor: int) -> bool:
+    return inherited_flock_held(descriptor, exclusive=True)
 
 
 def _inherited_publication_lock(state: Path, key: PublicationKey,
@@ -2575,9 +2592,8 @@ def _inherited_mac_floor_lease(mirror: Path, *, parent: AuthorizedRemovalParent 
         return NoInheritedMacFloorLease.MISSING
     if stat.S_ISREG(identity.st_mode):
         for descriptor in floor_claims.inherited_mirror_descriptors():
-            with suppress(OSError, OverflowError):
-                if os.path.samestat(os.fstat(descriptor), identity):
-                    return descriptor
+            if inherited_flock_matches(descriptor, identity):
+                return descriptor
     return NoInheritedMacFloorLease.MISSING
 
 
@@ -2656,14 +2672,16 @@ def _mac_floor_shared_lease(mirror: Path, deadline: MacFloorWaitDeadline | UseCo
                 deadline = MacFloorWaitDeadline(time.monotonic() + conf.read("mac_test").number("floor_sweep_timeout_s"))
             if deadline.monotonic_seconds <= time.monotonic():
                 raise TimeoutError(MAC_FLOOR_WAIT_TIMEOUT)
-            print("mac_test: waiting for the Mac floor sweep to finish one removal group",
-                  file=sys.stderr, flush=True)
             retry = folder_publication.probe_timing().retry_seconds
             with _mac_floor_lease_file(mirror, MacFloorLeaseFile.WAITERS, parent=parent) as waiters:
-                for descriptor in (waiters, group):
-                    timing = build_folder_lock.ProbeTiming(max(0.0, deadline.monotonic_seconds - time.monotonic()), retry)
-                    if not build_folder_lock.take_lock(descriptor, fcntl.LOCK_SH, timing):
-                        raise TimeoutError(MAC_FLOOR_WAIT_TIMEOUT)
+                timing = build_folder_lock.ProbeTiming(max(0.0, deadline.monotonic_seconds - time.monotonic()), retry)
+                if not build_folder_lock.take_lock(waiters, fcntl.LOCK_SH, timing):
+                    raise TimeoutError(MAC_FLOOR_WAIT_TIMEOUT)
+                print("mac_test: waiting for the Mac floor sweep to finish one removal group",
+                      file=sys.stderr, flush=True)
+                timing = build_folder_lock.ProbeTiming(max(0.0, deadline.monotonic_seconds - time.monotonic()), retry)
+                if not build_folder_lock.take_lock(group, fcntl.LOCK_SH, timing):
+                    raise TimeoutError(MAC_FLOOR_WAIT_TIMEOUT)
         if parent is not None:
             name = _mac_floor_lease_path(mirror, MacFloorLeaseFile.GROUP).name
             if not os.path.samestat(os.fstat(group), parent.check_entry(name)):
@@ -2710,9 +2728,17 @@ def mac_mirror_folder(path: Path, *, root: Path | UseConfiguredValue = UseConfig
             if path.is_relative_to(root) and not target.is_relative_to(resolved):
                 raise RemovalTreeChanged(f"{path}: the Mac mirror root changed")
             root = resolved
-    if target == root or not target.is_relative_to(root):
-        return NotInMacMirror(path)
-    return root / target.relative_to(root).parts[0]
+    if target != root and target.is_relative_to(root):
+        return root / target.relative_to(root).parts[0]
+    if mac_build_host():
+        build = build_root().resolve()
+        if target.is_relative_to(build):
+            pieces = target.relative_to(build).parts
+            if len(pieces) >= 2:
+                checkout = build.joinpath(*pieces[:2])
+                if _is_configured_fixed_build_folder(checkout, build):
+                    return root / checkout.parent.name
+    return NotInMacMirror(path)
 
 
 def has_mac_mirror_mark(checkout: Path | int) -> bool:
@@ -2763,16 +2789,27 @@ def mac_mirror_hold(
     if isinstance(mirror, NotInMacMirror):
         yield mirror
         return
-    if removal_parent is not None:
-        with ExitStack() as opened:
+    with ExitStack() as opened:
+        if (removal_parent is not None and mirror.parent.is_relative_to(removal_parent.root)
+                and removal_parent.path.is_relative_to(mirror.parent)):
             while removal_parent.path != mirror.parent:
                 check_stop()
                 removal_parent = opened.enter_context(removal_parent.enclosing_parent())
-            yield opened.enter_context(
-                _hold_mac_floor_lease(mirror, hold, deadline, shared, check_stop, parent=removal_parent))
-        return
-    with _hold_mac_floor_lease(mirror, hold, deadline, shared, check_stop) as group:
-        yield group
+        else:
+            create = hold in (MacMirrorHold.SHARED, MacMirrorHold.EXCLUSIVE)
+            try:
+                removal_parent = opened.enter_context(
+                    authorized_removal_parent(mirror, root=mirror.parent, create=create))
+            except FileNotFoundError:
+                if hold is not MacMirrorHold.CHECK_REMOVAL:
+                    raise
+                yield MacFloorRemovalProbe.CLEAR
+                return
+            if removal_parent.path != mirror.parent:
+                raise RemovalTreeChanged(f"{mirror}: the floor lease parent changed")
+        removal_parent.recheck(mirror)
+        yield opened.enter_context(
+            _hold_mac_floor_lease(mirror, hold, deadline, shared, check_stop, parent=removal_parent))
 
 
 @contextmanager
@@ -4744,6 +4781,7 @@ class AuthorizedRemovalParent:
         """Verify the path and mount of the held parent."""
         with authorized_removal_parent(path, root=self.root) as current:
             if (current.path != self.path or current.mount != self.mount
+                    or not os.path.samestat(os.fstat(current.root_descriptor), os.fstat(self.root_descriptor))
                     or not os.path.samestat(os.fstat(current.directory), os.fstat(self.directory))):
                 raise RemovalTreeChanged(f"{path}: the removal parent changed")
 

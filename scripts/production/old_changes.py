@@ -22,7 +22,9 @@ import tempfile
 
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
-from scripts.production import change_reasons, change_review, item_refs, list_destination, list_records, staff, the_list
+from scripts.production import (
+    change_reasons, change_review, item_refs, list_destination, list_records, producer_names, staff, the_list,
+)
 from scripts.review_links import review_events
 
 OLD_VERDICT = "before Dec 16, no check"
@@ -39,9 +41,10 @@ _TRAILER = re.compile(r"^Change-Review-Item:\s*L?(\d+)\s*$", re.MULTILINE)
 _MERGE = re.compile(r"^(Merge\b|merge(\([^)]*\))?:|Join\b.*\binto\b)")
 _PREFIX = re.compile(r"^[A-Za-z]+(\([^)]*\))?!?:\s*")
 _REFERENCE = re.compile(r"\s*\((?:List\s+|L)\d+[^)]*\)|\bL\d+(?:/\S+)?\s*[—–-]\s*|\bList\s+\d+:?\s*|\bL\d+(?:/\S+)?\b:?\s*")
-# Closing words that are a note about the close, not a result (rule b).
-_CLOSE_NOTE = re.compile(r"^(delete|remove|closed|nate|bob|morty|dwight|brain|the efficiency ledger|done\b|you |read by|removed|question closed)"
+# Closing words that are a note about the close, not a result (rule b). A producer name also starts a note (close_note).
+_CLOSE_NOTE = re.compile(r"^(delete|remove|closed|nate|the efficiency ledger|done\b|you |read by|removed|question closed)"
                          + r"|\b(tracking|retire|on the Studio)\b", re.IGNORECASE)
+_FIRST_WORD = re.compile(r"[\w-]+")
 # "item N" alone also names other numbers, such as a Hanadocs backlog item, so only "List item N" counts.
 _NAMED = re.compile(r"\bList\s+(\d+)\b|\(L(\d+)\)|\bL(\d+)\b|\bList\s+item\s+(\d+)\b")
 
@@ -129,11 +132,17 @@ def _words(text: str) -> str:
     return " ".join(text.split())
 
 
-def whole_item_change(item: list_records.ListItem) -> str:
+def close_note(closing: str, producers: frozenset[str]) -> bool:
+    """True when closing words are a note about the close: a fixed note start, or a producer name first."""
+    first = _FIRST_WORD.match(closing)
+    return bool(_CLOSE_NOTE.search(closing) or (first and first.group().casefold() in producers))
+
+
+def whole_item_change(item: list_records.ListItem, producers: frozenset[str]) -> str:
     """What an item changed: its Done when line, else closing words that state a result, else its title (rule b)."""
     if done := _words(item.done_when):
         return done
-    if (closing := _words(item.closing_words)) and not _CLOSE_NOTE.search(closing):
+    if (closing := _words(item.closing_words)) and not close_note(closing, producers):
         return closing
     title = _words(item.title)
     if change_reasons.kind(item) == "Bug":
@@ -168,9 +177,9 @@ class Plan:
     skipped: Counter[str]
 
 
-def _merge_row(item: list_records.ListItem, sha: str, text: MergeText, owner: str) -> OldChange:
+def _merge_row(item: list_records.ListItem, sha: str, text: MergeText, owner: str, producers: frozenset[str]) -> OldChange:
     """A merge row. A check with the same words as the change says NO_CHECK (List 2929 rule 1)."""
-    change = text.change or whole_item_change(item)
+    change = text.change or whole_item_change(item, producers)
     check = text.check or _words(item.done_when)
     return OldChange(str(item.number), sha, change, NO_CHECK if not check or check == change else check, owner)
 
@@ -187,6 +196,7 @@ def planned(paths: Sequence[Path], *, every_item: bool = False) -> Plan:
     existing = _rows(paths)
     linked = {_item(row) for _, row in existing}
     lists = producer_lists(items, existing)
+    producers = producer_names.producer_names(staff.snapshot())
     merges: dict[str, dict[str, tuple[MergeText, str]]] = {}
     later: set[str] = set()
     for repository, owner in REPOSITORIES.items():
@@ -200,13 +210,13 @@ def planned(paths: Sequence[Path], *, every_item: bool = False) -> Plan:
         if number in linked:
             skipped["has a change row"] += 1
         elif found := merges.get(number):
-            rows.extend(_merge_row(item, sha, text, owner) for sha, (text, owner) in sorted(found.items()))
+            rows.extend(_merge_row(item, sha, text, owner, producers) for sha, (text, owner) in sorted(found.items()))
         elif number in later:
             skipped["only merges from Dec 4 on (add-entries)"] += 1
         elif not every_item and (reason := change_reasons.no_work(item)):
             skipped[f"no change: {reason}"] += 1
         else:
-            rows.append(OldChange(number, "", whole_item_change(item), NO_CHECK, lists.get(str(item.producer), DEFAULT_LIST)))
+            rows.append(OldChange(number, "", whole_item_change(item, producers), NO_CHECK, lists.get(str(item.producer), DEFAULT_LIST)))
     return Plan(rows, skipped)
 
 
