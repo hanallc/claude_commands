@@ -2506,8 +2506,11 @@ def step_request(argv: list[str], cwd: str, owner: wire.Owner, since: float, sid
     call = os.environ.get("BUILDLOG_CALL_ID", "")
     caller = records.request_owner(estimate.profile.worktree or os.getcwd())
     refuse_unowned(caller)
+    verify = verify_call()
+    run_kind = (placement.MERGE_TEST_RUN if isinstance(verify, records.VerifyCall)
+                and os.environ.get(placement.MERGE_TEST_RUN_ENV) == "1" else placement.STANDARD_RUN)
     identity = replace(owned_identity(estimate.profile.step, estimate.profile.worktree, caller),
-                       verify=verify_call(), item=recorded_item)
+                       verify=verify, item=recorded_item, run_kind=run_kind)
     if isinstance(estimate.profile, records.ProgramProfile):
         identity = replace(identity, folder=estimate.profile.worktree)
     return wire.AdmitRequest(episode, owner, tuple(argv), cwd, since, sidecar,

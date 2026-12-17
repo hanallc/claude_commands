@@ -9,7 +9,7 @@ The caller's native identity selects the parent.
 Use the supplied arguments: `$ARGUMENTS`.
 
 1. Use `list [open|closed|all] [--json] [--all-parents]` to inspect workers. The default shows open panes.
-2. Use `add <role> [--name <name>] [--json]` to create a worker or reconcile named creation.
+2. Use `add <role> [--name <name>] [--json]` to get a worker. Without a name, it gives an idle worker of the role first and a new name only when none is free. With a name, it creates or reconciles that worker.
 3. Use `end <name>` to close a worker and remove its row after confirmed closure.
 4. Use `restore` to reopen only workers with active dispatches on their recorded native sessions.
 5. Use `check` to list workers without running or resumable evidence.
