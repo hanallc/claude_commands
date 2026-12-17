@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import patch
 
 from scripts.accounts import accounts, moves, pane_moves, role_map, test_accounts, test_moves, unit_watchdog
@@ -12,9 +13,23 @@ from scripts.herdr import herdr, worker_panes
 from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.production import staff
+from scripts.production.staff_test_support import fixture_runtime_id
 
 
 class PaneMoveRecoveryTests(unittest.TestCase):
+    def test_live_document_worker_move_schedules_the_document_job_stop(self) -> None:
+        worker = staff.native_id(fixture_runtime_id("live-document-move"))
+        parent = staff.native_id(fixture_runtime_id("live-document-move-parent"))
+        binding = staff.DocumentJobBinding("a" * 64, "reviewer", 1, live_worker=True)
+        row = staff.StaffRow(worker, "worker", "live-document-move", staff.ReportsTo(parent), current_session=worker,
+                            ownership=staff.RecordedOwnership(1, "codex", "natedev"), job_binding=binding)
+        record = staff.StaffSnapshot((row,))
+        with (patch.object(stop_resume, "request_document_job_stop") as stop,
+              patch.object(pane_moves, "_worker_move", side_effect=AssertionError("ordinary worker move"))):
+            result = pane_moves.move_worker(row, record, "codex2", "Fixture move.", Path("/fixture/run"))
+        self.assertEqual(result, accounts.SessionMoveRefused(worker, "the document job stop is scheduled", 0))
+        stop.assert_called_once_with(staff.ActiveDocumentJob(binding, staff.StaffOwner(row, "codex", "natedev", 1)))
+
     def test_failed_test_destination_recovers_on_the_current_test_account(self) -> None:
         fixture = set_up_fixture(self.addCleanup, test_accounts.PaneWorkerMoveTests(test_roles=True))
         worker = fixture.worker("i1716-fixture-legacy-pane")

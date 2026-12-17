@@ -2154,6 +2154,138 @@ def file_saved_question(record: update_registration.QuestionRecord, members: sta
         _file_live(_saved_question_reload(record, members, user_zone()), members, key, filing=filing)
 
 
+@dataclass(frozen=True)
+class ConversationSource:
+    destination: list_destination.ListDestination
+    exchanges: tuple[list_exchange.FiledExchange, ...]
+    conversation: list_exchange.Conversation
+
+
+def linked_conversation_question(item: list_records.ListItem, members: staff.StaffSnapshot
+                                 ) -> update_registration.QuestionRecord | None:
+    if not isinstance(origin := item.native_question, list_records.NativeQuestionItem):
+        return None
+    try:
+        if origin.kind is list_records.QuestionItemKind.TO_NATE:
+            _, owner, name = origin.source_key.split("/", 2)
+            # TEMPORARY: removed in List 2973 phase 4
+            found = update_registration.read_filed_staff_question(staff.StaffId(owner), name, members)
+            return found if isinstance(found, update_registration.QuestionRecord) else None
+        request = origin.source_key.removeprefix("submission/question/")
+        folder = review_submissions._request_folder(request)  # pyright: ignore[reportPrivateUsage]
+        hint = review_submissions._read_location_hint(folder)  # pyright: ignore[reportPrivateUsage]
+        if isinstance(hint, review_submissions.NativeSubmissionDestination):
+            # TEMPORARY: removed in List 2973 phase 4
+            record = update_registration.read_review_question(hint.path, hint.owner)
+            if _native_question_origin(record) == origin:
+                return record
+    except (OSError, ValueError, update_registration.RegistrationFailure):
+        return None
+    return None
+
+
+def saved_conversation_item(record: update_registration.QuestionRecord, sources: list[Path] | None = None
+                            ) -> list_records.ScannedListRow | None:
+    origin = _native_question_origin(record)
+    try:
+        reservation = the_list.exchange_reservation(origin.source_key)
+        if not isinstance(reservation, the_list.ExchangeDestination):
+            return None
+        destination = reservation.destination
+        item = list_records.load(destination.keeper, f"L{destination.number}", sources=sources)
+    except (OSError, list_records.ListError):
+        return None
+    if item.native_question == origin and item.conversation is not None:
+        return list_records.ScannedListRow(destination.keeper, item)
+    return None
+
+
+def saved_question_conversation(record: update_registration.QuestionRecord, sources: list[Path] | None
+                                ) -> list_exchange.Conversation | None:
+    row = saved_conversation_item(record, sources)
+    return row.item.conversation if row is not None else None
+
+
+def conversation_source(
+    record: update_registration.QuestionRecord, members: staff.StaffSnapshot, *,
+    destination: list_destination.ListDestination | None = None, create: bool = False,
+    allow_import: bool = True,
+) -> ConversationSource | None:
+    """Verify that a source Question and a List item describe one conversation."""
+    origin = _native_question_origin(record)
+    key = origin.source_key
+    if destination is None:
+        reservation = the_list.exchange_reservation(key)
+        if isinstance(reservation, the_list.ExchangeDestination):
+            destination = reservation.destination
+            # A failed first filing can reserve a number before the List item exists.
+            if reservation.reserved_new_item and not record_store.saved_path_exists(
+                    list_records.item_store(destination.keeper).path(f"L{destination.number}")):
+                return None
+        else:
+            rows = tuple(row for row in the_list.scan_exchange_destinations(key) if row.item.native_question == origin)
+            if not rows and create:
+                file_saved_question(record, members)
+                rows = the_list.scan_exchange_destinations(key)
+            destinations = the_list.unique_destinations(
+                row.destination for row in rows if row.item.native_question == origin)
+            if len(destinations) != 1:
+                return None
+            destination, = destinations
+    item = list_records.load(destination.keeper, f"L{destination.number}")
+    if item.native_question != origin:
+        return None
+    saved = the_list.question_item_exchanges(item)
+    if item.conversation is not None:
+        return ConversationSource(destination, saved, item.conversation)
+    if not allow_import:
+        return None
+    conflicts: list[tuple[str, int]] = []
+    verified = ExchangeVerifier(record, user_zone(), members, saved).resolve(key, (destination,), conflicts)
+    if conflicts:
+        print(f"List conversation {destination.keeper}/{item.id}: unresolved source message.", file=sys.stderr)
+        return None
+    current = tuple(list_exchange.FiledExchange.from_exchange(exchange) for exchange in verified)
+    exchanges = the_list.combine_exchange_history(saved, current)
+    conversation = the_list.message_conversation(item, destination.keeper, source=exchanges)
+    if conversation is None:
+        print(f"List conversation {destination.keeper}/{item.id}: no verified message order.", file=sys.stderr)
+        return None
+    return ConversationSource(destination, exchanges, conversation)
+
+
+def save_source_reply(record: update_registration.QuestionRecord, members: staff.StaffSnapshot, *,
+                      words: str, question_id: str, prompt: str, allow_import: bool = True) -> bool | None:
+    """Accept a reply after its original command verifies the source and target."""
+    source = conversation_source(record, members, allow_import=allow_import)
+    if source is None:
+        return None
+    request = f"source-reply/{question_id}"
+    prior = next((message for message in source.conversation.messages if message.request == request), None)
+    if prior is not None:
+        if prior.words != words or prior.sender != record.owner:
+            raise list_records.ListError("This question already has a different reply.")
+        return False
+    conversation = source.conversation
+    replies = conversation.replies()
+    prefix = _native_question_origin(record).source_key + "/"
+    slots = {list_exchange.exchange_message_id(exchange): exchange.binding.slot_id
+             for exchange in source.exchanges if isinstance(exchange.binding, ExchangeBinding)}
+    candidates = tuple(message for message in conversation.messages
+                       if message.id.startswith(prefix) and message.action is list_exchange.ConversationAction.ASK
+                       and message.recipient is not None and message.words == prompt
+                       and message.id not in replies and message.id not in conversation.cancelled)
+    exact = tuple(message for message in candidates
+                  if (message.source_slot or slots.get(message.id)) == question_id)
+    if len(exact or candidates) != 1:
+        return None
+    target, = exact or candidates
+    saved = the_list.save_message(source.destination.keeper, f"L{source.destination.number}", sender=record.owner,
+                                  action=list_exchange.ConversationAction.REPLY, words=words,
+                                  reply_to=target.id, request=request, source=source.exchanges)
+    return None if saved is None else not saved.repeated
+
+
 def file_saved_submission(scoped: new_item_dialog.ScopedSubmissionKey, members: staff.StaffSnapshot) -> None:
     with review_items.after_store_write(scoped.item_id):
         with review_submissions.scoped_submission(scoped, members=members) as current:
@@ -2405,6 +2537,14 @@ def apply_review_handoff(item: review_items.ReviewItem, key: str, rows: ReviewHa
                     history = the_list.combine_exchange_history(tuple(saved_history), pending)
                     verifier = ExchangeVerifier(item, zone, members, history)
                     handoff = verifier.review_handoff(item, key, destination, confirmed_rows)
+                    row = next(entry for entry in rows.exchanges if entry.destination == destination)
+                    if isinstance(handoff, review_items.FiledReviewExchange) and row.item.conversation is not None:
+                        membership = row.item.conversation.membership()
+                        if membership is list_exchange.ConversationMembership.WAITING:
+                            item = replace(item, state=review_items.ReviewState.WAITING)
+                        handoff = replace(handoff, membership=membership, hides_card=True,
+                                          open_staff_question=handoff.open_staff_question
+                                          and membership is not list_exchange.ConversationMembership.CLOSED)
     if review_items.pending_list_move(item) is investigation.NoListMove.ABSENT:
         moved = _moved_report(item, rows.reports, handoff, sources, zone=zone, strict=strict)
     else:

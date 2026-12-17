@@ -84,7 +84,7 @@ class ProductionTargetOnPeer:
 
 @dataclass(frozen=True)
 class Agents:
-    """Every worker and freestanding session, Claude or Codex."""
+    """Every worker, staff session, and freestanding session."""
 
 
 @dataclass(frozen=True)
@@ -266,7 +266,7 @@ def selects(group: BroadcastGroup, entry: roster.RosterEntry, producer_sessions:
         case ProductionTargetOnPeer():
             return False
         case Agents():
-            return entry.role in ("worker", "freestanding")
+            return entry.role in ("worker", "session", "freestanding")
         case Workers():
             return entry.role == "worker"
         case WorkersOfUnit(address, native_address=native_address):

@@ -717,6 +717,15 @@ A failed end retains its transition record for retry.
 `list` reports roles and problems without a network request for a local read.
 An ended identity cannot reopen.
 `new_open=false` in the `roles` group of `config/design_roles.conf` preserves existing roles and refuses new ones.
+The setting `new_open.<host>` overrides `new_open` on that host.
+A live producer, showrunner, or unit director can start a fresh document job when both hosts read `false`.
+The staff authority decides whether to reserve a fresh job after the caller's host reads `false`.
+If either host keeps held roles, `/astra_review` uses a held reviewer when one exists or uses its legacy launch route.
+In that case, `assign.sh --role designer` and `assign.sh --role reviewer` refuse new requests from live callers.
+Test callers take the fresh `/astra_review` route before the held route.
+A staff handoff advances the live job binding. Job completion uses the native ID in the launch record.
+If a handoff changes the native ID before cleanup, the live job stays pending.
+Cleanup keeps the native transcript, saves a copy and a usage receipt, and retires the job worker.
 
 A design role uses `worker.py` operations.
 `worker.py list all --json` gives each retained worker row `name`, `id`, `current_session`, `state`, `role` and `activity`.
@@ -1099,6 +1108,8 @@ Daemon sessions retain their `codex:<thread>` route.
 
 Unit retirement stops workers through the pane worker path.
 DONE closure preserves worker rows and conversations.
+`select_worker` gives the next task to the first idle worker with no hold, in role-number order.
+`worker.py add` without a name uses the same selector. It takes the lowest free name only when no idle worker is free.
 Run cleanup selects workers from its dispatch records and calls `worker.py end` for each selected member.
 `remove_workers.py` resolves the selected staff member before it calls the worker command.
 Shutdown keeps saved Claude child launcher commands in `ClaudeChildResume`.

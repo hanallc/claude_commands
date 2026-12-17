@@ -605,7 +605,7 @@ def _default_edit(role: Role, model: str, target: models_registry.LaunchSettings
 def _apply_default(role_name: str, role: Role, model: str, target: models_registry.LaunchSettings,
                    configuration: models_registry.RegistryEditBase, record: staff.StaffSnapshot, *,
                    revalidate: bool = False) -> int:
-    rows = [row for row in role_rows(record, role) if not _active_document_job(row)]
+    rows = [row for row in role_rows(record, role) if not row.is_document_worker]
     if role.kind == "worker" and target.kind == "claude":
         names = role.worker_roles or ORDINARY_WORKER_ROLES
         rows = [row for row in rows if isinstance(row.role, staff.KnownWorkerRole) and row.role.value in names]
@@ -874,16 +874,14 @@ def _preview_key(key: str) -> str:
     return registry_rows.role_write_address(role_key)[1]
 
 
-def _active_document_job(row: staff.StaffRow) -> bool:
-    return is_test_kind(row.kind) and isinstance(row.job_binding, staff.DocumentJobBinding)
-
-
 def _require_continuing_profile_member(record: staff.StaffSnapshot, member: str, role: Role) -> None:
     if member and role.kind == "worker":
         selected = record.resolve_member_reference(member)
-        if isinstance(selected, staff.StaffRow) and _active_document_job(selected):
+        if isinstance(selected, staff.StaffRow) and selected.is_document_worker:
+            assert isinstance(selected.job_binding, staff.DocumentJobBinding)
             raise ValueError(f"{selected.name}: the active document job keeps its saved profile\n" +
-                             "The job receipt records the model, effort, and account for this launch.")
+                             "The job receipt records the model, effort, and account for this launch. " +
+                             f"Run `/set_model astra-{selected.job_binding.role} MODEL EFFORT` for future role assignments.")
 
 
 def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarget, request_id: str,

@@ -593,6 +593,7 @@ def _file_question(folder: Path, record: update_registration.QuestionRecord, mem
 
 def _read_repair_record(path: Path) -> update_registration.QuestionRecord | None:
     try:
+        # TEMPORARY: removed in List 2973 phase 4
         return update_registration.read_question_record(path, path.parent.parent.name)
     except (OSError, ValueError, update_registration.RegistrationFailure) as error:
         print(f"refused-actions: cannot read a refusal question at {path}: {error}", file=sys.stderr)
