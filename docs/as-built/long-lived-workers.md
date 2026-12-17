@@ -818,11 +818,13 @@ If the child rejects the arguments with exit 2, the active finisher saves the ex
 Other failures remove the automatic queue entry and keep the exit file for reap.
 Worker restore reports a saved exit status and its log path while completion is pending.
 `finish` saves a delivery job, marks the run finished, and removes the command-active marker and the exit file.
-Each finished run has its own delivery process. The finisher starts deliveries in finish order within its folder.
+One finisher schedules deliveries for a folder. It starts one short process per attempt.
+Different workers can receive results in parallel. Each worker receives results in finish order.
+An EX_CONFIG exit stops new deliveries for the folder.
 The next exit can finish while a delivery is in progress.
 The folder finisher reads a record again only when its job, exit, queue link, or signal note changes.
 A result that needs a worker event releases the delivery slot. Later results can then reach other workers.
-The worker event resumes delivery or checks for a receipt. No timer reads the transcript while the result waits.
+The worker event resumes delivery or checks for a receipt. A deferred result waits without a delivery process, a transcript read, or a message lock.
 `start` and `finish-pending` move legacy result entries into `$XDG_STATE_HOME/detached-run-results`.
 The state root defaults to `$HOME/.local/state`.
 The move preserves the queue links and signal notes. Each entry moves with one rename.
@@ -844,10 +846,10 @@ The reaper alerts the director if a finished run still has a failed push and its
 Before the reaper alerts for an unconfirmed push, it checks for a receipt.
 After the supervisor exits, a worker event records a delivery error even if it occurs before pane input.
 The worker event checks for a receipt and alerts the director if delivery fails or remains unconfirmed.
-The delivery process owns retries and alerts for a saved exit.
+The folder finisher schedules retries. The delivery process sends alerts.
 It claims the run's retry lock. The existing delivery and transport locks still protect each send.
 A deferred replay keeps a saved push failure.
-The delivery process uses the retry count and `result_push_retry_seconds` from `detached_runs.conf`.
+The folder finisher uses `result_push_retry_seconds` from `detached_runs.conf` for delayed retries.
 Outcome 81 retries at once. A retry uses the finished record and keeps the same delivery job.
 A delivered result can wait on the next worker reply.
 If that worker is not in a turn, the delivery process ends and keeps `completion_pending`.
