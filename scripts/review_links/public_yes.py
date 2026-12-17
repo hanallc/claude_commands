@@ -9,6 +9,8 @@ to the source of the yes. The public item check reads each pointer and verifies 
 3. The text that nate saw names each public name. In a session record, that is the assistant text before
    the prompt, after the last earlier clear yes, so a question and its answer stay in it. In a saved record,
    each answer keeps only the text of the thing nate answered: a picture, a question, or the item.
+   A Tell keeps only the item fields with no change after the Tell.
+4. A record path to a staff question must be in the state folders.
 
 A pointer that fails a check approves nothing, so a record written by a claim alone does nothing.
 """
@@ -226,7 +228,10 @@ def sources(reference: str) -> tuple[Source, ...]:
                 raise YesRefused(f"Picture {reference} has no List item.")
             return _item_sources(picture["list_item"])
     if "/" in reference:
-        return (Path(reference).expanduser().resolve(),)
+        path = Path(reference).expanduser().resolve()
+        if path.name.startswith("question-") and not path.is_relative_to(state_root().resolve()):
+            raise YesRefused(f"{path} is a staff question outside the state folders.")
+        return (path,)
     return (Session(reference),)
 
 

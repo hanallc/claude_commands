@@ -41,14 +41,25 @@ def list_answers(path: Path, keeper: staff.StaffId) -> Iterator[tuple[NateWords,
     yield from _list_answers(item, picture_text)
 
 
+def _told_text(item: list_records.ListItem, told: int) -> str:
+    """Give the item text that the Tell at log index told answers: a field changed after the Tell gives no text.
+
+    A producer changes the next step each day, so the present text can hold words that nate did not see.
+    """
+    changed = {field for event in item.log[told + 1:] if isinstance(event.what, list_records.FieldChange)
+               for field in event.what.fields}
+    shown = {"title": item.title, "description": item.description, "next_step": item.next_step,
+             "needs_me_sentence": item.needs_me_sentence}
+    return _joined(text for field, text in shown.items() if field not in changed)
+
+
 def _list_answers(item: list_records.ListItem, picture_text: Callable[[str], str]) -> Iterator[tuple[NateWords, str]]:
-    item_text = _joined((item.title, item.description, item.next_step, item.needs_me_sentence))
-    for event in item.log:
+    for index, event in enumerate(item.log):
         if isinstance(event, list_records.ImageAnswerChange):
             yield NateWords(event.what, event.time), picture_text(event.key)
         elif (list_records.is_page_source(event.source) and isinstance(event.what, list_records.PageFeedback)
                 and event.what.action == "tell" and event.what.state == "sent"):
-            yield NateWords(event.what.words, event.time), item_text
+            yield NateWords(event.what.words, event.time), _told_text(item, index)
     for question in item.questions:
         answer = question.answer
         if answer is None:

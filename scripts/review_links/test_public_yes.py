@@ -267,6 +267,26 @@ class PublicYesTests(TestCase):
         self.assertEqual(self.run_record(NAME, source=str(path))[0], 0)
         self.assertEqual(public_yes.approved_names({NAME}), {NAME})
 
+    def test_a_name_written_into_the_item_after_a_tell_is_not_approved_by_it(self) -> None:
+        self.pages()
+        item = self.item("Approve the cable work")
+        _ = the_list.save_feedback(KEEPER.id, item.id, list_records.PageFeedback("clear-yes", "approved"))
+        the_list.deliver_feedback(KEEPER.id, item.id, "clear-yes", lambda _item, sent: replace(sent, state="sent"))
+        _ = the_list.update(KEEPER.id, item.id, {"next_step": f"Add {NAME}."}, source="test")
+        code, text = self.run_record(NAME, source=item.id)
+        self.assertEqual(code, 1, text)
+        self.assertIn(f"does not show {NAME}", text)
+        self.assertEqual(public_yes.approved_names({NAME}), set())
+
+    def test_a_record_path_to_a_staff_question_outside_the_state_folders_refuses(self) -> None:
+        self.pages()
+        path = self.root / "elsewhere" / f"question-{ASKER.id}-fixture.md"
+        path.parent.mkdir()
+        _ = path.write_text("---\nrecord_type: question\n---\n", encoding="utf-8")
+        code, text = self.run_record(NAME, source=str(path))
+        self.assertEqual(code, 1, text)
+        self.assertIn("outside the state folders", text)
+
     def test_a_saved_record_pointer_is_verified_again_at_check_time(self) -> None:
         self.pages()
         item = self.item("Approve the cable names")
