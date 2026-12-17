@@ -1685,7 +1685,7 @@ def _restored_pass_can_close(worker: OpenWorker | StoppedWorker | ClosedWorker, 
             or pass_recorder.assignment_delivery_state(passed, delivery.completion_id)
             is not pass_recorder.AssignmentDeliveryState.ACCEPTED):
         return False
-    handoff = worker_admission._restored_handoff(directory, worker.row.id)  # pyright: ignore[reportPrivateUsage]
+    handoff = worker_admission.restored_handoff(directory, worker.row.id)
     if not isinstance(handoff, worker_admission.CatchUpHandoff) or str(handoff.context) != recovery.get("catch_up_file"):
         return False
     hashes = pass_recorder.object_dict(recovery.get("artifact_hashes")) or {}
