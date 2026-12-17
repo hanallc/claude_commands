@@ -1189,6 +1189,12 @@ def _index_worker_passes(fields: dict[str, object], record: staff.StaffSnapshot)
     return newest
 
 
+def worker_passes(run: Path, record: staff.StaffSnapshot, *,
+                  read: Callable[[Path], dict[str, object]] = run_state) -> dict[StaffId, dict[str, object]]:
+    """Read the newest pass for each worker in one run."""
+    return _index_worker_passes(_run_state(run, read), record)
+
+
 def worker_pass(row: staff.StaffRow, run: Path, *,
                 record: staff.StaffSnapshot | None = None) -> dict[str, object]:
     """Select the fixed participant after checking its current staff parent."""

@@ -407,6 +407,13 @@ If a background batch finishes later, the next swap removes the settled record b
 
 ## Moves, refusals, and workers
 
+The agent-notes refusals step checks Claude refusals and starts eligible account moves first.
+It then reports Codex quota refusals and turns that ended without a reply.
+Each report reads each linked run once and indexes the transcript folders by conversation ID.
+The reports read the newest records first.
+For a possible missing reply, the job verifies the dispatch receipt before it sends a notice to the director.
+The next report reads new records and retries notices that failed.
+
 Account moves use the shared stop and resume API.
 Each recorded session attempt writes a request and one confirmed or failed outcome to `~/.local/state/accounts/moves.jsonl`.
 If the request append fails, the batch reports the error and refuses that member before any stop.
