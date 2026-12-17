@@ -1323,12 +1323,20 @@ def _projection_cache_limit() -> int:
     return conf.read_or_repository("the_list").value("projection_cache_rows", conf.positive_whole)
 
 
+def _trim_projections(limit: int) -> None:
+    while len(_decoded_projections) > limit:
+        del _decoded_projections[next(iter(_decoded_projections))]
+
+
 def _load_list_projection(store: record_store.NumberedRecords, path: Path,
                           index_stamp: record_store.FileStamp, stream: BinaryIO, limit: int, *,
                           repair_revision: tuple[record_store.FileStamp, record_store.FileStamp, str] | None
                           ) -> ValidatedListProjection | UnindexedListRevision:
     kept = _decoded_projections.get(path)
     if kept is not None and kept[0] == index_stamp and kept[1].row.summary.keeper == store.owner:
+        if len(_decoded_projections) > limit:
+            with _list_cache_lock:
+                _trim_projections(limit)
         return kept[1]
     data = cast(_SavedListProjection, json.loads(zlib.decompress(stream.read())))
     if data["version"] != _LIST_PROJECTION_VERSION:
@@ -1366,9 +1374,8 @@ def _load_list_projection(store: record_store.NumberedRecords, path: Path,
     saved = ValidatedListProjection(row, data["stamp"], data["allowance_stamp"], data["zone"])
     with _list_cache_lock:
         _ = _decoded_projections.pop(path, None)
-        while len(_decoded_projections) >= limit:
-            del _decoded_projections[next(iter(_decoded_projections))]
         _decoded_projections[path] = index_stamp, saved
+        _trim_projections(limit)
     return saved
 
 
