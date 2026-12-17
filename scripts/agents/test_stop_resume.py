@@ -11150,7 +11150,7 @@ class MoveNowTests(unittest.TestCase):
             _ = stack.enter_context(patch.object(stop_resume, "running_on_account", return_value=sources[identity]))
             _ = stack.enter_context(patch.object(stop_resume, "resume", new=resume))
             _ = stack.enter_context(patch.object(stop_resume, "_pane_command", return_value=["claude"]))
-            _ = stack.enter_context(patch.object(herdr, "herdr_binary", return_value="fixture"))
+            _ = stack.enter_context(patch.object(pane_reader, "herdr_binary", return_value="fixture"))
             _ = stack.enter_context(patch.object(herdr.Herdr, "run_in_pane", new=run))
             _ = stack.enter_context(patch.object(herdr.Herdr, "run", return_value=""))
             _ = stack.enter_context(patch.object(herdr.Herdr, "submit_opening_prompt", new=submit))
