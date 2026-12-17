@@ -528,6 +528,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/staff_sources.py` | write | active, apply_seed, cli_result, ensure, initial_snapshot, native_id, operation, set_doc, snapshot |
 | `scripts/production/staff_test_support.py` | write | ensure, ensure_worker, initial_snapshot, local_snapshot, move, native_id, operation, set_doc, set_run, set_worktree, snapshot, update_current_session |
 | `scripts/production/stall_watch.py` | read | The snapshot shows the unit's showrunner and the destinations in the merge line. |
+| `scripts/production/stall_watch_test_support.py` | fixture | Creates private staff records and updates unit worktrees and runs. |
 | `scripts/production/store_owner.py` | read | snapshot |
 | `scripts/production/stranded_checkpoints.py` | read | active, StaffRow, StaffSnapshot; finds the active showrunner of a checkpoint's unit |
 | `scripts/production/style_units.py` | read | snapshot |

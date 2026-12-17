@@ -625,12 +625,14 @@ STAFF_CASES = frozenset({
     "WorkerPaneTests", "HeldRolePaneCase", "AddShowrunnerFixture", "AddUnitTestCase",
     "AssignClaudeLauncherFixture", "FolderRenameFixture", "ShutdownFolderRenameFixture",
     "UnitRenameFixture", "UnitTransferFixture", "UnitConfigFixture", "ProducerFixture", "ReviewPageTests",
-    "MergeGateFixture", "MergeCheckpointFixture", "LifecycleFixture", "StylePlanFixture",
+    "MergeGateFixture", "MergeCheckpointFixture", "CheckpointMergeFixture", "StallWatchFixture",
+    "LifecycleFixture", "StylePlanFixture",
     "RegistrationFixture", "ReportFixture", "ChangePageTests", "HookAssignmentFixture",
     "ReviewLinksServerFixture", "ReviewPageFixture",
     "ReviewLinksServerTests", "WorkerCommandTests", "ListPageFixture", "SendFixture",
 })
 CONFIG_CASES = frozenset({
+    "StallWatchFixture",
     "RetireUnitFixture", "MemoryFeedFixture", "StandingCopyFixture",
     "AwsSettingsFixture", "CostFixture", "PageCostFixture", "ConfiguredTestCase", "ShutdownRepositoryFixture",
     "WorkerPaneTests", "ChangePageTests", "NixFixture", "CodexZeroEpisodeFixture", "FolderRenameFixture",
