@@ -3555,6 +3555,31 @@ Start now sends the owner the words `Studio: nate started item N from your queue
 When the item has no time, the message gives the owner a `the_list.py start` command to set its ETA.
 A failed save shows its reason in the queue head and reads the queue again.
 
+#### Move question history on a copy
+
+1. Copy the records to a private directory. Keep the paths relative to the home directory.
+2. Include `.local/state/showrunner`, `.local/state/message/review-asks.jsonl`, and `.local/state/staff/staff.json`.
+3. Include the delivery files and image records under `.local/share/review-links`.
+4. Include the Question notes in `rust/hanadocs/issues` and the tables in `rust/hanadocs/change-review`.
+5. Select a separate private directory for the archive and reports.
+6. Run `scripts/lib/py -m scripts.review_links.move_question_history --root COPY --output REPORT`.
+7. Check `counts.json`, `no-destination.json`, `destinations.json`, and `failures.json` in the report directory.
+8. Repeat the same command after a write failure. Keep the original `history.zip`.
+
+The tool makes one archive before it writes any List item.
+It includes the staff file when present and refuses symbolic links in the copy.
+It checks the sources against the archive on each retry.
+The saved source path in a List item identifies the original destination on a retry.
+The tool reports ambiguous history matches and continues after each invalid JSON line.
+The tool keeps all sources. It sends no messages.
+It checks saved List references, filing reservations, review keys, delivery paths, and owner records.
+Each log line with a question counts as one record. Each picture question counts separately.
+Each delivery file and each Question note counts once.
+The moved count covers records that reach items without question history.
+The merged count covers records that reach items with question history.
+The tool reports missing or conflicting destinations separately from write failures.
+The home directory requires `--live`. The live move needs a separate order after phases 2 and 3 reach main.
+
 #### Question and answer inventory
 
 Review and Studio use the List conversation when they can verify the link to the List item.

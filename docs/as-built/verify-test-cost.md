@@ -181,7 +181,7 @@ The total is 1,618.6 median CPU s over 122 files, largest first.
 | 121 | `test_verify_nix_shell.py` | 0.9 | 7 |
 | 122 | `test_verify_lint_output.py` | 0.6 | 4 |
 
-22 files have no gate record yet, so they have no place in the order:
+The original survey had no gate record for these 22 files:
 
 - `test_verify_admission_signals.py`
 - `test_verify_build_key.py`
@@ -191,7 +191,7 @@ The total is 1,618.6 median CPU s over 122 files, largest first.
 - `test_verify_lint_local_writes.py`
 - `test_verify_mac_disk_leave.py`
 - `test_verify_mac_lint_token.py`
-- `test_verify_mac_only.py`
+- `test_verify_mac_only.py` now covers routing. `test_verify_mac_only_retry.py` covers retries. `test_verify_mac_only_results.py` covers results and fetch failures.
 - `test_verify_python_starts.py`
 - `test_verify_run_place.py`
 - `test_verify_ssh_targets.py`

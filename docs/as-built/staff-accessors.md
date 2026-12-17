@@ -29,6 +29,7 @@ The staff writer permits one current row per known duty. `staff.duty_holder` fin
 It lists each unknown duty and its holder after the known duties.
 Retirement of a row with unknown duties requires a copy that recognizes those duties.
 An exit keeps the duties on their current row. An exited row cannot receive duties.
+`staff.can_take_duty(row, duties)` allows a unit, showrunner or producer. A duty in `SHOWRUNNER_DUTIES` allows only a showrunner.
 
 Alert settings name duties. An unknown name causes a refusal that names the key and value.
 Alerts with a console fallback go to the staff row in `console.conf` under `owner.default` when the duty has no holder.
@@ -53,6 +54,7 @@ Review retries if neither recipient can receive the alert.
 | `showrunner-faults` | `showrunners.conf` `faults_to` |
 | `settings-key-notices` | `settings.conf` `local_key_notice_to` |
 | `aws-spending-guard-alerts` | `send.conf` `failed_lookup_owners` entry for `aws-spending-guard` |
+| `sample-alert-message-agent` | `push_samples`: the holder's name fills the agent values of push text examples (List 3021). Only a showrunner can hold it. |
 | `vault-save-alerts` | Vault save stops (`scripts/maintenance/vault_save.py`, Alerts row 78) |
 | `account-launch-warnings` | Accounts page launch warnings |
 | `build-folder-sweep-alerts` | Build folder notices and nightly sweep failures |
@@ -259,7 +261,7 @@ The folder change updates these files.
 
 - `commands/showrunner/style_report.md`, `commands/showrunner/units.md`
 - `docs/as-built/showrunner-automation.md`, `docs/as-built/staff-accessors.md`, `docs/plans/builds-production-live.md`, `docs/plans/natedev-production.md`, `docs/plans/sdlc-production-live.md`, `docs/production_format.md`
-- `scripts/agents/shutdown_record.py`, `scripts/agents/test_shutdown.py`, `scripts/agents/test_shutdown_cli.py`, `scripts/agents/test_shutdown_record.py`, `scripts/agents/test_stop_resume.py`
+- `scripts/agents/shutdown_record.py`, `scripts/agents/test_shutdown.py`, `scripts/agents/test_shutdown_cli*.py`, `scripts/agents/test_shutdown_record.py`, `scripts/agents/test_stop_resume.py`
 - `scripts/astra/test_design_roles.py`
 - `scripts/bevy_upgrade/cli_test_support.py`, `scripts/bevy_upgrade/test_pins.py`, `scripts/bevy_upgrade/test_upgrade_record.py`, `scripts/bevy_upgrade/test_upgrade_report.py`
 - `scripts/direct/phase_table.py`, `scripts/direct/test_phase_table.py`, `scripts/direct/test_progress_history.py`
@@ -268,7 +270,7 @@ The folder change updates these files.
 - `scripts/production/add_showrunner.py`, `scripts/production/add_showrunner_test_support.py`, `scripts/production/add_unit.py`, `scripts/production/add_unit_test_support.py`, `scripts/production/bind_staff_test_support.py`, `scripts/production/change_review.py`, `scripts/production/checkpoint_run_test_support.py`, `scripts/production/gate_test_support.py`, `scripts/production/merge_checkpoint_test_support.py`, `scripts/production/production_admission.py`, `scripts/production/production_doc.py`, `scripts/production/production_lifecycle.py`, `scripts/production/production_lifecycle_test_support.py`, `scripts/production/promote_showrunner.py`, `scripts/production/rename_test_support.py`, `scripts/production/session_staff.py`, `scripts/production/staff_test_support.py`, `scripts/production/test_add_showrunner.py`, `scripts/production/test_add_unit.py`, `scripts/production/test_change_review.py`, `scripts/production/test_ci_points.py`, `scripts/production/test_demote_showrunner.py`, `scripts/production/test_footer_counts.py`, `scripts/production/test_gate_promotion.py`, `scripts/production/test_log_backup.py`, `scripts/production/test_merge_checkpoint.py`, `scripts/production/test_merge_checkpoint_batch.py`, `scripts/production/test_merge_checkpoint_promotion.py`, `scripts/production/test_production_doc.py`, `scripts/production/test_production_lifecycle.py`, `scripts/production/test_promote_showrunner.py`, `scripts/production/test_prune_phase_notes.py`, `scripts/production/test_session_staff.py`, `scripts/production/test_style_units.py`, `scripts/production/test_tidy_wrapped.py`, `scripts/production/test_unit_phases.py`, `scripts/production/test_waiting.py`, `scripts/production/transfer_unit_test_support.py`, `scripts/production/update_registration_test_support.py`
 - `scripts/review_links/change_page.py`, `scripts/review_links/list_page_test_support.py`, `scripts/review_links/test_branch_page.py`, `scripts/review_links/test_change_page.py`, `scripts/review_links/test_list_page*.py`, `scripts/review_links/test_review_submissions.py`, `scripts/review_links/review_links_test_support.py`, `scripts/review_links/test_serve*.py`
 - `scripts/style/add_style.py`, `scripts/style/ledger_test_support.py`, `scripts/style/style_config.py`, `scripts/style/style_plan_test_support.py`, `scripts/style/test_add_style.py`, `scripts/style/test_coverage_report.py`, `scripts/style/test_standing_checkpoint.py`, `scripts/style/test_style_config.py`, `scripts/style/test_style_proposals.py`, `scripts/style/test_style_sync.py`
-- `scripts/worktree/test_worktrees.py`, `scripts/worktree/worktrees.py`
+- `scripts/worktree/test_worktrees*.py`, `scripts/worktree/worktrees.py`
 
 ## Accessor table
 
@@ -285,6 +287,10 @@ The shared pane launch builder uses `set_home`.
 
 | File | Access | `staff` calls |
 |---|---|---|
+| `scripts/agents/shutdown_cli_test_support.py` | write | The retirement fixture reads `snapshot` and calls `set_worktree` on private staff records. |
+| `scripts/build_queue/memory_feed_test_support.py` | read | The feed fixture builds `StaffSnapshot` values from test rows. |
+| `scripts/copies/standing_copy_test_support.py` | write | The copy fixture calls `set_run` in a private staff file. |
+| `scripts/worktree/worktree_lifecycle_test_support.py` | write | The worktree fixture reads and writes private records with `StaffSnapshot`. |
 | `commands/plan/shrink.md` | read | runtime_id; unit_runs.open_run reads the run pointer |
 | `commands/show_image.md` | read | staff.py get (shell) |
 | `commands/showrunner/promote_unit.md` | read | staff.py get (shell) |
@@ -436,6 +442,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/message/sessions.py` | read | current_session_target |
 | `scripts/message/unit_labels.py` | read | active, snapshot, local_snapshot, OpenRun |
 | `scripts/nightly_review/candidates.py` | read | snapshot, caller_identity, by_current_session |
+| `scripts/notify/push_samples.py` | read | duty_holder gives the sample-alert-message-agent holder name for push text examples |
 | `scripts/notify/pushover.py` | read | snapshot finds the List keeper and the open Go asks for a session.needs_go push |
 | `scripts/production/add_showrunner.py` | write | by_id, cli_result, initial_snapshot, native_id, operation, update_current_session, set_home |
 | `scripts/production/add_showrunner_test_support.py` | read | staff.json path |
@@ -579,6 +586,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/org_chart.py` | read | active gives the producers, showrunners and units of the Studio org chart; StaffRow retirement drops a retired producer. |
 | `scripts/review_links/list_page.py` | read | The staff snapshot supplies owners, the alert showrunner, and the identities for count queries. StaffRow top_item marks the top priority item. |
 | `scripts/review_links/list_question_delivery.py` | read | snapshot gives ListQuestionRouting the staff that route a List question; StaffId names the keeper and the recipient. |
+| `scripts/review_links/move_question_history.py` | read | `local_snapshot` reads the staff file for the question history migration. |
 | `scripts/review_links/prove_list_conversation.py` | read | `local_snapshot` resolves staff on the copied Question records. |
 | `scripts/review_links/list_page_test_support.py` | write | StaffRow, StaffId, StaffRoot and StaffSnapshot build the List page fixture staff; snapshot reads it; set_producer_top_item, clear_producer_top_item and settle_priority_request change the private fixture staff file. |
 | `scripts/review_links/studio_cache.py` | read | The kept Studio page stores the staff snapshot of its render; a changed snapshot renders the page again. |
@@ -608,6 +616,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/statusline/assignment.py` | read | StaffRow.from_json, StaffSnapshot |
 | `scripts/statusline/counts_row.py` | read | record_path, by_id, parent_of, StaffId (StaffRefused exception) |
 | `scripts/statusline/statusline.sh` | read | staff.json (shell) |
+| `scripts/statusline/statusline_test_support.py` | fixture | Creates StaffRow records and writes a private staff.json file. |
 | `scripts/style/add_style.py` | read | snapshot, LiveDoc, WrappedDoc |
 | `scripts/style/coverage_report.py` | read | snapshot |
 | `scripts/style/ledger_test_support.py` | write | apply_seed, initial_snapshot, set_doc |

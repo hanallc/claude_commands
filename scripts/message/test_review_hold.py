@@ -217,6 +217,18 @@ review_hold.release_under_lock(identity, session, sys.stdin.fileno())
         self.assertEqual(review_hold.overdue_messages(BATCH_KEY, FIRST_AT + 179)[1], ())
         self.assertEqual(review_hold.overdue_messages(BATCH_KEY, FIRST_AT + 180)[1], (message,))
 
+    def test_human_prompts_move_the_late_notice_with_the_pending_group(self) -> None:
+        message = review_hold.ReviewMessage("impl", FIRST_AT, "Saved report.")
+        _ = review_hold.keep_producer_message(BATCH_KEY, message, urgent=False)
+        for offset in (40, 80, 120):
+            self.clock = FIRST_AT + offset
+            review_hold.record_user_prompt(BATCH_KEY, self.clock)
+        self.assertEqual(review_hold.overdue_messages(BATCH_KEY, FIRST_AT + 180)[1], ())
+        _ = self.reserve(FIRST_AT + 180)
+        review_hold.record_user_prompt(BATCH_KEY, FIRST_AT + 200)
+        self.assertEqual(review_hold.overdue_messages(BATCH_KEY, FIRST_AT + 239)[1], ())
+        self.assertEqual(review_hold.overdue_messages(BATCH_KEY, FIRST_AT + 240)[1], (message,))
+
     def test_early_timer_reschedules_after_a_typed_input_moves_the_time(self) -> None:
         message = review_hold.ReviewMessage("impl", FIRST_AT, "Saved report.")
         _ = review_hold.keep_producer_message(BATCH_KEY, message, urgent=False)
