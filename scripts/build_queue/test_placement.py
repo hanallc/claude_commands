@@ -23,6 +23,7 @@ import unittest
 from unittest import mock
 from typing import Literal, TextIO, cast, override
 
+from scripts.mac_test import command_capture
 from scripts.build_queue import admission_alerts
 from scripts.build_queue import admission_state
 from scripts.alerts import switch as alert_switch
@@ -5619,11 +5620,11 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 fixture.server.host_requests[key] = request
 
                 def ssh_reply(arguments: Sequence[str],
-                              deadline: offload.CommandDeadline = offload.NO_COMMAND_TIME_LIMIT) -> offload.CommandOutput:
+                              deadline: command_capture.CommandDeadline = command_capture.NO_COMMAND_TIME_LIMIT) -> offload.CommandOutput:
                     self.assertEqual(arguments[0], "ssh")
                     self.assertEqual(arguments[-2], "fixture-box")
                     self.assertIn(free_space.IMPORTANT_USAGE_KEY, arguments[-1])
-                    self.assertIsInstance(deadline, offload.CommandTimeLimit)
+                    self.assertIsInstance(deadline, command_capture.CommandTimeLimit)
                     return offload.CommandOutput(0, "free_gib=1000\nhost=fixture-box\nrc=0\n", "")
 
                 with mock.patch.object(offload.ProcessController, "capture", side_effect=ssh_reply):
@@ -6462,7 +6463,7 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 def __init__(self, key: placement.HostEvidenceKey,
                              probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence],
                              clock: service.Clock, wake: int, interval: float, *, timeout: float,
-                             launch_gate: offload.CaptureLaunchGate | None = None) -> None:
+                             launch_gate: command_capture.CaptureLaunchGate | None = None) -> None:
                     del timeout
                     super().__init__(key, probe, clock, wake, interval, timeout=TEST_HANG_GUARD_SECS,
                                      launch_gate=launch_gate)

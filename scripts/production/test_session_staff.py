@@ -23,7 +23,7 @@ from scripts.message import process_table, sessions
 from scripts.production import session_staff as labels, staff, staff_sources
 from scripts.production.production_doc import Refusal
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, fixture_session, unit_membership
-from scripts.herdr import herdr, launch_records, pane_launch
+from scripts.herdr import pane_reader, herdr, launch_records, pane_launch
 from scripts.herdr.test_herdr import codex_foreground_cases
 
 
@@ -497,10 +497,10 @@ class StatusDiscoveryTests(StaffTestCase):
               mock.patch.object(pane_record, "RECORD_DIR", directory),
               mock.patch.object(pane_record, "running_launch", return_value=candidate),
               mock.patch.object(sessions, "running_sessions", return_value=[record]),
-              mock.patch.object(herdr, "herdr_places", return_value={457: place}),
-              mock.patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
-                  herdr.PaneSessionReport(parent.id), "1", {})) as native,
-              mock.patch.object(herdr.Herdr, "result") as result):
+              mock.patch.object(pane_reader, "herdr_places", return_value={457: place}),
+              mock.patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(
+                  pane_reader.PaneSessionReport(parent.id), "1", {})) as native,
+              mock.patch.object(pane_reader.HerdrReader, "result") as result):
             for case, order in zip(cases[:2], (processes, processes[::-1]), strict=True):
                 with (self.subTest(case=case.name),
                       mock.patch.object(herdr, "herdr_processes", return_value=order)):
@@ -512,7 +512,7 @@ class StatusDiscoveryTests(StaffTestCase):
 
             result.return_value = {"process_info": {"foreground_processes": [
                 {"pid": 457, "argv": ["claude"], "cwd": str(self.root)}]}}
-            native.return_value = herdr.NativeAgentProcess(herdr.EnvironmentThread(child.id), "1", {})
+            native.return_value = pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(child.id), "1", {})
             candidate.update(pid=457, proc_start="2")
             self.assertEqual(labels.repair_marks(), [])
             candidate["proc_start"] = "1"
@@ -558,8 +558,8 @@ class StatusDiscoveryTests(StaffTestCase):
         foreground_test_support.write_argv(proc, 910002, ["zsh"])
         with (mock.patch.dict(os.environ, {"HERDR_PROC": str(proc)}),
               mock.patch.object(herdr, "live_sessions", return_value=[{"name": "agents"}]),
-              mock.patch.object(herdr.Herdr, "listed", return_value=[{"pane_id": "w1:p1"}, {"pane_id": "w2:p1"}]),
-              mock.patch.object(herdr.Herdr, "result", side_effect=read),
+              mock.patch.object(pane_reader.HerdrReader, "listed", return_value=[{"pane_id": "w1:p1"}, {"pane_id": "w2:p1"}]),
+              mock.patch.object(pane_reader.HerdrReader, "result", side_effect=read),
               mock.patch.object(process_table, "snapshot", return_value={
                   910001: process_table.Process(910001, 1, "claude", "claude")}),
               mock.patch.object(herdr, "herdr_processes", return_value=processes), redirect_stderr(errors)):
@@ -578,7 +578,7 @@ class StatusDiscoveryTests(StaffTestCase):
         place = labels.Place("agents", "w1:p1")
         candidate = labels.UnprovedPaneIdentity(frozenset({row.current_session}))
         empty = labels.LabeledSession("", labels.ClaudeNotRunning(), place,
-                                      identity=candidate, empty=herdr.ObservedEmpty(place, 910001))
+                                      identity=candidate, empty=pane_reader.ObservedEmpty(place, 910001))
         unknown = labels.LabeledSession("", labels.ClaudeUnknown("process info denied"),
                                         labels.Place("agents", "w2:p1"), identity=candidate)
         record = staff.snapshot()
@@ -627,10 +627,10 @@ class StatusDiscoveryTests(StaffTestCase):
         for launches in ((launch,), ()):
             with (self.subTest(staff_pane=bool(launches)),
                   mock.patch.object(herdr, "shared_session", return_value=place.session),
-                  mock.patch.object(herdr, "process_environment", return_value={}),
+                  mock.patch.object(pane_reader, "process_environment", return_value={}),
                   mock.patch.object(process_table, "snapshot", return_value={
                       910001: process_table.Process(910001, 1, "codex", "codex")}),
-                  mock.patch.object(herdr, "codex_resume_thread", side_effect=PermissionError("thread read denied")),
+                  mock.patch.object(pane_reader, "codex_resume_thread", side_effect=PermissionError("thread read denied")),
                   labels.anomalies(staff_sources.CodexProcessThreads().check) as lines):
                 grouped = labels.group_labeled_sessions([unknown], record=staff.snapshot(),
                                                         sources=labels.MemberSources(launches))
@@ -692,7 +692,7 @@ class StatusDiscoveryTests(StaffTestCase):
         errors = StringIO()
         with (mock.patch.object(herdr, "live_sessions", return_value=[{"name": "agents"}]),
               mock.patch.object(herdr, "herdr_processes", return_value=processes),
-              mock.patch.object(herdr.Herdr, "listed", return_value=[{"pane_id": place.pane}]),
+              mock.patch.object(pane_reader.HerdrReader, "listed", return_value=[{"pane_id": place.pane}]),
               mock.patch("scripts.production.unit_lookup.sessions.read_registry", return_value=sessions.RegistryRead((), (self.root / "910001.json",))),
               redirect_stderr(errors), labels.anomalies() as lines):
             observed = unit_lookup.observed_session_labels(record=staff.snapshot())
@@ -732,9 +732,9 @@ class StatusDiscoveryTests(StaffTestCase):
         sessions = [codex_daemon.DaemonSession(morty, str(self.root), "idle")]
 
         with (mock.patch.object(herdr, "shared_session", return_value=place.session),
-              mock.patch.object(herdr, "process_environment", return_value={}),
-              mock.patch.object(herdr, "herdr_place_of", return_value=place),
-              mock.patch.object(herdr.Herdr, "result", return_value={
+              mock.patch.object(pane_reader, "process_environment", return_value={}),
+              mock.patch.object(pane_reader, "herdr_place_of", return_value=place),
+              mock.patch.object(pane_reader.HerdrReader, "result", return_value={
                   "pane": {"terminal_title_stripped": "morty | idle"},
                   "process_info": {"foreground_processes": [{"pid": 198033, "argv": ["codex"]}]}}),
               mock.patch.object(codex_daemon, "loaded_sessions", return_value=sessions),
@@ -761,7 +761,7 @@ class StatusDiscoveryTests(StaffTestCase):
         holder_pid, exited_pid = 3276803, 3276804
         with (mock.patch.object(process_start, "process_start", return_value=process_start.Gone()) as read,
               labels.anomalies() as lines):
-            labels.report_anomaly(herdr.process_exit_reason(exited_pid), pid=holder_pid, exited_pid=exited_pid)
+            labels.report_anomaly(pane_reader.process_exit_reason(exited_pid), pid=holder_pid, exited_pid=exited_pid)
             labels.report_anomaly("session record is unreadable", pid=holder_pid)
         read.assert_called_once_with(exited_pid)
         self.assertEqual(lines, [f"anomaly: pid {holder_pid}: session record is unreadable"])
@@ -773,9 +773,9 @@ class StatusDiscoveryTests(StaffTestCase):
         place = labels.Place("agents", "w16:p437")
         info = {"foreground_processes": [{"pid": foreground_pid, "argv": ["claude"]}]}
         holder = herdr.HerdrProcess(holder_pid, place, {}, "claude", "")
-        exit_reason = herdr.process_exit_reason(foreground_pid)
+        exit_reason = pane_reader.process_exit_reason(foreground_pid)
         denied = f"pid {foreground_pid}: permission denied"
-        exit_failure = herdr.NativeRegistryChanging(exit_reason)
+        exit_failure = pane_reader.NativeRegistryChanging(exit_reason)
         cases = (
             (exit_failure, process_start.Gone(), True, (foreground_pid,), False),
             (exit_failure, process_start.Started("test"), True, (foreground_pid,), True),
@@ -789,10 +789,10 @@ class StatusDiscoveryTests(StaffTestCase):
                 starts = {foreground_pid: start, holder_pid: process_start.Gone()}
                 with (foreground_test_support.process_table(self.root / "proc", info),
                       mock.patch.object(herdr, "live_sessions", return_value=[{"name": place.session}]),
-                      mock.patch.object(herdr.Herdr, "listed", return_value=[{"pane_id": place.pane}]),
-                      mock.patch.object(herdr.Herdr, "result", return_value={"process_info": info}),
+                      mock.patch.object(pane_reader.HerdrReader, "listed", return_value=[{"pane_id": place.pane}]),
+                      mock.patch.object(pane_reader.HerdrReader, "result", return_value={"process_info": info}),
                       mock.patch.object(herdr, "herdr_processes", return_value=holders),
-                      mock.patch.object(herdr, "native_process", side_effect=failure),
+                      mock.patch.object(pane_reader, "native_process", side_effect=failure),
                       mock.patch.object(process_start, "process_start", side_effect=starts.__getitem__) as read,
                       labels.anomalies() as lines):
                     observed = unit_lookup.observed_session_labels(registry=sessions.RegistryRead((), ()))

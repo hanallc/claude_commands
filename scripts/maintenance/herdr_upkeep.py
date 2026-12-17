@@ -43,7 +43,7 @@ def upkeep() -> None:
 def _upkeep_herdr() -> None:
     from scripts.accounts import accounts
     from scripts.agents import shutdown_record, stop_resume
-    from scripts.herdr import detection_rules, herdr
+    from scripts.herdr import pane_reader, detection_rules, herdr
     from scripts.production import staff, the_list
 
     if shutdown_record.active():
@@ -53,7 +53,7 @@ def _upkeep_herdr() -> None:
                    float(os.environ.get("HERDR_UPKEEP_DEADLINE", "inf")))
     with operation_deadline.within(deadline), accounts.settings_report_scope():
         _ = herdr.restore_server(herdr.shared_session(),
-            int(operation_deadline.remaining(herdr.PROGRAM_TIMEOUT_SECONDS) * 1000),
+            int(operation_deadline.remaining(pane_reader.PROGRAM_TIMEOUT_SECONDS) * 1000),
             session_kind=herdr.security_session())
         if unavailable := herdr.refresh_pane_shell():
             print(f"herdr-upkeep: pane shell wrapper: {unavailable}", file=sys.stderr)

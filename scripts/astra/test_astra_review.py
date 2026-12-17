@@ -28,7 +28,7 @@ from scripts.direct.recorder_fixture import invoke_recorder
 from scripts.production import test_worker as worker_tests
 from scripts.production.cli_fixture import invoke_cli
 from scripts.herdr.test_worker_panes import PaneWorld
-from scripts.herdr import herdr, pass_notices, side_pane, turn_end, worker_panes
+from scripts.herdr import pane_reader, herdr, pass_notices, side_pane, turn_end, worker_panes
 from scripts.direct import assign, pass_record, progress_history, remove_run_scratch, workers
 from scripts.message import send
 from scripts.lib.signal_test_support import install_signal_pid_guard  # noqa: E402
@@ -254,13 +254,13 @@ class AstraReviewTests(StaffTestCase):
         _ = write_config_fixture(configuration, "new_open=true\n")
         home = self.root / "codex1"
         environment = {"CODEX_HOME": str(home)}
-        pane: herdr.PaneIdentity = {"pane_id": "w1:p0", "workspace_id": "w1", "session_id": caller.current_session}
+        pane: pane_reader.PaneIdentity = {"pane_id": "w1:p0", "workspace_id": "w1", "session_id": caller.current_session}
         with (patch.object(document_job, "explicit_astra_review_settings", return_value=settings),
               patch.object(document_job, "_document_job_launch", return_value=(profile, environment, [])),
               patch.object(herdr, "prepare_agent_environment", return_value=herdr.PreparedAgentEnvironment(self.root, environment)),
               patch.object(herdr, "shared_session", return_value="fixture-herdr"),
-              patch.object(herdr.Herdr, "pane_row", return_value=pane),
-              patch.object(herdr.Herdr, "panes", return_value=[]),
+              patch.object(pane_reader.HerdrReader, "pane_row", return_value=pane),
+              patch.object(pane_reader.HerdrReader, "panes", return_value=[]),
               patch.object(worker_panes, "start_hold", return_value=None),
               patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched(
                   "w1:p1", herdr.PromptNotSubmitted("Fixture acknowledgment lost."))) as start):
@@ -488,7 +488,7 @@ class AstraReviewTests(StaffTestCase):
 
     def test_consultation_that_never_accepts_the_question_fails_and_closes_without_a_report(self) -> None:
         self.fixture.agent.consultation_delivery = "never"
-        with patch.object(herdr, "PROGRAM_TIMEOUT_SECONDS", 0.05):
+        with patch.object(pane_reader, "PROGRAM_TIMEOUT_SECONDS", 0.05):
             result = self.run_script(str(self.document))
         self.assertEqual(result.returncode, 1)
         self.assertIn("question was not accepted", result.stderr)

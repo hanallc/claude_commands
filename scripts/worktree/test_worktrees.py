@@ -46,7 +46,7 @@ from scripts.buildlog.store import host_name
 from scripts.agents import remote, restart, shutdown_record
 from scripts.build_hold import cargo_folder
 from scripts.build_queue import mac_run
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.lib import build_folder_lock, build_folders, build_copies, cargo_output, conf, finished_output, git_exclude, git_files, removal_guard, scratch
 from scripts.lib.conf import UseConfiguredValue
 from scripts.message import sessions
@@ -3985,7 +3985,7 @@ for path in paths:
                 return result
 
             with (patch.dict(os.environ, self.environment, clear=True), redirect_stdout(report := StringIO()),
-                  patch.object(herdr.Herdr, "result", exec_during_query)):
+                  patch.object(pane_reader.HerdrReader, "result", exec_during_query)):
                 self.assertEqual(worktrees.migrate_worktrees(list_file, dry_run=True), 0)
             self.assertIn(f"keep {old}: in use (pids {exec_pid})", report.getvalue())
             return

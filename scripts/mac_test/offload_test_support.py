@@ -856,7 +856,7 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
         program = r'''
 import subprocess
 import sys
-from scripts.mac_test import eligibility, offload
+from scripts.mac_test import command_capture, eligibility, offload
 
 start = offload.time.monotonic()
 clock = [start]
@@ -873,11 +873,11 @@ def capture(self, arguments, *args, **kwargs):
         clock[0] = start + 2
     return answer
 
-def stream(self, arguments, cleanup_limit=offload.NO_COMMAND_TIME_LIMIT):
+def stream(self, arguments, cleanup_limit=command_capture.NO_COMMAND_TIME_LIMIT):
     # The launcher hang guard bounds this wait for the fixture SSH stream to close.
     # The leftover check still uses its configured deadline.
     if isinstance(cleanup_limit, offload.CleanupAfterVerdict):
-        cleanup_limit = offload.NO_COMMAND_TIME_LIMIT
+        cleanup_limit = command_capture.NO_COMMAND_TIME_LIMIT
     answer = real_stream(self, arguments, cleanup_limit)
     clock[0] = start + 3
     return answer

@@ -31,7 +31,7 @@ from scripts.agents.restart import (
     claude_account_model, claude_pane_profile, process_account_home,
     verify_live_pane_profile as verify_live_pane_profile,
 )
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.lib import codex_models_cache, conf, main_publish, models_registry, operation_deadline, registry_rows, session_footer
 from scripts.lib.transcripts import open_transcript
 from scripts.message import codex_daemon
@@ -133,7 +133,7 @@ class CodexTranscriptCursor:
 
     @classmethod
     def before_send(cls, client: herdr.Herdr, pane: str, identity: str) -> CodexTranscriptCursor:
-        process = client.native_pane_process(pane, "codex", operation_deadline.remaining(herdr.PROGRAM_TIMEOUT_SECONDS))
+        process = client.native_pane_process(pane, "codex", operation_deadline.remaining(pane_reader.PROGRAM_TIMEOUT_SECONDS))
         if process.current_identity != identity:
             raise HerdrFailure(f"{pane}: the conversation changed", "wrong_target")
         home = process_account_home(process.environment, "CODEX_HOME", "codex")
@@ -397,7 +397,7 @@ def _claude_selection(pane: unit_lookup.LabeledSession, owner: unit_lookup.LiveC
                       target: models_registry.LaunchSettings) -> models_registry.LaunchSettings:
     try:
         process = herdr.Herdr(pane.place.session).native_pane_process(
-            pane.place.pane, "claude", operation_deadline.remaining(herdr.PROGRAM_TIMEOUT_SECONDS))
+            pane.place.pane, "claude", operation_deadline.remaining(pane_reader.PROGRAM_TIMEOUT_SECONDS))
         if process.current_identity != owner.session_id:
             raise ValueError("the process changed conversations")
         if isinstance(pane.generation, session_staff.ProvedProcessGeneration) and (
@@ -1132,7 +1132,7 @@ def _account_move_pending(row: staff.StaffRow, operation: str) -> bool:
 
 
 def _account_process_home(client: herdr.Herdr, pane: str, identity: str, family: staff.NativeFamily) -> Path:
-    native = client.native_pane_process(pane, family, herdr.PROGRAM_TIMEOUT_SECONDS)
+    native = client.native_pane_process(pane, family, pane_reader.PROGRAM_TIMEOUT_SECONDS)
     if native.current_identity != identity:
         raise ValueError("the destination native owner is unproved")
     variable = "CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"

@@ -153,7 +153,7 @@ from functools import cache, partial
 from io import StringIO
 from pathlib import Path
 from stat import S_ISREG
-from typing import TYPE_CHECKING, Literal, NamedTuple, NoReturn, NotRequired, TextIO, TypedDict, cast, get_args, overload
+from typing import TYPE_CHECKING, BinaryIO, Literal, NamedTuple, NoReturn, NotRequired, TextIO, TypedDict, cast, get_args, overload
 
 from scripts.accounts import claude_login
 from scripts.alerts import registry, switch
@@ -455,6 +455,7 @@ class RelayRetryBlocked(PostmasterOwner):
 
 
 class RelayTranscriptReceipt(TypedDict):
+    offsets: NotRequired[dict[str, int]]
     session: str
     text: str
     body_sha256: NotRequired[str]
@@ -2779,6 +2780,28 @@ def transcript_relay_envelope(content: str) -> re.Match[str] | None:
     return CLAUDE_RELAY_ENVELOPE.fullmatch(content)
 
 
+def relay_transcript_offsets(session: str) -> dict[str, int]:
+    """Save the byte size of each plain transcript before the relay writes."""
+    offsets: dict[str, int] = {}
+    with suppress(OSError, ValueError, RuntimeError):
+        for source in sessions.transcript_locations(session):
+            with suppress(OSError, ValueError):
+                if source.suffix != ".zst":
+                    status = source.stat()
+                    if S_ISREG(status.st_mode):
+                        offsets[f"{status.st_dev}:{status.st_ino}"] = status.st_size
+    return offsets
+
+
+def relay_scan_offset(offsets: dict[str, int] | None, stream: BinaryIO) -> int:
+    """Start at zero for new, replaced, or truncated transcripts."""
+    if not offsets:
+        return 0
+    status = os.fstat(stream.fileno())
+    offset = offsets.get(f"{status.st_dev}:{status.st_ino}", 0)
+    return offset if 0 <= offset <= status.st_size else 0
+
+
 def relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool:
     from scripts.production import worker_admission
 
@@ -2787,9 +2810,10 @@ def relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool:
         for source in sessions.transcript_locations(receipt["session"]):
             operation_deadline.check()
             timeout = operation_deadline.remaining()
-            with closing(worker_admission.transcript_records(
-                    source, decode_timeout=None if timeout == math.inf else timeout)) as records:
-                for record in records:
+            with transcripts.open_transcript(source, decode_timeout=None if timeout == math.inf else timeout) as stream:
+                offsets = receipt.get("offsets")
+                offset = relay_scan_offset(offsets, stream)
+                for record in worker_admission.transcript_stream_records(stream, offset=offset):
                     operation_deadline.check()
                     if isinstance(record, worker_admission.TornTranscriptRecord):
                         continue
@@ -2822,13 +2846,16 @@ def relay_body_receipt(message: Message, session: str, sent_at: str) -> RelayTra
     return RelayTranscriptReceipt(session=session, text="", sent_at=sent_at, body_sha256=hashlib.sha256(body.encode()).hexdigest())
 
 
-def relay_recovery_receipt(message: Message, options: Options, result: Result, sent_at: str
+def relay_recovery_receipt(message: Message, options: Options, result: Result, sent_at: str, offsets: dict[str, int]
                            ) -> RelayTranscriptReceipt | None:
     attempt = message.claude_attempt
     if (isinstance(result, UncertainRelayDelivery) and message.key is not None
             and (options.kept_entry is not None or message.key.startswith("worker-completion:"))
             and isinstance(attempt, ClaudeDeliveryAttempt) and not isinstance(attempt.recipient, RelayProcessRecipient)):
-        return relay_body_receipt(message, conversation_recipient(attempt.recipient).conversation, sent_at)
+        receipt = relay_body_receipt(message, conversation_recipient(attempt.recipient).conversation, sent_at)
+        if offsets:
+            receipt["offsets"] = offsets
+        return receipt
     return None
 
 
@@ -2904,7 +2931,7 @@ def scan_fallback_transcripts(receipt: RelayTranscriptReceipt, offsets: dict[str
             timeout = operation_deadline.remaining()
             with transcripts.open_transcript(path, decode_timeout=None if timeout == math.inf else timeout) as stream:
                 size = os.fstat(stream.fileno()).st_size
-                offset = cursor["offset"] if cursor is not None else 0
+                offset = cursor["offset"] if cursor is not None else relay_scan_offset(receipt.get("offsets"), stream)
                 offset = offset if 0 <= offset <= size else 0
 
                 def checkpoint(position: int) -> None:
@@ -2970,11 +2997,11 @@ def director_relay_transcript_received(receipt: RelayTranscriptReceipt) -> bool 
     def matches(record: dict[str, object]) -> bool:
         return _director_receipt_in_record(record, receipt["text"])
 
-    return _scan_relay_transcript(receipt["session"], matches)
+    return _scan_relay_transcript(receipt["session"], matches, receipt.get("offsets"))
 
 
 def _scan_relay_transcript(
-    session: str, matches: Callable[[dict[str, object]], bool],
+    session: str, matches: Callable[[dict[str, object]], bool], offsets: dict[str, int] | None = None,
 ) -> bool | DirectorScanIncomplete | Exception:
     """Return a match, a miss with its completeness, or the first scan error."""
     from scripts.production import worker_admission
@@ -3021,7 +3048,8 @@ def _scan_relay_transcript(
                                     except FileNotFoundError:
                                         incomplete = True
                                         continue
-                                    for record in worker_admission.transcript_stream_records(stream):
+                                    offset = relay_scan_offset(offsets, stream)
+                                    for record in worker_admission.transcript_stream_records(stream, offset=offset):
                                         operation_deadline.check()
                                         if isinstance(record, dict) and matches(record):
                                             matched = True
@@ -3371,7 +3399,9 @@ def mark_direct_relay_write(claim: DirectRelayClaim,
     unconfirmed = RelayAcceptanceUnconfirmed(stage="relay-unconfirmed", entry_id=claim.entry_id,
         owner_pid=reservation["owner_pid"], owner_start=reservation["owner_start"])
     if not isinstance(receipt, NoRelayTranscriptReceipt):
-        unconfirmed["transcript_receipt"] = receipt
+        saved_receipt = receipt.copy()
+        saved_receipt["offsets"] = relay_transcript_offsets(receipt["session"])
+        unconfirmed["transcript_receipt"] = saved_receipt
     try:
         refused = start_write()
         if refused is None:
@@ -6613,7 +6643,7 @@ def _release_codex_pane_claim(key: str, recipient: StableRecipient, started: dat
 
 def _submit_codex_batch_pane(key: str, recipient: CodexPaneRecipient, text: str, timeout: float,
                              acceptance: SendAcceptance) -> Result:
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader
     from scripts.lib.script_envelope import script_prompt
 
     prompt = script_prompt(f"{text}\n\nBatch receipt: {key}")
@@ -6629,7 +6659,7 @@ def _submit_codex_batch_pane(key: str, recipient: CodexPaneRecipient, text: str,
     except DeliveryReservationLost:
         refuse_codex_batch_submission(key)
         raise
-    except herdr.HerdrCommandNotStarted as error:
+    except pane_reader.HerdrCommandNotStarted as error:
         _save_transport_proof(acceptance, "rejected")
         refuse_codex_batch_submission(key)
         return Result("failed", str(error))
@@ -6643,7 +6673,7 @@ def _submit_codex_batch_pane(key: str, recipient: CodexPaneRecipient, text: str,
 def _submit_codex_pane(message: Message, recipient: CodexPaneRecipient, text: str, timeout: float, *,
                        repeat: timedelta | None, logical_recipient: str, aliases: tuple[str, ...]) -> Result:
     """Save the key claim before the pane can receive the prompt."""
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader
 
     key = message.key
     if message.review_batch and key is not None:
@@ -6683,11 +6713,11 @@ def _submit_codex_pane(message: Message, recipient: CodexPaneRecipient, text: st
             _ = _release_codex_pane_claim(key, identity, started, error)
         raise
     except (herdr_types.HerdrFailure, OSError) as error:
-        if isinstance(error, herdr.HerdrCommandNotStarted):
+        if isinstance(error, pane_reader.HerdrCommandNotStarted):
             _save_transport_proof(message.acceptance, "rejected")
         if key is None:
             return Result("failed", str(error))
-        if isinstance(error, herdr.HerdrCommandNotStarted):
+        if isinstance(error, pane_reader.HerdrCommandNotStarted):
             return _release_codex_pane_claim(key, identity, started, error, acceptance=message.acceptance)
         confirmation_error = str(error) or CODEX_PANE_UNCONFIRMED
     else:
@@ -7669,6 +7699,9 @@ def director_completion_deadline() -> Generator[None]:
 
 def director_attempt_receipt(key: str, session: str, address: str, attempt: PendingDelivery,
                              entry_id: str) -> RelayTranscriptReceipt:
+    saved = attempt.get("postmaster")
+    if saved and saved["stage"] == "relay-unconfirmed" and saved["entry_id"] == entry_id and "transcript_receipt" in saved:
+        return saved["transcript_receipt"]
     target = attempt.get("recipient")
     conversation = address.removeprefix(SESSION_PREFIX) if address.startswith(SESSION_PREFIX) else session
     if target is not None and target["kind"] != "relay-process":
@@ -8151,7 +8184,7 @@ def _prompt_pane(place: HerdrPlace, text: str, *, target: str, timeout: float,
                  before_prompt: Callable[[], None] = lambda: None,
                  acceptance: SendAcceptance = ORDINARY_SEND_ACCEPTANCE) -> None:
     """Submit text and require the selected pane to start a turn."""
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader, herdr
 
     def submission_starts() -> None:
         acceptance.start()
@@ -8164,7 +8197,7 @@ def _prompt_pane(place: HerdrPlace, text: str, *, target: str, timeout: float,
         client.prompt(place.pane, text, target=target, proof=proof, on_submission=submission)
     except (herdr_types.HerdrFailure, OSError) as error:
         if not submission.may_have_submitted:
-            raise herdr.HerdrCommandNotStarted(str(error)) from error
+            raise pane_reader.HerdrCommandNotStarted(str(error)) from error
         raise
 
 
@@ -8489,7 +8522,7 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                         ) -> Result | WorkerResultHolderRelay | WorkerResultSubmitted:
     """Deliver to a proved pane or retain the message through its holder."""
     from scripts.herdr import worker_panes
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader, herdr
 
     holder = membership.parent_of(worker)
     worker_only = isinstance(receipt, (WorkerResultProbe, WorkerResultSubmission)) and receipt.worker_only
@@ -8615,7 +8648,7 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                             checking_target or isinstance(error, _WorkerResultReadinessFailure)):
                         return WorkerResultNotReady("retry", reason)
                     if isinstance(receipt, OrdinaryWorkerMessage):
-                        if isinstance(error, herdr.HerdrCommandNotStarted):
+                        if isinstance(error, pane_reader.HerdrCommandNotStarted):
                             _save_transport_proof(acceptance, "rejected")
                         if isinstance(batch_prompt, LegacyWorkerBatchPrompt):
                             if submission.may_have_submitted:
@@ -8632,7 +8665,7 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                         missing_target = (isinstance(error, herdr_types.HerdrFailure)
                                           and error.code in ("pane_not_found", "agent_not_found"))
                         if (not attempting_input or missing_target
-                                or isinstance(error, (herdr.HerdrCommandNotStarted, herdr.AgentBlocked))):
+                                or isinstance(error, (pane_reader.HerdrCommandNotStarted, pane_reader.AgentBlocked))):
                             result_submission.may_have_submitted = False
                             return WorkerResultNotSubmitted("retry", reason)
                     else:
@@ -11135,9 +11168,14 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                     attempt = replace(attempt, direct_relay_claim=DirectRelayClaim(
                         postmaster_identity.key, postmaster_identity.to, entry_id))
                 # The claim clock rounds to seconds. Two relay attempts can start in the same second.
+                offsets: dict[str, int] = {}
+                target = attempt.claude_attempt
+                if (attempt.key and (options.kept_entry is not None or attempt.key.startswith("worker-completion:"))
+                        and isinstance(target, ClaudeDeliveryAttempt) and not isinstance(target.recipient, RelayProcessRecipient)):
+                    offsets = relay_transcript_offsets(conversation_recipient(target.recipient).conversation)
                 relay_started = datetime.now(timezone.utc).isoformat()
                 delivered_message, relayed = relay_and_queue(attempt, timeout)
-                receipt = relay_recovery_receipt(delivered_message, options, relayed, relay_started)
+                receipt = relay_recovery_receipt(delivered_message, options, relayed, relay_started, offsets)
                 completed = complete_postmaster_fallback(postmaster_identity, stable, entry_id, started, relayed, receipt=receipt)
                 if isinstance(completed, RelayTriesExhausted):
                     claim_result = completed

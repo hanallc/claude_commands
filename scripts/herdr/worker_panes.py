@@ -33,7 +33,7 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Protocol, Literal, cast, final
 
 from scripts.accounts import moves, role_map, session_state
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.herdr import herdr_types
 from scripts.lib import conf, file_lock, models_registry, nix_env, operation_deadline, unit_runs
 from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT
@@ -643,7 +643,7 @@ def _uncertain(row: staff.StaffRow, reason: str) -> UncertainWorker:
 
 def _worker_reuse_reason(pane: herdr.UnknownPane) -> str:
     if pane.codex_identity_pending:
-        return f"{pane.pane}: {herdr.PaneSessionsStarting.CODEX_IDENTITY.value}"
+        return f"{pane.pane}: {pane_reader.PaneSessionsStarting.CODEX_IDENTITY.value}"
     return pane.reason
 
 
@@ -862,10 +862,10 @@ def worker_state(observed: WorkerPane) -> Literal["idle", "busy", "unknown"]:
 
 
 def selected_pane(panes: Sequence[Mapping[str, object]], candidates: Sequence[Mapping[str, object]],
-                  name: str) -> Mapping[str, object] | herdr.NoPane:
+                  name: str) -> Mapping[str, object] | pane_reader.NoPane:
     """Require one candidate with a unique terminal."""
     if not candidates:
-        return herdr.NoPane(name)
+        return pane_reader.NoPane(name)
     if len(candidates) != 1:
         raise ValueError(f"{name}: several panes match")
     pane = candidates[0]
@@ -1983,7 +1983,7 @@ def kept_settings(settings: models_registry.LaunchSettings, arguments: Sequence[
     for argument in remaining:
         if argument == "--":
             break
-        flag, value = herdr.codex_option(argument, remaining, extra_value_options=("--effort",))
+        flag, value = pane_reader.codex_option(argument, remaining, extra_value_options=("--effort",))
         if flag not in {"--model", "-m", "--effort", "-c", "--config"}:
             continue
         if flag in {"-c", "--config"}:
@@ -2196,14 +2196,14 @@ def _codex_read_only(arguments: Sequence[str], *, directory: Path | None = None)
 
 def require_review_process(client: herdr.Herdr, pane: str, paths: EnrolledPaths) -> None:
     """Prove the running worker uses the review tools in main."""
-    info = herdr.json_object(client.result("pane", "process-info", "--pane", pane).get("process_info"), "review launch")
-    owner = herdr.foreground_pane_owner(info)
-    if not isinstance(owner, (herdr.ProvedCodexForeground, herdr.ProvedClaudeForeground)):
+    info = pane_reader.json_object(client.result("pane", "process-info", "--pane", pane).get("process_info"), "review launch")
+    owner = pane_reader.foreground_pane_owner(info)
+    if not isinstance(owner, (pane_reader.ProvedCodexForeground, pane_reader.ProvedClaudeForeground)):
         raise ValueError("the running showrunner review process is unproved")
     if not isinstance(owner.cwd, str) or Path(owner.cwd).resolve() != paths.main:
         raise ValueError("the retained showrunner worker does not run in main")
     actual = owner.arguments
-    if isinstance(owner, herdr.ProvedCodexForeground):
+    if isinstance(owner, pane_reader.ProvedCodexForeground):
         if _codex_read_only(actual, directory=paths.main):
             return
     elif _claude_read_only(actual):
@@ -2219,9 +2219,9 @@ class RetainedWorkerToolPolicy:
 def _live_policy(worker: OpenWorker, policy: LaunchPolicy, client: herdr.Herdr, *,
                  same_role: bool) -> RetainedWorkerToolPolicy | Literal[False] | UncertainWorker:
     try:
-        info = herdr.json_object(client.result("pane", "process-info", "--pane", worker.pane).get("process_info"), "worker launch policy")
-        owner = herdr.foreground_pane_owner(info)
-        if isinstance(owner, (herdr.NoForegroundAgent, herdr.UnprovedForegroundOwner)) or owner.kind != policy.settings.kind:
+        info = pane_reader.json_object(client.result("pane", "process-info", "--pane", worker.pane).get("process_info"), "worker launch policy")
+        owner = pane_reader.foreground_pane_owner(info)
+        if isinstance(owner, (pane_reader.NoForegroundAgent, pane_reader.UnprovedForegroundOwner)) or owner.kind != policy.settings.kind:
             return _uncertain(worker.row, "running launch policy is unproved")
         expected = _policy_arguments(policy)
         actual = owner.arguments
@@ -2240,7 +2240,7 @@ def _live_policy(worker: OpenWorker, policy: LaunchPolicy, client: herdr.Herdr, 
             hook_arguments = _turn_end_arguments(policy.settings.kind)
             return RetainedWorkerToolPolicy(actual) if not hook_arguments or hook_arguments in pairs else False
         if policy.settings.kind == "claude" and ["--model", policy.settings.model] not in pairs:
-            launched = herdr.read_foreground_pane_owner(owner, {})
+            launched = pane_reader.read_foreground_pane_owner(owner, {})
             expected = models_registry.claude_arguments(expected, launched.environment)
         actual_options = pairs + [actual[-1:]] if policy.tools is ToolAccess.BOUND_DESIGN else pairs
         if all(expected[index:index + 2] in actual_options for index in range(0, len(expected), 2)):
@@ -2260,28 +2260,28 @@ def _claude_role_config(environment: dict[str, str], cwd: Path) -> Path:
     registered = False
     for path in (settings, cwd / ".claude/settings.json", cwd / ".claude/settings.local.json", managed):
         try:
-            config = herdr.json_object(cast(object, json.loads(path.read_text(encoding="utf-8"))), str(path))
+            config = pane_reader.json_object(cast(object, json.loads(path.read_text(encoding="utf-8"))), str(path))
         except FileNotFoundError:
             continue
         if config.get("disableAllHooks") is True:
             raise ValueError(f"{path} disables native hooks")
         if config.get("allowManagedHooksOnly") is True:
             raise ValueError(f"{path} allows only managed native hooks")
-        settings_env = herdr.json_object(config.get("env", {}), str(path))
+        settings_env = pane_reader.json_object(config.get("env", {}), str(path))
         for key in ("HOME", "PATH", "CLAUDE_CONFIG_DIR", DESIGN_ROLE_ENV, DESIGN_ID_ENV, DESIGN_GENERATION_ENV):
             if key in settings_env and settings_env[key] != environment.get(key):
                 raise ValueError(f"{path} changes {key} for the native hook")
         if path != settings:
             continue
-        hooks = herdr.json_object(config.get("hooks", {}), str(path))
+        hooks = pane_reader.json_object(config.get("hooks", {}), str(path))
         groups = hooks.get("PreToolUse", [])
         if not isinstance(groups, list):
             raise ValueError(f"{path} has invalid PreToolUse hooks")
         for entry in cast(list[object], groups):
-            group = herdr.json_object(entry, str(path))
+            group = pane_reader.json_object(entry, str(path))
             handlers = group.get("hooks", [])
             if group.get("matcher") == "*" and isinstance(handlers, list):
-                registered |= any(herdr.json_object(handler, str(path)).get("command") == command
+                registered |= any(pane_reader.json_object(handler, str(path)).get("command") == command
                                   for handler in cast(list[object], handlers))
     if not registered:
         raise ValueError(f"{settings} lacks the native role hook")
@@ -2360,12 +2360,12 @@ def _private_client_environment(prepared: herdr.PreparedAgentEnvironment,
 
 
 def _interrupted_pane(parent: staff.StaffRow, name: str, evidence: PaneEvidence,
-                      client: herdr.Herdr) -> Mapping[str, object] | herdr.NoPane | StartRefused | UncertainWorker | ProcessUnknownWorker:
+                      client: herdr.Herdr) -> Mapping[str, object] | pane_reader.NoPane | StartRefused | UncertainWorker | ProcessUnknownWorker:
     """Recover an interrupted start only when no record or native staff owner claims its pane."""
     parents = evidence.scan.found.get(parent.id, [])
     tab = _text(parents[0], "tab_id") if len(parents) == 1 else ""
     if not tab:
-        return herdr.NoPane(name)
+        return pane_reader.NoPane(name)
     try:
         records = pane_launch.read_strict(pane_launch.record_directory() / f"{client.session}.json")
         record = staff.snapshot()
@@ -2380,7 +2380,7 @@ def _interrupted_pane(parent: staff.StaffRow, name: str, evidence: PaneEvidence,
                           and (not (identities := pane_launch.native_sessions(client, pane))
                                or reference.session in identities)]
             selected = selected_pane(evidence.panes, candidates, name)
-            if not isinstance(selected, herdr.NoPane):
+            if not isinstance(selected, pane_reader.NoPane):
                 return selected
         # Interrupted worker starts use names only before a native identity and launch record exist.
         for label in (agent_name(parent, name), name):
@@ -2393,18 +2393,18 @@ def _interrupted_pane(parent: staff.StaffRow, name: str, evidence: PaneEvidence,
                     return StartRefused(StartRefusal.PANE_NOT_AT_SHELL, "recovery pane holds another live staff session")
                 try:
                     identities = pane_launch.native_sessions(client, pane)
-                except (herdr.CodexPaneStarting, herdr.CodexSessionPending):
+                except (pane_reader.CodexPaneStarting, pane_reader.CodexSessionPending):
                     identities = set[str]()
                 except (herdr_types.HerdrFailure, OSError, ValueError) as error:
                     return ProcessUnknownWorker(parent, _text(pane, "pane_id"), _text(pane, "terminal_id"), str(error))
                 if not identities:
                     pending.append(pane)
             selected = selected_pane(evidence.panes, pending, name)
-            if not isinstance(selected, herdr.NoPane):
+            if not isinstance(selected, pane_reader.NoPane):
                 return selected
     except (herdr_types.HerdrFailure, OSError, ValueError) as error:
         return _uncertain(parent, str(error))
-    return herdr.NoPane(name)
+    return pane_reader.NoPane(name)
 
 
 def _parent_split(pane: str, ratio: float, label: str) -> herdr.SplitPane:
@@ -2422,7 +2422,7 @@ def _destination(parent: staff.StaffRow, name: str, evidence: PaneEvidence,
     pane = _interrupted_pane(parent, name, evidence, client)
     if isinstance(pane, (StartRefused, UncertainWorker, ProcessUnknownWorker)):
         return pane
-    if not isinstance(pane, herdr.NoPane):
+    if not isinstance(pane, pane_reader.NoPane):
         identity, terminal = str(pane["pane_id"]), str(pane["terminal_id"])
         if not isinstance(client.pane_activity(identity), herdr.PaneAtShell):
             reason = next((_worker_reuse_reason(item) for item in evidence.scan.unknown if item.pane == identity
@@ -2437,12 +2437,12 @@ def _destination(parent: staff.StaffRow, name: str, evidence: PaneEvidence,
                    if _text(pane, "terminal_id") in evidence.layout_terminals and _text(pane, "tab_id") == tab)
     if not workers:
         return _parent_split(_text(parent_pane, "pane_id"), ratio, label)
-    layout = herdr.json_object(client.socket_request("layout.export", tab_id=tab).get("layout"), "worker layout")
+    layout = pane_reader.json_object(client.socket_request("layout.export", tab_id=tab).get("layout"), "worker layout")
     nodes = [layout.get("root")]
     ordered: list[str] = []
     parent_in_layout = False
     while nodes:
-        node = herdr.json_object(nodes.pop(), "layout node")
+        node = pane_reader.json_object(nodes.pop(), "layout node")
         if node.get("type") == "pane":
             pane = _text(node, "pane_id")
             parent_in_layout = parent_in_layout or pane == _text(parent_pane, "pane_id")
@@ -2624,7 +2624,7 @@ def wait_first_turn(client: herdr.Herdr, pane: str, deadline: float, *, session:
     while time.monotonic() < deadline:
         try:
             with operation_deadline.within(deadline):
-                session = session or client.native_session(pane, "codex", operation_deadline.remaining(herdr.PROGRAM_TIMEOUT_SECONDS))
+                session = session or client.native_session(pane, "codex", operation_deadline.remaining(pane_reader.PROGRAM_TIMEOUT_SECONDS))
         except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
             failure = str(error)
             _ = Event().wait(max(0, min(herdr.PANE_POLL_SECONDS, deadline - time.monotonic())))
@@ -2638,12 +2638,12 @@ def wait_first_turn(client: herdr.Herdr, pane: str, deadline: float, *, session:
 
 
 def _codex_start_session(client: herdr.Herdr, pane: str, *,
-                         pane_row: Mapping[str, object] | herdr.PaneNotRead = herdr.PANE_NOT_READ) -> str:
-    row = client.pane_row(pane) if isinstance(pane_row, herdr.PaneNotRead) else pane_row
-    if isinstance(row, herdr.NoPane):
+                         pane_row: Mapping[str, object] | pane_reader.PaneNotRead = pane_reader.PANE_NOT_READ) -> str:
+    row = client.pane_row(pane) if isinstance(pane_row, pane_reader.PaneNotRead) else pane_row
+    if isinstance(row, pane_reader.NoPane):
         raise herdr_types.HerdrFailure("Codex pane is missing")
     if row.get("session_id"):
-        return client.native_session(pane, "codex", herdr.PROGRAM_TIMEOUT_SECONDS, pane_row=row)
+        return client.native_session(pane, "codex", pane_reader.PROGRAM_TIMEOUT_SECONDS, pane_row=row)
     return first_turn_session(client, pane, str(row.get("terminal_id", "")))
 
 
@@ -2652,7 +2652,7 @@ def unpublished_cleanup_text(result: UnpublishedWorker) -> str:
     return result.cleanup.value.format(pane=result.pane)
 
 
-def _uses_dispatch_run(process: herdr.NativeAgentProcess, run: Path) -> bool:
+def _uses_dispatch_run(process: pane_reader.NativeAgentProcess, run: Path) -> bool:
     directory = process.environment.get("UNIT_RUN_DIR") or process.environment.get("PLAN_DELEGATE_BOARD_DIR")
     return bool(directory and Path(directory).is_absolute() and Path(directory).resolve() == run.resolve())
 
@@ -2732,19 +2732,19 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
         pane = _interrupted_pane(owner, name.value, evidence, client)
         if isinstance(pane, (StartRefused, UncertainWorker, ProcessUnknownWorker)):
             return pane
-        if isinstance(pane, herdr.NoPane) and isinstance(claim, staff.DesignWorkerClaim):
+        if isinstance(pane, pane_reader.NoPane) and isinstance(claim, staff.DesignWorkerClaim):
             from scripts.astra import design_roles
 
             if design_roles.private_start_needs_recovery_pane(claim):
                 return AdmissionRefused("the interrupted design launch has no proved recovery pane")
-        if not isinstance(pane, herdr.NoPane):
+        if not isinstance(pane, pane_reader.NoPane):
             pane = dict(pane)
             identity = _text(pane, "pane_id")
             unknown = next((item for item in evidence.scan.unknown if item.pane == identity), None)
             try:
                 activity = client.pane_activity(identity)
                 if unknown is not None:
-                    info = herdr.json_object(client.result("pane", "process-info", "--pane", identity).get("process_info"),
+                    info = pane_reader.json_object(client.result("pane", "process-info", "--pane", identity).get("process_info"),
                                              "recovery process info")
                     if not (policy.settings.kind == "codex" and herdr.codex_without_session(info)):
                         return ProcessUnknownWorker(owner, identity, _text(pane, "terminal_id"), _worker_reuse_reason(unknown))
@@ -2760,7 +2760,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                         target = (moves.test_member_account("workers" if family == "codex" else "showrunners")
                                   if test_worker else None)
                         running = client.native_pane_process(identity, policy.settings.kind,
-                            herdr.PROGRAM_TIMEOUT_SECONDS, pane_row=pane)
+                            pane_reader.PROGRAM_TIMEOUT_SECONDS, pane_row=pane)
                         if target is not None:
                             variable = "CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"
                             home = Path(running.environment.get(variable) or Path.home() / f".{family}")
@@ -2785,7 +2785,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                 recorder_lock.close()
                 try:
                     native = (_codex_start_session(client, identity, pane_row=pane) if policy.settings.kind == "codex" else
-                              client.native_session(identity, policy.settings.kind, herdr.PROGRAM_TIMEOUT_SECONDS, pane_row=pane))
+                              client.native_session(identity, policy.settings.kind, pane_reader.PROGRAM_TIMEOUT_SECONDS, pane_row=pane))
                     if policy.settings.kind == "codex":
                         entry = client.codex_launch(identity)
                         entry["name"] = name.value
@@ -2882,7 +2882,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
             if isinstance(matches, RetainedWorkerToolPolicy):
                 try:
                     pane_row = next(pane for pane in evidence.panes if pane.get("pane_id") == current.pane)
-                    launched = client.native_pane_process(current.pane, policy.settings.kind, herdr.PROGRAM_TIMEOUT_SECONDS, pane_row=pane_row)
+                    launched = client.native_pane_process(current.pane, policy.settings.kind, pane_reader.PROGRAM_TIMEOUT_SECONDS, pane_row=pane_row)
                 except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
                     if explicit or berth_session or passed.get("status") != "active":
                         return _uncertain(current.row, f"running launch environment is unproved: {error}")
@@ -3045,7 +3045,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
         launches.append(launched)
         launch_destinations[launched.pane] = launch_destination
         pane = client.pane_row(launched.pane)
-        if isinstance(pane, herdr.NoPane) or not (terminal := pane.get("terminal_id", "")):
+        if isinstance(pane, pane_reader.NoPane) or not (terminal := pane.get("terminal_id", "")):
             raise herdr_types.HerdrFailure("launched terminal is missing")
         if isinstance(launch_destination, herdr.ExistingPane) and terminal != launch_destination.terminal:
             raise herdr_types.HerdrFailure("launched terminal changed")
@@ -3071,7 +3071,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
             pane_launch.write(pane_launch.record_directory() / f"{client.session}.json", entry)
             first_turn_launches[launched.pane] = entry
         else:
-            native = client.native_session(launched.pane, policy.settings.kind, herdr.PROGRAM_TIMEOUT_SECONDS)
+            native = client.native_session(launched.pane, policy.settings.kind, pane_reader.PROGRAM_TIMEOUT_SECONDS)
         if deferred_opening is not None:
             client.prompt(launched.pane, deferred_opening.text, target=native,
                           proof=herdr.SubmitStarts(int(start_seconds * 1000)))
@@ -3092,7 +3092,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
             try:
                 terminal = launch_terminals.get(pane, "")
                 observed = client.pane_row(pane)
-                if not terminal or isinstance(observed, herdr.NoPane) or not observed.get("terminal_id"):
+                if not terminal or isinstance(observed, pane_reader.NoPane) or not observed.get("terminal_id"):
                     raise herdr_types.HerdrFailure("launched terminal is missing")
                 if observed.get("terminal_id") != terminal:
                     raise herdr_types.HerdrFailure("launched terminal changed")
@@ -3101,7 +3101,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                     raise herdr_types.HerdrFailure("launched process identity is unavailable")
                 proved = identity
                 if switching or isinstance(launch_destinations[pane], herdr.ExistingPane):
-                    proved = client.native_session(pane, policy.settings.kind, herdr.PROGRAM_TIMEOUT_SECONDS, pane_row=observed)
+                    proved = client.native_session(pane, policy.settings.kind, pane_reader.PROGRAM_TIMEOUT_SECONDS, pane_row=observed)
                 if client.pane_agent_process(pane, terminal) != process:
                     raise herdr_types.HerdrFailure("launched agent process changed")
                 if switching or isinstance(launch_destinations[pane], herdr.ExistingPane):
@@ -3194,13 +3194,13 @@ class _ParkedTerminalLaunch(progress_history.ParkedWorkerLaunch):
 
 def _parked_launch(worker: OpenWorker, client: herdr.Herdr) -> _ParkedTerminalLaunch:
     herdr.forget_pane_evidence(client.session, worker.pane)
-    info = herdr.json_object(client.result("pane", "process-info", "--pane", worker.pane).get("process_info"),
+    info = pane_reader.json_object(client.result("pane", "process-info", "--pane", worker.pane).get("process_info"),
                              "worker launch policy")
-    owner = herdr.foreground_pane_owner(info)
+    owner = pane_reader.foreground_pane_owner(info)
     pane = client.pane_row(worker.pane)
-    if (not isinstance(owner, (herdr.ProvedCodexForeground, herdr.ProvedClaudeForeground))
-            or isinstance(pane, herdr.NoPane) or pane.get("terminal_id") != worker.terminal
-            or herdr.read_foreground_pane_owner(owner, pane).current_identity != worker.row.current_session):
+    if (not isinstance(owner, (pane_reader.ProvedCodexForeground, pane_reader.ProvedClaudeForeground))
+            or isinstance(pane, pane_reader.NoPane) or pane.get("terminal_id") != worker.terminal
+            or pane_reader.read_foreground_pane_owner(owner, pane).current_identity != worker.row.current_session):
         raise ValueError("the worker launch does not match the pane")
     settings = kept_settings(models_registry.LaunchSettings(owner.kind, "", "", ""), owner.arguments)
     pairs = dict(zip(owner.arguments, owner.arguments[1:]))
@@ -3338,11 +3338,11 @@ def _layout(parent: StaffId, evidence: PaneEvidence, *, layout_deadline: float |
                 holder = " ".join(error.holder.split()) or "an unknown process"
                 print(f"herdr {client.session}:{tab}: skipped worker layout. The slot holder is {holder}.", file=sys.stderr)
                 continue
-            layout = herdr.json_object(client.socket_request("layout.export", tab_id=tab).get("layout"), "worker layout")
+            layout = pane_reader.json_object(client.socket_request("layout.export", tab_id=tab).get("layout"), "worker layout")
             terminals = {pane["pane_id"] for pane in panes
                          if pane.get("terminal_id", "") in selected and pane.get("tab_id", "") == tab}
             def balance(value: object, path: list[bool]) -> set[str]:
-                node = herdr.json_object(value, "layout node")
+                node = pane_reader.json_object(value, "layout node")
                 if node.get("type") == "pane":
                     return {_text(node, "pane_id")}
                 first = balance(node.get("first"), [*path, False])

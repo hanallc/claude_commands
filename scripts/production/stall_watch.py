@@ -28,7 +28,6 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from datetime import time as clock
 from enum import Enum
-from fnmatch import fnmatchcase
 from pathlib import Path
 from socket import gethostname
 from textwrap import dedent
@@ -56,6 +55,7 @@ from scripts.lib.user_zone import user_zone
 
 from scripts.production import showrunners, staff, session_staff
 from scripts.production import checkpoint_store, stranded_checkpoints, unit_lookup
+from scripts.production.delegate import DELEGATE_ASK_RULES, DELEGATE_PREFIXES, ask_prefixes, ask_rules
 from scripts.production.development_roles import is_test_kind
 from scripts.production.production_doc import Refusal as ProductionRefusal, read_production
 from scripts.production.session_pane import HerdrFailure, agent_status, read_place
@@ -71,7 +71,7 @@ from scripts.lib.transcripts import TranscriptEntry as TranscriptEntry  # noqa: 
 from scripts.lib.transcripts import blocks_of, claude_helper_transcripts, transcript_entry, transcript_fields  # noqa: E402
 from scripts.message import sessions  # noqa: E402
 
-from scripts.herdr import herdr, worker_panes  # noqa: E402
+from scripts.herdr import pane_reader, herdr, worker_panes  # noqa: E402
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable, Iterator
@@ -100,13 +100,8 @@ BLOCKED = herdr.AgentStatus.BLOCKED
 # herdr states of a session that is not in a turn.
 AT_REST = (herdr.AgentStatus.IDLE, herdr.AgentStatus.DONE)
 PROMPT_TEXT_ID = "stall_watch.permission_prompt"
-TOP_PRIORITY_PREFIXES = (
-    *((f"{root}scripts/lib/py", f"{root}scripts/production/the_list.py", "top-priority", "--id")
-      for root in ("~/.claude/", "/home/natepiano/.claude/", "/Users/natepiano/.claude/",
-                   "/Users/natemccoy/.claude/", "")),
-    ("./scripts/lib/py", "scripts/production/the_list.py", "top-priority", "--id"),
-)
-TOP_PRIORITY_ASK_RULES = tuple(f"Bash({' '.join(prefix)} *)" for prefix in TOP_PRIORITY_PREFIXES)
+TOP_PRIORITY_PREFIXES = ask_prefixes("the_list.py", "top-priority", "--id")
+TOP_PRIORITY_ASK_RULES = ask_rules(TOP_PRIORITY_PREFIXES)
 ENV_COMMANDS = ("env", "/bin/env", "/usr/bin/env")
 ENV_DIRECTORY = ("-C", "--chdir")
 SHELL_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
@@ -457,7 +452,7 @@ def process_session(pid: int) -> str:
     if sys.platform == "darwin":
         # The Mac has no /proc; herdr reads the environment from ps.
         try:
-            values = herdr.darwin_process_environment(pid)
+            values = pane_reader.darwin_process_environment(pid)
         except (HerdrFailure, subprocess.SubprocessError, OSError):
             return ""
     else:
@@ -1563,31 +1558,35 @@ def prompt_owner(watch: WatchedUnit | WatchedShowrunner, recipient: PromptRecipi
         "--to", recipient.address, "--from", SENDER, "--key", key, "--text", text, send_script=SEND, urgent=False))
 
 
-def top_priority_command(call: PendingTool | None) -> str | None:
-    """Identify a Bash call to change top priority."""
+def ask_commands(call: PendingTool | None, prefixes: tuple[tuple[str, ...], ...]
+                 ) -> Iterator[tuple[str, tuple[shell_syntax.Word, ...]]]:
+    """Return the full Bash command and the arguments after each matching prefix."""
     if call is None or call.name != "Bash":
-        return None
+        return
     command = call.input.get("command")
     if not isinstance(command, str):
-        return None
+        return
     try:
         program = shell_syntax.parse(command)
     except ValueError:
-        return None
-    return command if has_top_priority_call(program) else None
+        return
+    for words in simple_command_words(program):
+        for prefix in prefixes:
+            if len(words) > len(prefix) and all(
+                word.keyword(expected) for word, expected in zip(words, prefix, strict=False)
+            ):
+                yield command, words[len(prefix):]
 
 
-def has_top_priority_call(program: shell_syntax.Program) -> bool:
+def simple_command_words(program: shell_syntax.Program) -> Iterator[tuple[shell_syntax.Word, ...]]:
     for part in program.commands:
         if isinstance(part, shell_syntax.SimpleCommand):
-            if top_priority_words(part.words):
-                return True
-        elif part.kind in ("alternatives", "branch") and has_top_priority_call(part.body):
-            return True
-    return False
+            yield without_environment(part.words)
+        elif part.kind in ("alternatives", "branch"):
+            yield from simple_command_words(part.body)
 
 
-def top_priority_words(words: tuple[shell_syntax.Word, ...]) -> bool:
+def without_environment(words: tuple[shell_syntax.Word, ...]) -> tuple[shell_syntax.Word, ...]:
     while words:
         first = words[0]
         if first.segments and isinstance(segment := first.segments[0], shell_syntax.Literal) and (
@@ -1600,49 +1599,26 @@ def top_priority_words(words: tuple[shell_syntax.Word, ...]) -> bool:
                 words = words[2:]
         else:
             break
-    return any(len(words) > len(prefix) and all(
-        word.keyword(expected) for word, expected in zip(words, prefix, strict=False)
-    ) for prefix in TOP_PRIORITY_PREFIXES)
-
-
-def delegate_command_words(command: str) -> list[shell_syntax.LiteralWord | shell_syntax.ExpandedWord]:
-    try:
-        parsed = shell_syntax.parse(command).commands
-    except ValueError:
-        return []
-    if not parsed or not isinstance(first := parsed[0], shell_syntax.SimpleCommand):
-        return []
-    words = [word.literal() for word in first.words]
-    if (len(words) >= 3 and isinstance(words[0], shell_syntax.LiteralWord)
-            and file_name(words[0].text) == "env" and words[1].text == "-C"):
-        words = words[3:]
-    if words and isinstance(words[0], shell_syntax.LiteralWord) and (
-            words[0].text.endswith("/lib/py") or re.fullmatch(r"python(?:3(?:\.\d+)?)?", file_name(words[0].text))):
-        words = words[1:]
     return words
 
 
-def delegate_command(call: PendingTool) -> tuple[str, str] | None:
-    from scripts.production.delegate import DELEGATE_ASK_RULE
+def top_priority_command(call: PendingTool | None) -> str | None:
+    match = next(ask_commands(call, TOP_PRIORITY_PREFIXES), None)
+    return match[0] if match else None
 
-    command = call.input.get("command") if call.name == "Bash" else None
-    if not isinstance(command, str) or not fnmatchcase(command, DELEGATE_ASK_RULE[5:-1]):
-        return None
-    words = delegate_command_words(command)
-    if (len(words) != 5 or not isinstance(words[0], shell_syntax.LiteralWord)
-            or not (words[0].text == "scripts/production/delegate.py"
-                    or words[0].text.endswith("/scripts/production/delegate.py"))
-            or [words[1].text, words[3].text] != ["--to", "--words"]):
-        return None
-    if isinstance(words[2], shell_syntax.LiteralWord) and words[2].text.strip():
-        return command, words[2].text
+
+def delegate_command(call: PendingTool | None) -> tuple[str, str] | None:
+    for command, arguments in ask_commands(call, DELEGATE_PREFIXES):
+        if len(arguments) != 4 or not arguments[0].keyword("--to") or not arguments[2].keyword("--words"):
+            continue
+        target = arguments[1].literal()
+        if isinstance(target, shell_syntax.LiteralWord) and target.text.strip():
+            return command, target.text
     return None
 
 
 def top_priority_screen(pane: str, command: str, *, has_description: bool) -> bool:
     """Compare the Bash command field with the pending call."""
-    from scripts.production.delegate import DELEGATE_ASK_RULE
-
     if credential_prompt(pane):
         return False
 
@@ -1660,7 +1636,7 @@ def top_priority_screen(pane: str, command: str, *, has_description: bool) -> bo
         elif labels[i].startswith("Rule "):
             reason = TOP_PRIORITY_RULE_REASON.fullmatch(" ".join(filter(None, labels[i:end])))
             if reason is not None and reason["rule"] in (
-                *TOP_PRIORITY_ASK_RULES, DELEGATE_ASK_RULE, "Bash(*the_list.py top-priority*--id*)"
+                *TOP_PRIORITY_ASK_RULES, *DELEGATE_ASK_RULES, "Bash(*the_list.py top-priority*--id*)"
             ):
                 end = i
 
@@ -2809,7 +2785,7 @@ def checkpoint_pass(payload: str) -> None:
 
 
 def tick(now: float, *, deadline: float = math.inf) -> int:
-    with herdr.pane_snapshot() as read_panes:
+    with pane_reader.pane_snapshot() as read_panes:
         return _watch_pass(now, deadline=deadline, read_panes=read_panes)
 
 
@@ -2829,7 +2805,7 @@ def checkpoint_tick(now: float, *, deadline: float) -> None:
         checkpoint_diagnostic(str(error))
 
 
-def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[herdr.PaneIdentity]]) -> int:
+def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list[pane_reader.PaneIdentity]]) -> int:
     scan_started = time.time()
     deadline = min(deadline, time.monotonic() + 110)
     PROMPT_WARNINGS.clear()
@@ -2900,7 +2876,7 @@ def _watch_pass(now: float, *, deadline: float, read_panes: Callable[[str], list
                             agent = LiveCodexInspection(name, thread, pid)
                         case unit_lookup.ProvedAbsentUnit(pane=unit_lookup.LabeledSession(
                                 claude=unit_lookup.ClaudeNotRunning() as agent,
-                                empty=herdr.ObservedEmpty()) as unit):
+                                empty=pane_reader.ObservedEmpty()) as unit):
                             pass
                         case _:
                             continue

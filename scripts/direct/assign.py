@@ -1113,7 +1113,7 @@ def launch(target: worker_panes.PaneTarget, policy: worker_panes.LaunchPolicy, *
 
 def execute_consultation(args: Arguments, cwd: Path) -> int:
     """Start a consultation without a staff row."""
-    from scripts.herdr import herdr, herdr_types, side_pane, worker_panes
+    from scripts.herdr import pane_reader, herdr, herdr_types, side_pane, worker_panes
     from scripts.lib import conf
     from scripts.lib.atomic_file import write_text_atomic
     from scripts.production import worker_admission
@@ -1140,7 +1140,7 @@ def execute_consultation(args: Arguments, cwd: Path) -> int:
             return 0
         opened = current
         client = herdr.Herdr(herdr.shared_session())
-        deadline = time.monotonic() + herdr.PROGRAM_TIMEOUT_SECONDS
+        deadline = time.monotonic() + pane_reader.PROGRAM_TIMEOUT_SECONDS
         while True:
             try:
                 thread = client.native_session(current.pane, "codex", max(0, deadline - time.monotonic()))
@@ -1150,7 +1150,7 @@ def execute_consultation(args: Arguments, cwd: Path) -> int:
                     raise
                 _ = threading.Event().wait(max(0, min(0.1, deadline - time.monotonic())))
         process = client.pane_agent_process(current.pane, current.terminal)
-        home = Path(herdr.process_environment(process.pid).get("CODEX_HOME") or Path.home() / ".codex")
+        home = Path(pane_reader.process_environment(process.pid).get("CODEX_HOME") or Path.home() / ".codex")
         source = worker_admission.codex_transcript_source(thread, home)
         reply = staff_worker.consultation_reply(client, current.pane, source, question)
         write_text_atomic(Path(args.reply_file), reply + "\n")

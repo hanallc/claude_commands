@@ -32,7 +32,7 @@ from scripts.herdr import herdr_types  # noqa: E402
 from scripts.production import tidy_wrapped  # noqa: E402
 from scripts.production import unit_lookup  # noqa: E402
 from scripts.herdr import pane_launch
-from scripts.herdr import herdr  # noqa: E402
+from scripts.herdr import pane_reader, herdr  # noqa: E402
 from scripts.agents import pane_record, detached_run_process  # noqa: E402
 from scripts.lib.process_failure import failure_detail  # noqa: E402
 from scripts.lib.atomic_file import write_bytes_atomic, write_text_atomic
@@ -274,7 +274,7 @@ def processes_inside(worktree: Path) -> list[int]:
         return _darwin_processes_inside(worktree)
     found: list[int] = []
     root = worktree.resolve()
-    for entry in herdr.proc_root().iterdir():
+    for entry in pane_reader.proc_root().iterdir():
         if not entry.name.isdigit():
             continue
         try:
@@ -840,9 +840,9 @@ def _director_move_processes(row: staff.StaffRow) -> DirectorMoveProcesses:
         observed = herdr.read_conversation(str(row.current_session))
         if isinstance(observed, herdr.LiveConversation) and len(observed.pids) == 1:
             pid = observed.pids[0]
-            if herdr.native_process(pid, observed.kind).current_identity == row.current_session:
+            if pane_reader.native_process(pid, observed.kind).current_identity == row.current_session:
                 roots = frozenset({pid})
-                place = herdr.herdr_place_of(pid)
+                place = pane_reader.herdr_place_of(pid)
                 if isinstance(place, herdr.HerdrPlace):
                     shell = pane_record.pane_shell_pid(place)
                     ancestors: set[int] = set()
@@ -890,7 +890,7 @@ def move_processes_inside(row: staff.StaffRow, folder: Path, *,
         if isinstance(observed, herdr.LiveConversation):
             for pid in observed.pids:
                 try:
-                    if herdr.native_process(pid, observed.kind).current_identity != member.current_session:
+                    if pane_reader.native_process(pid, observed.kind).current_identity != member.current_session:
                         continue
                 except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError):
                     pass
@@ -1403,7 +1403,7 @@ def showrunner_resume_account(row: staff.StaffRow, kind: Literal["claude", "code
 def read_showrunner_account(row: staff.StaffRow, launch: SessionLaunch) -> accounts.AccountSelection:
     live = herdr.read_conversation(row.current_session)
     if isinstance(live, herdr.LiveConversation) and len(live.pids) == 1:
-        process = herdr.native_process(live.pids[0], live.kind)
+        process = pane_reader.native_process(live.pids[0], live.kind)
         if process.current_identity != row.current_session:
             raise RenameRefused(f"{row.name}: the native session changed before the move")
         key = "CLAUDE_CONFIG_DIR" if live.kind == "claude" else "CODEX_HOME"

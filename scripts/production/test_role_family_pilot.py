@@ -26,7 +26,7 @@ from scripts.direct import assign
 from scripts.hooks import codex_hooks
 from scripts.hooks.test_codex_hooks import STUB
 from scripts.agents.test_catch_up import claude_record, codex_item, codex_message
-from scripts.herdr import herdr, pane_launch, worker_panes
+from scripts.herdr import pane_reader, herdr, pane_launch, worker_panes
 from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lib import conf, conf_fixture, models_registry, session_folder
 from scripts.lint.memory_test_support import write_config_fixture
@@ -387,7 +387,7 @@ status.accounts.age_limit_seconds=45
         reply = f"{reply_text}\nDONE {job_id}"
         foreground: list[herdr.ForegroundLaunch] = []
         prompts: list[str] = []
-        pane: herdr.PaneIdentity = {"pane_id": "w1:p1", "workspace_id": "w1", "terminal_id": "fixture-terminal",
+        pane: pane_reader.PaneIdentity = {"pane_id": "w1:p1", "workspace_id": "w1", "terminal_id": "fixture-terminal",
                                     "session_id": None}
         closed = self.root / "document-pane-closed"
         closed.unlink(missing_ok=True)
@@ -434,7 +434,7 @@ status.accounts.age_limit_seconds=45
             else:
                 self.assertIn('model_reasoning_effort="xhigh"', options)
             pane["session_id"] = native
-            process = herdr.NativeAgentProcess(herdr.PaneSessionReport(native), "fixture-start", environment)
+            process = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(native), "fixture-start", environment)
             foreground.append(herdr.ForegroundLaunch(process, 123, cwd, options))
             return started
 
@@ -537,8 +537,8 @@ status.accounts.age_limit_seconds=45
         def observe(_pane: str, _family: staff.NativeFamily) -> herdr.ForegroundLaunch:
             return foreground[-1]
 
-        def pane_row(selected: str) -> herdr.PaneIdentity | herdr.NoPane:
-            return herdr.NoPane(selected) if closed.exists() else pane
+        def pane_row(selected: str) -> pane_reader.PaneIdentity | pane_reader.NoPane:
+            return pane_reader.NoPane(selected) if closed.exists() else pane
 
         args = ["--role", role, "--request-id", request, "--profile-name", profile,
                 "--prompt", str(brief), "--cwd", str(checkout), "--document", document.name]
@@ -552,15 +552,15 @@ status.accounts.age_limit_seconds=45
               patch.object(accounts, "configured_launch_account", return_value=account),
               patch.object(herdr, "prepare_agent_environment", side_effect=prepare),
               patch.object(herdr, "shared_session", return_value="pilot"),
-              patch.object(herdr, "herdr_binary", return_value="fixture-herdr"),
-              patch.object(herdr.Herdr, "result", side_effect=pane_result),
-              patch.object(herdr.Herdr, "run", return_value=""),
+              patch.object(pane_reader, "herdr_binary", return_value="fixture-herdr"),
+              patch.object(pane_reader.HerdrReader, "result", side_effect=pane_result),
+              patch.object(pane_reader.HerdrReader, "run", return_value=""),
               patch.object(herdr.Herdr, "run_in_pane", side_effect=run_in_pane),
               patch.object(herdr.Herdr, "command_terminal", return_value=pane["terminal_id"]),
               patch.object(herdr.Herdr, "composer", return_value=herdr.ComposerInput("")),
               patch.object(herdr.Herdr, "start_command", side_effect=start_command),
-              patch.object(herdr.Herdr, "codex_launch", side_effect=herdr.CodexSessionPending),
-              patch.object(herdr.Herdr, "pane_row", side_effect=pane_row),
+              patch.object(herdr.Herdr, "codex_launch", side_effect=pane_reader.CodexSessionPending),
+              patch.object(pane_reader.HerdrReader, "pane_row", side_effect=pane_row),
               patch.object(herdr.Herdr, "foreground_launch", side_effect=observe),
               patch.object(herdr.Herdr, "prompt", side_effect=submit)):
             result = invoke_cli(assign, assign.main, args, env, checkout)
@@ -714,7 +714,7 @@ status.accounts.age_limit_seconds=45
                 destination = staff.native_id(options[options.index("--session-id") + 1])
                 self.assertEqual(Path(environment["TMPDIR"]), session_folder.folder_for(self.root / "sessions", destination))
             self.assertEqual(permission_arguments(options), expected_permissions)
-            native = herdr.NativeAgentProcess(herdr.PaneSessionReport(destination), "fixture-start", environment.copy())
+            native = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(destination), "fixture-start", environment.copy())
             foreground.append(herdr.ForegroundLaunch(native, 123, str(directory), [kind, *options]))
 
         def run_in_pane(pane: str, command: list[str], *, terminal: str = "", exit_marker: str = "") -> None:
@@ -744,9 +744,9 @@ status.accounts.age_limit_seconds=45
         def observe(_pane: str, _family: staff.NativeFamily) -> herdr.ForegroundLaunch:
             return foreground[-1]
 
-        with patch.object(herdr, "herdr_binary", return_value="fixture-herdr"):
+        with patch.object(pane_reader, "herdr_binary", return_value="fixture-herdr"):
             client = herdr.Herdr("pilot")
-        pane_row: herdr.PaneIdentity = {"pane_id": "pilot-pane", "terminal_id": "pilot-terminal", "workspace_id": "w1",
+        pane_row: pane_reader.PaneIdentity = {"pane_id": "pilot-pane", "terminal_id": "pilot-terminal", "workspace_id": "w1",
                                        "session_id": None}
         with ExitStack() as patches:
             _ = patches.enter_context(patch.object(accounts, "check_profile_switch_account", return_value=account))
@@ -766,7 +766,7 @@ status.accounts.age_limit_seconds=45
             _ = patches.enter_context(patch.object(client, "composer", return_value=herdr.ComposerInput("")))
             _ = patches.enter_context(patch.object(client, "start_command", side_effect=start_command))
             _ = patches.enter_context(patch.object(client, "run_in_pane", side_effect=run_in_pane))
-            _ = patches.enter_context(patch.object(client, "codex_launch", side_effect=herdr.CodexSessionPending))
+            _ = patches.enter_context(patch.object(client, "codex_launch", side_effect=pane_reader.CodexSessionPending))
             _ = patches.enter_context(patch.object(client, "foreground_launch", side_effect=observe))
             _ = patches.enter_context(patch.object(client, "prompt", side_effect=prompt))
             _ = patches.enter_context(patch.object(client, "wait_for_prompt_input", return_value=herdr.PromptInputReady(idle=True)))
