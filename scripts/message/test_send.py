@@ -12203,13 +12203,33 @@ with open(sys.argv[1], "a") as lock:
         self.assertEqual(len(self.relayed), 4)
         self.assertEqual(queue.call_count, 2)
 
-    def test_staff_repeat_checks_do_not_use_native_or_raw_claims(self) -> None:
+    def test_staff_repeat_finds_deliveries_to_current_and_former_sessions(self) -> None:
+        started = send.now()
+        identity = staff.StaffId("fixed")
+        former = staff.OwnerReceipt(identity, staff.StaffId("middle"), "claude", send.machine(), started)
+        self.session("fixed", "original")
+        self.session("current", "resources")
+        for current, previous in (("fixed", "fixed"), ("current", "current"), ("current", "fixed"), ("current", "middle")):
+            with self.subTest(current=current, previous=previous):
+                self.staff_rows = {"fixed": staff.StaffRow(identity, "unit", "resources", staff.StaffRoot(),
+                    current_session=staff.StaffId(current), unit_type=staff.UnitDetails("direct"), owner_receipts=(former,))}
+                key = f"review:{current}-{previous}"
+                claims = {f"session:{previous}": started.isoformat()}
+                _ = (self.root / "keys.json").write_text(json.dumps({key: {"last": claims}}))
+                for flags in ([], ["--recipient-key", "fixed", "--review-delivery"]):
+                    result = self.send("--to", "staff:fixed", "--key", key, "--repeat-minutes", "30",
+                                       "--text", "Notice", *flags)
+                    self.assertEqual(result.outcome, "skipped", result.detail)
+                    self.assertEqual(self.claims(key), claims)
+        self.assertEqual(self.relayed, [])
+
+    def test_staff_repeat_checks_do_not_use_unrelated_sessions_or_raw_claims(self) -> None:
         self.session("current", "resources")
         self.staff_rows = {"fixed": staff.StaffRow(staff.StaffId("fixed"), "unit", "resources", staff.StaffRoot(),
                                                   current_session=staff.StaffId("current"), unit_type=staff.UnitDetails("direct"))}
         started = send.now()
         socket_address = f"uds:{self.root / 'current.sock'}"
-        native_claims = {address: started.isoformat() for address in ("session:current", socket_address)}
+        native_claims = {address: started.isoformat() for address in ("session:unrelated", socket_address)}
         path = self.root / "keys.json"
         _ = path.write_text(json.dumps({"notice": {"last": native_claims}}))
         options = local_options(["--to", "fixed", "--key", "notice", "--repeat-minutes", "30", "--text", "Notice"])

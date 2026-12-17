@@ -896,6 +896,7 @@ class Message:
     urgent: bool = False
     once_per_key: bool = False
     producer_repeat_aliases: tuple[str, ...] = field(default=(), compare=False, repr=False)
+    staff_session_aliases: tuple[str, ...] = field(default=(), compare=False, repr=False)
     direct_relay_claim: DirectRelayClaim | NoDirectRelayClaim = field(
         default_factory=NoDirectRelayClaim, compare=False, repr=False)
     message_kind: review_hold.SessionMessageKind = review_hold.SessionMessageKind.ORDINARY
@@ -2448,6 +2449,37 @@ def repeat_window_applies(message: Message) -> bool:
     return message.message_kind is not review_hold.SessionMessageKind.USER_ANNOUNCEMENT
 
 
+def with_staff_session_aliases(message: Message, recipient: ClaudeRecipientIdentity | NoRelayReplyMailbox,
+                               membership: staff.StaffSnapshot, repeat: timedelta | None) -> Message:
+    if message.key is None or repeat is None or not isinstance(recipient, StaffClaudeRecipient):
+        return message
+    addresses = [recipient.current.address, f"session:{recipient.staff_id}"]
+    row = membership.by_id(recipient.staff_id)
+    if row is not None:
+        addresses.extend(f"session:{receipt.native_session}" for receipt in row.owner_receipts
+                         if receipt.staff_id == row.id and receipt.family == "claude")
+    return replace(message, staff_session_aliases=tuple(dict.fromkeys(addresses)))
+
+
+def staff_session_delivery(message: Message, state: KeyState, pending: Mapping[str, PendingDelivery],
+                           repeat: timedelta | None, at: datetime) -> RepeatAccepted | None:
+    """Check completed session deliveries without claiming the native queue or its pending sends."""
+    if not message.staff_session_aliases or repeat is None or message.key is None or not repeat_window_applies(message):
+        return None
+    for address in message.staff_session_aliases:
+        last = state["last"].get(address)
+        if last is None or accepted_wait(state, address, last) is not None:
+            continue
+        attempt = pending.get(address)
+        if attempt is not None and attempt["started"] == last:
+            reservation = attempt.get("postmaster")
+            if not reservation or reservation["stage"] != "resolved" or reservation["outcome"] != "delivered":
+                continue
+        if at - datetime.fromisoformat(last) < repeat:
+            return RepeatAccepted(key_window_skip_reason(message.key, address, last, repeat.total_seconds() / 60))
+    return None
+
+
 def recorded_delivery(message: Message, repeat: timedelta | None, at: datetime, *,
                       live: bool = False, aliases: tuple[str, ...] = (), push: PushIdentity | None = None
                       ) -> ClaimGranted | RepeatAccepted | RepeatPending:
@@ -2483,6 +2515,8 @@ def recorded_delivery(message: Message, repeat: timedelta | None, at: datetime, 
                     return RepeatAccepted(
                         key_window_skip_reason(message.key, USER if push else address, last, minutes),
                         accepted_wait(state, address, last))
+            if prior := staff_session_delivery(message, state, pending, repeat, at):
+                return prior
     return ClaimGranted()
 
 
@@ -3665,6 +3699,8 @@ def claim(message: Message, recipient: StableRecipient, repeat: timedelta | None
                 wait = next((wait for alias in addresses if state["last"].get(alias) == last
                              and (wait := accepted_wait(state, alias, last)) is not None), None)
                 return RepeatAccepted(key_window_skip_reason(message.key, recipient.value, last, minutes), wait)
+        if prior := staff_session_delivery(message, state, pending, repeat, at):
+            return prior
         attempt = (codex_pane_attempt if codex_pane_attempt is not None
                    else PendingDelivery(started=at.isoformat(), limit_seconds=delivery_limit))
         if isinstance(message.claude_attempt, ClaudeDeliveryAttempt):
@@ -10883,6 +10919,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
               if isinstance(options.recipient_identity, LogicalRecipientIdentity) else attempt_recipient)
     window = (timedelta(minutes=options.repeat_minutes) if options.repeat_minutes is not None
               else emergency_lifetime() if emergency else None)
+    message = with_staff_session_aliases(message, recipient, membership, window)
     director = _receiving_director(route, recipient, member, membership)
     wait = review_hold.batch_wait(director.kind) if isinstance(director, staff.StaffRow) else review_hold.NoBatchWait.DIRECT
     director_group = (isinstance(director, staff.StaffRow) and director.kind in ("unit", "showrunner")
