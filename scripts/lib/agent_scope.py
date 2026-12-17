@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 
-from scripts.lib import conf, process_stop
+from scripts.lib import conf, file_lock, process_stop
 from scripts.lib.process_failure import failure_detail
 
 _PANE_SCOPE_PROBE_SECONDS = 5.0
@@ -168,10 +168,8 @@ def _main_command(pids: set[int]) -> str:
 
 
 def _start_replacement(unit: str, slice_name: str, descriptors: tuple[int, ...], limits: list[str]) -> None:
-    # systemd requires delegation for AttachProcessesToUnit after a partial move.
     properties = [["Slice", "s", slice_name], ["OOMPolicy", "s", "continue"],
                   ["CollectMode", "s", "inactive-or-failed"],
-                  ["Delegate", "b", "true"],
                   ["PIDFDs", "ah", str(len(descriptors)), *map(str, descriptors)]]
     for limit in limits:
         name, value = limit.split("=", 1)
@@ -207,7 +205,9 @@ def _thaw(scope: Path) -> None:
         if scope.exists():
             _ = (scope / "cgroup.freeze").write_text("0")
         raise
-    _require(["systemctl", "--user", "stop", "--", _timer(scope)])
+    timer = _timer(scope)
+    if not _run(["systemctl", "--user", "is-active", "--quiet", "--", timer]).returncode:
+        _require(["systemctl", "--user", "stop", "--", timer])
 
 
 def _terminate(signum: int, _frame: object) -> None:
@@ -216,50 +216,37 @@ def _terminate(signum: int, _frame: object) -> None:
 
 def _move_frozen(scope: Path, limits: list[str], deadline: float) -> None:
     unit = f"agent-pane-{secrets.token_hex(12)}.scope"
-    destination = scope.with_name(unit)
-    pids = _members(scope)
-    while pids:
-        with ExitStack() as opened:
-            handles: list[int] = []
-            for pid in sorted(pids):
-                try:
-                    descriptor = os.pidfd_open(pid)
-                except ProcessLookupError:
-                    continue
-                _ = opened.callback(os.close, descriptor)
-                handles.append(descriptor)
-            current = _members(scope)
-            if time.monotonic() >= deadline:
-                raise TimeoutError("move exceeded the freeze window")
-            if not current:
-                break
-            if not _frozen(scope):
-                raise OSError("the kernel did not freeze the scope")
-            if current != pids:
-                pids = current
-                continue
-            if len(handles) != len(current):
-                raise OSError("could not identify every process in the frozen scope")
+    with ExitStack() as opened:
+        handles: dict[int, int] = {}
+        for pid in sorted(_members(scope)):
             try:
-                if destination.exists():
-                    # AttachProcessesToUnit takes numeric PIDs. Check the frozen source again.
-                    if _members(scope) != current:
-                        pids = _members(scope)
-                        continue
-                    _require([*_MANAGER, "AttachProcessesToUnit", "ssau", unit, "", str(len(current)),
-                              *map(str, sorted(current))])
-                else:
-                    _start_replacement(unit, scope.parent.name, tuple(handles), limits)
-            except OSError:
-                pids = _members(scope)
-                if pids == current:
-                    raise
+                descriptor = os.pidfd_open(pid)
+            except ProcessLookupError:
                 continue
-        pids = _members(scope)
-        if pids == current:
-            raise OSError(f"{len(pids)} processes remain after the move to {unit}")
-    if destination.exists():
-        print(f"{scope.name} -> {unit}")
+            _ = opened.callback(os.close, descriptor)
+            handles[pid] = descriptor
+        # Exclude processes that left the pane before we opened their descriptors.
+        current = _members(scope)
+        if not current:
+            return
+        if not current.issubset(handles):
+            raise OSError("could not identify every process in the frozen scope")
+        if not _frozen(scope):
+            raise OSError("the kernel did not freeze the scope")
+        if time.monotonic() >= deadline:
+            raise TimeoutError("move exceeded the freeze window")
+        descriptors = tuple(handles[pid] for pid in sorted(current))
+        try:
+            _start_replacement(unit, scope.parent.name, descriptors, limits)
+        except subprocess.TimeoutExpired as error:
+            raise TimeoutError(f"move to {unit} timed out, {len(_members(scope))} processes remain") from error
+        except OSError:
+            if _members(scope) or scope.with_name(unit).exists():
+                raise
+            return
+    if remaining := _members(scope):
+        raise OSError(f"{len(remaining)} processes remain after the move to {unit}")
+    print(f"{scope.name} -> {unit}")
 
 
 def _protected_move(scope: Path, limits: list[str]) -> None:
@@ -274,11 +261,14 @@ def _protected_move(scope: Path, limits: list[str]) -> None:
                   "--on-active=12s", "--timer-property=AccuracySec=100ms", "--property=RuntimeMaxSec=3s",
                   "--", "systemctl", "--user", "thaw", "--", scope.name])
         try:
-            _require(["systemctl", "--user", "freeze", "--", scope.name])
+            if time.monotonic() >= deadline:
+                raise TimeoutError("timer window expired before freeze")
+            result = _run(["systemctl", "--user", "freeze", "--", scope.name])
+            if result.returncode:
+                if _members(scope):
+                    raise OSError(failure_detail(result, lines=1))
+                return
             _move_frozen(scope, limits, deadline)
-        except OSError:
-            if _members(scope):
-                raise
         finally:
             # Defer further signals until the manager or the kernel accepts the thaw.
             mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT, signal.SIGHUP})
@@ -323,14 +313,27 @@ def migrate_oom(*, dry_run: bool) -> int:
     """Move each running pane with OOMPolicy=stop to a new scope that survives an OOM kill."""
     if sys.platform != "linux":
         return 0
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", ""))
+    if not runtime.is_absolute():
+        _report_refusal("XDG_RUNTIME_DIR must name an absolute directory")
+        return 1
+    lock = runtime / "agent-scope-migrate-oom.lock"
     try:
-        settings = conf.read("codex_daemon")
-        scopes = _scopes(agents_slice(settings))
-        caller = process_stop.SYSTEM_CGROUP_ROOT / process_stop.cgroup_path(os.getpid()).relative_to("/")
-        limits = agent_memory_properties(settings, runtime=True)
+        with file_lock.exclusive(lock, wait=False) as result:
+            if result is file_lock.LockResult.BUSY:
+                _report_refusal(f"another migration holds {lock}")
+                return 1
+            return _migrate_locked(dry_run=dry_run)
     except (OSError, conf.Unusable, UnicodeError, subprocess.TimeoutExpired) as error:
         _report_refusal(str(error))
         return 1
+
+
+def _migrate_locked(*, dry_run: bool) -> int:
+    settings = conf.read("codex_daemon")
+    scopes = _scopes(agents_slice(settings))
+    caller = process_stop.SYSTEM_CGROUP_ROOT / process_stop.cgroup_path(os.getpid()).relative_to("/")
+    limits = agent_memory_properties(settings, runtime=True)
     status = 0
     candidates: list[Path] = []
     for scope in scopes:
@@ -343,9 +346,7 @@ def migrate_oom(*, dry_run: bool) -> int:
                 continue
             if frozen:
                 _report_refusal("frozen 1", scope.name)
-                if dry_run or caller.is_relative_to(scope) or not (members := _members(scope)) or os.getpid() in members:
-                    continue
-                if _run(["systemctl", "--user", "is-active", "--quiet", "--", _timer(scope)]).returncode:
+                if dry_run:
                     continue
                 _thaw(scope)
             candidates.append(scope)

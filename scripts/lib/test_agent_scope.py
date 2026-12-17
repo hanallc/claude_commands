@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from typing import override
 import unittest
 from unittest.mock import patch
@@ -170,7 +171,7 @@ class MigrateAgentScopesTests(unittest.TestCase):
     def setUp(self) -> None:
         self.slice.mkdir(parents=True)
         _ = (self.root / "codex_daemon.conf").write_text(f"agents_slice=app-agents.slice\n{_memory()}")
-        self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(self.root)}))
+        self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(self.root), "XDG_RUNTIME_DIR": str(self.root)}))
         _ = self.enterContext(patch.object(process_stop, "SYSTEM_CGROUP_ROOT", self.root))
         _ = self.enterContext(patch.object(process_stop, "PROC", self.root / "proc"))
         _ = self.enterContext(patch.object(sys, "platform", "linux"))
@@ -189,7 +190,7 @@ class MigrateAgentScopesTests(unittest.TestCase):
         self.assertEqual(_options["timeout"], 2)
         unit = command[-1]
         if command[2] == "is-active":
-            return subprocess.CompletedProcess(command, int(unit != "agent-oom-thaw-run-p100-i123.timer"), "", "")
+            return subprocess.CompletedProcess(command, 3 if self.scenarios.get(self.source.name) == "absent.scope" else 0, "", "")
         if command[2] == "show":
             if unit == self.slice.name:
                 return subprocess.CompletedProcess(command, 0, "/user.slice/app-agents.slice\n", "")
@@ -236,10 +237,9 @@ class MigrateAgentScopesTests(unittest.TestCase):
             self.assertEqual((self.source / "cgroup.freeze").read_text(), "1")
             if name == "slow-move.scope":
                 raise subprocess.TimeoutExpired(command, 2)
-            if "AttachProcessesToUnit" in command:
-                self.assertEqual(command[-4:], ["", "2", "43", "44"])
-                _ = members.write_text("")
-                return subprocess.CompletedProcess(command, 0, "", "")
+            if name == "partial-timeout.scope":
+                _ = members.write_text("43")
+                raise subprocess.TimeoutExpired(command, 2)
             index = command.index("PIDFDs")
             count = int(command[index + 2])
             descriptors = tuple(map(int, command[index + 3:index + 3 + count]))
@@ -247,10 +247,8 @@ class MigrateAgentScopesTests(unittest.TestCase):
             self.assertEqual([self.handles[fd] for fd in descriptors], sorted(map(int, members.read_text().split())))
             if name in ("bad.scope", "thaw.scope"):
                 return subprocess.CompletedProcess(command, 1, "", "refused")
-            if name in ("exit.scope", "retry.scope") and len(self.writes) == 3:
-                if name == "retry.scope":
-                    (self.slice / command[command.index("StartTransientUnit") + 2]).mkdir()
-                _ = members.write_text("43" if name == "exit.scope" else "43 44")
+            if name == "exit.scope":
+                _ = members.write_text("")
                 return subprocess.CompletedProcess(command, 1, "", "process exited")
         elif command[2] == "start":
             if name == "start.scope":
@@ -273,13 +271,32 @@ class MigrateAgentScopesTests(unittest.TestCase):
         self.assertEqual(stop[2:], ["stop", "--", "agent-oom-thaw-run-p100-i123.timer"])
         self.assertEqual((freeze[2], thaw[2]), ("freeze", "thaw"))
         self.assertIn("StartTransientUnit", bus)
-        self.assertIn("Delegate b true", " ".join(bus))
+        self.assertNotIn("Delegate", bus)
         self.assertIn("PIDFDs ah 2", " ".join(bus))
         self.assertIn("Slice s app-agents.slice OOMPolicy s continue", " ".join(bus))
         for limit in agent_scope.agent_memory_properties(runtime=True):
             self.assertIn(limit.replace("=", " t "), " ".join(bus))
         self.assertEqual(start[-1], bus[bus.index("StartTransientUnit") + 2])
         self.assertEqual((old / "cgroup.procs").read_text(), "")
+
+    def test_second_command_refuses_before_recovery_in_both_modes(self) -> None:
+        pane = self.pane("old.scope", "42")
+        lock = self.root / "agent-scope-migrate-oom.lock"
+
+        def check_lock(scope: Path) -> bool:
+            self.assertEqual(scope, pane)
+            with patch.object(agent_scope, "_scopes") as scan:
+                for args in (["migrate-oom"], ["migrate-oom", "--dry-run"]):
+                    with redirect_stderr(io.StringIO()) as errors:
+                        self.assertEqual(agent_scope.main(args), 1)
+                    self.assertEqual(errors.getvalue().splitlines(), [f"agent_scope: another migration holds {lock}"])
+                scan.assert_not_called()
+            return "frozen 1" in (scope / "cgroup.events").read_text()
+
+        with patch.object(agent_scope, "_frozen", side_effect=check_lock), redirect_stdout(io.StringIO()):
+            self.assertEqual(agent_scope.main(["migrate-oom", "--dry-run"]), 0)
+            self.assertEqual(agent_scope.main(["migrate-oom"]), 0)
+        self.assertEqual((pane / "cgroup.procs").read_text(), "")
 
     def test_skip_direct_tests_and_other_stop_scopes(self) -> None:
         names = ("claude-direct-test-9a1792af1c0f141ff9e740cdc5048791.scope", "custom.scope",
@@ -317,11 +334,11 @@ class MigrateAgentScopesTests(unittest.TestCase):
         self.assertIn(partial.name, errors.getvalue())
         self.assertEqual((last / "cgroup.procs").read_text(), "")
 
-    def test_retry_without_a_process_that_exited(self) -> None:
+    def test_exit_during_move_leaves_an_empty_scope(self) -> None:
         _ = self.pane("exit.scope", "42\n43")
         with redirect_stdout(io.StringIO()):
             self.assertEqual(agent_scope.main(["migrate-oom"]), 0)
-        self.assertIn("PIDFDs ah 1", " ".join(self.writes[3]))
+        self.assertEqual(sum(cmd[0] == "busctl" for cmd in self.writes), 1)
 
     def test_skip_caller_in_both_modes(self) -> None:
         own = self.pane("caller.scope", str(os.getpid()))
@@ -337,7 +354,7 @@ class MigrateAgentScopesTests(unittest.TestCase):
             self.assertIn(parent.name, errors.getvalue())
             self.assertEqual(self.writes, [])
 
-    def test_membership_changes_before_freeze_and_during_retry(self) -> None:
+    def test_membership_changes_before_freeze_and_during_pidfd_open(self) -> None:
         for name, count in (("fork.scope", 3), ("churn.scope", 2), ("reuse.scope", 1)):
             with self.subTest(name=name), redirect_stdout(io.StringIO()):
                 self.writes.clear()
@@ -379,27 +396,38 @@ class MigrateAgentScopesTests(unittest.TestCase):
         for scope in scopes:
             self.assertEqual((scope / "cgroup.freeze").read_text(), "0")
 
-    def test_retry_attaches_to_the_same_scope(self) -> None:
-        old = self.pane("retry.scope", "42 43")
-        with redirect_stdout(io.StringIO()):
-            self.assertEqual(agent_scope.main(["migrate-oom"]), 0)
-        create, attach = [cmd for cmd in self.writes if cmd[0] == "busctl"]
-        unit = create[create.index("StartTransientUnit") + 2]
-        self.assertEqual(attach[attach.index("AttachProcessesToUnit") + 2], unit)
-        self.assertEqual((old / "cgroup.procs").read_text(), "")
+    def test_partial_timeout_thaws_and_reports_without_another_move(self) -> None:
+        old = self.pane("partial-timeout.scope", "42 43")
+        with redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(agent_scope.main(["migrate-oom"]), 1)
+        self.assertEqual(output.getvalue(), "")
+        self.assertIn(old.name, errors.getvalue())
+        self.assertIn("timed out", errors.getvalue())
+        self.assertEqual(sum(cmd[0] == "busctl" for cmd in self.writes), 1)
+        self.assertEqual((old / "cgroup.procs").read_text(), "43")
+        self.assertEqual((old / "cgroup.freeze").read_text(), "0")
 
-    def test_recover_only_a_frozen_scope_with_our_timer(self) -> None:
+    def test_recover_frozen_panes_with_and_without_a_timer(self) -> None:
         owned = self.pane("owned.scope", "42")
-        foreign = self.pane("foreign.scope", "43")
-        for scope in (owned, foreign):
+        absent = self.pane("absent.scope", "43")
+        for scope in (owned, absent):
             _ = (scope / "cgroup.events").write_text("frozen 1")
         with redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()):
             self.assertEqual(agent_scope.main(["migrate-oom", "--dry-run"]), 0)
             self.assertEqual(self.writes, [])
             self.assertEqual(errors.getvalue().count("frozen 1"), 2)
             self.assertEqual(agent_scope.main(["migrate-oom"]), 0)
+        self.assertEqual(errors.getvalue().count("frozen 1"), 4)
         self.assertEqual(self.writes[0][2:], ["thaw", "--", owned.name])
-        self.assertEqual((foreign / "cgroup.events").read_text(), "frozen 1")
+        self.assertEqual(self.writes[1][2], "stop")
+        self.assertEqual(self.writes[2][2:], ["thaw", "--", absent.name])
+        self.assertEqual((absent / "cgroup.events").read_text(), "frozen 0")
+
+    def test_expired_timer_window_prevents_freeze(self) -> None:
+        _ = self.pane("old.scope", "42")
+        with patch.object(time, "monotonic", side_effect=[0, 13]), redirect_stderr(io.StringIO()):
+            self.assertEqual(agent_scope.main(["migrate-oom"]), 1)
+        self.assertFalse(any(cmd[2] == "freeze" for cmd in self.writes))
 
     def test_timer_can_thaw_after_command_crash(self) -> None:
         old = self.pane("old.scope", "42")
