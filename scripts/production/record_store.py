@@ -108,12 +108,13 @@ class RecordKind(StrEnum):
 
 
 def configured_list_producer(settings: conf.ConfigRead, members: staff.StaffSnapshot) -> staff.StaffRow | None:
-    """Read the producer that owns the List; give None when the key gives no staff ID.
+    """Read the producer row that page.list.owner names, active or not; give None when no producer row has the ID.
 
-    list_keeper_unavailable says why no row is found.
+    list_keeper_row raises with the cause.
     """
-    keeper = staff.list_keeper_id_if_set(settings)
-    if keeper is None:
+    try:
+        keeper = staff.list_keeper_id(settings)
+    except staff.ListKeeperUnset:
         return None
     row = members.by_id(keeper)
     return row if row is not None and row.kind in ("producer", "test_producer") else None
@@ -129,7 +130,16 @@ def list_keeper(settings: conf.ConfigRead, members: staff.StaffSnapshot) -> staf
     return row
 
 
-def list_keeper_unavailable(settings: conf.ConfigRead, members: staff.StaffSnapshot) -> str:
+def list_keeper_row(settings: conf.ConfigRead, members: staff.StaffSnapshot,
+                    error_type: type[ValueError] = ValueError) -> staff.StaffRow:
+    """Give the row of list_keeper; raise error_type with the key, the staff ID, the cause and a check command."""
+    row = list_keeper(settings, members)
+    if row is None:
+        raise error_type(_list_keeper_unavailable(settings, members))
+    return row
+
+
+def _list_keeper_unavailable(settings: conf.ConfigRead, members: staff.StaffSnapshot) -> str:
     """Say why list_keeper gives no row: name the key, the staff ID and the cause."""
     try:
         keeper = staff.list_keeper_id(settings)
@@ -150,7 +160,8 @@ def list_keeper_unavailable(settings: conf.ConfigRead, members: staff.StaffSnaps
         cause = "the row has a removed worktree"
     else:
         cause = "the row is active"
-    return f"The List keeper is unavailable: {staff.LIST_KEEPER_KEY} is {keeper}, and {cause}."
+    return (f"The List keeper is unavailable: {staff.LIST_KEEPER_KEY} is {keeper}, and {cause}. "
+            + f"Check the row with: {staff.row_check(keeper)}")
 
 
 def record_owner(kind: RecordKind, issue: Issue, legacy_owner: str) -> staff.StaffId:
@@ -1669,10 +1680,7 @@ class NumberedRecords:
         return self.folder() / ".next-number"
 
     def require_list_keeper(self) -> None:
-        settings, members = conf.read_or_repository("console"), staff.snapshot()
-        keeper = list_keeper(settings, members)
-        if keeper is None:
-            raise self.error_type(list_keeper_unavailable(settings, members))
+        keeper = list_keeper_row(conf.read_or_repository("console"), staff.snapshot(), self.error_type)
         if self.collection != "list" or self.prefix != "L" or keeper.id != self.owner:
             raise self.error_type(f"only {keeper.name}'s List folder can allocate List numbers")
 

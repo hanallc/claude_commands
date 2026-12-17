@@ -2327,7 +2327,7 @@ with open(sys.argv[1], "a") as lock:
                 *(item for key, value in values.items() for item in ("--value", f"{key}={value}")), *extra]
 
     def needs_go_item(self) -> list_records.ListItem:
-        keeper = staff.StaffId("morty-fixed")
+        keeper = staff.StaffId("01a00000-0000-7000-8000-0000000000f4")
         self.staff_rows[keeper] = staff.StaffRow(keeper, "producer", "morty", staff.StaffRoot(), current_session=keeper)
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.root / "showrunner")})))
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "console.conf", f"page.list.owner={keeper}\n")

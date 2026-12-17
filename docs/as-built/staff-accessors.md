@@ -513,12 +513,12 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/prune_phase_notes.py` | read | snapshot |
 | `scripts/production/question_test_support.py` | read | none (StaffSnapshot type for the legacy question fixture) |
 | `scripts/production/queue_order.py` | read | none (StaffId type for the owner queue file) |
-| `scripts/production/record_store.py` | read | none (StaffId type for the record owner folder) |
+| `scripts/production/record_store.py` | read | `list_keeper_id` gives the List producer ID; `by_id`, `rows_by_id` and `pending_retire` find the active producer row for `list_keeper` and `list_keeper_row` (List 3016). |
 | `scripts/production/rename_test_support.py` | write | find, native_id, operation, set_worktree, update_current_session |
 | `scripts/production/rename_unit_test_support.py` | read | snapshot |
 | `scripts/production/repair_list_requesters.py` | read | `snapshot` maps each producer name to its staff ID; `caller_identity` and `by_current_session` verify the caller (List 3016). |
 | `scripts/production/repair_l2633_requesters.py` | read | `snapshot`, `caller_identity`, and `by_current_session` verify the caller. `by_id` reads the builds producer by its staff ID, `resolve_member_reference` reads builds, and `page_name` names the requesters. |
-| `scripts/agents/producer_lifecycle.py` | read | initial_snapshot, slot_operation, validate_name; StaffRow, StaffSnapshot, LiveDoc and PresentWorktree types; add-producer checks the name and the free row before first start |
+| `scripts/agents/producer_lifecycle.py` | read | initial_snapshot, slot_operation, validate_name; require_list_producer_id refuses a producer rename or retire when page.list.owner names no producer row; StaffRow, StaffSnapshot, LiveDoc and PresentWorktree types; add-producer checks the name and the free row before first start |
 | `scripts/production/session_labels.py` | read | snapshot |
 | `scripts/production/session_pane.py` | read | authority_snapshot, resolve_owner, resolve_native_owner, require_current_owner |
 | `scripts/production/session_staff.py` | read | active, snapshot |
@@ -575,7 +575,6 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/page_question.py` | read | StaffId (type) identifies the question recipient. |
 | `scripts/review_links/public_yes.py` | read | caller_identity gives the default session for a typed yes record |
 | `scripts/review_links/question_record.py` | read | StaffId (type) identifies the saved recipient of a question. |
-| `scripts/review_links/repair_list_1669.py` | read | `snapshot` supplies the staff rows for proposal lookup and List filing. |
 | `scripts/review_links/review_items.py` | read | snapshot, by_id and parent_of resolve the Review owner and source unit |
 | `scripts/review_links/review_links_test_support.py` | write | The Review fixtures read `snapshot`, create staff with `fixture_member`, and assign duties with `move_duty`. |
 | `scripts/review_links/review_actions.py` | read | snapshot names the owner showrunner in a proposal or efficiency Approve outcome |
@@ -588,7 +587,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/investigations_page.py` | read | snapshot and by_id resolve legacy investigation submissions |
 | `scripts/review_links/list_draft.py` | read | StaffId identifies the List keeper and the notice recipients. |
 | `scripts/review_links/org_chart.py` | read | active gives the producers, showrunners and units of the Studio org chart; StaffRow retirement drops a retired producer. |
-| `scripts/review_links/list_page.py` | read | The staff snapshot supplies owners, the alert showrunner, and the identities for count queries. StaffRow top_item marks the top priority item. |
+| `scripts/review_links/list_page.py` | read | The staff snapshot supplies owners, the alert showrunner, and the identities for count queries. `record_store.configured_list_producer` marks the List producer in the Go box. StaffRow top_item marks the top priority item. |
 | `scripts/review_links/list_question_delivery.py` | read | snapshot gives ListQuestionRouting the staff that route a List question; StaffId names the keeper and the recipient. |
 | `scripts/review_links/move_question_history.py` | read | `local_snapshot` reads the staff file for the question history migration. |
 | `scripts/review_links/prove_list_conversation.py` | read | `local_snapshot` resolves staff on the copied Question records. |

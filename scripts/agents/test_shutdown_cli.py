@@ -34,7 +34,7 @@ from scripts.production import staff, staff_test_support, unit_config, add_unit,
 from scripts.production.cli_fixture import ImmutableGitSeed
 from scripts.production.production_doc import read_production
 from scripts.production.staff import StaffId
-from scripts.production.staff_test_support import fixture_member, StaffTestCase, fixture_runtime_id
+from scripts.production.staff_test_support import fixture_list_producer, fixture_member, StaffTestCase, fixture_runtime_id
 from scripts.agents import (
     shutdown, remote, stop_resume, restart, pane_record, producer_lifecycle, producer_transfer,
 )
@@ -622,6 +622,7 @@ STOP_SESSION = stop_resume.stop
 
 class NamedModelCommandTests(StaffTestCase):
     def test_a_live_role_or_profile_refuses_a_named_model_edit(self) -> None:
+        _ = fixture_list_producer()
         row = fixture_member("producer", name="fixture-i1716-model-5-producer")
         name = "i1716-model-live-producer"
         _ = staff.rename(row.id, name)

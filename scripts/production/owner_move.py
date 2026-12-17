@@ -333,10 +333,10 @@ def main(arguments: list[str] | None = None) -> int:
         return 0
     members = staff.snapshot()
     if args.write is not None:
-        settings = conf.read_or_repository("console")
-        keeper = record_store.list_keeper(settings, members)
-        if keeper is None:
-            print(f"owner_move: {record_store.list_keeper_unavailable(settings, members)}", file=sys.stderr)
+        try:
+            keeper = record_store.list_keeper_row(conf.read_or_repository("console"), members)
+        except ValueError as error:
+            print(f"owner_move: {error}", file=sys.stderr)
             return 1
         try:
             print(write(keeper.id, args.write, members, cast(Path, args.backup)), end="")

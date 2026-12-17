@@ -29,6 +29,7 @@ from scripts.lint.memory_test_support import config_environment, write_config_fi
 from scripts.message import roster, sessions
 from scripts.production import broadcast, staff, the_list, update_registration
 from scripts.production.staff_test_support import (
+    fixture_list_producer,
     fixture_member, fixture_runtime_id, legacy_producer_fixture, write_staff_launch_accounts,
 )
 from scripts.review_links import list_draft
@@ -506,6 +507,20 @@ class ProducerLifecycleTests(unittest.TestCase):
               self.assertRaisesRegex(ValueError, "cannot check live session names")):
             producer_lifecycle.require_free_name("free", staff.snapshot())
 
+    def test_rename_and_retire_are_refused_while_page_list_owner_names_no_producer_row(self) -> None:
+        row = self.producer("dwight")
+        runner = fixture_member("showrunner", name="runner")
+        unset = "page.list.owner in config/console.conf gives no List producer staff ID"
+        cases = (("page.list.owner=\n", unset), ("page.list.owner=dwight\n", "'dwight' is not a staff ID"),
+                 (f"page.list.owner={runner.id}\n", f"page.list.owner is {runner.id}, and no producer row has this ID."))
+        for setting, cause in cases:
+            _ = write_config_fixture(self.config / "console.conf", setting)
+            for action, arguments in (("renamed", ("rename", row.name, "new")), ("retired", ("retire", row.name))):
+                with self.subTest(setting=setting, action=action):
+                    errors = command(*arguments)[2]
+                    self.assertIn(f"No producer can be {action}: ", errors)
+                    self.assertIn(cause, errors)
+
     def test_rename_keeps_identity_and_moves_the_doc(self) -> None:
         old = self.producer("dwight")
         _ = self.list_producer()
@@ -581,6 +596,7 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertFalse(producer_lifecycle.pending_rename(source.name))
 
     def test_rename_resumes_the_same_conversation_in_the_new_folder(self) -> None:
+        _ = fixture_list_producer()
         old = self.producer("dwight")
         folder, moved = self.root / "documents/dwight", self.root / "documents/new"
         projects = self.root / ".claude/projects"
@@ -633,6 +649,7 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertEqual(self.notice_texts, [{broadcast.AllRoles(): "dwight is now new"}])
 
     def test_vault_save_finds_the_moved_folder_from_staff(self) -> None:
+        _ = fixture_list_producer()
         old = self.producer("dwight")
         with patch.object(shutdown, "rename_repair_displays", return_value=True):
             self.assertEqual(command("rename", old.name, "new")[0], 0)
@@ -643,6 +660,7 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertIn("*.[pP][nN][gG]", (documents / "new/.gitignore").read_text())
 
     def test_rename_sends_the_old_name_files_and_changes_none(self) -> None:
+        _ = fixture_list_producer()
         repository = self.root / "repository"
         repository.mkdir()
         files = {"named.md": "Ask dwight.\n", "joined.md": "dwightly and dwight_old\n", "other.md": "Ask morty.\n"}
@@ -674,6 +692,7 @@ class ProducerLifecycleTests(unittest.TestCase):
             self.assertEqual((repository / name).read_text(), text)
 
     def test_a_self_rename_continues_in_a_detached_process(self) -> None:
+        _ = fixture_list_producer()
         old = self.producer("dwight")
         folder, moved = self.root / "documents/dwight", self.root / "documents/new"
         live = [True]
@@ -728,6 +747,7 @@ class ProducerLifecycleTests(unittest.TestCase):
         detach.assert_called_once()
 
     def test_rename_lists_the_vault_files_that_link_to_the_old_folder(self) -> None:
+        _ = fixture_list_producer()
         old = self.producer("dwight")
         documents = self.root / "documents"
         files = {"index.md": "See dwight/README.md.\n", "full.md": f"Open {documents}/dwight/notes.md\n",
@@ -938,6 +958,7 @@ class ProducerLifecycleTests(unittest.TestCase):
 
 
     def test_retirement_removes_an_old_producer_record_without_a_handoff(self) -> None:
+        _ = fixture_list_producer()
         row = self.producer("dwight")
         marked = legacy_producer_fixture(row.id, "claude:sonnet:high")
         self.assertTrue(marked.awaits_legacy_removal)
@@ -955,6 +976,7 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertIsNone(staff.snapshot().by_id(row.id))
 
     def test_producer_retirement_retries_receipt_cleanup_after_staff_removal(self) -> None:
+        _ = fixture_list_producer()
         row = self.producer("dwight")
         _ = legacy_producer_fixture(row.id, "claude:sonnet:high")
         receipts = pane_record.record_directory()
@@ -1138,6 +1160,7 @@ class ProducerLifecycleTests(unittest.TestCase):
                 self.assertFalse(receipt.exists())
 
     def test_retirement_continues_after_a_damaged_unrelated_pane_record(self) -> None:
+        _ = fixture_list_producer()
         row = self.producer("dwight")
         _ = legacy_producer_fixture(row.id, "claude:sonnet:high")
         retain_producer_pane(row)

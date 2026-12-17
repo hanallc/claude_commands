@@ -1936,7 +1936,9 @@ KIND_ROLES = {"unit": "unit director", "session": "standalone session"}
 
 def staff_role_html(member: staff.StaffRow, names: staff_names.StaffNames) -> str:
     """Show the staff role and parent in the Go box."""
-    if member.kind == "producer" and member.id == staff.list_keeper_id_if_set():
+    if (member.kind == "producer"
+            and (keeper := record_store.configured_list_producer(conf.read_or_repository("console"), names.members)) is not None
+            and keeper.id == member.id):
         return "the " + names.role_label("producer", "List producer")
     article, role = (UNIT_ROLES[member.unit_type.value]
                      if isinstance(member.unit_type, staff.UnitDetails) and not is_test_kind(member.kind)

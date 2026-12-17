@@ -4084,7 +4084,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": ""}):
             self.assertEqual(self.command("add", "--item-type", "Task", "--title", "New item", "--owner", RUNNER.id,
                                           "--source", "terminal", "--requested-by", OTHER.name),
-                             (1, "", "the_list: invalid requester\n"))
+                             (1, "", f"the_list: invalid requester {OTHER.name!r}: give nate, a staff ID or a filing session\n"))
 
     def test_add_refuses_an_unknown_cli_session_even_with_an_explicit_requester(self) -> None:
         for key in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"):

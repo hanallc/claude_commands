@@ -327,7 +327,9 @@ def kept_branch_receiver() -> str:
     try:
         holder = staff.duty_holder(staff.snapshot(), staff.Duty.KEPT_BRANCHES)
     except (staff.StaffUnreadable, staff.StaffRefused) as error:
-        return f"Send this line to the showrunner: the {staff.Duty.KEPT_BRANCHES} holder is unknown: {error}"
+        cause = " ".join(str(error).split())
+        return (f"Send this line to the showrunner: the {staff.Duty.KEPT_BRANCHES} holder is unknown: {cause}. "
+                + "Check it with: agents duty list")
     if isinstance(holder, staff.NoDutyHolder):
         return (f"Send this line to the showrunner: no staff row holds the {staff.Duty.KEPT_BRANCHES} duty. "
                 + f"Run: agents duty move {staff.Duty.KEPT_BRANCHES} --to <staff>")
