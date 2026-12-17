@@ -45,7 +45,7 @@ from scripts.accounts import accounts, moves, next_moves, refusal_watch, refusal
 from scripts.accounts.move_test_support import (FakeSessionMoves, MoveCall, make_claude_account, world_home,
                                                write_claude_move_credentials)
 from scripts.agents import stop_resume
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.message import send as message_send
 from scripts.whoami import run_out
@@ -255,7 +255,7 @@ class RefusalWatchTests(unittest.TestCase):
         _ = self.enterContext(patch.object(transcripts, "subprocess", SimpleNamespace(
             run=partial(subprocess.run, env={"PATH": os.environ.get("PATH", os.defpath)}), PIPE=subprocess.PIPE)))
         self.home = self.enterContext(world_home("America/New_York", "main@example.invalid"))
-        _ = self.enterContext(patch.object(herdr, "herdr_binary", return_value=MISSING_HERDR_BIN))
+        _ = self.enterContext(patch.object(pane_reader, "herdr_binary", return_value=MISSING_HERDR_BIN))
         _ = self.enterContext(patch.object(role_map, "ssh_role_map", side_effect=AssertionError("watcher reached ssh")))
         for label, login in (("claude1", SOURCE_LOGIN), ("claude2", "main@example.invalid"), ("claude3", TARGET_LOGIN)):
             make_claude_account(self.home / "notes", label, login)
@@ -3161,6 +3161,57 @@ class RefusalWatchTests(unittest.TestCase):
         _ = self.cli()
         self.assertEqual(stored_group_labels(path)["units"], "claude2")
 
+    def test_due_auto_move_reports_an_obsolete_role_section(self) -> None:
+        groups = self.groups()
+        before = groups.read_bytes()
+        _ = self.owner("unit", host="unit")
+        rule = replace(self.low_rule(), fallback_targets=("claude3",))
+        self.next_entries(rule)
+        self.reading(SOURCE_LOGIN, 1)
+        self.reading(TARGET_LOGIN, 80)
+        _ = conf.path("models").write_text("[production.claude]\ndirector=opus:high\n")
+        self.assertIn("units: move refused: models.conf: obsolete section [production.claude]. Use [roles]",
+                      refusal_watch.run_auto_moves(NOW))
+        self.assertEqual(next_moves.read_next_moves(), (rule,))
+        self.assertEqual(groups.read_bytes(), before)
+        self.assertEqual(self.moves.calls, [])
+
+    def test_refused_group_reports_an_obsolete_role_section(self) -> None:
+        groups = self.groups()
+        before = groups.read_bytes()
+        owner = self.owner("unit", host="unit")
+        _ = self.transcript(owner["session_id"])
+        _ = conf.path("models").write_text("[production.claude]\ndirector=opus:high\n")
+        self.assertIn("models.conf: obsolete section [production.claude]. Use [roles]",
+                      refusal_watch.run(NOW, recover_units=False))
+        self.assertEqual(groups.read_bytes(), before)
+        self.assertEqual(self.moves.calls, [])
+
+    def test_refused_group_reports_an_obsolete_role_section_at_placement(self) -> None:
+        groups = self.groups()
+        before = groups.read_bytes()
+        owner = self.owner("unit", host="unit")
+        _ = self.transcript(owner["session_id"])
+        self.write_models()
+
+        def replace_registry() -> None:
+            _ = conf.path("models").write_text("[production.claude]\ndirector=opus:high\n")
+
+        lines = refusal_watch.run(NOW, refresh_usage=replace_registry, recover_units=False)
+        self.assertIn("units: move refused: models.conf: obsolete section [production.claude]. Use [roles]", lines)
+        self.assertEqual(groups.read_bytes(), before)
+        self.assertEqual(self.moves.calls, [])
+
+    def test_group_completion_reports_an_obsolete_role_section(self) -> None:
+        groups = self.groups(units="claude3")
+        before = groups.read_bytes()
+        _ = self.owner("unit", host="unit")
+        _ = conf.path("models").write_text("[production.claude]\ndirector=opus:high\n")
+        self.assertIn("units: move refused: models.conf: obsolete section [production.claude]. Use [roles]",
+                      refusal_watch.run(NOW, recover_units=False))
+        self.assertEqual(groups.read_bytes(), before)
+        self.assertEqual(self.moves.calls, [])
+
     def test_auto_move_ignores_obsolete_shutdown_holds(self) -> None:
         path = self.groups()
         _ = self.owner("unit", host="unit")
@@ -3271,8 +3322,8 @@ class RefusalWatchTests(unittest.TestCase):
         registry = conf.path("models")
         _ = registry.write_text("\n".join((
             "[claude.families]", *(f"{name}={name}" for name in sorted(CLAUDE_FAMILIES)), "",
-            "[producer_defaults]", "model=claude:fable:high", "",
-            "[production.claude]", f"director={director}:xhigh", "showrunner=opus:high", "")))
+            "[roles]", "producer=claude:fable:high",
+            f"unit=claude:{director}:xhigh", "showrunner=claude:opus:high", "")))
 
     def test_group_model_families_use_role_defaults_and_named_profiles(self) -> None:
         self.write_models()

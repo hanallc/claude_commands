@@ -357,14 +357,19 @@ def _send(run: Path, route: Route, key: str, notice: Notice) -> send.Result:
     if notice.ended:
         separator = "" if body.endswith("\n") else "\n"
         body += f"{separator}{route.worker_name}: the worker conversation ended; this result is final."
+    delivery_key = _delivery_key(route, key, notice)
     options = send.parse(session_send.send_arguments(
         "--to", prefix + str(director.current_session), "--from", route.worker_name,
-        "--text", body, "--key", _delivery_key(route, key, notice),
+        "--text", body, "--key", delivery_key,
         "--recipient-key", send.staff_queue_key(route.director_id),
         "--repeat-minutes", str(REPEAT_MINUTES), urgent=False,
     ))
-    return send.send(options._replace(sender_origin=send.ForwardedSender(send.read_sender_stamp(notice.sender_native_id)),
-                                      shown_sender=send.ShownSender(route.worker_name)))
+    stamp = send.read_sender_stamp(notice.sender_native_id)
+    result = send.send(options._replace(sender_origin=send.ForwardedSender(stamp),
+                                        shown_sender=send.ShownSender(route.worker_name)))
+    if result.outcome == "failed" and result.detail == send.RELAY_FAILED:
+        return send.keep_failed_worker_notice(route.director_id, route.worker_name, body, stamp, delivery_key)
+    return result
 
 
 def _settle(path: Path, key: str, notice: Notice) -> None:
@@ -444,7 +449,7 @@ def _deliver_held(path: Path, keys: Collection[str], *, retry: bool = False) -> 
                         continue
                     outgoing = replace(notice, ended=True)
                 result = _send(path.parent, record.route, key, outgoing)
-                if not isinstance(result, send.RepeatGuardHeld) and result.outcome not in ("sent", "skipped", "queued"):
+                if not isinstance(result, send.RepeatGuardHeld) and result.outcome not in ("sent", "skipped", "queued", "kept"):
                     if result.outcome == "held" and notice.kind == NoticeKind.DIAGNOSTIC:
                         continue
                     raise ValueError(result.detail)

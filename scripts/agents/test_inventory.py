@@ -31,7 +31,7 @@ from scripts.usage import agents_log
 from scripts.agents.test_support import ShutdownTestCase, linux_process_fixture
 from scripts.agents import inventory
 from scripts.whoami import account
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.message import session_records, sessions
 from scripts.production import showrunners
 from scripts.agents import status_entry
@@ -56,7 +56,7 @@ UNKNOWN_PID = 41_006
 DIRECTOR_SHELL_PID = 51_001
 DESKTOP_SHELL_PID = 51_004
 CURRENT_PROCESS_START = "current-process-start"
-REAL_HERDR_RUN_PROGRAM = herdr.run_program
+REAL_HERDR_RUN_PROGRAM = pane_reader.run_program
 
 
 def replay_herdr_commands(test: unittest.TestCase) -> None:
@@ -80,7 +80,7 @@ def replay_herdr_commands(test: unittest.TestCase) -> None:
         with patch.object(subprocess, "run", execute):
             return REAL_HERDR_RUN_PROGRAM(argv, timeout, environment=environment)
 
-    _ = test.enterContext(patch.object(herdr, "run_program", run_herdr))
+    _ = test.enterContext(patch.object(pane_reader, "run_program", run_herdr))
 
 
 class TranscriptReadCounter(io.BufferedReader):
@@ -886,7 +886,7 @@ elif "comm=" in joined:
 
 
     def test_inventory_is_account_scoped_and_discovers_every_owned_resource(self) -> None:
-        _ = self.enterContext(patch.object(herdr, "run_program", REAL_HERDR_RUN_PROGRAM))
+        _ = self.enterContext(patch.object(pane_reader, "run_program", REAL_HERDR_RUN_PROGRAM))
         found = inventory.inventory(TARGET_LOGIN)
 
         self.assertEqual(found["login"], TARGET_LOGIN)
@@ -994,7 +994,7 @@ elif "comm=" in joined:
         self.herdr_process(71_001, 1, ["/fixture/herdr", "--session", "writing", "server"], {})
         self.herdr_process(DESKTOP_PID, 71_001, ["/bin/claude"],
                            {"HERDR_PANE_ID": "w1:p1", "HERDR_SESSION": "inherited-other-name"})
-        self.assertEqual(herdr.herdr_place_of(DESKTOP_PID), herdr.HerdrPlace("writing", "w1:p1"))
+        self.assertEqual(pane_reader.herdr_place_of(DESKTOP_PID), herdr.HerdrPlace("writing", "w1:p1"))
         found = inventory.inventory(TARGET_LOGIN)
         desktop = next(session for session in found["sessions"] if session["session_id"] == DESKTOP_ID)
         self.assertEqual(desktop["host"], {"kind": "herdr", "herdr_session": "writing", "pane_id": "w1:p1", "presentation": "detached"})
@@ -1010,7 +1010,7 @@ elif "comm=" in joined:
         for pid, _, _ in panes:
             # Keep the live panes and give each process its old launch pane ID.
             _ = (self.proc / str(pid) / "environ").write_bytes(b"HERDR_PANE_ID=old-pane\0")
-        places = {session_id: herdr.herdr_place_of(pid) for pid, session_id, _ in panes}
+        places = {session_id: pane_reader.herdr_place_of(pid) for pid, session_id, _ in panes}
         self.assertEqual(places, {session_id: herdr.HerdrPlace("writing", pane) for _, session_id, pane in panes})
         _ = self.herdr_log.write_text("")
 
@@ -1022,7 +1022,7 @@ elif "comm=" in joined:
             return cast(dict[str, object], json.loads(response["stdout"])["result"])
 
         output = io.StringIO()
-        with (patch.object(herdr, "session_socket_request", side_effect=request) as requests,
+        with (patch.object(pane_reader, "session_socket_request", side_effect=request) as requests,
               redirect_stdout(output)):
             self.assertEqual(status_entry.main(["status", TARGET_LOGIN, "--json", "--here"], usage=lambda: ""), 0)
         report = inventory.parse_inventory(output.getvalue())
@@ -1043,7 +1043,7 @@ elif "comm=" in joined:
                 self.assertEqual(herdr.HerdrPlace(host["herdr_session"], host["pane_id"]), places[session_id])
 
     def test_unreadable_herdr_placement_stays_unknown_in_inventory(self) -> None:
-        with patch.object(herdr, "herdr_place_of", return_value=herdr.UnprovedHerdrPlacement("placement denied")):
+        with patch.object(pane_reader, "herdr_place_of", return_value=pane_reader.UnprovedHerdrPlacement("placement denied")):
             found = inventory.inventory(TARGET_LOGIN)
         desktop = next(session for session in found["sessions"] if session["session_id"] == DESKTOP_ID)
         self.assertEqual(desktop["host"], {"kind": "unknown"})

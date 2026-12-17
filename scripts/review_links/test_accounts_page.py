@@ -39,7 +39,7 @@ from scripts.accounts.home_test_support import scratch_account_home
 from scripts.agents import code_mode, remote, shutdown_record, stop_resume
 from scripts.agents.test_support import write_machine_config
 from scripts.astra import astra_work
-from scripts.herdr import herdr, pane_launch, worker_panes
+from scripts.herdr import pane_reader, herdr, pane_launch, worker_panes
 from scripts.lib import atomic_file, conf, conf_reads, live_settings, machines, main_publish, models_registry, tune, waiting_rows
 from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -70,8 +70,6 @@ LOGIN_CARD_SETTINGS = (
 
 
 DOCUMENT_JOB_PROFILES = (
-    ("design_roles.codex.{role}", "[assignments]\ndesign_roles=codex\n"
-     + "[design_roles.codex]\ndesigner=astra:{effort}\nreviewer=astra:xhigh\n"),
     ("roles.{role}", "[roles]\ndesigner=codex:astra:{effort}\ndesign_reviewer=codex:astra:xhigh\n"),
 )
 
@@ -3101,8 +3099,8 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
 
     def test_accounts_refresh_gives_the_context_snapshot_to_each_registry_reader(self) -> None:
         families = "[claude.families]\nfable=fable\nopus=claude-opus-5-5\n"
-        first = "[compact_windows]\nunit=283800\n[production.claude]\ndirector=fable:high\n" + families
-        newer = "[compact_windows]\nunit=308000\n[production.claude]\ndirector=opus:high\n" + families
+        first = "[compact_windows]\nunit=283800\n[roles]\nunit=claude:fable:high\n" + families
+        newer = "[compact_windows]\nunit=308000\n[roles]\nunit=claude:opus:high\n" + families
         registry = Path(os.environ["MODELS_CONFIG_FILE"])
         physical_reads = iter((first, newer))
         read_paths: list[Path] = []
@@ -3138,8 +3136,8 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
         for source, expected in (
             (installed, {"compact_windows": {"unit": "284000", "producer": "300000"}}),
             (installed + "[roles]\nunit=claude:opus:high\n", {
-                "compact_windows": {"unit": "284000", "producer": "300000"},
-                "roles": {"unit": "claude:opus:high"},
+                'compact_windows': {'unit': '284000', 'producer': '300000'},
+                'roles': {'unit': 'claude:opus:high'},
             }),
         ):
             with self.subTest(source=source), patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "0"}):
@@ -3257,7 +3255,7 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
                          [f'<span class="default">{n}</span>' for n in (2, 3, 5)] + ["0"]))
 
     def test_roles_count_live_code_mode_sessions_by_role_and_in_total(self) -> None:
-        from scripts.herdr import herdr, pane_launch
+        from scripts.herdr import pane_reader, pane_launch
         from scripts.lib import transcripts
         from scripts.message import sessions
 
@@ -3287,7 +3285,7 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
               patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
               patch.object(accounts, "account_dir", return_value=directory),
               patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(directory)),
-              patch.object(herdr, "process_environment",
+              patch.object(pane_reader, "process_environment",
                            side_effect=[{code_mode.CODE_MODE_ENV: value} for value in ("0", "1", "0")]),
               patch.object(accounts.SessionModelReader, "claude", return_value=accounts.SessionModelUnknown()),
               patch.object(transcripts, "open_transcript", side_effect=AssertionError("status opened a transcript")),
@@ -4140,6 +4138,26 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
             markup = accounts_page.page().decode()
         read_moves.assert_called_once_with()
         return markup.split('data-account-row="claude2"', 1)[1].split("</tr>", 1)[0]
+
+    def test_rate_excludes_the_december_16_pair_across_a_departure(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "rate.lookback_minutes=60\n")
+        now = datetime.fromisoformat("2026-12-16T06:15:05.942237+00:00")
+        departure = now.replace(minute=13, second=34, microsecond=133519)
+        before = now.replace(minute=11, second=55, microsecond=0)
+        stored = [run_out.Reading(before - timedelta(minutes=age), 0) for age in range(60, -1, -10)]
+        history = run_out.AccountReadingHistory({"claude1": stored}, {})
+        row = replace(status_row("claude1"), weekly_left_percent=98, read_at=now,
+                      resets_at=now + timedelta(days=1), running_since=before)
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, now)
+        with patch.object(run_out, "read_page_history", return_value=history):
+            self.assertIn(">37.7%</td>", accounts_page.board(reading))
+            self._write_rate_role_selections(("units", "claude1", before - timedelta(minutes=1)),
+                                             ("units", "claude2", departure),
+                                             ("units", "claude3", departure + timedelta(minutes=1)))
+            arrivals = accounts.read_role_arrivals((), now)
+            markup = accounts_page.board(reading, role_arrivals=arrivals)
+        self.assertNotIn(">37.7%</td>", markup)
+        self.assertIn('title="No usage rate is available."><span class="next-muted">—</span>', markup)
 
     def test_partial_page_rate_tooltip_and_empty_at_use_the_mixed_rate(self) -> None:
         line = self._rate_after_units_move(partial=True)
@@ -7395,7 +7413,7 @@ window.fetch=async(path,options)=>{
               patch.object(pane_launch, "record_directory", return_value=root / "launches"),
               patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(home)),
               patch.object(accounts.SessionModelReader, "worker", return_value=model),
-              patch.object(herdr, "process_environment", return_value={}),
+              patch.object(pane_reader, "process_environment", return_value={}),
               patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK)):
             observed = accounts._read_local_role_sessions(accounts.GroupAccounts(), include_models=True)  # pyright: ignore[reportPrivateUsage]
         row = replace(status_row("claude1"), folder=str(home), roles=("workers",))

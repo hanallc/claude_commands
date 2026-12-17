@@ -25,7 +25,7 @@ from scripts.direct.recorder_fixture import invoke_recorder
 from scripts.production import test_worker as worker_tests
 from scripts.production.cli_fixture import invoke_cli
 from scripts.herdr.test_worker_panes import PaneWorld
-from scripts.herdr import herdr, pass_notices, side_pane, turn_end, worker_panes
+from scripts.herdr import pane_reader, herdr, pass_notices, side_pane, turn_end, worker_panes
 from scripts.direct import assign, pass_record, progress_history, remove_run_scratch, workers
 from scripts.message import send
 from scripts.lib.signal_test_support import install_signal_pid_guard  # noqa: E402
@@ -243,8 +243,7 @@ class AstraReviewTests(StaffTestCase):
 
     def test_the_review_runs_astra_read_only_on_the_workers_account_and_is_printed(self) -> None:
         _ = write_registry((Path(os.environ["CONF_DIR"]) / "models.conf"), {
-            "assignments": {"design_roles": "claude"},
-            "design_roles.claude": {"designer": "sonnet:high", "reviewer": "opus:high"},
+            "roles": {"designer": "claude:sonnet:high", "design_reviewer": "claude:opus:high"},
         })
         result = self.run_script(str(self.document), "the", "rollout order")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -296,7 +295,7 @@ class AstraReviewTests(StaffTestCase):
 
     def test_consultation_that_never_accepts_the_question_fails_and_closes_without_a_report(self) -> None:
         self.fixture.agent.consultation_delivery = "never"
-        with patch.object(herdr, "PROGRAM_TIMEOUT_SECONDS", 0.05):
+        with patch.object(pane_reader, "PROGRAM_TIMEOUT_SECONDS", 0.05):
             result = self.run_script(str(self.document))
         self.assertEqual(result.returncode, 1)
         self.assertIn("question was not accepted", result.stderr)

@@ -23,7 +23,7 @@ from scripts.production.staff_test_support import (
 from scripts.accounts import accounts
 from scripts.agents import pane_record, remote, restart, shutdown_record
 from scripts.agents.test_support import ShutdownTestCase
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.test_models_registry import write_registry
@@ -89,7 +89,7 @@ class ShutdownRecordTests(ShutdownTestCase):
               patch.object(restart, "session_launch", return_value=("claude", {}, ["--resume", row.current_session])),
               patch.object(restart, "named_account_environment", return_value={"CLAUDE_CONFIG_DIR": str(home)}),
               patch.object(herdr.Herdr, "saved_row_tab", return_value=herdr.NewTab(row.name, row.name)),
-              patch.object(herdr.Herdr, "panes", return_value=[]),
+              patch.object(pane_reader.HerdrReader, "panes", return_value=[]),
               patch.object(herdr.Herdr, "remember_row_tab"),
               patch.object(herdr, "prepare_session_environment", side_effect=prepare),
               patch.object(herdr, "launch_prepared_agent", return_value=launch_result) as launch):
@@ -137,7 +137,7 @@ class ShutdownRecordTests(ShutdownTestCase):
                       patch.object(restart, "session_launch", return_value=("claude", {}, ["--resume", row.current_session])),
                       patch.object(restart, "named_account_environment", return_value={}),
                       patch.object(herdr.Herdr, "saved_row_tab", return_value=herdr.NewTab(row.name, row.name)),
-                      patch.object(herdr.Herdr, "panes", return_value=[]),
+                      patch.object(pane_reader.HerdrReader, "panes", return_value=[]),
                       patch.object(herdr.Herdr, "remember_row_tab"),
                       patch.object(herdr, "launch_prepared_agent") as launch,
                       self.assertRaises(OSError) as refused):

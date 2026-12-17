@@ -102,8 +102,7 @@ ProgressState = TypedDict("ProgressState", {"pass": dict[str, OpenPass]})
 
 
 MODELS_REGISTRY = registry_text({
-    "assignments": ExactRows({"direct": "claude"}),
-    "direct.claude": {"review": "opus:high"},
+    "roles": ExactRows({"worker.review": "claude:opus:high"}),
 })
 
 

@@ -289,7 +289,7 @@ Claude groups can share an account.
 Codex producers use the workers account.
 Claude producers use the producers account when it has a selection.
 They use the showrunners account until the first producers selection.
-The `producer` key in `[roles]` selects the producer default.
+The `producer` row in `[roles]` sets the producer default.
 When an account move starts a Claude session, it uses the role window from `[compact_windows]`.
 The Roles table shows each role's compaction point in whole thousands of tokens.
 The tooltip shows the exact window and compaction point.
@@ -360,8 +360,8 @@ Recorded provider refusals block a destination until the refusal resolves.
 A refusal for one model family blocks only work of that family.
 When the family is not known, any unresolved family refusal blocks the destination.
 `group_family()` reads a group's family from the staff model setting in `config/models.conf`.
-It reads `producer`, `unit`, and `showrunner` in `[roles]`.
-A named model row in `[roles]` uses `role.instance`.
+It reads the `producer`, `unit`, and `showrunner` rows in `[roles]`.
+A named role row uses `role.name`.
 An unreadable setting gives an unknown family.
 Fable work needs room in the all-model weekly window and the Fable weekly window.
 This rule also applies to a group that launches Fable and other models.
@@ -1097,6 +1097,9 @@ The prior rate also includes valid spans on both sides of a weekly reset.
 The page carries rates only between accounts of the same tool.
 The page excludes refills, gaps over 15 minutes, spans that start at 100% used, and spans with two readings at 0% used.
 An otherwise valid span can end at 100% used.
+When the latest role change in the lookback is a departure, the rate uses only readings strictly after that departure.
+The page shows a dash until two distinct checks show use.
+A later arrival can still use the prior rate from the source account.
 The whole-window rate needs a reading at or before the lookback start and a newest reading at most 15 minutes old.
 Saved reading pairs can supply a partial rate when the weekly balance is stale.
 The last known good rate can appear while the current weekly balance is unavailable.

@@ -31,7 +31,7 @@ from scripts.direct import pass_record as pass_recorder
 from scripts.direct import progress_history, recorder_state
 from scripts.herdr import herdr_types
 from scripts.lib import atomic_file, conf, scratch, unit_runs
-from scripts.herdr import herdr, pass_notices, worker_panes
+from scripts.herdr import pane_reader, herdr, pass_notices, worker_panes
 from scripts.herdr.worker_panes import StoppedDiagnosticRecovery
 from scripts.message import send, session_send
 from scripts.production import staff, worker, worker_admission
@@ -107,14 +107,14 @@ def _friend_pending(client: herdr.Herdr, state: worker_panes.WorkerPane | worker
             # A pane with no agent, such as a shell, cannot be a friend.
             if client.readiness(pane["pane_id"])["agent_status"] != herdr.AgentStatus.WORKING:
                 continue
-            native = client.native_pane_process(pane["pane_id"], kind, herdr.PROGRAM_TIMEOUT_SECONDS, pane_row=pane)
+            native = client.native_pane_process(pane["pane_id"], kind, pane_reader.PROGRAM_TIMEOUT_SECONDS, pane_row=pane)
             backend = (staff.CodexBackend(Path(native.environment["CODEX_HOME"])) if kind == "codex"
                        else staff.ClaudeBackend())
             source = worker_admission.transcript_source(
                 replace(row, current_session=staff.native_id(native.current_identity)), backend)
             prompts = [entry for entry in worker_admission.transcript_entries(source, set())
                        if isinstance(entry, str) and entry.startswith("user:\n")]
-        except (herdr_types.HerdrFailure, herdr.CodexPaneStarting):
+        except (herdr_types.HerdrFailure, pane_reader.CodexPaneStarting):
             # A pane with no agent, such as a shell, or a pane that starts is not a friend.
             continue
         except (KeyError, OSError, ValueError) as error:

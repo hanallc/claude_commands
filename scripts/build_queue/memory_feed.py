@@ -87,8 +87,9 @@ from scripts.build_queue import admission_records, target_availability
 from scripts.build_queue.memory_files import DATA_NAME, PAGE_NAME, PAGE_SOURCE, configured_output_folder
 from scripts.build_targets import target_config
 from scripts.copies import remote_copy_records
-from scripts.herdr import herdr
-from scripts.herdr.herdr import is_claude_process, is_codex_process
+from scripts.herdr import pane_reader
+from scripts.herdr.place import HerdrPlace
+from scripts.lib.agent_program import is_claude_process, is_codex_process
 from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lint import memory_admit as gate
 from scripts.message import sessions, unit_labels
@@ -109,7 +110,7 @@ if TYPE_CHECKING:
 FUNCTION_IMPORT_MODULES = (
     "scripts.buildlog.record", "scripts.buildlog.holds", "scripts.build_targets.target_config",
     "scripts.production.production_doc", "scripts.build_hold.override_guard",
-    "scripts.production.change_routing", "scripts.mac_test.offload",
+    "scripts.production.change_routing",
     "scripts.build_hold.build_hold", "scripts.mac_test.mac_test",
 )
 BUILD_LIMIT_ICONS = {"run": "loader-circle", "wait": "hourglass", "merge": "git-merge", "gpu": "microchip"}
@@ -126,6 +127,13 @@ def feed_code_paths() -> tuple[str, ...]:
     paths.update((*STARTUP_FILES, "scripts/build_queue/memory_live.html", "scripts/direct/verify.sh",
                   "config/memory_feed.conf"))
     paths.update(f"scripts/review_links/lucide/{icon}.svg" for icon in BUILD_LIMIT_ICONS.values())
+    # Keep the offload sources in the version check without loading the Mac runner.
+    paths.update(("scripts/mac_test/offload.py", "scripts/mac_test/fix_return.py",
+                  "scripts/buildlog/transfer_bytes.py", "scripts/mac_test/abandoned_sessions.py",
+                  "scripts/lib/berth_board.py", "scripts/mac_test/nextest_log.py",
+                  "scripts/mac_test/leftover_alert.py", "scripts/lib/mac_process_executable.py",
+                  "scripts/direct/result_environment.py", "scripts/lib/free_space.py",
+                  "scripts/mac_test/run_token.py", "scripts/lib/sizes.py"))
     paths.update(code_version.loaded_source_paths(source_root))
     return tuple(sorted(paths))
 
@@ -4372,15 +4380,15 @@ class OutsideQueueScan:
                 if (start := (record := entry.record).get("procStart"))}
 
     @cached_property
-    def herdr_places(self) -> herdr.HerdrProcessPlacements:
-        return herdr.herdr_places({pid for pid in self.herdr_pids
+    def herdr_places(self) -> pane_reader.HerdrProcessPlacements:
+        return pane_reader.herdr_places({pid for pid in self.herdr_pids
                                   if isinstance(environment := self.codex_environment(pid), dict)
                                   and environment.get("HERDR_PANE_ID") and not environment.get("TMUX_PANE")})
 
     def codex_environment(self, pid: int) -> dict[str, str] | OutsideEnvironmentUnreadable:
         if pid not in self.codex_environments:
             try:
-                self.codex_environments[pid] = herdr.process_environment(pid)
+                self.codex_environments[pid] = pane_reader.process_environment(pid)
             except (OSError, ValueError, HerdrFailure, subprocess.SubprocessError):
                 self.codex_environments[pid] = OutsideEnvironmentUnreadable()
         return self.codex_environments[pid]
@@ -4393,19 +4401,19 @@ class OutsideQueueScan:
             if environment.get("HERDR_PANE_ID") and not environment.get("TMUX_PANE"):
                 place = self.herdr_places.get(pid)
             else:
-                place = herdr.process_placement(pid, environment=environment)
-            if isinstance(place, herdr.NotInHerdr):
-                return herdr.codex_resume_thread(pid)
-            if not isinstance(place, herdr.HerdrPlace):
+                place = pane_reader.process_placement(pid, environment=environment)
+            if isinstance(place, pane_reader.NotInHerdr):
+                return pane_reader.codex_resume_thread(pid)
+            if not isinstance(place, HerdrPlace):
                 return OutsideIdentityUnreadable()
-            client = herdr.Herdr(place.session)
-            info = herdr.json_object(client.result("pane", "process-info", "--pane", place.pane).get("process_info"),
+            client = pane_reader.HerdrReader(place.session)
+            info = pane_reader.json_object(client.result("pane", "process-info", "--pane", place.pane).get("process_info"),
                                      "Codex pane process info")
-            owner = herdr.pane_foreground(place, info)
-            if not isinstance(owner, herdr.ProvedCodexForeground) or owner.pid != pid:
+            owner = pane_reader.pane_foreground(place, info)
+            if not isinstance(owner, pane_reader.ProvedCodexForeground) or owner.pid != pid:
                 return OutsideIdentityUnreadable()
-            pane = herdr.json_object(client.result("pane", "get", place.pane).get("pane"), "Codex pane")
-            native = herdr.read_foreground_pane_owner(owner, {**pane, "pane_id": place.pane})
+            pane = pane_reader.json_object(client.result("pane", "get", place.pane).get("pane"), "Codex pane")
+            native = pane_reader.read_foreground_pane_owner(owner, {**pane, "pane_id": place.pane})
             return native.current_identity if native.started == self.processes[pid].start else OutsideIdentityUnreadable()
         except (OSError, ValueError, HerdrFailure, subprocess.SubprocessError):
             return OutsideIdentityUnreadable()

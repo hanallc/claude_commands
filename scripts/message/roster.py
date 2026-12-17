@@ -1452,7 +1452,7 @@ def _herdr_codex_panes(machine: str, productions: Iterable[str] = (), *,
                        worker_threads: Iterable[str] = (), membership: staff.StaffSnapshot | None = None,
                        participants: AllRosterSessions | MessageParticipants = ALL_ROSTER_SESSIONS) -> Roster:
     """Use the proved foreground Codex process for pane roster entries."""
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader, herdr
 
     membership = staff.initial_snapshot() if membership is None else membership
     entries: list[RosterEntry] = []
@@ -1487,17 +1487,17 @@ def _herdr_codex_panes(machine: str, productions: Iterable[str] = (), *,
             attribution: AccountLabel | AccountUnread = AccountUnread("foreground Codex owner is unknown")
             status, cwd = "unknown", ""
             try:
-                info = herdr.json_object(client.result("pane", "process-info", "--pane", pane).get("process_info"),
+                info = pane_reader.json_object(client.result("pane", "process-info", "--pane", pane).get("process_info"),
                                          "roster pane process info")
-                owner = herdr.foreground_pane_owner(info)
-                if isinstance(owner, herdr.ProvedCodexForeground):
+                owner = pane_reader.foreground_pane_owner(info)
+                if isinstance(owner, pane_reader.ProvedCodexForeground):
                     status = str(agent["agent_status"])
                     cwd = owner.cwd if isinstance(owner.cwd, str) else ""
                     report = agent["agent_session"]
                     try:
                         row = ({"pane_id": pane, "session_id": report.session_id}
                                if isinstance(report, herdr.ReportedAgentSession) else client.pane_row(pane))
-                        native = herdr.read_foreground_pane_owner(owner, {} if isinstance(row, herdr.NoPane) else row)
+                        native = pane_reader.read_foreground_pane_owner(owner, {} if isinstance(row, pane_reader.NoPane) else row)
                     except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
                         attribution = _process_account(owner.pid, "codex")
                     else:
@@ -1534,9 +1534,9 @@ def machine_name() -> str:
 def _local_roster(environment: Mapping[str, str], *, membership: staff.StaffSnapshot,
                   registry: RegistryRead,
                   participants: AllRosterSessions | MessageParticipants = ALL_ROSTER_SESSIONS) -> Roster:
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader, herdr
 
-    with herdr.observation_snapshot(), herdr.pane_snapshot():
+    with herdr.observation_snapshot(), pane_reader.pane_snapshot():
         return _read_local_roster(environment, membership=membership, registry=registry, participants=participants)
 
 
