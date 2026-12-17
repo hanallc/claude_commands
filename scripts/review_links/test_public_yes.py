@@ -1,6 +1,7 @@
-"""Test the typed yes record for new public Hana names (List 2968)."""
+"""Test the saved yes for new public Hana names (Lists 2968 and 3007)."""
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import io
 import json
@@ -16,12 +17,19 @@ from unittest.mock import patch
 
 from scripts.lib import prompt_ledger
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.review_links import public_item_approvals, public_yes
+from scripts.production import list_exchange, list_records, record_store, staff, the_list
+from scripts.review_links import image_store, public_item_approvals, public_yes, question_record
+from scripts.review_links.review_events import ReviewLog, encode
 
 SESSION = "0f1e2d3c-4b5a-4968-8776-655443322110"
 NAME = "hana_conduit struct CableSettled"
 METHOD = "hana_conduit method CableSettled::settle"
 SHOWN = datetime(2026, 12, 16, 8, 0, tzinfo=UTC)
+KEEPER = staff.StaffRow(staff.StaffId("b4fa4921-ac38-4516-ac9d-c4a0478aca47"), "producer", "fixture-keeper",
+                        staff.StaffRoot(), current_session=staff.StaffId("ed841238-6636-42b1-b2b7-d68ae37f45fc"))
+ASKER = staff.StaffRow(staff.StaffId("c5fb5a32-bd49-4627-bd5a-d5b1589bdb58"), "showrunner", "fixture-asker",
+                       staff.StaffRoot(), current_session=staff.StaffId("c5fb5a32-bd49-4627-bd5a-d5b1589bdb58"))
+PICTURE = "00000000000a"
 
 
 class PublicYesTests(TestCase):
@@ -62,8 +70,9 @@ class PublicYesTests(TestCase):
         _ = path.write_text("".join(name + "\n" for name in names), encoding="utf-8")
         return path
 
-    def run_record(self, *names: str, at: str = "") -> tuple[int, str]:
-        arguments = ["record", "--names-file", str(self.names_file(*names)), *(("--at", at) if at else ())]
+    def run_record(self, *names: str, at: str = "", source: str = "") -> tuple[int, str]:
+        arguments = ["record", "--names-file", str(self.names_file(*names)), *(("--at", at) if at else ()),
+                     *(("--source", source) if source else ())]
         output, errors = io.StringIO(), io.StringIO()
         with redirect_stdout(output), redirect_stderr(errors):
             code = public_yes.main(arguments)
@@ -159,4 +168,90 @@ class PublicYesTests(TestCase):
         folder.mkdir(parents=True)
         _ = (folder / "claim.json").write_text(json.dumps({
             "session": SESSION, "time": (SHOWN + timedelta(minutes=1)).isoformat(), "words": "yes", "names": [NAME]}))
+        self.assertEqual(public_yes.approved_names({NAME}), set())
+
+    def pages(self) -> None:
+        """Set up the List and the saved records of the Review, List and Mockups pages."""
+        config = self.root / "config"
+        _ = write_config_fixture(config / "console.conf", f"page.list.owner={KEEPER.id}\n")
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {
+            "SHOWRUNNER_STATE_DIR": str(self.root / "state"), "USER_ZONE": "UTC"})))
+        _ = self.enterContext(patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((KEEPER, ASKER))))
+
+    def item(self, title: str) -> list_records.ListItem:
+        return the_list.add(KEEPER.id, title, owner=KEEPER.id, source="nate", changes={})
+
+    def picture(self, item: list_records.ListItem, question: str) -> None:
+        folder = image_store.images_root(self.root / "review") / PICTURE
+        folder.mkdir(parents=True)
+        record: image_store.ImageRecord = {
+            "id": PICTURE, "owner": KEEPER.id, "registered_at": SHOWN.isoformat(), "title": "The cable names",
+            "subject": "", "look_for": [], "file": "fixture.png", "list_item": item.id, "list_keeper": KEEPER.id,
+            "questions": [question_record.stored(question_record.Question("Q1", SHOWN.isoformat(), question))]}
+        image_store.write_record(folder, record)
+
+    def staff_question(self, item: list_records.ListItem, question: str, answer: str) -> Path:
+        """File a staff question on the item, with nate's answer only in the question record, as List 2615."""
+        path = record_store.default_question_folder(ASKER.id) / f"question-{ASKER.id}-fixture.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        log = encode((ReviewLog(SHOWN + timedelta(minutes=1), "nate", f"answer: {answer}"),))
+        registration = {"since": "2026-12-16T08:00", "text": "Approve the cable names", "question": question,
+                        "asked_by": ASKER.id, "review_id": "Q1", "review_log": log}
+        _ = path.write_text("\n".join((
+            "---", "record_type: question", "tags: [question]", "status: closed", f"production_id: {ASKER.id}",
+            f"asked_by: {ASKER.id}", 'closed_by: "nate"', "registration: " + json.dumps(registration), "---", "",
+            "# Approve the cable names", "")), encoding="utf-8")
+        exchange = list_exchange.FiledExchange(list_exchange.Source.STAFF_QUESTION, f"question/{ASKER.id}/{path.name}",
+            "initial", list_exchange.Direction.QUESTION_TO_NATE, question, SHOWN, ASKER.id, list_exchange.Nate.USER,
+            list_exchange.QuestionWithoutAnswer.CLOSED)
+        store = list_records.item_store(KEEPER.id)
+        with store.locked():
+            fields, body = store.read(item.id)
+            fields["filed_exchanges"] = list_exchange.encode((exchange,))
+            store.write(item.id, fields, body)
+        return path
+
+    def test_a_list_2615_shape_yes_in_a_filed_staff_question_approves_the_names(self) -> None:
+        self.pages()
+        item = self.item("Approve the cable names")
+        path = self.staff_question(item, f"May Hana add {NAME}?", "yes")
+        self.assertEqual(list(list_records.load(KEEPER.id, item.id).log)[-1].source, "nate")
+        code, text = self.run_record(NAME, source=item.id)
+        self.assertEqual(code, 0, text)
+        saved, = (self.root / "review" / public_yes.FOLDER).glob("*.json")
+        self.assertEqual(json.loads(saved.read_text())["source"], str(path.resolve()))
+        self.assertEqual(public_yes.approved_names({NAME}), {NAME})
+        self.assertEqual(self.run_record(METHOD, source=item.id)[0], 1)
+
+    def test_a_mockups_page_answer_approves_by_list_item_or_picture_id(self) -> None:
+        self.pages()
+        item = self.item("Approve the cable names")
+        self.picture(item, f"Do you approve {NAME}?")
+        with patch.object(the_list, "now", return_value=SHOWN + timedelta(minutes=1)):
+            _ = the_list.save_image_answer(KEEPER.id, item.id, "review:fixture", f"Image {PICTURE}: approved",
+                                           image_id=PICTURE, approved=True)
+        for source in (item.id, PICTURE):
+            with self.subTest(source=source):
+                code, text = self.run_record(NAME, source=source)
+                self.assertEqual(code, 0, text)
+        self.assertEqual(public_yes.approved_names({NAME}), {NAME})
+
+    def test_a_list_page_tell_approves_and_a_part_yes_refuses(self) -> None:
+        self.pages()
+        item = self.item(f"Add {NAME}")
+        for request, words, code in (("part-yes", "yes, but rename it", 1), ("clear-yes", "approved", 0)):
+            with self.subTest(words=words):
+                _ = the_list.save_feedback(KEEPER.id, item.id, list_records.PageFeedback(request, words))
+                the_list.deliver_feedback(KEEPER.id, item.id, request, lambda _item, sent: replace(sent, state="sent"))
+                self.assertEqual(self.run_record(NAME, source=item.id)[0], code)
+        path = list_records.folder(KEEPER.id) / f"{item.id}.md"
+        self.assertEqual(self.run_record(NAME, source=str(path))[0], 0)
+        self.assertEqual(public_yes.approved_names({NAME}), {NAME})
+
+    def test_a_saved_record_pointer_is_verified_again_at_check_time(self) -> None:
+        self.pages()
+        item = self.item("Approve the cable names")
+        path = self.staff_question(item, f"May Hana add {NAME}?", "yes")
+        self.assertEqual(self.run_record(NAME, source=item.id)[0], 0)
+        _ = path.write_text(path.read_text().replace("answer: yes", "answer: no"), encoding="utf-8")
         self.assertEqual(public_yes.approved_names({NAME}), set())
