@@ -38,7 +38,7 @@ from importlib import import_module
 from pathlib import Path
 from threading import Barrier, Event, current_thread
 from types import SimpleNamespace
-from typing import IO, Literal, cast, override
+from typing import IO, BinaryIO, Literal, cast, override
 from unittest.mock import ANY, MagicMock, call, patch
 
 from scripts.build_hold.owning_session import NoOwningSession
@@ -5816,7 +5816,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
             else:
                 changed.append(True)
 
-        transcript_records = worker_admission.transcript_records
+        stream_records = worker_admission.transcript_stream_records
         transport = self.fixture.world.run
         readiness = self.fixture.world.readiness
 
@@ -5827,7 +5827,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
         reads = 0
 
-        def read_transcript(source: Path, *, offset: int = 0,
+        def read_transcript(stream: BinaryIO, *, offset: int = 0,
                             boundary: worker_admission.TranscriptRecordBoundary =
                                 worker_admission.TranscriptRecordBoundary.ALL_RECORDS,
                             ) -> Generator[dict[str, object] | worker_admission.TornTranscriptRecord]:
@@ -5836,7 +5836,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 reads += 1
                 if (step == "before boundary" and reads == 1) or (step == "during confirmation" and reads == 2):
                     advance_stage()
-            yield from transcript_records(source, offset=offset, boundary=boundary)
+            yield from stream_records(stream, offset=offset, boundary=boundary)
 
         def during_transport(*arguments: str, deadline: float = math.inf) -> str:
             if arguments[:3] == ("agent", "prompt", pane):
@@ -5854,7 +5854,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
             if step == "before check":
                 _ = stack.enter_context(patch.object(self.fixture.world, "readiness", new=before_check))
             elif step in ("before boundary", "during confirmation"):
-                _ = stack.enter_context(patch.object(worker_admission, "transcript_records", new=read_transcript))
+                _ = stack.enter_context(patch.object(worker_admission, "transcript_stream_records", new=read_transcript))
             elif step == "during transport":
                 _ = stack.enter_context(patch.object(self.fixture.world, "run", new=during_transport))
             else:
@@ -9574,20 +9574,19 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         self.fixture.world.add(row, "w1:p1", family="codex")
         record = self.record(row)
         self.defer_transcript = True
-        read_records = worker_admission.transcript_records
+        read_records = worker_admission.transcript_stream_records
 
-        # Publish pending input only after a reader has listed the transcript.
-        # The receipt and the submission confirmation both read records through this function.
-        def delayed_records(source: Path, *, offset: int = 0,
+        # Publish the input after the confirmation scan reaches the end of the stream.
+        def delayed_records(stream: BinaryIO, *, offset: int = 0,
                             boundary: worker_admission.TranscriptRecordBoundary = worker_admission.TranscriptRecordBoundary.ALL_RECORDS,
                             ) -> Iterator[dict[str, object] | worker_admission.TornTranscriptRecord]:
-            records = list(read_records(source, offset=offset, boundary=boundary))
+            yield from read_records(stream, offset=offset, boundary=boundary)
             for pending_source, entry in self.pending_transcripts:
                 write_text_atomic(pending_source, pending_source.read_text() + entry)
             self.pending_transcripts.clear()
-            yield from records
 
-        with patch.object(worker_admission, "transcript_records", delayed_records), ThreadPoolExecutor(max_workers=2) as pool:
+        with (patch.object(worker_admission, "transcript_stream_records", delayed_records),
+              ThreadPoolExecutor(max_workers=2) as pool):
             futures = (pool.submit(detached_runs.deliver, record, detached_runs.CompletedCommand(0)), pool.submit(detached_runs.deliver, record, detached_runs.CompletedCommand(0)))
             results = [future.result() for future in futures]
         self.assertEqual(len(self.inputs), 1)
@@ -9880,10 +9879,10 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         path = Path(record["log"]).with_suffix(".json")
         attempts = 0
         reads_failed: list[int] = []
-        read_transcript = worker_admission.transcript_records
+        read_transcript = worker_admission.transcript_stream_records
         boundaries = worker_admission.TranscriptRecordBoundary
 
-        def transcript_records(source: Path, *, offset: int = 0,
+        def transcript_records(stream: BinaryIO, *, offset: int = 0,
                                boundary: worker_admission.TranscriptRecordBoundary = boundaries.ALL_RECORDS,
                                ) -> Generator[dict[str, object] | worker_admission.TornTranscriptRecord]:
             if attempts == 1 and boundary is boundaries.ALL_RECORDS:
@@ -9896,7 +9895,7 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
                 reads_failed.append(attempts)
                 yield worker_admission.TornTranscriptRecord()
                 return
-            yield from read_transcript(source, offset=offset, boundary=boundary)
+            yield from read_transcript(stream, offset=offset, boundary=boundary)
 
         def before_retry(_seconds: float) -> None:
             nonlocal attempts
@@ -9913,7 +9912,7 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
             self.fixture.world.locations[pane]["agent_status"] = "idle"
 
         with (patch.object(turn_end, "run_finished", return_value=detached_runs.CompletionReplay.RETRY),
-              patch.object(worker_admission, "transcript_records", new=transcript_records),
+              patch.object(worker_admission, "transcript_stream_records", new=transcript_records),
               patch.object(time, "sleep", side_effect=before_retry)):
             self.assertEqual(waiter_fixture.run_and_finish(path), 0)
         self.assertEqual(self.notices, [])
