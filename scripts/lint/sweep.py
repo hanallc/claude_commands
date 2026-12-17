@@ -6354,6 +6354,11 @@ def worktree_locked(path: Path) -> bool:
 
 
 UNUSED_FOLDER_SWEEP_LOCK = "unused-folders.lock"
+# A sweep of every repository waits this long for a running sweep before it gives up its slot.
+# A one-repository sweep after a land took about 6 minutes on 2026-12-16; the timer run must still
+# finish inside its 20-minute limit after the wait.
+UNUSED_FOLDER_SWEEP_WAIT_SECONDS = 600.0
+UNUSED_FOLDER_SWEEP_WAIT_STEP_SECONDS = 5.0
 MAC_SWEEP_PROOF = "mac-sandbox-proof.commit"
 
 
@@ -6371,6 +6376,31 @@ def mac_sweep_proved() -> bool:
     except OSError:
         return False
     return re.fullmatch(rb"[0-9a-f]{40}\n", commit) is not None
+
+
+def take_unused_folder_lock(lock: io.TextIOWrapper, scope: finished_output.SweepScope) -> bool:
+    """Take the unused-folder sweep lock, and say whether this sweep holds it.
+
+    A land to main starts a sweep of one repository, so that sweep can hold the lock when the timer
+    starts the sweep of every repository. The sweep of every repository waits for the lock, so that
+    the other repositories keep their slot. A sweep of one repository does not wait: a running sweep
+    of every repository covers its folders.
+    """
+    wait = UNUSED_FOLDER_SWEEP_WAIT_SECONDS if isinstance(scope, finished_output.AllSweepFolders) else 0.0
+    deadline = time.monotonic() + wait
+    announced = False
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if not announced:
+                print("lint sweep: another unused-folder sweep runs; this sweep waits for it")
+                announced = True
+            time.sleep(min(UNUSED_FOLDER_SWEEP_WAIT_STEP_SECONDS, remaining))
 
 
 def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.ConfigRead,
@@ -6395,10 +6425,8 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
             lock_path = tmp_sweep.state_dir() / UNUSED_FOLDER_SWEEP_LOCK
             lock_path.parent.mkdir(parents=True, exist_ok=True)
             lock = held.enter_context(lock_path.open("a"))
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                # Two sweeps judge the same folders at one time; the second stops before its first check.
+            if not take_unused_folder_lock(lock, scope):
+                # Two sweeps never judge the same folders at one time; the second stops before its first check.
                 print("lint sweep: another unused-folder sweep runs; this sweep stops")
                 return 0
         notices = SweepNotices()
