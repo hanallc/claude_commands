@@ -961,7 +961,7 @@ def save_question_record(production: update_registration.QuestionScope, question
         records = update_registration.selected_question_records([question.record.path], (), None, owner=question.owner)
         if not records or records[0].owner != question.owner or records[0].status != 'open':
             raise review_items.ReviewRecordChanged('This question is no longer open.')
-        current = records[0]
+        current = replace(records[0], check_owner=question.record.check_owner)
         item = current.item
         pending = item.get('followup')
         if pending != question.record.item.get('followup'):

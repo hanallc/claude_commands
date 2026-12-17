@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from functools import partial
 from pathlib import Path
+from importlib import import_module
 from typing import Literal, cast, final
 from zoneinfo import ZoneInfo
 
@@ -2154,7 +2155,18 @@ def create_question(record: update_registration.QuestionRecord, members: staff.S
     key = (f"submission/question/{new_item_dialog.read_submission(record.item['review_submission']).request_id}"
            if "review_submission" in record.item else update_registration.staff_question_source_key(record))
     opening, = ExchangeVerifier(record, user_zone(), members).resolve(key, ())
-    the_list.create_question(record, members, list_exchange.FiledExchange.from_exchange(opening))
+    exchange = list_exchange.FiledExchange.from_exchange(opening)
+    if "review_submission" in record.item:
+        studio_card_place = cast(Callable[[str], str], import_module("scripts.review_links.review_actions").studio_card_place)
+
+        route = review_submissions.request_filing_route(key.removeprefix("submission/question/"))
+        if isinstance(route, dict):
+            the_list.create_question(record, members, exchange, assigned=route["owner"],
+                                     planned=the_list.ReportRoute(route["keeper"], route["producer"], route["unit"]),
+                                     evidence=studio_card_place(update_registration.staff_question_source_key(record)),
+                                     source_name=route["source"])
+            return
+    the_list.create_question(record, members, exchange)
 
 
 def file_saved_question(record: update_registration.QuestionRecord, members: staff.StaffSnapshot, *,
@@ -2274,7 +2286,7 @@ def conversation_source(
 def save_source_reply(record: update_registration.QuestionRecord, members: staff.StaffSnapshot, *,
                       words: str, question_id: str, prompt: str, allow_import: bool = True) -> bool | None:
     """Accept a reply after its original command verifies the source and target."""
-    source = conversation_source(record, members, create=allow_import, allow_import=allow_import)
+    source = conversation_source(record, members, create=allow_import and "review_submission" not in record.item, allow_import=allow_import)
     if source is None:
         return None
     if update_registration.list_question_path(record.path):

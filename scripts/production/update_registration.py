@@ -1199,6 +1199,7 @@ class QuestionRecord:
         default=ParseQuestionFromFields(), repr=False, compare=False)
 
     answer_words: str = field(default="", compare=False)
+    check_owner: Callable[[list_records.ItemOwner], None] | None = field(default=None, compare=False)
     guard_action: QuestionAction | None = field(default=None, compare=False)
 
     def parsed_snapshot(self) -> Outstanding:
@@ -1258,6 +1259,17 @@ def _list_issue(path: Path, sources: list[Path] | None = None) -> Issue:
     exchanges = [{"followup": asks[key].words, "reply": reply.words} for key, reply in replies.items() if key in asks]
     if exchanges:
         fields["followups"] = exchanges
+        events = list(review_events.decode(str(fields.get("review_log", ""))))
+        slots: dict[str, int] = {}
+        for key, reply in replies.items():
+            if key not in asks or not isinstance(reply.time, datetime):
+                continue
+            event = review_events.ReviewLog(reply.time, owner, "Answer: " + reply.words)
+            if event not in events:
+                events.append(event)
+            slots[str(len(slots))] = events.index(event)
+        fields["review_log"] = review_events.encode(tuple(events))
+        fields["reply_log_positions"] = slots
         latest = next(reply for key, reply in reversed(replies.items()) if key in asks)
         if isinstance(latest.time, datetime):
             fields["answered_at"] = latest.time.isoformat()

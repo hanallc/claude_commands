@@ -2814,7 +2814,11 @@ def _refusal_prompt(item: ListItem) -> tuple[str, str] | None:
     if item.question_kind is not QuestionItemKind.TO_NATE or not native:
         return None
     prompt = _native_prompt(native)
-    if not update_registration.is_refusal_question_file(prompt.source_key.rsplit("/", 1)[-1]):
+    if item.question_registration:
+        _, _, fields = cast(tuple[str, str, dict[str, object]], json.loads(item.question_registration))
+        if "permission_refusals" not in fields:
+            return None
+    elif not update_registration.is_refusal_question_file(prompt.source_key.rsplit("/", 1)[-1]):
         return None
     return prompt.source_key, prompt.exchange_id
 
@@ -2913,6 +2917,10 @@ def _studio_refusal(keeper: staff.StaffId, identity: str, enabled: bool, *,
         at_item = (linked is not None and same_destination(linked[0], list_destination.ListDestination(keeper, linked[1].number))
                    and linked[1].id == identity and _refusal_prompt(linked[1]) == prompt)
         if not at_item and not close_moved:
+            yield None
+            return
+        if at_item and update_registration.list_question_path(record.path):
+            # The List close already changes the conversation on this record.
             yield None
             return
         yield record
@@ -3522,6 +3530,7 @@ def file_exchanges(source: LockedExchangeSource, exchanges: tuple[list_exchange.
         new_row = reserved.reserved_new_item and not record_store.saved_path_exists(store.path(identity))
         filing_row = ReservedNewExchangeRow.CREATE if new_row else ExistingExchangeRow(list_records.load(destination.keeper, identity))
         if (isinstance(filing_row, ExistingExchangeRow) and filing_row.item.conversation is not None
+                and not (filing_row.item.question_registration and key.startswith("submission/question/"))
                 and isinstance(origin := filing_row.item.native_question, NativeQuestionItem) and origin.source_key == key):
             return destination
         if (isinstance(filing_row, ExistingExchangeRow) and reserved.reserved_new_item
@@ -3668,6 +3677,8 @@ def save_question_registration(record: update_registration.QuestionRecord) -> No
         item = list_records.load(keeper, record.path.stem)
         if not item.question_registration or item.conversation is None:
             raise ListError(f"{item.id} has no question registration.")
+        if record.check_owner is not None:
+            record.check_owner(item.owner)
         if record.guard_action is not None and (reason := _staff_question_followup_refusal(item, keeper, record)):
             raise update_registration.RegistrationFailure(record.guard_action, reason)
         pending = record.item.get("followup")
@@ -3696,8 +3707,9 @@ def save_question_registration(record: update_registration.QuestionRecord) -> No
 
 
 def create_question(record: update_registration.QuestionRecord, members: staff.StaffSnapshot,
-                    exchange: list_exchange.FiledExchange) -> None:
-    route = report_route(record.asker, members)
+                    exchange: list_exchange.FiledExchange, *, assigned: staff.StaffId | None = None,
+                    planned: ReportRoute | None = None, evidence: str = "", source_name: str = PAGE_SOURCE) -> None:
+    route = planned or report_route(record.asker, members)
     store = item_store(route.keeper)
     number = int(record.path.stem[1:])
     destination = list_destination.ListDestination(route.keeper, number)
@@ -3712,11 +3724,12 @@ def create_question(record: update_registration.QuestionRecord, members: staff.S
               record_store.keep_file_on_error(receipt)):
             _save_exchange_reservation(source.reservation, destination, "new")
             write_text_atomic(link, f"{route.keeper}/{record.path.name}\n", new_file_mode=0o600)
-            _ = _save_new_exchanges(store, number, record.item["text"], record.asker, route,
+            _ = _save_new_exchanges(store, number, record.item["text"], assigned or record.asker, route,
                                     (exchange,), QuestionFiling.LIVE, members, closing_source="the List",
-                                    registration=update_registration.question_metadata(record),
+                                    registration=update_registration.question_metadata(record), evidence=evidence,
+                                    source_name=source_name,
                                     reviews=(update_registration.staff_question_source_key(record),)
-                                    if "review_submission" in record.item else ())
+                                    if planned is not None else ())
         write_text_atomic(receipt, _exchange_receipt_line(destination, exchange) + "\n", new_file_mode=0o600)
 
 
@@ -3735,14 +3748,17 @@ def repair_question_receipt(record: update_registration.QuestionRecord) -> None:
 def _save_new_exchanges(store: record_store.NumberedRecords, number: int, title: str, owner: staff.StaffId,
                         route: ReportRoute, exchanges: tuple[list_exchange.FiledExchange, ...], filing: QuestionFiling,
                         members: staff.StaffSnapshot, *,
-                        closing_source: str, registration: str = "", reviews: tuple[str, ...] = ()) -> ListItem:
+                        closing_source: str, registration: str = "", reviews: tuple[str, ...] = (),
+                        evidence: str = "", source_name: str = PAGE_SOURCE) -> ListItem:
     first = exchanges[0]
     kind = native_question_kind(first)
     requested_by: ListRequester = RequestedBy.NATE
     if kind is QuestionItemKind.TO_NATE and (asker := _native_prompt(exchanges).asker) is not list_exchange.Nate.USER:
         requested_by = filing_requester(asker, members)
-    item = _new_item(number, title, owner, store.owner, PAGE_SOURCE,
-                     {"producer": route.producer, "unit": route.unit}, requested_by=requested_by, reviews=reviews)
+    changes: ItemChanges = {"producer": route.producer, "unit": route.unit}
+    if evidence:
+        changes.update(evidence=evidence, latest_status=first.question, item_type=ItemType.QUESTION)
+    item = _new_item(number, title, owner, store.owner, source_name, changes, requested_by=requested_by, reviews=reviews)
     _require_active_producers((item.producer,), staff.authority_snapshot())
     origin = NativeQuestionItem(kind, first.source_key) if isinstance(kind, QuestionItemKind) else kind
     item = _with_filed_exchanges(replace(item, unread_since=NoTimestamp.UNSET), exchanges, filing, origin,

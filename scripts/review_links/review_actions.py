@@ -437,6 +437,14 @@ def studio_question_action(item: review_items.ReviewItem, record: update_registr
     page = change_page.UserQuestionPage(record.path, document, (record.path.stem,), '', saved)
 
     def save() -> None:
+        if update_registration.list_question_path(record.path):
+            def check_owner(owner: list_records.ItemOwner) -> None:
+                if owner != target.owner:
+                    raise review_items.ReviewRecordChanged('This item changed. Check it again before saving.')
+            change_browser.save_question_record(route.production, replace(question, record=replace(record, check_owner=check_owner)),
+                                                action, words, change_browser.ExactQuestionSave(verify_revision),
+                                                before_write=lambda: None, recipient=target.owner)
+            return
         with the_list.locked_item(target.keeper, f'L{target.number}') as current:
             if current.owner != target.owner:
                 raise review_items.ReviewRecordChanged('This item changed. Check it again before saving.')
