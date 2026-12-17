@@ -3644,6 +3644,7 @@ class MoveRetryAllowed:
 class MoveRetryObservation:
     check: MoveRetryAllowed | MoveRetryRefusal
     running_account: str | None = None
+    succeeded_at: datetime | None = None
 
 
 def local_move_retry_observations(history: Sequence[MoveProgress], live: Collection[tuple[str, str]],
@@ -3693,7 +3694,7 @@ def local_move_retry_observations(history: Sequence[MoveProgress], live: Collect
                 check = MoveRetryRefusal.ROW_HELD
             else:
                 check = MoveRetryAllowed()
-            checks[candidate] = MoveRetryObservation(check, running)
+            checks[candidate] = MoveRetryObservation(check, running, successes.get(key))
         except (OSError, ValueError, staff.StaffRefused):
             checks[candidate] = MoveRetryObservation(MoveRetryRefusal.STATE_UNAVAILABLE)
     return checks

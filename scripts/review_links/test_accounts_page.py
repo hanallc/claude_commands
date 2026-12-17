@@ -305,6 +305,25 @@ class MovesBoardTests(unittest.TestCase):
         waiting = replace(active, members=(replace(row, state=moves.MemberWaiting(AT, "job")),))
         self.assertIn("about 60 s after the wait", accounts_page.moves_board((waiting, past), now, timezone.utc))
 
+    def test_a_success_after_the_session_read_removes_the_old_failure(self) -> None:
+        move = move_progress_fixture()
+        identity = "c278a59b-8f28-4b73-9e28-32dbfca17648"
+        failed = replace(move.members[1], member=moves.MoveMember(identity, "praxis"))
+        old = replace(move, members=(move.members[0], failed))
+        at = AT + timedelta(seconds=80)
+        retry = replace(old, batch_id="e" * 32, started=at, members=(
+            replace(old.members[1], state=moves.MemberMoved(at, timedelta(seconds=10), target="claude1")),))
+        reading = replace(sort_reading(), checked_at=at - timedelta(seconds=1),
+                          live_claude_accounts=frozenset({(identity, "claude2")}))
+        with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+              patch.object(shutdown_record, "active", return_value=False),
+              patch.object(moves, "recorded_move_routes", return_value={"": moves.LocalMoveRoute()})):
+            history, actions = accounts_page._checked_move_history((retry, old), reading)  # pyright: ignore[reportPrivateUsage]
+        board = accounts_page.moves_board(history[1:], at, timezone.utc, actions)
+        self.assertIn('aria-label="2 running"', board)
+        self.assertNotIn("mv-attention", board)
+        self.assertFalse(actions)
+
     def test_current_move_shows_origin_counts_and_only_stopped_failures(self) -> None:
         move = move_progress_fixture()
         board = accounts_page.moves_board((move,), AT + timedelta(seconds=60), ZoneInfo("America/Los_Angeles"),

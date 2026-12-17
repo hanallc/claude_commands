@@ -1903,13 +1903,15 @@ def _checked_move_history(history: Sequence[moves.MoveProgress], reading: accoun
         observation = checks.get((batch, row.member.reference))
         if not isinstance(state, moves.MemberMoveFailed) or observation is None:
             return row
-        running = observation.running_account if reading.checked_at >= state.ended else None
+        # A session read can precede the successful retry in the same refresh.
+        confirmed = max(state.ended, observation.succeeded_at or state.ended)
+        running = observation.running_account if reading.checked_at >= confirmed else None
         if running is not None and running != state.target:
             return replace(row, state=moves.MemberRetainedOnAccount(
                 state.ended, state.elapsed, state.reason, state.target, failure_kind=state.failure_kind, account=running))
         if running is not None or observation.check is moves.MoveRetryRefusal.LATER_SUCCESS:
             return replace(row, state=moves.MemberMoved(
-                state.ended, state.elapsed, target=state.target,
+                confirmed, state.elapsed, target=state.target,
                 later=observation.check is moves.MoveRetryRefusal.LATER_SUCCESS))
         return row
 

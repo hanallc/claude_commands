@@ -1537,6 +1537,8 @@ The page hides the card when it has no lines.
 
 ## Moves card and dialog
 
+A later success replaces the failed count and line. An older session read cannot reverse that result.
+
 The card estimates the longest remaining parallel start. It uses successful session durations for the group on the same machine.
 It uses 72 seconds without samples. A held session shows the estimate after the wait.
 When all samples are shorter than the elapsed time, the card estimates half the usual duration remains.
