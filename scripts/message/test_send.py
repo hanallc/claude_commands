@@ -4174,6 +4174,21 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         daemon_send.assert_not_called()
         enqueue.assert_not_called()
 
+    def test_same_name_for_two_different_sessions_remains_ambiguous(self) -> None:
+        entries = [
+            roster.RosterEntry("machine", "claude", "freestanding", name, "running",
+                               roster.Messageable(address), "/work", roster.NoShowrunner(),
+                               roster.NoDirector(), roster.NotAWorker(), registry_name=roster.RegistryName(name))
+            for name, address in (("Morty", "session:first"), ("morty", "session:second"))
+        ]
+        with redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as raised:
+            _ = send.resolve_recipient("Morty", send.LocalOnly(), roster.Roster(entries, []),
+                                       membership=staff.StaffSnapshot(()))
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("Morty matches 2 sessions:", errors.getvalue())
+        self.assertIn("session:first", errors.getvalue())
+        self.assertIn("session:second", errors.getvalue())
+
     def test_ambiguous_name_describes_a_recipient_that_cannot_take_messages(self) -> None:
         entries = [
             roster.RosterEntry(
@@ -4551,7 +4566,7 @@ class AccountDaemonRoutingTests(unittest.TestCase):
             "UNIT_HISTORY_DIR": str(self.root / "history"),
         }, clear=True)))
 
-    def serve_loaded_thread(self, connection: socket.socket, *, name: str, thread: str) -> None:
+    def serve_loaded_thread(self, connection: socket.socket, *, name: str = "Account window") -> None:
         initialize = receive_frame(connection)
         self.assertEqual(initialize["method"], "initialize")
         reply(connection, initialize, {})
@@ -4564,10 +4579,10 @@ class AccountDaemonRoutingTests(unittest.TestCase):
             method = request["method"]
             params = cast(dict[str, object], request["params"])
             if method == "thread/loaded/list":
-                reply(connection, request, {"data": [thread]})
+                reply(connection, request, {"data": ["account-thread"]})
             elif method == "thread/read":
                 reply(connection, request, {"thread": {
-                    "id": thread, "name": name, "cwd": str(self.root),
+                    "id": "account-thread", "name": name, "cwd": str(self.root),
                     "status": {"type": "idle"},
                 }})
             elif method == "thread/queue/add":
@@ -4576,10 +4591,10 @@ class AccountDaemonRoutingTests(unittest.TestCase):
             else:
                 self.fail(f"unexpected daemon method: {method}")
 
-    def daemon(self, home: Path, *, name: str = "Account window", thread: str = "account-thread") -> FakeDaemon:
+    def daemon(self, home: Path, *, name: str = "Account window") -> FakeDaemon:
         self.members = [replace(row, name=name) for row in self.members]
         return FakeDaemon(home / "app-server-control/app-server-control.sock",
-                          partial(self.serve_loaded_thread, name=name, thread=thread), repeat=True)
+                          partial(self.serve_loaded_thread, name=name), repeat=True)
 
     def command(self, script: str, *arguments: str) -> subprocess.CompletedProcess[str]:
         runner = self.root / "run_with_staff.py"
@@ -4614,16 +4629,14 @@ class AccountDaemonRoutingTests(unittest.TestCase):
         self.assertFalse((self.root / "state/message/queue/Morty.jsonl").exists())
         self.assert_queues_unchanged()
 
-    def test_names_that_differ_only_in_case_are_ambiguous_even_with_an_exact_match(self) -> None:
-        with self.daemon(self.homes[0], name="Morty"), self.daemon(self.homes[1], name="morty", thread="another-thread"):
+    def test_two_names_for_the_same_thread_reach_one_daemon(self) -> None:
+        with self.daemon(self.homes[0], name="Morty"), self.daemon(self.homes[1], name="morty"):
             for target in ("MORTY", "Morty", "morty"):
                 with self.subTest(target=target):
                     delivered = self.command("send.py", "--here", "--to", target, "--from", "sdlc", "--text", "hello")
-                    self.assertEqual(delivered.returncode, 2, delivered.stdout + delivered.stderr)
-                    self.assertIn(f"{target} matches 2 sessions:", delivered.stderr)
-                    for label, home, thread in zip(("codex1", "codex2"), self.homes, ("account-thread", "another-thread")):
-                        self.assertIn(f"codex:{thread} (freestanding, {label}, {home})", delivered.stderr)
-        self.assertEqual(self.queued, [])
+                    self.assertEqual(delivered.returncode, 0, delivered.stdout + delivered.stderr)
+                    self.assert_daemon_payload("hello")
+                    self.queued.clear()
         self.assertFalse((self.root / "state/message/queue").exists())
         self.assert_queues_unchanged()
 
@@ -4663,7 +4676,8 @@ class AccountDaemonRoutingTests(unittest.TestCase):
             listed = self.command("roster.py", "--here", "--snapshot")
         entry, = roster.RosterSnapshot.decode(listed.stdout).result.entries
         duplicate = replace(entry, daemon=roster.NotDaemonSession())
-        target = send.resolve_recipient("codex:account-thread", send.LocalOnly(), roster.Roster([duplicate, entry], []))
+        target = send.resolve_recipient("codex:account-thread", send.LocalOnly(), roster.Roster([duplicate, entry], []),
+                                        membership=staff.StaffSnapshot(tuple(self.members)))
         assert isinstance(target, send.CodexSessionRecipient)
         self.assertEqual(target.daemon, entry.daemon)
 

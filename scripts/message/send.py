@@ -8212,6 +8212,8 @@ def send_once(options: Options, key: str) -> Result:
     if isinstance(prior, BatchSubmissionUnconfirmed):
         return UncertainBatchDelivery("pending", prior.reason)
     if isinstance(prior, RelayTriesExhausted):
+        if options.kept_entry is not None:
+            return Result("pending", "The next delivery can use a new receipt.")
         if pause_notice or batch_release or options.director_release:
             return Result("failed", prior.reason)
         return _send_once_attempt(options, key)
@@ -11066,11 +11068,13 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                        and (options.urgent or text.startswith(review_hold.URGENT_PREFIX)))
     urgent_wait.before_delivery = urgent_producer
     deadline = urgent_wait.deadline
+
     def keep_exhausted(result: Result) -> Result:
         if not isinstance(result, ExhaustedRelayDelivery):
             return result
         if options.kept_entry is not None:
-            return QueuedHandoff("kept", "The message remains in the recipient queue.")
+            # A kept receipt must not confirm itself before the next attempt.
+            return Result("pending", "The message remains in the recipient queue.")
         if not _can_keep_transport(options, message, pause_delivery):
             return result
         if isinstance(recipient, RelayProcessRecipient):
@@ -11087,10 +11091,20 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             return saved
         enqueue(replace(message, review_queue_recipient=stable.value), reason, started,
                 order=new_queue_order(), membership=membership, mailbox=target,
-                kept_after_busy=isinstance(target, StaffClaudeRecipient))
+                kept_after_busy=isinstance(target, StaffClaudeRecipient) and not message.once_per_key)
         _save_transport_proof(message.acceptance, "accepted")
-        if isinstance(target, StaffClaudeRecipient):
+        if isinstance(target, StaffClaudeRecipient) and not message.once_per_key:
             review_hold.request_kept_delivery(target.staff_id)
+        elif key is not None:
+            # The recipient collects the row without another relay. Retire the failed claim now.
+            with key_states() as states:
+                state = states.get(key, {"last": {}})
+                address = attempt_recipient.value
+                marker = pending_deliveries(state).get(address)
+                if marker and marker.get("relay_failed") and marker["started"] <= started.isoformat():
+                    release_postmaster_claim(state, address, marker)
+                    state["last"][address] = started.isoformat()
+                    save_key_handoff(state, address, started.isoformat(), HandoffWait.QUEUED)
         return QueuedHandoff("kept", reason)
 
     prior = urgent_wait.check_key(key_check) if urgent_producer else key_check()
