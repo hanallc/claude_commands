@@ -8,7 +8,7 @@ import shlex
 import subprocess
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import chdir, redirect_stdout
 from dataclasses import replace
 import io
 from pathlib import Path
@@ -468,6 +468,48 @@ class OffloadCommandTests(MacCommandFixture):
                 remote, _ = split_mac_run_command(self.remote_lint_event()["args"][-1])
                 for name in ("NO_COLOR", "TERM", "TERM_PROGRAM"):
                     self.assertIn(name + "=" + self.environment[name], remote)
+
+    def test_remote_nextest_starts_in_the_nested_workspace(self) -> None:
+        self.check_nextest_folder(Path("crates/cargo-style/src/ticket/extension"), "cargo-style-ticket")
+
+    def test_remote_nextest_keeps_the_root_command(self) -> None:
+        self.check_nextest_folder(Path("."), "hana")
+
+    def check_nextest_folder(self, relative: Path, package: str) -> None:
+        mirror = self.root / "build/hana/mac"
+        folder = offload.HeldOffloadFolder(mirror)
+        self.addCleanup(offload.offload_fixed_folder.reset, offload.offload_fixed_folder.set(folder))
+        for tree in (self.repository, mirror):
+            (tree / relative).mkdir(parents=True, exist_ok=True)
+            _ = (tree / "Cargo.toml").write_text("[workspace]\n")
+            _ = (tree / relative / "Cargo.toml").write_text(
+                f'[workspace]\n[package]\nname = "{package}"\nversion = "0.1.0"\n')
+        words = ["--workspace", "--lib", "-E", f"package({package})"]
+        arguments = offload.parser().parse_args([
+            "run", "--repo-root", str(self.repository), "--call-id", "call", "--package", package,
+            "--fetch", "output", "--", *words,
+        ], namespace=offload.CliArguments())
+        with mock.patch.dict(os.environ, self.environment, clear=True):
+            with chdir(self.repository / relative):
+                request = offload.request_from_arguments(arguments)
+            self.assertEqual(request.source_root, self.repository.resolve())
+            config = eligibility.read_config(self.config_path)
+            repository = eligibility.KnownRepository("hana")
+            remote = offload.remote_test_command(config, request, repository, fetch_prepared_by_mirror=True)
+            if relative == Path("."):
+                self.assertTrue(remote.startswith(f"cd {shlex.quote(str(mirror))} && "))
+                self.assertNotIn("cd ./", remote)
+        _ = install_nextest_log_writer(self.root)
+        lint = self.root / ".claude/scripts/lint/lint"
+        lint.parent.mkdir(parents=True, exist_ok=True)
+        capture = self.root / "received.json"
+        self.write_executable(lint, "import json, os, sys\nfrom pathlib import Path\n"
+                              + f"Path({str(capture)!r}).write_text(json.dumps([os.getcwd(), *sys.argv[1:]]))\n")
+        result = subprocess.run(["bash", "-c", remote], cwd=self.root, env={
+            **self.environment, "HOME": str(self.root), "PATH": os.environ["PATH"],
+        }, capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(capture.read_text()), [str((mirror / relative).resolve()), "nextest", *words])
 
     def test_mac_nextest_clears_target_values_before_applying_call_values(self) -> None:
         request = offload.OffloadRequest(

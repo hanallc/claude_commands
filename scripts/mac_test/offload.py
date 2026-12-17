@@ -1144,6 +1144,7 @@ class OffloadRequest:
     kind: str = ""
     placement: DirectOffloadRequest | AssignedOffloadRequest = DirectOffloadRequest()
     run_id: str = ""
+    start_folder: Path = Path(".")
 
     @property
     def source_root(self) -> Path:
@@ -3568,9 +3569,13 @@ def remote_test_command(
         target_check = f'fixed_target=$("$HOME/.claude/scripts/lib/py" -c {arguments}) && '
         target = '"$fixed_target"'
     cargo_output = f"CARGO_TARGET_DIR={target} CARGO_BUILD_BUILD_DIR={target} " if fixed else ""
+    # Prepare the whole mirror before Cargo searches for the nearest manifest.
+    enter = ""
+    if request.start_folder != Path("."):
+        enter = f"cd {shlex.quote(f'./{request.start_folder}')} && "
     return (
         f"cd {shlex.quote(folder)} && {target_check}"
-        f"{abandoned_sessions}{clear_fetch}{clear_environment}{run_export}{capture}{environment}"
+        f"{abandoned_sessions}{clear_fetch}{enter}{clear_environment}{run_export}{capture}{environment}"
         f'PATH="{MAC_CARGO_GATE_BIN}:{token_path}$HOME/.cargo/bin:$PATH" '
         f"{mac_placement}{item_environment}{run_id}{cargo_output}"
         "BUILDLOG_CALLER=verify-mac "
@@ -5635,9 +5640,12 @@ def request_from_arguments(arguments: CliArguments) -> OffloadRequest:
     elif not arguments.target:
         # A direct call sends the macos fact, so it runs on the Mac (L2602 part a).
         arguments.target = target_config.MAC_TARGET
+    root = claim_worktree_path(arguments.repo_root)
+    cwd = Path.cwd()
     return OffloadRequest(
         placement=assigned,
-        repo_root=claim_worktree_path(arguments.repo_root),
+        repo_root=root,
+        start_folder=cwd.relative_to(root) if cwd.is_relative_to(root) else Path("."),
         source=StagedDocSnapshot(Path(arguments.source_root).resolve()) if arguments.source_root else RepositoryWorkingTree(),
         owner=copies.source_owner(Path(arguments.repo_root)),
         holder_session=holder_session(),
