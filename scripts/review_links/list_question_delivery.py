@@ -144,11 +144,11 @@ def ask_question(
                 attempt = view.attempt
                 if isinstance(attempt, delivery_state.QuestionAttempt) and not prior.matches(attempt):
                     return change_page.NoMessageDelivery()
+                questions = the_list.ListQuestionStore(keeper, request, ask_recipient=receiver.identity, followup=followup)
+                questions.save_request(item, request, pending)
                 if (isinstance(view, change_page.QuestionSendPermitted)
                         and view.state is delivery_state.QuestionSendState.FAILED
                         and isinstance(attempt, delivery_state.QuestionAttempt)):
-                    questions = the_list.ListQuestionStore(keeper, request, ask_recipient=receiver.identity, followup=followup)
-                    questions.save_request(item, request, pending)
                     return change_page.ready_and_claim_question(status, status.path(prior.page(), prior.source.row),
                                                                 attempt, prior)
                 if isinstance(attempt, delivery_state.QuestionAttempt):

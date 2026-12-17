@@ -2687,17 +2687,20 @@ class ImageQuestionTests(ImagesFixture):
         self.assertFalse(self.status.has_deferred_studio_notices())
         self.assertEqual(len(errors.getvalue().splitlines()), 1)
         self.assertIn("Cannot write the failure.", errors.getvalue())
+        alert, = self.sent
+        self.assertIn("Change review delivery needs attention", alert[2])
+        self.assertIn("owner offline", alert[2])
         self.status = change_page.DeliveryStatus(self.root)
         assert isinstance(delivery, change_page.PageQuestionSend)
         assert isinstance(delivery.job, change_page.QuestionJob)
         with file_lock.exclusive(Path(cast(str, delivery.job.lock.name))):
             change_page.recover_review_messages(self.status)
-        self.assertEqual(self.sent, [])
+        self.assertEqual(self.sent, [alert])
 
         change_page.recover_review_messages(self.status)
         questions = image_store.ImageQuestionStore(images.images_root(self.root)).questions(record['id'])
         self.assertEqual([question.question_id for question in questions], ['Q1'])
-        self.assertEqual(self.sent, [])
+        self.assertEqual(self.sent, [alert])
 
     def test_empty_questions_and_unknown_or_answered_ids_preserve_the_image(self) -> None:
         record = self.register()
