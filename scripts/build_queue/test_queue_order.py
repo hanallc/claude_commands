@@ -1465,7 +1465,7 @@ class QueueMoveTests(unittest.TestCase):
                          [(request.owner.pid, place) for place, request in enumerate(requests, 1)])
         row = next(row for row in table if row["pid"] == mac.owner.pid)
         self.assertEqual(row.get("targets"), ["mac"])
-        self.assertEqual(row["reason"], "waiting for mac")
+        self.assertEqual(row["reason"], "all targets excluded · mac: the target is busy")
         self.assertIsInstance(member := row.get("move"), records.QueueMoveMember)
         assert isinstance(member, records.QueueMoveMember)
         self.assertTrue(member.movable)
