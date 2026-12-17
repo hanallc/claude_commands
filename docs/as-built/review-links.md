@@ -2768,10 +2768,12 @@ The console updates its unread indicator on its own news refresh.
 The shared question renderer shows one “Question not delivered.” line for each confirmed failure.
 List, Mockups, and Review use this renderer.
 The saved attempt ID names the sender lock.
-List, Mockups, and Review question sends use the same retry loop.
-An unconfirmed send keeps its saved message ID for the next attempt.
-The server retries unresolved attempts during recovery.
-If the server cannot record a failure, it logs one line and keeps the attempt for recovery.
+List, Mockups, and Review send a question once to each recipient.
+The send and the answer use the same question lock.
+The sender releases the Review and store locks before it calls `send.py`.
+Recovery can start an unsent question. It never repeats a started send.
+A kept or queued copy can arrive after the answer.
+If the server cannot record a failure, it logs one line.
 The question reader checks the saved question words and answer command.
 An attempt saved before the `--keeper` flag also matches the same command without the flag.
 A List title edit preserves the delivery state.
@@ -3070,7 +3072,7 @@ A delivery failure does not reverse the completed item action.
 Tell saves the user's words in the log and sends them to the item's producer.
 Console words use the urgent send route, so a producer gets them at once and not in its next message group.
 A kept message, a queued message, a send with no result header and a busy key leave delivery unconfirmed.
-A question with a pending send retries later.
+Only `send.py` manages a pending question after the first send.
 When the relay reports that it used all tries without a receipt, the review server records a failure.
 It alerts once and removes the delivery from recovery.
 A restart cannot start another round for that delivery.
@@ -4630,7 +4632,7 @@ Each page render reads `feedback_rows` once to set every feedback box's height.
 Tests use a zero pause.
 Each round sends once to every recipient that has not succeeded.
 The server pauses once between rounds.
-For questions, it retries failed or unconfirmed sends.
+These retry settings exclude questions.
 The showrunner receives its first attempt before any recipient receives a second attempt.
 Review uses the record and saved attempt to identify each message.
 Retries and recovery use the same key for each staff recipient.
@@ -4697,11 +4699,9 @@ The `Production:` line names the showrunner in live and recovered messages.
 It never delivers a verdict without a saved verdict in the review list.
 Legacy failed records decode as nothing to deliver; they produce no send or page controls.
 A legacy failed validation keeps validation ownership without a message attempt.
-The server retains the attempt if both the Change question and its alert fail.
-It records acceptance of the question or its alert before it clears the attempt.
-Recovery clears an accepted attempt without sending again.
-Recovery retries a started Change question without an acceptance record.
-A stop between acceptance and the receipt write can cause a second send.
+The server records each Change question before it starts the send.
+A final refusal shows one failure line and triggers an alert.
+Recovery clears a started attempt even if the server stopped before it recorded the result.
 Review confirms that the question was saved before it sends the message.
 A validation keeps its ownership slot and recipient IDs with state `sent`.
 An open question keeps its question ID and text; an answered question keeps its answer.

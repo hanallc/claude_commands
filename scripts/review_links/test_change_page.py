@@ -5206,17 +5206,11 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(footer_counts.changes(self.production), refreshed.counts["page-owner"])
         self.assert_no_delivery_controls(content)
 
-        with self.subTest(delivery="recovery retries the question after both sends fail"):
-            restarted = change_page.DeliveryStatus(self.root)
-            pending = restarted.slots(self.page, "C1").question
-            assert isinstance(pending, change_page.OpenQuestion)
-            self.assertIsInstance(pending.delivery, change_page.DeliveryIntent)
-            change_page.recover_pending(restarted)
+        with self.subTest(delivery="a failed alert cannot send the question again"):
             change_page.recover_pending(change_page.DeliveryStatus(self.root))
-            recovered = restarted.slots(self.page, "C1").question
-            self.assertEqual(recovered, replace(pending, delivery=change_page.NoDelivery()))
-            self.assertEqual(sum(message.startswith("Change review: the user asks a question")
-                                 for _, _, message in self.messages), 1)
+            self.assertEqual(current.slots(self.page, "C1").question, question)
+            self.assertFalse(any(message.startswith("Change review: the user asks a question")
+                                 for _, _, message in self.messages))
 
         with self.subTest(delivery="feedback retries through the question path"):
             attempts: list[str] = []
@@ -5346,31 +5340,42 @@ class ChangePageTests(unittest.TestCase):
         send.assert_not_called()
         self.assertEqual(status.request_attempts, {})
 
-    def test_review_question_stops_retrying_after_an_answer(self) -> None:
+    def test_review_send_blocks_only_its_own_answer(self) -> None:
         status = change_page.DeliveryStatus(self.root)
         delivery = change_page.submit(self.page, urlencode(self.answer(outcome='question', feedback='Which groups?')), status)
         assert isinstance(delivery, change_page.MessageDelivery)
         question = status.slots(delivery.page, delivery.row).question
         assert isinstance(question, change_page.OpenQuestion)
+        started = threading.Event()
+        release = threading.Event()
 
-        def send(*_args: str, **_options: str) -> None:
-            self.assertTrue(status.answer_question(delivery.page, delivery.row, question.question_id, "All groups."))
-            raise RuntimeError("The fixture sender is offline.")
+        def send(*_args: str, **_options: str) -> change_page.DeliveryOutcome:
+            started.set()
+            _ = release.wait(TEST_HANG_GUARD_SECS)
+            return change_page.DeliveryUnconfirmed(held=True)
 
-        with patch.object(change_page, "send_to_staff", side_effect=send) as transport:
-            change_page.deliver(delivery, status)
-        transport.assert_called_once()
-        self.assertIsInstance(status.slots(delivery.page, delivery.row).question, change_page.AnsweredQuestion)
-        self.assertEqual(status.request_attempts, {})
+        with patch.object(change_page, "send_to_staff", side_effect=send), ThreadPoolExecutor(3) as pool:
+            job = pool.submit(change_page.deliver, delivery, status)
+            try:
+                self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                answer = pool.submit(status.answer_question, self.page, "C1", question.question_id, "All groups.")
+                other = pool.submit(status.ask, self.page, "C3", "Which title?")
+                self.assertIsInstance(other.result(timeout=3), change_page.QuestionDelivery)
+                with self.assertRaises(TimeoutError):
+                    _ = answer.result(timeout=0.3)
+            finally:
+                release.set()
+            job.result()
+            self.assertTrue(answer.result())
+        self.assertIsInstance(status.slots(self.page, "C1").question, change_page.AnsweredQuestion)
 
     def test_review_question_stops_after_the_relay_exhausts_its_tries(self) -> None:
         status = change_page.DeliveryStatus(self.root)
         delivery = change_page.submit(self.page, urlencode(self.answer(outcome='question', feedback='Which groups?')), status)
         assert isinstance(delivery, change_page.MessageDelivery)
-        pending = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("pending", "Unconfirmed.", ""))
         failed = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("failed", send.RELAY_FAILED, ""))
         count = len(delivery.recipients)
-        outcomes = [(pending, "Unconfirmed.")] * (2 * count) + [(failed, send.RELAY_FAILED)] * count
+        outcomes = [(failed, send.RELAY_FAILED)] * count
         with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
               patch.object(unrouted_alert, "message_outcome", side_effect=outcomes) as transport,
               patch.object(change_page, "alert_delivery_failures", return_value=False) as alert):
@@ -5380,35 +5385,24 @@ class ChangePageTests(unittest.TestCase):
             change_page.recover_deferred_questions(status)
             change_page.recover_pending(change_page.DeliveryStatus(self.root))
         alert.assert_called_once()
-        self.assertEqual(transport.call_count, 3 * count)
+        self.assertEqual(transport.call_count, count)
 
-    def test_review_question_keeps_a_pending_send_for_recovery(self) -> None:
+    def test_review_question_sends_once_even_after_restart(self) -> None:
         status = change_page.DeliveryStatus(self.root)
         delivery = change_page.submit(self.page, urlencode(self.answer(outcome='question', feedback='Which groups?')), status)
         assert isinstance(delivery, change_page.MessageDelivery)
         pending = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("pending", "Unconfirmed.", ""))
-        skipped = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader(
-            "skipped", "postmaster confirmed delivery of entry fixture", ""))
         with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
               patch.object(unrouted_alert, "message_outcome", return_value=(pending, pending.header.detail)) as transport):
             change_page.deliver(delivery, status)
-            self.assertEqual(transport.call_count, 3 * len(delivery.recipients))
-            sends = transport.call_args_list.copy()
-            self.assertTrue(all("--urgent" in call.args for call in sends))
-            question = status.slots(delivery.page, delivery.row).question
-            assert isinstance(question, change_page.OpenQuestion)
-            self.assertIsInstance(question.delivery, change_page.DeliveryIntent)
-            self.assertTrue(status.has_deferred_questions())
-
-            transport.reset_mock(return_value=True)
-            transport.return_value = (skipped, skipped.header.detail)
-            restarted = change_page.DeliveryStatus(self.root)
-            change_page.recover_pending(restarted)
+            change_page.recover_pending(change_page.DeliveryStatus(self.root))
             change_page.recover_deferred_questions(status)
-
-        self.assertEqual(transport.call_args_list, sends[:len(delivery.recipients)])
-        self.assertEqual(status.slots(delivery.page, delivery.row).question,
-                         replace(question, delivery=change_page.NoDelivery()))
+        self.assertEqual(transport.call_count, len(delivery.recipients))
+        self.assertTrue(all("--urgent" in call.args for call in transport.call_args_list))
+        self.assertFalse(status.has_deferred_questions())
+        question = status.slots(delivery.page, delivery.row).question
+        assert isinstance(question, change_page.OpenQuestion)
+        self.assertIsInstance(question.delivery, change_page.NoDelivery)
 
     def test_review_question_alerts_after_a_refusal_before_transport(self) -> None:
         status = change_page.DeliveryStatus(self.root)
@@ -5423,20 +5417,17 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual({failure.error for failure in failures}, {"send.py: the roster entry cannot receive messages"})
         self.assertFalse(status.has_deferred_questions())
 
-    def test_review_question_configuration_refusal_releases_its_claim(self) -> None:
+    def test_review_question_does_not_read_retry_settings(self) -> None:
         status = change_page.DeliveryStatus(self.root)
         delivery = change_page.submit(self.page, urlencode(self.answer(outcome='question', feedback='Which groups?')), status)
         assert isinstance(delivery, change_page.MessageDelivery)
         with (patch.object(conf, "read", side_effect=OSError("Cannot read the retry settings.")),
-              patch.object(change_page, "send_to_staff") as send, redirect_stderr(StringIO()) as errors):
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send):
             change_page.deliver(delivery, status)
-        send.assert_not_called()
-        question = status.slots(delivery.page, delivery.row).question
-        self.assertTrue(change_page.review_question_failed(status, delivery.page, delivery.row, question))
+        send.assert_called_once()
         self.assertEqual(status.request_attempts, {})
-        self.assertEqual(errors.getvalue(), "review-links question C1: Cannot read the retry settings.\n")
 
-    def test_a_server_restart_sends_a_question_interrupted_before_the_send(self) -> None:
+    def test_a_restart_never_repeats_a_started_question(self) -> None:
         status = change_page.DeliveryStatus(self.root)
         fields = self.answer(outcome='question', feedback='Which groups?')
         delivery = change_page.submit(self.page, urlencode(fields), status)
@@ -5455,8 +5446,7 @@ class ChangePageTests(unittest.TestCase):
         restarted = change_page.DeliveryStatus(self.root)
         change_page.recover_pending(restarted)
         change_page.recover_pending(restarted)
-        self.assertEqual(len(self.messages), 1)
-        self.assertIn('Question id: '+pending.question_id, self.messages[0][2])
+        self.assertEqual(self.messages, [])
         self.assertEqual(restarted.slots(delivery.page, delivery.row).question,
                          replace(pending, delivery=change_page.NoDelivery()))
 

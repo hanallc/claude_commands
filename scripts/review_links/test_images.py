@@ -24,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 from pathlib import Path
 from typing import ClassVar, Literal, cast, override
-from unittest.mock import call, patch
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from scripts.production import list_records
@@ -2312,7 +2312,7 @@ class ImageQuestionTests(ImagesFixture):
         self.assertIn("feedback_at", image_store.read_record(folder))
         self.assertNotIn(record["id"], images.render(self.status).decode())
 
-    def test_startup_resumes_an_image_question_after_the_sender_stops(self) -> None:
+    def test_startup_does_not_repeat_a_started_image_question(self) -> None:
         record = self.register()
         delivery = images.ask_question(self.root, record["id"], "Which check passed?", self.status)
         assert isinstance(delivery, change_page.MessageDelivery)
@@ -2326,9 +2326,9 @@ class ImageQuestionTests(ImagesFixture):
         with patch.object(change_page, "send_question", side_effect=transport.send):
             for _ in range(2):
                 change_page.recover_review_messages(change_page.DeliveryStatus(self.root))
-        self.assertEqual(transport.calls, [sending.message_id])
+        self.assertEqual(transport.calls, [])
         restored = change_page.read_question_attempt(path)
-        self.assertEqual(restored.state, delivery_state.QuestionSendState.SENT)
+        self.assertEqual(restored, sending)
         self.assertEqual(restored.attempt_id, sending.attempt_id)
 
     def test_startup_closes_an_unsent_question_for_a_removed_picture(self) -> None:
@@ -2487,7 +2487,7 @@ class ImageQuestionTests(ImagesFixture):
         with (patch.object(change_page, "send_question", return_value=question_outcome("refused", "owner offline")) as send,
               patch.object(change_page, "alert_delivery_failures")):
             self.ask(record)
-        self.assertEqual(send.call_count, 3)
+        send.assert_called_once()
         content = images.render(self.status).decode()
         self.assertEqual(content.count(change_page.question_failure_html(True)), 1)
         self.assertIn(f'data-image="{record["id"]}"', content)
@@ -2539,7 +2539,7 @@ class ImageQuestionTests(ImagesFixture):
         self.assertNotIn('Question not delivered.', content)
         self.assertEqual(images.waiting_images(console.NewsRequest(self.root)), frozenset((record['id'],)))
         change_page.recover_review_messages(self.status)
-        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(len(self.sent), 1)
         self.assertEqual(len(image_store.ImageQuestionStore(images.images_root(self.root)).questions(record['id'])), 1)
 
     def test_recovery_refusals_keep_the_first_send_result_unknown(self) -> None:
@@ -2561,20 +2561,13 @@ class ImageQuestionTests(ImagesFixture):
         with patch.object(change_page, "send_question",
                           return_value=question_outcome("refused", "owner offline")) as send:
             change_page.recover_review_messages(self.status)
-            self.assertEqual(send.call_count, 3)
             self.ask(record)
-            self.assertEqual(send.call_count, 3)
+            send.assert_not_called()
         path = self.status.path(delivery.page, delivery.row)
         saved = change_page.read_question_attempt(path)
-        self.assertEqual(saved.state, delivery_state.QuestionSendState.UNKNOWN)
-        self.assertTrue(saved.earlier_unconfirmed)
-        self.assertTrue(self.status.has_deferred_questions())
+        self.assertEqual(saved.state, delivery_state.QuestionSendState.SENDING)
+        self.assertFalse(self.status.has_deferred_questions())
         self.assertNotIn("Question not delivered.", images.render(self.status).decode())
-        with patch.object(change_page, "send_question", return_value=question_outcome("skipped")) as recover:
-            change_page.recover_deferred_questions(self.status)
-            change_page.recover_deferred_questions(self.status)
-        recover.assert_called_once_with(saved.recipient_id, saved.message, saved.message_id)
-        self.assertEqual(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.SENT)
         self.assertEqual(len(self.sent), 1)
         questions = image_store.ImageQuestionStore(images.images_root(self.root)).questions(record['id'])
         self.assertEqual([question.question_id for question in questions], ['Q1'])
@@ -2609,22 +2602,19 @@ class ImageQuestionTests(ImagesFixture):
         questions = image_store.ImageQuestionStore(images.images_root(self.root)).questions(record['id'])
         self.assertEqual([question.question_id for question in questions], ['Q1'])
 
-    def test_pending_send_retries_with_the_saved_message_id(self) -> None:
+    def test_pending_send_stays_unknown_without_a_retry(self) -> None:
         record = self.register()
         with patch.object(change_page, 'send_question', return_value=question_outcome('pending')) as send:
             self.ask(record)
         path, = self.root.glob(change_page.DELIVERY_PREFIX + '*')
         attempt = change_page.read_question_attempt(path)
         self.assertEqual(attempt.state, delivery_state.QuestionSendState.UNKNOWN)
-        self.assertEqual(send.call_args_list, [call(self.owner_id(), attempt.message, attempt.message_id)] * 3)
-        self.assertTrue(self.status.has_deferred_questions())
-
-        self.status = change_page.DeliveryStatus(self.root)
-        with patch.object(change_page, 'send_question', return_value=question_outcome('skipped')) as recover:
-            change_page.recover_review_messages(self.status)
-            change_page.recover_review_messages(self.status)
-        recover.assert_called_once_with(self.owner_id(), attempt.message, attempt.message_id)
-        self.assertEqual(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.SENT)
+        send.assert_called_once_with(self.owner_id(), attempt.message, attempt.message_id)
+        self.assertFalse(self.status.has_deferred_questions())
+        with patch.object(change_page, 'send_question') as recover:
+            change_page.recover_review_messages(change_page.DeliveryStatus(self.root))
+        recover.assert_not_called()
+        self.assertEqual(change_page.read_question_attempt(path), attempt)
 
     def test_malformed_question_delivery_metadata_renders_as_unknown(self) -> None:
         record = self.register()
@@ -2679,7 +2669,7 @@ class ImageQuestionTests(ImagesFixture):
         self.assertEqual(self.sent, [])
         self.assertIn("Question not delivered.", images.render(self.status).decode())
 
-    def test_startup_recovers_after_a_failed_failure_receipt(self) -> None:
+    def test_startup_skips_a_send_after_a_failed_failure_receipt(self) -> None:
         record = self.register()
         delivery = images.ask_question(self.root, record['id'], 'Which check passed?', self.status)
         publish = change_page.publish_question_attempt
@@ -2693,8 +2683,8 @@ class ImageQuestionTests(ImagesFixture):
               patch.object(change_page, "publish_question_attempt", side_effect=fail_result),
               redirect_stderr(StringIO()) as errors):
             change_page.deliver(delivery, self.status)
-        self.assertEqual(send.call_count, 3)
-        self.assertTrue(self.status.has_deferred_questions())
+        send.assert_called_once()
+        self.assertFalse(self.status.has_deferred_questions())
         self.assertEqual(len(errors.getvalue().splitlines()), 1)
         self.assertIn("Cannot write the failure.", errors.getvalue())
         self.status = change_page.DeliveryStatus(self.root)
@@ -2707,8 +2697,7 @@ class ImageQuestionTests(ImagesFixture):
         change_page.recover_review_messages(self.status)
         questions = image_store.ImageQuestionStore(images.images_root(self.root)).questions(record['id'])
         self.assertEqual([question.question_id for question in questions], ['Q1'])
-        self.assertEqual(len(self.sent), 1)
-        self.assertIn('--question Q1', self.sent[0][2])
+        self.assertEqual(self.sent, [])
 
     def test_empty_questions_and_unknown_or_answered_ids_preserve_the_image(self) -> None:
         record = self.register()

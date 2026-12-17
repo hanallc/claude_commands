@@ -149,7 +149,7 @@ class PageQuestionTests(unittest.TestCase):
               patch.object(change_page, "alert_delivery_failures")):
             delivery = self.ask()
             change_page.deliver(delivery, self.status)
-        self.assertEqual(sender.call_count, 2)
+        sender.assert_called_once()
         self.assertEqual(len(self.store.questions("image-1")), 1)
         self.assertIsNone(self.store.questions("image-1")[0].answer)
         self.assertFalse(self.status.question_jobs)
@@ -356,11 +356,10 @@ class PageQuestionTests(unittest.TestCase):
                 change_page.deliver(delivery, self.status)
                 result = self.attempt(delivery)
                 self.assertEqual(result.state, expected)
-                tries = 2 if expected in (state.FAILED, state.UNKNOWN) else 1
-                self.assertEqual(send.call_args_list, [call(result.recipient_id, result.message, result.message_id)] * tries)
+                self.assertEqual(send.call_args_list, [call(result.recipient_id, result.message, result.message_id)])
                 path = self.status.path(delivery.page, delivery.row)
                 self.assertNotIn('"resend_requests"', path.read_text())
-                self.assertEqual(set(self.status.take_deferred_questions()), {path} if expected is state.UNKNOWN else set())
+                self.assertFalse(self.status.has_deferred_questions())
                 if outcome == "skipped":
                     self.assertEqual(result.receipt, delivery_state.QuestionSendReceipt("sent", "fixture receipt"))
 
@@ -380,8 +379,7 @@ class PageQuestionTests(unittest.TestCase):
                 result = self.attempt(delivery)
                 self.assertEqual(result.state, expected)
                 self.assertEqual(result.error, "send.py: the roster entry cannot receive messages")
-                path = self.status.path(delivery.page, delivery.row)
-                self.assertEqual(set(self.status.take_deferred_questions()), {path} if expected is state.UNKNOWN else set())
+                self.assertFalse(self.status.has_deferred_questions())
 
     def test_an_empty_question_does_not_write_or_claim(self) -> None:
         with self.assertRaisesRegex(question_record.AnswerRefused, 'Enter a question first'):

@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from http.client import HTTPConnection
 from io import StringIO
 from pathlib import Path
-from unittest.mock import call, patch
+from unittest.mock import patch
 from typing import IO, cast
 from urllib.parse import urlencode
 from uuid import uuid4
@@ -1265,12 +1265,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     self.assertFalse(status.question_jobs)
                     change_page.recover_review_messages(change_page.DeliveryStatus(recovery_root))
                 self.assertIn("The result lock is unavailable.", errors.getvalue())
-                self.assertEqual(transport.call_args_list, [
-                    call(morty.id, interrupted.message, interrupted.message_id),
-                    call(morty.id, interrupted.message, interrupted.message_id),
-                ])
+                transport.assert_called_once_with(morty.id, interrupted.message, interrupted.message_id)
                 self.assertEqual(len(deliveries), 1)
-                self.assertEqual(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.SENT)
+                self.assertEqual(change_page.read_question_attempt(path), interrupted)
                 self.assertEqual(status.request_attempts, {})
 
     def test_list_question_claim_failure_and_deferred_recovery(self) -> None:
@@ -1325,7 +1322,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 writer = change_page.publish_question_attempt
 
                 def write_attempt(path: Path, record: delivery_state.QuestionAttempt) -> None:
-                    if record.state is delivery_state.QuestionSendState.UNKNOWN:
+                    if record.state is delivery_state.QuestionSendState.FAILED:
                         raise failure
                     writer(path, record)
 
@@ -1337,7 +1334,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     change_page.deliver(delivery, status)
                 self.assertEqual(len(errors.getvalue().splitlines()), 1)
                 self.assertIn(str(failure), errors.getvalue())
-                self.assertTrue(status.has_deferred_questions())
+                self.assertEqual(status.has_deferred_questions(), fault == "read")
                 self.assertFalse(status.question_jobs)
                 if fault == "read":
                     send.assert_not_called()
@@ -1345,6 +1342,11 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 with patch.object(change_page, "send_question", return_value=question_outcome()) as recover:
                     change_page.recover_deferred_questions(status)
                     change_page.recover_deferred_questions(status)
+                if fault == "write":
+                    send.assert_called_once()
+                    recover.assert_not_called()
+                    self.assertEqual(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.SENDING)
+                    continue
                 recover.assert_called_once_with(keeper, attempt.message, attempt.message_id)
                 self.assertEqual(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.SENT)
 
@@ -1406,7 +1408,6 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         finished = threading.Event()
         real_deliver = list_page.deliver
         messages: list[str] = []
-        tries = conf.read("review_links").whole("delivery_tries")
 
         def deliver(submission: list_page.ListActionSubmission) -> None:
             try:
@@ -1421,8 +1422,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
               patch.object(list_page, "counts_strip", return_value=""),
               patch.object(list_page, "deliver", side_effect=deliver),
               patch.object(change_page, "send_to_staff", return_value=None) as alert,
-              patch.object(change_page, "send_question", side_effect=[
-                  *([question_outcome("refused", "Producer offline")] * tries)]) as send):
+              patch.object(change_page, "send_question", return_value=question_outcome("refused", "Producer offline")) as send):
             code, response = self.post(list_page.PAGE_PATH, urlencode(fields))
             self.assertEqual(code, 200)
             self.assertEqual(json.loads(response)["waiting_for_answer"], "true")
@@ -1435,17 +1435,17 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             markup = re.sub(r'<script\b[^>]*>.*?</script>', '', opened.body.decode(), flags=re.DOTALL)
             self.assertRegex(markup, r'<tbody data-list-item[^>]*data-waiting-for-answer="false"[^>]*">')
             self.assertIn('data-open-question="true"', markup)
-            self.assertNotIn("Question not delivered.", markup)
+            self.assertEqual(markup.count("Question not delivered."), 1)
             self.assertNotIn('value="resend-', markup)
             self.assertNotIn("ready to send", markup)
             code, _ = self.post(list_page.PAGE_PATH, urlencode({**fields, "action": "resend-Q1"}))
             self.assertEqual(code, 400)
             self.assertEqual(list_records.load(morty.id, item.id), saved)
-            self.assertEqual(send.call_count, tries)
+            send.assert_called_once()
             self.assertEqual(len(messages), 1)
             self.assertIn(f"\n{words}\n", messages[0])
             self.assertIn(f"answer L1 --keeper {morty.id} --question Q1", messages[0])
-            self.assertTrue(self.server.delivery_status.has_deferred_questions())
+            self.assertFalse(self.server.delivery_status.has_deferred_questions())
             alert.assert_called_once()
             self.assertEqual(alert.call_args.args[:2], (team.id, change_page.SENDER))
             self.assertIn(words, cast(str, alert.call_args.args[2]))

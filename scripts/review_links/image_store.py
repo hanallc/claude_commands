@@ -881,8 +881,8 @@ class ImageQuestionStore:
             write_record(folder, record)
 
     def set_answer(self, item: str, question_id: str, answer: question_record.Answer) -> None:
-        with file_lock.exclusive(self.root / LOCK):
-            folder = self.folder(item)
+        folder = self.folder(item)
+        with file_lock.exclusive(question_record.lock_path(folder / RECORD, question_id)), file_lock.exclusive(self.root / LOCK):
             record = read_record(folder)
             questions = [question_record.read(saved) for saved in record.get('questions', [])]
             current = next((question for question in questions if question.question_id == question_id), None)
