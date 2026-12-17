@@ -806,7 +806,9 @@ class ReviewLinksServerFixture(unittest.TestCase):
               patch.object(staff, "authority_snapshot", read_staff),
               new_item_notice_log(self.root, morty.id) as log, redirect_stdout(output), redirect_stderr(errors)):
             arguments = [kind, unit.name, words, "--session", "another-session"]
-            code = new_item.main(arguments)
+            # A manual retry needs both a lost reply and an unreadable receipt.
+            with patch.object(review_submissions, "filed_list_submission", side_effect=OSError("Receipt unavailable.")):
+                code = new_item.main(arguments)
             self.finish_new_item_posts()
             if fail_retry:
                 self.assertEqual(code, new_item.Outcome.FAILED)
@@ -1101,9 +1103,11 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 # Keep coverage for a filing staged before investigations moved to List reports.
                 _ = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
             with stop:
-                failed = self.new_item_http(body, finished=True)
-            self.assertEqual(failed.status, 503, failed.body)
+                response = self.new_item_http(body, finished=True)
+            self.assertEqual(response.status, 503 if stop_before_row else 200, response.body)
             before = the_list.records(morty.id, include_closed=True)
+            if not stop_before_row:
+                self.assertEqual(json.loads(response.body)["list_number"], before[0].number)
             self.assertEqual(len(before), 0 if stop_before_row else 1)
             self.assertEqual(read_new_item_notices(log), [])
             original, = investigation.records(owner.id)

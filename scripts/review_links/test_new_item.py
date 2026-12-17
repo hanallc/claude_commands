@@ -15,7 +15,7 @@ import tempfile
 import threading
 import unittest
 from collections.abc import Callable, Mapping
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
@@ -1195,6 +1195,63 @@ class NewItemServerTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, {"NOTIFY_STATE_DIR": folder}))
         self.enterContext(accepting_console_text())
 
+    def test_lost_command_reply_reads_the_list_row_before_notice_preparation_finishes(self) -> None:
+        server = test_serve.ReviewLinksServerTests()
+        self.addCleanup(server.doCleanups)
+        server.setUp()
+        case = server.review_fixture()
+        owner = fixture_member("producer", name="bob")
+        keeper = fixture_member("producer", name="morty")
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        address = for_you.ConsoleAddress("127.0.0.1", server.port)
+        started = threading.Event()
+        release = threading.Event()
+        prepare = review_actions.prepare_submission_deliveries
+        posts: list[bytes] = []
+
+        def slow_notice(saved: review_submissions.SavedSubmission, words: str, status: change_page.DeliveryStatus,
+                        *, evidence_page: str, members: staff.StaffSnapshot, claims: ExitStack) -> review_actions.SubmissionDeliveries:
+            started.set()
+            if not release.wait(TEST_HANG_GUARD_SECS):
+                raise AssertionError("The notice blocked the receipt.")
+            return prepare(saved, words, status, evidence_page=evidence_page, members=members, claims=claims)
+
+        def lose_reply(target: for_you.ConsoleAddress, method: Literal["GET", "POST"], path: str,
+                       body: bytes = b"") -> new_item.ServerReply:
+            reply = EXCHANGE(target, method, path, body)
+            if method == "POST":
+                posts.append(body)
+                self.assertEqual(reply.status, 200, reply.fields)
+                raise new_item.ServerUnavailable(new_item.MAY_BE_FILED)
+            return reply
+
+        output, errors = io.StringIO(), io.StringIO()
+        with (mock.patch.object(server.server, "review_cache", cache),
+              mock.patch.object(server.server, "delivery_status", case.status),
+              mock.patch.object(for_you, "console_address", return_value=address),
+              mock.patch.object(change_page, "send_message"),
+              mock.patch.object(review_actions, "prepare_submission_deliveries", side_effect=slow_notice),
+              mock.patch.object(new_item, "exchange", side_effect=lose_reply),
+              mock.patch("platform.system", return_value="Linux")):
+            try:
+                with redirect_stdout(output), redirect_stderr(errors):
+                    result = new_item.main(["bug", owner.name, "The chart disappears."])
+                self.assertEqual(result, new_item.Outcome.FILED, errors.getvalue())
+                self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                body, = posts
+                row, = the_list.records(keeper.id)
+                self.assertIn(f"List item {row.number}.", output.getvalue())
+                release.set()
+                retry = server.new_item_http(body)
+                self.assertEqual(retry.status, 200, retry.body)
+                self.assertEqual(json.loads(retry.body)["list_number"], row.number)
+                self.assertEqual([item.id for item in the_list.records(keeper.id)], [row.id])
+            finally:
+                release.set()
+                server.finish_new_item_posts()
+
     def test_each_type_accepts_an_edited_draft_after_one_model_refusal(self) -> None:
         server = test_serve.ReviewLinksServerTests()
         self.addCleanup(server.doCleanups)
@@ -2097,7 +2154,9 @@ function storedRecipient(id) {
                           redirect_stdout(output), redirect_stderr(errors)):
                         if route == "selected replay":
                             attempts.clear()
-                            with mock.patch.object(new_item, "exchange", side_effect=lose_send_reply):
+                            with (mock.patch.object(new_item, "exchange", side_effect=lose_send_reply),
+                                  mock.patch.object(review_submissions, "filed_list_submission",
+                                                    side_effect=OSError("Receipt unavailable."))):
                                 self.assertEqual(new_item.main([*arguments, "--for-nate"]), new_item.Outcome.FAILED,
                                                  errors.getvalue())
                                 server.finish_new_item_posts()
