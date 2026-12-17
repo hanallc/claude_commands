@@ -9,7 +9,12 @@ Review links let a session on natedev or on the Mac show files to the user in a 
 | `commands/review_link.md` | The `review_link` skill. It runs the publisher, checks each link with `curl` and gives the links. |
 | `scripts/review_links/review_link.py` | The publisher. It copies files into a snapshot folder, renders Markdown and prints the URLs. |
 | `scripts/review_links/serve.py` | The server. It serves the snapshot root on the Tailscale address and deletes old snapshots. |
-| `scripts/review_links/test_review_link.py`, `test_serve.py` | unittest suites. The publisher tests use a fake `tailscale` on `PATH` and a temporary home. The server tests bind `127.0.0.1` on port 0. |
+| `scripts/review_links/test_review_link.py`, `test_serve*.py` | unittest suites. The publisher tests use a fake `tailscale` on `PATH` and a temporary home. The server tests bind `127.0.0.1` on port 0. |
+| `test_list_page*.py`, `test_review_page*.py` | The gate runs the List and Review tests in separate processes. |
+| `test_list_page_firefox*.py` | Four modules test layout and tags, Studio updates, linked pages and actions. |
+| `test_list_page_delivery*.py` | Three modules test delivery actions, repairs and recovery. |
+| `list_page_test_support.py` | The List tests share `ListPageFixture` and use `load_tests` to order browser tests. |
+| `review_links_test_support.py` | The server and Review tests share fixtures. Each server module imports `setUpModule`. |
 | `scripts/review_links/test_review_links_conf.py` | A source scan. It fails when a module in `scripts/review_links/` reads a key that has no row in `config/review_links.conf`. |
 | `/etc/nixos/modules/common/review-links.nix` | The shared job `nate.jobs.review-links` for both machines. |
 | `/etc/nixos/modules/linux/review-links.nix` | The natedev restart settings and the firewall line. |
