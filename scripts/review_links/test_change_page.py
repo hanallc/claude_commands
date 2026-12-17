@@ -2778,9 +2778,10 @@ class ChangePageTests(unittest.TestCase):
                       patch.object(unrouted_alert, "message_outcome", return_value=(kept, "")) as transport):
                     failures = change_page.send_with_retries("fixture", (runner.id,), "Saved answer", 2, 0,
                                                              key="review:fixture", confirm=True)
+                # List 3052: the sender keeps the words, so one try sends one copy and the send stays pending.
                 self.assertEqual(failures, [change_page.UnconfirmedDelivery(
-                    runner.id, "The sender has not confirmed delivery.")])
-                self.assertEqual(transport.call_count, 2)
+                    runner.id, "The sender keeps the message for later delivery.", held=True)])
+                self.assertEqual(transport.call_count, 1)
                 self.assertTrue(all("--urgent" in call.args for call in transport.call_args_list))
 
     def test_a_refusal_before_transport_stays_a_failure_that_alerts(self) -> None:

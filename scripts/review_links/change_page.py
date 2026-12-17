@@ -291,6 +291,8 @@ class StoredReviewDispatch(TypedDict):
     attempt: str
     state: Literal["started", "finished"]
     keyed: NotRequired[Literal[True]]
+    # The sender kept the words for a busy recipient (I508). No copy of the key goes again until its staff receipt.
+    held: NotRequired[Literal[True]]
 
 
 class StoredQuestionDispatch(TypedDict):
@@ -320,9 +322,10 @@ class DeliveryConfirmed:
 
 @dataclass(frozen=True)
 class DeliveryUnconfirmed:
-    """This call has no confirmed transport result."""
+    """This call has no confirmed transport result. held: the sender kept the words and delivers them later."""
 
     needs_staff_receipt: bool = False
+    held: bool = False
 
 
 type DeliveryOutcome = DeliveryConfirmed | FailedDelivery | DeliveryUnconfirmed
@@ -1623,6 +1626,13 @@ class DeliveryStatus:
                 self.record_result_locked(delivery, NoFailedDelivery())
                 self.finish_intent_locked(delivery, slots, intent)
                 return False
+            if dispatch.get("held"):
+                # The sender keeps a copy of this key (I508). It sends no other copy; the staff receipt finishes it.
+                if delivery.recipients and all(staff.delivery_recorded(recipient, review_delivery_key(
+                        page.review_list, row, intent.attempt)) for recipient in delivery.recipients):
+                    self.record_result_locked(delivery, NoFailedDelivery())
+                    self.finish_intent_locked(delivery, slots, intent)
+                return False
             if dispatch["state"] == "started" and dispatch.get("keyed"):
                 return True
             if dispatch["state"] != "finished":
@@ -1638,6 +1648,16 @@ class DeliveryStatus:
             "attempt": intent.attempt, "state": "started", "keyed": True}}
         self.save_dispatch_start(page, row, fields, review_started)
         return True
+
+    def mark_review_held(self, delivery: MessageDelivery) -> None:
+        """Save that the sender keeps the words of this attempt, so no later call sends another copy (I508)."""
+        with self.locked():
+            fields = self.closeout_fields(delivery.page, delivery.row)
+            dispatch = fields.get("review_dispatch")
+            if dispatch is None or dispatch["attempt"] != delivery.attempt or dispatch.get("held"):
+                return
+            self.write_closeout(self.closeout_path(delivery.page, delivery.row),
+                                {**fields, "review_dispatch": {**dispatch, "held": True}})
 
     def save_dispatch_start(self, page: ReviewPage, row: str, previous: StoredDeliveryCloseout,
                             started: StoredDeliveryCloseout) -> None:
@@ -2707,6 +2727,8 @@ def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: st
             result = send_message(address, sender, message, key=key, recipient_key=identity, review_ask=review_ask)
         else:
             result = send_message(address, sender, message, key=key, recipient_key=identity)
+        if result == "held":
+            return DeliveryUnconfirmed(held=True)
         return DeliveryUnconfirmed() if result == "pending" else DeliveryConfirmed(result == "skipped")
     options = ("--review-ask", review_ask) if review_ask else ()
     outcome, error = owned_words_outcome(owner, sender, message, key or action_key or "console:" + secrets.token_hex(16),
@@ -2719,7 +2741,7 @@ def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: st
                 raise FinalSendFailure(error)
             case _:
                 pass
-    return DeliveryUnconfirmed(needs_staff_receipt=True)
+    return DeliveryUnconfirmed(needs_staff_receipt=True, held=isinstance(outcome, UnprovedDelivery) and outcome.held)
 
 
 def review_send_options(key: str, recipient_key: str, *, urgent: bool = False) -> tuple[str, ...]:
@@ -2730,9 +2752,13 @@ def review_send_options(key: str, recipient_key: str, *, urgent: bool = False) -
 
 @dataclass(frozen=True)
 class UnprovedDelivery:
-    """The sender answered, but its answer does not prove that the session has the words."""
+    """The sender answered, but its answer does not prove that the session has the words.
+
+    held: the sender keeps the words and delivers them later (kept, held or in a batch).
+    """
 
     reason: str
+    held: bool = False
 
 
 ConsoleWordsOutcome = send_result.ConfirmedSendOutcome | send_result.UnconfirmedSendOutcome | UnprovedDelivery
@@ -2757,7 +2783,7 @@ def console_words_outcome(recipient: str, sender: str, message: str, key: str, r
             if accept_handoff:
                 return outcome, error
             if wait is not send_result.HandoffWait.QUEUED:
-                return UnprovedDelivery("The message is still held."), error
+                return UnprovedDelivery("The message is still held.", held=True), error
         detail = header.detail.partition(": ")[2] if header.detail.startswith("on ") else header.detail
         if header.outcome == "failed" and relay_failed(detail):
             raise FinalSendFailure(detail)
@@ -2800,7 +2826,7 @@ def send_message(recipient: str, sender: str, message: str, *, key: str = "",
                  recipient_key: str = "", review_ask: str = "", purpose: Literal["console words", "alert"] = "console words",
                  staff_delivery: bool = False, on_handoff: Callable[[send_result.HandoffWait], None] | None = None,
                  unread_handoff_pending: bool = False
-                 ) -> Literal["skipped", "pending"] | None:
+                 ) -> Literal["skipped", "pending", "held"] | None:
     if not key:
         unrouted_alert.send_message(recipient, sender, message)
         return None
@@ -2811,6 +2837,9 @@ def send_message(recipient: str, sender: str, message: str, *, key: str = "",
                                                staff_delivery=staff_delivery, accept_handoff=on_handoff is not None)
     else:
         outcome, error = unrouted_alert.message_outcome(recipient, sender, message, *review_send_options(key, recipient_key))
+    if isinstance(outcome, UnprovedDelivery) and outcome.held:
+        # The sender keeps the words and delivers them later (I508).
+        return "held"
     # No result header can follow a delivery, and another sender of the key can still deliver it.
     if (isinstance(outcome, (UnprovedDelivery, send_result.UnconfirmedSendOutcome))
             or outcome.header.outcome == "retry"):
@@ -3359,9 +3388,10 @@ class DeliveryFailure:
 
 @dataclass(frozen=True)
 class UnconfirmedDelivery(DeliveryFailure):
-    """The sender has no final result for this recipient."""
+    """The sender has no final result for this recipient. held: the sender keeps the words for later."""
 
     needs_staff_receipt: bool = False
+    held: bool = False
 
 
 def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], message: str | Callable[[], OutboundReviewMessage], tries: int,
@@ -3383,7 +3413,11 @@ def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], messag
                 outbound = message() if callable(message) else OutboundReviewMessage(message)
                 result = outbound.send(target, sender, key)
                 if isinstance(result, DeliveryUnconfirmed):
-                    if confirm or result.needs_staff_receipt:
+                    if result.held:
+                        # The sender keeps these words and delivers them later. Another try only adds a copy (I508).
+                        ended.append(UnconfirmedDelivery(target, "The sender keeps the message for later delivery.",
+                                                         needs_staff_receipt=result.needs_staff_receipt, held=True))
+                    elif confirm or result.needs_staff_receipt:
                         failures.append(UnconfirmedDelivery(target, "The sender has not confirmed delivery.",
                                                             needs_staff_receipt=result.needs_staff_receipt))
                     elif pending_recipients is not None:
@@ -4022,6 +4056,8 @@ def deliver_with_outcome(delivery: MessageDelivery | NoMessageDelivery, status: 
         # A Change verdict send still unconfirmed after its tries is a failure that alerts.
         failures += [DeliveryFailure(recipient, "The sender has not confirmed delivery.") for recipient in sorted(pending)]
         failures = [replace(failure, error=outbound.redact(failure.error)) for failure in failures]
+    if failures and tracked_review and all(isinstance(failure, UnconfirmedDelivery) and failure.held for failure in failures):
+        status.mark_review_held(delivery)
     if (all(isinstance(failure, UnconfirmedDelivery) for failure in failures)
             and any(isinstance(failure, UnconfirmedDelivery) and failure.needs_staff_receipt for failure in failures)):
         status.release_owned_claims((delivery.attempt,))
