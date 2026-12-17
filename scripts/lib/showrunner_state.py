@@ -3,13 +3,30 @@ import os
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
+from scripts.lib.testing_marker import active_test_run_folder
+
 
 STATE_ROOT_ENV = "SHOWRUNNER_STATE_DIR"
 
 
 def state_root() -> Path:
     """Return the shared root for records owned by staff."""
-    return Path(os.environ.get(STATE_ROOT_ENV) or Path.home() / ".local/state/showrunner")
+    if root := os.environ.get(STATE_ROOT_ENV):
+        return Path(root)
+    run = active_test_run_folder()
+    return run / "showrunner-state" if run else Path.home() / ".local/state/showrunner"
+
+
+def record_scope() -> Path | None:
+    """Keep records inside the test run, or inside a private state folder without a runner."""
+    run = active_test_run_folder()
+    if run is not None:
+        return run.resolve()
+    if os.environ.get(STATE_ROOT_ENV):
+        root = state_root().resolve()
+        if root != (Path.home() / ".local/state/showrunner").resolve():
+            return root
+    return None
 
 
 class Showrunner(TypedDict):

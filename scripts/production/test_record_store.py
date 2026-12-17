@@ -11,6 +11,7 @@ from typing import cast
 from unittest.mock import patch
 
 from scripts.agents.remote import local_machine
+from scripts.lib import showrunner_state, testing_marker
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import issues, record_store, staff
 from scripts.production.issues import Issue
@@ -190,6 +191,41 @@ class NumberedRecordsTests(unittest.TestCase):
             _ = tuple(record_store.historical_issue_folders(doc.parent / "other.md"))
         self.assertEqual((raised.exception.repository, raised.exception.detail),
                          (doc.parent, "fatal: bad object HEAD"))
+
+    def test_private_state_keeps_the_proof_move_inside_its_folder_without_a_runner(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        state = root / "state"
+        outside = root / "vault"
+        private = state / "rust" / "hanadocs"
+        for folder in (outside, private):
+            folder.mkdir(parents=True)
+            _ = (folder / "question.md").write_text("original")
+        link = state / "alias"
+        link.symlink_to(outside)
+        config = root / "config"
+        _ = write_config_fixture(config / "staff.conf", f"producer_folder_root={link}\n")
+        _ = write_config_fixture(config / "issue_score.conf")
+        owner = staff.StaffId("owner")
+        registry = state / "review-folders" / owner / "question.json"
+        registry.parent.mkdir(parents=True)
+        _ = registry.write_text(json.dumps([str(outside)]))
+        document = state / "production.md"
+        _ = document.write_text(f"- **Proposals:** `{outside}`\n")
+        with (patch.object(showrunner_state, "active_test_run_folder", return_value=None),
+              patch.dict(os.environ, HOME=str(state), SHOWRUNNER_STATE_DIR=str(state), CONF_DIR=str(config),
+                         STAFF_FILE=str(state / "staff.json"))):
+            self.assertEqual(record_store.configured_review_vaults(), (private,))
+            self.assertIsNone(record_store.issues_folder(document))
+            self.assertEqual(record_store.known_folders(record_store.RecordKind.QUESTION, owner, (link,),
+                                                        document=document, include_history=False),
+                             (state / owner / "questions",))
+            self.assertEqual(list(record_store.local_review_paths((outside,))), [private / "question.md"])
+
+    def test_run_folder_supplies_the_question_store_after_the_environment_clears(self) -> None:
+        run = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        with testing_marker.mark_test_run_folder(run), patch.dict(os.environ, clear=True):
+            self.assertEqual(record_store.default_question_folder(staff.StaffId("owner")),
+                             run / "showrunner-state" / "owner" / "questions")
 
     def test_producer_question_folders_do_not_read_the_producer_directory(self) -> None:
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": directory}):
