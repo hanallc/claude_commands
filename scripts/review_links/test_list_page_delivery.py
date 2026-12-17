@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import unittest
+import unittest.mock as mock
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -1337,7 +1338,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         def check(*_args: object, **_kwargs: object) -> object:
             with file_lock.exclusive(question_record.lock_path(source, f"Q{len(locks)+1}"), wait=False) as lock:
                 locks.append(lock)
-            return cast(object, unittest.mock.DEFAULT)
+            return cast(object, mock.DEFAULT)
 
         with patch.object(change_page, "send_question", return_value=question_outcome()):
             first = list_question_delivery.ask_work(MORTY.id, item.id, "proposal/test", OWNER.id, "First?", status)
