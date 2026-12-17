@@ -2845,8 +2845,9 @@ def _legacy_worker_wait(record: RunRecord) -> bool:
     return (record["status"] == "finished" and not _receipt_matches_run(record)
             and (result_not_sent(delivery) or _awaits_pane_receipt(record)
                  or "worker_result_receipt" in record and (not delivery or delivery.startswith("sent: worker ")))
-            and delivery != ORPHAN_RESULT_PENDING and not _cancels_pass(record)
-            and not _stop_canceled_before_receipt(record))
+            and delivery not in (ORPHAN_RESULT_PENDING, RESULT_RELAY_PENDING,
+                                 DEFERRED_WORKER_RESULT + ResultPassOwnership.UNKNOWN.value)
+            and not _cancels_pass(record) and not _stop_canceled_before_receipt(record))
 
 
 def _needs_completion(record: RunRecord) -> bool:

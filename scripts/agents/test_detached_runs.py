@@ -5871,17 +5871,20 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [])
         if order == "earlier_unconfirmed_then_later_result":
             self.assertIs(worker_lifecycle.read_json_object(later_path).get("completion_pending"), False)
-        saved = worker_lifecycle.read_json_object(earlier_path)
         if family == "claude":
-            self.assertIn("delivered_at", saved)
-            self.assertIn(str(earlier_path), next(text for _, text in self.notices[notices:] if earlier_path.stem in text))
+            # Cleanup can remove the record after the director accepts the result.
+            messages = [text for _, text in self.notices[notices:] if str(earlier_path) in text]
+            self.assertEqual(len(messages), 1)
+            self.assertIn(f"Detached run: {earlier_path.stem}", messages[0])
+            self.assertIn("Result: PASS", messages[0])
         else:
+            saved = worker_lifecycle.read_json_object(earlier_path)
             self.assertEqual(saved["delivery"], uncertainty)
             self.assertNotIn("delivered_at", saved)
-        if pending is None:
-            self.assertNotIn("completion_pending", saved)
-        else:
-            self.assertIs(saved["completion_pending"], pending and family != "claude")
+            if pending is None:
+                self.assertNotIn("completion_pending", saved)
+            else:
+                self.assertIs(saved["completion_pending"], pending)
         self.assertEqual(len(self.inputs), inputs + int(order == "earlier_unconfirmed_then_later_result"))
         waiting = int(order == "earlier_unconfirmed_then_later_result")
         self.assertEqual(len(self.notices[notices:]), 2 + waiting)
