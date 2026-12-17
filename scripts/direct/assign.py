@@ -193,8 +193,14 @@ def parse_arguments(arguments: list[str] | None = None) -> Arguments:
     _ = parser.add_argument("--image", action="append", default=[])
     args = parser.parse_args(argv, namespace=Arguments())
     if args.role in ("designer", "reviewer"):
-        if args.resume and (len(args.document) != 1 or not args.document[0].strip()):
-            parser.error("--resume requires exactly one --document")
+        if args.resume:
+            if len(args.document) != 1 or not args.document[0].strip():
+                parser.error("--resume requires exactly one --document")
+            for argument in argv:
+                option = argument.partition("=")[0]
+                if option in ("--request-id", "--profile-name", "--prior-finding", "--ruling", "--nate-decision", "--paths"):
+                    parser.usage = argparse.SUPPRESS
+                    parser.error(f"--resume does not accept {option}")
         if not args.resume and not args.request_id.strip():
             parser.error("a fresh document job requires --request-id")
         if not args.prompt or args.new_worker or args.to or args.parent or args.policy:

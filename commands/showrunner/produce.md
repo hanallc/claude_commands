@@ -393,12 +393,12 @@ When you have no text for nate, end the turn with `—` alone.
 ---
 
 <HeldProductionDesign>
-A production design job is fresh by default: `assign.sh --role designer|reviewer`
-or `/astra_review` starts a new document job. A held Astra designer or reviewer is
-reached only with `--resume` (`assign.sh --role designer|reviewer --resume --document
-<path>` or `/astra_review --resume <document>`). A held role keeps its native
-conversation across rounds, restarts and account moves, and uses a worker pane under
-the showrunner through `worker.py`.
+Production design jobs start fresh by default.
+`assign.sh` and `/astra_review` use a held role only with `--resume`.
+`design_roles.py resume <instance_id> --prompt-file <file>` sends a brief directly to one held role.
+Use `assign.sh --role designer|reviewer --resume --document <path> --prompt <file>` or `/astra_review --resume <document>`.
+A held role keeps its native conversation across rounds, restarts and account moves.
+It uses a worker pane under the showrunner through `worker.py`.
 Configured `design_roles` models and explicit access policies apply. A writer needs an authorized
 production-design phase with exact output paths, baseline and reservation; until
 that phase exists, hold read-only roles only. New writing scope needs an idle

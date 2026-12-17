@@ -19,7 +19,10 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from scripts.production.question_test_support import legacy_question_store
+from scripts.accounts import role_map
 from scripts.production import list_records
+from scripts.lib.test_models_registry import write_registry
+from scripts.production.staff_test_support import unit_membership
 from scripts.astra import astra_review, astra_work
 from scripts.direct import pass_record, progress_history
 from scripts.lib import file_lock, process_start, prompt_ledger, transcripts, unit_runs
@@ -297,24 +300,33 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
 
     def test_split_review_opens_a_fresh_job_for_each_part_and_waits_for_both(self) -> None:
         args, key = self.split_range("VALUE = 'new'\n")
-        director = replace(self.producer, kind="unit")
+        director = unit_membership("fixture-show", "fixture-unit")
+        _ = write_registry(self.root / "config/models.conf")
+        _ = self.write(self.home / ".local/state/accounts/accounts.json", '{"workers":"codex1"}')
         opened: list[Path] = []
+        ready = Barrier(2, timeout=5)
 
-        def open_part(folder: Path, _prompt: str, _cwd: Path, caller: staff.StaffRow, *, documents: tuple[Path, ...]) -> int:
-            self.assertEqual(caller, director)
-            self.assertIn(folder / "tests.json", documents)
+        def part_folder() -> Path:
+            _ = ready.wait()
+            return Path(mkdtemp(dir=self.root))
+
+        def start(folder: Path, caller: staff.StaffRow) -> astra_work.DocumentJob:
+            job = astra_work.read_document_job(folder)
+            self.assertEqual(caller.id, director.id)
+            self.assertIn(str(folder / "tests.json"), [item.path for item in job.brief.documents])
             opened.append(folder)
-            return worker.DispatchSubmission.SUBMITTED
+            return job
 
-        with (mock.patch.object(astra_review, "review_attempt_folder", side_effect=lambda: Path(mkdtemp(dir=self.root))),
-              mock.patch.object(staff, "runtime_id", return_value=director.current_session),
-              mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((director,))),
-              mock.patch.object(astra_review, "fresh_review", side_effect=open_part)):
+        with (mock.patch.dict(os.environ, {"CODEX_THREAD_ID": director.current_session}),
+              mock.patch.object(role_map, "is_role_map_host", return_value=True),
+              mock.patch.object(astra_review, "review_attempt_folder", side_effect=part_folder),
+              mock.patch.object(document_job, "start_document_job", side_effect=start)):
             code, output = self.cli("run", *args)
 
+        self.assertNotIn("another operation holds this row", output)
         self.assertEqual(code, 1, output)
         self.assertNotIn("The reviewer exited", output)
-        self.assertEqual(len(opened), 2)
+        self.assertEqual(len(opened), 2, output)
         self.assertNotEqual(opened[0], opened[1])
         record = behavior_check.record_path(key)
         parts = [behavior_review.part_pointer(record, number) for number in (1, 2)]

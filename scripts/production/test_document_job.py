@@ -52,6 +52,14 @@ class DocumentJobCleanupTests(StaffTestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("--resume requires", result.stderr)
 
+    def test_assign_resume_refuses_fresh_job_options(self) -> None:
+        for option in ("--request-id", "--profile-name", "--prior-finding", "--ruling", "--nate-decision", "--paths"):
+            with self.subTest(option=option), patch.object(assign, "require_live_director"):
+                args = ["--role", "reviewer", "--resume", "--document", "plan.md", "--prompt", "brief", option, "value"]
+                result = invoke_cli(assign, assign.main, args, dict(os.environ), self.root)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stderr, f"assign.sh: error: --resume does not accept {option}\n")
+
     def test_document_job_caller_kind_admits_live_callers_and_keeps_their_job_rows_live(self) -> None:
         showrunner = fixture_member("showrunner", name="document-cutover-showrunner")
         director = fixture_member("unit", name="document-cutover-director", parent=showrunner.id)
@@ -245,7 +253,7 @@ class DocumentJobCleanupTests(StaffTestCase):
         with patch.object(herdr, "launch_prepared_agent", side_effect=AssertionError("ordinary client started")):
             result = worker_panes.start_or_resume(parent.id, staff.WorkerName.parse(name), "review")
         self.assertEqual(result, worker_panes.AdmissionRefused("A document job cannot resume as an ordinary worker.\n" +
-            "Use `--resume` only for held roles. Run `/astra_review --retry <run folder>` or repeat the original `assign.sh` request."))
+            "Use `--resume` only for held roles. Run `/astra_review --retry <run folder>` or repeat the original `assign.sh` request with the same request ID."))
 
     def test_native_start_then_exit_interrupts_without_a_second_start(self) -> None:
         parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")

@@ -257,7 +257,8 @@ def run_review(review: Path, prompt: str, log: Path, *, cwd: Path | None = None,
             evidence = prepare_evidence()
             fresh_prompt = evidence.prompt
             documents += evidence.documents
-        return fresh_review(folder, fresh_prompt, (cwd or Path.cwd()).resolve(), route, documents=documents)
+        with staff_open_lock:
+            return fresh_review(folder, fresh_prompt, (cwd or Path.cwd()).resolve(), route, documents=documents)
     target = "consultation-pane"
     if (isinstance(caller, staff.StaffRow) and base_kind(caller.kind) in ("unit", "showrunner")
             and isinstance(worker_panes.enrolled_worker_owner(caller), worker_panes.OrdinaryWorkerOwner)):
@@ -294,7 +295,13 @@ def read_review(reply: Path, run: Path) -> int:
 def held_review(design: design_roles.HeldDesign, focus: str, work: astra_work.PhaseWork | astra_work.StandaloneWork) -> int:
     reviewer = next(instance for instance in design.roles if instance.role == "reviewer")
     if not isinstance(reviewer.lifecycle, (design_roles.RoleOpen, design_roles.RolePausedForMove)):
-        print(f"astra_review: held reviewer unavailable: {type(reviewer.lifecycle).__name__}", file=sys.stderr)
+        if isinstance(reviewer.lifecycle, (design_roles.RoleNotOpened, design_roles.RoleEnded)):
+            print(f"astra_review: The document has no held reviewer. {staff.HELD_DESIGN_HELP}", file=sys.stderr)
+            return 2
+        state = ("The held reviewer needs recovery." if isinstance(reviewer.lifecycle, design_roles.RoleNeedsRecovery)
+                 else "Startup did not confirm the held reviewer pane.")
+        print(f"astra_review: {state} Run `~/.claude/scripts/lib/py ~/.claude/scripts/astra/design_roles.py "
+              + f"recover {design.placement.design_id}/reviewer`.", file=sys.stderr)
         return 1
     if isinstance(work, astra_work.PhaseWork):
         if (not isinstance(design.binding, design_roles.DesignBoundToPhase)

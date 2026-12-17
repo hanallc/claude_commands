@@ -1611,7 +1611,7 @@ def held_document(document: Path) -> HeldDesign | NotHeldDocument:
 def require_held_role(document: Path, role: Role) -> HeldDesign:
     design = held_document(document)
     if isinstance(design, HeldDesign) and any(
-        item.role == role and isinstance(item.lifecycle, HeldWorker) and not isinstance(item.lifecycle, RoleEnded)
+        item.role == role and not isinstance(item.lifecycle, (RoleNotOpened, RoleEnded))
         for item in design.roles
     ):
         return design

@@ -272,7 +272,8 @@ class StaffSlotBusy(StaffRefused):
 
 
 DOCUMENT_JOB_STAFF_HELP = "Run `~/.claude/scripts/lib/py ~/.claude/scripts/production/staff.py show --live` to check the current staff rows."
-HELD_DESIGN_HELP = "Use --resume only for an existing held role. Omit --resume to start a fresh job."
+HELD_DESIGN_HELP = ("Use --resume only for an existing held role. Omit --resume to start a fresh job. "
+                    + "Run `~/.claude/scripts/lib/py ~/.claude/scripts/astra/design_roles.py list` to list held roles.")
 
 
 class UpkeepRowBusy(StaffSlotBusy):

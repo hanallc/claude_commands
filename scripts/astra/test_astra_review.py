@@ -150,9 +150,29 @@ class AstraReviewTests(StaffTestCase):
               patch.object(astra_review, "workers_label") as direct):
             result = self.run_script("--resume", str(self.document))
         self.assertEqual((result.returncode, len(result.stderr.splitlines())), (2, 1))
-        self.assertIn("no held reviewer", result.stderr)
+        self.assertEqual(result.stderr,
+            "astra_review: The document has no held reviewer. Use --resume only for an existing held role. "
+            + "Omit --resume to start a fresh job. Run `~/.claude/scripts/lib/py "
+            + "~/.claude/scripts/astra/design_roles.py list` to list held roles.\n")
         fresh.assert_not_called()
         direct.assert_not_called()
+
+    def test_held_reviewer_reports_the_recovery_command(self) -> None:
+        with patch.dict(os.environ, self.environment):
+            design = self.held_reviewer()
+        designer, reviewer = design.roles
+        assert isinstance(reviewer.lifecycle, design_roles.RoleOpen)
+        identity = reviewer.lifecycle.staff_id
+        for state, message in (
+            (design_roles.RoleWorkerPublished(identity), "Startup did not confirm the held reviewer pane."),
+            (design_roles.RoleNeedsRecovery(identity, "fixture"), "The held reviewer needs recovery."),
+        ):
+            held = replace(design, roles=(designer, replace(reviewer, lifecycle=state)))
+            with self.subTest(state=state), patch.object(design_roles, "held_document", return_value=held):
+                result = self.run_script("--resume", str(self.document))
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr, f"astra_review: {message} Run `~/.claude/scripts/lib/py "
+                                 + f"~/.claude/scripts/astra/design_roles.py recover {design.placement.design_id}/reviewer`.\n")
 
     def test_live_fresh_review_keeps_the_phase_header(self) -> None:
         caller = fixture_member("producer", name="phase-review-producer")

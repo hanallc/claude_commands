@@ -94,21 +94,26 @@ class HeldRolePaneTests(HeldRolePaneCase):
 
         parent = self.panes.command_case.fixture.parent
         prompt = self.panes.command_case.prompt
-        _ = prompt.write_text("Check the design assumptions.")
+        text = "Check the design assumptions.\n\n  Keep this indentation.\n"
+        _ = prompt.write_text(text)
         environment = {**os.environ, "CODEX_THREAD_ID": parent.current_session, "CLAUDE_CODE_SESSION_ID": ""}
         for role in ("designer", "reviewer"):
             with self.subTest(role=role), patch.object(document_job, "open_document_job") as fresh:
                 args = ["--role", role, "--resume", "--document", "design.md", "--prompt", str(prompt)]
                 missing = self.panes.assign(args, env=environment)
                 self.assertEqual((missing.returncode, len(missing.stderr.splitlines())), (2, 1), missing.stderr)
-                self.assertIn(f"no held {role}", missing.stderr)
+                self.assertEqual(missing.stderr,
+                    f"assign.sh: The document has no held {role}. Use --resume only for an existing held role. "
+                    + "Omit --resume to start a fresh job. Run `~/.claude/scripts/lib/py "
+                    + "~/.claude/scripts/astra/design_roles.py list` to list held roles.\n")
                 design = self.panes.open(role)
                 with patch.object(design_roles, "dispatch_turn", wraps=design_roles.dispatch_turn) as dispatch:
                     result = self.panes.assign(args, env=environment)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 dispatch.assert_called_once()
                 self.assertEqual(dispatch.call_args.args[1], role)
-                self.assertIn("Check the design assumptions.", cast(Path, dispatch.call_args.args[2]).read_text())
+                expected = f"Review {design.document}.\nFocus: {text}\n" if role == "reviewer" else text
+                self.assertIn(expected, cast(Path, dispatch.call_args.args[2]).read_text())
                 fresh.assert_not_called()
                 self.panes.finish(design, role)
 

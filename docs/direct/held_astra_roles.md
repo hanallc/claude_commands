@@ -34,6 +34,8 @@ Never replace a lost conversation silently. Adoption uses its recorded transfer 
 Keep the existing checkpoint, visual check and gate order.
 Use `design_roles.py open` to open a held role.
 A fresh request leaves existing held roles intact.
+`assign.sh` and `/astra_review` use a held role only with `--resume`.
+`design_roles.py resume <instance_id> --prompt-file <file>` sends a brief directly to one held role.
 Use `/astra_review --resume <document>` to continue a held review.
 For `assign.sh`, use `--resume --role designer` or `--resume --role reviewer` with one `--document` and a `--prompt` file.
 Finish active turns through the holder lifecycle.
