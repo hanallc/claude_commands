@@ -2401,7 +2401,8 @@ It shows under the chip for its state, then under Answered. Mark read returns it
 The log order decides which came first.
 A question that Nate asks does not change the chip.
 Saved links with the retired Show values still open: `questions` selects Needs me, and `answers` selects Answered.
-`producer-answering`, `waiting-answer`, and `morty-answering` select Working.
+`producer-answering` and `waiting-answer` select Working.
+The retired value `morty-answering` is removed: a saved link with it opens the default view (List 3016).
 `scheduled` selects New.
 `done` selects Closed.
 All includes every item, including parked and Closed items, when the Settings switch shows closed items.

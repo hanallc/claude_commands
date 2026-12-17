@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from scripts.copies import remote_copy_records
-from scripts.production.staff_test_support import fixture_member, fixture_unit_saved_name, fixture_worker, fixture_runtime_id, legacy_producer_fixture
+from scripts.production.staff_test_support import fixture_list_producer, fixture_member, fixture_unit_saved_name, fixture_worker, fixture_runtime_id, legacy_producer_fixture
 
 import fcntl
 import io
@@ -1898,6 +1898,7 @@ class StaffTests(StaffCommandTestCase):
 
     def test_writer_preserves_receipts_after_the_upgrade(self) -> None:
         root = self.private_publication_build_root()
+        _ = fixture_list_producer()
         folder = root / "project/transfer/next"
         folder.mkdir(parents=True)
         producer = fixture_member("producer", name="transfer")
@@ -2416,6 +2417,7 @@ class StaffTests(StaffCommandTestCase):
         self.assertEqual(staff.by_id(unit.id), unit)
 
     def test_legacy_producer_recovery_uses_the_base_peer_admission_command(self) -> None:
+        _ = fixture_list_producer()
         row = fixture_member("producer", name="legacy-recovery")
         row = staff.rename(row.id, "i1716-live-recovery")
         successor = fixture_runtime_id("legacy-peer-recovery-successor")
@@ -2433,6 +2435,7 @@ class StaffTests(StaffCommandTestCase):
         ])
 
     def test_generic_mac_producer_admission_probes_only_for_the_test_kind(self) -> None:
+        _ = fixture_list_producer()
         live = staff.rename(fixture_member("producer", name="fixture-live").id, "i1716-fixture-live")
         test = fixture_member("test_producer", name="unprefixed-test-producer")
         for name, kind in (("i1716-fixture-new", "test_producer"), (test.name, "test_producer"), (live.name, "producer")):
@@ -3871,6 +3874,7 @@ class StaffTests(StaffCommandTestCase):
         self.assertEqual(staff.rename(unit.id, "catalog"), changed_again)
 
     def test_producer_and_showrunner_renames_record_former_names(self) -> None:
+        _ = fixture_list_producer()
         showrunner, _, worker = self.tree()
         producer = fixture_member("producer", name="natedev-producer")
         for row in (producer, showrunner):
@@ -3907,6 +3911,7 @@ class StaffTests(StaffCommandTestCase):
         self.assertEqual(self.staff_state(), before)
 
     def test_same_name_producer_rename_refuses_a_reserved_former_name(self) -> None:
+        _ = fixture_list_producer()
         _, unit, _ = self.tree()
         producer = fixture_member("producer", name=unit.name)
         _ = staff.rename(unit.id, "registry")

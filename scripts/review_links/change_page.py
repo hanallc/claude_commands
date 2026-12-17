@@ -1003,9 +1003,7 @@ def _legacy_list_question_store(listing: record_store.NumberedRecords,
         inferred = replace(listing, owner=staff.StaffId(folder.parent.name))
         if inferred.path(source.item_id).resolve() == path:
             return inferred
-    keeper = record_store.list_keeper(conf.read_or_repository("console"), staff.snapshot())
-    if keeper is None:
-        raise ValueError("The List keeper is unavailable.")
+    keeper = record_store.list_keeper_row(conf.read_or_repository("console"), staff.snapshot())
     configured = replace(listing, owner=keeper.id)
     if configured.path(source.item_id).resolve() != path:
         raise ValueError("The List question source has moved.")

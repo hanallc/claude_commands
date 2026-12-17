@@ -41,7 +41,7 @@ from scripts.production import hold_words, staff
 from scripts.build_hold.build_hold_test_support import (
     FIXTURE_HOLD_CLI, fixture_hold_words, fixture_words_patch, hold_cli_arguments,
 )
-from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
+from scripts.production.staff_test_support import fixture_list_producer, fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.copies import remote_copy_records
 from scripts.mac_test import claim_state, mac_test
 from scripts.mac_test.offload_test_support import OffloadCommandFixture
@@ -1792,6 +1792,7 @@ for arguments in (
         self.assertEqual(len(self.hold_events(2)), 2)
 
         with isolated_staff_file(self.root / "staff.json", self.environment):
+            _ = fixture_list_producer()
             member = fixture_member("producer", name="before-rename")
             result = self.command("block", "--holder", member.id, "--for", "staff hold")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

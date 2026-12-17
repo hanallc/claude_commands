@@ -12,44 +12,47 @@ from scripts.production import investigation, record_store, staff, the_list
 from scripts.review_links import new_item_dialog
 
 
+# The producer of the builds unit, by its fixed staff id; the requester of L2631 and L2633.
+PRODUCER = staff.StaffId("a898cb38-dbac-4751-b72b-d0b14ab9c38d")
 RECORDS = {
     "L2617": ("builds", "I479"), "L2618": ("builds", "I480"), "L2620": ("builds", "I481"),
-    "L2621": ("builds", "I482"), "L2622": ("builds", "I483"), "L2631": ("bob", ""), "L2633": ("bob", ""),
+    "L2621": ("builds", "I482"), "L2622": ("builds", "I483"), "L2631": (PRODUCER, ""), "L2633": (PRODUCER, ""),
 }
 
 
 def repair(keeper: staff.StaffId, members: staff.StaffSnapshot, *, write: bool) -> None:
     """Correct the seven List 2633 records and their native copies."""
     store = list_records.item_store(keeper)
-    bob = members.resolve_member_reference("bob")
+    producer = members.by_id(PRODUCER)
     builds = members.resolve_member_reference("builds")
-    if not isinstance(bob, staff.StaffRow) or not isinstance(builds, staff.StaffRow):
-        raise list_records.ListError("The repair needs one staff row each for bob and builds.")
-    requesters = {bob.name: bob.id, builds.name: builds.id}
+    if producer is None or not isinstance(builds, staff.StaffRow):
+        raise list_records.ListError("The repair needs one staff row each for the builds producer and builds.")
+    requesters = {producer.id: producer, builds.name: builds}
     suffix = "\n\n" + new_item_dialog.MOCKUP_FIRST
-    with investigation.recipient_locks(bob.id), store.locked():
+    with investigation.recipient_locks(producer.id), store.locked():
         planned: list[tuple[list_records.ListItem, list_records.ListItem, str]] = []
         for identity, (name, native) in RECORDS.items():
             item = list_records.load(keeper, identity)
-            requester = requesters[name]
+            requester = requesters[name].id
             if not item.log:
                 raise list_records.ListError(f"{identity}: the Add log is missing")
             added = item.log[0]
-            expected_source = {"nate via /new_item", "builds via /new_item"} if native else {"bob"}
+            expected_source = ({"nate via /new_item", "builds via /new_item"} if native
+                               else set(producer.current_and_former_names))
             if (item.requested_by not in (list_records.RequestedBy.NATE, requester) or added.source not in expected_source
                     or not isinstance(added.what, list_records.FieldChange) or added.what.action != "Added"):
                 raise list_records.ListError(f"{identity}: the recorded filer changed")
             report = item.report
             if native:
-                if not isinstance(report, list_records.ListReport) or report.evidence_key != f"investigation/{bob.id}/{native}":
+                if not isinstance(report, list_records.ListReport) or report.evidence_key != f"investigation/{producer.id}/{native}":
                     raise list_records.ListError(f"{identity}: the investigation source changed")
-                _ = investigation.repair_list_source_mockup(bob.id, native,
+                _ = investigation.repair_list_source_mockup(producer.id, native,
                     list_destination.ListDestination(keeper, item.number), write=False)
                 report = replace(report, words=report.words.removesuffix(suffix))
             elif isinstance(report, list_records.ListReport):
                 raise list_records.ListError(f"{identity}: the report changed")
             fields = {**added.what.fields, "requested_by": requester}
-            added = replace(added, source=f"{name} via /new_item" if native else name,
+            added = replace(added, source=f"{name} via /new_item" if native else requesters[name].name,
                             what=replace(added.what, fields=fields))
             changed = replace(item, requested_by=requester, report=report,
                               latest_status=item.latest_status.removesuffix(suffix), log=(added, *item.log[1:]))
@@ -60,7 +63,7 @@ def repair(keeper: staff.StaffId, members: staff.StaffSnapshot, *, write: bool) 
                     if item != before:
                         the_list._save(store, item)  # pyright: ignore[reportPrivateUsage]
                     if native:
-                        _ = investigation.repair_list_source_mockup(bob.id, native,
+                        _ = investigation.repair_list_source_mockup(producer.id, native,
                             list_destination.ListDestination(keeper, item.number), write=True)
             action = "Set" if write else "Would set"
             print(f"{item.id}: {action} requester to {members.page_name(item.requested_by)}.")
@@ -76,13 +79,10 @@ def main(arguments: list[str] | None = None) -> int:
     args = parser.parse_args(arguments, namespace=Arguments())
     try:
         members = staff.snapshot()
-        morty = the_list.producer_id(members, "morty")
+        keeper = record_store.list_keeper_row(conf.read_or_repository("console"), members, list_records.ListError)
         caller = members.by_current_session(staff.caller_identity())
-        if caller is None or caller.id != morty:
-            raise list_records.ListError("Only morty can run the List 2633 repair.")
-        keeper = record_store.list_keeper(conf.read_or_repository("console"), members)
-        if keeper is None:
-            raise list_records.ListError("The List keeper is unavailable.")
+        if caller is None or caller.id != keeper.id:
+            raise list_records.ListError("Only the List producer can run the List 2633 repair.")
         repair(keeper.id, members, write=args.write)
     except (OSError, ValueError, staff.StaffRefused) as error:
         print(f"repair_l2633_requesters: {error}", file=sys.stderr)

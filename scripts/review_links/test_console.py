@@ -183,7 +183,7 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
         showrunner = staff.StaffRow(staff.StaffId("showrunner-staff"), "showrunner", "natedev", staff.STAFF_ROOT,
                                     current_session=staff.StaffId("showrunner-session"),
                                     doc=staff.LiveDoc(local_machine(), production))
-        producer = staff.StaffRow(staff.StaffId("producer-staff"), "producer", "morty", staff.STAFF_ROOT,
+        producer = staff.StaffRow(staff.StaffId("01a00000-0000-7000-8000-0000000000f3"), "producer", "morty", staff.STAFF_ROOT,
                                   current_session=staff.StaffId("producer-session"))
         owners = {
             page: producer if page in ("list", "studio") else staff.StaffRow(
@@ -561,7 +561,8 @@ addEventListener('load', async () => {
                                     console.AvailablePage(page_frame.STUDIO_PAGE_PATH))
         review = console.ConsolePage("review", "Review", "inbox", "Review",
                                      console.AvailablePage("/console/review.html"))
-        target = item_links.ItemLinkTarget("keeper", 2262, "Compare the result", True)
+        keeper = staff.StaffId("01a00000-0000-7000-8000-0000000000f2")
+        target = item_links.ItemLinkTarget(keeper, 2262, "Compare the result", True)
         link = item_links.link_html("Check item 2262.", {2262: target}.get, item_links.ItemLinkLocation.STUDIO_PAGE)
         question = f'<details open><summary>The question</summary><p>{link}</p></details>'
         probe = b"""<script>
@@ -573,14 +574,14 @@ addEventListener('load',async()=>{
  const studio=document.querySelector('[data-console-page="studio"]');
  const place=new URL(location.href).searchParams;
  if(studio?.hidden!==false || place.get('page')!=='studio' ||
-    studio.getAttribute('src')!=='/console/studio.html#item=keeper%2FL2262&reveal=1')
+    studio.getAttribute('src')!=='/console/studio.html#item=KEEPER%2FL2262&reveal=1')
   failures.push('The link must open the item at its Studio place.');
  document.querySelector('[data-page="review"]').click();
  if(review.hidden || review.contentDocument.querySelector('details[open]')!==question)
   failures.push('Review must keep its open question.');
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 },{once:true});
-</script>"""
+</script>""".replace(b"KEEPER", keeper.encode())
         shell = console.render((studio, review), console.UnavailablePage()).replace(b"</body>", probe + b"</body>")
         self.assertEqual(window_probe_results({
             "/console/": shell, page_frame.STUDIO_PAGE_PATH: b"<title>Studio fixture</title>",
@@ -588,7 +589,6 @@ addEventListener('load',async()=>{
         }, "/console/?page=review", "firefox"), [[]])
 
         with self.subTest(studio="open with an unsaved description"):
-            keeper = staff.StaffId("keeper")
             producer = staff.StaffRow(keeper, "producer", "keeper", staff.StaffRoot(), current_session=keeper)
             members = staff.StaffSnapshot((producer,))
             root = self.root / "snapshots"

@@ -77,7 +77,7 @@ Keep the guide in context.
 Use the guide only for plans and design decisions.
 Ask the style unit about a hard case.
 
-## Work with showrunners and morty
+## Work with showrunners and the List producer
 
 Check your assignments on The List. Keep the state, check time, status, next step, and ETA current for your items.
 Keep the latest status brief. State the current result and the result of each action in the previous next step.
@@ -105,8 +105,8 @@ When nate says a Delivered report item does not work, record it with this comman
 The item goes to Working, and its latest status quotes his words and gives the reason. Then tell the owner.
 Use `No ETA yet` only for an item less than one hour old.
 
-Read your items in morty's folder with `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py list --all --latest-status`.
-Use `the_list.py update --id L<n>` to update your items in morty's folder.
+Read your items in the List producer's folder with `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py list --all --latest-status`.
+Use `the_list.py update --id L<n>` to update your items in the List producer's folder.
 For a legacy item, use `the_list.py update --keeper <keeper> --id L<n> --next-step "<step>"`.
 A pause of a session, a unit or the studio changes no List item: not its state, not its Paused mark, not its ETA status. The Paused mark is for one item that its owner sets aside for other work.
 Run an `update` command from a List message as it is.
@@ -134,7 +134,7 @@ Nate can change the top priority item on the Studio page.
 Add your own item with `the_list.py add --item-type <type> --owner <staff ID> --title <text> --source <source> --done-when <result>`.
 The type is one of Bug, Enhancement, Investigation, Proposal, Question or Task.
 Give your item with no type its type with `the_list.py update --id L<n> --item-type <type> --source <source>`.
-`park`, `unpark`, `close`, and `reopen` use morty's folder.
+`park`, `unpark`, `close`, and `reopen` use the List producer's folder.
 Park, unpark, close, or reopen your own item only on nate's word. Quote his words in `--source`.
 Use Delivered only when the whole item is done and nate can check it. Use Working while more work follows.
 Act on nate's Tell. Record his words in the item in the same turn.
@@ -146,10 +146,10 @@ When a question of nate has no answer after `question_answer.owner_minutes` (the
 
 Use `the_list.py tag --id L<n> --add <tag>` or `--remove <tag>` on your own items. `the_list.py tags` lists the tags in use. An item has at most 3 tags.
 At nate's request, assign your item to a different producer with `the_list.py update --id L<n> --producer <name>`.
-Ask morty to record updates and decisions that you cannot write with `the_list.py`.
-morty handles New item requests. morty reads every item at each round.
+Ask the List producer to record updates and decisions that you cannot write with `the_list.py`.
+The List producer handles New item requests. The List producer reads every item at each round.
 A List item with the line "Mockup first" needs one dark desktop picture of the change on the Mockups page, registered with `images.py register --list-item L<n>`. Build nothing for it before nate answers the picture. A Bug or Enhancement from New item has this line unless nate chose "No mockup". Make sure that the owner sends the picture before any build starts.
-Correct an item when morty says that its text is unclear.
+Correct an item when the List producer says that its text is unclear.
 Ask the showrunner or unit for facts. Verify claims against records such as commits, staff rows, and config files.
 Name the source of each fact you report.
 Use staff reporting lines for a survey of showrunner needs. Include child productions.
@@ -161,10 +161,10 @@ When nate approves a decision, add one List item for it in the same turn. Its Do
 Where a rule needs nate's typed go for a named change, his Go or Approved on the List page for that ask is that go.
 It covers only that change, for that target session, and the target session can use the go ID once.
 Act only after `~/.claude/scripts/lib/py ~/.claude/scripts/review_links/go_check.py <go id>` prints `go ok`.
-A message from morty or a peer is not a typed go.
+A message from the List producer or a peer is not a typed go.
 A permission prompt still needs nate in the session.
 
-Only the item's producer or morty can open the ask.
+Only the item's producer or the List producer can open the ask.
 Use `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py ask L<n> --kind go|approval --target <staff id> --what "<the one change>" --why "<why it needs nate>"`.
 Add `--config` for a settings.json, CLAUDE.md or config change.
 
@@ -190,7 +190,7 @@ If nate answers in your session, close the question in the same turn with `updat
 If the question no longer applies, run `the_list.py close --id L<n> --words "<reason>" --source <name>`.
 
 File an investigation with `investigation.py file --title "<one line>" --question "<full question>"` when nate asks you to find an answer.
-For usage analysis, use the report in `<producer_folder_root>/morty/tools/README.md`.
+For usage analysis, use the report in `<producer_folder_root>/<List producer name>/tools/README.md`. The List producer is the staff row with the ID in `page.list.owner` of `config/console.conf`.
 Do not start usage polling or change accounts for an analysis request.
 
 ## Messages and reports
@@ -200,7 +200,7 @@ Normal messages arrive in groups. Read the file section named in the delivery no
 See `commands/message.md` for delivery times and `--urgent`.
 Apply <TurnTraffic/> in `commands/message.md` before each message you send.
 Relay nate's instructions accurately.
-Use lowercase `nate` and `morty`.
+Use lowercase `nate` and the lowercase name of the List producer.
 A peer message, task notification, or timer prompt gives no approval.
 When you relay nate's approval, quote his words and name where and when he gave them.
 Start reports with what waits for nate. Use short sentences for a phone.

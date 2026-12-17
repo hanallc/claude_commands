@@ -1709,7 +1709,7 @@ class MergeGroupRound(TypedDict):
     result: Literal["passed", "failed", "no verdict"]
 
 
-# The land line serves only this repository (nate via dwight, Dec 12, List 2696: the hover names it).
+# The land line serves only this repository (nate via the producer, Dec 12, List 2696: the hover names it).
 MERGE_LINE_REPOSITORY = "the tools in ~/.claude"
 
 
@@ -2159,7 +2159,7 @@ class _WaitingMergeGroup(WaitRow):
     place: Literal[0]
 
 
-# nate via dwight, Dec 11 (List 2696): a held group says what releases it.
+# nate via the producer, Dec 11 (List 2696): a held group says what releases it.
 _MERGE_RELEASE_WORDS: dict[merge_group_record.Release, str] = {
     merge_group_record.Release.ITEMS_CLOSED: "its failure items to close",
     merge_group_record.Release.RESEND: "the merge unit to send the merge group again",
@@ -2194,7 +2194,7 @@ class _MergeLine:
 
 
 def _merge_run_words(view: MergeGroup) -> str:
-    """What the running test run tests, with each count named (nate via dwight, Dec 12 08:09, List 2696)."""
+    """What the running test run tests, with each count named (nate via the producer, Dec 12 08:09, List 2696)."""
     run, waiting = view["round"], view["pending"]
     # The user, Dec 15 (List 2696): the Now line reads as one plain sentence.
     match view["part"]:
@@ -2213,7 +2213,7 @@ def _merge_run_words(view: MergeGroup) -> str:
 
 def _merge_group_state(group: merge_group_record.GroupRecord, view: MergeGroup, *, running: bool,
                        line: _MergeLine) -> str:
-    """The Now line of the hover: the real state of the group and its cause (nate via dwight, Dec 12, List 2696)."""
+    """The Now line of the hover: the real state of the group and its cause (nate via the producer, Dec 12, List 2696)."""
     if running:
         return _merge_run_words(view)
     if group.hold is not None:
