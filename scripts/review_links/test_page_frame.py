@@ -76,6 +76,12 @@ class ImageZoomAssetTests(unittest.TestCase):
         self.assertEqual(page_frame.with_zoom(b"<p>fragment</p>"), b"<p>fragment</p>")
 
 
+class ListItemDialogTests(unittest.TestCase):
+    def test_the_dialog_opens_ordinary_list_item_links(self) -> None:
+        self.assertIn("event.target.closest('a[data-review-item-link]')", page_frame.LIST_ITEM_DIALOG_SCRIPT)
+        self.assertNotIn("data-review-bug-link", page_frame.LIST_ITEM_DIALOG_SCRIPT)
+
+
 class PageStatusTests(unittest.TestCase):
     @override
     def setUp(self) -> None:

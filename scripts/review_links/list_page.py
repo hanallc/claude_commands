@@ -3207,7 +3207,7 @@ def render_review_updates(root: Path, members: staff.StaffSnapshot, review_recor
     notice = list_read_notice(f'List record {path.name}' for path in sorted(failures.unavailable))
     if not entries:
         return notice
-    sources = review_items.LinkedReviewSourceStamps(review_save_bug.file_source_failure)
+    sources = review_items.LinkedReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
     reviews_by_row = linked_review_rows(root, members, review_records, (entry.item for entry in entries),
                                        disk_cache=disk_cache, sources=sources)
     today = the_list.now()
@@ -5530,7 +5530,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     reviews_by_row: dict[str, ReviewRecords] = {}
     defer_reviews = review_records is LinkedReviewRead.AFTER_RENDER
     review_links_unavailable = False
-    review_sources = review_items.LinkedReviewSourceStamps(review_save_bug.file_source_failure)
+    review_sources = review_items.LinkedReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
     review_rows = [entry for entry in items if review_detail_keys(entry.item, original_question=facts[entry.key]["question_review_key"])]
     if review_rows and review_records is not LinkedReviewRead.AFTER_RENDER:
         try:
@@ -9349,7 +9349,8 @@ function bindFeedbackForm(form,view=tableView){
        if(!reviewReceiptSavedWords(result)){
         if(result.outcome==='missing' || result.outcome==='refused'){
          draft.message=saveFailureMessage;
-         showResult({kind:'failure',message:draft.message,hiddenMessage:label+': '+draft.message});
+         const message=draft.saveFault || draft.message;
+         showResult({kind:'failure',message,hiddenMessage:label+': '+message});
         }
         if(currentForm) showListReadFailure(currentForm.querySelector('[data-send-status]'),draft);
         return;
@@ -10346,8 +10347,7 @@ const savedReviews=new Set(),returnedReviews=[],linkedReviewDrafts=new Map();
 const latestListRequests=new Map();
 function showListReadFailure(notice,draft){
  if(!draft?.listRead || latestListRequests.get(draft.request.key)!==draft.request) return;
- showActionFailure(notice,draft.filedBug ? saveFailureMessage : draft.message);
- showSaveBug(notice,draft.filedBug);
+ showActionFailure(notice,draft.saveFault || draft.message);
 }
 const linkedReviewSaveReports=createReviewSaveReports(linkedReviewDrafts,listRequestSignal,(key,draft,result)=>{
  if(draft.listRead){draft.settle(result);return;}

@@ -64,8 +64,6 @@ BROWSER_DRAFT_ID = re.compile(r"r6-[0-9a-f]{32}")
 LEGACY_DRAFT_BINDING = re.compile(r"(r2-[0-9a-f]{32})-.+")
 BROWSER_DRAFT_BINDING = re.compile(r"(r6-[0-9a-f]{32})-.+")
 PAGE_SCREENSHOT = ImageReference("000000000000", "image.png")
-REVIEW_SAVE_BUG_TITLE = "Review save failed"
-REVIEW_LOAD_BUG_TITLE = "Review could not load a file"
 
 
 def is_draft_id(value: object) -> bool:
@@ -85,66 +83,6 @@ def submission_title(words: str, *, word_cut: bool = False) -> str:
     cut = line[:119] if line[119].isspace() else line[:119].rpartition(" ")[0] or line[:119]
     # A cut with only punctuation keeps the characters.
     return (cut.rstrip(" ,;:-") or line[:119].rstrip()) + "…"
-
-
-@dataclass(frozen=True)
-class ReviewSaveFailure:
-    page: str
-    card: str
-    reason: str
-    words: str
-    attempt: str
-    title: str = REVIEW_SAVE_BUG_TITLE
-
-    @property
-    def cause(self) -> str:
-        reason = json.dumps(self.reason, ensure_ascii=False)
-        return f"{self.title}\n\nPage: {self.page}\nRefusal: {reason}\n"
-
-    def record_words(self) -> str:
-        return f"{self.cause}Card: {self.card}\n\nYour words\n\n{self.words}"
-
-    def repeat_line(self) -> str:
-        card, words = (json.dumps(value, ensure_ascii=False) for value in (self.card, self.words))
-        return f"Save {self.attempt}: Card {card}. Your words {words}."
-
-
-@dataclass(frozen=True)
-class _AutomaticSaveBugRequest(NewItemRequest):
-    """Keep the exact words of a failed Review save in a Bug."""
-
-
-def file_review_save_bug(failure: ReviewSaveFailure, owner: staff.StaffId,
-                         members: staff.StaffSnapshot) -> investigation.Investigation:
-    """File or recover the native Bug under the owner lock."""
-    request_id = f"r1-{failure.attempt}-bug-{owner}"
-    cause = failure.cause
-    attempt_log = f"Save {failure.attempt}: "
-    matching: list[investigation.Investigation] = []
-    with investigation.recipient_locks(owner):
-        for path in investigation.review_record_paths(owner, strict=True):
-            header = record_store.read_header(path, keys=frozenset(('kind', 'title')), strict=True)
-            if header.get('kind') != ['bug'] or header.get('title') != [failure.title]:
-                continue
-            record = investigation.read_review_record(path)
-            if (not isinstance(record.submission, ReviewSubmission)
-                    or not record.question.startswith(f"{failure.title}\n\nPage: ")):
-                continue
-            if record.submission.request_id == request_id or any(
-                    event.words.startswith(attempt_log) for event in record.log):
-                return record
-            if record.state == investigation.InvestigationState.OPEN and record.question.startswith(cause):
-                matching.append(record)
-        if matching:
-            record = matching[0]
-            investigation.record_review_log(owner, record.id, failure.repeat_line())
-            return record
-        request = _AutomaticSaveBugRequest(request_id, SubmissionKind.BUG, owner, failure.record_words(),
-                                           NoEvidence(), page="review",
-                                           page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        record = submit(request, members=members).record
-        assert isinstance(record, investigation.Investigation)
-        return record
 
 
 @dataclass(frozen=True)
@@ -2815,8 +2753,7 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
         elif command.words is new_item_dialog.FilingWords.FILER:
             raise SubmissionConflict("The command filer has no current owner proof.")
         nate_requested = command.words is new_item_dialog.FilingWords.NATE
-    words = (request.words if isinstance(request, _AutomaticSaveBugRequest)
-             else new_item_dialog.request_words(request, limits.words_chars, nate_requested=nate_requested))
+    words = new_item_dialog.request_words(request, limits.words_chars, nate_requested=nate_requested)
     evidence = read_evidence(new_item_dialog.evidence_fields(request.evidence), limits.page_data)
     uploads = _decode_images(request.images, limits)
     if list_draft:

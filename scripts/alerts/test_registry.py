@@ -127,6 +127,14 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(alert.clears, "After fault_bug.clean_reads_to_close clean reads")
         self.assertIs(alert.switch, registry.Switch.ON)
 
+    def test_save_fault_has_no_hold_and_uses_the_accounts_repeat(self) -> None:
+        alert, = (row for row in registry.alerts() if row.number == 79)
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "accounts.conf", "fault_bug.repeat_minutes=45\n")
+        self.assertEqual((alert.name, alert.goes_to), ("Save failed", "save-faults duty"))
+        self.assertEqual(registry.parts_text(alert.threshold, registry.Configs()), "—")
+        self.assertEqual(registry.parts_text(alert.repeats, registry.Configs()), "Every 45 min while failures continue")
+        self.assertIs(alert.switch, registry.Switch.ON)
+
     def test_mac_return_has_its_own_alert_number_and_text(self) -> None:
         machines = next(section for section in registry.SECTIONS if section.title == "Machines and power")
         alert, = (alert for alert in machines.alerts if alert.number == 76)

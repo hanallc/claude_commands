@@ -89,6 +89,7 @@ class Duty(StrEnum):
     CHANGE_RECORD_ALERTS = "change-record-alerts"
     BUILD_READING_ALERTS = "build-reading-alerts"
     ACCOUNT_FAULTS = "account-faults"
+    SAVE_FAULTS = "save-faults"
 
 
 @dataclass(frozen=True)
