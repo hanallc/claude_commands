@@ -6183,12 +6183,22 @@ class StopResumeTests(unittest.TestCase):
         _ = write_config_fixture(self.root / "configuration/send.conf")
         self.live.return_value = sessions.LiveSessionProcess(123)
         self.process.side_effect = self.alive_until_kill
+        release_batch = send.release_director_batch
+
+        def release(session: str, *, force: bool, stopped: bool) -> send.Result:
+            result = release_batch(session, force=force, stopped=stopped)
+            self.assertIsInstance(result, send.DirectorBatchLockBusy)
+            self.assertEqual(result.outcome, "kept")
+            self.assertIn(lock_path.name, result.detail)
+            return result
+
         with patch.object(review_hold, "_run_timer", return_value=True):
             _ = review_hold.keep_producer_message(key, review_hold.ReviewMessage("fixture", 1, "Saved report."),
                                                   urgent=False, wait=review_hold.BatchWait.DIRECTOR)
             for lock_path in (key.state_path.with_suffix(".lock"), state / ".lock"):
                 with (self.subTest(lock=lock_path.name), lock_path.open("a") as lock,
-                      patch.object(send, "STATE", state), redirect_stderr(io.StringIO()) as errors):
+                      patch.object(send, "STATE", state),
+                      patch.object(send, "release_director_batch", side_effect=release) as flush):
                     self.kill.reset_mock()
                     self.clock.elapsed = 0
                     fcntl.flock(lock, fcntl.LOCK_EX)
@@ -6196,7 +6206,7 @@ class StopResumeTests(unittest.TestCase):
                     self.assertEqual(stop_resume.stop(identity, deadline=began + 0.5),
                                      stop_resume.Stopped(identity, 123))
                     self.assertLess(time.monotonic() - began, 1)
-                    self.assertIn(lock_path.name, errors.getvalue())
+                    flush.assert_called_once_with(identity, force=True, stopped=True)
                     self.kill.assert_any_call(123, signal.SIGTERM)
                 self.assertTrue(review_hold.has_producer_batch(key))
                 self.assertIn("Saved report.", key.state_path.read_text())
