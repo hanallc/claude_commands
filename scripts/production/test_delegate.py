@@ -40,6 +40,7 @@ class DelegateTests(TestCase):
     members: tuple[staff.StaffRow, ...] = (PRODUCER_ROW, TARGET_ROW)
     owner: staff.StaffId = TARGET
     status: herdr.AgentStatus = herdr.AgentStatus.IDLE
+    interactive: bool = True
     codex: bool = False
     draft: str = ""
     commands: list[tuple[str, ...]] = []
@@ -92,7 +93,7 @@ class DelegateTests(TestCase):
             return replace(process, identity=herdr.PaneSessionReport(self.owner))
 
         def readiness(*_: object) -> herdr.WorkerReadiness:
-            return {"interactive_ready": self.status.idle, "agent_status": self.status}
+            return {"interactive_ready": self.interactive, "agent_status": self.status}
 
         def run(_: herdr.Herdr, *args: str) -> str:
             return self.transport(*args)
@@ -119,7 +120,7 @@ class DelegateTests(TestCase):
         self.commands.append(args)
         if args[:2] == ("pane", "read"):
             if self.codex:
-                return "Output\n  › \n\n  gpt-6.1-sol medium"
+                return f"Output\n  › {self.draft}\n\n  gpt-6.1-sol medium"
             return f"Output\n────────────────────\n❯ {self.draft}\n────────────────────\n"
         self.assertEqual(args[:3], ("agent", "prompt", PLACE.pane))
         self.sent.append(args)
@@ -130,6 +131,11 @@ class DelegateTests(TestCase):
             transcript = self.home / ".codex/sessions" / f"fixture-{TARGET}.jsonl"
             transcript.parent.mkdir(parents=True)
             _ = transcript.write_text(json.dumps(row) + "\n")
+        elif self.status == herdr.AgentStatus.WORKING:
+            queued = {"type": "queue-operation", "operation": "enqueue", "content": args[3],
+                      "sessionId": TARGET, "timestamp": datetime.now(UTC).isoformat()}
+            with (self.projects / f"{TARGET}.jsonl").open("a") as stream:
+                _ = stream.write(json.dumps(queued) + "\n")
         else:
             self.prompt(args[3], typed=False, session=TARGET)
         return ""
@@ -248,8 +254,37 @@ class DelegateTests(TestCase):
 
     def test_refuses_blocked_target(self) -> None:
         self.status = herdr.AgentStatus.BLOCKED
-        self.assert_refused("the pane is not idle")
+        self.assert_refused("the pane is not ready for input")
         self.assertEqual(self.commands, [])
+
+    def test_busy_claude_confirms_the_enqueue_before_a_user_turn(self) -> None:
+        self.status = herdr.AgentStatus.WORKING
+        self.assertEqual(self.invoke(), (0, "delivered to builds\n", ""))
+        self.assertEqual(self.sent, [("agent", "prompt", PLACE.pane, WORDS)])
+        self.assertEqual(self.use()["outcome"], "delivered")
+
+    def test_only_a_new_matching_enqueue_confirms_delegate(self) -> None:
+        since = datetime.now(UTC)
+        cursor = herdr.TranscriptCursor(herdr.SessionTranscript(self.config, TARGET), since)
+        path = self.projects / f"{TARGET}.jsonl"
+        row = {"type": "queue-operation", "operation": "enqueue", "content": WORDS,
+               "timestamp": (since + timedelta(seconds=1)).isoformat()}
+        _ = path.write_text(json.dumps(row) + "\n")
+        cursor.skip_existing_turns()
+        with path.open("a") as stream:
+            for change in ({"operation": "remove"}, {"content": WORDS + "."}, {"sessionId": PRODUCER},
+                           {"timestamp": since.isoformat()}, {"isSidechain": True}):
+                _ = stream.write(json.dumps({**row, **change}) + "\n")
+        self.assertIsInstance(cursor.submitted_prompt(WORDS, exact=True, accept_queue=True), herdr.PromptNotSubmitted)
+        with path.open("a") as stream:
+            _ = stream.write(json.dumps(row) + "\n")
+        self.assertIsInstance(cursor.submitted_prompt(WORDS, exact=True), herdr.PromptNotSubmitted)
+        self.assertIsInstance(cursor.submitted_prompt(WORDS, exact=True, accept_queue=True), herdr.PromptSubmitted)
+
+    def test_refuses_a_busy_pane_that_cannot_accept_input(self) -> None:
+        self.status = herdr.AgentStatus.WORKING
+        self.interactive = False
+        self.assert_refused("the pane is not ready for input")
 
     def test_refuses_unsent_composer_text(self) -> None:
         self.draft = "unfinished user input"
@@ -271,10 +306,39 @@ class DelegateTests(TestCase):
         self.assertEqual(row["target"], {"name": "builds", "session": TARGET, "pane": session_pane.where_place(PLACE)})
         self.assertEqual(row["words"], WORDS)
 
-    def test_confirms_a_codex_target_with_a_new_user_message(self) -> None:
+    def codex_target(self) -> None:
         self.entries[0] = replace(self.entries[0], kind="codex", thread=roster.CodexThread(TARGET),
                                   session=roster.NoClaudeSession(), pane=PLACE)
         self.codex = True
+
+    def test_busy_codex_preserves_a_draft(self) -> None:
+        self.codex_target()
+        self.status = herdr.AgentStatus.WORKING
+        self.draft = "unfinished user input"
+        self.assert_refused("has unsent text")
+
+    def test_codex_accepts_a_new_enqueue_without_a_user_turn(self) -> None:
+        home = self.home / ".codex"
+        transcript = home / "sessions" / f"fixture-{TARGET}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        since = datetime.now(UTC)
+        row = {"timestamp": since.isoformat(), "type": "queue-operation", "operation": "enqueue", "content": WORDS}
+        _ = transcript.write_text(json.dumps(row) + "\n")
+        self.assertFalse(delegate.codex_receipt(home, TARGET, WORDS, since))
+        row["timestamp"] = (since + timedelta(seconds=1)).isoformat()
+        with transcript.open("a") as stream:
+            _ = stream.write(json.dumps(row) + "\n")
+        self.assertTrue(delegate.codex_receipt(home, TARGET, WORDS, since))
+
+    def test_busy_codex_confirms_a_new_user_message(self) -> None:
+        self.status = herdr.AgentStatus.WORKING
+        self.codex_target()
+        self.assertEqual(self.invoke(), (0, "delivered to builds\n", ""))
+        self.assertEqual(self.sent, [("agent", "prompt", PLACE.pane, WORDS)])
+        self.assertEqual(self.use()["outcome"], "delivered")
+
+    def test_confirms_a_codex_target_with_a_new_user_message(self) -> None:
+        self.codex_target()
         self.assertEqual(self.invoke(), (0, "delivered to builds\n", ""))
         self.assertEqual(self.sent, [("agent", "prompt", PLACE.pane, WORDS)])
         self.assertEqual(self.use()["outcome"], "delivered")

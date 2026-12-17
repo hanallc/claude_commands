@@ -278,7 +278,14 @@ def codex_receipt(home: Path, native: str, text: str, since: datetime) -> bool:
     with open_transcript(path) as stream:
         for raw in herdr.complete_transcript_lines_from_end(stream):
             operation_deadline.check()
-            match transcript_fields(raw):
+            row = transcript_fields(raw)
+            if row is None:
+                continue
+            match row:
+                case {"timestamp": str(stamp)} if herdr.queued_prompt(row, native, text):
+                    at = datetime.fromisoformat(stamp)
+                    if at.utcoffset() is not None and at > since:
+                        return True
                 case {"timestamp": str(stamp), "type": "event_msg",
                       "payload": {"type": "user_message", "message": str(message)}}:
                     at = datetime.fromisoformat(stamp)
@@ -341,8 +348,8 @@ def deliver(use: Use, home: Path) -> None:
         else:
             cursor = herdr.TranscriptCursor(herdr.SessionTranscript(target_home, native), since)
             cursor.skip_existing_turns()
-            received = lambda: isinstance(cursor.submitted_prompt(use.words, exact=True), herdr.PromptSubmitted)
-        client.idle_command(place.pane, terminal, use.words, target=native, codex=codex)
+            received = lambda: isinstance(cursor.submitted_prompt(use.words, exact=True, accept_queue=True), herdr.PromptSubmitted)
+        client.idle_command(place.pane, terminal, use.words, target=native, codex=codex, allow_working=True)
         try:
             while not received():
                 time.sleep(operation_deadline.remaining(herdr.PANE_POLL_SECONDS))

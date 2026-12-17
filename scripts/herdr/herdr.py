@@ -566,6 +566,13 @@ class TranscriptProjectListing:
     paths: tuple[Path, ...]
 
 
+def queued_prompt(row: dict[str, object], session: str, text: str) -> bool:
+    """Match an exact enqueue in the target transcript."""
+    return (row.get("type") == "queue-operation" and row.get("operation") == "enqueue"
+            and row.get("sessionId", session) == session and not row.get("isSidechain")
+            and not row.get("isMeta") and row.get("content") == text)
+
+
 @dataclass
 class TranscriptCursor:
     """The complete new turns seen by one submission, with per-file byte positions."""
@@ -648,8 +655,10 @@ class TranscriptCursor:
         self.current_paths = tuple(paths)
         return [turn for turns in self.turns.values() for turn in turns]
 
-    def submitted_prompt(self, text: str, *, exact: bool = False) -> PromptSubmitOutcome:
+    def submitted_prompt(self, text: str, *, exact: bool = False, accept_queue: bool = False) -> PromptSubmitOutcome:
         for at, row in self.read_turns():
+            if accept_queue and queued_prompt(row, self.transcript.session_id, text):
+                return PromptSubmitted(at)
             if row.get("type") == "user" and not row.get("isMeta", False):
                 recorded = _turn_text(row)
                 matches = text == recorded if exact else _prompt_matches(text, recorded)
@@ -3926,7 +3935,7 @@ class Herdr:
             status = ready["agent_status"]
             if not ready["interactive_ready"] or not (status.idle or allow_working and status == AgentStatus.WORKING):
                 if allow_working:
-                    raise HerdrFailure(f"{pane}: the pane is not ready for a model command", "wrong_target")
+                    raise HerdrFailure(f"{pane}: the pane is not ready for input", "wrong_target")
                 raise HerdrFailure(f"{pane}: the pane is not idle", "wrong_target")
             if not codex or allow_working:
                 self._check_empty_command_composer(pane, codex=codex)

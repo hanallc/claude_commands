@@ -1809,10 +1809,14 @@ It refuses a Codex caller and any caller whose staff row is outside the producer
 The rules exclude `python3`, other launchers, unlisted paths and direct Python imports.
 
 The command matches one live staff name and proves the recipient session and pane.
-Herdr checks that the pane is idle and its composer is empty.
-Nate can start typing in the target after the last composer check and before Herdr submits the words.
-It submits the words as they are and records them as script input for the hooks.
-The command reports delivery after it finds the new user turn in the target transcript.
+Herdr submits one line immediately to an idle or working Claude Code or Codex pane that accepts input.
+A busy agent can queue the words for its next turn.
+Herdr checks the composer before and after it verifies the session and terminal.
+It refuses a blocked pane, an unknown composer or any unsent text.
+Nate can still type between the last check and submission.
+Herdr records the words as script input for the hooks.
+Delegate reports delivery when the target transcript contains a new enqueue or user turn with the exact words.
+If the transcript does not confirm delivery, Delegate reports the failure and does not submit again.
 It saves the outcome, words, sender, and target in `~/.local/state/delegate/uses.jsonl`.
 
 The watcher uses the same pane and dialog checks for delegate and top priority prompts.
