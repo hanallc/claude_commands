@@ -339,12 +339,26 @@ def _document_transcript(job: astra_work.DocumentJob, client: astra_work.Documen
     if not home.is_absolute() or home.resolve() != home:
         return None
     pattern = f"*{client.native_id}.jsonl" if job.profile.family == "codex" else f"{client.native_id}.jsonl"
-    store = Path(client.session_store) if client.session_store else home
-    if not store.is_relative_to(home) or store.resolve() != store:
-        return None
-    candidates = transcripts.transcript_paths(store, pattern if client.session_store else f"**/{pattern}")
-    paths = [path for path in candidates if path.is_file() and path.resolve() == path and path.stat().st_nlink == 1]
-    return paths[0] if len(paths) == 1 else None
+    roots = _transcript_roots(job, home)
+    if client.session_store:
+        store = Path(client.session_store)
+        if not any(store.is_relative_to(root) for root in roots) or store.resolve() != store:
+            return None
+        candidates = transcripts.transcript_paths(store, pattern)
+    else:
+        candidates = [path for root in roots for path in transcripts.transcript_paths(root, f"**/{pattern}")]
+    paths = {path for path in candidates if path.is_file() and path.resolve() == path and path.stat().st_nlink == 1}
+    return paths.pop() if len(paths) == 1 else None
+
+
+def _transcript_roots(job: astra_work.DocumentJob, home: Path) -> tuple[Path, ...]:
+    """Return the account home and the real folder of its transcripts.
+
+    An account home can link its transcript folder to a store that other accounts share.
+    A search from the home does not follow that link.
+    """
+    folder = (home / ("sessions" if job.profile.family == "codex" else "projects")).resolve()
+    return (home,) if folder.is_relative_to(home) else (home, folder)
 
 
 def _saved_transcript(folder: Path, job: astra_work.DocumentJob,
