@@ -139,6 +139,7 @@ class PlannedTest(unittest.TestCase):
         merges = {"2579": {"44c2c43612": old_changes.MergeText(False, "Centred prompts", "")},
                   "2580": {"44c2c43612": old_changes.MergeText(False, "Centred prompts", "")}}
         with mock.patch.object(the_list, "records", return_value=[later, proposal]), \
+                mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())), \
                 mock.patch.object(old_changes, "merge_items", return_value=merges):
             plan = old_changes.planned([])
         self.assertEqual([(row.item, row.merge, row.change) for row in plan.rows],
@@ -156,6 +157,7 @@ class PlannedTest(unittest.TestCase):
         never = replace(_item(), number=2992, state=list_records.ItemState.CLOSED, closing_words="Close 2992",
                         latest_status="Not started, and no work is ordered.")
         with mock.patch.object(the_list, "records", return_value=[early, late, never]), \
+                mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())), \
                 mock.patch.object(old_changes, "merge_items", return_value={}):
             plan = old_changes.planned([])
         self.assertEqual([(row.item, row.finished) for row in plan.rows],

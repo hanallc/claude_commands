@@ -6,7 +6,7 @@ line. An item with no such merge gets one row for the whole item: its Done when 
 row goes straight to Reviewed with OLD_VERDICT, so it raises no count, no push and no Needs me mark (rule 4).
 Without --write the run writes copies of the lists and reports the rows (the rehearsal).
 A whole-item row of an item finished from Dec 16 on goes to To review as a normal change of its finish time,
-because OLD_VERDICT says "before Dec 16" (morty, List 2929).
+because OLD_VERDICT says "before Dec 16" (List 2929).
 Run merge_records.py add-entries first. An item whose merges are all from Dec 4 on and that still has no row gets
 a whole-item row: add-entries ties a merge to an item only by its item line, and a hana merge names its item only
 in its subject.
