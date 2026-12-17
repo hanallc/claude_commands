@@ -1788,6 +1788,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         first_id = first.page.saved.get("question_id", "")
         self.assertTrue(first_id)
         def send_first(_recipient: staff.StaffId, _sender: str, message: str, **_options: str) -> change_page.DeliveryOutcome:
+            self.assertIn(first_words, message)
             if mode == "open":
                 return change_page.DeliveryUnconfirmed(held=True)
             if mode == "new-alert":

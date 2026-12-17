@@ -16,7 +16,7 @@ from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from typing import cast
-from unittest.mock import DEFAULT, patch
+from unittest.mock import patch
 from urllib.parse import urlencode
 from uuid import uuid4
 from xml.etree import ElementTree
@@ -1337,7 +1337,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         def check(*_args: object, **_kwargs: object) -> object:
             with file_lock.exclusive(question_record.lock_path(source, f"Q{len(locks)+1}"), wait=False) as lock:
                 locks.append(lock)
-            return DEFAULT
+            return cast(object, unittest.mock.DEFAULT)
 
         with patch.object(change_page, "send_question", return_value=question_outcome()):
             first = list_question_delivery.ask_work(MORTY.id, item.id, "proposal/test", OWNER.id, "First?", status)
