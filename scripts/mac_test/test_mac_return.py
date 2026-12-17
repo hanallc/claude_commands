@@ -12,6 +12,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from typing import ClassVar, cast
 import unittest
@@ -175,6 +176,21 @@ fi
                                                          shared_state_defaults.DEFAULT_ADMISSION_SOCKET), "")
         self.assertEqual(len(seen), 1)
         self.assertNotIn("ADMISSION_SOCKET", seen[0])
+        # The installed mac_queue_run.py runs under the guard with that environment (builds 05:28 +07 Dec 17).
+        from scripts.build_hold import override_guard
+
+        script = Path(offload.__file__).resolve().parents[1] / "mac_test/mac_queue_run.py"
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            (home / ".claude").symlink_to(script.parents[2], target_is_directory=True)
+            # The test run sets its own folder overrides (CONF_DIR and others); the live service sets none.
+            fixture = set(override_guard.OVERRIDE_VARIABLES) - {"ADMISSION_SOCKET"}
+            installed = {name: value for name, value in seen[0].items() if name not in fixture} | {"HOME": str(home)}
+            self.assertIsInstance(override_guard.refusal(script, "mac_test/mac_queue_run.py", home, installed),
+                                  override_guard.OverridesAllowed)
+            self.assertIsInstance(override_guard.refusal(script, "mac_test/mac_queue_run.py", home,
+                {**installed, "ADMISSION_SOCKET": str(shared_state_defaults.DEFAULT_ADMISSION_SOCKET)}),
+                override_guard.OverridesRefused)
 
     def test_native_lost_run_saves_its_fence_until_the_next_claim_writer(self) -> None:
         self.set_transport_outage()
