@@ -117,6 +117,22 @@ class MergeItemsTest(unittest.TestCase):
         self.assertEqual([text.before for text in found["8"].values()], [False])
 
 
+class PlannedTest(unittest.TestCase):
+    def test_an_item_with_only_later_merges_and_no_row_gets_a_whole_item_row(self) -> None:
+        # List 2929: add-entries ties a merge to an item only by its item line. A hana merge names its item only in
+        # its subject, so a Dec 11 hana merge left its item with no row.
+        later = replace(_item(done_when="The prompt is centred."), number=2579)
+        proposal = replace(_item(item_type=list_records.ItemType.PROPOSAL), number=2580)
+        merges = {"2579": {"44c2c43612": old_changes.MergeText(False, "Centred prompts", "")},
+                  "2580": {"44c2c43612": old_changes.MergeText(False, "Centred prompts", "")}}
+        with mock.patch.object(the_list, "records", return_value=[later, proposal]), \
+                mock.patch.object(old_changes, "merge_items", return_value=merges):
+            plan = old_changes.planned([])
+        self.assertEqual([(row.item, row.merge, row.change) for row in plan.rows],
+                         [("2579", "", "The prompt is centred.")])
+        self.assertEqual(plan.skipped, {"no change: the item was a proposal": 1})
+
+
 class WriteRowsTest(unittest.TestCase):
     def test_the_rehearsal_writes_closed_rows_to_the_copy_only(self) -> None:
         with tempfile.TemporaryDirectory() as lists, tempfile.TemporaryDirectory() as copies:

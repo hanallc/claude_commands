@@ -5,7 +5,9 @@ item gets one row: its Change-Review words, else its commit subject; the check f
 line. An item with no such merge gets one row for the whole item: its Done when line, with NO_CHECK. Every
 row goes straight to Reviewed with OLD_VERDICT, so it raises no count, no push and no Needs me mark (rule 4).
 Without --write the run writes copies of the lists and reports the rows (the rehearsal).
-Run merge_records.py add-entries first: an item whose merges are all from Dec 4 on is its work, not this tool's.
+Run merge_records.py add-entries first. An item whose merges are all from Dec 4 on and that still has no row gets
+a whole-item row: add-entries ties a merge to an item only by its item line, and a hana merge names its item only
+in its subject.
 """
 from __future__ import annotations
 
@@ -188,11 +190,9 @@ def planned(paths: Sequence[Path], *, every_item: bool = False) -> Plan:
     linked = {_item(row) for _, row in existing}
     lists = producer_lists(items, existing)
     merges: dict[str, dict[str, tuple[MergeText, str]]] = {}
-    later: set[str] = set()
     for repository, owner in REPOSITORIES.items():
         for item, found in merge_items(repository).items():
             merges.setdefault(item, {}).update((sha, (text, owner)) for sha, text in found.items() if text.before)
-            later.update(item for text in found.values() if not text.before)
     rows: list[OldChange] = []
     skipped: Counter[str] = Counter()
     for item in finished:
@@ -201,8 +201,6 @@ def planned(paths: Sequence[Path], *, every_item: bool = False) -> Plan:
             skipped["has a change row"] += 1
         elif found := merges.get(number):
             rows.extend(_merge_row(item, sha, text, owner) for sha, (text, owner) in sorted(found.items()))
-        elif number in later:
-            skipped["only merges from Dec 4 on (add-entries)"] += 1
         elif not every_item and (reason := change_reasons.no_work(item)):
             skipped[f"no change: {reason}"] += 1
         else:
