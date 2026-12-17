@@ -2615,6 +2615,7 @@ LEGACY_WORKER_READINESS_FAILURE = FAILED_WORKER_SUBMISSION + WORKER_INPUT_NOT_RE
 UNCONFIRMED_WORKER_RESULT = "unconfirmed: "
 WORKER_INPUT_CHECKPOINT = UNCONFIRMED_WORKER_RESULT + "the prompt may have sent input"
 FAILED_RESULT_PUSH = "result push failed: "
+FAILED_HOLDER_PUSH = FAILED_RESULT_PUSH + "director relay: "
 UNCONFIRMED_RESULT_PUSH = UNCONFIRMED_WORKER_RESULT + "result push: "
 
 
@@ -2825,11 +2826,25 @@ def _unconfirmed_pass_result(record: RunRecord) -> bool:
             and record.get("delivery", "").startswith(UNCONFIRMED_WORKER_RESULT))
 
 
+def _receipt_matches_run(record: RunRecord) -> bool:
+    if "worker_result_receipt" not in record:
+        return False
+    receipt = read_worker_result_receipt(record)
+    if not isinstance(receipt, WorkerResultReceipt):
+        return False
+    assignment = receipt.assignment
+    instance = assignment.instance if isinstance(assignment, ResultSubmissionPass) else ""
+    return (receipt.run_id == record["run_id"] and receipt.worker == record["staff_id"]
+            and receipt.session_dir == Path(record["session_dir"]).resolve()
+            and record.get("pane_dispatch_id", instance) == instance)
+
+
 def _legacy_worker_wait(record: RunRecord) -> bool:
     """Only the director can receive an old result with no proof of worker delivery."""
     delivery = record.get("delivery", "")
-    return (record["status"] == "finished" and "worker_result_receipt" not in record
-            and (result_not_sent(delivery) or _awaits_pane_receipt(record))
+    return (record["status"] == "finished" and not _receipt_matches_run(record)
+            and (result_not_sent(delivery) or _awaits_pane_receipt(record)
+                 or "worker_result_receipt" in record and (not delivery or delivery.startswith("sent: worker ")))
             and delivery != ORPHAN_RESULT_PENDING and not _cancels_pass(record)
             and not _stop_canceled_before_receipt(record))
 
@@ -4223,7 +4238,7 @@ def confirmed_worker_results(runs: Path, worker: staff.StaffRow, ids: Collection
         record = worker_lifecycle.read_json_object(runs / f"{run_id}.json")
         if (_is_run_record(record) and record["run_id"] == run_id and record["staff_id"] == worker.id
                 and record["status"] == "finished" and Path(record["session_dir"]).resolve() == runs.parent.resolve()
-                and ("worker_result_receipt" in record or
+                and (_receipt_matches_run(record) if "worker_result_receipt" in record else
                      record.get("delivery", "").startswith("sent: worker ") and "delivered_at" in record)):
             yield record
 
@@ -4286,10 +4301,10 @@ def deliver(record: RunRecord, result: CommandResult, *, manual: bool = False, h
         with _delivery_lock(path):
             current_record = _read_record(path)
             saved = current_record.get("delivery", "")
-            legacy = _legacy_worker_wait(current_record)
-            if _result_delivery_accepted(saved) or "worker_result_receipt" in current_record:
+            legacy = _legacy_worker_wait(current_record) or saved.startswith(FAILED_HOLDER_PUSH)
+            if not legacy and (_result_delivery_accepted(saved) or _receipt_matches_run(current_record)):
                 return f"already delivered: {record['run_id']}"
-            if saved and (holder_reason or not _worker_result_pending(saved)):
+            if saved and (holder_reason or not legacy and not _worker_result_pending(saved)):
                 return saved
             if not legacy and saved.startswith(UNCONFIRMED_WORKER_RESULT):
                 if _unconfirmed_result_received(record, staff.snapshot(), saved):
@@ -4318,7 +4333,8 @@ def deliver(record: RunRecord, result: CommandResult, *, manual: bool = False, h
                         print(f"anomaly: {director.reason}", file=sys.stderr)
                         return _save_delivery(path, "nothing delivered: the supervisor ended before it reported an exit status",
                                               if_current=saved)
-                    return _save_delivery(path, FAILED_RESULT_PUSH + director.reason, if_current=saved, stage_push_alert=True)
+                    failure = FAILED_HOLDER_PUSH if legacy else FAILED_RESULT_PUSH
+                    return _save_delivery(path, failure + director.reason, if_current=saved, stage_push_alert=True)
                 member = director
                 reason = f"prior delivery unconfirmed. Record: {path}" if legacy else "worker retired"
                 text = f"Worker {record['worker']}: {reason}\n{text}"
@@ -4348,7 +4364,7 @@ def deliver(record: RunRecord, result: CommandResult, *, manual: bool = False, h
         if isinstance(sent, (send.UncertainRelayDelivery, send.WorkerMessageUnconfirmed)):
             detail = UNCONFIRMED_RESULT_PUSH + detail
         elif sent.outcome == "refused" or isinstance(sent, send.RefusedRelayRequest):
-            detail = FAILED_RESULT_PUSH + detail
+            detail = (FAILED_HOLDER_PUSH if legacy else FAILED_RESULT_PUSH) + detail
         elif sent.outcome in ("failed", "retry", "pending", "held"):
             detail = UNCONFIRMED_RESULT_PUSH + detail
         elif reason == "the phase interrupted the owning pass":
@@ -5207,7 +5223,7 @@ def _attempt_finished_delivery(path: Path, record: RunRecord) -> int:
             if record.get("shell_waiter"):
                 return _waiter_completion_retry(path)
     current = _read_record_if_present(path)
-    if initial and current is not None and _waiter_result_retry_pending(current):
+    if current is not None and _waiter_result_retry_pending(current):
         limit = conf.read("detached_runs").whole("result_push_retries")
         return FINISH_RETRY_NOW if _alert_due(current, limit) else FINISH_RETRY
     return 0

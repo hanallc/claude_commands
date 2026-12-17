@@ -4907,6 +4907,43 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 self.assertIn("Result: PASS", message)
                 self.assertIn("delivered_at", worker_lifecycle.read_json_object(path))
 
+    def test_empty_receipt_routes_the_result_to_the_director_once(self) -> None:
+        row = self.fixture.worker("bad-receipt", family="codex")
+        self.fixture.world.add(row, "w1:p1", family="codex")
+        record = self.record(row)
+        record.update(status="finished", exit_code=0, worker_result_receipt={}, delivery=detached_runs.BUSY_WORKER_RESULT)
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        self.assertEqual(detached_runs.main(["deliver", str(path)]), 0)
+        self.assertEqual(detached_runs.main(["deliver", str(path)]), 0)
+        self.assertEqual(self.inputs, [])
+        self.assertEqual(len(self.notices), 1)
+        self.assertEqual(self.notices[0][0], self.fixture.parent.id)
+        self.assertIn(str(path), self.notices[0][1])
+
+    def test_refused_legacy_result_keeps_its_alert_and_director_destination(self) -> None:
+        row = self.fixture.worker("relay-refused", family="codex")
+        self.fixture.world.add(row, "w1:p1", family="codex")
+        record = self.record(row)
+        record.update(status="finished", exit_code=7, delivery=detached_runs.WORKER_INPUT_CHECKPOINT)
+        path = Path(record["log"]).with_suffix(".json")
+        write_text_atomic(path, json.dumps(record))
+        detached_runs._queue_delivery(path)  # pyright: ignore[reportPrivateUsage]
+        command = ["deliver-finished", str(path), "--automatic"]
+        refusal = send.RefusedRelayRequest("failed", "director refused the result")
+        with patch.object(send, "send", return_value=refusal) as relay:
+            self.assertEqual(detached_runs.main(command), detached_runs.FINISH_RETRY_NOW)
+            relay.assert_called_once()
+        self.assertIn("push_alert_delivery", worker_lifecycle.read_json_object(path))
+        self.assertEqual(detached_runs.main(command), 0)
+        self.assertNotIn("push_alert_delivery", worker_lifecycle.read_json_object(path))
+        self.assertEqual(detached_runs.main(["deliver", str(path)]), 0)
+        self.assertEqual(self.inputs, [])
+        self.assertEqual(len(self.notices), 2)
+        self.assertIn("Result delivery failed", self.notices[0][1])
+        self.assertEqual(self.notices[1][0], self.fixture.parent.id)
+        self.assertIn(str(path), self.notices[1][1])
+
     def test_missing_worker_and_unreadable_director_keep_the_finisher_job(self) -> None:
         row = self.fixture.worker("gone")
         record = self.record(row, "orphan-without-status")
