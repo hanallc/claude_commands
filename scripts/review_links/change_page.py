@@ -3394,7 +3394,11 @@ def send_with_retries(sender: str, recipients: tuple[staff.StaffId, ...], messag
                       pending_recipients: set[staff.StaffId] | None = None,
                       errors: tuple[type[Exception], ...] = SEND_ERRORS,
                       confirm: bool = False) -> list[DeliveryFailure]:
-    """Retry only failed sends. The sender keeps queued and unconfirmed sends."""
+    """Retry failed sends, and unconfirmed sends that are not held.
+
+    A held send (kept, queued, batch, in flight or unknown for a staff recipient) gets no second try: the sender has
+    the words of the key, and another try only adds a copy (List 3052). The staff receipt confirms it.
+    """
     remaining = recipients
     ended: list[DeliveryFailure] = []
     failures: list[DeliveryFailure] = []
