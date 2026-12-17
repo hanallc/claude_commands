@@ -2247,6 +2247,9 @@ The server logs the reason it skipped the List row.
 The window keeps the dialog open and names the saved Review item if it could not file a List row.
 The command reports the same result.
 The command saves its draft ID, recipient ID, and assignee ID before the POST.
+The server replies before it prepares notices for List reports, proposals, and command filings.
+If the reply fails, the command checks the saved receipt for the draft and recipient.
+It reports success only when the List row confirms the filing. A reserved number alone does not confirm it.
 A retry of the same command uses those saved IDs even if the assignee name changes.
 While the result is uncertain, a retry checks those IDs before it checks the route for a new filing.
 The saved assignee ID can recover a draft after removal of the staff row.
