@@ -50,9 +50,6 @@ Use `/astra_review --retry <run folder>` to continue a fresh job or read its sav
      `~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start --label "astra review" -- <the command>`
      End your turn; the result arrives as your next message.
      Exit 3 means the caller is not a worker; run attached in one call only for that exit.
-     A live twin takes priority over `config/detached_runs.conf` `live_run_limit`.
-     Exit 4 refuses a new run at that limit and names the live runs.
-     Wait for a run's result, or put more files in one run. Never run attached after exit 4.
 3. Read the command output.
    - For a fresh job, `Review run <run folder>` gives the folder. Exit 0 can mean that the job started.
      The caller receives a notice when the job ends. The job saves the reply in `<run folder>/document-job.json`.

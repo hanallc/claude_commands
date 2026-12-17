@@ -86,7 +86,7 @@ class KillActionTests(unittest.TestCase):
                       launch_supervisor: Callable[[list[str], IO[bytes]], object]) -> Path:
         runs = self.root / detached_runs.DETACHED_RUNS_DIR
         before = set(runs.glob("*.json"))
-        _ = write_config_fixture(self.root / "detached_runs.conf", "live_run_limit=2\n")
+        _ = write_config_fixture(self.root / "detached_runs.conf")
         popen = cast(Callable[..., subprocess.Popen[bytes]], subprocess.Popen)
 
         def launch(argv: list[str], **options: object) -> object:

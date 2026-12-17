@@ -105,7 +105,8 @@ class DetachRunTests(unittest.TestCase):
                 started.assert_not_called()
 
     def test_the_detach_status_decides_the_call(self) -> None:
-        for status, expected, warned in ((4, 4, False), (125, 125, False), (3, None, False), (1, None, True)):
+        for status, expected, warned in ((4, None, True), (125, 125, False), (126, 126, False),
+                                         (3, None, False), (1, None, True)):
             with self.subTest(status=status):
                 result, _, errors = self.detach({}, status=status)
                 self.assertEqual(result, expected)
