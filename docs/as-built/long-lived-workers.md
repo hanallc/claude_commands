@@ -814,11 +814,15 @@ A pinned Verify command runs from its pin. Its completion and retries use the so
 Other runs save the main checkout as their finish source.
 The waiter wakes the finisher from the saved finish source, so a removed work tree cannot stop the finish.
 `finish` records the exit status and cleans the run slice.
-A nonzero finish status removes the automatic queue entry. It keeps the exit file for reap.
+If the child rejects the arguments with exit 2, the active finisher saves the exit once itself.
+Other failures remove the automatic queue entry and keep the exit file for reap.
 Worker restore reports a saved exit status and its log path while completion is pending.
 `finish` saves a delivery job, marks the run finished, and removes the command-active marker and the exit file.
 Each finished run has its own delivery process. The finisher starts deliveries in finish order within its folder.
 The next exit can finish while a delivery is in progress.
+The folder finisher reads a record again only when its job, exit, queue link, or signal note changes.
+A result that needs a worker event releases the delivery slot. Later results can then reach other workers.
+The worker event resumes delivery or checks for a receipt. No timer reads the transcript while the result waits.
 `start` and `finish-pending` move legacy result entries into `$XDG_STATE_HOME/detached-run-results`.
 The state root defaults to `$HOME/.local/state`.
 The move preserves the queue links and signal notes. Each entry moves with one rename.
@@ -831,6 +835,9 @@ A failed push saves the send error as pending delivery.
 The finished run leaves the live-run limit and keeps its record and log.
 Pruning keeps a director's finished run for `finished_director_run_keep_seconds` (24 h) after its end, though a newer run started.
 The start lock serializes orphan scans.
+Only one start cleanup runs per folder. A second cleanup skips a busy folder.
+Cleanup saves the byte position after the last complete line for receipts with a verified prefix.
+It reads new lines on append. It checks the prefix again for new receipts or a replacement transcript.
 The reaper saves an ended orphan as finished before it makes one delivery attempt.
 Its result names the waiter loss. An unreadable exit file leaves that run pending while the scan continues.
 The reaper alerts the director if a finished run still has a failed push and its supervisor is gone.
@@ -850,7 +857,8 @@ The memory test samples the waiter and its descendants and excludes the workload
 Each sample measures the sum of Pss and swap. The limit is `waiter.memory_limit_kb`.
 The delivery process sends again only when the previous attempt sent nothing.
 If a pane or relay does not confirm delivery, the delivery process checks for a receipt.
-After the last retry, the delivery process sends the delivery state to the director.
+After the last retry, the delivery process alerts the director and stops automatic retries.
+A worker event can resume a failed submission. An uncertain submission still needs a receipt.
 The alert holds the delivery lock through submission and records the outcome after sender acceptance or a logged failure.
 The next reap can recover an alert if the process exits before the record saves its outcome.
 A rare exit or a retirement can repeat the alert once. It never repeats the result.

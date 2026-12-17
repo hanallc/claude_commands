@@ -39,7 +39,7 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum, StrEnum
-from functools import partial
+from functools import cache, partial
 from importlib import import_module
 from itertools import islice
 from pathlib import Path
@@ -384,9 +384,49 @@ FOLDER_FINISH_LOCK = ".finish-results.lock"
 DELIVERY_JOB_SUFFIX = ".delivery-job"
 
 
+def _private_run_root() -> Path | None:
+    from scripts.lib import testing_marker
+
+    if root := os.environ.get("DEVTOOLS_TEST_RUN_FOLDER") or os.environ.get("GATE_MODULE_TEMP_DIR"):
+        return Path(root)
+    if active := testing_marker.active_test_run_folder():
+        return active
+    source = Path(__file__).resolve().parents[2]
+    if (os.environ.get("COPIES_COMMAND_LEASE_FDS") or os.environ.get("NUMBERED_COPY_LOCK_FD")
+            or _copy_source(source)):
+        return source
+    return None
+
+
+@cache
+def _copy_source(source: Path) -> bool:
+    from scripts.lib import copy_record
+
+    return copy_record.is_numbered_copy_path(source)
+
+
+def _run_environment() -> dict[str, str]:
+    """Keep the same private queue when a child uses the installed scripts."""
+    environment = dict(os.environ)
+    if root := _private_run_root():
+        environment["XDG_STATE_HOME"] = str(root / "state")
+        environment["DEVTOOLS_TEST_RUN_FOLDER"] = str(root)
+    return environment
+
+
+def _run_state() -> Path:
+    if root := _private_run_root():
+        return root / "state"
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+
+
 def _finish_queue() -> Path:
-    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    return state / FINISH_QUEUE_NAME
+    return _run_state() / FINISH_QUEUE_NAME
+
+
+def _local_run_path(path: Path) -> bool:
+    root = _private_run_root()
+    return root is None or path.resolve().is_relative_to(root.resolve())
 
 
 def _finish_source_queue(source: Path) -> Path:
@@ -415,6 +455,8 @@ def _move_finish_queue() -> None:
             if entry.suffix != ".signaled" and not (entry.suffix in (".json", DELIVERY_JOB_SUFFIX) and entry.is_symlink()):
                 continue
             try:
+                if entry.is_symlink() and not _local_run_path(entry):
+                    continue
                 destination = queue / entry.name
                 if destination.is_symlink() and destination.readlink() != entry.readlink():
                     raise FileExistsError(f"detached_runs: different records use the queue entry {entry.name}")
@@ -528,7 +570,7 @@ def _finish_records() -> list[Path]:
             path = entry.readlink()
         except OSError:
             continue
-        if not path.is_absolute():
+        if not path.is_absolute() or not _local_run_path(path):
             continue
         if path.exists() or path.with_suffix(".exit").is_file():
             pending.add(path)
@@ -539,10 +581,12 @@ def _finish_records() -> list[Path]:
 
 def _wake_finisher(source: Path | None = None, *, record: Path | None = None,
                    watch: bool = False) -> subprocess.Popen[bytes] | None:
+    if record is not None and not _local_run_path(record):
+        return None
     if record is None and not any(path.with_suffix(".exit").is_file() or _delivery_job(path).is_symlink()
                                   for path in _finish_records()):
         return None
-    environment = dict(os.environ)
+    environment = _run_environment()
     if source is None:
         source = Path(environment.pop("DETACHED_FINISH_SOURCE_ROOT", "") or
                       _main_checkout(Path(__file__).resolve().parents[2]))
@@ -721,8 +765,7 @@ def _release_run_slice(record: RunRecord) -> None:
 
 
 def _failed_slice_stop_index() -> Path:
-    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    return state / "detached-runs" / "failed-slice-stops.json"
+    return _run_state() / "detached-runs" / "failed-slice-stops.json"
 
 
 def _read_failed_slice_stops(path: Path) -> list[process_stop.RunSliceIdentity]:
@@ -1520,6 +1563,9 @@ class OrphanReapResult:
                     if not claimed:
                         continue
                     current = _read_record(path)
+                    if pane_wait == CompletionPaneWait.READY_NOW and _waits_for_worker(current):
+                        if current.get("push_alert_attempted") or staff.local_snapshot().by_id(staff.StaffId(current["staff_id"])):
+                            continue
                     restore_park = (staff.StaffId(current["staff_id"]) in restoring
                                     and _held_park(current.get("delivery", "")))
                     completion_wait = CompletionPaneWait.ALLOW
@@ -1569,6 +1615,8 @@ def reap_orphans(session_dir: str, worker: str = "") -> list[str]:
     The start lock serializes orphan scans.
     """
     runs = _runs_dir(session_dir)
+    if not _local_run_path(runs):
+        return []
     _ = _wake_finisher()
     result = OrphanReapResult()
     if runs.is_dir():
@@ -2012,6 +2060,12 @@ def prune_finished(runs: Path) -> list[str]:
 
 
 def _finish_start_cleanup(runs: Path, reaped: OrphanReapResult, *, prune: bool) -> None:
+    with run_file_lock(runs, runs / ".start-cleanup.lock", blocking=False) as claimed:
+        if claimed:
+            _complete_start_cleanup(runs, reaped, prune=prune)
+
+
+def _complete_start_cleanup(runs: Path, reaped: OrphanReapResult, *, prune: bool) -> None:
     from scripts.direct import recorder_state
 
     try:
@@ -2075,6 +2129,7 @@ def _prune_transcript_records(transcript: BinaryIO) -> Generator[dict[str, objec
     read_line = partial(cancellation.interruptible, transcript.readline)
     for line in iter(read_line, b""):
         if not line.endswith(b"\n"):
+            _ = transcript.seek(-len(line), os.SEEK_CUR)
             break
         fields = _decode_prune_transcript_line(line)
         if isinstance(fields, worker_admission.TornTranscriptRecord):
@@ -2090,34 +2145,64 @@ def _is_final_reply(entry: dict[str, object] | worker_admission.TornTranscriptRe
             and worker_admission.transcript_entry(entry, set()).startswith("assistant:\n"))
 
 
-def _read_pane_results(source: Path, receipts: list[WorkerResultReceipt]) -> set[str]:
+def _read_pane_results(runs: Path, source: Path, receipts: list[WorkerResultReceipt]) -> set[str]:
     """Check the saved prefixes and later replies in one transcript read."""
-    from scripts.herdr import worker_panes
+    from hashlib import sha256
     from scripts.lib.transcripts import open_transcript
+
+    mark = runs / (".prune-" + sha256(os.fsencode(source)).hexdigest())
+    keys = {item.run_id: [item.cursor.stream, item.cursor.position, item.cursor.prefix] for item in receipts}
+    try:
+        info = source.stat()
+        saved = worker_lifecycle.read_json_object(mark)
+        size = saved.get("size")
+        offset = saved.get("offset")
+        same = saved.get("file") == [info.st_dev, info.st_ino] and saved.get("receipts") == keys
+        if same and size == info.st_size and saved.get("mtime") == info.st_mtime_ns:
+            return set()
+        with open_transcript(source) as transcript:
+            if same and isinstance(size, int) and isinstance(offset, int) and size < info.st_size and source.suffix != ".zst":
+                _ = transcript.seek(offset)
+                pending = set(keys)
+                replied: set[str] = set()
+            else:
+                pending, replied = _verify_pane_prefixes(transcript, receipts)
+            if pending and any(_is_final_reply(entry) for entry in _prune_transcript_records(transcript)):
+                replied.update(pending)
+                pending.clear()
+            if pending:
+                data = {"file": [info.st_dev, info.st_ino], "size": info.st_size, "mtime": info.st_mtime_ns,
+                        "offset": transcript.tell(), "receipts": {key: keys[key] for key in pending}}
+                write_text_atomic(mark, json.dumps(data))
+            else:
+                mark.unlink(missing_ok=True)
+            return replied
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return set()
+
+
+def _verify_pane_prefixes(transcript: BinaryIO, receipts: list[WorkerResultReceipt]) -> tuple[set[str], set[str]]:
+    """Check new receipts against the transcript before saving a byte mark."""
+    from scripts.herdr import worker_panes
 
     at_position: dict[int, list[WorkerResultReceipt]] = {}
     for receipt in receipts:
         at_position.setdefault(receipt.cursor.position, []).append(receipt)
     verified: dict[str, int] = {}
     last_reply = 0
-    try:
-        with open_transcript(source) as transcript:
-            records = _prune_transcript_records(transcript)
-            prefix_records = islice(records, max(at_position))
-            with cancellation.deferred_stops():
-                for entry, cursor in worker_panes.transcript_record_cursors(prefix_records, receipts[0].cursor.stream):
-                    cancellation.check()
-                    if verified and _is_final_reply(entry):
-                        last_reply = cursor.position
-                    for receipt in at_position.get(cursor.position, ()):
-                        cancellation.check()
-                        if cursor.prefix == receipt.cursor.prefix:
-                            verified[receipt.run_id] = cursor.position
-            if verified and any(_is_final_reply(entry) for entry in records):
-                return set(verified)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-        return set()
-    return {run_id for run_id, position in verified.items() if last_reply > position}
+    records = _prune_transcript_records(transcript)
+    prefix_records = islice(records, max(at_position))
+    with cancellation.deferred_stops():
+        for entry, cursor in worker_panes.transcript_record_cursors(prefix_records, receipts[0].cursor.stream):
+            cancellation.check()
+            if verified and _is_final_reply(entry):
+                last_reply = cursor.position
+            for receipt in at_position.get(cursor.position, ()):
+                cancellation.check()
+                if cursor.prefix == receipt.cursor.prefix:
+                    verified[receipt.run_id] = cursor.position
+    replied = {run_id for run_id, position in verified.items() if last_reply > position}
+    return set(verified) - replied, replied
 
 
 def _prune_finished_locked(runs: Path) -> list[str]:
@@ -2193,7 +2278,7 @@ def _prune_finished_locked(runs: Path) -> list[str]:
                 continue
         candidates.append((path, raw, staff_id, owner_gone))
     for source, receipts in transcripts.items():
-        unread_pane_runs.difference_update(_read_pane_results(source, receipts))
+        unread_pane_runs.difference_update(_read_pane_results(runs, source, receipts))
     removed: list[str] = []
     for path, raw, staff_id, owner_gone in candidates:
         run_id = path.stem
@@ -3470,7 +3555,7 @@ def _verify_command_pin(command: list[str]) -> verify_script_pin.VerifyScriptPin
 def _launch_supervisor(record: Path, log: IO[bytes], cwd: str, retry_delay: float, *,
                        pin: verify_script_pin.VerifyScriptPin | None = None) -> subprocess.Popen[bytes]:
     script = Path(__file__).resolve()
-    environment = dict(os.environ)
+    environment = _run_environment()
     _ = environment.pop(PIN_READY_FD, None)
     for key in verify_script_pin.PIN_ENV:
         _ = environment.pop(key, None)
@@ -3611,7 +3696,7 @@ def _launch_start_cleanup(runs: Path, reaped: OrphanReapResult, log: Path | None
         output = log if log is not None else reaped.pending_completions[0].with_suffix(".log")
         for path in reaped.pending_completions:
             command.extend(("--completion", path.stem))
-        environment = {key: value for key, value in os.environ.items()
+        environment = {key: value for key, value in _run_environment().items()
                        if key not in verify_script_pin.PIN_ENV and key != "VERIFY_PY_ENTRY"}
         with output.open("ab") as stream:
             cleanup = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
@@ -3716,6 +3801,8 @@ def command_start(args: argparse.Namespace) -> int:
     done_file = str(getattr(args, "done_message_file", "") or "")
     director_dir = str(getattr(args, "director_dir", "") or "") or session_dir
     runs = _runs_dir(session_dir).resolve()
+    if not _local_run_path(runs):
+        return 2
     runs.mkdir(parents=True, exist_ok=True)
     cwd = os.getcwd()
     tree_key = treekey.tree_key(cwd) or ""
@@ -4907,6 +4994,17 @@ def _result_retry_pending(record: RunRecord) -> bool:
     return _needs_pane_input_retry(record) and not (_failed_pane_attempt(record) and record.get("push_alert_attempted"))
 
 
+def _waits_for_worker(record: RunRecord) -> bool:
+    """Only a worker event can change readiness or confirm pane input."""
+    if record.get("push_alert_delivery") or _needs_stopped_result_completion(record):
+        return False
+    delivery = record.get("delivery", "")
+    return (_awaits_pane_receipt(record) or delivery == LEGACY_WORKER_READINESS_FAILURE
+            or delivery.startswith(DEFERRED_WORKER_RESULT) and delivery not in (
+                ORPHAN_RESULT_PENDING, RESULT_RELAY_PENDING, WORKER_INPUT_LOCK_HELD)
+            or bool(record.get("push_alert_attempted")) and _result_push_failed(delivery))
+
+
 def _waiter_result_retry_pending(record: RunRecord) -> bool:
     if record.get("push_alert_failed_sends") == "exhausted":
         return False
@@ -4918,17 +5016,30 @@ def _waiter_result_retry_pending(record: RunRecord) -> bool:
 def resume_pending_worker_results(run: Path, identity: staff.StaffId) -> None:
     """Start a retry for each pending result after the worker lock is released."""
     runs = run / DETACHED_RUNS_DIR
+    if not _local_run_path(runs):
+        return
     for record in _registered_runs(runs, identity):
-        if record["staff_id"] == identity and _result_retry_pending(record):
-            _resume_orphan_result(runs / f"{record['run_id']}.json")
+        if record["staff_id"] != identity:
+            continue
+        path = runs / f"{record['run_id']}.json"
+        if _can_resume_after_alert(record):
+            _resume_orphan_result(path, after_alert=True)
+        elif _result_retry_pending(record):
+            _resume_orphan_result(path)
 
 
-def _resume_orphan_result(path: Path, *, replay_completion: bool = False) -> None:
+def _can_resume_after_alert(record: RunRecord) -> bool:
+    return bool(record.get("push_alert_attempted") and record.get("delivery", "").startswith(
+        (FAILED_WORKER_SUBMISSION, FAILED_RESULT_PUSH)))
+
+
+def _resume_orphan_result(path: Path, *, replay_completion: bool = False, after_alert: bool = False) -> None:
     """Start a detached retry if the supervisor has ended."""
-    if path == _SUPERVISED_RECORD.get():
+    if path == _SUPERVISED_RECORD.get() or not _local_run_path(path):
         return
     record = _read_record_if_present(path)
-    if (record is None or record["status"] != "finished" or not (replay_completion or _result_retry_pending(record))
+    if (record is None or record["status"] != "finished"
+            or not (replay_completion or _result_retry_pending(record) or after_alert and _can_resume_after_alert(record))
             or _supervisor_alive(path, record)):
         return
     if _held_worker_result(record.get("delivery", "")) and not (replay_completion and _needs_completion(record)):
@@ -4942,6 +5053,8 @@ def _resume_orphan_result(path: Path, *, replay_completion: bool = False) -> Non
     command = [str(script.parents[1] / "lib/py"), str(script), "deliver-deferred", str(path)]
     if replay_completion:
         command.append("--complete")
+    if after_alert:
+        command.append("--after-alert")
     try:
         with Path(record["log"]).open("ab") as log:
             retry = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
@@ -5205,7 +5318,7 @@ def _retry_result_delivery_once(path: Path, *, before_send: Callable[[], None] |
     if not _waiter_result_retry_pending(record):
         return record
     alert_due = _alert_due(record, limit)
-    if not alert_due and before_send is not None:
+    if not alert_due and before_send is not None and not _waits_for_worker(record):
         before_send()
     try:
         record = _read_record_if_present(path)
@@ -5239,6 +5352,9 @@ def _retry_result_delivery_once(path: Path, *, before_send: Callable[[], None] |
             delivery = deliver(record, command_result(record))
             if delivery == PARKED_WORKER_RESULT:
                 _ = _finish_record(path, record)
+            if (_failed_pane_attempt(record) and delivery.startswith(DEFERRED_WORKER_RESULT)
+                    and delivery != WORKER_INPUT_LOCK_HELD):
+                return _read_record(path)
             if relay_retry and _result_push_failed(delivery) and not _pane_submission_not_started(delivery):
                 with record_lock(path):
                     current = _read_record(path)
@@ -5262,14 +5378,29 @@ def _retry_result_delivery_once(path: Path, *, before_send: Callable[[], None] |
         return RetryResultDelivery.AGAIN
 
 
+def _end_automatic_retry(path: Path, current: RunRecord) -> bool:
+    """Leave a worker wait or a failed submission at its limit for the next event."""
+    if _waits_for_worker(current):
+        return True
+    if not _failed_pane_attempt(current):
+        return False
+    if current.get("push_retries", 0) < conf.read("detached_runs").whole("result_push_retries"):
+        return False
+    _alert_failed_push(path, check_receipt=True)
+    return not _read_record(path).get("push_alert_delivery")
+
+
 def _retry_result_delivery(path: Path) -> RunRecord | SupervisedResultPruned:
     """Retry results of a run whose waiter ended."""
     pause = partial(time.sleep, conf.read("detached_runs").number("result_push_retry_seconds"))
     while isinstance(result := _retry_result_delivery_once(path, before_send=pause), RetryResultDelivery):
-        if result is RetryResultDelivery.AGAIN:
-            current = _read_record_if_present(path)
-            if current is not None and _alert_due(current, conf.read("detached_runs").whole("result_push_retries")):
-                pause()
+        current = _read_record_if_present(path)
+        if current is None:
+            return SupervisedResultPruned.REMOVED
+        if _end_automatic_retry(path, current):
+            return _read_record(path)
+        if result is RetryResultDelivery.AGAIN and current.get("push_alert_delivery"):
+            pause()
     return result
 
 
@@ -5320,6 +5451,10 @@ def command_deliver_deferred(args: argparse.Namespace) -> int:
         record = _read_record_if_present(path)
         if record is None or record["status"] != "finished" or _supervisor_alive(path, record):
             return 0
+        if getattr(args, "after_alert", False):
+            if _can_resume_after_alert(record):
+                _ = deliver(record, command_result(record))
+            return 0
         _continue_orphan_result(path, replay_completion=bool(getattr(args, "complete", False)))
     return 0
 
@@ -5338,6 +5473,8 @@ def _continue_orphan_result(path: Path, *, replay_completion: bool) -> None:
             return
         if _needs_external_result_delivery(record):
             _ = deliver(record, command_result(record))
+            if _waits_for_worker(_read_record(path)):
+                return
         _send_staged_push_alert(path, check_receipt=True)
         current = _read_record_if_present(path)
         # The director owns the result after accepting the alert for a failed prompt.
@@ -5717,6 +5854,10 @@ def command_deliver_finished(args: argparse.Namespace) -> int:
                         return FINISH_RETRY
                     held = _held_worker_result(record.get("delivery", "")) and not _needs_completion(record)
                     status = 0 if held else _attempt_finished_delivery(path, record)
+                    if status == FINISH_RETRY:
+                        current = _read_record_if_present(path)
+                        if current is None or _end_automatic_retry(path, current):
+                            status = 0
                     if status not in (FINISH_RETRY, FINISH_RETRY_NOW, os.EX_CONFIG):
                         _remove_waiter_pin(record.get("waiter_pin", {}))
                 except conf.Unusable:
@@ -5833,7 +5974,11 @@ def _finish_queued(path: Path) -> int:
     with path.with_suffix(".log").open("ab") as log:
         status = subprocess.run(command, cwd=script.parents[2], stdin=subprocess.DEVNULL,
                                 stdout=log, stderr=subprocess.STDOUT, check=False).returncode
-    # Keep a failed exit for explicit reap, but remove its automatic queue entry.
+    if status == 2:
+        # The child rejected its arguments. Save the exit once with this loaded finisher.
+        status = command_finish(argparse.Namespace(record=str(path), first_attempt=False,
+                                                   signaled=signaled.is_file(), save_only=True))
+    # Remove the automatic entry even if recovery failed.
     signaled.unlink(missing_ok=True)
     (_finish_queue() / path.name).unlink(missing_ok=True)
     return status
@@ -5968,6 +6113,14 @@ def command_drain_results(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _queue_stamp(path: Path) -> tuple[int, int]:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return (0, 0)
+    return info.st_ino, info.st_ctime_ns
+
+
 def command_finish_folder(args: argparse.Namespace) -> int:
     """Finish one folder's exits and start its deliveries in order."""
     runs = Path(cast(str, args.folder))
@@ -5985,6 +6138,7 @@ def command_finish_folder(args: argparse.Namespace) -> int:
     delivery: subprocess.Popen[bytes] | None = None
     delivery_due = 0.0
     delivery_blocked = False
+    records: dict[Path, tuple[tuple[tuple[int, int], ...], RunRecord]] = {}
     from scripts.lib.release_waiter import LocalReleaseEvents, local_release_waiter
 
     queue = _finish_queue()
@@ -6006,10 +6160,18 @@ def command_finish_folder(args: argparse.Namespace) -> int:
                 job = _delivery_job(path)
                 queued = (queue / path.name).is_symlink()
                 if not (queued or job.is_symlink()):
+                    _ = records.pop(path, None)
                     continue
                 try:
-                    record = _read_record_if_present(path)
                     signaled = queue / f"{path.stem}.signaled"
+                    stamp = tuple(_queue_stamp(file) for file in (job, exit_file, queue / path.name, signaled))
+                    cached = records.get(path)
+                    if cached and cached[0] == stamp:
+                        record = cached[1]
+                    else:
+                        record = _read_record_if_present(path)
+                        if record is not None:
+                            records[path] = (stamp, record)
                     if record and signaled.is_file() and stop_due.get(path) != 0:
                         stopped = _signal_waiter_command(path, record, stop_due.get(path), now)
                         stop_due[path] = stopped
@@ -6110,7 +6272,7 @@ def _stop_record(argument: str) -> Path | None:
 
 def command_stop(args: argparse.Namespace) -> int:
     path = _stop_record(str(getattr(args, "record", "")))
-    if path is None:
+    if path is None or not _local_run_path(path):
         return 1
     try:
         if stop_command(path, str(getattr(args, "reason", ""))):
@@ -6204,6 +6366,7 @@ def main(argv: list[str] | None = None) -> int:
     deferred = verbs.add_parser("deliver-deferred", help="continue delivery after the supervisor ends")
     _ = deferred.add_argument("record")
     _ = deferred.add_argument("--complete", action="store_true")
+    _ = deferred.add_argument("--after-alert", action="store_true", help=argparse.SUPPRESS)
     deferred.set_defaults(handler=command_deliver_deferred)
     stop = verbs.add_parser("stop", help="stop a running command; its supervisor delivers the stopped result")
     _ = stop.add_argument("--reason", required=True, help="the Stop reason line of the result")
@@ -6218,6 +6381,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     handler = cast("Callable[[argparse.Namespace], int]", getattr(args, "handler"))
     verb = cast(str, args.verb)
+    for field_name in ("folder", "record", "session_dir"):
+        target = str(getattr(args, field_name, ""))
+        if target and not (verb == "stop" and "/" not in target) and not _local_run_path(Path(target)):
+            return 2
     try:
         if (verb == "start"
                 and _finish_source_queue(_main_checkout(Path(__file__).resolve().parents[2])) == _finish_queue()):
