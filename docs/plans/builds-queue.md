@@ -3555,6 +3555,47 @@ nate's words, 2026-12-08: "the first thing that can go in the list goes in the l
 
 **Ruled out:** another per-run hold or timer (0f36ddf483, List 479, queue-o563 each added one); a wait for any machine answer.
 
+### Phase runask — A run that needs one machine waits for its producer, then the queue places it  · status: todo
+**From builds, 2026-12-17 19:45 +07 (L3033, L2602; nate's design, verified by bob 19:24:15, 19:27:10, 19:36:29 "yes").** Permission is a mark on a run, and the queue handles it. This phase replaces the next-run machine permission (L2602 part a and part b). d009ee2de1 (verify-grantlint) does not merge: this phase replaces all of it.
+
+**nate's steps.**
+1. The unit starts the run and gives the reason it needs one machine. The run does not name the machine.
+2. The run does not enter the queue. It waits for its producer and cannot start.
+3. The producer gets one message with the run and the reason. The producer answers allow with the machine name, or refuse.
+4. On allow, the run enters the queue with its mark. The queue does the rest: place in line, memory, and the wait for that machine.
+5. On refuse, the run ends with one line that tells the unit why.
+
+**Goes away.** The permission for the next run of a unit, its end time, and the hand message to the producer.
+**Stays.** Only a producer chooses a machine. No run names one.
+
+**Part 1 — the run ask.**
+1. verify.sh takes the reason in a new argument and sends a run ask at run start, before its first step. The argument name goes to bob before the code.
+2. The service keeps the ask in a new `run_asks` map, outside `placement_requests`. The ask holds no place and no memory, and the Builds page shows no queue row for it.
+3. The service sends the producer one message: run, unit, reason and the answer command. Use `_member_producer` (admission_service.py:3195) and `AdmissionAlertSend` (3399).
+4. The ask ends when the run process ends (`_run_alive`). The producer then gets no second message.
+
+**Part 2 — the answer.**
+1. A new client command answers one ask: allow with a machine name, or refuse with words. The `caller_role` check stays: only the run's producer answers.
+2. Allow binds the mark to the run (`_take_permission`, 11006). The run then sends its steps like any run. Each step is pinned through `permitted_candidates` and `pinned_request` (10840-10860).
+3. Two rules stay: a tree-write step stays on natedev, and a step whose fact cannot run on that machine goes where its fact sends it (10833-10836).
+4. Refuse replies `Refused` with one line that names the producer and the words. The client prints the line, and the run ends.
+5. The run takes its place in line by its start time, like every run. A later answer does not cost it its place. (Default; sent to builds for nate 2026-12-17.)
+
+**Part 3 — removal.** Remove the end time of `_grant_machine_permission`, `_machine_pin` and `read_machine_pin` (verify.sh 310-315), `_permission_waiter`, `_in_line` and `_in_line_at_grant`, `_end_failed_pin` and its notice, the next-run use of `pinned_episodes`, and their tests and as-built lines. The saved state reads an old `machine_permissions` record and drops it.
+
+**Tests.**
+1. A run with a reason holds no place until allow. A run without a reason is not changed.
+2. The producer gets one message for one ask, and none after the run ends.
+3. Allow mac: each Mac-eligible step goes to the Mac. A tree-write step stays on natedev.
+4. Refuse: the run ends with the one line.
+5. A non-producer answer is refused.
+6. After allow, the run's place in line is its start time.
+7. The mend then clippy case: a later step of the same run keeps the mark (port of test_a_second_grant_cannot_displace_a_waiting_mend_before_clippy, with no second grant).
+
+**Config.** No new key.
+**Order and time.** One change. Tip Dec 18 18:00 +07.
+**Files:** `scripts/build_queue/admission_service.py`, `admission_wire.py`, `admission_client.py`, `named_machines.py`, `scripts/direct/verify.sh`, `scripts/build_queue/test_named_machines.py`, `docs/as-built/build-memory-admission.md`.
+
 ### Phase trialwait — A running AWS trial names its wait on the Builds page  · status: todo
 **From builds, 2026-12-04 12:56 EST (bob, List 2379 add-on; nate Dec 1 and I343).** After admission, a run inside an AWS GPU trial can wait on the shared input-upload lock or on GPU capacity rounds. The Builds page reads only WaitingStep (memory_feed.py:2692), so these waits show nothing. The aws unit writes records for both waits in List 2391 (branch aws-l2391cpu; record shape agreed with aws 13:16).
 
