@@ -11,7 +11,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime, time as day_time, timedelta
-from decimal import Decimal
+from decimal import Decimal, getcontext
 from enum import Enum
 import fcntl
 from functools import lru_cache, partial
@@ -2753,6 +2753,31 @@ class DailySpend:
         return sum((row.usd for row in self.groups), Decimal(0))
 
 
+def _decode_kept_spend_day(value: object) -> DailySpend:
+    row = mapping(value)
+    outside = mapping(row['outside_daily_limit'])
+    parts = mapping(row['parts'])
+    intervals: list[ChargedInterval] = []
+    for item in rows(row, 'intervals'):
+        kind = text(item, 'kind')
+        if kind not in ('instance', 'fixed', 'explorer', 'reconciliation', 'transfer'):
+            raise LedgerUnavailable('invalid kept charge kind')
+        intervals.append(ChargedInterval(instant(item, 'start'), instant(item, 'end'),
+            conf.decimal(text(item, 'usd')), text(item, 'source'), kind, nonnegative_integer(item, 'confirmed_uptime_s')))
+    words = outside['words']
+    provisional = row['provisional_bill']
+    if (not isinstance(words, list) or not all(isinstance(word, str) for word in cast(list[object], words))
+            or not isinstance(provisional, bool) or row['bill_so_far'] is not None):
+        raise LedgerUnavailable('invalid kept spend day')
+    groups = tuple(SpendGroupCost(text(item, 'group'), conf.decimal(text(item, 'usd'))) for item in rows(row, 'groups'))
+    return DailySpend(text(row, 'day'), text(row, 'source'), groups, nonnegative_integer(row, 'runs'),
+                      conf.decimal(text(row, 'query_usd')), tuple(intervals), provisional,
+                      OutsideDailyLimitSpend(nonnegative_integer(outside, 'runs'), conf.decimal(text(outside, 'usd')),
+                                             tuple(cast(list[str], words))),
+                      SpendParts(*(conf.decimal(text(parts, key))
+                                   for key in ('machine', 'hana_storage', 'booked', 'booked_outside'))))
+
+
 def _machine_usage(usage_type: str) -> bool:
     return 'SpotUsage:' in usage_type or 'BoxUsage:' in usage_type
 
@@ -2979,11 +3004,15 @@ def _book_allowance(reservation: GateReservation, indexes: Sequence[_BillRates],
     return GateAllowance(total, ', '.join(sources))
 
 
+def _established_allowance_floor(reading: CostReconciliation) -> Decimal:
+    return sum((day.usd for day in reading.established_days), Decimal(0))
+
+
 def _allowance_floor_exceeds_bill(reading: CostReconciliation,
                                   bills: Mapping[tuple[int, int], Decimal]) -> bool:
     bill = bills.get((reading.period_start, reading.period_end))
     return (reading.source == 'Cost Explorer' and bill is not None
-            and sum((day.usd for day in reading.established_days), Decimal(0)) > bill)
+            and _established_allowance_floor(reading) > bill)
 
 
 def _correct_allowance_estimates(state: LedgerEvidence, readings: Sequence[ChargeRead], now: int) -> None:
@@ -3140,6 +3169,7 @@ def spending_periods(intervals: Sequence[ChargedInterval], zone: ZoneInfo) -> tu
 
 
 NO_ESTIMATE_DAYS: frozenset[str] = frozenset()
+_NO_KEPT_REPORT_DAYS: frozenset[str] = frozenset()
 """No bill day shows as an estimate."""
 _NO_SETTLED_UTC_DAYS: frozenset[int] = frozenset()
 _BILLED_OUTSIDE_LIMIT = 'AWS bill outside the daily limit'
@@ -3314,12 +3344,14 @@ def _billed_outside_compute(bill: ChargeRead, complete: CompleteDayAmount | None
 
 
 def gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings: Sequence[ChargeRead], now: int, *,
-                    reserve: bool = False, estimate_days: frozenset[str] = NO_ESTIMATE_DAYS) -> tuple[DailySpend, ...]:
+                    reserve: bool = False, estimate_days: frozenset[str] = NO_ESTIMATE_DAYS,
+                    skip_days: frozenset[str] = _NO_KEPT_REPORT_DAYS) -> tuple[DailySpend, ...]:
     """Use account bills for completed days and bill rates for unbilled days.
 
     A day in estimate_days shows the estimate; its bill still gives the rates of other days.
     """
-    return _gate_spend_days(state, settings, readings, now, reserve=reserve, estimate_days=estimate_days)
+    return _gate_spend_days(state, settings, readings, now, reserve=reserve, estimate_days=estimate_days,
+                           skip_days=skip_days)
 
 
 def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings: Sequence[ChargeRead], now: int, *,
@@ -3327,7 +3359,8 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
                      estimate_days: frozenset[str] = NO_ESTIMATE_DAYS,
                      complete_days: Sequence[CompleteDayAmount] = (),
                      gate_charges: dict[str, tuple[ChargedInterval, ...]] | None = None,
-                     only_day: date | Literal['all'] = 'all') -> tuple[DailySpend, ...]:
+                     only_day: date | Literal['all'] = 'all',
+                     skip_days: frozenset[str] = _NO_KEPT_REPORT_DAYS) -> tuple[DailySpend, ...]:
     zone = ZoneInfo('UTC')
     today = datetime.fromtimestamp(now, zone).date()
     local = datetime.fromtimestamp(now, settings.accounting_zone)
@@ -3415,6 +3448,8 @@ def _gate_spend_days(state: LedgerEvidence, settings: SpendingSettings, readings
     for offset in range((last - first).days + 1):
         day = first + timedelta(days=offset)
         key = day.isoformat()
+        if key in skip_days:
+            continue
         start, end = period_bounds(day, zone)
         stop = end if reserve else min(now, end)
         groups: dict[str, Decimal] = dict.fromkeys(SPEND_GROUPS, Decimal(0))
@@ -3809,6 +3844,80 @@ def _encode_gate_account(state: LedgerEvidence) -> dict[str, object]:
 _BOX_HOURS_END = "coalesce(json_extract(reservation, '$.termination_observed_at'), usage_end)"
 
 
+@dataclass(frozen=True)
+class CpuTrialScope:
+    mode: str
+
+    def includes(self, row: GateReservation) -> bool:
+        return row.mode == self.mode
+
+
+@dataclass(frozen=True)
+class TrialAttempts:
+    attempts: frozenset[str]
+
+    def includes(self, row: GateReservation) -> bool:
+        return row.attempt in self.attempts
+
+
+@dataclass(frozen=True)
+class _ReportBooking:
+    number: int
+    attempt: str
+    start: int
+    end: int
+    region: str
+    outcome: str
+    body: str
+
+
+@dataclass(frozen=True)
+class FinishedReportDay[Day]:
+    day: str
+    value: Day
+
+
+@dataclass(frozen=True)
+class ReportDayNeedsCalculation:
+    day: str
+    digest: str
+
+
+@dataclass(frozen=True)
+class ReportDayInputs:
+    settings: SpendingSettings
+    now: int
+    readings: tuple[ChargeRead, ...]
+    estimate_days: frozenset[str]
+    ledger_version: _SpendingFileVersion | _SpendingFileMissing
+    versions: tuple[tuple[Path, _SpendingFileVersion | _SpendingFileMissing], ...]
+
+
+@dataclass(frozen=True)
+class _ReportDayWindow:
+    first: int
+    attempts: Sequence[str] = ()
+    only_day: date | Literal['all'] = 'all'
+    journal_ends: Mapping[str, int] = field(default_factory=dict[str, int])
+
+
+@dataclass(frozen=True)
+class ReportDaysNeedFullRead:
+    """The report depends on evidence across the selected day boundaries."""
+
+
+@dataclass(frozen=True)
+class _ReportDaySelection[Day]:
+    evidence: LedgerEvidence
+    kept: dict[str, Day]
+    pruned_attempts: frozenset[str]
+    price_settings: _GatePriceSettings
+
+
+def _report_digest(*values: object) -> str:
+    return sha256(repr(values).encode()).hexdigest()
+
+
 class _GateBookingHistory:
     def __init__(self, directory: Path) -> None:
         self.path: Path = directory / GATE_BOOKING_HISTORY_NAME
@@ -3854,6 +3963,8 @@ class _GateBookingHistory:
                 self._index_box_hours(db)
                 db.execute('''CREATE INDEX IF NOT EXISTS booking_trial ON bookings
                     (epoch, json_extract(reservation, '$.trial.trial_id'), booking_number)''').close()
+                db.execute('''CREATE INDEX IF NOT EXISTS booking_mode ON bookings
+                    (epoch, coalesce(json_extract(reservation, '$.mode'), ''), booking_number)''').close()
                 db.executemany('''INSERT INTO bookings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(booking_id) DO UPDATE SET usage_start = excluded.usage_start,
                         usage_end = excluded.usage_end, seconds = excluded.seconds,
@@ -3886,6 +3997,95 @@ class _GateBookingHistory:
                 yield db
         except (OSError, sqlite3.Error) as error:
             raise LedgerUnavailable(f'ended booking history is unavailable: {error}') from error
+
+    @staticmethod
+    def _require_coverage(db: sqlite3.Connection, record: _GateStartRecord, open_numbers: frozenset[int]) -> None:
+        # A close can commit history before it removes the open booking from JSON.
+        parameters = record.epoch, record.last_booking_number, json.dumps(sorted(open_numbers))
+        visible = 'epoch = ? AND booking_number BETWEEN 1 AND ? AND booking_number NOT IN (SELECT value FROM json_each(?))'
+        with closing(db.execute('SELECT count(DISTINCT booking_number) FROM bookings WHERE ' + visible,
+                                parameters)) as cursor:
+            count, = cast(tuple[int], cursor.fetchone())
+        if count + len(open_numbers) != record.last_booking_number:
+            raise LedgerUnavailable('the gate start record has missing ended bookings')
+
+    def report_bookings(self, record: _GateStartRecord, since: int,
+                        attempts: Sequence[str], *, include_absent: bool) -> tuple[_ReportBooking, ...]:
+        open_numbers = frozenset(row.number for row in record.bookings)
+        with self._reader() as db:
+            db.execute('BEGIN').close()
+            eligible = 'epoch = ? AND booking_number BETWEEN 1 AND ?'
+            params = (record.epoch, record.last_booking_number)
+            self._require_coverage(db, record, open_numbers)
+            fields = 'booking_number, attempt, usage_start, usage_end, region, outcome, reservation'
+            base = f'SELECT {fields} FROM bookings WHERE ' + eligible
+            if include_absent:
+                cursor = db.execute(base + ' ORDER BY booking_number', params)
+            else:
+                live_days = base + " AND outcome = 'terminated' AND usage_end >= ?"
+                launch_days = base + " AND outcome = 'terminated' AND attempt IN (SELECT value FROM json_each(?))"
+                cursor = db.execute(live_days + ' UNION ' + launch_days + ' ORDER BY booking_number',
+                                    (*params, since, *params, json.dumps(attempts)))
+            with closing(cursor):
+                return tuple(_ReportBooking(*row)
+                             for row in cast(Iterable[tuple[int, str, int, int, str, str, str]], cursor)
+                             if row[0] not in open_numbers)
+
+    def kept_days[Day](self, epoch: str, kind: str, keys: Mapping[str, str],
+                       decode: Callable[[object], Day]) -> tuple[FinishedReportDay[Day] | ReportDayNeedsCalculation, ...]:
+        with self._reader() as db:
+            db.execute('BEGIN').close()
+            schema, = cast(tuple[int], db.execute('PRAGMA user_version').fetchone())
+            if schema == 0:
+                return tuple(ReportDayNeedsCalculation(day, key) for day, key in keys.items())
+            if schema != 1:
+                raise LedgerUnavailable('unsupported kept report day format')
+            values: list[FinishedReportDay[Day] | ReportDayNeedsCalculation] = []
+            with closing(db.execute('SELECT day, digest, body, checksum FROM kept_report_day WHERE epoch = ?'
+                                    + ' AND kind = ? AND day IN (SELECT value FROM json_each(?))',
+                                    (epoch, kind, json.dumps(list(keys))))) as cursor:
+                saved = {day: (key, body, checksum) for day, key, body, checksum
+                         in cast(Iterable[tuple[str, str, str, str]], cursor)}
+            for day, key in keys.items():
+                row = saved.get(day)
+                if row is None:
+                    values.append(ReportDayNeedsCalculation(day, key))
+                    continue
+                saved_key, body, checksum = row
+                if checksum != _report_digest(day, saved_key, body):
+                    raise LedgerUnavailable('invalid kept report day')
+                if saved_key == key:
+                    values.append(FinishedReportDay(day, decode(cast(object, json.loads(body)))))
+                else:
+                    values.append(ReportDayNeedsCalculation(day, key))
+            return tuple(values)
+
+    def save_report_days(self, epoch: str, kind: str, days: Mapping[str, tuple[str, str]]) -> None:
+        if not days:
+            return
+        try:
+            uri = self.path.resolve().as_uri() + '?mode=rw'
+            with closing(sqlite3.connect(uri, uri=True, timeout=0.05)) as db, db:
+                db.execute('BEGIN IMMEDIATE').close()
+                schema, = cast(tuple[int], db.execute('PRAGMA user_version').fetchone())
+                if schema == 0:
+                    db.execute('''CREATE TABLE kept_report_day (
+                        epoch TEXT NOT NULL, kind TEXT NOT NULL, day TEXT NOT NULL, digest TEXT NOT NULL,
+                        body TEXT NOT NULL, checksum TEXT NOT NULL, PRIMARY KEY (epoch, kind, day))''').close()
+                    db.execute('PRAGMA user_version = 1').close()
+                elif schema != 1:
+                    raise LedgerUnavailable('unsupported kept report day format')
+                db.executemany('''INSERT INTO kept_report_day VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(epoch, kind, day) DO UPDATE SET digest=excluded.digest, body=excluded.body,
+                    checksum=excluded.checksum''',
+                    ((epoch, kind, day, key, body, _report_digest(day, key, body))
+                     for day, (key, body) in days.items())).close()
+        except sqlite3.OperationalError as error:
+            if error.sqlite_errorcode in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                return
+            raise LedgerUnavailable(f'cannot save report days: {error}') from error
+        except (OSError, sqlite3.Error) as error:
+            raise LedgerUnavailable(f'cannot save report days: {error}') from error
 
     def write_account(self, epoch: str, document: dict[str, object]) -> str:
         """Store a revision that becomes visible when JSON selects it."""
@@ -3983,17 +4183,10 @@ class _GateBookingHistory:
                                if _allowance_floor_exceeds_bill(row, amounts)), default=start))
 
         open_numbers = frozenset(row.number for row in record.bookings)
-        parameters = record.epoch, record.last_booking_number, json.dumps(sorted(open_numbers))
-        visible = 'epoch = ? AND booking_number BETWEEN 1 AND ? AND booking_number NOT IN (SELECT value FROM json_each(?))'
         with self._reader() as db:
             db.execute('BEGIN').close()
             allowances = self._archive_allowances(db, record)
-            # A close can commit history before it removes the open booking from JSON.
-            with closing(db.execute('SELECT count(DISTINCT booking_number) FROM bookings WHERE ' + visible,
-                                    parameters)) as cursor:
-                count, = cast(tuple[int], cursor.fetchone())
-            if count + len(open_numbers) != record.last_booking_number:
-                raise LedgerUnavailable('the gate start record has missing ended bookings')
+            self._require_coverage(db, record, open_numbers)
             selected = self._spending_bookings(db, record, open_numbers, 'outcome = ? AND usage_end >= ?',
                                                ('terminated', start))
             for trial in trials:
@@ -4053,6 +4246,21 @@ class _GateBookingHistory:
             allowances = self._archive_allowances(db, record)
             selected = self._spending_bookings(db, record, open_numbers,
                 "json_extract(reservation, '$.trial.trial_id') = ?", (trial_id,))
+        return tuple(self._archive_allowance(selected[number], allowances.get(number)) for number in sorted(selected))
+
+    def selected_trial_bookings(self, record: _GateStartRecord,
+                                selection: CpuTrialScope | TrialAttempts) -> tuple[_GateStartBooking, ...]:
+        open_numbers = frozenset(row.number for row in record.bookings)
+        with self._reader() as db:
+            db.execute('BEGIN').close()
+            allowances = self._archive_allowances(db, record)
+            self._require_coverage(db, record, open_numbers)
+            if isinstance(selection, CpuTrialScope):
+                selected = self._spending_bookings(db, record, open_numbers,
+                    "coalesce(json_extract(reservation, '$.mode'), '') = ?", (selection.mode,))
+            else:
+                selected = self._spending_bookings(db, record, open_numbers,
+                    'attempt IN (SELECT value FROM json_each(?))', (_json_list(sorted(selection.attempts)),))
         return tuple(self._archive_allowance(selected[number], allowances.get(number)) for number in sorted(selected))
 
     def ended_attempt(self, record: _GateStartRecord, attempt: str) -> GateReservation | None:
@@ -4588,7 +4796,7 @@ class GateBookingTransaction:
     check_launch_booking: _CheckGateLaunchBooking
 
 
-def _retry_gate_spending[Result](check: Callable[[], Result]) -> Result:
+def retry_gate_spending[Result](check: Callable[[], Result]) -> Result:
     with suppress(SpendingInputsChanged):
         return check()
     return check()
@@ -5043,11 +5251,11 @@ class CostLedger:
         inputs = self.gate_start_inputs(settings_path)
         state = history.account(record)
         state.gate_quota_refusals = list(record.quota_refusals)
-        numbered = sorted((*record.bookings, *history.read(record)), key=lambda row: row.number)
-        state.gate_reservations = [row.reservation for row in numbered]
-        _read_hana_exclusions(state, self.directory)
+        state.gate_reservations = [booking.reservation]
         if not update(state):
             return
+        numbered = sorted((*record.bookings, *history.read(record)), key=lambda row: row.number)
+        _read_hana_exclusions(state, self.directory)
         ended = history.closed_booking(record.epoch, booking)
         if ended is None:
             reservation = next(row for row in state.gate_reservations if row.attempt == attempt)
@@ -5667,16 +5875,209 @@ class CostLedger:
         _ = self.reconcile_gpu_closure_copies(state, now)
         return state
 
+    def report_day_inputs(self, settings: SpendingSettings, now: int) -> ReportDayInputs:
+        try:
+            paths = self.bill_paths()
+            sources = (*paths, self.directory / 'spot-prices.json', self.launch_history_path)
+            versions = tuple((path, _spending_file_version(path)) for path in sources)
+            histories = tuple(self._strict_charge_reads(invalid_files=InvalidChargeFilePolicy.REJECT))
+            estimate_days = frozenset(history.latest.day for history in _utc_account_bill_reads(histories, now)
+                                      if not _bill_is_complete(history, settings, now))
+            if not _spending_versions_match(versions) or paths != self.bill_paths():
+                raise SpendingInputsChanged('Cost files changed during the report read')
+            return ReportDayInputs(settings, now, tuple(history.latest for _, history in histories),
+                                   estimate_days, _spending_file_version(self.path), versions)
+        except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
+            if isinstance(error, SpendingInputsChanged):
+                raise
+            raise LedgerUnavailable(f'report inputs are unavailable: {error}') from error
+
+    def require_current_report_inputs(self, inputs: ReportDayInputs) -> None:
+        """Check the ledger, the bill set and the pricing inputs before the report leaves this read."""
+        versions = (*inputs.versions, (self.path, inputs.ledger_version))
+        try:
+            if (not _spending_versions_match(versions)
+                    or self.bill_paths() != tuple(path for path, _ in inputs.versions[:-2])):
+                raise SpendingInputsChanged('Cost files changed during the report read')
+        except OSError as error:
+            raise LedgerUnavailable(f'report inputs are unavailable: {error}') from error
+
+    def _render_kept_report[Day](self, inputs: ReportDayInputs, launch_index: _LaunchIndex, *,
+                                kind: Literal['spend', 'builds'], window: _ReportDayWindow,
+                                extra: object, decode: Callable[[object], Day],
+                                encode: Callable[[Day], object], day_of: Callable[[Day], str],
+                                render: Callable[[_ReportDaySelection[Day]], Sequence[Day]],
+                                ) -> dict[str, Day] | ReportDaysNeedFullRead:
+        try:
+            version = _SpendingFileVersion.from_stat(self.path.stat())
+            document = mapping(cast(object, json.loads(_read_spending_bytes(self.path, version))))
+            if document.get('version') != _GATE_START_VERSION:
+                return ReportDaysNeedFullRead()
+            record = _GateStartRecord.decode(document)
+            history = _GateBookingHistory(self.directory)
+            state = history.account(record)
+            state.gate_start_record = record
+            state.gate_reservations = [row.reservation for row in record.bookings]
+            _read_hana_exclusions(state, self.directory)
+            now, settings, readings = inputs.now, inputs.settings, inputs.readings
+            bills = _shown_bills(readings, now)
+            if any(row.at > now for row in (*state.inventories, *state.observations, *state.prices,
+                                            *state.compute_requests)):
+                return ReportDaysNeedFullRead()
+            bills_by_period = {(bill.period_start, bill.period_end): bill for bill in bills.values()}
+            day_floors: dict[str, list[Decimal]] = {}
+            floor_days: set[str] = set()
+            for row in state.reconciliations:
+                bill = bills_by_period.get((row.period_start, row.period_end))
+                if row.source == 'Cost Explorer' and row.established_days and bill is not None:
+                    floor = _established_allowance_floor(row)
+                    day_floors.setdefault(bill.day, []).append(floor)
+                    if floor > bill.actual_usd:
+                        floor_days.add(bill.day)
+            _ = self.reconcile_gpu_closure_copies(state, now)
+            stored = history.report_bookings(record, window.first, window.attempts, include_absent=kind == 'builds')
+            opened = {row.attempt: row for row in state.gate_reservations}
+            launch_terms = launch_index.rows.select((*opened, *(row.attempt for row in stored)))
+            earliest_open = min(
+                (*(min(row.at, launch_terms[row.attempt].at) if row.attempt in launch_terms else row.at
+                   for row in opened.values()),
+                 *(row.at for row in state.run_exposures(settings.observation_max_age_seconds)
+                   if isinstance(row.end, RunEndUnconfirmed))), default=now)
+            today = now // 86400
+            eligible = {bill.period_start // 86400: day for day, bill in bills.items()
+                        if day not in floor_days and day not in inputs.estimate_days
+                        and bill.period_end <= earliest_open
+                        and bill.period_start % 86400 == 0 and bill.period_end == bill.period_start + 86400
+                        and bill.period_start // 86400 < today
+                        and (window.only_day == 'all' or day == window.only_day.isoformat())}
+            if not eligible:
+                return ReportDaysNeedFullRead()
+            # Price settings depend on the entire selected history, including days already kept.
+            needs_root = any(row.outcome == 'terminated' for row in stored) and any(
+                usage.usage_type.endswith('EBS:VolumeUsage.gp3') and usage.quantity > 0
+                for bill in readings for usage in bill.usage_types)
+            needs_regions = any(not row.region for row in opened.values()) or any(not row.region for row in stored)
+            price_settings = _GatePriceSettings.read(needs_root) if needs_root or needs_regions else _GatePriceSettings()
+            spot_prices = read_spot_prices(self.directory)
+            context = getcontext()
+            # The saved outputs contain one UTC day. The page totals its month after it merges days.
+            reconciliations = [replace(row, established_days=()) for row in state.reconciliations]
+            shared = _report_digest(kind, today, settings, readings, sorted(inputs.estimate_days),
+                tuple(_billed_readings(readings, now)), tuple(inputs.versions[:-1]), spot_prices,
+                _encode_gate_account(replace(state, reconciliations=reconciliations, events=[],
+                                             decision={}, cost_explorer_reads=[])),
+                sorted(state.unstarted_hana_generations), price_settings,
+                tuple((day, launch_index.counts.get(day, 0)) for day in sorted(bills)),
+                context.prec, context.rounding, context.Emin, context.Emax, context.clamp, context.traps, extra)
+            day_parts: dict[int, list[str]] = {day: [] for day in eligible}
+            spans: dict[int, range] = {}
+            for row in stored:
+                launch = launch_terms.get(row.attempt)
+                start = min(row.start, launch.at) if launch is not None else row.start
+                end = max(row.start, row.end, launch.at) if launch is not None else max(row.start, row.end)
+                # A booking can suppress a journal run until its recorded finish.
+                end = max(end, window.journal_ends.get(row.attempt, end))
+                if end > now:
+                    return ReportDaysNeedFullRead()
+                span = range(start // 86400, end // 86400 + 1)
+                spans[row.number] = span
+                for day in span:
+                    if day in day_parts:
+                        day_parts[day].append(_report_digest(row, launch))
+            keys = {name: _report_digest(shared, name, sorted(day_floors.get(name, ())), day_parts[day])
+                    for day, name in eligible.items()}
+            kept: dict[str, Day] = {}
+            missing: dict[str, str] = {}
+            for result in history.kept_days(record.epoch, kind, keys, decode):
+                if isinstance(result, FinishedReportDay):
+                    if day_of(result.value) != result.day:
+                        raise LedgerUnavailable('kept report output has the wrong day')
+                    kept[result.day] = result.value
+                else:
+                    missing[result.day] = result.digest
+            kept_days = {day for day, name in eligible.items() if name in kept}
+            selected: list[_GateStartBooking] = []
+            pruned: set[str] = set()
+            target = (None if window.only_day == 'all'
+                      else period_bounds(window.only_day, ZoneInfo('UTC'))[0] // 86400)
+            for row in stored:
+                span = spans[row.number]
+                if all(day in kept_days for day in span) or (target is not None and target not in span):
+                    pruned.add(row.attempt)
+                else:
+                    selected.append(history._booking(row.number, row.attempt, row.body,  # pyright: ignore[reportPrivateUsage]
+                                                     state.gate_archive_allowances.get(row.number)))
+            state.gate_reservations = [row.reservation for row in sorted(
+                (*record.bookings, *selected), key=lambda row: row.number)]
+            calculated = {day_of(day): day for day in render(
+                _ReportDaySelection(state, kept, frozenset(pruned), price_settings))}
+            self.require_current_report_inputs(inputs)
+            history.save_report_days(record.epoch, kind, {day: (key, json.dumps(encode(calculated[day])))
+                for day, key in missing.items() if day in calculated})
+            return {**calculated, **kept}
+        except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
+            if isinstance(error, SpendingInputsChanged):
+                raise
+            raise LedgerUnavailable(f'kept report days are unavailable: {error}') from error
+
     def priced_snapshot(self, now: int) -> LedgerEvidence:
         """Reconcile and price the saved evidence without publishing changes."""
         state = self._reconciled_snapshot(now)
         self.price_gates(state, self.read_bills(), now)
         return state
 
+    def kept_build_report[Day](self, inputs: ReportDayInputs, *, extra: object,
+                               launches: Sequence[Mapping[str, object]],
+                               decode: Callable[[object], Day], day_of: Callable[[Day], str],
+                               render: Callable[[LedgerEvidence, Mapping[str, Day], frozenset[str]], Sequence[Day]],
+                               ) -> dict[str, Day] | ReportDaysNeedFullRead:
+        launch_index = GateSpendingReader(self.directory).read_launch_history().index
+
+        def build_rows(selection: _ReportDaySelection[Day]) -> Sequence[Day]:
+            self.price_gates(selection.evidence, inputs.readings, inputs.now, launch_index=launch_index,
+                             price_settings=selection.price_settings)
+            return render(selection.evidence, selection.kept, selection.pruned_attempts)
+
+        ends: dict[str, int] = {}
+        for row in launches:
+            if row.get('result') == 'finished':
+                attempt, at = row.get('attempt'), _report_row_time(row)
+                if not isinstance(attempt, str) or at is None or not isfinite(at):
+                    return ReportDaysNeedFullRead()
+                ends[attempt] = int(at)
+        window = _ReportDayWindow(0, journal_ends=ends)
+        return self._render_kept_report(inputs, launch_index, kind='builds', window=window,
+            extra=(extra, launches), decode=decode, encode=lambda day: day, day_of=day_of, render=build_rows)
+
+    def priced_trial_snapshot(self, selection: CpuTrialScope | TrialAttempts, now: int) -> LedgerEvidence:
+        """Price only the bookings that the trial uses."""
+        try:
+            document = mapping(cast(object, json.loads(self.path.read_text())))
+            if document.get('version') == _GATE_START_VERSION:
+                record = _GateStartRecord.decode(document)
+                history = _GateBookingHistory(self.directory)
+                state = history.account(record)
+                ended = history.selected_trial_bookings(record, selection)
+                rows = sorted((*record.bookings, *ended), key=lambda row: row.number)
+                state.gate_reservations = [row.reservation for row in rows if selection.includes(row.reservation)]
+                state.gate_start_record = record
+            else:
+                state = _decode(document)
+                state.gate_reservations = [row for row in state.gate_reservations if selection.includes(row)]
+            self.price_gates(state, self.read_bills(), now)
+            return state
+        except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
+            raise LedgerUnavailable(f'trial booking evidence is unavailable: {error}') from error
+
     def spend_days(self, settings: SpendingSettings, now: int, *,
                    journal: GateLaunchHistory | None = None,
                    only_day: date | Literal['all'] = 'all') -> tuple[DailySpend, ...]:
-        readings = self.read_bills()
+        return retry_gate_spending(lambda: self._spend_days(settings, now, journal, only_day))
+
+    def _spend_days(self, settings: SpendingSettings, now: int, journal: GateLaunchHistory | None,
+                    only_day: date | Literal['all']) -> tuple[DailySpend, ...]:
+        inputs = self.report_day_inputs(settings, now)
+        readings = inputs.readings
         if journal is None:
             journal = GateSpendingReader(self.directory).read_report_launch_history()
         utc = ZoneInfo('UTC')
@@ -5687,23 +6088,42 @@ class CostLedger:
             first_period = min(row.period_start for row in bills.values())
             since = min(since, first_day, first_period - first_period % 86400)
         attempts = tuple(journal.window_attempts(since, inf, ('launched',)))
+        launch_index = journal.index_since(since)
+        estimate_days = inputs.estimate_days
+        logged_runs = Counter(launch_index.counts)
+        logged_runs.update(datetime.fromtimestamp(at, utc).date().isoformat()
+                           for at in journal.anonymous_relaunch_times(since))
+
+        def render(state: LedgerEvidence, price_settings: _GatePriceSettings | None = None,
+                   skip_days: frozenset[str] = _NO_KEPT_REPORT_DAYS) -> tuple[DailySpend, ...]:
+            launches = launch_index.rows.select(row.attempt for row in state.gate_reservations)
+            self.price_gates(state, readings, now, launch_index=launch_index,
+                             settled_spend_days=_settled_utc_days(bills, estimate_days),
+                             known_launches=launches, price_settings=price_settings)
+            gate_charges: dict[str, tuple[ChargedInterval, ...]] = {}
+            raw_days = _gate_spend_days(state, settings, readings, now, reserve=False, estimate_days=estimate_days,
+                                       gate_charges=gate_charges, only_day=only_day, skip_days=skip_days)
+            days = _spend_parts(state, settings, readings, now, raw_days, estimate_days, gate_charges)
+            runs = logged_runs.copy()
+            runs.update(datetime.fromtimestamp(row.at, utc).date().isoformat() for row in state.gate_reservations
+                        if row.attempt not in launches and isinstance(row.state, (GateRunning, GateTerminated)))
+            return tuple(replace(day, runs=runs[day.day]) for day in days)
+
+        def render_selected(selection: _ReportDaySelection[DailySpend]) -> tuple[DailySpend, ...]:
+            return render(selection.evidence, selection.price_settings, frozenset(selection.kept))
+
+        kept = self._render_kept_report(inputs, launch_index, kind='spend',
+            window=_ReportDayWindow(since, attempts, only_day),
+            extra=tuple((day, logged_runs[day]) for day in sorted(bills)), decode=_decode_kept_spend_day,
+            encode=lambda day: cast(object, json.loads(json.dumps(asdict(day), default=str))),
+            day_of=lambda day: day.day, render=render_selected)
+        if not isinstance(kept, ReportDaysNeedFullRead):
+            return tuple(kept[day] for day in sorted(kept))
         state = self._read('report', report_since=since, report_attempts=attempts)
         _ = self.reconcile_gpu_closure_copies(state, now)
-        launch_index = journal.index_since(since)
-        estimate_days = self.unsettled_bill_days(settings, now)
-        launches = launch_index.rows.select(row.attempt for row in state.gate_reservations)
-        self.price_gates(state, readings, now, launch_index=launch_index,
-                         settled_spend_days=_settled_utc_days(bills, estimate_days), known_launches=launches)
-        gate_charges: dict[str, tuple[ChargedInterval, ...]] = {}
-        raw_days = _gate_spend_days(state, settings, readings, now, reserve=False, estimate_days=estimate_days,
-                                   gate_charges=gate_charges, only_day=only_day)
-        days = _spend_parts(state, settings, readings, now, raw_days, estimate_days, gate_charges)
-        runs = Counter(launch_index.counts)
-        runs.update(datetime.fromtimestamp(at, utc).date().isoformat() for at in journal.anonymous_relaunch_times(since))
-        # The first indexed launch has a time. It also proves that the attempt was logged.
-        runs.update(datetime.fromtimestamp(row.at, utc).date().isoformat() for row in state.gate_reservations
-                    if row.attempt not in launches and isinstance(row.state, (GateRunning, GateTerminated)))
-        return tuple(replace(day, runs=runs[day.day]) for day in days)
+        days = render(state)
+        self.require_current_report_inputs(inputs)
+        return days
 
     def reserve_gate(self, settings_path: Path, request: GateReservation,
                      notify: Callable[[LimitEvent], bool] | None = None
@@ -6033,7 +6453,7 @@ class CostLedger:
                     self.refresh_gate_start(path, int(clock()))
 
             def reserve(path: Path, request: GateReservation) -> GateReserved | GateCapReached | GateAttemptEnded:
-                return _retry_gate_spending(partial(self.reserve_gate, path, request))
+                return retry_gate_spending(partial(self.reserve_gate, path, request))
 
             launch = self._gate_start_launch_steps(settings_path)
             yield GateBookingTransaction(refresh, reserve, owner, launch.check_launch_booking)
@@ -6100,7 +6520,7 @@ class CostLedger:
             try:
                 if final:
                     return self.recheck_gate_booking(path, attempt, now)
-                return _retry_gate_spending(partial(self.recheck_gate_booking, path, attempt, now))
+                return retry_gate_spending(partial(self.recheck_gate_booking, path, attempt, now))
             except _GateBookingExpired as error:
                 return str(error)
 

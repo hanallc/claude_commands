@@ -158,6 +158,280 @@ class LedgerTests(CostFixture):
                                 side_effect=AssertionError('full launch journal'))):
             self.assertEqual(worker.submit(book.spend_days, settings, now).result(), expected)
 
+    def test_kept_report_days_match_full_reads_and_reprice_a_corrected_bill(self) -> None:
+        start = instant('2026-03-08T00:00:00Z')
+        end = start + 86400
+        now = end + 86400
+        self.text_setting('accounting_zone', 'America/New_York')
+        self.inventory(start - 86400)
+        self.observe(start - 86400, 'terminated')
+        past = ledger.GateReservation('past', start + 1800, start + 3600, Decimal('.47'), Decimal(0),
+            ledger.GateTerminated(start + 3600, 'i-past'), 'm7a.4xlarge', region='us-east-2')
+        crossing = replace(past, attempt='crossing', at=end - 120, expires=end + 120,
+                           state=ledger.GateTerminated(end + 120, 'i-crossing'))
+        absent = replace(past, attempt='absent', state=ledger.GateAbsent(start + 3600))
+        opened = replace(past, attempt='open', at=now - 10, expires=now + 600, state=ledger.GateLaunchPending())
+        with self.book.transaction() as state:
+            state.gate_reservations.extend((past, crossing, absent, opened))
+        book = ledger.CostLedger(self.root / 'staging')
+        self.book.stage_gate_start(book.directory, self.settings, now)
+        for row in (past, crossing, absent):
+            store.append_line(book.launch_history_path, {'attempt': row.attempt, 'time': row.at,
+                'result': 'launched', 'instance_type': row.instance_type})
+        bill = ledger.ChargeRead('2026-03-08', now, start, end, Decimal('.235'), Decimal(0), Decimal(0),
+            (ledger.UsageTypeCost('USE2-SpotUsage:m7a.4xlarge', Decimal('.235'), Decimal(1), 'Hrs'),), False)
+        settings = config.read_settings(self.settings)
+        archive = book.directory / ledger.GATE_BOOKING_HISTORY_NAME
+        for amount in (Decimal('.235'), Decimal('.785')):
+            usage = replace(bill.usage_types[0], usd=amount)
+            write_settled_bill(book.directory, replace(bill, actual_usd=amount, usage_types=(usage,)), self.settings)
+            with (mock.patch.object(aws_costs, 'ssh_target_state_directory', return_value=book.directory),
+                  mock.patch.object(aws_costs, 'job_names', return_value={}),
+                  mock.patch.object(config, 'account_settings_path', return_value=self.settings)):
+                with mock.patch.object(ledger.CostLedger, '_render_kept_report',
+                                       return_value=ledger.ReportDaysNeedFullRead()):
+                    full_spend = book.spend_days(settings, now)
+                    full_builds = aws_costs.read_saved_costs(now)
+                self.assertEqual(book.spend_days(settings, now), full_spend)
+                self.assertEqual(aws_costs.read_saved_costs(now), full_builds)
+                with closing(sqlite3.connect(archive)) as db, closing(db.execute(
+                        'SELECT kind FROM kept_report_day WHERE day = ?', (bill.day,))) as cursor:
+                    self.assertCountEqual(tuple(cursor), (('spend',), ('builds',)))
+                decode = ledger._decode_gate_reservation  # pyright: ignore[reportPrivateUsage]
+
+                def decode_unkept(doc: dict[str, object], attempt: str) -> ledger.GateReservation:
+                    self.assertNotEqual(attempt, past.attempt)
+                    return decode(doc, attempt)
+
+                with mock.patch.object(ledger, '_decode_gate_reservation', side_effect=decode_unkept):
+                    self.assertEqual(book.spend_days(settings, now), full_spend)
+                    self.assertEqual(aws_costs.read_saved_costs(now), full_builds)
+        with closing(sqlite3.connect(archive)) as db, db:
+            db.execute("UPDATE kept_report_day SET body = '{}' WHERE kind = 'spend'").close()
+        with self.assertRaisesRegex(ledger.LedgerUnavailable, 'invalid kept report day'):
+            _ = book.spend_days(settings, now)
+        prices = book.directory / 'spot-prices.json'
+        _ = prices.write_text('invalid')
+        with self.assertRaises(ledger.LedgerUnavailable):
+            _ = book.spend_days(settings, now)
+        prices.unlink()
+        with closing(sqlite3.connect(archive)) as db, db:
+            db.execute("DELETE FROM bookings WHERE attempt = 'past'").close()
+        with self.assertRaisesRegex(ledger.LedgerUnavailable, 'missing ended bookings'):
+            _ = book.spend_days(settings, now)
+
+    def test_kept_report_scope_follows_the_bill_period_of_the_allowance_floor(self) -> None:
+        start = instant('2026-03-08T00:00:00Z')
+        next_day = start + 86400
+        now = next_day + 2 * 86400
+        self.text_setting('accounting_zone', 'America/New_York')
+        self.inventory(start)
+        self.observe(start, 'terminated')
+        first = ledger.GateReservation('floor-day', start + 3600, start + 7200, Decimal('.47'), Decimal(0),
+            ledger.GateTerminated(start + 7200, 'i-floor'), 'm7a.4xlarge', region='us-east-2')
+        second = replace(first, attempt='separate-day', at=next_day + 3600, expires=next_day + 7200,
+                         state=ledger.GateTerminated(next_day + 7200, 'i-separate'))
+        floor = ledger.CostReconciliation(next_day, start, next_day, Decimal(1), 'Cost Explorer',
+            established_days=(ledger.EstablishedDayCost('2026-03-07', Decimal(2)),))
+        with self.book.transaction() as state:
+            state.gate_reservations.extend((first, second))
+            state.reconciliations.append(floor)
+        book = ledger.CostLedger(self.root / 'staging')
+        self.book.stage_gate_start(book.directory, self.settings, now)
+        settings = config.read_settings(self.settings)
+        for day, at in (('2026-03-08', start), ('2026-03-09', next_day)):
+            write_settled_bill(book.directory, ledger.ChargeRead(day, now, at, at + 86400,
+                Decimal(1), Decimal(0), Decimal(0),
+                (ledger.UsageTypeCost('USE2-SpotUsage:m7a.4xlarge', Decimal(1), Decimal(1), 'Hrs'),)), self.settings)
+        archive = book.directory / ledger.GATE_BOOKING_HISTORY_NAME
+
+        def keys() -> dict[tuple[str, str], str]:
+            with closing(sqlite3.connect(archive)) as db, closing(db.execute(
+                    'SELECT kind, day, digest FROM kept_report_day')) as cursor:
+                return {(kind, day): digest for kind, day, digest in cast(Iterable[tuple[str, str, str]], cursor)}
+
+        def reports() -> tuple[tuple[ledger.DailySpend, ...], aws_costs.AwsCosts]:
+            return book.spend_days(settings, now), aws_costs.read_saved_costs(now)
+
+        def full_reports() -> tuple[tuple[ledger.DailySpend, ...], aws_costs.AwsCosts]:
+            with mock.patch.object(ledger.CostLedger, '_render_kept_report',
+                                   return_value=ledger.ReportDaysNeedFullRead()):
+                return reports()
+
+        with (mock.patch.object(aws_costs, 'ssh_target_state_directory', return_value=book.directory),
+              mock.patch.object(aws_costs, 'job_names', return_value={}),
+              mock.patch.object(config, 'account_settings_path', return_value=self.settings)):
+            full = full_reports()
+            self.assertEqual(reports(), full)
+            initial = keys()
+            self.assertCountEqual(initial, (('spend', '2026-03-09'), ('builds', '2026-03-09')))
+            decode = ledger._decode_gate_reservation  # pyright: ignore[reportPrivateUsage]
+            decoded: list[str] = []
+
+            def record_decode(row: dict[str, object], attempt: str) -> ledger.GateReservation:
+                decoded.append(attempt)
+                return decode(row, attempt)
+
+            with mock.patch.object(ledger, '_decode_gate_reservation', side_effect=record_decode):
+                self.assertEqual(reports(), full)
+            self.assertIn(first.attempt, decoded)
+            self.assertNotIn(second.attempt, decoded)
+
+            floor_day_digests: set[str] = set()
+            for amount in (Decimal('.50'), Decimal('.75')):
+                with book.transaction() as state:
+                    state.reconciliations[:] = [replace(floor, established_days=(
+                        ledger.EstablishedDayCost('2026-03-07', amount),))]
+                self.assertEqual(reports(), full_reports())
+                saved = keys()
+                for key, digest in initial.items():
+                    self.assertEqual(saved[key], digest)
+                floor_day_digests.add(saved['spend', '2026-03-08'])
+                floor_day_digests.add(saved['builds', '2026-03-08'])
+            self.assertEqual(len(floor_day_digests), 4)
+
+    def test_priced_trial_reads_match_the_full_history_filter(self) -> None:
+        now = self.start + 7200
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        kept = ledger.GateReservation('trial', self.start, self.start + 3600, Decimal('.47'), Decimal(0),
+            ledger.GateTerminated(self.start + 3600, 'i-trial'), 'm7a.4xlarge', region='us-east-2', mode='cpu-scope')
+        other = replace(kept, attempt='other', mode='gate')
+        absent = replace(kept, attempt='absent', state=ledger.GateAbsent(self.start + 20))
+        with self.book.transaction() as state:
+            state.gate_reservations.extend((kept, other, absent))
+        book = ledger.CostLedger(self.root / 'staging')
+        self.book.stage_gate_start(book.directory, self.settings, now)
+        full = book.priced_snapshot(now).gate_reservations
+        for selection in (ledger.CpuTrialScope('cpu-scope'), ledger.TrialAttempts(frozenset(('trial', 'absent')))):
+            with self.subTest(selection=selection), mock.patch.object(
+                    ledger._GateBookingHistory, 'read',  # pyright: ignore[reportPrivateUsage]
+                    side_effect=AssertionError('full booking history')):
+                self.assertEqual(book.priced_trial_snapshot(selection, now).gate_reservations,
+                                 [row for row in full if selection.includes(row)])
+
+        with closing(sqlite3.connect(book.directory / ledger.GATE_BOOKING_HISTORY_NAME)) as db, db:
+            db.execute("DELETE FROM bookings WHERE attempt = 'trial'").close()
+        for selection in (ledger.CpuTrialScope('cpu-scope'), ledger.TrialAttempts(frozenset(('trial',)))):
+            with self.subTest(selection=selection), self.assertRaisesRegex(ledger.LedgerUnavailable, 'missing ended'):
+                _ = book.priced_trial_snapshot(selection, now)
+
+    def test_builds_booking_overrides_a_journal_finish_across_midnight(self) -> None:
+        midnight = instant('2026-03-09T00:00:00Z')
+        now = midnight + 2 * 86400
+        self.inventory(midnight - 3600)
+        self.observe(midnight - 3600, 'terminated')
+        row = ledger.GateReservation('crossing', midnight - 120, midnight + 600, Decimal('.47'), Decimal(0),
+            ledger.GateTerminated(midnight - 30, 'i-crossing'), 'm7a.4xlarge', region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(row)
+        book = ledger.CostLedger(self.root / 'staging')
+        self.book.stage_gate_start(book.directory, self.settings, now)
+        store.append_line(book.launch_history_path, {'attempt': row.attempt, 'time': row.at,
+            'result': 'launched', 'instance_type': row.instance_type})
+        store.append_line(book.launch_history_path, {'attempt': row.attempt, 'time': midnight + 300, 'result': 'finished'})
+        bill = ledger.ChargeRead('2026-03-09', now, midnight, midnight + 86400, Decimal(1), Decimal(0), Decimal(0),
+            (ledger.UsageTypeCost('USE2-SpotUsage:m7a.4xlarge', Decimal(1), Decimal(1), 'Hrs'),))
+        write_settled_bill(book.directory, bill, self.settings)
+        record = book.read_open_gate_evidence().gate_start_record
+        assert record is not None
+        with (mock.patch.object(aws_costs, 'ssh_target_state_directory', return_value=book.directory),
+              mock.patch.object(aws_costs, 'job_names', return_value={}),
+              mock.patch.object(config, 'account_settings_path', return_value=self.settings)):
+            # First keep the journal run before the booking appears in the published record.
+            _ = book.path.write_text(json.dumps(replace(record, last_booking_number=0).encode()))
+            _ = aws_costs.read_saved_costs(now)
+            _ = book.path.write_text(json.dumps(record.encode()))
+            for delta in (-30, 120, -30):
+                end = midnight + delta
+                with closing(sqlite3.connect(book.directory / ledger.GATE_BOOKING_HISTORY_NAME)) as db, db:
+                    db.execute("UPDATE bookings SET usage_end = ?, seconds = ?, "
+                               + "reservation = json_set(reservation, '$.state.at', ?)", (end, end - row.at, end)).close()
+                with mock.patch.object(ledger.CostLedger, '_render_kept_report',
+                                       return_value=ledger.ReportDaysNeedFullRead()):
+                    full = aws_costs.read_saved_costs(now)
+                day = next(day for day in full['days'] if day['day'] == bill.day)
+                self.assertEqual(len(day['runs_list']), int(delta > 0))
+                self.assertEqual(aws_costs.read_saved_costs(now), full)
+                self.assertEqual(aws_costs.read_saved_costs(now), full)
+
+    def test_report_retries_a_bill_replacement_once(self) -> None:
+        now = self.start + 2 * 86400
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        book = ledger.CostLedger(self.root / 'staging')
+        self.book.stage_gate_start(book.directory, self.settings, now)
+        settings = config.read_settings(self.settings)
+        bill = ledger.ChargeRead('2026-01-15', now, self.start, self.start + 86400, Decimal(1), Decimal(0), Decimal(0), ())
+        write_settled_bill(book.directory, bill, self.settings)
+        original = book.spend_days(settings, now)
+        check = ledger._spending_versions_match  # pyright: ignore[reportPrivateUsage]
+        calls = 0
+
+        def replace_bill(versions: Iterable[tuple[Path, ledger._SpendingFileVersion | ledger._SpendingFileMissing]]) -> bool:  # pyright: ignore[reportPrivateUsage]
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                write_settled_bill(book.directory, replace(bill, actual_usd=Decimal(12)), self.settings)
+            return check(versions)
+
+        with mock.patch.object(ledger, '_spending_versions_match', side_effect=replace_bill):
+            corrected = book.spend_days(settings, now)
+        self.assertNotEqual(original, corrected)
+        self.assertEqual(corrected, book.spend_days(settings, now))
+        with mock.patch.object(book, 'report_day_inputs', side_effect=ledger.SpendingInputsChanged('changed')) as read:
+            with self.assertRaises(ledger.SpendingInputsChanged):
+                _ = book.spend_days(settings, now)
+            self.assertEqual(read.call_count, 2)
+
+    def test_full_reports_retry_when_a_bill_changes_before_pricing_with_an_open_booking(self) -> None:
+        now = self.start + 2 * 86400
+        self.inventory(self.start)
+        self.observe(self.start, 'terminated')
+        # The open booking prevents both reports from keeping the only bill day.
+        with self.book.transaction() as state:
+            state.gate_reservations.append(ledger.GateReservation(
+                'open', self.start + 1800, now + 600, Decimal('.47'), Decimal(0),
+                ledger.GateLaunchPending(), 'm7a.4xlarge', region='us-east-2'))
+        book = ledger.CostLedger(self.root / 'staging')
+        self.book.stage_gate_start(book.directory, self.settings, now)
+        settings = config.read_settings(self.settings)
+        bill = ledger.ChargeRead('2026-01-15', now, self.start, self.start + 86400, Decimal(1), Decimal(0), Decimal(0), ())
+        path = book.directory / 'charges' / f'{bill.day}.json'
+        read = ledger.CostLedger.report_day_inputs
+        reads = 0
+
+        def replace_after_read(source: ledger.CostLedger, policy: config.SpendingSettings,
+                               at: int) -> ledger.ReportDayInputs:
+            nonlocal reads
+            inputs = read(source, policy, at)
+            self.assertNotIn(bill.day, inputs.estimate_days)
+            reads += 1
+            if reads == 1:
+                corrected = replace(bill, actual_usd=Decimal(12))
+                replacement = path.with_suffix('.new')
+                _ = replacement.write_text(json.dumps(ledger.charge_record(corrected)))
+                _ = replacement.replace(path)
+            return inputs
+
+        with (mock.patch.object(aws_costs, 'ssh_target_state_directory', return_value=book.directory),
+              mock.patch.object(aws_costs, 'job_names', return_value={}),
+              mock.patch.object(config, 'account_settings_path', return_value=self.settings)):
+            for report in ('builds', 'spend'):
+                with self.subTest(report=report):
+                    reads = 0
+                    write_settled_bill(book.directory, bill, self.settings)
+
+                    def run() -> aws_costs.AwsCosts | tuple[ledger.DailySpend, ...]:
+                        return aws_costs.read_saved_costs(now) if report == 'builds' else book.spend_days(settings, now)
+
+                    original = run()
+                    with mock.patch.object(ledger.CostLedger, 'report_day_inputs', new=replace_after_read):
+                        result = run()
+                    self.assertEqual(reads, 2)
+                    self.assertNotEqual(result, original)
+                    self.assertEqual(result, run())
+
     def test_compact_cap_keeps_the_valid_floor_after_a_late_bill(self) -> None:
         day_end = self.start + 86400
         now = day_end + 120
