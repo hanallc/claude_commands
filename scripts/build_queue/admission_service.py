@@ -2720,10 +2720,6 @@ class NoMacBusyRefusal:
     pass
 
 
-# A run that cleans up kept leftovers reports busy once by design, so a copy gets one retry after busy.
-COPY_BUSY_REFUSAL_LIMIT = 2
-
-
 def _mac_busy_refusal(destination: placement.PlacementDestination,
                       report: placement.TerminalAttemptReport | placement.NoTerminalReport
                       ) -> MacBusyRefusal | NoMacBusyRefusal:
@@ -9364,7 +9360,8 @@ done
                         if copy_holder is not None:
                             candidate_waits[destination] = PlacementAssignmentWait(copy_holder)
                             continue
-                        if self._copy_busy_refusals(request.episode, destination) >= COPY_BUSY_REFUSAL_LIMIT:
+                        # A run that cleans up kept leftovers reports busy once by design, so a copy retries once.
+                        if self._copy_busy_refusals(request.episode, destination) > 1:
                             candidate_waits[destination] = PlacementPassWait("the copy was refused busy twice")
                             continue
                         if any(isinstance(step.purpose, placement.NormalStep) and any(
