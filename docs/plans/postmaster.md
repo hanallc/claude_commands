@@ -463,3 +463,17 @@ builds 18:05 +07 Dec 17: 20 detached records said "no result receipt" although t
 
 1. Cause: send.py read the Codex transcript too early after the prompt returned (send.py:8830, detached_runs.py:4613).
 2. Fix (tip postmaster-rcpt-r1 223eb57955): watch the transcript after the prompt returns and read the submission boundary again when Codex appends the result. A missing result is retried on the same idle worker after the configured delay.
+
+## Phase nofail — no send ends failed (List 2978)  · status: tip postmaster-nofail-r8 3e8d275ad7 in the merge line
+nate Dec 17: no send ends failed; a duplicate is acceptable; no sender resends by hand.
+
+1. Kept results: relay tries exhausted, unconfirmed repeats, an incomplete roster and an unconfirmed postmaster delivery end "kept"; the recipient queue keeps the message for the next delivery.
+2. Queue storage is not recorded as delivery, so the next delivery sends the kept copy.
+3. The SendMessage summary is cut at Claude Code's limit (SEND_MESSAGE_SUMMARY_LIMIT, an external literal).
+4. Full tests (1163 modules) and full types pass on r8.
+
+## Phase resultmsg — worker results as ordinary messages (List 3034)  · status: brain closure repair in progress
+A parked worker is restored at run end and gets the result as one ordinary message. The special result path, the legacy wait classifier and the old turn-error notice chain are removed; the ordinary turn-end report carries a result-turn error to the director.
+
+## Phase l3057 — one waiting copy per message key (List 3057)  · status: in progress
+A keyed send gives "pending: one copy waits" when the same key has an undelivered copy for the same recipient.
