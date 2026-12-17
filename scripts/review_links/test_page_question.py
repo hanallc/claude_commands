@@ -166,6 +166,22 @@ class PageQuestionTests(unittest.TestCase):
         self.assertEqual(self.status.slots(delivery.page, delivery.row).intents(), ())
         self.assertEqual(self.attempt(retry).state, delivery_state.QuestionSendState.SENT)
 
+    def test_deferred_claim_does_not_use_a_replacement_attempt(self) -> None:
+        first = self.ask()
+        path = self.status.path(first.page, first.row)
+        change_page.recover_page_question(self.status, path, self.attempt(first))
+        self.assertTrue(self.status.has_deferred_questions())
+        with (patch.object(change_page, "send_question", return_value=question_outcome("refused")),
+              patch.object(change_page, "alert_delivery_failures")):
+            change_page.deliver(first, self.status)
+        second = self.ask()
+        self.assertNotEqual(first.attempt, second.attempt)
+        with patch.object(change_page, "recover_page_question") as recover:
+            change_page.recover_deferred_questions(self.status)
+        recover.assert_not_called()
+        change_page.deliver(second, self.status)
+        self.assertEqual(len(self.sent), 1)
+
     def test_a_live_claim_prevents_a_second_sender(self) -> None:
         started, release = threading.Event(), threading.Event()
         transport = FakeQuestionTransport()

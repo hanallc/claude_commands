@@ -858,6 +858,10 @@ class StaleQuestionAttempt(ValueError):
     """The attempt no longer has the record that authorized the next write."""
 
 
+class DispatchRollbackFailed(OSError):
+    """The pending record may still be visible although transport never started."""
+
+
 class ClosedQuestionSource(ValueError):
     """The question is closed, answered, or absent."""
 
@@ -899,7 +903,7 @@ def claim_question(status: DeliveryStatus, delivery: VerifiedQuestionAttempt,
         if lock is None:
             acquired = _take_question_attempt_lock(lock_path)
             if acquired is LockResult.BUSY:
-                status.defer_question(path)
+                status.defer_question(path, attempt=record.attempt_id)
                 return question_envelope(page, record)
             lock = acquired
         _local_question_jobs[lock_path.resolve()] = lock
@@ -1091,8 +1095,8 @@ def _authorize_question_send(status: DeliveryStatus, path: Path, record: Questio
 
 
 def _defer_question_error(status: DeliveryStatus, path: Path, row: str, error: Exception, *,
-                          delivery: MessageDelivery | None = None) -> None:
-    status.retry_error(path, error, row=row, delivery=delivery)
+                          delivery: MessageDelivery | None = None, attempt: str = "") -> None:
+    status.retry_error(path, error, row=row, delivery=delivery, attempt=attempt)
 
 
 def _finish_unstarted_question(status: DeliveryStatus, path: Path, error: Exception,
@@ -1111,10 +1115,10 @@ def _finish_unstarted_question(status: DeliveryStatus, path: Path, error: Except
     except (FileNotFoundError, StaleQuestionAttempt):
         return
     except (OSError, ValueError) as failure:
-        _defer_question_error(status, path, record.source.row, failure)
+        _defer_question_error(status, path, record.source.row, failure, attempt=record.attempt_id)
         return
     if unconfirmed:
-        _defer_question_error(status, path, record.source.row, error)
+        _defer_question_error(status, path, record.source.row, error, attempt=record.attempt_id)
     elif not closed:
         print(f"review-links question {record.source.row}: " + " ".join(str(error).splitlines()), file=sys.stderr)
 
@@ -1190,7 +1194,7 @@ def deliver_page_question(delivery: PageQuestionSend, status: DeliveryStatus) ->
                     with status.locked():
                         _finish_unstarted_question(status, path, run.error, job.record, sending)
                 except (OSError, ValueError) as error:
-                    _defer_question_error(status, path, delivery.row, error)
+                    _defer_question_error(status, path, delivery.row, error, attempt=delivery.attempt)
             return DeliveryUnconfirmed()
         retry_error = run.error
         ended = result.state is QuestionSendState.FAILED and relay_failed(result.error)
@@ -1216,15 +1220,15 @@ def deliver_page_question(delivery: PageQuestionSend, status: DeliveryStatus) ->
         except StaleQuestionAttempt:
             return DeliveryUnconfirmed()
         except (OSError, ValueError) as error:
-            _defer_question_error(status, path, delivery.row, error)
+            _defer_question_error(status, path, delivery.row, error, attempt=delivery.attempt)
             if failed:
                 return DeliveryUnconfirmed()
             raise
         if result.state is QuestionSendState.UNKNOWN and result.earlier_unconfirmed:
             if retry_error is not None:
-                _defer_question_error(status, path, delivery.row, retry_error)
+                _defer_question_error(status, path, delivery.row, retry_error, attempt=delivery.attempt)
                 return DeliveryUnconfirmed()
-            status.defer_question(path)
+            status.defer_question(path, attempt=result.attempt_id)
         if studio_retry:
             failure = DeliveryFailure(recipient, result.error or "The sender has not confirmed delivery.")
             _ = status.alert_studio_failure(delivery, [failure], run.attempts, item_owner=verified.saved.alert_owner)
@@ -1299,17 +1303,17 @@ def recover_page_question(status: DeliveryStatus, path: Path, record: QuestionAt
         try:
             lock = _take_question_recovery_locks(locks, path, record)
         except OSError as error:
-            _defer_question_error(status, path, source.row, error)
+            _defer_question_error(status, path, source.row, error, attempt=record.attempt_id)
             return
         if lock is LockResult.BUSY:
-            status.defer_question(path)
+            status.defer_question(path, attempt=record.attempt_id)
             return
         try:
             with status.locked():
                 record = _repair_question_job_id(path, record)
             delivery = _claim_recovered_page_question(status, record, source_path, lock)
         except OSError as error:
-            _defer_question_error(status, path, source.row, error)
+            _defer_question_error(status, path, source.row, error, attempt=record.attempt_id)
             return
         except StaleQuestionAttempt:
             return
@@ -1413,9 +1417,11 @@ class DeliveryStatus:
         self._attempt_lock: threading.RLock = threading.RLock()
         self.question_jobs: WeakSet[IO[str]] = WeakSet()
         self.startup_recovery_pending: threading.Event = threading.Event()
-        self.deferred_questions: dict[Path, MessageDelivery | None] = {}
+        self.deferred_questions: dict[Path, dict[str, MessageDelivery | None]] = {}
         self.deferred_reads: set[Path] = set()
-        self.remaining_attempts: dict[Path, int] = {}
+        # Before decoding a record, only its current read operation has an identity.
+        self.read_ids: dict[Path, str] = {}
+        self.remaining_attempts: dict[tuple[Path, str], int] = {}
         self.deferred_alerts: set[Path] = set()
         self.sending_alerts: set[Path] = set()
         self.deferred_delivery_lock: threading.Lock = threading.Lock()
@@ -1427,23 +1433,31 @@ class DeliveryStatus:
     def can_read(self, path: Path) -> bool:
         """Skip the other readers after a read fails in this pass."""
         with self.deferred_delivery_lock:
-            return path not in self.deferred_reads and self.remaining_attempts.get(path) != 0
+            key = (path, self.read_ids.get(path, ""))
+            return path not in self.deferred_reads and self.remaining_attempts.get(key) != 0
 
     def retry_error(self, path: Path, error: Exception, *, row: str = "",
-                    delivery: MessageDelivery | None = None) -> None:
+                    delivery: MessageDelivery | None = None, attempt: str = "") -> None:
         """Count a failed operation once, even if the caller also handles its error."""
         if not row and not isinstance(error, (OSError, change_review.VerdictDurabilityUnconfirmed)):
             print(f"review-links recovery {path.name}: {error}", file=sys.stderr)
             return
         limit = conf.read("review_links").whole("delivery_tries")
         with self.deferred_delivery_lock:
-            if path in self.deferred_reads or path in self.deferred_questions or self.remaining_attempts.get(path) == 0:
+            if delivery is not None:
+                attempt = delivery.attempt
+            if not attempt:
+                attempt = self.read_ids.setdefault(path, secrets.token_hex())
+            key = (path, attempt)
+            if self.remaining_attempts.get(key) == 0 or attempt in self.deferred_questions.get(path, {}):
                 return
-            remaining = self.remaining_attempts.get(path, limit) - 1
-            self.remaining_attempts[path] = max(0, remaining)
+            if not row and path in self.deferred_reads:
+                return
+            remaining = self.remaining_attempts.get(key, limit) - 1
+            self.remaining_attempts[key] = max(0, remaining)
             if remaining > 0:
                 if row:
-                    self.deferred_questions[path] = delivery
+                    self.deferred_questions.setdefault(path, {})[attempt] = delivery
                 else:
                     self.deferred_reads.add(path)
                 return
@@ -1451,11 +1465,15 @@ class DeliveryStatus:
         print(f"review-links {label}: failed after {limit} attempts: "
               + " ".join(str(error).splitlines()), file=sys.stderr)
 
-    def defer_question(self, path: Path, delivery: MessageDelivery | None = None) -> None:
+    def defer_question(self, path: Path, delivery: MessageDelivery | None = None, *, attempt: str = "") -> None:
         with self.deferred_delivery_lock:
-            self.deferred_questions[path] = delivery
+            identity = delivery.attempt if delivery is not None else attempt
+            if not identity:
+                self.deferred_reads.add(path)
+            elif self.remaining_attempts.get((path, identity)) != 0:
+                self.deferred_questions.setdefault(path, {})[identity] = delivery
 
-    def take_deferred_questions(self) -> dict[Path, MessageDelivery | None]:
+    def take_deferred_questions(self) -> dict[Path, dict[str, MessageDelivery | None]]:
         with self.deferred_delivery_lock:
             deliveries = self.deferred_questions
             self.deferred_questions = {}
@@ -1698,7 +1716,10 @@ class DeliveryStatus:
             self.write_closeout(path, started)
         except atomic_file.AtomicDurabilityUnconfirmed:
             # Restore the previous state. The sender has not run.
-            self.write_closeout(path, previous)
+            try:
+                self.write_closeout(path, previous)
+            except OSError as error:
+                raise DispatchRollbackFailed(f"Cannot restore the dispatch before sending: {error}") from error
             raise
 
     def record_result_locked(self, delivery: MessageDelivery, result: FailedDelivery | NoFailedDelivery,
@@ -3878,6 +3899,22 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
                 if intent in slots.intents() and review_open_question(page, slots, intent) == question:
                     status.finish_intent_locked(delivery, slots, intent)
             return DeliveryUnconfirmed()
+        if isinstance(error, DispatchRollbackFailed):
+            # The visible pending marker is not proof of a transport call.
+            reason = " ".join(str(error).splitlines())
+            result = FailedDelivery(delivery.attempt, page.review_list, row, reason)
+            try:
+                with status.locked():
+                    slots = status.slots(page, row)
+                    if intent in slots.intents() and review_open_question(page, slots, intent) == question:
+                        try:
+                            status.record_result_locked(delivery, result, question_id=question.question_id)
+                        finally:
+                            status.finish_intent_locked(delivery, slots, intent)
+            except (OSError, ValueError) as failure:
+                reason += " " + " ".join(str(failure).splitlines())
+            print(f"review-links question {row}: {reason}", file=sys.stderr)
+            return result
         if isinstance(error, reply_tokens.UnavailableReplyToken):
             _defer_question_error(status, status.path(page, row), row, error, delivery=delivery)
             return DeliveryUnconfirmed()
@@ -4282,7 +4319,8 @@ def recover_pending(status: DeliveryStatus, *, retry_paths: frozenset[Path] | No
     retry_listings = frozenset(path for path in retry_paths or () if path.suffix == ".md")
     if retry_paths is None and not targeted:
         with status.deferred_delivery_lock:
-            status.remaining_attempts = {path: count for path, count in status.remaining_attempts.items() if count}
+            for path in set(status.read_ids) - status.deferred_reads:
+                _ = status.remaining_attempts.pop((path, status.read_ids.pop(path)), None)
         for path in status.root.glob(CLOSEOUT_PREFIX + "*.json"):
             if stopping():
                 return
@@ -4421,23 +4459,32 @@ def recover_deferred_questions(status: DeliveryStatus, *, stopping: Callable[[],
     deliveries = status.take_deferred_questions()
     if reads:
         recover_pending(status, retry_paths=frozenset(reads), stopping=stopping)
-    for path, delivery in deliveries.items():
-        if stopping():
-            return
-        try:
-            if delivery is None:
-                record = _decode_question_for_recovery(delivery_state.read_fields(path))
-                recover_page_question(status, path, record)
-            else:
-                deliver(delivery, status)
-        except FileNotFoundError:
-            continue
-        except (OSError, ValueError) as error:
-            _defer_question_error(status, path, path.name, error, delivery=delivery)
-    with status.deferred_delivery_lock:
-        for path in (reads | deliveries.keys()) - status.deferred_reads - status.deferred_questions.keys():
-            if status.remaining_attempts.get(path):
-                _ = status.remaining_attempts.pop(path)
+        with status.deferred_delivery_lock:
+            for path in reads - status.deferred_reads:
+                identity = status.read_ids.get(path)
+                if identity and status.remaining_attempts.get((path, identity)):
+                    _ = status.remaining_attempts.pop((path, identity))
+                    del status.read_ids[path]
+    for path, attempts in deliveries.items():
+        for attempt, delivery in attempts.items():
+            if stopping():
+                return
+            try:
+                if delivery is None:
+                    record = _decode_question_for_recovery(delivery_state.read_fields(path))
+                    if record.attempt_id == attempt:
+                        recover_page_question(status, path, record)
+                else:
+                    deliver(delivery, status)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError) as error:
+                _defer_question_error(status, path, path.name, error, delivery=delivery, attempt=attempt)
+            finally:
+                with status.deferred_delivery_lock:
+                    key = (path, attempt)
+                    if attempt not in status.deferred_questions.get(path, {}) and status.remaining_attempts.get(key):
+                        _ = status.remaining_attempts.pop(key)
 
 
 def recover_review_messages(status: DeliveryStatus, *, paths: frozenset[Path] | None = None,
@@ -4453,7 +4500,10 @@ def recover_review_messages(status: DeliveryStatus, *, paths: frozenset[Path] | 
             fields = delivery_state.read_fields(path)
             if "question_attempt" in fields:
                 record = _decode_question_for_recovery(fields)
-                recover_page_question(status, path, record)
+                try:
+                    recover_page_question(status, path, record)
+                except (OSError, ValueError) as error:
+                    _defer_question_error(status, path, record.source.row, error, attempt=record.attempt_id)
                 continue
             with status.locked():
                 if any(owner.row_file == path for owner in status.request_attempts.values()):

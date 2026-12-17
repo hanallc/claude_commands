@@ -260,7 +260,7 @@ def claim_saved_question(
                 return change_page.ready_and_claim_question(status, path, previous, saved)
             return change_page.question_envelope(page, previous)
         if path.exists():
-            status.defer_question(path)
+            status.defer_question(path, attempt=intent.key)
             return change_page.NoMessageDelivery()
         attempt = delivery_state.QuestionAttempt(
             saved.source, saved.recipient, saved.message, 1, delivery_state.QuestionSendState.PREPARED, intent.key)

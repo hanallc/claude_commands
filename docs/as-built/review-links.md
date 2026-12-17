@@ -2820,10 +2820,13 @@ It records a failure for an unsent question or schedules recovery for an earlier
 Review marks each recipient pending before the send.
 A refusal cannot cancel an earlier pending send. A final relay result clears it.
 Review keeps confirmed recipients when the alert fails. Recovery skips those recipients.
-If the pending write fails during directory sync, Review restores the previous record before it retries.
+If directory sync fails before the send, Review tries to restore the previous record.
+If the restore fails, Review stops the attempt before transport and reports one final failure.
 Startup retries a failed read of a delivery record, a question source, or a Review listing.
 A verdict cleanup error delays only that row. Other questions in the listing can proceed.
-Startup and deferred recovery count failed reads and writes for each path against `delivery_tries` in `review_links.conf`.
+Each question attempt has its own retry limit from `delivery_tries` in `review_links.conf`.
+Before the server can read an attempt ID, it counts failures for that read operation.
+A queued retry cannot send a replacement attempt on the same row.
 The first failure counts. At the limit, the server stops those retries and writes one failure line to stderr.
 A busy sender lock or a pending transport result does not count as a read or write failure.
 New List attempts save the keeper and the resolved item path.

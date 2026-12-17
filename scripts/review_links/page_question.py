@@ -52,7 +52,7 @@ def ask(store: QuestionStore, target: change_page.QuestionDeliveryTarget,
             if view.state is QuestionSendState.UNKNOWN and new_question:
                 raise question_record.AnswerRefused(view.reason)
             if isinstance(previous, QuestionAttempt):
-                status.defer_question(path)
+                status.defer_question(path, attempt=previous.attempt_id)
             return change_page.question_envelope(page, record)
         if isinstance(view, change_page.QuestionDeliveryAccepted):
             return change_page.question_envelope(page, record)

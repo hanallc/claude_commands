@@ -5357,6 +5357,73 @@ class ChangePageTests(unittest.TestCase):
         alert.assert_called_once()
         self.assertEqual(transport.call_count, 3 * count)
 
+    def test_failed_pending_rollback_ends_before_transport(self) -> None:
+        self.write_delivery_config(tries=2)
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.submit(self.page, urlencode(self.answer(outcome="question", feedback="Which groups?")), status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        write = status.write_closeout
+        faults: list[str] = []
+
+        def fail_rollback(path: Path, fields: change_page.StoredDeliveryCloseout) -> None:
+            if faults == ["sync"]:
+                faults.append("rollback")
+                raise PermissionError("Cannot restore pending.")
+            write(path, fields)
+            dispatch = fields.get("question_dispatch")
+            if not faults and dispatch and dispatch.get("pending"):
+                faults.append("sync")
+                raise atomic_file.AtomicDurabilityUnconfirmed("Cannot sync pending.")
+
+        with (patch.object(status, "write_closeout", side_effect=fail_rollback),
+              patch.object(change_page, "send_to_staff", side_effect=RuntimeError("No route.")) as send,
+              redirect_stderr(StringIO()) as errors):
+            change_page.deliver(delivery, status)
+            for _ in range(3):
+                change_page.recover_deferred_questions(status)
+            change_page.recover_pending(change_page.DeliveryStatus(self.root))
+        self.assertEqual(faults, ["sync", "rollback"])
+        self.assertFalse(status.has_deferred_questions())
+        send.assert_not_called()
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertIn("Cannot restore pending.", errors.getvalue())
+        question = status.slots(delivery.page, delivery.row).question
+        self.assertTrue(change_page.review_question_failed(status, delivery.page, delivery.row, question))
+
+    def test_new_question_has_its_own_retry_limit_on_the_same_row(self) -> None:
+        self.write_delivery_config(tries=2)
+        status = change_page.DeliveryStatus(self.root)
+        recipients = (self.showrunner_id,)
+        write = status.write_closeout
+        failures: list[str] = []
+
+        def fail_pending(path: Path, fields: change_page.StoredDeliveryCloseout) -> None:
+            dispatch = fields.get("question_dispatch")
+            if dispatch and dispatch.get("pending"):
+                failures.append(dispatch["attempt"])
+                raise PermissionError("Cannot save pending.")
+            write(path, fields)
+
+        with (patch.object(status, "write_closeout", side_effect=fail_pending),
+              redirect_stderr(StringIO()) as errors):
+            first = status.ask(self.page, "C1", "Which groups?", recipients=recipients)
+            assert isinstance(first, change_page.QuestionDelivery)
+            change_page.deliver(change_page.MessageDelivery(self.page, "C1", recipients, first.text, first.attempt), status)
+            change_page.recover_deferred_questions(status)
+            self.assertFalse(status.has_deferred_questions())
+            self.assertTrue(status.answer_question(self.page, "C1", first.question_id, "Both groups."))
+            second = status.ask(self.page, "C1", "Which time?", recipients=recipients)
+            assert isinstance(second, change_page.QuestionDelivery)
+            change_page.deliver(change_page.MessageDelivery(self.page, "C1", recipients, second.text, second.attempt), status)
+        self.assertEqual(failures, [first.attempt, first.attempt, second.attempt])
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertTrue(status.has_deferred_questions())
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send:
+            change_page.recover_deferred_questions(status)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[2], second.text)
+        self.assertFalse(status.has_deferred_questions())
+
     def test_sync_before_transport_cannot_create_a_pending_send(self) -> None:
         status = change_page.DeliveryStatus(self.root)
         delivery = change_page.submit(self.page, urlencode(self.answer(outcome="question", feedback="Which groups?")), status)
