@@ -1683,6 +1683,37 @@ class MemoryFeedTests(MemoryFeedFixture):
             with self.subTest(display="caller"):
                 self.assertIn(f"reason: {expected}", output.getvalue().split("; "))
 
+    def test_all_targets_excluded_names_each_target_in_the_row_and_tooltip(self) -> None:
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, local_candidate, mac_linux_candidate, placement_request,
+        )
+
+        with PlacementFixture() as fixture:
+            _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.natedev.fixture=0\nlanes.mac.hana=0\n")
+            step = placement_request(fixture)
+            guest = replace(mac_linux_candidate(), eligibility=placement.FixedExclusion("command"))
+            candidates = (*step.constraints.candidates, guest, local_candidate(fixture))
+            request = replace(step, constraints=replace(step.constraints, candidates=candidates),
+                identity=replace(step.identity, verify=admission_records.VerifyCall("test", "verify test", 1, 1)))
+            reply, = fixture.connect(request).replies()
+            assert isinstance(reply, wire.PlacementWait), reply
+            view, = fixture.connect(wire.ViewRequest()).replies()
+            assert isinstance(view, wire.ViewReply), view
+            waiter, = view.reading.view.waiting
+            self.assertIsInstance(waiter.reason, placement.AllTargetsExcluded)
+            self.assertEqual(waiter.reason, placement.all_targets_excluded(reply.eligibility))
+            expected = ("all targets excluded · mac: repository lane is closed · "
+                        "mac-linux: the target does not support this command · natedev: the fixture lane on natedev is 0")
+            self.assertEqual(limits_view.wait_words(waiter.reason).one, "1 run waits · " + expected)
+            with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(view.reading)):
+                page = memory_feed.reading()
+            row, = page["waiters"]
+            self.assertEqual(row["reason"], expected)
+            self.assertEqual(row.get("candidate_reasons"), expected)
+            tips, table = self.render_assignment_table(cast(dict[str, object], json.loads(memory_feed.page_json(page))))
+            self.assertIn(expected, "\n".join(tips["waiters"][0]))
+            self.assertIn("all targets excluded", table)
+
     def test_verify_wait_with_a_closed_natedev_lane_lists_the_mac(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request, publish_candidate
         from scripts.mac_test import eligibility
@@ -1713,6 +1744,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             self.assertEqual(row["pid"], request.owner.pid)
             self.assertEqual(row.get("runs_on"), "mac")
             self.assertEqual(row.get("targets"), ["mac"])
+            self.assertEqual(row["reason"], "waiting for mac")
 
     def test_verify_wait_at_the_natedev_limit_keeps_its_mac_route(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request, publish_candidate
