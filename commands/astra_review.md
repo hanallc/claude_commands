@@ -35,6 +35,8 @@ To read a completed review, use `/astra_review --read <reply path> --run-directo
    An enrolled live showrunner uses `assign.sh --target consultation-pane --operation astra-review` for an unheld document.
    This route works without a recorded run. Callers outside the staff hierarchy also use it.
    Its consultation pane uses Codex `gpt-6-astra` at `xhigh` with read-only access and approval `never`.
+   The sandbox hides host processes. The `host_diagnostics` MCP tools show them: `list_processes`, `list_locks` and `read_process`.
+   These tools only read. They run outside the sandbox and need no approval.
    The launcher reads the review from the transcript, then closes the pane.
    - **Claude:** run it with `run_in_background: true`, tell the caller in one
      line that the astra review is running, then end the turn or do other work.
