@@ -2,6 +2,17 @@
 
 Review links let a session on natedev or on the Mac show files to the user in a browser. The session copies the named files into a snapshot folder and prints one short URL per file. The user clicks the URL in a terminal, often an ssh session from the Mac into natedev, and the file opens in a browser on the Mac. The URL holds the Tailscale IPv4 address of the machine that has the files, so no file goes from one machine to the other. Markdown files open as rendered pages.
 
+## Questions on work items
+
+Ask question on a linked Change, Picture, Investigation, Bug, Proposal or Efficiency card.
+The List item shows your question before the owner replies.
+The Change and Picture cards show the messages from the List item.
+A Picture retry uses the saved question ID for the same form, recipient and words, even after a reply.
+The Picture leaves the editable cards while delivery or a reply is pending.
+A delivery failure restores the card with the failure notice. A reply changes the notification key.
+Cards without a List item keep their own question route.
+Phase 4 moves the earlier records. Until then, old reply commands still use those records.
+
 ## How it works
 
 | File | Role |
@@ -1594,13 +1605,15 @@ A List retry can still return the result of an earlier save.
 Waiting cards for questions, investigations, proposals and efficiencies retain their Open actions.
 Unowned questions retain only Later.
 Waiting cards for these types keep their state and counts until the user acts.
-An action on those cards supersedes the open request.
-The record and the owner's production log retain the superseded wait.
+A replacement question on a linked investigation, bug, proposal or efficiency cancels the previous request on that card.
+The List keeps the earlier words. Review shows the current question as the waiting reason.
+Recovery skips a cancelled request. The owner cannot answer it.
+On unlinked cards, the record and the owner's production log retain the superseded wait.
 Questions archive the old followup before the new action saves.
 The Review and change pages use one server check to refuse another change action during an open hand-off.
 The refusal preserves the request and its delivery state.
 The selected Changes route shows the reason from the shared check when the change is Done or with the showrunner.
-Investigations close or replace their open request.
+Unlinked investigations close or replace their open request.
 Proposals replace their review mark; efficiencies also clear a deferred ledger state.
 The primary button comes first.
 The shared sender handles all five types, including retries, owner alerts and startup recovery.
@@ -1616,10 +1629,11 @@ The card uses the delivery record when no log entry matches.
 An older change with only the showrunner's reply in its log shows both the feedback and the reply.
 If a delivery slot write fails, a retry of the same Send keeps its ID and uses the existing log entry.
 Ask question sends the words to the owner.
-A question from Open moves the item to Waiting.
+A question from Open moves the item to Waiting. Linked cards use the List conversation for this state.
 An answer without a filed List item returns the Review item to Open.
 An answer with a filed List item returns to that item.
-Owners use `change_page.py answer-question --item <Review key> --question <id> --text "<answer>"` for all five types.
+For linked cards, owners use `the_list.py answer L<number> --keeper <keeper> --question <id> --text "<answer>"`.
+For earlier requests and unlinked cards, owners use `change_page.py answer-question --item <Review key> --question <id> --text "<answer>"`.
 The Console text check runs before the answer is saved.
 
 For native replies, the model reads the draft outside the delivery lock.
@@ -1720,7 +1734,8 @@ An approved record keeps its item open, and a later close keeps the approval.
 The `candidates.py outcome` command also closes the efficiency item when it records a final outcome such as `accepted`.
 A proposal closed in another way, such as `/close_issue`, keeps its item open until the next move run.
 The ledger line or the proposal issue stays the record and its outcome.
-The mark is `waiting` after Ask question and `done` after Approve or Send feedback.
+An unlinked card has the mark `waiting` after Ask question. A linked card reads the wait from the List.
+Approve or Send feedback sets the mark to `done`.
 
 ### Accounts page
 

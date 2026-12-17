@@ -4324,7 +4324,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     saved = server.review_cache.save(body, server.delivery_status, request=attempt,
                                                     reserve_response_delivery=reserve_response_delivery)
                 else:
-                    saved = server.review_cache.save(body, server.delivery_status, request=attempt or hashlib.sha256(body.encode()).hexdigest())
+                    request = attempt
+                    if not request and not (fields["outcome"][0] == "question" and key.startswith(
+                            ("proposal/", "investigation/", "efficiency/"))):
+                        request = hashlib.sha256(body.encode()).hexdigest()
+                    saved = server.review_cache.save(body, server.delivery_status, request=request)
         except review_items.ReviewRecordChanged as error:
             self.review_refusal(409, str(error), error, fields, attempt, hold_id)
             return

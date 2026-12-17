@@ -70,6 +70,12 @@ The item shows when it entered its current state.
 
 Studio reuses each producer's availability check for `list.producer_availability_seconds`.
 A session change requires a new check.
+A question on a linked work card uses the same conversation as a question on the List item.
+The List saves the words and the recipient before delivery.
+The recipient uses `the_list.py answer` with the item, keeper and question ID.
+The conversation gives the recipient the turn until the reply arrives.
+An open question on another card can keep the turn with its recipient.
+
 Ask checks live availability before it saves a new question.
 It uses the producer when available and the List keeper otherwise.
 Ask a follow-up sends to the item owner. If the owner is unavailable, it sends to the List keeper.

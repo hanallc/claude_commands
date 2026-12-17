@@ -37,7 +37,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import review_hold, roster, send_result
 from scripts.notify import review
-from scripts.production import delivery_state, goal, staff, the_list, unrouted_alert
+from scripts.production import delivery_state, goal, list_exchange, staff, the_list, unrouted_alert
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import change_page, console, image_store, images, list_page, page_frame, serve
@@ -2285,6 +2285,7 @@ class ImageQuestionTests(ImagesFixture):
     def test_startup_resumes_an_image_question_after_the_sender_stops(self) -> None:
         record = self.register()
         delivery = images.ask_question(self.root, record["id"], "Which check passed?", self.status)
+        assert isinstance(delivery, change_page.MessageDelivery)
         path = self.status.path(delivery.page, delivery.row)
         with (patch.object(change_page, "send_question", side_effect=SystemExit),
               self.assertRaises(SystemExit)):
@@ -2305,6 +2306,7 @@ class ImageQuestionTests(ImagesFixture):
             with self.subTest(keep_files=keep_files):
                 identity = self.register()["id"]
                 delivery = images.ask_question(self.root, identity, "Which check passed?", self.status)
+                assert isinstance(delivery, change_page.MessageDelivery)
                 path = self.status.path(delivery.page, delivery.row)
                 assert isinstance(delivery, change_page.PageQuestionSend)
                 assert isinstance(delivery.job, change_page.QuestionJob)
@@ -2513,6 +2515,7 @@ class ImageQuestionTests(ImagesFixture):
     def test_recovery_refusals_keep_the_first_send_result_unknown(self) -> None:
         record = self.register()
         delivery = images.ask_question(self.root, record['id'], 'Which check passed?', self.status)
+        assert isinstance(delivery, change_page.MessageDelivery)
         publish = change_page.publish_question_attempt
 
         def fail_confirmation(path: Path, attempt: delivery_state.QuestionAttempt) -> None:
@@ -2597,6 +2600,7 @@ class ImageQuestionTests(ImagesFixture):
         record = self.register()
         other = self.register('An image without a question')
         delivery = images.ask_question(self.root, record['id'], 'Which check passed?', self.status)
+        assert isinstance(delivery, change_page.MessageDelivery)
         change_page.deliver(delivery, self.status)
         path = self.status.path(delivery.page, delivery.row)
 
@@ -2634,6 +2638,7 @@ class ImageQuestionTests(ImagesFixture):
     def test_a_failed_send_mark_records_failure_before_transport_runs(self) -> None:
         record = self.register()
         delivery = images.ask_question(self.root, record['id'], 'Which check passed?', self.status)
+        assert isinstance(delivery, change_page.MessageDelivery)
         with (patch.object(atomic_file, 'sync_folder', side_effect=OSError('Cannot sync the send mark.')),
               redirect_stderr(StringIO()) as output):
             change_page.deliver(delivery, self.status)
@@ -2851,6 +2856,34 @@ async (find, whenPageShows, check, controlRefresh) => {
         _ = self.run_question_browser(self.question_probe(probe))
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser questions')
+    def test_browser_retries_one_picture_ask_after_the_reply(self) -> None:
+        probe = r'''
+async (find, whenPageShows, check) => {
+ const form = () => find('Question fixture')?.querySelector('form');
+ const first = form();
+ const submit = () => form().requestSubmit(form().querySelector('button[value="question"]'));
+ first.elements.feedback.value = 'Which check failed?';
+ submit();
+ await whenPageShows('the reply', () => form()?.dataset.questionRound && form() !== first);
+ check(form().elements.feedback.value === 'Which check failed?', 'Keep the draft.');
+ submit();
+ await whenPageShows('the retry', () => !form());
+}'''
+        keeper, _, item = self.list_item()
+        picture = images.register(self.shot, 'Question fixture', self.owner_id(), 'Phase console-images', list_item=item.id)
+
+        def reply() -> None:
+            _ = the_list.save_message(keeper.id, item.id, sender=self.owner_id(), action=list_exchange.ConversationAction.REPLY,
+                                      words="The window check failed.", reply_to="Q1", request="reply/Q1")
+
+        with patch.object(self, "register", return_value=picture):
+            requests = self.run_question_browser(self.question_probe(probe), after_save=reply)
+        self.assertEqual(len(requests), 2)
+        self.assertNotEqual(requests[0]["feedback_round"], requests[1]["feedback_round"])
+        self.assertEqual(requests[0]["question_request"], requests[1]["question_request"])
+        self.assertEqual(len(list_records.load(keeper.id, item.id).questions), 1)
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser questions')
     def test_browser_removes_a_saved_question_after_an_incomplete_success_body(self) -> None:
         probe = r'''
 async (find, whenPageShows, check) => {
@@ -3058,7 +3091,7 @@ async (find, whenPageShows, check) => {
 
     def run_question_browser(self, probe: str, *, response_body: bytes = b'{"state":"done"}',
                              fail_first_refresh: bool = False, fail_result_write: bool = False,
-                             waiting_link: bool = False
+                             waiting_link: bool = False, after_save: Callable[[], None] | None = None
                              ) -> list[dict[str, list[str]]]:
         record = self.register('Question fixture')
         root = self.root
@@ -3138,13 +3171,17 @@ async (find, whenPageShows, check) => {
                     if not resend_done.wait(5):
                         self.send_error(504, 'The fixture resend did not finish.')
                         return
-                else:
+                elif self.path == images.PAGE_PATH:
                     requests.append(parse_qs(payload))
                     result = images.submit(root, payload, delivery_status)
                     if isinstance(result, change_page.MessageDelivery):
                         delivery = result
                         body = response_body
                         is_first_delivery = len(requests) == 1
+                        if is_first_delivery and after_save is not None:
+                            after_save()
+                            self.send_error(503, "Lost the save result.")
+                            return
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
                 self.end_headers()

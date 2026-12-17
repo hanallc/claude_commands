@@ -2554,6 +2554,9 @@ class ReviewHandoffKeys:
                 reports[report.evidence_key].append(row)
                 if report.submission_scope:
                     reports[report.submission_scope].append(row)
+            for linked_key in set(row.item.reviews) & wanted:
+                if row not in reports[linked_key]:
+                    reports[linked_key].append(row)
         matched: dict[str, ReviewHandoffRows] = {}
         for key, report_keys in self.reports.items():
             filed = tuple(exchanges.get(self.exchanges.get(key, ""), ()))
@@ -2603,6 +2606,16 @@ def apply_review_handoff(item: review_items.ReviewItem, key: str, rows: ReviewHa
         moved = investigation.NoListDestination.ABSENT
         if isinstance(handoff, review_items.FiledReviewExchange):
             handoff = replace(handoff, hides_card=False)
+    if item.type in (*review_items.INVESTIGATION_TYPES, review_items.ReviewType.PROPOSAL, review_items.ReviewType.EFFICIENCY):
+        destination = handoff.destination if isinstance(handoff, review_items.FiledReviewExchange) else moved
+        for row in (*rows.exchanges, *rows.reports):
+            if isinstance(destination, list_destination.ListDestination) and row.destination != destination:
+                continue
+            questions = list_exchange.work_questions(row.item.questions, row.item.conversation, item.key)
+            pending_question = next((q for q in reversed(questions) if q.answer is None), None)
+            if pending_question is not None:
+                item = replace(item, state=review_items.ReviewState.WAITING, waiting_why=pending_question.words)
+                break
     if handoff == item.exchange_handoff and moved == item.moved_report:
         return item
     return replace(item, exchange_handoff=handoff, moved_report=moved)
