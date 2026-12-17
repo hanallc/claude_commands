@@ -1897,7 +1897,8 @@ class Herdr(pane_reader.HerdrReader):
             prefix, suffix = shlex.quote(exit_marker[:10]), shlex.quote(exit_marker[10:])
             line = rf"if {line}; then :; fi; printf '\n%s%s\n' {prefix} {suffix}"
             ended = shlex.join(_pane_end_command(self.session, pane, terminal))
-            line += f"; ({ended} >/dev/null 2>&1 </dev/null &)"
+            # The helper must leave the worktree before retirement checks for processes there.
+            line += f"; (cd / && {ended} >/dev/null 2>&1 </dev/null &)"
         if isinstance(command, AgentLaunchCommand) and pane_reader.platform() == "linux":
             apply = shlex.join(_agent_scope_helper("apply-current"))
             line = f"{apply} || :; {line}"
