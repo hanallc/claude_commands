@@ -905,7 +905,7 @@ class NativePaneSessionTests(StaffTestCase):
                 patch.object(pane_reader, "native_process", return_value=observation) as native, \
                 patch.object(client, "result", return_value={"process_info": info}), \
                 patch.object(client, "pane_row", return_value=row), \
-                patch.object(herdr, "Herdr", return_value=client):
+                patch.object(pane_reader, "HerdrReader", return_value=client):
             self.assertEqual(client.native_pane_process("w1:p1", "codex", 1, pane_row=row), observation)
             self.assertEqual(client.pane_codex_pid("w1:p1"), 998075)
             self.assertEqual(pane_reader.codex_pane_process(998075, herdr.HerdrPlace("agents", "w1:p1")), observation)
@@ -6470,6 +6470,7 @@ class HerdrTests(unittest.TestCase):
             return run_program(argv, timeout=timeout, environment=environment)
 
         with (patch.object(herdr, "time", SimpleNamespace(monotonic=lambda: 0.0)),
+              patch.object(pane_reader, "time", herdr.time),
               patch.object(pane_reader, "run_program", read)):
             reader = STARTUP_PROCESS_READER(0.75)
             self.assertEqual(reader.arguments(11), ["/opt/bin/claude"])
@@ -6501,6 +6502,7 @@ class HerdrTests(unittest.TestCase):
             return self.run_fake(argv, timeout, environment=environment)
 
         with (patch.object(herdr, "time", SimpleNamespace(monotonic=lambda: clock.elapsed)),
+              patch.object(pane_reader, "time", herdr.time),
               patch.object(pane_reader, "run_program", read)):
             activity = STARTUP_PROCESSES(herdr.PaneShell(10), "claude", set(), timeout=0.25)
         self.assertEqual(activity, herdr.PaneProcessesUnreadable())
@@ -7924,7 +7926,7 @@ class HerdrTests(unittest.TestCase):
     def test_process_sessions_without_scope_reads_does_not_read_the_agent_slice(self) -> None:
         server = self.process(30, 1, ["herdr", "server"], {})
         shell = self.process(11, 30, ["zsh"], {})
-        with patch.object(herdr, "agents_slice", side_effect=AssertionError("no scope read")) as setting:
+        with patch.object(pane_reader, "agents_slice", side_effect=AssertionError("no scope read")) as setting:
             self.assertEqual(pane_reader.process_sessions([server, shell], {30: "writing"}),  # pyright: ignore[reportPrivateUsage]
                              {11: "writing"})
         setting.assert_not_called()
@@ -7939,7 +7941,7 @@ class HerdrTests(unittest.TestCase):
         for process in (shell, claude, survivor):
             _ = (process / "cgroup").write_text("0::/app.slice/app-agents.slice/run-p11.scope\n")
         _ = (unrelated / "cgroup").write_text("0::/app.slice/app-agents.slice/run-p20.scope\n")
-        with (patch.object(herdr, "agents_slice", return_value="app-agents.slice") as setting,
+        with (patch.object(pane_reader, "agents_slice", return_value="app-agents.slice") as setting,
               patch.object(pane_reader, "_pane_shell_pids", return_value=[11])):
             self.assertEqual(pane_reader.process_sessions([server, shell, claude, survivor, unrelated], {30: "writing"}),  # pyright: ignore[reportPrivateUsage]
                              {11: "writing", 12: "writing", 13: "writing"})

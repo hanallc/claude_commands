@@ -85,7 +85,7 @@ class DelegateTests(TestCase):
         _ = self.enterContext(mock.patch.object(pane_reader, "process_placement", return_value=PLACE))
         _ = self.enterContext(mock.patch.object(pane_reader.HerdrReader, "result", return_value={"process_info": {}}))
         _ = self.enterContext(mock.patch.object(
-            herdr, "foreground_pane_owner", return_value=pane_reader.ProvedClaudeForeground(123, [], str(self.home))))
+            pane_reader, "foreground_pane_owner", return_value=pane_reader.ProvedClaudeForeground(123, [], str(self.home))))
         process = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(TARGET), "start", {"HOME": str(self.home)})
 
         def pane_owner(*_: object) -> pane_reader.NativeAgentProcess:

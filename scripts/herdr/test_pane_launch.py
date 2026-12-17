@@ -90,7 +90,7 @@ class LaunchEnvironmentTests(unittest.TestCase):
             return native[pid]
 
         with codex_foreground_cases(Path("/repo")) as cases, patch.object(
-                herdr, "native_process", side_effect=read_native):
+                pane_reader, "native_process", side_effect=read_native):
             for case in cases:
                 with self.subTest(case=case.name), patch.object(client, "result", return_value={"process_info": case.info}):
                     if case.owner_proved:

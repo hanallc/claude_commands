@@ -246,8 +246,10 @@ class DenyRuleReachTests(TestCase):
                 arguments = [tuple(ast.unparse(arg) for arg in call.args[:2])
                              for call in calls(function(client, method), "self.run")]
                 self.assertIn((repr("pane"), repr(command)), arguments)
-        self.assertTrue(calls(function(client, "run"), "run_program"))
-        self.assertTrue(calls(function(client, "run_program"), "subprocess.run"))
+        reader = python_source("herdr/pane_reader.py")
+        self.assertIn("class Herdr(pane_reader.HerdrReader):", (SCRIPTS / HERDR).read_text(encoding="utf-8"))
+        self.assertTrue(calls(function(reader, "run"), "run_program"))
+        self.assertTrue(calls(function(reader, "run_program"), "subprocess.run"))
 
     def test_console_and_agent_routes_use_python_delivery(self) -> None:
         console_sender = (

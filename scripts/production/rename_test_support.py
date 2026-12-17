@@ -376,10 +376,10 @@ class FolderMoveFixture(StaffTestCase):
             (herdr, "shared_session", mock.Mock(return_value="agents")),
             (pane_record, "seed", mock.Mock(return_value=0)),
             (herdr, "herdr_processes", backend.observed_processes),
-            (herdr, "herdr_places", lambda: {backend.pid: herdr.HerdrPlace(backend.session, "w1:p1")}
+            (pane_reader, "herdr_places", lambda: {backend.pid: herdr.HerdrPlace(backend.session, "w1:p1")}
              if backend.live else {}),
-            (herdr, "herdr_place_of", process_place),
-            (herdr, "process_environment", backend.environment),
+            (pane_reader, "herdr_place_of", process_place),
+            (pane_reader, "process_environment", backend.environment),
             (sessions, "session_liveness", session_liveness),
             (sessions, "process_liveness", process_liveness),
             (sessions, "process_start", mock.Mock(return_value="fixture-start")),
