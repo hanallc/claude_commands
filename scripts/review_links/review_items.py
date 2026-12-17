@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 from scripts.lib import conf, urgency
 from scripts.lib.user_zone import user_zone
 from scripts.nightly_review import candidates
-from scripts.production import change_review, change_routing, delivery_state, investigation, staff, update_registration
+from scripts.production import change_review, change_routing, delivery_state, investigation, list_exchange, staff, update_registration
 from scripts.production import issues as issue_store
 from scripts.production import proposal_issue, proposals_folder, proposals_table, record_store
 from scripts.production.record_store import state_root
@@ -526,6 +526,7 @@ class FiledReviewExchange:
     filed_slot_id: str = ""
     filed_investigation_answer: bool = False
     filed_followup_indices: frozenset[int] = frozenset()
+    membership: list_exchange.ConversationMembership | None = None
 
 
 @dataclass(frozen=True)
@@ -583,6 +584,15 @@ class ReviewItem:
         return self.queue_at(now) is question_path.Queue.LATER
 
     def queue_at(self, now: datetime) -> question_path.Queue:
+        handoff = self.exchange_handoff
+        if isinstance(handoff, FiledReviewExchange) and handoff.membership is not None:
+            if question_path.later_active(self.times.later, now):
+                return question_path.Queue.LATER
+            if handoff.membership is list_exchange.ConversationMembership.WAITING:
+                return question_path.Queue.WAITING_FOR_ANSWER
+            if handoff.membership is list_exchange.ConversationMembership.CLOSED:
+                return question_path.Queue.DONE
+            return question_path.Queue.NEEDS_ME
         return question_path.queue(QUEUE_BY_STATE[self.state], unread_answer=self.unread_answer,
                                    later=question_path.later_active(self.times.later, now))
 
@@ -2206,6 +2216,7 @@ def read_reply_target(root: Path, key: str, members: staff.StaffSnapshot) -> Rev
         if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', identity) and name == Path(name).name:
             store = record_store.RecordKind(kind)
             if store is record_store.RecordKind.QUESTION and update_registration.is_refusal_question_file(name):
+                # TEMPORARY: removed in List 2973 phase 4
                 record = update_registration.read_filed_staff_question(owner, name, members,
                                                                       use_default_on_folder_error=True)
                 if isinstance(record, update_registration.QuestionRecord) and question_record_key(record) == key:

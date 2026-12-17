@@ -910,6 +910,7 @@ class ListItem:
     retired_eta: RetiredEta | NoRetiredEta = NoRetiredEta.ABSENT
     eta_move_request: EtaMoveRequest = EtaMoveRequest.ABSENT
     closed_by: str = ""
+    conversation: list_exchange.Conversation | None = None
 
     @property
     def question_kind(self) -> QuestionItemKind | NoQuestionItem:
@@ -2539,6 +2540,10 @@ def item_sections(fields: dict[str, str], body: str) -> tuple[list[str], str]:
     return texts, body
 
 
+def project_conversation_questions(item: ListItem) -> ListItem:
+    return replace(item, questions=list_exchange.project_questions(item.questions, item.conversation))
+
+
 def decode_item(store: record_store.NumberedRecords, fields: dict[str, str], body: str,
                  exchanges: tuple[list_exchange.FiledExchange, ...],
                  origin: NativeQuestionItem | NoQuestionItem, *,
@@ -2594,8 +2599,9 @@ def decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bod
                     keyless_question_kind=keyless_kind,
                     marks=read_marks(cast(object, json.loads(fields.get("marks", "[]")))),
                     retired_eta=retired_eta, eta_move_request=EtaMoveRequest(fields.get("eta_move_request", "")),
-                    closed_by=fields.get("closed_by", ""))
-    return _project_wait_state(item, stored_state)
+                    closed_by=fields.get("closed_by", ""),
+                    conversation=list_exchange.decode_conversation(fields.get("conversation", "")))
+    return _project_wait_state(project_conversation_questions(item), stored_state)
 
 
 def _project_wait_state(item: ListItem, state: ItemState | LegacyWaitState) -> ListItem:
@@ -2874,7 +2880,16 @@ def unread_reply_times(item: ListItem) -> dict[UnreadAnswerId, datetime]:
     """Find the time of each List reply that needs acknowledgment."""
     question = isinstance(item.question_kind, QuestionItemKind)
     changes = _unread_question_replies(item) if question else unread_changes(item, include_park_receipts=True)
-    return _reply_times(changes)
+    replies = _reply_times(changes)
+    if item.conversation is not None and isinstance(origin := item.native_question, NativeQuestionItem):
+        prefix = origin.source_key + "/"
+        reads = tuple(read_through(entry) for entry in item.log if isinstance(entry.what, MarkedRead))
+        for message in item.conversation.messages:
+            if (message.request and message.action is list_exchange.ConversationAction.REPLY
+                    and message.reply_to.startswith(prefix) and isinstance(message.time, datetime)
+                    and question_path.answer_is_unread(message.time, reads)):
+                replies[ReturnedAnswerId(origin.source_key, message.reply_to.removeprefix(prefix))] = message.time
+    return replies
 
 
 def _reply_times(changes: Iterable[ItemChange]) -> dict[UnreadAnswerId, datetime]:

@@ -91,7 +91,7 @@ from scripts.rebuild import need
 from scripts.review_links import list_question_delivery
 from scripts.review_links import test_change_page
 from scripts.review_links import (
-    console_tune, for_you_page, go_check, go_ledger, new_item_dialog, page_frame, page_question, question_record, record_table,
+    console_tune, for_you_page, go_check, go_ledger, new_item_dialog, page_frame, question_record, record_table,
     reply_proofs, reply_tokens, review_link, review_submissions, studio_cache,
 )
 from scripts.review_links import (
@@ -10937,7 +10937,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         entered = {first: threading.Event(), second: threading.Event()}
         release = {first: threading.Event(), second: threading.Event()}
 
-        def refuse(body: str, _status: change_page.DeliveryStatus) -> review_page.ReviewSave:
+        def refuse(body: str, _status: change_page.DeliveryStatus, *, request: str) -> review_page.ReviewSave:
+            self.assertEqual(request, first_attempt if body == first else second_attempt)
             entered[body].set()
             self.assertTrue(release[body].wait(TEST_HANG_GUARD_SECS))
             raise review_items.ReviewRecordChanged(
@@ -10977,7 +10978,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         entered, release = threading.Event(), threading.Event()
         lost, refused = 'The connection dropped.', 'The card changed.'
 
-        def refuse(body: str, _status: change_page.DeliveryStatus) -> review_page.ReviewSave:
+        def refuse(body: str, _status: change_page.DeliveryStatus, *, request: str) -> review_page.ReviewSave:
+            self.assertEqual(request, attempt if body == first else existing_attempt)
             if body == first:
                 entered.set()
                 self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
@@ -11986,7 +11988,9 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         attempt = secrets.token_hex(16)
         folder = self.server.review_attempts.folder
         send = Mock(return_value='sent') if delivered else Mock(side_effect=OSError('The owner is offline.'))
-        with self.lost_completed_receipts(), patch.object(change_page, 'send_to_staff', send):
+        result = question_outcome() if delivered else question_outcome("refused", "The owner is offline.")
+        with (self.lost_completed_receipts(), patch.object(change_page, 'send_to_staff', send),
+              patch.object(change_page, 'send_question', return_value=result)):
             self.assertEqual(self.post(review_page.PAGE_PATH, form,
                                        headers={review_page.SAVE_ATTEMPT_HEADER: attempt})[0], 200)
             self.assertTrue(self.review_posts.wait_until_none_run())
@@ -12324,8 +12328,9 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             self.assertEqual(status, 200, answer)
         keeper = record_store.list_keeper(conf.read("console"), members)
         assert keeper is not None
-        item, = the_list.records(keeper.id)
-        exchange, = item.filed_exchanges
+        item, = the_list.records(keeper.id, include_closed=True)
+        self.assertIs(item.state, list_records.ItemState.CLOSED)
+        exchange, = the_list.displayed_exchanges(item)
         self.assertEqual(exchange.source_key, key)
         self.assertIsInstance(exchange.answer, answer_sources.ExchangeAnswer)
         assert isinstance(exchange.answer, answer_sources.ExchangeAnswer)
@@ -12501,10 +12506,15 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             send.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(status, 200, answer)
         self.assert_studio_question_message(send, row, "Use the wide layout.")
-        self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
+        # Studio has no open rows to count after the answer closes the only item.
+        waiting = self.request(studio_page.PAGE_PATH + "?show=needs-me")
+        self.assertEqual(waiting.status, 200)
+        self.assertNotIn(b"<tbody data-list-item", waiting.body)
         stored = list_records.load(row.keeper, row.item.id)
-        self.assertEqual(stored.state, list_records.ItemState.WORKING)
-        exchange, = stored.filed_exchanges
+        self.assertEqual(stored.state, list_records.ItemState.CLOSED)
+        assert stored.conversation is not None
+        self.assertIs(stored.conversation.membership(), list_exchange.ConversationMembership.CLOSED)
+        exchange, = the_list.displayed_exchanges(stored)
         self.assertIsInstance(exchange.answer, list_exchange.ExchangeAnswer)
         assert isinstance(exchange.answer, list_exchange.ExchangeAnswer)
         self.assertEqual(exchange.answer.text, "Use the wide layout.")
@@ -12630,14 +12640,147 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         assert shown is not None
         ask = "Does the wide layout fit on a laptop?"
         body = case.body(key, "question", ask) + "&" + urlencode({"revision": shown[1].decode()})
-        with capture_sender("send_to_staff") as send:
+        sends: list[tuple[staff.StaffId, str]] = []
+
+        def send(recipient: staff.StaffId, words: str, _identity: str) -> tuple[send_result.ConfirmedSendOutcome, str]:
+            saved = list_records.load(row.keeper, row.item.id)
+            assert saved.conversation is not None
+            self.assertEqual(saved.conversation.messages[-1].words, ask)
+            self.assertIs(saved.conversation.membership(), list_exchange.ConversationMembership.WAITING)
+            sends.append((recipient, words))
+            return question_outcome()
+
+        with patch.object(change_page, "send_question", side_effect=send):
             status, reply = self.post(review_page.PAGE_PATH, body, headers={send_hold.REPLAY_HEADER: "1"})
-            send.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(status, 200, reply)
-        self.assert_studio_question_message(send, row, ask)
+        (recipient, words), = sends
+        self.assertEqual(recipient, row.item.owner)
+        self.assertIn(ask, words)
         current = self.server.review_cache.get().records[key].source
         assert isinstance(current, review_items.QuestionSource)
-        self.assertEqual(current.record.item.get("followup", {}).get("text"), ask)
+        self.assertNotIn("followup", current.record.item)
+        self.assertEqual(self.list_filter_markup("?show=question")[0], [])
+        self.assertEqual(self.list_filter_markup("?show=answered")[0], [])
+
+    def test_review_answer_files_and_saves_the_message_on_the_list(self) -> None:
+        case = self.review_fixture()
+        key = case.question()
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        snapshot = cache.get()
+        body = case.card_body(snapshot, key, "answer", "Use the wide layout.")
+        with (patch.object(self.server, "review_cache", cache),
+              patch.object(self.server, "delivery_status", case.status),
+              capture_sender("send_to_staff") as send):
+            status, reply = self.post(review_page.PAGE_PATH, body)
+            self.assertEqual(status, 200, reply)
+            send.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        row = list_records.load(route.destination.keeper, f"L{route.destination.number}")
+        assert row.conversation is not None
+        self.assertIs(row.conversation.membership(), list_exchange.ConversationMembership.CLOSED)
+        self.assertEqual(row.conversation.messages[-1].words, "Use the wide layout.")
+
+    def test_review_ask_files_the_message_before_the_send(self) -> None:
+        case = self.review_fixture()
+        key = case.question()
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        words = "Does the wide layout fit?"
+        body = case.card_body(cache.get(), key, "question", words)
+        send = ThreadingMock(return_value=question_outcome(), timeout=TEST_HANG_GUARD_SECS)
+        with (patch.object(self.server, "review_cache", cache),
+              patch.object(self.server, "delivery_status", case.status),
+              patch.object(change_page, "send_question", send)):
+            status, reply = self.post(review_page.PAGE_PATH, body, headers={send_hold.REPLAY_HEADER: "1"})
+            self.assertEqual(status, 200, reply)
+        send.assert_called_once()
+        route = the_list.exchange_reservation(key)
+        assert isinstance(route, the_list.ExchangeDestination)
+        saved = list_records.load(route.destination.keeper, f"L{route.destination.number}")
+        assert saved.conversation is not None
+        self.assertEqual(saved.conversation.messages[-1].words, words)
+        self.assertIs(saved.conversation.membership(), list_exchange.ConversationMembership.WAITING)
+
+    def test_legacy_reply_commands_save_to_the_bound_list_item(self) -> None:
+        for use_registration in (False, True):
+            with self.subTest(registration=use_registration):
+                case, key, row = self.filed_studio_team_question()
+                cache = self.server.review_cache
+                snapshot = cache.get()
+                data = snapshot.body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
+                shown = re.search(rb'name="revision" value="([^"]+)"', data)
+                assert shown is not None
+                words = "Does the wide layout fit?"
+                body = case.body(key, "question", words) + "&" + urlencode({"revision": shown[1].decode()})
+                with (patch.object(review_actions, "list_question_action", return_value=None),
+                      capture_sender("send_to_staff") as send):
+                    status, result = self.post(list_page.STUDIO_CARD_PATH, body, headers={send_hold.REPLAY_HEADER: "1"})
+                    self.assertEqual(status, 200, result)
+                    send.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
+                source = cache.get().records[key].source
+                assert isinstance(source, review_items.QuestionSource)
+                record = update_registration.read_question_record(source.record.path, source.record.owner)
+                page = change_page.ReviewPage(record.path, record.path.parent, (record.path.stem,), "")
+                question = case.status.slots(page, record.path.stem).question
+                assert isinstance(question, change_page.OpenQuestion)
+                reply = "The wide layout fits."
+                if use_registration:
+                    update_registration.prepare_reply_record(
+                        record, reply, record.owner, identities=update_registration.QuestionStaff.read(),
+                        question_id=question.question_id)()
+                else:
+                    self.assertTrue(change_page.answer_item(key, reply, question.question_id, case.status))
+                saved = list_records.load(row.keeper, row.item.id)
+                assert saved.conversation is not None
+                self.assertEqual([message.words for message in saved.conversation.messages][-2:], [words, reply])
+                self.assertIs(saved.conversation.membership(), list_exchange.ConversationMembership.QUESTIONS)
+
+    def test_studio_owner_reply_returns_to_questions_only(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        data = self.server.review_cache.get().body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
+        shown = re.search(rb'name="revision" value="([^"]+)"', data)
+        assert shown is not None
+        body = case.body(key, "question", "Does the wide layout fit?") + "&" + urlencode({"revision": shown[1].decode()})
+        with patch.object(change_page, "send_question", return_value=question_outcome()):
+            status, reply = self.post(list_page.STUDIO_CARD_PATH, body, headers={send_hold.REPLAY_HEADER: "1"})
+        self.assertEqual(status, 200, reply)
+        current = list_records.load(row.keeper, row.item.id)
+        question, = current.questions
+        assert not isinstance(current.owner, list_records.UnassignedOwner)
+        member = staff.snapshot().by_id(current.owner)
+        assert member is not None
+        with (patch.object(staff, "caller_identity", return_value=member.current_session),
+              redirect_stdout(StringIO())):
+            result = the_list.main(["answer", row.item.id, "--keeper", row.keeper, "--question", question.question_id,
+                                    "--text", "The wide layout fits."])
+        self.assertEqual(result, 0)
+        self.assertEqual(self.list_filter_markup("?show=question")[0], [str(row.item.number)])
+        self.assertEqual(self.list_filter_markup("?show=answered")[0], [])
+
+    def legacy_page_action(self, action: str) -> None:
+        case, key, row = self.filed_studio_team_question()
+        self.assertIsNone(row.item.conversation)
+        data = self.server.review_cache.get().body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
+        shown = re.search(rb'name="revision" value="([^"]+)"', data)
+        assert shown is not None
+        until = (datetime.now(timezone.utc) + timedelta(days=1)).replace(microsecond=0)
+        body = case.body(key, action, "Check the desktop layout.") + "&" + urlencode({
+            "revision": shown[1].decode(), "later": until.isoformat()})
+        with (patch.object(answer_sources, "conversation_source", return_value=None),
+              patch.object(serve.ReviewLinksHandler, "deliver_review", return_value=change_page.DeliveryConfirmed())):
+            status, reply = self.post(review_page.PAGE_PATH, body, headers={send_hold.REPLAY_HEADER: "1"})
+        self.assertEqual(status, 200, reply)
+
+    def test_legacy_page_allows_ask(self) -> None:
+        self.legacy_page_action("question")
+
+    def test_legacy_page_allows_answer(self) -> None:
+        self.legacy_page_action("answer")
+
+    def test_legacy_page_allows_later(self) -> None:
+        self.legacy_page_action("later")
 
     def test_studio_question_refuses_actions_after_the_list_owner_changes(self) -> None:
         case, key, row = self.filed_studio_team_question()
@@ -12666,14 +12809,14 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         shown = re.search(rb'name="revision" value="([^"]+)"', data)
         assert shown is not None
         new_owner = fixture_member("producer", name="new-layout-owner")
-        action = review_actions.studio_question_action
+        action = review_actions.save_studio_question_action
 
         def reassign_then_save(*args: object, **kwargs: object) -> object:
             _ = the_list.update(row.keeper, row.item.id, {"owner": new_owner.id}, source="nate")
             return cast(Callable[..., object], action)(*args, **kwargs)
 
         with (capture_sender("send_to_staff") as send,
-              patch.object(review_actions, "studio_question_action", side_effect=reassign_then_save) as save):
+              patch.object(review_actions, "save_studio_question_action", side_effect=reassign_then_save) as save):
             for outcome in ("answer", "question"):
                 with self.subTest(outcome=outcome):
                     _ = the_list.update(row.keeper, row.item.id, {"owner": row.item.owner}, source="nate")
@@ -12691,9 +12834,9 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         shown = re.search(rb'name="revision" value="([^"]+)"', data)
         assert shown is not None
         body = case.body(key, "question", "Does the wide layout fit on a laptop?") + "&" + urlencode({"revision": shown[1].decode()})
-        with capture_sender("send_to_staff") as send:
+        with patch.object(change_page, "send_question", return_value=question_outcome()) as send:
             status, reply = self.post(review_page.PAGE_PATH, body, headers={send_hold.REPLAY_HEADER: "1"})
-            send.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
+            send.assert_called_once()
         self.assertEqual(status, 200, reply)
         current = self.server.review_cache.get()
         self.assertIs(current.records[key].state, review_items.ReviewState.WAITING)
@@ -12904,6 +13047,31 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                 release.set()
         send.assert_called_once()
 
+    def test_studio_keeps_the_ask_and_answer_in_one_conversation(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        words = ("Does the wide layout fit on a laptop?", "Use the wide layout.")
+        with (patch.object(change_page, "send_question", return_value=question_outcome()) as ask,
+              capture_sender("send_to_staff") as answer):
+            for action, text in zip(("question", "answer"), words, strict=True):
+                data = self.server.review_cache.get().body(
+                    key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
+                shown = re.search(rb'name="revision" value="([^"]+)"', data)
+                assert shown is not None
+                body = case.body(key, action, text) + "&" + urlencode({"revision": shown[1].decode()})
+                status, reply = self.post(review_page.PAGE_PATH, body, headers={review_page.DELIVERY_RESULT_HEADER: "1"})
+                self.assertEqual(status, 200, reply)
+            ask.assert_called_once()
+            answer.assert_called_once()
+        saved = list_records.load(row.keeper, row.item.id)
+        assert saved.conversation is not None
+        question, response = saved.conversation.messages[-2:]
+        self.assertEqual((question.words, response.words), words)
+        assert question.intent is not None and response.intent is not None
+        self.assertNotEqual(question.intent.key, response.intent.key)
+        self.assertEqual(response.reply_to, saved.conversation.first)
+
+    # The old Studio path keeps a separate delivery record for each action.
+    @patch.object(review_actions, "list_question_action", new=Mock(return_value=None))
     def test_studio_answer_retries_when_the_team_record_write_fails(self) -> None:
         case, key, row = self.filed_studio_team_question()
         data = self.server.review_cache.get().body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
@@ -12927,6 +13095,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         self.assertIn(words, cast(str, retry.args[2]))
         self.assertFalse(case.status.has_deferred_questions())
 
+    @patch.object(review_actions, "list_question_action", new=Mock(return_value=None))
     def test_studio_ask_and_answer_keep_their_own_pending_delivery_records(self) -> None:
         case, key, row = self.filed_studio_team_question()
         _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
@@ -13413,7 +13582,9 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             self.assertIs(answered.state, list_records.ItemState.ANSWERED)
             self.assertIsInstance(answered.unread_since, datetime)
             self.assertEqual(answered.log[-1].what, list_records.FieldChange("Updated", {"state": answered.state}))
-            self.assertEqual(sum(isinstance(entry.what, list_records.ReturnedAnswer) for entry in answered.log), 1)
+            assert answered.conversation is not None
+            self.assertEqual(len(answered.conversation.replies()), 1)
+            self.assertEqual(answered.conversation.messages[-1].words, "Use the wide layout.")
             with patch.object(the_list.ListQuestionRouting, "_owner_available", return_value=True):
                 address = self.studio_mark_read_fields(keeper.id, answered)
             words = "I will use that layout."
@@ -13842,6 +14013,8 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         returned, = (entry.what for entry in saved.log if isinstance(entry.what, list_records.ReturnedAnswer))
         self.assertEqual(returned.words, words)
 
+    # The old filing path still needs a separate receipt until phase 2.
+    @patch.object(answer_sources, "save_source_reply", new=Mock(return_value=None))
     def test_review_answer_returns_to_the_linked_list_log_once(self) -> None:
         case = self.review_fixture()
         owner = fixture_member("producer", name="layout-owner")
@@ -18515,16 +18688,15 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         _ = the_list.link(keeper, item.id, (change.key,), source="morty")
         parked = the_list.park(keeper, item.id, list_records.ParkUntilDelivered.DELIVERED, source="nate")
         list_locked, finish_ask = threading.Event(), threading.Event()
-        ask = page_question.ask
+        save = the_list.save_message
 
-        def claim(store: page_question.QuestionStore, target: change_page.QuestionDeliveryTarget, words: str,
-                  status: change_page.DeliveryStatus) -> change_page.MessageDelivery:
+        def pause_save(*args: object, **kwargs: object) -> the_list.SavedMessage | None:
             list_locked.set()
             if not finish_ask.wait(TEST_HANG_GUARD_SECS):
                 raise TimeoutError("The test did not finish Ask.")
-            return ask(store, target, words, status)
+            return cast(Callable[..., the_list.SavedMessage | None], save)(*args, **kwargs)
 
-        with (patch.object(page_question, "ask", side_effect=claim),
+        with (patch.object(the_list, "save_message", side_effect=pause_save),
               patch.object(change_page, "recover_pending"), patch.object(list_page, "recover_pending"),
               patch.object(change_page, "send_question", return_value=question_outcome()),
               ExitStack() as running):

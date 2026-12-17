@@ -229,6 +229,36 @@ class TheListTests(unittest.TestCase):
         self.assertEqual([row.item for row in rows], [second])
         self.assertEqual(the_list.display_list_records(include_closed=True, only_items=frozenset()), [])
 
+    def test_conversation_saves_once_and_waits_for_both_replies(self) -> None:
+        item = self.add()
+
+        def ask(request: str) -> the_list.SavedMessage:
+            saved = the_list.save_message(
+                MORTY.id, item.id, sender=list_exchange.Nate.USER, action=list_exchange.ConversationAction.ASK,
+                words="What changed?", request=request, recipient=RUNNER.id, notify=True)
+            assert saved is not None
+            return saved
+
+        first = ask("first")
+        repeated = ask("first")
+        self.assertTrue(repeated.repeated)
+        self.assertEqual(first.message, repeated.message)
+        second = ask("second")
+        self.assertNotEqual(first.message.id, second.message.id)
+        for index, question in enumerate((second, first)):
+            result = the_list.save_message(
+                MORTY.id, item.id, sender=RUNNER.id, action=list_exchange.ConversationAction.REPLY,
+                words="The gate passed.", request=f"reply-{index}", reply_to=question.message.id)
+            assert result is not None and result.item.conversation is not None
+            expected = (list_exchange.ConversationMembership.WAITING if index == 0
+                        else list_exchange.ConversationMembership.ANSWERED)
+            self.assertIs(result.item.conversation.membership(), expected)
+        saved = list_records.load(MORTY.id, item.id)
+        assert saved.conversation is not None
+        self.assertEqual(len(saved.conversation.messages), 4)
+        self.assertEqual(saved.conversation.messages[0].intent, first.message.intent)
+        self.assertEqual([question.answer is not None for question in saved.questions], [True, True])
+
     def test_the_detail_cache_evicts_records_by_bytes_and_forgets_deleted_records(self) -> None:
         first, second = self.add("First"), self.add("Later")
         folder = list_records.folder(MORTY.id)
@@ -6572,13 +6602,14 @@ the_list.fire_scheduled(timedelta(minutes=2))
         assert isinstance(answer, question_record.Answer)
         self.assertEqual(answer.text, words)
         self.assertEqual(saved.questions, (replace(closed.questions[0], answer=answer),))
-        exchange, = saved.filed_exchanges
-        self.assertIs(exchange.source, list_exchange.Source.LIST)
-        self.assertEqual(exchange.question, closed.questions[0].words)
-        self.assertEqual(exchange.answer, list_exchange.ExchangeAnswer(
-            words, datetime.fromisoformat(answer.answered_at), list_exchange.AnswerRead.UNREAD))
+        assert saved.conversation is not None
+        question, reply = saved.conversation.messages
+        self.assertEqual((question.local_question, question.words), ("Q1", closed.questions[0].words))
+        self.assertEqual((reply.reply_to, reply.words, reply.time),
+                         (question.id, words, datetime.fromisoformat(answer.answered_at)))
+        self.assertEqual(list_records.unread_answer_ids(saved), {"Q1"})
         self.assertEqual(replace(saved, updated=closed.updated, unread_since=closed.unread_since,
-                                 log=closed.log, questions=closed.questions, filed_exchanges=closed.filed_exchanges), closed)
+                                 log=closed.log, questions=closed.questions, conversation=None), closed)
 
         for read, key, keys, unread in (
             (False, "runner/C11", ("runner/C11",), answered_at),
