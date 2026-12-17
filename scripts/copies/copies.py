@@ -91,6 +91,7 @@ CLONE_STAGE = ".gate-clone"
 active_remote_leases: ContextVar[tuple[tuple[Path, str], ...]] = ContextVar("active_remote_leases", default=())
 NIGHTLY_REPLACES_ENV = "BUILDLOG_NIGHTLY_REPLACES"
 SUPERVISOR_VARIABLES = ("ADMISSION_SOCKET", "BUILDLOG_RUN")
+MERGE_TEST_FLAG = "--merge-test"
 
 
 @dataclass(frozen=True)
@@ -2071,6 +2072,18 @@ def rebase_gate_launcher(command: Sequence[str]) -> Sequence[str]:
     return (*command[:len(command) - len(arguments) - 1], GATE_SCRIPT, *arguments)
 
 
+def is_test_gate(command: Sequence[str]) -> bool:
+    """Check for a gate mode that runs tests: only these take the merge test mark (List 1670)."""
+    program = parse_command_program(command)
+    if isinstance(program, OtherCommand) or program[0] not in GATE_SCRIPTS:
+        return False
+    arguments = program[1]
+    options = set(arguments)
+    return (bool(options.intersection(("--tests-only", "--affected", "--nightly")))
+            and not options.intersection(("--promote", "--promote-only", "--types-only", "-h", "--help"))
+            and arguments[0] not in ("nightly-assigned", "nightly-check"))
+
+
 def gate_command_source_check(command: Sequence[str], *,
                               numbered_copy: bool = False) -> Callable[[Path], None] | None:
     """Select the parser checkout for a gate script."""
@@ -2139,9 +2152,10 @@ def _command_copy(
     release_source: Callable[[Path], None] | None = None,
     hold_command: bool = False,
     no_handoff: bool = False,
+    run_kind: placement.RunKind | None = None,
 ) -> Generator[AdmittedCommandCopy | DirectCommandCopy]:
     """Hold the copy and any first-step admission through the caller scope."""
-    from scripts.build_queue import admission_client, admission_records, first_step
+    from scripts.build_queue import admission_client, admission_records, first_step, placement
     from scripts.build_queue.admission_protocol import NoParentReservation
     from scripts.build_targets.gate_targets import parent_reservation
 
@@ -2168,7 +2182,8 @@ def _command_copy(
                     policy = CommittedSource(commit_at(source, "HEAD"))
                     merge = NO_MERGE
                 admission = first_step.admitted_run(command, source, targets=gate_targets, place_unnamed_gate=place_unnamed_gate,
-                                                    replaces=replaces, no_handoff=no_handoff)
+                                                    replaces=replaces, no_handoff=no_handoff,
+                                                    run_kind=placement.STANDARD_RUN if run_kind is None else run_kind)
                 if not isinstance(verify_command(command), VerifyCommand):
                     plan = admission_client.caller_step_plan()
                     if isinstance(plan, admission_records.NoStepPlan):
@@ -3100,10 +3115,10 @@ def _remote_lease_holder(path: Path) -> str:
         return "holder unavailable"
 
     from scripts.build_hold import owning_session
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader
 
     try:
-        environment = herdr.process_environment(pid)
+        environment = pane_reader.process_environment(pid)
     except OSError:
         environment = {}
     owner = owning_session.owning_session(environment)
@@ -4728,6 +4743,9 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
 
     assignments = assignments or {}
     command = rebase_gate_launcher(command)
+    if args.merge_test and not is_test_gate(command):
+        raise CopyError(f"{MERGE_TEST_FLAG} requires a test gate")
+    run_kind = placement.MERGE_TEST_RUN if args.merge_test else placement.STANDARD_RUN
     program = parse_command_program(command)
     if not isinstance(program, OtherCommand) and program[0] in GATE_SCRIPTS:
         arguments = program[1]
@@ -4827,7 +4845,7 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
                                                          gate_targets=targets, no_handoff=no_handoff, check_source=check_source,
                                                          replaces=replaces, release_source=release_source,
                                                          place_unnamed_gate=prepares_gate,
-                                                         hold_command=True))
+                                                         hold_command=True, run_kind=run_kind))
             tree = prepared.tree
             environment = {"PYTHONDONTWRITEBYTECODE": "1", "COPIES_STEP_OWNER": owner,
                            "BUILDLOG_PREPARED_COPY": str(tree)}
@@ -4881,13 +4899,16 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
 def run_gate_step(args: CopyArguments, command: Sequence[str]) -> int:
     """Place and run a gate in the caller's prepared checkout."""
     source = Path(args.repo or "").expanduser().absolute()
-    from scripts.build_queue import admission_client, admission_records, first_step
+    from scripts.build_queue import admission_client, admission_records, first_step, placement
     from scripts.build_queue.admission_protocol import NoParentReservation
     from scripts.build_targets.gate_targets import parent_reservation
 
     command, assignments = supervised_command(list(command))
     if command_program(command) not in GATE_SCRIPTS:
         raise CopyError("gate-step requires a gate command")
+    if args.merge_test and not is_test_gate(command):
+        raise CopyError(f"{MERGE_TEST_FLAG} requires a test gate")
+    run_kind = placement.MERGE_TEST_RUN if args.merge_test else placement.STANDARD_RUN
     item = resolve_item(args.item, command, merge_source=source, commit="HEAD")
     assignments.update(item_environment(item))
     paths = command_write_paths(source, {**os.environ, **assignments})
@@ -4930,7 +4951,8 @@ def run_gate_step(args: CopyArguments, command: Sequence[str]) -> int:
                 targets = first_step.gate_targets(command, source)
                 if targets.names or isinstance(parent_reservation(tuple(command)), NoParentReservation):
                     _ = placement_scope.enter_context(admission_client.declared_step(admission_records.StepPlan(1, 1)))
-                    admitted = placement_scope.enter_context(first_step.admitted_run(command, source, targets=targets))
+                    admitted = placement_scope.enter_context(first_step.admitted_run(command, source, targets=targets,
+                                                                                         run_kind=run_kind))
                     admitted.handoff(source)
             if admitted is None:
                 result = run()
@@ -5353,6 +5375,7 @@ class CopyArguments(argparse.Namespace):
     merge: str | None = None
     publish: list[str] = []
     targets: str = ""
+    merge_test: bool = False
     replaces: list[str] = []
     lease_fd: list[int] = []
     command: list[str] = []
@@ -5428,6 +5451,7 @@ def parse_copy_arguments(argv: list[str] | None) -> CopyArguments:
     gate = commands.add_parser("gate-step", help="place a gate in a prepared checkout")
     _ = gate.add_argument("--repo", required=True)
     _ = gate.add_argument("--item", metavar="LNNNN")
+    _ = gate.add_argument(MERGE_TEST_FLAG, action="store_true")
     _ = gate.add_argument("--lease-fd", action="append", type=int, default=[])
     _ = gate.add_argument("command", nargs=argparse.REMAINDER)
     hold = commands.add_parser("hold", help="run a step in a numbered copy or hold a remote source copy")
@@ -5453,6 +5477,7 @@ def parse_copy_arguments(argv: list[str] | None) -> CopyArguments:
     _ = run.add_argument("--owner", default="", help="select a fixed owner or staff member ID")
     _ = run.add_argument("--apply-uncommitted")
     _ = run.add_argument("--merge")
+    _ = run.add_argument(MERGE_TEST_FLAG, action="store_true", help="mark a test gate as a merge test run (List 1670)")
     _ = run.add_argument("--replace", action="append", default=[], metavar="RUN_ID", dest="replaces",
                          help="replace a waiting run of your unit and keep the earliest place (List 590)")
     _ = run.add_argument("--publish", action="append", default=[], metavar="PATH",

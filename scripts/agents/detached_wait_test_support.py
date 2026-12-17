@@ -57,7 +57,7 @@ fi
 
 def private_run_roots(root: Path) -> dict[str, str]:
     """Give a test and its children private run roots."""
-    return {"HOME": str(root), "XDG_STATE_HOME": str(root / "state"),
+    return {"DEVTOOLS_TEST_RUN_FOLDER": str(root), "HOME": str(root), "XDG_STATE_HOME": str(root / "state"),
             "SESSION_TEMP_ROOT": str(root / "session"), "UNIT_RUN_DIR": str(root / "run"),
             "SHUTDOWN_STATE_DIR": str(root / "shutdown"), "CONF_DIR": str(root / "conf"),
             "DETACHED_FINISH_SOURCE_ROOT": ""}

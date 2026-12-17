@@ -294,6 +294,14 @@ class SessionTableTests(unittest.TestCase):
             self.assertEqual(result.machines_read, frozenset({"natedev"}))
             self.assertEqual([row.session_id for row in result.rows_by_label["claude1"]], ["local-id"])
 
+    def test_collection_preserves_producer_and_session_roles(self) -> None:
+        rows = [replace(self.entry(), role="producer"), replace(self.entry(), role="session")]
+        with (patch.object(roster, "roster", return_value=roster.Roster(rows, [])),
+              patch.object(roster, "peer_snapshot", return_value=roster.Roster([], []))):
+            result = session_table.live_sessions({})
+        assert isinstance(result, session_table.ReadSessions)
+        self.assertEqual([row.role for group in result.rows_by_label.values() for row in group], ["producer", "session"])
+
     def test_collection_maps_codex_threads_and_claude_ids_and_skips_unread_accounts(self) -> None:
         base = roster.RosterEntry("natedev", "codex", "worker", "impl", "working",
             roster.CannotReceiveMessages("between turns"), "/srv/project", roster.NoShowrunner(),

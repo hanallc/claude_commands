@@ -176,7 +176,10 @@ A tool that only waits for another process to end replaces itself with `scripts/
 
 `host` selects the authority for design identities and checkout mappings.
 Both the request router and the local authority check ignore host overrides for this key.
-`new_open` accepts `true` or `false` and controls new role opens and adoptions.
+In `config/design_roles.conf`, `new_open=true` permits new held roles and adoptions.
+Set `new_open=false` on both hosts to block new held roles and adoptions.
+This setting also starts a fresh document job for each live caller on either host.
+A `new_open.<host>` value overrides the setting on that host.
 
 ## machines.conf
 
@@ -231,7 +234,6 @@ A named row inherits the role default when the named row is absent.
 A worker checks its staff ID, its kind, then `worker`.
 Use `worker.implement`, `worker.test`, `worker.fix`, or `worker.review` only when the kind needs a different value.
 Use `designer` and `design_reviewer` for the two design roles.
-The installed file keeps its old form until the configuration migration publishes.
 
 `[claude.context]` sets the windows for the auto-compaction trigger.
 It contains `default=<window>` and one `<family>=<first version>:<window>` row per Claude family.
@@ -245,7 +247,6 @@ The per-call message uses `context_usage.conf`.
 Use `<tool>.<family>.<field>` for family settings and `<tool>.<setting>` for shared settings.
 Copy a block and change `<tool>` to add a CLI tool. Add a `.role` row only when its code reads one.
 Use `<tool>.family=claude|codex` to select the family for a tool with model rows.
-Before publication, the CLI can inherit its family from the old assignments.
 `/default_models` puts CLI rows on the `/tune` waiting list; the next merge push or the notes timer adds them to main.
 Each CLI Codex task can have a `.codex.service_tier` row. Select `inherit` to remove it.
 

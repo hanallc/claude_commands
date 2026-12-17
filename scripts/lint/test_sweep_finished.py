@@ -6,6 +6,7 @@ import hashlib
 import fcntl
 import io
 import json
+import math
 import os
 import pwd
 import re
@@ -1264,6 +1265,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         path = self.idle_copy(1)
         lock_path = tmp_sweep.state_dir() / "unused-folders.lock"
         lock_path.parent.mkdir(parents=True, exist_ok=True)
+        _ = write_config_fixture(conf.path("lint"), "disk_cleanup.lock_wait_seconds=0\n")
         with lock_path.open("a") as running:
             fcntl.flock(running, fcntl.LOCK_EX)
             status, printed = self.run_sweep("remove")
@@ -1275,6 +1277,27 @@ class FinishedNumberedCopyTests(unittest.TestCase):
         self.assertEqual(status, 0, printed)
         self.assertFalse(path.exists())
 
+
+    def test_a_whole_disk_sweep_waits_for_a_running_sweep_and_then_runs(self) -> None:
+        path = self.idle_copy(1)
+        lock_path = tmp_sweep.state_dir() / "unused-folders.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        running = lock_path.open("a")
+        fcntl.flock(running, fcntl.LOCK_EX)
+        waits: list[float] = []
+
+        def end_the_running_sweep(seconds: float) -> None:
+            waits.append(seconds)
+            running.close()
+
+        _ = write_config_fixture(conf.path("lint"), "disk_cleanup.lock_wait_seconds=11\ndisk_cleanup.lock_retry_seconds=3\n")
+        with mock.patch.object(time, "sleep", side_effect=end_the_running_sweep):
+            status, printed = self.run_sweep("remove")
+        self.assertEqual(status, 0, printed)
+        self.assertEqual(waits[0], 3)
+        self.assertIn("lint sweep: another unused-folder sweep runs; this sweep waits for it\n", printed)
+        self.assertNotIn("this sweep stops", printed)
+        self.assertFalse(path.exists())
     def test_remove_mode_removes_an_idle_numbered_copy_and_records_it(self) -> None:
         path = self.idle_copy(1)
         (path / "target").mkdir(exist_ok=True)
@@ -2675,6 +2698,57 @@ class LowDiskTriggerTests(unittest.TestCase):
     def test_no_build_floor_starts_nothing(self) -> None:
         self.start("sweep_free_floor_gib=300\n", 0).assert_not_called()
 
+
+class UnusedFolderLockTests(unittest.TestCase):
+    def settings(self, wait: int = 11, retry: int = 3) -> conf.ConfigRead:
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "lint.conf"
+        _ = write_config_fixture(path, f"disk_cleanup.lock_wait_seconds={wait}\ndisk_cleanup.lock_retry_seconds={retry}\n")
+        return conf.read(path)
+
+    def test_unusable_lock_times_raise_a_config_error(self) -> None:
+        _, waiting = self.held_lock()
+        for key, settings in (("lock_wait_seconds", self.settings(wait=-1)),
+                              ("lock_retry_seconds", self.settings(retry=0))):
+            with self.subTest(key=key), self.assertRaisesRegex(conf.Unusable, key):
+                _ = sweep.take_unused_folder_lock(waiting, finished_output.ALL_SWEEP_FOLDERS, settings)
+
+    def held_lock(self) -> tuple[io.TextIOWrapper, io.TextIOWrapper]:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-lock-")))
+        running = self.enterContext((folder / "unused-folders.lock").open("a"))
+        fcntl.flock(running, fcntl.LOCK_EX)
+        return running, self.enterContext((folder / "unused-folders.lock").open("a"))
+
+    def test_a_one_repository_sweep_does_not_wait(self) -> None:
+        _, waiting = self.held_lock()
+        scope = finished_output.RepositorySweep.__new__(finished_output.RepositorySweep)
+        with mock.patch.object(time, "sleep") as sleep, redirect_stdout(io.StringIO()) as output:
+            self.assertFalse(sweep.take_unused_folder_lock(waiting, scope, self.settings()))
+        sleep.assert_not_called()
+        self.assertEqual(output.getvalue(), "")
+
+    def test_a_whole_disk_sweep_gives_up_after_its_wait(self) -> None:
+        _, waiting = self.held_lock()
+        wait, retry = 11, 3
+        settings = self.settings(wait, retry)
+        clock = [0.0]
+
+        def advance(seconds: float) -> None:
+            clock[0] += seconds
+
+        with (mock.patch.object(time, "monotonic", side_effect=lambda: clock[0]),
+              mock.patch.object(time, "sleep", side_effect=advance) as sleep,
+              redirect_stdout(io.StringIO()) as output):
+            self.assertFalse(sweep.take_unused_folder_lock(waiting, finished_output.ALL_SWEEP_FOLDERS, settings))
+        self.assertEqual(clock[0], wait)
+        self.assertEqual(sleep.call_count, math.ceil(wait / retry))
+        self.assertEqual(output.getvalue(), "lint sweep: another unused-folder sweep runs; this sweep waits for it\n")
+
+    def test_a_free_lock_is_taken_at_once(self) -> None:
+        running, waiting = self.held_lock()
+        running.close()
+        with mock.patch.object(time, "sleep") as sleep:
+            self.assertTrue(sweep.take_unused_folder_lock(waiting, finished_output.ALL_SWEEP_FOLDERS, self.settings()))
+        sleep.assert_not_called()
 
 if __name__ == "__main__":
     _ = unittest.main()

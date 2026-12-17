@@ -1897,7 +1897,7 @@ window.fixtureRefreshList=async()=>{
  const unknown=reply=>reply(Response.json({state:'read'}));
  const saved=reply=>reply(Response.json({words_saved:true}));
  const missing=reply=>reply(Response.json({outcome:'missing',reason:'The save was missing.',
-  bug:{label:'Bug 42',href:'/console/studio.html#item=morty%2FL42'}}));
+  save_fault:'Save failed at 7:30 AM; sent to save-holder'}));
  const checkReports=async count=>{
   await paint();
   if(reports.length!==count) throw new Error('Expected '+count+' reports. Received '+reports.length+'.');
@@ -2291,6 +2291,7 @@ window.fixtureRefreshList=async()=>{
         config = self.root / "config"
         changes = self.root / "change-reviews"
         _ = shutil.copytree(self.browser_root / "config", config)
+        _ = write_config_fixture(config / "models.conf")
         _ = write_config_fixture(config / "statusline.conf", f"rebuild.cache={self.root / 'rebuild-cache'}\n")
         _ = write_config_fixture(config / "review_links.conf", f"studio_avatar_root={self.root / 'avatars'}\n")
         _ = write_config_fixture(config / "console.conf", f"page.list.owner={MORTY.id}\n")

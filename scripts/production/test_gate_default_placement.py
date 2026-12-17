@@ -365,7 +365,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                   mock.patch.object(first_step, "gate_targets", return_value=targets),
                   mock.patch.object(first_step, "admitted_run", return_value=nullcontext(admitted)) as admit):
                 self.assertEqual(copies.main(["gate-step", "--repo", str(source), "--", *command]), 0)
-            admit.assert_called_once_with(command, source, targets=targets)
+            admit.assert_called_once_with(command, source, targets=targets, run_kind=placement.STANDARD_RUN)
 
     def test_gate_step_runs_an_affected_named_module_on_natedev(self) -> None:
         with TemporaryDirectory() as folder:
@@ -419,7 +419,8 @@ class GateDefaultPlacementTests(unittest.TestCase):
                   mock.patch.object(first_step, "admitted_run", return_value=nullcontext(
                       inherited_admission(assignment))) as admit):
                 self.assertEqual(copies.main(["gate-step", "--repo", str(source), "--", *command]), 0)
-            admit.assert_called_once_with([*command[:-1], str(source)], source, targets=targets)
+            admit.assert_called_once_with([*command[:-1], str(source)], source, targets=targets,
+                                          run_kind=placement.STANDARD_RUN)
 
     def test_gate_step_expands_the_checkout_path_once(self) -> None:
         with TemporaryDirectory() as folder:
@@ -445,7 +446,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                                     return_value=subprocess.CompletedProcess(expanded, 0)) as launch):
                 result = copies.main(["gate-step", "--repo", str(source), "--", *command, "{tree}"])
             self.assertEqual(result, 0)
-            admit.assert_called_once_with(expanded, source, targets=targets)
+            admit.assert_called_once_with(expanded, source, targets=targets, run_kind=placement.STANDARD_RUN)
             launch.assert_called_once_with(expanded, cwd=source, descriptors=(), environment={
                 "BUILDLOG_ITEM": "MISSING", "BUILDLOG_ITEM_SOURCE": "MISSING",
                 "BUILDLOG_PREPARED_COPY": str(source),

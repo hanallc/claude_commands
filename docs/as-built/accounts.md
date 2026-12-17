@@ -289,7 +289,7 @@ Claude groups can share an account.
 Codex producers use the workers account.
 Claude producers use the producers account when it has a selection.
 They use the showrunners account until the first producers selection.
-The `producer` key in `[roles]` selects the producer default.
+The `producer` row in `[roles]` sets the producer default.
 When an account move starts a Claude session, it uses the role window from `[compact_windows]`.
 The Roles table shows each role's compaction point in whole thousands of tokens.
 The tooltip shows the exact window and compaction point.
@@ -360,8 +360,8 @@ Recorded provider refusals block a destination until the refusal resolves.
 A refusal for one model family blocks only work of that family.
 When the family is not known, any unresolved family refusal blocks the destination.
 `group_family()` reads a group's family from the staff model setting in `config/models.conf`.
-It reads `producer`, `unit`, and `showrunner` in `[roles]`.
-A named model row in `[roles]` uses `role.instance`.
+It reads the `producer`, `unit`, and `showrunner` rows in `[roles]`.
+A named role row uses `role.name`.
 An unreadable setting gives an unknown family.
 Fable work needs room in the all-model weekly window and the Fable weekly window.
 This rule also applies to a group that launches Fable and other models.
@@ -426,6 +426,18 @@ The child adopts the same file and keeps the roster and earlier results.
 The batch stores elapsed seconds for trigger to admission, member discovery, and refusal owner lookup in `step_times`.
 Trigger to admission starts when the command starts or when the watcher checks the trigger.
 It ends when the group selection succeeds or the session move accepts its members.
+Each member checks its own process and saves the recovery receipt before SIGTERM.
+A shared signal fence permits concurrent member signals.
+Stop Move closes the fence while it saves the stop request.
+A member that has received SIGTERM resumes on the admitted destination.
+For an active Claude unit, the member thread counts the move when it proves the destination process and account.
+The thread releases the row and sends the message even if another member still waits for admission.
+The row records the opening message status separately from the move count.
+Member step times include the wait for the signal and claim locks.
+They also time source exit, prompt retirement, shell proof, command submission and native start.
+The `native_proof` time measures the interval from command submission until the registry confirms the live process.
+The count time starts when the batch begins its member work.
+It ends when the member thread records the successful move.
 Discovery includes both membership reads when the watcher needs a fresh read.
 Each member stores elapsed seconds for the row operation, move request claim, and source read in its own `step_times`.
 The member keeps the first result for each step when the batch checks the row again.
@@ -458,7 +470,7 @@ A refresh token needs a future `refreshTokenExpiresAt`.
 If only an access token is present, it needs a future `expiresAt`.
 The watcher checks the sign-in when it selects a target and again before it changes the group account.
 The [shutdown design](shutdown-and-restart.md) owns process identity, pane reuse, prompt delivery, and recovery details.
-The batch stops the available members before it resumes them.
+Each member resumes after its own source process exits.
 Each session resumes its own conversation on the target account.
 A selected caller delegates the batch to a detached process before any signal.
 The notes timer delegates its moves through the same boundary before its part deadline can kill them.
@@ -872,16 +884,20 @@ A session move's opening message selects only its [own worker children](shutdown
 `MoveWorld` in `scripts/accounts/move_test_support.py` runs whole account moves on made-up accounts and sessions.
 `world_home` makes its temporary home, configuration and login. `RefusalWatchTests.setUp` uses the same builder.
 
-These parts are real: the refusal watch, the session registry reader, `accounts.move_group`, `stop_resume.move_sessions`, the move batch record and the Moves list.
+These parts are real: the refusal watch, the session registry reader, `accounts.move_group`, `stop_resume.move_sessions`, `_run_moves`, `_move_now`, `_stop`, the move journal and admission, the move batch record and the Moves list.
 
 These parts are fake:
 
-- A made-up pid table stands in for processes, registry liveness and messaging sockets.
-- `stop_resume._run_moves` and `_run_scheduled_moves` stop and start each member. A member with `stops=False` gives `StopFailed`. Every other member gets a new pid on the target and a new registry record without `updatedAt`.
+- A made-up pid table stands in for processes, registry liveness (`os.kill` signal 0) and messaging sockets.
+- A made-up Herdr has no workspaces, tabs or panes. Any Herdr call other than a list fails the test.
+- `stop_resume._unit_restart_refusals` grants the unit restart proof, because the world has no panes.
+- `pane_reader.native_process` and `herdr.check_native_target` prove the conversation of a made-up pid.
+- `stop_resume._signal_process` ends the made-up process. A member with `stops=False` refuses the signal, so its stop fails.
+- `stop_resume._resume_move` starts each stopped member: a new pid on the target and a new registry record without `updatedAt`. A member with `starts=False` raises an error.
 - `WorldTime` is the one clock for the watch, the move and the readings.
-- `subprocess.run`, `subprocess.Popen`, `os.kill`, ssh and the network fail the test.
+- `subprocess.run`, `subprocess.Popen`, a real signal, ssh and the network fail the test.
 
-The fake stop and start sits above the per-member flow, so the later stay check is not part of the world.
+The fake start replaces `_resume_move`, so the stay check after a start is not part of the world.
 
 To write a move test:
 
@@ -1097,6 +1113,9 @@ The prior rate also includes valid spans on both sides of a weekly reset.
 The page carries rates only between accounts of the same tool.
 The page excludes refills, gaps over 15 minutes, spans that start at 100% used, and spans with two readings at 0% used.
 An otherwise valid span can end at 100% used.
+When the latest role change in the lookback is a departure, the rate uses only readings strictly after that departure.
+The page shows a dash until two distinct checks show use.
+A later arrival can still use the prior rate from the source account.
 The whole-window rate needs a reading at or before the lookback start and a newest reading at most 15 minutes old.
 Saved reading pairs can supply a partial rate when the weekly balance is stale.
 The last known good rate can appear while the current weekly balance is unavailable.

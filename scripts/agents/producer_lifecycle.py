@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from scripts.production import list_records
 from scripts.agents import pane_record, producer_creation, remote, restart, restart_support, shutdown_record, stop_resume
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import atomic_file, build_folders, models_registry
 from scripts.maintenance.vault_save import install_producer_media_rules
@@ -484,8 +484,8 @@ def _machinery_stop(row: staff.StaffRow) -> None:
     terminals: dict[str, str] = {}
     for _, pane in panes:
         place = client.pane_row(pane)
-        if not isinstance(place, herdr.NoPane):
-            terminals[pane] = herdr.json_text(place.get("terminal_id"), "producer terminal")
+        if not isinstance(place, pane_reader.NoPane):
+            terminals[pane] = pane_reader.json_text(place.get("terminal_id"), "producer terminal")
     if not restart.stop_row(row, client):
         raise ValueError(f"{row.name}: the conversation did not stop")
     for pane, terminal in terminals.items():

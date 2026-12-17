@@ -200,12 +200,12 @@ def prepare(browser: ReviewBrowser, status: change_page.DeliveryStatus, *,
     if isinstance(settings, conf.UseConfiguredValue):
         settings = conf.read("review_links")
     delivery = status.read_view()
-    sources = review_items.ReviewSourceStamps(review_save_bug.file_source_failure)
+    sources = review_items.ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
     folder = change_review.lists_directory()
     snapshots: dict[Path, change_review.ReviewListSnapshot] = {}
-    with review_items.guard_source(folder, sources):
+    with review_items.guard_source(folder, sources, reports_load=True):
         for path in source_paths(folder, change_review.PREFIX + '*.md', sources=sources):
-            with review_items.guard_source(path, sources):
+            with review_items.guard_source(path, sources, reports_load=True):
                 snapshots[path] = review_items.read_change_list(path, sources)
     routing = change_page.list_routing(snapshots)
     grouped: dict[str, list[WaitingChange]] = {path.stem.removeprefix(change_review.PREFIX): [] for path in snapshots}
@@ -221,7 +221,7 @@ def prepare(browser: ReviewBrowser, status: change_page.DeliveryStatus, *,
             page = (change_page.AssignedReviewPage(path, doc, (row["#"],), row_token(browser, key), owner)
                     if isinstance(doc, Path) else doc)
             target = change_page.ReviewPage(path, path, (row["#"],), "")
-            with review_items.guard_source(status.path(target, row["#"]), sources, entry=row["#"]):
+            with review_items.guard_source(status.path(target, row["#"]), sources, entry=row["#"], reports_load=True):
                 slots = delivery.slots(target, row["#"], sources=sources)
                 grouped.setdefault(tab, []).append(WaitingChange(
                     key, tab, page, row, slots,

@@ -823,6 +823,7 @@ class Waiter(TypedDict):
     verify: NotRequired[VerifyCall]
     job: NotRequired[StepJob]
     gate_targets: NotRequired[placement.GateTargets]
+    run_kind: NotRequired[placement.RunKind]
     # The caller's own text for the work, such as the mac_queue_run --what text.
     what: NotRequired[str]
     item: NotRequired[ItemRecord]

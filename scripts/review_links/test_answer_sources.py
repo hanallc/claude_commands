@@ -1570,11 +1570,12 @@ class AnswerSourceTests(unittest.TestCase):
         read_handoff = the_list.read_review_handoff
 
         def unreadable(keeper: staff.StaffId, identity: str, zone: ZoneInfo, *,
-                       exchange_keys: Collection[str] = (), sources: list[Path] | None = None
-                       ) -> the_list.ReviewHandoffRow:
+                       exchange_keys: Collection[str] = (), sources: list[Path] | None = None,
+                       projection_limit: int | None = None) -> the_list.ReviewHandoffRow:
             if (keeper, identity) == (destination.keeper, row.stem):
                 raise PermissionError("The List row is unreadable.")
-            return read_handoff(keeper, identity, zone, exchange_keys=exchange_keys, sources=sources)
+            return read_handoff(keeper, identity, zone, exchange_keys=exchange_keys, sources=sources,
+                                projection_limit=projection_limit)
 
         for fault in ("missing", "invalid", "unreadable", "broken link", "wrong source", "wrong kind"):
             with self.subTest(fault=fault):

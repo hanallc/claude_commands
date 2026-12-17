@@ -235,7 +235,13 @@
       "Bash(gh api *--method=PATCH*)",
       "Bash(gh api *--method=PUT*)",
       "Bash(gh api *--method=DELETE*)",
-      "Bash(*the_list.py top-priority*--id*)"
+      "Bash(*the_list.py top-priority*--id*)",
+      "Bash(~/.claude/scripts/lib/py ~/.claude/scripts/production/delegate.py *)",
+      "Bash(/home/natepiano/.claude/scripts/lib/py /home/natepiano/.claude/scripts/production/delegate.py *)",
+      "Bash(/Users/natepiano/.claude/scripts/lib/py /Users/natepiano/.claude/scripts/production/delegate.py *)",
+      "Bash(/Users/natemccoy/.claude/scripts/lib/py /Users/natemccoy/.claude/scripts/production/delegate.py *)",
+      "Bash(scripts/lib/py scripts/production/delegate.py *)",
+      "Bash(./scripts/lib/py scripts/production/delegate.py *)"
     ],
     "defaultMode": "auto",
     "blockReadsOutsideWorkingDirectories": false,

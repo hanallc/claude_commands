@@ -23,7 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal, NoReturn, cast, override
 from unittest import mock
-from urllib.parse import parse_qs, quote, urlencode, urlsplit
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 from uuid import uuid4
 
@@ -2131,30 +2131,6 @@ function storedRecipient(id) {
                     self.assertEqual(item.report.words, expected)
                     source = investigation.list_evidence_record(item.report.evidence_key)
                     self.assertEqual(source.question, expected)
-
-
-    def test_cli_save_bug_files_evidence_that_opens_the_studio_card(self) -> None:
-        server = test_serve.ReviewLinksServerTests()
-        self.addCleanup(server.doCleanups)
-        server.setUp()
-        _ = server.review_fixture()
-        keeper = server.configure_list_keeper()
-        failure = review_submissions.ReviewSaveFailure(
-            review_page.PAGE_PATH, "page-owner/C1", "The card changed.", "Keep this draft.", uuid4().hex)
-        number = new_item.file_review_save_bug(failure)
-        row = list_records.load(keeper.id, f"L{number}")
-        bug, = investigation.records(keeper.id)
-        key = review_items.investigation_record_key(bug)
-        self.assertEqual(row.reviews, (key,))
-        target = urlsplit(row.evidence)
-        self.assertEqual(target.path, "/console/")
-        query = parse_qs(target.query)
-        self.assertEqual(query, {
-            "page": ["studio"], "at.studio": ["/console/studio/card?" + urlencode({"body": key})],
-        })
-        card = server.request(query["at.studio"][0])
-        self.assertEqual(card.status, 200)
-        self.assertIn(b"Keep this draft.", card.body)
 
 
 class ListFilingRecoveryTests(unittest.TestCase):

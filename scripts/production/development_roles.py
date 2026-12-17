@@ -40,5 +40,41 @@ def staff_kind(kind: BaseKind, *, test: bool) -> BaseKind | TestKind:
             return kind
 
 
+def document_job_caller_kind(kind: BaseKind | TestKind) -> bool:
+    """Check the staff kind for a document job caller."""
+    return base_kind(kind) in ("producer", "showrunner", "unit")
+
+
+def document_job_admits(kind: BaseKind | TestKind) -> bool:
+    """Check whether this staff kind can start a fresh document job."""
+    return document_job_caller_kind(kind) and (is_test_kind(kind) or live_document_jobs_enabled())
+
+
+def _true_or_false(value: str) -> bool:
+    if value not in ("true", "false"):
+        raise ValueError("expected true or false")
+    return value == "true"
+
+
+def new_roles_open() -> bool:
+    """Read new_open with its host override and the committed-value recovery.
+
+    Raises conf.Unusable, which names the key, when no usable value exists.
+    """
+    from scripts.lib import conf
+
+    return conf.read("design_roles").value("new_open", _true_or_false)
+
+
+def live_document_jobs_enabled() -> bool:
+    """Open fresh jobs only for a usable "false". An unusable value keeps the held route."""
+    from scripts.lib import conf
+
+    try:
+        return not new_roles_open()
+    except (OSError, conf.Unusable):
+        return False
+
+
 def is_test_role(name: str) -> bool:
     return name.startswith("i1716-")

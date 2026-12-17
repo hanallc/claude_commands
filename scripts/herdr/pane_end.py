@@ -18,7 +18,7 @@ from typing import final
 
 from scripts.accounts import moves
 from scripts.agents import shutdown_record
-from scripts.herdr import herdr, herdr_types, pane_launch, worker_panes
+from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch, worker_panes
 from scripts.lib import conf
 from scripts.production import staff
 from scripts.production.development_roles import base_kind, is_test_kind
@@ -29,7 +29,7 @@ def _close_consultation(session: str, pane: str, terminal: str, label: str) -> s
     """Close a consultation pane at its shell. Its launcher may have stopped before its own close."""
     client = herdr.Herdr(session)
     row = client.pane_row(pane)
-    if isinstance(row, herdr.NoPane) or row.get("label") != label or terminal and row.get("terminal_id") != terminal:
+    if isinstance(row, pane_reader.NoPane) or row.get("label") != label or terminal and row.get("terminal_id") != terminal:
         return "kept: the pane does not hold this consultation"
     if not isinstance(client.pane_activity(pane), herdr.PaneAtShell):
         return "kept: the consultation pane has foreground work"

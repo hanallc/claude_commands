@@ -206,7 +206,9 @@ The same writer records replies there. Review gives no public List receipt while
 When the keeper returns, recovery publishes the conversation under one reserved List number and updates the Q number link.
 A retry keeps public messages and adds missing private messages.
 If two copies disagree on a message, recovery reports the conflict and keeps both copies.
-An invalid registration does not stop recovery of other questions.
+A registration with an invalid value does not stop recovery of other questions.
+A registration without an `asked_by` field stops recovery of the remaining questions.
+If the private question was withdrawn before publication ends, recovery keeps the open public copy.
 Answer and withdraw check pending questions under the List lock.
 The question queue saves the answer words before delivery.
 Studio reads the pending question and replies from the conversation.

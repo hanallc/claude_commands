@@ -221,9 +221,10 @@ The queue survives a unit rename because its key is the fixed staff id.
 
 Use `/set_model` to update a role's live sessions during a turn or while idle.
 
-- `[assignments]` has `production=claude`; `[production.claude]` has `director=opus:xhigh`. There is no `[production.codex]`: unit directors launch only on Claude, and the showrunner is whichever session runs `/showrunner:produce`. The header Consumers list names `production unit directors (add_unit.py)`.
-- `director_agent(request) -> DirectorAgent(model, effort: DefaultEffort | Effort(value))` runs `bash -c 'source "$1" && agents_resolve production.director && printf …'` with the `models_config.sh` from the script's own checkout (`Path(__file__).resolve().parents[1] / "agents/models_config.sh"`); `MODELS_CONFIG_FILE` comes from the caller (default `~/.claude/config/models.conf`). A resolver failure is exit 2 with its first `ERROR:` line; a family other than `claude` is exit 2 with `unit directors launch only on claude; production.director resolves to <family> (<model>)`. Both happen in `preflight`, so `--check` refuses too. `--effort` is passed only for `Effort(value)`.
-- **One-family pinning** (`scripts/agents/models_config.sh`): a function with exactly one family set is pinned to it (`_agents_pinned_family`). Every-function switches (`agents_set_all_assignments <family>`, `agents_set_model <agent>` with no function) leave it as it is and add it to `AGENT_KEPT_FUNCTIONS`; `default_models.sh` prints `# kept production on claude: its only set`. A switch aimed at it (`agents_set_assignment production codex`, `agents_set_model <codex agent> production`, `agents_set_row production.director <codex agent>`) prints `ERROR: 'production' runs only on claude: [production.claude] is its only set.`, returns 1 and leaves the file untouched. `/default_models production.director <model>:<effort>` changes the row.
+- The `unit` row in `[roles]` sets the unit director default. Unit directors launch on Claude.
+- `director_agent` resolves the unit profile and adds the model and effort to the launch. `--check` also validates the profile.
+- `/default_models production.director <model>:<effort>` updates the unit director default.
+
 - **Resume** in `<LaunchUnits/>` uses `add_unit.py` and checks the live session and pane launch.
   It uses the model and effort from the latest real assistant turn.
   An explicit `--model` overrides the turn's model.
@@ -1787,21 +1788,36 @@ The producer runs it only on Nate's own message in that session.
 The Bash prompt shows the target and words.
 Nate answers it in the producer pane.
 
-Nate adds `"Bash(*scripts/production/delegate.py*)"` to `permissions.ask` in `~/.claude/settings.json` by hand.
-The command checks the live settings for that exact rule before it types.
+The tracked `settings.json` holds these six entries in `permissions.ask`.
+
+- `"Bash(~/.claude/scripts/lib/py ~/.claude/scripts/production/delegate.py *)"`
+- `"Bash(/home/natepiano/.claude/scripts/lib/py /home/natepiano/.claude/scripts/production/delegate.py *)"`
+- `"Bash(/Users/natepiano/.claude/scripts/lib/py /Users/natepiano/.claude/scripts/production/delegate.py *)"`
+- `"Bash(/Users/natemccoy/.claude/scripts/lib/py /Users/natemccoy/.claude/scripts/production/delegate.py *)"`
+- `"Bash(scripts/lib/py scripts/production/delegate.py *)"`
+- `"Bash(./scripts/lib/py scripts/production/delegate.py *)"`
+
+Delegate checks for all six entries before it types.
+The rules match the start of a command after Claude separates shell commands and removes supported assignments and `env` options.
+The watcher uses the same prefix check as Top priority.
+It reads the target from `--to` before `--words`.
+A grep pattern, quoted example, message text or record body does not start a Delegate command.
 The newest human prompt in the caller's transcript must match the ledger entry with the newest prompt time across both sources.
 The command compares ledger entries of type `typed` and `queued`.
 This check includes queued prompts and refuses if the newest prompt has unreadable words.
 It requires the words to appear exactly in that prompt and fit on one line.
 It refuses a Codex caller and any caller whose staff row is outside the producer role.
-The ask rule cannot match a copy of the script or a `python -c` call.
-The ask rule does not match an agent that imports the Herdr module in Python.
+The rules exclude `python3`, other launchers, unlisted paths and direct Python imports.
 
 The command matches one live staff name and proves the recipient session and pane.
-Herdr checks that the pane is idle and its composer is empty.
-Nate can start typing in the target after the last composer check and before Herdr submits the words.
-It submits the words as they are and records them as script input for the hooks.
-The command reports delivery after it finds the new user turn in the target transcript.
+Herdr submits one line immediately to an idle or working Claude Code or Codex pane that accepts input.
+A busy agent can queue the words for its next turn.
+Herdr checks the composer before and after it verifies the session and terminal.
+It refuses a blocked pane, an unknown composer or any unsent text.
+Nate can still type between the last check and submission.
+Herdr records the words as script input for the hooks.
+Delegate reports delivery when the target transcript contains a new enqueue or user turn with the exact words.
+If the transcript does not confirm delivery, Delegate reports the failure and does not submit again.
 It saves the outcome, words, sender, and target in `~/.local/state/delegate/uses.jsonl`.
 
 The watcher uses the same pane and dialog checks for delegate and top priority prompts.
@@ -1893,7 +1909,7 @@ Copied pane marks do not select rows.
   Unrelated unit names are excluded because common names can hide the unit's own work.
   A common-word sibling name can still defer a bump.
 
-- Unit directors launch only on Claude. `production` has only `[production.claude]`; `claude --resume` never runs without resolved flags.
+- Unit directors launch on Claude. `claude --resume` uses the resolved model and effort.
 
 - `models_config.sh` is bash only (call it through `bash -c`) and must keep working under `/bin/bash` 3.2 (no associative arrays, no `${var,,}`).
 

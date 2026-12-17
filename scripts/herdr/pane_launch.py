@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 from scripts.production.development_roles import base_kind
 from scripts.message import sessions
 from scripts.herdr.place import HerdrPlace
-from scripts.herdr import herdr_types
+from scripts.herdr import herdr_types, pane_reader
 from scripts.herdr.launch_records import (
     LaunchPublication as LaunchPublication,
     NativePaneLaunch as NativePaneLaunch,
@@ -96,19 +96,6 @@ def retain_implicit_claude_home(entry: CurrentLaunch, environment: Mapping[str, 
     if saved_kind(entry) == "claude" and "CLAUDE_CONFIG_DIR" not in environment and home.is_absolute():
         entry["implicit_claude_home"] = str(home)
         entry["config_dir"] = str(ImplicitClaudeHome(home).config_dir)
-
-
-class CurrentProcessEvidence(Protocol):
-    """The current conversation, process generation, and environment for a producer publication."""
-
-    @property
-    def current_identity(self) -> str: ...
-    started: str
-    environment: dict[str, str]
-
-
-class NativeProcessReader(Protocol):
-    def native_process(self, pid: int, kind: str) -> CurrentProcessEvidence: ...
 
 
 class NativeProfileReader(Protocol):
@@ -445,7 +432,6 @@ class NativePaneReader(Protocol):
     ) -> ProvedPaneConversation | NoForegroundConversation: ...
     def shared_session(self) -> str: ...
     def Herdr(self, session: str) -> NativePaneServer: ...
-    def codex_resume_thread(self, pid: int) -> str: ...
 
 
 class NativeKindPanes(Protocol):
@@ -577,7 +563,7 @@ def native_kind(row: staff.StaffRow) -> str:
             else observed.session_liveness(row.current_session))
     if isinstance(live, sessions.LiveSessionProcess):
         try:
-            if reader.codex_resume_thread(live.pid) == row.current_session:
+            if pane_reader.codex_resume_thread(live.pid) == row.current_session:
                 return "codex"
         except (OSError, ValueError):
             pass
@@ -889,10 +875,9 @@ def _publish_producer(path: Path, launch: PaneLaunch, owner: staff.StaffRow,
         records[path.absolute()][launch["pane_id"]] = launch
         save(path, records[path.absolute()], record=membership)
         return
-    process_reader = cast(NativeProcessReader, cast(object, import_module("scripts.herdr.herdr")))
     observed_launch = (current_launch(launch, membership) if "session_id" not in launch
                        else cast(CurrentLaunch, launch))
-    observed = process_reader.native_process(pid, saved_kind(observed_launch))
+    observed = pane_reader.native_process(pid, saved_kind(observed_launch))
     if (observed.current_identity != owner.current_session or observed.started != generation
             or observed.environment.get("HERDR_PANE_ID") != launch["pane_id"]
             or observed.environment.get("HERDR_SESSION", "default") != path.stem):
@@ -935,10 +920,10 @@ def _publish_producer(path: Path, launch: PaneLaunch, owner: staff.StaffRow,
         expected["cwd"] = current_launch(newest, membership)["cwd"]
     _usable_replacement(path, ResumeAttempt(launch["pane_id"], launch), observed_launch,
                         VerifiedResume(expected, frozenset({owner.id, owner.current_session}), membership), same_pane=False)
-    place = cast(Callable[[int], object], import_module("scripts.herdr.herdr").herdr_place_of)(pid)
+    place = pane_reader.herdr_place_of(pid)
     if isinstance(place, HerdrPlace):
         cast(Callable[[str, str], None], import_module("scripts.herdr.herdr").forget_pane_evidence)(place.session, place.pane)
-    current = process_reader.native_process(pid, saved_kind(observed_launch))
+    current = pane_reader.native_process(pid, saved_kind(observed_launch))
     if current.current_identity != observed.current_identity or current.started != generation:
         raise ValueError("producer process changed before publication")
     committed = retained_launch(launch, membership)
@@ -985,7 +970,7 @@ def _publish_producer(path: Path, launch: PaneLaunch, owner: staff.StaffRow,
             if (source is None or source.id == current_owner.id or source.current_session != request.fork.source_session
                     or current_owner.clone_of != staff.ProducerClone(source.id)):
                 raise ValueError("producer fork source changed before publication")
-        current = process_reader.native_process(pid, saved_kind(observed_launch))
+        current = pane_reader.native_process(pid, saved_kind(observed_launch))
         if (current.current_identity != observed.current_identity or current.started != generation
                 or current.environment != observed.environment):
             raise ValueError("producer process changed before publication")

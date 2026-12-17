@@ -6,6 +6,7 @@ from scripts.agents import remote
 from scripts.console_text.test_support import ConsoleEditingReviewer
 from scripts.lib import agent_program, models_registry
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 
@@ -3030,8 +3031,23 @@ class LocalReviewTests(unittest.TestCase):
             self.assertIn(f"Code-counted length failures: {expected}", command[-1])
             self.assertNotIn("\nno action\n", command[-1])
 
-    def test_unresolved_registry_uses_opus_medium(self) -> None:
-        _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf")
+    def test_reviewer_uses_opus_medium_with_a_sonnet_unit_profile(self) -> None:
+        _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {
+            "roles": {"unit": "claude:sonnet:high"},
+        })
+        runner = FakeReviewer(verdict(self.draft))
+
+        def process(argv: list[str], *, timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            if argv[0] == "bash":
+                return REAL_PROCESS_RUN(argv, timeout=timeout, env=env, capture_output=True, text=True, check=False)
+            return runner(argv, timeout=timeout, env=env)
+
+        _ = review.review(self.draft, False, runner=process)
+        command = next(call.argv for call in runner.calls if Path(call.argv[0]).name == "claude")
+        self.assertEqual(command[command.index("--model") + 1], "opus")
+        self.assertEqual(command[command.index("--effort") + 1], "medium")
+
+    def test_reviewer_resolves_opus_on_its_account(self) -> None:
         caller = claude_catalog_environment(self.root / "caller-review", {"opus": "claude-opus-caller-fixture"})
         binary = self.root / "bin/claude"
         _ = binary.write_text("#!/bin/sh\nprintf '2.1.319 (Claude Code)\\n'\n")
@@ -3048,16 +3064,22 @@ class LocalReviewTests(unittest.TestCase):
                         "models": [{"id": target, "min_claude_code_version": "2.1.319"}],
                     }}}))
                 runner = FakeReviewer(verdict(self.draft), assignment_ok=False)
-
-                def process(argv: list[str], *, timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-                    if argv[0] == "bash":
-                        return REAL_PROCESS_RUN(argv, timeout=timeout, env=env, capture_output=True, text=True, check=False)
-                    return runner(argv, timeout=timeout, env=env)
-
-                _ = review.review(self.draft, False, runner=process)
+                _ = review.review(self.draft, False, runner=runner)
                 command = next(call.argv for call in runner.calls if Path(call.argv[0]).name == "claude")
                 self.assertEqual(command[command.index("--model") + 1], target)
                 self.assertEqual(command[command.index("--effort") + 1], "medium")
+
+    def test_reviewer_uses_opus_medium_when_the_registry_lookup_fails(self) -> None:
+        registry = Path(os.environ["CONF_DIR"]) / "models.conf"
+
+        def process(argv: list[str], *, timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            return REAL_PROCESS_RUN(argv, timeout=timeout, env=env, capture_output=True, text=True, check=False)
+
+        for source in ("[roles]\nunit\n", "[roles]\nunit=claude:sonnet:high\n[assignments]\ndirect=claude\n"):
+            with self.subTest(source=source):
+                _ = registry.write_text(source)
+                result = review.reviewer_assignment(process, dict(os.environ), TEST_HANG_GUARD_SECS)
+                self.assertEqual(result, ("opus", "medium"))
 
     def message_reviewer_command(self, profile: str) -> list[str]:
         _ = (Path(os.environ["CONF_DIR"]) / "models.conf").write_text(
