@@ -1409,6 +1409,7 @@ class StaffRecord(StaffDesignFields, total=False):
     pending_retire: list[StaffId]
     inputs: list[str]
     retirement_cleanup: dict[StaffId, object]
+    retired_test_unit_names: list[str]
     retired_test_model_keys: list[str]
     priority_request_proofs: dict[str, PriorityRequestOutcome]
     completeness: StaffCompleteness
@@ -1428,6 +1429,7 @@ class StaffSnapshot:
     running_sessions: frozenset[str] | None = field(default=None, compare=False)
     retirement_cleanup: Mapping[StaffId, RetirementCleanupReceipt] = field(
         default_factory=lambda: dict[StaffId, RetirementCleanupReceipt](), kw_only=True)
+    retired_test_unit_names: frozenset[str] = field(default=frozenset(), kw_only=True)
     retired_test_model_keys: frozenset[str] = field(default=frozenset(), kw_only=True)
 
     retired_producers: tuple[StaffRow, ...] = field(default=(), kw_only=True)
@@ -1470,6 +1472,8 @@ class StaffSnapshot:
                                      **_design_worker_fields(self.design_workers, self.sealed_design_starts)}
         if self.retirement_cleanup:
             fields["retirement_cleanup"] = _retirement_receipts_json(self.retirement_cleanup)
+        if self.retired_test_unit_names:
+            fields["retired_test_unit_names"] = sorted(self.retired_test_unit_names)
         if self.retired_test_model_keys:
             fields["retired_test_model_keys"] = sorted(self.retired_test_model_keys)
         if self.publication_receipts:
@@ -2724,6 +2728,9 @@ def _snapshot_value(fields: dict[str, object]) -> StaffSnapshot:
         if isinstance(decoded, RetiredUnitCopyCleanup) and StaffId(identity) not in decoded.members:
             raise StaffUnreadable("invalid retired unit copy cleanup owner")
         cleanup[StaffId(identity)] = decoded
+    unit_names = fields.get("retired_test_unit_names", [])
+    if not isinstance(unit_names, list) or any(not isinstance(name, str) for name in cast(list[object], unit_names)):
+        raise StaffUnreadable("invalid retired test unit names")
     model_keys = fields.get("retired_test_model_keys", [])
     if not isinstance(model_keys, list) or any(not isinstance(key, str) for key in cast(list[object], model_keys)):
         raise StaffUnreadable("invalid retired test model keys")
@@ -2745,6 +2752,7 @@ def _snapshot_value(fields: dict[str, object]) -> StaffSnapshot:
                          all("current_session" in item for item in cast(list[dict[str, object]], fields.get("rows", []))),
                          priority_request_proofs=priority_request_proofs,
                          retirement_cleanup=cleanup,
+                         retired_test_unit_names=frozenset(cast(list[str], unit_names)),
                          retired_test_model_keys=frozenset(cast(list[str], model_keys)),
                          design_workers=_design_workers(fields, rows), sealed_design_starts=starts,
                          completeness=completeness,
@@ -3190,6 +3198,15 @@ def _store(rows: list[StaffRow], pending: set[StaffId], previous: StaffSnapshot,
         document["pending_retire"] = sorted(pending)
     if previous.retirement_cleanup:
         document["retirement_cleanup"] = _retirement_receipts_json(previous.retirement_cleanup)
+    # The detached sweep can read staff after retirement removes the unit row.
+    enrolled = {row.id for row in rows}
+    retired_names = previous.retired_test_unit_names.union(
+        name.casefold() for row in previous.all_rows if row.kind == "test_unit" and row.id not in enrolled
+        for name in row.current_and_former_names)
+    if retired_names:
+        live_names = {name.casefold() for row in rows if row.kind == "unit" for name in row.current_and_former_names}
+        if remaining := retired_names - live_names:
+            document["retired_test_unit_names"] = sorted(remaining)
     if model_keys := _retired_test_model_keys(previous, rows):
         document["retired_test_model_keys"] = sorted(model_keys)
     if previous.priority_request_proofs:

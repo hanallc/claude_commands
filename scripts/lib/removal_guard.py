@@ -192,7 +192,7 @@ def known_names() -> KnownNames:
     from importlib import import_module
 
     try:
-        rows = staff.snapshot().all_rows
+        record = staff.snapshot()
     except (OSError, staff.StaffRefused) as error:
         raise Refused(RefusalReason.UNAVAILABLE_STAFF, str(error)) from error
     build_folders = cast(_MainCheckoutReader, cast(object, import_module("scripts.lib.build_folders")))
@@ -208,8 +208,8 @@ def known_names() -> KnownNames:
             continue
         if mirror:
             mac_mirror_repositories[mirror] = name
-    return KnownNames(frozenset(repositories), frozenset(
-        name for row in rows if row.kind == "unit" for name in row.current_and_former_names),
+    return KnownNames(frozenset(repositories), record.retired_test_unit_names.union(
+        name for row in record.all_rows if row.kind in ("unit", "test_unit") for name in row.current_and_former_names),
         MappingProxyType(mac_mirror_repositories), _fixed_machines())
 
 

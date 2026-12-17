@@ -19,7 +19,8 @@ from unittest import mock
 
 from scripts.build_targets.target_config import SshTarget
 from scripts.disks import cleanup_old_folders
-from scripts.lib import build_folders, build_folders_test_support, cargo_output, conf, removal_guard, scratch, session_move
+from scripts.lib import build_folders, build_folders_test_support, cargo_output, conf, finished_output
+from scripts.lib import removal_guard, scratch, session_move
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.mac_test import eligibility, offload
@@ -72,13 +73,15 @@ class RemovalGuardTests(unittest.TestCase):
         self.git(path, "remote", "add", "origin", f"https://example.invalid/tools/{origin}.git")
         return path
 
-    def staff_unit(self, unit: str, checkout: Path, *, former_names: tuple[str, ...] = ()) -> None:
+    def staff_unit(self, unit: str, checkout: Path, *, former_names: tuple[str, ...] = (),
+                   test_roles: bool = False) -> None:
         staff_file = self.fixture / "staff.json"
         self.enterContext(mock.patch.dict(os.environ, {"STAFF_FILE": str(staff_file)}))
         runner = "33333333-3333-4333-8333-333333333333"
         rows = [
-            {"id": runner, "parent": None, "kind": "showrunner", "name": "tools"},
-            {"id": "22222222-2222-4222-8222-222222222222", "parent": runner, "kind": "unit", "name": unit,
+            {"id": runner, "parent": None, "kind": "test_showrunner" if test_roles else "showrunner", "name": "tools"},
+            {"id": "22222222-2222-4222-8222-222222222222", "parent": runner,
+             "kind": "test_unit" if test_roles else "unit", "name": unit,
              "unit_type": "direct", "former_names": list(former_names),
              "worktree": {"machine": conf.local_host_key_name(), "path": str(checkout), "state": "present"}},
         ]
@@ -309,6 +312,27 @@ class RemovalGuardTests(unittest.TestCase):
             _ = guard.checked_location(path)
         self.assertEqual(result.exception.reason, removal_guard.RefusalReason.OUTSIDE_ROOT)
         resolve.assert_not_called()
+
+    def test_sweep_lists_retired_test_unit_output_and_refuses_an_unknown_unit(self) -> None:
+        source = self.checkout_with_origin(self.home / "sample", "sample")
+        _ = write_config_fixture(self.config, f"main_checkout.sample={source}\n")
+        _ = write_config_fixture(self.fixture / "lint.conf")
+        self.staff_unit("unit", self.home / "worktrees/sample/unit/short", test_roles=True)
+        unit = next(row for row in staff.snapshot().rows if row.kind == "test_unit")
+        with mock.patch.object(staff, "_require_stopped"):
+            staff.retire_unit(unit)
+        self.assertIsNone(staff.snapshot().by_id(unit.id))
+        guard = removal_guard.read(mount_reader=lambda: (Path("/"), self.root), build_top=self.root)
+        plan = removal_guard.RemovalList(removal_guard.Tool.BUILD)
+        unknown = self.root / "sample/i1716-unknown/short"
+        unknown.mkdir(parents=True)
+        with self.assertRaises(removal_guard.Refused) as refused:
+            _ = finished_output.check_whole_folder(guard, unknown, plan, finished_output.FINISHED_REASON,
+                                                   check_use=lambda *_: "")
+        self.assertEqual(refused.exception.reason, removal_guard.RefusalReason.UNAPPROVED_UNIT)
+        _ = finished_output.check_whole_folder(guard, self.target, plan, finished_output.FINISHED_REASON,
+                                               check_use=lambda *_: "")
+        self.assertEqual(list(plan.rows), [self.target])
 
     def test_make_and_removal_agree_on_repo_unit_and_form(self) -> None:
         source = self.checkout_with_origin(self.home / "sample", "sample")
