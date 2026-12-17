@@ -2148,7 +2148,8 @@ def _decode_prune_transcript_line(line: bytes) -> object:
         return worker_admission.TornTranscriptRecord()
 
 
-def _prune_transcript_records(transcript: BinaryIO) -> Generator[dict[str, object] | worker_admission.TornTranscriptRecord]:
+def _prune_transcript_records(transcript: BinaryIO, update: Callable[[bytes], None],
+                              ) -> Generator[dict[str, object] | worker_admission.TornTranscriptRecord]:
     """Read complete records with the same positions as the delivery cursor."""
     from scripts.production import worker_admission
 
@@ -2157,6 +2158,7 @@ def _prune_transcript_records(transcript: BinaryIO) -> Generator[dict[str, objec
         if not line.endswith(b"\n"):
             _ = transcript.seek(-len(line), os.SEEK_CUR)
             break
+        update(line)
         fields = _decode_prune_transcript_line(line)
         if isinstance(fields, worker_admission.TornTranscriptRecord):
             yield fields
@@ -2171,16 +2173,14 @@ def _is_final_reply(entry: dict[str, object] | worker_admission.TornTranscriptRe
             and worker_admission.transcript_entry(entry, set()).startswith("assistant:\n"))
 
 
-def _mark_prefix(transcript: BinaryIO, offset: int) -> str:
-    """Sample both ends of the saved prefix without reading a large transcript again."""
-    from hashlib import sha256
-
-    length = min(offset, 4096)
-    _ = transcript.seek(0)
-    digest = sha256(transcript.read(length))
-    _ = transcript.seek(max(length, offset - length))
-    digest.update(transcript.read(offset - transcript.tell()))
-    return digest.hexdigest()
+def _hash_prefix(transcript: BinaryIO, length: int, update: Callable[[bytes], None]) -> None:
+    """Hash the exact bytes through the last complete line."""
+    while length:
+        chunk = transcript.read(min(length, 1024 * 1024))
+        if not chunk:
+            raise OSError("The transcript ended before its saved position.")
+        update(chunk)
+        length -= len(chunk)
 
 
 def _read_pane_results(runs: Path, source: Path, receipts: list[WorkerResultReceipt]) -> set[str]:
@@ -2199,20 +2199,25 @@ def _read_pane_results(runs: Path, source: Path, receipts: list[WorkerResultRece
         if same and size == info.st_size and saved.get("mtime") == info.st_mtime_ns:
             return set()
         with open_transcript(source) as transcript:
-            if (same and isinstance(size, int) and isinstance(offset, int) and size < info.st_size
-                    and source.suffix != ".zst" and saved.get("prefix") == _mark_prefix(transcript, offset)):
-                _ = transcript.seek(offset)
+            digest = sha256()
+            verified = False
+            if (same and isinstance(size, int) and isinstance(offset, int) and 0 <= offset <= size < info.st_size
+                    and source.suffix != ".zst"):
+                _hash_prefix(transcript, offset, digest.update)
+                verified = saved.get("prefix") == digest.hexdigest()
+            if verified:
                 pending = set(keys)
                 replied: set[str] = set()
             else:
+                digest = sha256()
                 _ = transcript.seek(0)
-                pending, replied = _verify_pane_prefixes(transcript, receipts)
-            if pending and any(_is_final_reply(entry) for entry in _prune_transcript_records(transcript)):
+                pending, replied = _verify_pane_prefixes(transcript, receipts, digest.update)
+            if pending and any(_is_final_reply(entry) for entry in _prune_transcript_records(transcript, digest.update)):
                 replied.update(pending)
                 pending.clear()
             if pending:
                 data = {"file": [info.st_dev, info.st_ino], "size": info.st_size, "mtime": info.st_mtime_ns,
-                        "offset": transcript.tell(), "prefix": _mark_prefix(transcript, transcript.tell()),
+                        "offset": transcript.tell(), "prefix": digest.hexdigest(),
                         "receipts": {key: keys[key] for key in pending}}
                 write_text_atomic(mark, json.dumps(data))
             else:
@@ -2222,7 +2227,8 @@ def _read_pane_results(runs: Path, source: Path, receipts: list[WorkerResultRece
         return set()
 
 
-def _verify_pane_prefixes(transcript: BinaryIO, receipts: list[WorkerResultReceipt]) -> tuple[set[str], set[str]]:
+def _verify_pane_prefixes(transcript: BinaryIO, receipts: list[WorkerResultReceipt],
+                          update: Callable[[bytes], None]) -> tuple[set[str], set[str]]:
     """Check new receipts against the transcript before saving a byte mark."""
     from scripts.herdr import worker_panes
 
@@ -2231,7 +2237,7 @@ def _verify_pane_prefixes(transcript: BinaryIO, receipts: list[WorkerResultRecei
         at_position.setdefault(receipt.cursor.position, []).append(receipt)
     verified: dict[str, int] = {}
     last_reply = 0
-    records = _prune_transcript_records(transcript)
+    records = _prune_transcript_records(transcript, update)
     prefix_records = islice(records, max(at_position))
     with cancellation.deferred_stops():
         for entry, cursor in worker_panes.transcript_record_cursors(prefix_records, receipts[0].cursor.stream):
@@ -4904,8 +4910,11 @@ def _save_delivery(path: Path, delivery: str, *, if_current: str | None = None, 
         write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
         if not held:
             index.unlink(missing_ok=True)
-        if not _worker_result_pending(delivery):
+        released = not _worker_result_pending(delivery) and _waiting_job(path).exists()
+        if released:
             _waiting_job(path).unlink(missing_ok=True)
+    if released and path != _SUPERVISED_RECORD.get():
+        _ = _wake_finisher(record=path)
     return delivery
 
 
@@ -4929,6 +4938,10 @@ class ConfirmedPaneResult:
         return f"sent: {self.destination}"
 
 
+def _finish_order(record: RunRecord) -> tuple[str, str]:
+    return record.get("finished_at", ""), record["run_id"]
+
+
 def submit_finished_worker_result(run: Path, worker: staff.StaffRow, *,
                                   worker_input: WorkerResultInput,
                                   resume_parked: Callable[[], bool] | ParkedWorkerDelivery = ParkedWorkerDelivery.DEFER,
@@ -4942,7 +4955,7 @@ def submit_finished_worker_result(run: Path, worker: staff.StaffRow, *,
         return WorkerResultReplay.RETRY
     passed = worker_panes.worker_pass(worker, run)
     runs = run / DETACHED_RUNS_DIR
-    for record in _registered_runs(runs, worker.id):
+    for record in sorted(_registered_runs(runs, worker.id), key=_finish_order):
         if (record["status"] != "finished" or record["staff_id"] != worker.id
                 or Path(record["session_dir"]).resolve() != run.resolve()
                 or not _worker_result_pending(record.get("delivery", ""))):
@@ -5064,7 +5077,7 @@ def resume_pending_worker_results(run: Path, identity: staff.StaffId) -> None:
                if record["staff_id"] == identity and (_result_retry_pending(record) or _can_resume_after_alert(record))]
     if len(pending) > 1:
         # Publish the oldest job first, even if the finisher already owns the folder.
-        pending.sort(key=lambda record: (record.get("finished_at", ""), record["run_id"]))
+        pending.sort(key=_finish_order)
         queued: list[Path] = []
         for record in pending:
             path = runs / f"{record['run_id']}.json"
@@ -5362,6 +5375,14 @@ def _alert_due(record: RunRecord, limit: int) -> bool:
         record.get("push_alert_delivery") or record.get("push_retries", 0) >= limit)
 
 
+def _count_failed_push(path: Path, delivery: str) -> None:
+    with record_lock(path):
+        current = _read_record(path)
+        if current.get("delivery") == delivery and _needs_push_retry(current):
+            current["push_retries"] = current.get("push_retries", 0) + 1
+            write_text_atomic(path, json.dumps(current, indent=2, sort_keys=True))
+
+
 def _retry_result_delivery_once(path: Path) -> RunRecord | SupervisedResultPruned | RetryResultDelivery:
     """Attempt one result retry after the completion lock is released."""
     limit = conf.read("detached_runs").whole("result_push_retries")
@@ -5401,11 +5422,7 @@ def _retry_result_delivery_once(path: Path) -> RunRecord | SupervisedResultPrune
             if _failed_pane_attempt(record) and delivery.startswith(DEFERRED_WORKER_RESULT):
                 return _read_record(path)
             if relay_retry and _result_push_failed(delivery) and not _pane_submission_not_started(delivery):
-                with record_lock(path):
-                    current = _read_record(path)
-                    if current.get("delivery") == delivery and _needs_push_retry(current):
-                        current["push_retries"] = current.get("push_retries", 0) + 1
-                        write_text_atomic(path, json.dumps(current, indent=2, sort_keys=True))
+                _count_failed_push(path, delivery)
             _send_staged_push_alert(path, check_receipt=True)
         current = _read_record_if_present(path)
         if current is None:
@@ -5865,6 +5882,9 @@ def _attempt_finished_delivery(path: Path, record: RunRecord) -> int:
                       else "the delivery process saved no outcome")
             _ = _save_delivery(path, _result_send_not_started(current, detail), if_current="")
         record = _read_record(path)
+        # A definite failure spends one attempt. An uncertain push starts receipt checks.
+        if record.get("delivery", "").startswith(FAILED_RESULT_PUSH):
+            _count_failed_push(path, record.get("delivery", ""))
     elif _waiter_result_retry_pending(record):
         result = _retry_result_delivery_once(path)
         if result is SupervisedResultPruned.REMOVED:
@@ -5920,9 +5940,9 @@ def command_deliver_finished(args: argparse.Namespace) -> int:
                 _remove_waiter_pin(record.get("waiter_pin", {}))
             with record_lock(path):
                 current = _read_record_if_present(path)
-                if current is not None and _waits_for_worker(current):
-                    if generation != _queue_stamp(job):
-                        return FINISH_RETRY_NOW
+                if generation != _queue_stamp(job):
+                    return FINISH_RETRY_NOW
+                if current is not None and (_waits_for_worker(current) or _failed_pane_attempt(current)):
                     _waiting_job(path).touch()
                 else:
                     _waiting_job(path).unlink(missing_ok=True)
@@ -6210,7 +6230,7 @@ def command_finish_folder(args: argparse.Namespace) -> int:
             now = time.monotonic()
             next_attempt = now + delay
             active = False
-            ready: dict[str, tuple[str, Path]] = {}
+            ready: dict[str, tuple[tuple[str, str], Path]] = {}
             paths = sorted(set(runs.glob("*.json")) | {exit_file.with_suffix(".json") for exit_file in runs.glob("*.exit")})
             if isinstance(changes, LocalReleaseEvents):
                 changes.wake_files = tuple(file for path in paths for file in (
@@ -6263,7 +6283,7 @@ def command_finish_folder(args: argparse.Namespace) -> int:
                             signaled.unlink(missing_ok=True)
                         if job.is_symlink() or waiting.exists():
                             owner = record["staff_id"] or record["worker"]
-                            candidate = (record.get("finished_at", ""), path)
+                            candidate = (_finish_order(record), path)
                             if owner not in ready or candidate < ready[owner]:
                                 ready[owner] = candidate
                 except (OSError, ValueError, SystemExit) as error:

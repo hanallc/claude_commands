@@ -839,7 +839,9 @@ Pruning keeps a director's finished run for `finished_director_run_keep_seconds`
 The start lock serializes orphan scans.
 Only one start cleanup runs per folder. A second cleanup skips a busy folder.
 Cleanup saves the byte position after the last complete line for receipts with a verified prefix.
-It reads new lines on append. It checks the prefix again for new receipts or a replacement transcript.
+When the transcript grows, cleanup checks the hash of all bytes before the saved position.
+If the hash matches, cleanup decodes only the new lines.
+Cleanup checks the receipts again after a prefix change, a new receipt, or a transcript replacement.
 The reaper saves an ended orphan as finished before it makes one delivery attempt.
 Its result names the waiter loss. An unreadable exit file leaves that run pending while the scan continues.
 The reaper alerts the director if a finished run still has a failed push and its supervisor is gone.
@@ -859,7 +861,8 @@ The memory test samples the waiter and its descendants and excludes the workload
 Each sample measures the sum of Pss and swap. The limit is `waiter.memory_limit_kb`.
 The delivery process sends again only when the previous attempt sent nothing.
 If a pane or relay does not confirm delivery, the delivery process checks for a receipt.
-After the last retry, the delivery process alerts the director and stops automatic retries.
+The first failed push counts toward the limit in `result_push_retries`.
+At the limit, the delivery process alerts the director and stops automatic retries.
 A worker event can resume a failed submission. An uncertain submission still needs a receipt.
 The alert holds the delivery lock through submission and records the outcome after sender acceptance or a logged failure.
 The next reap can recover an alert if the process exits before the record saves its outcome.
