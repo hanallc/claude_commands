@@ -3270,6 +3270,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertEqual(self.send_producer("Producer report.").outcome, "kept")
         key = review_hold.BatchRecipientKey("recipient")
         transcript = self.root / "recipient.jsonl"
+        boundary = transcript.write_bytes(b'{"type":"assistant"}\n')
         target = "uds:/fixture/relay.sock"
         timeout = answer(json.dumps({"success": False, "message": f"Failed to send to {target}: Timed out sending"}))
 
@@ -3296,6 +3297,11 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
             first = send.release_producer_batch(key)
             saved = review_hold.reserved_batch(key)
             assert isinstance(saved, review_hold.ReservedMessageBatch)
+            marker, = send.pending_deliveries(send.read_key_states()[saved.receipt]).values()
+            claim = marker.get("postmaster")
+            assert claim is not None and claim["stage"] == "relay-unconfirmed"
+            assert "transcript_receipt" in claim
+            self.assertEqual(list(claim["transcript_receipt"].get("offsets", {}).values()), [boundary])
             with mock.patch.object(send, "_owner_released", return_value=True):
                 recovered = send.release_producer_batch(key)
             relayed.assert_called_once()
@@ -3303,7 +3309,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
 
         self.assertIsInstance(first, send.UncertainRelayDelivery)
         self.assertEqual(recovered, send.Result("skipped", send.ONCE_ACCEPTED))
-        record, = transcript.read_text(encoding="utf-8").splitlines()
+        _, record = transcript.read_text(encoding="utf-8").splitlines()
         self.assertEqual(record.count("Batch receipt: "), 1)
         self.assertTrue(send.once_accepted(saved.receipt))
         self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
@@ -5163,6 +5169,46 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 source.unlink()
                 _ = key.state_path.write_bytes(saved_batch)
                 _ = (send.STATE / "keys.json").write_bytes(saved_keys)
+
+    def test_relay_checks_read_only_records_after_the_saved_byte_offset(self) -> None:
+        source = self.root / ".claude2/projects/original/recipient.jsonl"
+        source.parent.mkdir(parents=True)
+        text = "Batch receipt: current"
+        record = stream({"type": "user", "origin": {"kind": "peer"},
+                         "message": {"role": "user", "content": text}}).encode()
+        boundary = source.write_bytes(record)
+        with mock.patch.object(sessions, "transcript_locations", return_value=[source]):
+            receipt = send.RelayTranscriptReceipt(session="recipient", text=text,
+                                                  offsets=send.relay_transcript_offsets("recipient"))
+            self.assertFalse(send.relay_transcript_received(receipt))
+            self.assertIs(send.director_relay_transcript_received(receipt), False)
+            self.assertTrue(send.relay_transcript_received({"session": "recipient", "text": text}))
+            with source.open("ab") as output:
+                _ = output.write(record)
+
+            positions: list[int] = []
+
+            class CheckedTranscript(io.FileIO):
+                @override
+                def __next__(self) -> bytes:
+                    positions.append(self.tell())
+                    return super().__next__()
+
+            open_file = Path.open
+
+            def checked_open(path: Path, mode: str = "r", **_kwargs: object) -> object:
+                if path == source.resolve() and mode == "rb":
+                    return CheckedTranscript(path, mode)
+                return open_file(path, mode)
+
+            with mock.patch.object(Path, "open", autospec=True, side_effect=checked_open):
+                self.assertTrue(send.relay_transcript_received(receipt))
+                self.assertIs(send.director_relay_transcript_received(receipt), True)
+                self.assertTrue(send.scan_fallback_transcripts(receipt, {}))
+            self.assertEqual(positions, [boundary] * 3)
+            _ = source.rename(source.with_suffix(".old"))
+            _ = source.write_bytes(record)
+            self.assertTrue(send.relay_transcript_received(receipt))
 
     def test_director_receipt_scan_reads_each_real_transcript_once(self) -> None:
         projects = self.root / ".claude2/projects"
