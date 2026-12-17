@@ -9092,6 +9092,10 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
         login_state_unknown=problem.login_state_unknown) for problem in merged]
     hand_steps = tuple(render_status_problem(problem) for problem in merged if is_hand_step(problem))
     if local_sessions.claude_registry_unreadable:
+        rows = tuple(
+            replace(row, models_by_role={}, model_names_by_role={}, role_counts_by_machine={_session_counts_machine(): {}},
+                    role_counts=tuple(NoRoleCount() if role == "spare" else UnknownRoleCounts() for role in row.roles))
+            if row.tool == "claude" else row for row in rows)
         notes.append(f"{_session_counts_machine()}: Claude session registry unreadable. Claude session counts are unknown.")
     notes.extend(local_sessions.native_account_problems)
     if saved is not None and not saved.available:
@@ -11003,9 +11007,8 @@ def _count_role_sessions(rows: tuple[StatusRow, ...], observed: LocalRoleSession
                 named[role] = tuple(role_named)
         homes = row.codex_homes_with_same_login or (directory,)
         start = min((observed.running_since[home] for home in homes if home in observed.running_since), default=None)
-        unknown = row.tool == "claude" and observed.claude_registry_unreadable
         local_counts = {role: _role_session_counts(tuple(counts.get((directory, role), {}).values()), row.tool)
-                        for role in roles if role != "spare" and not unknown}
+                        for role in roles if role != "spare"}
         by_role = {role: RoleSessionCountsDocument(busy=count.busy, idle=count.idle, paused=count.paused,
                                                    exited=count.exited, total=count.total)
                    for role, count in local_counts.items()}
@@ -11014,17 +11017,16 @@ def _count_role_sessions(rows: tuple[StatusRow, ...], observed: LocalRoleSession
             running_since=start if start is not None else NoRunningSessionStart(),
             sessions=tuple(AccountSessionDocument(session=identity, state=state) for identity, state in sorted(members.items())),
             selected_roles=tuple(role for role in row.roles if role != "spare"),
-            models_by_role={} if unknown else models,
-            model_names_by_role={} if unknown else model_names,
+            models_by_role=models,
+            model_names_by_role=model_names,
             named_sessions_by_role=named,
             role_counts_by_machine={local: by_role},
-            role_counts=tuple(NoRoleCount() if role == "spare" else UnknownRoleCounts() if unknown
-                              else local_counts[role] for role in roles)))
+            role_counts=tuple(NoRoleCount() if role == "spare" else local_counts[role] for role in roles)))
     return tuple(counted), observed.inputs
 
 
 def _session_counts_machine() -> str:
-    return machines.this_machine()
+    return "mac" if sys.platform == "darwin" else "natedev"
 
 
 def _role_count_text(row: StatusRow, role: str) -> str:
