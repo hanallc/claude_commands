@@ -2534,12 +2534,6 @@ def texts(ids: list[str], approve: bool = False, *, runner: ProcessRunner = run_
     unknown = set(ids) - {entry.id for entry in entries}
     if unknown:
         raise ValueError("unknown push text ids: " + ", ".join(sorted(unknown)))
-    try:
-        sample_values = {(entry.id, example.name): push_samples.example_values(example)
-                         for entry in entries if not ids or entry.id in ids for example in entry.examples}
-    except push_samples.SampleAgentMissing as error:
-        print(f"review: {error}", file=sys.stderr)
-        return 2
     approvals: dict[str, dict[str, TextApproval]] = {}
     if approve and push_texts.REVIEWED_FILE.exists():
         approvals = text_approvals(cast(object, json.loads(push_texts.REVIEWED_FILE.read_text(encoding="utf-8"))))
@@ -2563,7 +2557,13 @@ def texts(ids: list[str], approve: bool = False, *, runner: ProcessRunner = run_
                 print(f"{entry.id} approved with the words {response.words!r}.")
                 continue
         for example in entry.examples:
-            rendered = push_texts.render_entry(entry, sample_values[(entry.id, example.name)])
+            # A typed approval above builds no example, so only an example reads the sample agent name.
+            try:
+                values = push_samples.example_values(example)
+            except push_samples.SampleAgentMissing as error:
+                print(f"review: {error}", file=sys.stderr)
+                return 2
+            rendered = push_texts.render_entry(entry, values)
             draft = Draft(rendered.sender, {"note": "0", "decision": "1", "blocked": "2"}[rendered.need],
                           rendered.posted_title, rendered.action, rendered.posted_body, False, rendered.session)
             if timeout_seconds is None:

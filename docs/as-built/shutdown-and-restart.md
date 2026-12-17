@@ -652,7 +652,7 @@ A completed recovery rerun restores the workers again.
 
 ## Producer launch and admission
 
-`resume morty`, `resume brain`, and `resume dwight` use `stop_resume.resume`.
+`resume <producer name>` uses `stop_resume.resume`.
 Account moves and restart share the same resume arguments, account selection, and pane launch code.
 Each producer uses its own tab in the `producers` workspace of the shared herdr session.
 `config/staff.conf` supplies the workspace through `producer_workspace`.
@@ -801,7 +801,7 @@ Prune keeps an override if an enrolled producer owns the name.
 It is separate from an admitted `StaffRow`.
 `producer_folder_root` in `config/staff.conf` defaults to `~/rust/hanadocs`.
 The first start requires `<root>/<name>/README.md`.
-Dwight uses `~/rust/hanadocs/dwight/README.md`.
+A producer named `ada` uses `~/rust/hanadocs/ada/README.md`.
 
 The first-start path uses this order:
 
@@ -1043,7 +1043,7 @@ Before a power-off, run `agents stop --all`.
 After login, run `agents restart`.
 
 `agents stop --all` selects live Claude and Codex rows on this machine from `staff.json`.
-The selection includes producers, such as brain, morty, and dwight.
+The selection includes producers, such as the List producer.
 A complete unscoped read prunes recorded rows whose sessions still run.
 Each prune checks current liveness again while it holds the row lock.
 A refused row lock preserves the entry.

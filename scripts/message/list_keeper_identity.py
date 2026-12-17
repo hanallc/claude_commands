@@ -18,9 +18,8 @@ class NoKeeperHolder:
 
 def holder() -> KeeperHolder | NoKeeperHolder:
     """Read the live record at each use; the retained local copy is never read."""
-    keeper = staff.list_keeper_id()
     try:
-        row = staff.snapshot().by_id(keeper) if keeper is not None else None
-    except staff.StaffUnreadable:
+        row = staff.snapshot().by_id(staff.list_keeper_id())
+    except (staff.StaffUnreadable, staff.ListKeeperUnset):
         return NoKeeperHolder()
     return KeeperHolder(row.current_session) if row is not None and row.kind == "producer" else NoKeeperHolder()

@@ -171,7 +171,7 @@ When you have no text for nate, end the turn with `—` alone.
     require nate's go. Ask him if the record lacks his order or the action goes past it.
   - `--from <name>` alone does not identify the List producer. The generated
     `Sender native id` line names the sending session, and the List producer's staff
-    row holds its id.
+    row holds its id. That row has the ID in `page.list.owner` of `config/console.conf`.
 - **The showrunner decides, without asking the user:**
   - merges and their order;
   - holds and landing calls. Only Nate through the holds registry and
@@ -722,7 +722,7 @@ each item in its `related_to` and `blocked_by`.
    send its producer one message in the same turn. Give the item number, the
    repo or worktree path, the branch, the base hash, the tip hash, and one line
    on what changed.
-   If the producer's session is unavailable, send the change to The List producer.
+   If the producer's session is unavailable, send the change to the List producer.
    The List producer reviews in the producer's place.
 2. **Wait in the line.** The review runs while the change waits in the merge
    line. Do not hold its test run for the review.

@@ -11,6 +11,7 @@ from typing import cast
 from unittest.mock import patch
 
 from scripts.agents.remote import local_machine
+from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import issues, record_store, staff
 from scripts.production.issues import Issue
@@ -25,6 +26,19 @@ class NumberedRecordsTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {
             "SHOWRUNNER_STATE_DIR": str(directory), "CONF_DIR": str(configuration)}))
         return directory
+
+    def test_an_unavailable_list_keeper_names_the_key_the_id_and_the_cause(self) -> None:
+        keeper = staff.StaffId("01a00000-0000-7000-8000-000000000001")
+        _ = self.list_directory(keeper)
+        settings = conf.read("console")
+        showrunner = staff.StaffRow(keeper, "showrunner", "keeper", staff.StaffRoot(), current_session=keeper)
+        cases = ((staff.StaffSnapshot(()), "no staff row has this ID"),
+                 (staff.StaffSnapshot((showrunner,)), "the row is a showrunner, not a producer"))
+        for members, cause in cases:
+            with self.subTest(cause=cause):
+                self.assertIsNone(record_store.list_keeper(settings, members))
+                self.assertEqual(record_store.list_keeper_unavailable(settings, members),
+                                 f"The List keeper is unavailable: page.list.owner is {keeper}, and {cause}.")
 
     def test_list_sequence_starts_from_records_and_the_migration_log(self) -> None:
         keeper = staff.StaffId("keeper")

@@ -81,9 +81,10 @@ def main(arguments: list[str] | None = None) -> int:
     args = parser.parse_args(arguments, namespace=Arguments())
     try:
         members = staff.snapshot()
-        keeper = record_store.list_keeper(conf.read_or_repository("console"), members)
+        settings = conf.read_or_repository("console")
+        keeper = record_store.list_keeper(settings, members)
         if keeper is None:
-            raise list_records.ListError("The List keeper is unavailable.")
+            raise list_records.ListError(record_store.list_keeper_unavailable(settings, members))
         caller = members.by_current_session(staff.caller_identity())
         if caller is None or caller.id != keeper.id:
             raise list_records.ListError("Only the List producer can run the List 2633 repair.")

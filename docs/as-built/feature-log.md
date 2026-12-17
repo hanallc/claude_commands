@@ -81,7 +81,7 @@ state: live
 summary: A number row shows the live value arriving through its cable.
 tags: [feature-log]
 unit:
-  - organon
+  - <unit name>
 ---
 <behavior>
 

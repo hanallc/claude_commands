@@ -11,7 +11,7 @@ from datetime import date
 from pathlib import Path
 from unittest import mock
 
-from scripts.production import change_review, list_destination, list_records, old_changes, staff, the_list
+from scripts.production import change_review, list_destination, list_records, old_changes, producer_names, staff, the_list
 from scripts.review_links import list_page
 
 
@@ -56,7 +56,7 @@ class RowTextTest(unittest.TestCase):
         owner = staff.StaffId("01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a")
         producer = staff.StaffRow(owner, "producer", "ada", staff.StaffRoot(), current_session=owner, former_names=("morty",))
         unit = staff.StaffRow(staff.StaffId("unit-id"), "unit", "grace", staff.ReportsTo(owner), current_session=owner)
-        names = old_changes.producer_names(staff.StaffSnapshot((producer, unit)))
+        names = producer_names.producer_names(staff.StaffSnapshot((producer, unit)))
         self.assertEqual(names, frozenset(("ada", "morty")))
         for note in ("Ada closed it after the check.", "morty: delivered on the Studio page."):
             self.assertEqual(old_changes.whole_item_change(_item(closing_words=note), names), "Repaired: the page stops")

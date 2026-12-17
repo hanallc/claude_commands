@@ -671,10 +671,10 @@ The [launch receipt contract](build-followups-fn-length-hook.md#production-launc
 
 ### The List: `the_list.py`
 
-The List keeps one Markdown record at `<SHOWRUNNER_STATE_DIR>/<morty staff id>/list/L<n>.md`.
+The List keeps one Markdown record at `<SHOWRUNNER_STATE_DIR>/<List producer staff id>/list/L<n>.md`.
 The default root is `~/.local/state/showrunner`.
 The CLI requires a producer staff row for commands other than confirmation.
-Morty's fixed staff ID selects the folder for each new item.
+The fixed staff ID of the List producer (`page.list.owner` in `config/console.conf`) selects the folder for each new item.
 The item's `owner` field names its showrunner.
 `nate` and `Not recorded` identify items without an assigned showrunner.
 The item's `producer` field stores the assigned producer's fixed staff ID.
@@ -730,18 +730,18 @@ The Studio shows the fixed status first in the left panel, with a green Done mar
 Linked changes supply review information on the List.
 The List shows a waiting panel while each unanswered question has a pending send or confirmed delivery.
 If a question send fails, the item shows Question not delivered.
-The `the_list.py list` command still shows the item when it is in morty's folder.
-The `the_list.py answer` command accepts answers from the saved recipient, the record keeper, or morty.
+The `the_list.py list` command still shows the item when it is in the folder of the List producer.
+The `the_list.py answer` command accepts answers from the saved recipient, the record keeper, or the List producer.
 A saved answer marks the item unread.
 Use `answer --keeper` to select the item's folder.
-Without `--keeper`, `answer` uses the caller's List folder if it holds the item, or morty's folder otherwise.
+Without `--keeper`, `answer` uses the caller's List folder if it holds the item, or the folder of the List producer otherwise.
 The fast check and model review run before the write lock.
 The save checks the question ID and the caller's permission again.
-`update` uses morty's folder by default.
+`update` uses the folder of the List producer by default.
 For a legacy item, use `the_list.py update --keeper <keeper> --id L<N> --next-step "<step>"`.
 A producer can name any keeper in `update`, but it updates only its own fields on items it produces.
 Each command refuses a `--keeper` that has no List folder.
-In a keeper folder other than morty's, `update` refuses `--producer` and `--owner`.
+In a keeper folder other than the List producer's, `update` refuses `--producer` and `--owner`.
 Add and update accept `Mon D`, `Mon D HH:MM ZONE`, `No ETA yet`, and `Delivered` as an ETA.
 The command selects the date nearest to today in the user's time zone.
 The record and log store a date-only ETA as an ISO date, such as `2026-11-20`, with kind `time or status`.
@@ -759,7 +759,7 @@ Other time fields accept offset ISO times and read a date as local midnight.
 An empty optional time removes that time.
 
 1. Add an item with `the_list.py add --item-type <type> --owner <showrunner staff id> --title <text> --source <source>`.
-2. Use `add --number <n>` as morty to advance the sequence to a specified number.
+2. Use `add --number <n>` as the List producer to advance the sequence to a specified number.
 3. Change fields with `update --id L<n> --source <source>` and the corresponding field options.
 4. Park or unpark an item with `park --id L<n> --until <condition> --source <source>`.
    Use a time or `delivered` to park. Use an empty condition to unpark.
@@ -778,16 +778,16 @@ An empty optional time removes that time.
     Clear the item with `top-priority --id <n> --clear --user-words "<nate's words>"`.
     Set and clear require `--id` as the first argument after `top-priority`.
     Set and clear require nate's words and save them in the item log.
-    A producer can name only its own item. Morty can name the item of any producer.
+    A producer can name only its own item. The List producer can name the item of any producer.
 
 `ask` adds an `Ask` to the item's `asks` field and prints `L<n> A<k>`.
 The ids are `A1`, `A2` and on for each item.
-Only the item's producer or morty can open an ask. The target must have a staff row.
+Only the item's producer or the List producer can open an ask. The target must have a staff row.
 `--config` marks a settings.json, CLAUDE.md or config change. The page shows the same button for it.
 Each ask stores the kind, What, Why, the target, the config flag, the opened time, the closed time and the go id.
 The frontmatter stores the asks as JSON. Old records without the field load with no asks and are not written.
 An open ask makes the item unread, and the log gets an “Ask opened” line.
-Only the item's producer or morty can withdraw an ask.
+Only the item's producer or the List producer can withdraw an ask.
 Withdrawal closes the ask without a go id and saves a withdrawal flag.
 The log records “Ask withdrawn” with the ask, the caller's staff name and the reason.
 The List removes the button for the withdrawn ask. `go_check.py` refuses it.
@@ -824,7 +824,7 @@ The same save clears their deadlines.
 Runs awaiting the owner instruction keep their delivery state.
 The next run stays scheduled.
 The record keeps its earlier log entries when the schedule changes or ends.
-A producer can change its own schedules. Morty can change all schedules.
+A producer can change its own schedules. The List producer can change all schedules.
 Herdr upkeep starts the List check on natedev after it restores the shared server.
 The check runs as the systemd user unit `the-list-scheduled` (`the_list.py fire-scheduled`), so it does not use the upkeep time limit.
 Only one check runs at a time: upkeep starts no second unit while one is active.
@@ -857,7 +857,7 @@ The same save records the other runs older than two intervals as missed.
 
 Use `the_list.py confirm --id L<n>` to confirm the latest active run.
 The start message includes `--run` to select that exact run.
-The owner saved for that run or morty can confirm.
+The owner saved for that run or the List producer can confirm.
 On the Mac, the command forwards the confirmation to natedev.
 The confirmation time starts when the sender accepts the owner's instruction or the List marks its delivery uncertain.
 If the confirmation time passes, the List sends one message to the producer and logs "No confirmation" on the item.
@@ -874,7 +874,7 @@ The List page and the command show the saved update time beside the latest statu
 They include the date for updates from another day.
 The page shows the time of each log entry beside its source.
 The command refuses a `--source` that ends with a clock time.
-Morty can use every command.
+The List producer can use every command.
 A unit or showrunner can update the latest status, next step and ETA of its own item.
 The owner update marks the item unread and sends no message to the producer.
 A field update on a Question leaves the unread mark.
@@ -890,30 +890,30 @@ They can also use `--owner`, `--producer`, `--related-to`, `--blocked-by`, `--ev
 Their updates use the caller's staff name as the log source.
 Their `add` can set `--producer` to their own name or staff ID. The item goes to the caller by default.
 The CLI refuses another producer and `--number` on their `add`.
-The CLI saves new items in morty's store on the machine where it runs. Every producer runs on natedev.
-`park`, `unpark`, `close`, and `reopen` use morty's folder. Producers can run them on their own items.
+The CLI saves new items in the store of the List producer on the machine where it runs. Every producer runs on natedev.
+`park`, `unpark`, `close`, and `reopen` use the folder of the List producer. Producers can run them on their own items.
 These commands require `--source` and use its words as the log source.
 Close clears the parking time.
 The writer checks the assigned producer under the same lock as the save.
-Only morty can change the producer of an existing item.
-Only morty can run `mark-read`, `clean-evidence`, `link`, and `unlink`.
+Only the List producer can change the producer of an existing item.
+Only the List producer can run `mark-read`, `clean-evidence`, `link`, and `unlink`.
 
-Morty uses `--producer <name or staff id>` on add or update to assign an item.
-New items that morty adds without `--producer` default to morty.
-An assignment that morty makes to another producer sends two notices after the save.
+The List producer uses `--producer <name or staff id>` on add or update to assign an item.
+New items that the List producer adds without `--producer` default to the List producer.
+An assignment that the List producer makes to another producer sends two notices after the save.
 When another producer adds their own item, the CLI sends only the showrunner notice after the save.
 The producer gets the title, showrunner, and List commands.
 The current showrunner gets the title, producer, and where to send design questions.
 The sender checks the fixed staff ID, required role, and current session before each delivery attempt.
 If the recipient is offline, the notice fails and stays unsent.
-If a producer that morty assigned retires before the staff refresh, the CLI reports the failed producer notice.
+If a producer that the List producer assigned retires before the staff refresh, the CLI reports the failed producer notice.
 The showrunner gets a notice that the saved assignment needs a new producer.
 When the Owner has no current showrunner row, the CLI reports a failed showrunner notice.
 When the staff refresh fails, the CLI reports the saved item ID and the notices it could not send.
 The CLI exits nonzero if a notice fails. The saved assignment stays in place.
-An unchanged producer or an assignment to morty sends no notice.
+An unchanged producer or an assignment to the List producer sends no notice.
 
-Add and update accept `--unit`, `--state`, `--next-check`, `--eta`, and `--requested-by nate|dwight`.
+Add and update accept `--unit`, `--state`, `--next-check`, `--eta`, and `--requested-by nate|<staff id>`.
 They also accept `--next-step`, `--latest-status`, `--evidence`, `--add-evidence`, and `--done-when`.
 Update also accepts `--description` and logs the change.
 Only nate can change a Description that he saved in Studio.
@@ -944,7 +944,7 @@ Closing or delivering a prerequisite keeps its dependents' conditions and moves 
 
 Use `the_list.py tag --id L<n> --add <tag>` to add a tag. An item has at most `max_tags` tags (`config/the_list.conf`, 3); a save refuses one more.
 Use `--remove <tag>` to remove it.
-Morty supplies `--source`. For other producers, the command uses the caller's staff name.
+The List producer supplies `--source`. For other producers, the command uses the caller's staff name.
 The writer checks the assigned producer under the write lock.
 Tags use lowercase text and one space between words.
 A tag cannot contain a comma or a line break.
@@ -958,7 +958,7 @@ A tag change preserves the unread state.
 Repeat `--tag <tag>` on `the_list.py list` to require all selected tags.
 
 Closed and removed records remain on disk with their time, closing words, and log.
-The `.next-number` record in morty's List folder stores the next number.
+The `.next-number` record in the List folder of the List producer stores the next number.
 The `.list-handoffs.json` index in the showrunner state folder names each List row with a filed exchange key or a report key.
 Each List save updates the index under `.list-handoffs.lock` and writes it only when its content changes.
 Review handoffs read the index and load only the rows that hold a wanted key, so the status line does not watch every List row.
@@ -988,7 +988,7 @@ Items with active parks and Closed items remain hidden by default.
 
 `load`, `records`, `table`, and the write functions share this store with future console callers.
 `records` watches the folder and record paths, reports invalid records, and preserves their files.
-`create_records` validates a complete typed batch before writing into morty's empty List folder without a counter.
+`create_records` validates a complete typed batch before writing into the empty List folder of the List producer without a counter.
 It reserves the highest number in the batch before it writes any records.
 It checks forward references and cycles under the same lock as other writes.
 The one-off converter lives outside the repository and uses this API.
@@ -997,7 +997,7 @@ Removed items become Closed records with their recorded removal times and words.
 A completed apply run records source and record hashes; an exact rerun prints `unchanged`.
 A partial apply run refuses another apply run.
 The converter reads question counts but does not create items from them.
-Morty writes items only through `the_list.py`; the old source files remain read-only.
+The List producer writes items only through `the_list.py`; the old source files remain read-only.
 The page and feedback delivery belong to later phases.
 
 ### Investigations: `investigation.py`
@@ -1580,7 +1580,7 @@ An unstaffed session requires an explicit native id and an explicit unit name.
 
 - **Queued messages.** `sessions.addressed` resolves a staff name through its fixed staff ID and `current_session`. Explicit `session:` and `uds:` addresses select native records. Registry names and former names do not select recipients. A named recipient uses `STATE/queue/staff_<staff id>.jsonl`. An explicit session address uses `session-<session id>.jsonl`. A session drains its native keys, its socket key, and its fixed staff key. Queue entries retain their stable owner across session changes. A delivered keyed message removes its queued copy. `send.py retire` removes the selected queued messages. The one-off `convert_queue_keys.py` program moves current staff-name queue files into their staff ID files. Its default mode only prints the moves.
   Unit names also accept the form from `copies.unit_owner`.
-  Morty uses its staff row. Without that row, `send.py` refuses the name `morty` as it refuses each name without a row.
+  The List producer uses its staff row. Without that row, `send.py` refuses its name as it refuses each name without a row.
   Postmaster replies use explicit session addresses.
   `postmaster`, `sdlc-merge-gate`, and `natedev` have staff rows.
 
@@ -1862,7 +1862,7 @@ A partial discovery retains watchdog recovery evidence for unobserved production
 
 - **`unit_status.sh`** `waiting_on_user`: nothing when a spinner shows in the last 12 lines; `FORM WAITING on you in <unit>: …` for `Enter to select`. Otherwise it reads the last turn-end line (`^\s*(— )?(holding|gate|decision|blocked|done):`). `decision`, `gate` and `blocked` are waits on the user: first sight prints `=== DECISION for you from <unit> ===` … `=== end <unit> ===` and records the key in `decisions_seen`; a repeat prints `STILL WAITING on you, <unit>: …`. A wait naming `showrunner` or a peer unit (whole word) is the showrunner's: no wait line, and only `blocked:` prints `BLOCK in <unit>, open <age>: …`, aged from `blocks_open`. Any other turn-end clears the block entry.
 
-- **A hold with a stated end (2026-10-17).** A `holding:` turn-end with a future time stays silent until that time, including near compaction. The idle clock starts after the hold ends. The outside-party rule then decides whether the unit receives a bump. `stated_hold_end(line, now, zone)` takes the latest `HH:MM` in the line. An optional `YYYY-MM-DD` or `MM-DD` can precede it. The time uses the production's zone unless `UTC` or `GMT` follows it. A time without a date, or a date without a year, uses the occurrence nearest now (`hold_days`). Thus, `until 01:00` read at 23:00 means tomorrow. `since 23:50` read at 00:10 means yesterday. `Thu 10-22 11:47 EDT` means the nearest 22 October. A hold has no upper limit because real holds can last days. The watcher bumped mul_add at 05:32 during a measurement window whose stated end was 16:09.
+- **A hold with a stated end (2026-10-17).** A `holding:` turn-end with a future time stays silent until that time, including near compaction. The idle clock starts after the hold ends. The outside-party rule then decides whether the unit receives a bump. `stated_hold_end(line, now, zone)` takes the latest `HH:MM` in the line. An optional `YYYY-MM-DD` or `MM-DD` can precede it. The time uses the production's zone unless `UTC` or `GMT` follows it. A time without a date, or a date without a year, uses the occurrence nearest now (`hold_days`). Thus, `until 01:00` read at 23:00 means tomorrow. `since 23:50` read at 00:10 means yesterday. `Thu 10-22 11:47 EDT` means the nearest 22 October. A hold has no upper limit because real holds can last days. The watcher bumped a unit at 05:32 during a measurement window whose stated end was 16:09.
 
 ### Staff relationships
 

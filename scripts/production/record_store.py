@@ -108,11 +108,14 @@ class RecordKind(StrEnum):
 
 
 def configured_list_producer(settings: conf.ConfigRead, members: staff.StaffSnapshot) -> staff.StaffRow | None:
-    """Read the producer that owns the List."""
-    configured = settings.origin("page.list.owner", str)
-    if isinstance(configured, conf.UnavailableValue):
+    """Read the producer that owns the List; give None when the key gives no staff ID.
+
+    list_keeper_unavailable says why no row is found.
+    """
+    keeper = staff.list_keeper_id_if_set(settings)
+    if keeper is None:
         return None
-    row = members.by_id(staff.StaffId(configured.value))
+    row = members.by_id(keeper)
     return row if row is not None and row.kind in ("producer", "test_producer") else None
 
 
@@ -124,6 +127,30 @@ def list_keeper(settings: conf.ConfigRead, members: staff.StaffSnapshot) -> staf
             or isinstance(row.worktree, staff.RemovedWorktree)):
         return None
     return row
+
+
+def list_keeper_unavailable(settings: conf.ConfigRead, members: staff.StaffSnapshot) -> str:
+    """Say why list_keeper gives no row: name the key, the staff ID and the cause."""
+    try:
+        keeper = staff.list_keeper_id(settings)
+    except staff.ListKeeperUnset as error:
+        return f"The List keeper is unavailable: {error}"
+    row = members.by_id(keeper)
+    if row is None or row.id not in members.rows_by_id:
+        cause = "no staff row has this ID"
+    elif row.kind not in ("producer", "test_producer"):
+        cause = f"the row is a {row.kind}, not a producer"
+    elif row.id in members.pending_retire:
+        cause = "the row waits for retirement"
+    elif isinstance(row.exited, staff.Exited):
+        cause = "the row has an exit record"
+    elif isinstance(row.doc, staff.WrappedDoc):
+        cause = "the row has a wrapped document"
+    elif isinstance(row.worktree, staff.RemovedWorktree):
+        cause = "the row has a removed worktree"
+    else:
+        cause = "the row is active"
+    return f"The List keeper is unavailable: {staff.LIST_KEEPER_KEY} is {keeper}, and {cause}."
 
 
 def record_owner(kind: RecordKind, issue: Issue, legacy_owner: str) -> staff.StaffId:
@@ -1642,9 +1669,10 @@ class NumberedRecords:
         return self.folder() / ".next-number"
 
     def require_list_keeper(self) -> None:
-        keeper = list_keeper(conf.read_or_repository("console"), staff.snapshot())
+        settings, members = conf.read_or_repository("console"), staff.snapshot()
+        keeper = list_keeper(settings, members)
         if keeper is None:
-            raise self.error_type("The List keeper is unavailable.")
+            raise self.error_type(list_keeper_unavailable(settings, members))
         if self.collection != "list" or self.prefix != "L" or keeper.id != self.owner:
             raise self.error_type(f"only {keeper.name}'s List folder can allocate List numbers")
 

@@ -35,7 +35,7 @@
 
 #### Work Order
 
-**Goal:** Morty's identity comes from the producer row named `morty`; `MORTY_NATIVE_ID` and the authority mark are gone.
+**Goal:** The identity of the List producer comes from its staff row, found by `staff.list_keeper_id()`; `MORTY_NATIVE_ID` and the authority mark are gone.
 
 **Spec:**
 - `list_keeper_identity.holder()` reads the List producer's row by `staff.list_keeper_id()` from `staff.snapshot()` and returns `KeeperHolder(native)`.
@@ -51,7 +51,7 @@
 - Update the as-built documents and `commands/showrunner/units.md` in the same commit.
 
 **Files:**
-- `scripts/message/list_keeper_identity.py` — staff read in place of the config read.
+- `scripts/message/list_keeper_identity.py` — one staff read by the staff ID that `staff.list_keeper_id()` reads from config.
 - `scripts/message/send.py` — docstring, `_native_address_matches`, the sender stamp lines.
 - `scripts/production/session_staff.py`, `scripts/production/staff_sources.py` — one `holder()` read for each report.
 - `config/send.conf` — remove the key.

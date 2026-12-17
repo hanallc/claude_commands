@@ -1419,15 +1419,15 @@ class TheListTests(unittest.TestCase):
         changes = list(the_list.log_field_changes(list_records.load(MORTY.id, item.id)))
         self.assertEqual(changes[1:], [{"requested_by": list_records.RequestedBy.NATE}, {}])
 
-    def test_an_old_record_that_names_its_producer_requester_reads_as_the_staff_id(self) -> None:
+    def test_an_old_record_that_names_its_producer_requester_is_refused_until_the_repair(self) -> None:
+        # repair_list_requesters.py writes the staff ID into each old record one time before the merge.
         item = self.add(changes={"requested_by": OTHER.id})
         path = list_records.folder(MORTY.id) / f"{item.id}.md"
         text = path.read_text()
         self.assertIn(OTHER.id, text)
         _ = path.write_text(text.replace(OTHER.id, OTHER.name))
-        saved = list_records.load(MORTY.id, item.id)
-        self.assertEqual(saved.requested_by, OTHER.id)
-        self.assertEqual(next(the_list.log_field_changes(saved))["requested_by"], OTHER.id)
+        with self.assertRaisesRegex(list_records.ListError, "invalid requester"):
+            _ = list_records.load(MORTY.id, item.id)
 
     def test_commands_preserve_fields_text_and_history(self) -> None:
         content = "Use the result.\r\n\n\n## Latest status\n\nThis heading stays in the text.\n"
@@ -1435,7 +1435,7 @@ class TheListTests(unittest.TestCase):
             "--number", "106", "--source", "nate", "--state", "Working", "--unit", "unit-board",
             "--next-check", "2026-11-16T19:00:00+00:00", "--eta", "Nov 16 15:00 EST",
             "--next-step", content, "--latest-status", content, "--evidence", content, "--done-when", content,
-            "--requested-by", "dwight")
+            "--requested-by", OTHER.id)
         self.assertEqual(result, (0, "L106\n", ""))
         item = list_records.load(MORTY.id, "L106")
         self.assertEqual((item.number, item.owner, item.unit, item.state, item.requested_by),
@@ -4068,7 +4068,6 @@ the_list.fire_scheduled(timedelta(minutes=2))
             (BOB.current_session, (), BOB.id),
             (BOB.current_session, ("--requested-by", "nate"), list_records.RequestedBy.NATE),
             ("", (), list_records.RequestedBy.NATE),
-            ("", ("--requested-by", "dwight"), OTHER.id),
             ("", ("--requested-by", BOB.id), BOB.id),
         )
         for number, (session, options, expected) in enumerate(cases, 1):
@@ -4082,6 +4081,10 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 added = item.log[0].what
                 assert isinstance(added, list_records.FieldChange)
                 self.assertEqual(added.fields.get("requested_by"), expected)
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": ""}):
+            self.assertEqual(self.command("add", "--item-type", "Task", "--title", "New item", "--owner", RUNNER.id,
+                                          "--source", "terminal", "--requested-by", OTHER.name),
+                             (1, "", "the_list: invalid requester\n"))
 
     def test_add_refuses_an_unknown_cli_session_even_with_an_explicit_requester(self) -> None:
         for key in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"):

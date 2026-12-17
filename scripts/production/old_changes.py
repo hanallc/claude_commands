@@ -22,8 +22,9 @@ import tempfile
 
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
-from scripts.production import change_reasons, change_review, item_refs, list_destination, list_records, staff, the_list
-from scripts.production.development_roles import base_kind
+from scripts.production import (
+    change_reasons, change_review, item_refs, list_destination, list_records, producer_names, staff, the_list,
+)
 from scripts.review_links import review_events
 
 OLD_VERDICT = "before Dec 16, no check"
@@ -131,12 +132,6 @@ def _words(text: str) -> str:
     return " ".join(text.split())
 
 
-def producer_names(record: staff.StaffSnapshot) -> frozenset[str]:
-    """The current and former names of each producer in the staff record, casefolded (List 2946)."""
-    return frozenset(name.casefold() for row in record.all_rows if base_kind(row.kind) == "producer"
-                     for name in row.current_and_former_names)
-
-
 def close_note(closing: str, producers: frozenset[str]) -> bool:
     """True when closing words are a note about the close: a fixed note start, or a producer name first."""
     first = _FIRST_WORD.match(closing)
@@ -201,7 +196,7 @@ def planned(paths: Sequence[Path], *, every_item: bool = False) -> Plan:
     existing = _rows(paths)
     linked = {_item(row) for _, row in existing}
     lists = producer_lists(items, existing)
-    producers = producer_names(staff.snapshot())
+    producers = producer_names.producer_names(staff.snapshot())
     merges: dict[str, dict[str, tuple[MergeText, str]]] = {}
     later: set[str] = set()
     for repository, owner in REPOSITORIES.items():

@@ -195,8 +195,15 @@ def _forget_producer_creation(row: staff.StaffRow) -> None:
                 path.unlink(missing_ok=True)
 
 
+def _list_keeper_id() -> staff.StaffId:
+    try:
+        return staff.list_keeper_id()
+    except staff.ListKeeperUnset as error:
+        raise ValueError(str(error)) from error
+
+
 def _protect_list_producer(row: staff.StaffRow) -> None:
-    if row.id == staff.list_keeper_id():
+    if row.id == _list_keeper_id():
         raise ValueError(f"{row.name}: keep the List producer")
 
 
@@ -581,10 +588,10 @@ def _retire(row: staff.StaffRow, record: staff.StaffSnapshot, path: Path, to: st
         raise ValueError(str(error)) from error
     if questions:
         raise ValueError(f"{row.name}: close its open questions before retirement")
-    keeper_id = staff.list_keeper_id()
-    keeper = record.by_id(keeper_id) if keeper_id is not None else None
+    keeper_id = _list_keeper_id()
+    keeper = record.by_id(keeper_id)
     if keeper is None:
-        raise ValueError("no List producer row")
+        raise ValueError(f"no staff row has the List producer ID {keeper_id} from {staff.LIST_KEEPER_KEY}")
     saved: dict[str, object] = _read(path)
     if saved and (session := _text(saved, "session")) != row.current_session:
         raise ValueError(f"{row.name}: retirement belongs to session {session}. Current session is {row.current_session}.")
