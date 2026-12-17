@@ -1251,15 +1251,35 @@ def transcript_stream(row: staff.StaffRow, source: Path) -> str:
     return f"{row.current_session}:{uncompressed_path(source.resolve())}"
 
 
+def result_cursor_path(stream: str, receipt: str = "") -> Path:
+    from scripts.message import review_hold
+
+    name = hashlib.sha256((stream + "\0" + receipt).encode()).hexdigest()
+    return review_hold.message_state_directory() / "result-cursors" / name
+
+
+def result_record_digest(previous: str, data: bytes) -> str:
+    """Link each result record to all earlier records with a finalized digest."""
+    return hashlib.sha256(bytes.fromhex(previous) + data).hexdigest()
+
+
 def transcript_record_cursors[T: str | dict[str, object] | worker_admission.TornTranscriptRecord](
     entries: Iterable[T], stream: str,
 ) -> Generator[tuple[T, TranscriptCursor]]:
     """Identify each record by its position and the hash of the transcript prefix."""
     prefix = hashlib.sha256()
+    chain = prefix.hexdigest()
     for position, entry in enumerate(entries, 1):
         data = None if isinstance(entry, worker_admission.TornTranscriptRecord) else entry
-        prefix.update(json.dumps(data, sort_keys=True).encode() + b"\n")
-        yield entry, TranscriptCursor(stream, position, prefix.hexdigest())
+        encoded = json.dumps(data, sort_keys=True).encode() + b"\n"
+        prefix.update(encoded)
+        chain = result_record_digest(chain, encoded)
+        digest = prefix.hexdigest()
+        if b"Detached run: " in encoded:
+            # Older receipts and all other turns still use the original prefix digest.
+            if result_cursor_path(stream, chain).is_file():
+                digest = chain
+        yield entry, TranscriptCursor(stream, position, digest)
 
 
 def transcript_turn_boundary(fields: dict[str, object]) -> bool:
