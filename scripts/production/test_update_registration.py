@@ -477,9 +477,9 @@ class QuestionIdentityTests(RegistrationFixture):
         self.assertTrue(rows, "The filed question needs a canonical record")
         self.assertEqual(rows[-1]["asked_by"], self.asker_id)
 
-    def question_rows(self) -> list[dict[str, object]]:
+    def question_rows(self, name: str = "example") -> list[dict[str, object]]:
         with mock.patch.dict(os.environ, self.env), production_paths(self.env):
-            records = registration.question_records(read_production("example"), registration.QuestionStaff.read())
+            records = registration.question_records(read_production(name), registration.QuestionStaff.read())
             return [dict(record.item) for record in records if record.status == "open"]
 
     @contextmanager
@@ -1367,7 +1367,7 @@ class QuestionIdentityTests(RegistrationFixture):
         self.assertIn("Keep the layout?", listed.stdout)
         answered = self.run_command("answer", "--item", "Choose the layout")
         self.assertEqual(answered.returncode, 0, answered.stdout + answered.stderr)
-        self.assertEqual(self.question_rows(), [])
+        self.assertEqual(self.question_rows("different-display-name"), [])
         self.assertFalse(timer.exists())
         self.assertFalse((self.state / "showrunner/outstanding/example.json").exists())
 

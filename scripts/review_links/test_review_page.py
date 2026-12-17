@@ -24,7 +24,7 @@ import tempfile
 import time
 import threading
 from collections.abc import Buffer, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from datetime import date, datetime, timedelta, tzinfo
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12919,7 +12919,6 @@ window.fetch=async(url,options={})=>{
                 markup = page.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>', 1)
                 self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
 
-    @patch.object(record_store, "list_keeper", new=Mock(return_value=None))
     def new_item_filter_page(self, kind: new_item_dialog.SubmissionKind | Literal['enhancement'], *,
                              matches_filters: bool = False, hold_review_only: bool = False,
                              clears_hidden_notice: bool = False) -> bytes:
@@ -12934,7 +12933,8 @@ window.fetch=async(url,options={})=>{
         if matches_filters:
             request = replace(request, words='Keep this question too.')
         delivery = review_submissions.InitialDelivery() if proposal else review_submissions.NO_INITIAL_DELIVERY
-        created = cache.create_submission(request, initial_delivery=delivery)
+        with patch.object(record_store, "list_keeper", return_value=None) if kind == new_item_dialog.SubmissionKind.QUESTION else nullcontext():
+            created = cache.create_submission(request, initial_delivery=delivery)
         fresh = cache.get()
         expect_report = filed_kind in (new_item_dialog.SubmissionKind.BUG, new_item_dialog.SubmissionKind.INVESTIGATION)
         values: dict[str, object] = {

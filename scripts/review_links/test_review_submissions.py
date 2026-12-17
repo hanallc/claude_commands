@@ -1852,6 +1852,7 @@ class ReviewSubmissionTests(unittest.TestCase):
                 if kind in (submissions.SubmissionKind.INVESTIGATION, submissions.SubmissionKind.BUG):
                     self.assertEqual(investigation.load(OWNER, saved.id).answer, reply)
 
+    @legacy_question_store()
     def shared_question_title(self, title: str) -> tuple[update_registration.QuestionRecord, submissions.SavedSubmission]:
         scope = read_production(OWNER, self.members)
         parts = update_registration.QuestionParts(ask=title, context='Ordinary context.', items=[], recommend='', choices=[])
@@ -3343,6 +3344,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertEqual((restored.key, restored.path), (proposal.key, proposal.path))
         self.assertTrue(proposal.path.exists())
 
+    @legacy_question_store()
     def test_f032_mark_important_uses_the_sent_question_key(self) -> None:
         title = 'Check the shared title'
         sent = submissions.submit(replace(request(submissions.SubmissionKind.QUESTION), words=title))
@@ -3398,6 +3400,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         with patch.object(proposal_issue, 'find_review_proposal', side_effect=AssertionError('Retry scanned the store.')):
             self.assertEqual(submissions.submit(payload), saved)
 
+    @legacy_question_store()
     def test_f021_next_displays_the_command_that_closes_only_the_sent_question(self) -> None:
         title = 'Check the shared title'
         payload = replace(request(submissions.SubmissionKind.QUESTION), words=title)

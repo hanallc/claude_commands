@@ -32,7 +32,7 @@ from scripts.production import (
     behavior_check, behavior_request, behavior_review, nate_turns, record_store, session_staff, staff, the_list,
     update_registration, worker,
 )
-from scripts.review_links import list_draft, question_record, reply_proofs, review_events, review_items
+from scripts.review_links import answer_sources, list_draft, question_record, reply_proofs, review_events, review_items
 
 
 CLEAR_REPLY = '[{"test":"test_fixture.py::test_move","finding":"none"}]'
@@ -994,6 +994,8 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         records = update_registration.question_records_for_owner(self.producer.id, strict=True)
         self.assertEqual(len(records), 1)
         question = records[0]
+        if not update_registration.list_question_path(question.path):
+            answer_sources.file_saved_question(question, staff.snapshot())
         item, = the_list.records(self.keeper.id)
         origin = item.native_question
         assert isinstance(origin, list_records.NativeQuestionItem)

@@ -378,6 +378,7 @@ class RegistrationTests(RegistrationFixture):
                     self.assertEqual(self.question_record_path("Choose the layout").read_bytes(), before)
                     self.assertEqual([row["text"] for row in self.open_rows()], ["Choose the layout"])
 
+    @legacy_question_store()
     def test_replacement_names_legacy_invalid_titles_and_keeps_their_records(self) -> None:
         for title in ("x" * 101, "Choose the layout\nFull context"):
             with self.subTest(title=title):
@@ -461,9 +462,9 @@ class RegistrationTests(RegistrationFixture):
         done = self.run_command('answer','--item','Choose the layout')
         self.assertEqual(done.returncode,0,done.stdout+done.stderr)
         self.assertEqual(registration.answered_items(self.outstanding(),datetime.now(timezone.utc)+timedelta(days=3)),[])
-        saved = frontmatter(path)
-        self.assertEqual(saved['status'],['closed'])
-        self.assertIn('Keep the plain layout.',saved['registration'][0])
+        saved = registration.read_question_record(path, self.owner_id)
+        self.assertEqual(saved.status, 'closed')
+        self.assertIn('Keep the plain layout.', saved.item.get('review_log', ''))
 
     @legacy_question_store()
     def test_shared_proposals_and_questions_follow_staff_rename_and_transfer_without_rewrites(self) -> None:
@@ -529,13 +530,13 @@ class RegistrationTests(RegistrationFixture):
             original = self.open_rows()[0]
             answered = self.run_command("answer", "--item", title)
             self.assertEqual(answered.returncode, 0, answered.stdout + answered.stderr)
-            self.assertIn("status: closed", path.read_text().splitlines())
+            self.assertEqual(registration.read_question_record(path, self.owner_id).status, "closed")
             moment = first + timedelta(minutes=minutes)
             _ = self.run_ask(title, "Keep this layout?")
         reopened = self.open_rows()[0]
         self.assertNotEqual(self.question_record_path(title), path)
         self.assertEqual((original["review_id"], reopened["review_id"]), ("Q1", "Q2"))
-        self.assertIn("status: closed", path.read_text().splitlines())
+        self.assertEqual(registration.read_question_record(path, self.owner_id).status, "closed")
         return original["since"], reopened["since"]
 
     def test_reopening_a_question_in_a_later_minute_changes_since(self) -> None:
@@ -805,6 +806,7 @@ class RegistrationTests(RegistrationFixture):
         self.assertEqual(list(folder.glob("question-*.md")), records)
         self.assertEqual({path: (path.read_bytes(), path.stat().st_mtime_ns) for path in paths}, before)
 
+    @legacy_question_store()
     def test_stopped_list_rewrites_keep_prior_questions_and_ask_retry_registers_once(self) -> None:
         for action in ("ask", "mark-important", "questions"):
             with self.subTest(action=action):

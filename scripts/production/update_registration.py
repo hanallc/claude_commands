@@ -2147,11 +2147,17 @@ def _save_refusal_question(path: Path, owner: staff.StaffId, asker: staff.StaffR
     record = QuestionRecord(path, owner, asker.id, item, "open")
     members = staff.snapshot()
     with wrap_question_locks(owner, wait=False), question_numbers(wait=False) as numbers:
-        identity = numbers.next_id(path.parent)
-        record.item["review_id"] = identity
-        record = _allocate_question(record, members)
-        with numbers.write(record.path, identity, owner, folder=path.parent, new_record=True):
-            _create_question(record, members)
+        try:
+            identity = numbers.next_id(path.parent)
+        except OSError as error:
+            # An unrelated unreadable note can prevent safe number allocation.
+            print(f"refused-actions: cannot assign a question number: {error}", file=sys.stderr)
+            _write_question_text(record, _question_text(record, new_record=True), numbers)
+        else:
+            record.item["review_id"] = identity
+            record = _allocate_question(record, members)
+            with numbers.write(record.path, identity, owner, folder=path.parent, new_record=True):
+                _create_question(record, members)
     console_text.clear_refusal(key)
     return record
 

@@ -556,6 +556,7 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertNotEqual(replacement.path, withdrawn.path)
         self.assertCountEqual(self.questions(), [withdrawn, replacement])
 
+    @legacy_question_store()
     def test_a_close_by_nate_ends_the_card_for_the_refusal(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)
         self.scan()
@@ -575,6 +576,7 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(error.getvalue(), f"nate closed question {number} for this refusal. File no new question for it.\n")
         self.assertEqual(self.questions(), [closed])
 
+    @legacy_question_store()
     def test_reread_refreshes_pending_and_file_requires_withdrawal_of_the_open_card(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)
         self.scan()
@@ -1486,6 +1488,7 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertEqual(output.getvalue(), "unchanged\n")
         self.assertEqual(archived.read_bytes(), saved)
 
+    @legacy_question_store()
     def test_resume_reports_unchanged_for_a_withdrawn_card(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)
         self.file("move")

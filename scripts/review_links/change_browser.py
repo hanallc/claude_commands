@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 from scripts.lib import conf, urgency
 from scripts.lib.user_zone import shown_time, user_zone
-from scripts.production import change_review, change_routing, next_item, staff, update_registration
+from scripts.production import change_review, change_routing, list_exchange, next_item, staff, update_registration
 from scripts.production.update_registration import question_relay as question_relay
 from scripts.production.production_doc import Production, Refusal as ProductionRefusal
 from scripts.production.issues import source_paths
@@ -233,15 +233,30 @@ def prepare(browser: ReviewBrowser, status: change_page.DeliveryStatus, *,
     changes.extend(item for item in by_key.values() if not item.waiting)
     questions: list[WaitingQuestion] = []
     items = review_items.question_items(routing.record, tuple(routing.document_lines), zone=user_zone(), sources=sources,
-                                        states=(review_items.ReviewState.OPEN,), kinds=(review_items.ReviewType.QUESTION,),
+                                        states=(review_items.ReviewState.OPEN, review_items.ReviewState.WAITING),
+                                        kinds=(review_items.ReviewType.QUESTION,),
                                         document_lines=routing.document_lines)
     for item in items:
         source = item.source
         if not isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
             continue
         question = source.record
-        if question.status != "open" or "followup" in question.item:
+        if question.status != "open":
             continue
+        if (pending := question.item.get("followup")) is not None:
+            if update_registration.list_question_path(question.path):
+                continue
+            from scripts.review_links.answer_sources import saved_question_conversation
+            conversation = saved_question_conversation(question, sources)
+            if conversation is None:
+                continue
+            ask = next((message for message in reversed(conversation.messages)
+                        if message.recipient is not None and message.id not in conversation.cancelled
+                        and message.action is list_exchange.ConversationAction.ASK), None)
+            if ask is None or ask.words != pending["text"] or (reply := conversation.replies().get(ask.id)) is None:
+                continue
+            question = replace(question, item=question.item.copy())
+            update_registration.answer_followup(question.item, reply.words)
         owner = routing.record.by_id(question.owner)
         scope: Path | staff.StaffRow | update_registration.QuestionOwnerUnavailable
         if owner is not None and owner.kind == "producer":

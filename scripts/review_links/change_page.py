@@ -4784,8 +4784,9 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
             if question.text != selected.text:
                 raise update_registration.RegistrationFailure("reply", "The selected Question changed.")
             # A legacy delivery needs its answer in the original slot until List 2973 phase 5.
+            first = latest_slot and not slots.earlier_questions and not current.item.get("followups")
             saved_reply = save_source_reply(current, members, words=saved_words, question_id=question_id,
-                                            prompt=question.text, allow_import=False)
+                                            prompt=question.text, allow_import=first, allow_create=False)
             if saved_reply is not None:
                 if latest_slot:
                     answered = AnsweredQuestion(question_id, question.text, saved_words)
