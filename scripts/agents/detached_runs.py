@@ -3813,6 +3813,7 @@ def command_start(args: argparse.Namespace) -> int:
     if _uses_unsupported_systemd_run(command):
         print(SCOPE_REFUSAL, file=sys.stderr)
         return 2
+    _retry_failed_slice_stops()
     session_dir = str(getattr(args, "session_dir", "") or "")
     requested_name = str(getattr(args, "to", "") or "")
     environment = dict(os.environ)
@@ -3829,6 +3830,8 @@ def command_start(args: argparse.Namespace) -> int:
         return 2
     target: PaneRunSeat | DirectorCaller | UnregisteredRunSeat
     if isinstance(caller, PaneCaller):
+        if requested_name and requested_name != caller.name:
+            print(f"detached_runs: --to {requested_name} ignored; run belongs to worker {caller.name}", file=sys.stderr)
         session_dir = caller.session_dir
         target = PaneRunSeat(caller.name, caller.staff_id)
     elif isinstance(caller, DirectorCaller) and not requested_name:
@@ -3847,11 +3850,6 @@ def command_start(args: argparse.Namespace) -> int:
     name = target.name
     identity = target.staff_id
     session_dir = str(Path(session_dir).resolve())
-    runs = _runs_dir(session_dir).resolve()
-    if not _local_run_path(runs, report=True):
-        return 2
-    if isinstance(caller, PaneCaller) and requested_name and requested_name != caller.name:
-        print(f"detached_runs: --to {requested_name} ignored; run belongs to worker {caller.name}", file=sys.stderr)
     label = str(getattr(args, "label", "") or "") or " ".join(command)
     kind = cast(DetachedRunKind, args.kind)
     from scripts.build_queue.admission_records import CopyError
@@ -3862,16 +3860,15 @@ def command_start(args: argparse.Namespace) -> int:
         return 2
     done_file = str(getattr(args, "done_message_file", "") or "")
     director_dir = str(getattr(args, "director_dir", "") or "") or session_dir
-    finish_source = _main_checkout(Path(__file__).resolve().parents[2])
-    if _finish_source_queue(finish_source) == _finish_queue():
-        _move_finish_queue()
-    _ = _wake_finisher()
-    _retry_failed_slice_stops()
+    runs = _runs_dir(session_dir).resolve()
+    if not _local_run_path(runs, report=True):
+        return 2
     runs.mkdir(parents=True, exist_ok=True)
     cwd = os.getcwd()
     tree_key = treekey.tree_key(cwd) or ""
     reaped = OrphanReapResult()
     cleanup_log: Path | None = None
+    finish_source = _main_checkout(Path(__file__).resolve().parents[2])
     try:
         with contextlib.ExitStack() as locks:
             if isinstance(target, PaneRunSeat):
@@ -6404,7 +6401,6 @@ def command_stop(args: argparse.Namespace) -> int:
     path = _stop_record(str(getattr(args, "record", "")))
     if path is None or not _local_run_path(path, report=True):
         return 1
-    _ = _wake_finisher()
     try:
         if stop_command(path, str(getattr(args, "reason", ""))):
             print(f"stopped {path.stem}: its result comes from the supervisor")
@@ -6517,6 +6513,11 @@ def main(argv: list[str] | None = None) -> int:
         if target and not (verb == "stop" and "/" not in target) and not _local_run_path(Path(target), report=True):
             return 1 if verb == "stop" else 2
     try:
+        if (verb == "start"
+                and _finish_source_queue(_main_checkout(Path(__file__).resolve().parents[2])) == _finish_queue()):
+            _move_finish_queue()
+        if verb in ("start", "stop"):
+            _ = _wake_finisher()
         return handler(args)
     except conf.Unusable as error:
         print(f"detached_runs: {' '.join(str(error).splitlines())}", file=sys.stderr)

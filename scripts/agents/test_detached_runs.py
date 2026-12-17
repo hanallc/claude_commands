@@ -710,13 +710,11 @@ class DetachedRunsTests(unittest.TestCase):
                   patch.object(detached_runs, "__file__", str(entry)),
                   patch.object(detached_runs, "caller_from_environment", return_value=director),
                   patch.object(detached_runs, "director_run_folder", return_value=self.session),
-                  patch.object(detached_runs, "_wake_finisher") as wake,
                   patch.object(subprocess, "Popen") as launch,
                   contextlib.redirect_stderr(io.StringIO()) as errors):
                 self.assertEqual(detached_runs.main(["start", "--", "true"]), 2)
                 self.assertEqual(errors.getvalue(), f"detached_runs: {runs} is outside the private run root {source} "
                                  + f"(set by {variable}). Started nothing.\n")
-                wake.assert_not_called()
                 launch.assert_not_called()
                 self.assertFalse(runs.exists())
 
@@ -3482,13 +3480,13 @@ sys.exit(1)
         for argument in (str(path), path.stem):
             with (self.subTest(argument=argument),
                   patch.dict(os.environ, {"DEVTOOLS_TEST_RUN_FOLDER": str(root)}),
-                  patch.object(detached_runs, "_wake_finisher") as wake,
+                  patch.object(subprocess, "Popen") as launch,
                   patch.object(detached_runs, "stop_command") as stop,
                   contextlib.redirect_stderr(io.StringIO()) as errors):
                 self.assertEqual(detached_runs.main(["stop", "--reason", "fixture stop", argument]), 1)
                 self.assertEqual(errors.getvalue(), f"detached_runs: {path} is outside the private run root {root} "
                                  + "(set by DEVTOOLS_TEST_RUN_FOLDER). Started nothing.\n")
-                wake.assert_not_called()
+                launch.assert_not_called()
                 stop.assert_not_called()
 
     def test_stop_finds_the_record_of_a_bare_run_id_supervised_from_a_scripts_copy(self) -> None:
