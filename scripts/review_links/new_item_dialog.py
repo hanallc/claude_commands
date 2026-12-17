@@ -2772,7 +2772,7 @@ function bindDraft(dialog, fresh = false) {
   if (!source || savedItem || submittedDraft || awaitingEarlierSend || separateFromNativeDraft) return;
   if (!words.value && !images.length && !imageKey) return clearEdit();
   ensureDraftId();
-  const edit = {...editFields(), imageKey, open: dialog.open};
+  const edit = {...editFields(), imageKey, evidence, open: dialog.open};
   try {
    sessionStorage.setItem(editKey(source), JSON.stringify(edit));
   } catch (_) { setError('Could not save the draft for reload.'); }
@@ -3034,6 +3034,7 @@ function bindDraft(dialog, fresh = false) {
    form.reset();
    setError('');
    imageKey = edit.imageKey;
+   evidence = edit.evidence || evidence;
    showEdit({...edit, files: [], pageContext, ownerPage});
    keepDraft = true;
   }
@@ -3192,7 +3193,8 @@ function bindDraft(dialog, fresh = false) {
    showAssigneeChoices(false);
  });
  bindConsoleDialog(dialog, close);
- dialog.querySelector('[data-cancel]').addEventListener('click', () => close({discard: true}));
+ // Cancel keeps a Builds row draft with its original evidence.
+ dialog.querySelector('[data-cancel]').addEventListener('click', () => close({discard: Boolean(ownerPage)}));
  done.addEventListener('click', () => close({acknowledged: true}));
  async function submissionPayload() {
   const pending = pendingPayload();
