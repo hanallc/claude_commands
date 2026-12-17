@@ -955,7 +955,7 @@ A closed or stopped pane sends no DONE, so it ends the stopped reply wait for re
 An unconfirmed result stops holding the pass after its alert is sent, when the open pane is idle and its transcript has no entry after the submit. The result is never sent twice; a late arrival reaches the worker once.
 `end` can close an idle or stopped pane after an interrupted pass if no live run holds it.
 Restore skips a finished result marked `already delivered` with no receipt: the transcript proved that delivery.
-The pane close keeps the staff row and native conversation, except for a surplus worker after DONE (see Retirement and resume).
+The pane close keeps the staff row and native conversation.
 The close checks the current pass under the worker lock after the recorder releases its lock.
 `worker.py answer` reports `no active pass`.
 The turn hook sends the director one stopped notice with the worker name and phase.
@@ -1098,10 +1098,7 @@ Daemon sessions retain their `codex:<thread>` route.
 ## Retirement and resume
 
 Unit retirement stops workers through the pane worker path.
-DONE closure preserves worker rows and conversations, with one exception (List 2996).
-After a DONE closes the pane, `turn_end._remove_completed_restart` asks `worker.surplus_worker`.
-It retires the row when another idle worker of the same role passes the selector's hold check.
-Astra roles and passes without DONE keep their rows. A failed check keeps the row and reports an anomaly.
+DONE closure preserves worker rows and conversations.
 `select_worker` gives the next task to the first idle worker with no hold, in role-number order.
 `worker.py add` without a name uses the same selector. It takes the lowest free name only when no idle worker is free.
 Run cleanup selects workers from its dispatch records and calls `worker.py end` for each selected member.
@@ -1176,7 +1173,7 @@ If it finds a verified reply, it saves the reply and completes the hook before r
 A canceled pass requires no future DONE.
 A delivered STOPPED notice permits retirement if no verified late reply exists.
 The close reads no process. It closes the pane at once.
-Closure keeps the staff row and thread, except for a surplus worker after DONE.
+Closure keeps the staff row and thread.
 The next assign resumes that thread in a new pane.
 An account move resumes an open or stopped worker in its same pane and closes no pane.
 When a worker's agent process ends, the pane shell starts `scripts/herdr/pane_end.py` in the background.

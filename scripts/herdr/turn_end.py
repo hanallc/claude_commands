@@ -709,7 +709,7 @@ def _finalize_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
                     and detached_runs.acknowledge_worker_completion(run, row, passed) == detached_runs.CompletionReplay.RETRY):
                 return TurnOutcome.RETRY_EVIDENCE
         if isinstance(pane, worker_panes.CloseCompletedPane):
-            _remove_completed_restart(row, delivery, parent, has_done=has_done)
+            _remove_completed_restart(row, delivery)
     return outcome
 
 
@@ -717,21 +717,10 @@ def _deliver_completion_diagnostics(run: Path, instance: str) -> None:
     _ = pass_notices.deliver_diagnostics(run, instance)
 
 
-def _remove_completed_restart(row: staff.StaffRow, delivery: pass_recorder.DispatchDelivery, parent: staff.StaffRow, *,
-                              has_done: bool) -> None:
+def _remove_completed_restart(row: staff.StaffRow, delivery: pass_recorder.DispatchDelivery) -> None:
     shutdown_record.forget([str(row.id)])
-    if delivery.actions.end_worker or (has_done and _surplus(row, parent)):
+    if delivery.actions.end_worker:
         _ = staff.retire(row.id)
-
-
-def _surplus(row: staff.StaffRow, parent: staff.StaffRow) -> bool:
-    """A finished worker leaves the staff file when another idle worker of its role is free (List 2996)."""
-    try:
-        return worker.surplus_worker(parent.id, row)
-    except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError,
-            staff.StaffRefused, staff.StaffUnreadable) as error:
-        unit_runs.report_anomaly(" ".join(f"anomaly: {row.name}: surplus check failed; the row stays: {error}".splitlines()))
-        return False
 
 
 def _retry_saved_done_notice(run: Path, name: str, instance: str) -> None:
@@ -814,8 +803,7 @@ def recover_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
         _retry_saved_done_notice(run, row.name, instance)
     if completion.finished:
         if isinstance(pane, worker_panes.CloseCompletedPane) and isinstance(state, worker_panes.ClosedWorker):
-            _remove_completed_restart(row, delivery, parent,
-                                      has_done=completion.outcome in (TurnOutcome.DONE, TurnOutcome.LATE_DONE))
+            _remove_completed_restart(row, delivery)
         return worker.CompletionRecovery.NO_PENDING_NOTICE
     if isinstance(pane, worker_panes.ReuseCompletedPane):
         late = f"late result of pass {instance} in run {run.name}"
@@ -1888,8 +1876,7 @@ def _handle_locked(event: WorkerEvent,
                     if detached_runs.acknowledge_worker_completion(run, row, passed) == detached_runs.CompletionReplay.RETRY:
                         return TurnOutcome.RETRY_EVIDENCE
                 if isinstance(state, worker_panes.ClosedWorker):
-                    _remove_completed_restart(row, delivery, parent,
-                                              has_done=receipt.outcome in (TurnOutcome.DONE, TurnOutcome.LATE_DONE))
+                    _remove_completed_restart(row, delivery)
                 return ignore_turn("the hook completion is already finished")
             notice_handled_here = True
             return _finish_completion(row, parent, run, passed, instance, delivery, receipt, state)

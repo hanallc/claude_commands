@@ -7944,15 +7944,6 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertEqual((added.row.name, added.row.id), ("impl", idle.row.id))
         self.assertEqual([row.name for row in staff.snapshot().children(self.fixture.parent.id, "worker")], ["impl"])
 
-    def test_surplus_worker_needs_another_free_worker_of_the_same_role(self) -> None:
-        first = self.opened("impl")
-        second = self.opened("impl2")
-        other = self.opened("fix", "fix")
-        self.assertTrue(worker.surplus_worker(self.fixture.parent.id, second.row))
-        self.fixture.world.locations[first.pane]["agent_status"] = "working"
-        self.assertFalse(worker.surplus_worker(self.fixture.parent.id, second.row))
-        self.assertFalse(worker.surplus_worker(self.fixture.parent.id, other.row))
-
     def test_first_standard_assignment_creates_the_default_team(self) -> None:
         default_team = {"impl", "fix", "review", "test"}
         for role, ready_hooks, after_hold in (

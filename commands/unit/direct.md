@@ -138,7 +138,6 @@ The launcher returns at once. End the director turn after the assigned synchrono
 The hook message names the worker, phase, outcome, and reply path.
 Read that reply before the next workflow step.
 A completed pass closes its pane and keeps its staff row and native conversation.
-After a DONE, the hook removes the row when another idle worker of the same role is free.
 A live detached run keeps the pass active. Its completion uses the same receipt rule.
 A finished run with an absent transcript result permits DONE completion and adds one anomaly line.
 Send no recovery prompt while a run result remains pending.

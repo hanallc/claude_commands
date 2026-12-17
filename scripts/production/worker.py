@@ -2750,20 +2750,6 @@ def _first_reusable(parent: StaffId, role: WorkerRole, record: staff.StaffSnapsh
     return None
 
 
-def surplus_worker(parent: StaffId, row: staff.StaffRow) -> bool:
-    """Tell if another idle worker of the same role can take the next task (List 2996)."""
-    if not isinstance(row.role, staff.KnownWorkerRole) or row.role.value.startswith("astra-"):
-        return False
-    role = row.role.value
-    record = staff.snapshot()
-    others = replace(record, rows=tuple(item for item in record.rows if item.id != row.id))
-    names = [WorkerName.parse(item.name) for item in others.children(parent, "worker")
-             if _assignment_role_number(item, role)]
-    candidates = worker_panes.observe_selected(parent, others, names)
-    reusable = [item for item in candidates if worker_panes.worker_state(item) == "idle"]
-    return _first_reusable(parent, role, others, reusable, runs=None, additional_runs=()) is not None
-
-
 def _free_name(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot) -> WorkerName:
     names = {row.name for row in record.children(parent, "worker")}
     owner = record.by_id(parent)
