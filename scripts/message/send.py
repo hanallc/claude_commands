@@ -53,7 +53,9 @@ says what they must do: `note` nothing, `decision` decide while work goes on,
 `blocked` act before work can go on, repeated until they acknowledge it. How
 it reaches them is `user()`'s business: no caller names the channel.
 
-`--key` names a message. With `--repeat-minutes`, a send with the same key to the
+`--key` names a message.
+A retry with the same key and recipient returns PENDING while one copy waits, with or without `--repeat-minutes`.
+With `--repeat-minutes`, a send with the same key to the
 same recipient inside the window is skipped; `ack` skips every later send with
 the key until `reopen`. A failed send does not count. A delivered send or a
 message kept for later delivery holds the window, so a retry cannot deliver a
@@ -1770,7 +1772,7 @@ def enqueue(message: Message, reason: str, at: datetime, *,
         entry["send_order"] = order.value
     if message.has_batch_text:
         entry["review_batch"] = True
-    if message.review_delivery and message.review_queue_recipient:
+    if message.key and message.review_queue_recipient:
         entry["review_recipient"] = message.review_queue_recipient
     if message.urgent:
         entry["urgent"] = True
@@ -1933,6 +1935,7 @@ def _retire_queue(to: str, identity: PushIdentity) -> int:
                     raise
                 continue
             kept: list[QueueRow] = []
+            retired: list[QueuedMessage] = []
             for row in entries:
                 if isinstance(row, QueueRowNeedsInspection):
                     kept.append(row)
@@ -1948,6 +1951,7 @@ def _retire_queue(to: str, identity: PushIdentity) -> int:
                     matched = queued.question is None and (entry["key"] == identity.key
                         or entry["key"] is None and entry["from"] == identity.sender)
                 if (saved == owner or legacy_owner) and matched:
+                    retired.append(entry)
                     removed += 1
                 else:
                     kept.append(row)
@@ -1955,6 +1959,7 @@ def _retire_queue(to: str, identity: PushIdentity) -> int:
                 if identity.question is not None:
                     operation_deadline.check()
                 _rewrite_queue(path, kept)
+                settle_queue_waits_locked(retired, None)
     return removed
 
 
@@ -2498,7 +2503,8 @@ def staff_session_delivery(message: Message, state: KeyState, pending: Mapping[s
 
 
 def recorded_delivery(message: Message, repeat: timedelta | None, at: datetime, *,
-                      live: bool = False, aliases: tuple[str, ...] = (), push: PushIdentity | None = None
+                      live: bool = False, aliases: tuple[str, ...] = (), push: PushIdentity | None = None,
+                      paused: bool = False, draining: bool = False
                       ) -> ClaimGranted | RepeatAccepted | RepeatPending:
     """Read prior delivery evidence before the next transport attempt."""
     if message.key is None:
@@ -2510,9 +2516,11 @@ def recorded_delivery(message: Message, repeat: timedelta | None, at: datetime, 
     pending = pending_deliveries(state)
     if codex_pane_unconfirmed(pending, addresses, at, repeat):
         return RepeatCodexPanePending(CODEX_PANE_UNCONFIRMED)
+    if push is not None:
+        addresses = (push_slot(state, push),)
+    if not draining and (copy := waiting_copy(state, addresses, pending, at, paused=paused)):
+        return copy
     if repeat is not None and repeat_window_applies(message):
-        if push is not None:
-            addresses = (push_slot(state, push),)
         for address in dict.fromkeys(addresses):
             last = state["last"].get(address)
             attempt = pending.get(address)
@@ -2573,8 +2581,7 @@ def save_key_handoff(state: KeyState, slot: str, timestamp: str, wait: HandoffWa
 
 def settle_queue_waits_locked(entries: Iterable[QueuedMessage], owner: staff.StaffRow | None, *,
                               wait: HandoffWait | None = None) -> None:
-    keyed = tuple(entry for entry in entries if (key := entry["key"])
-                  and (entry.get("kept_after_busy") or entry.get("review_recipient") or key.startswith("review:")))
+    keyed = tuple(entry for entry in entries if entry["key"] and entry["to"] != USER)
     if not keyed:
         return
     states = read_key_states(require_readable=True)
@@ -2650,6 +2657,36 @@ class RepeatAccepted:
 class RepeatPending:
     """An earlier attempt has not confirmed acceptance."""
     reason: str
+
+
+ONE_COPY_WAITS = "one copy waits"
+
+
+@dataclass(frozen=True)
+class WaitingCopy(RepeatPending):
+    reason: str = ONE_COPY_WAITS
+    wait: HandoffWait | None = None
+
+    def result(self) -> Result:
+        return forwarded_handoff("pending", self.reason, self.wait, NO_FAILED_PUSH, "")
+
+
+def waiting_copy(state: KeyState, addresses: tuple[str, ...], pending: Mapping[str, PendingDelivery],
+                 at: datetime, *, paused: bool = False) -> WaitingCopy | None:
+    """Check each recipient before applying the repeat window to completed sends."""
+    for address in addresses:
+        last = state["last"].get(address)
+        if last is None:
+            continue
+        wait = accepted_wait(state, address, last)
+        if wait in (HandoffWait.QUEUED, HandoffWait.BATCH) or paused and wait is HandoffWait.RESUME:
+            return WaitingCopy(wait=wait)
+        attempt = pending.get(address)
+        if (attempt is not None and attempt["started"] == last and "postmaster" not in attempt
+                and not attempt.get("codex_pane_unconfirmed") and "owner_pid" not in attempt
+                and at - datetime.fromisoformat(last) < timedelta(seconds=attempt["limit_seconds"])):
+            return WaitingCopy()
+    return None
 
 
 class RepeatCodexPanePending(RepeatPending):
@@ -3232,7 +3269,7 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
                 state["once_delivery_interrupted"] = True
             release_postmaster_claim(state, recipient, pending)
             return ClaimGranted()
-        return RepeatPending(POSTMASTER_UNCONFIRMED)
+        return WaitingCopy()
     if reservation["stage"] == "relaying" or reservation["stage"] == "relay-unconfirmed":
         owner_released = _owner_released(reservation)
         receipt = reservation.get("transcript_receipt") if reservation["stage"] == "relay-unconfirmed" else None
@@ -3244,7 +3281,7 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
         if not owner_released:
             return (RepeatUnconfirmed(POSTMASTER_UNCONFIRMED)
                     if review_delivery and reservation["stage"] == "relay-unconfirmed"
-                    else RepeatPending(POSTMASTER_UNCONFIRMED))
+                    else WaitingCopy())
         batch = state.get("batch_submission")
         if reservation["stage"] == "relay-unconfirmed" and (
                 (batch is not None and batch["stage"] == "submitting") or batch_receipt is not None):
@@ -3262,7 +3299,7 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
         if isinstance(receipt, postmaster.ResultPending):
             if postmaster.unpublished(STATE, reservation["entry_id"]):
                 return RepeatUnconfirmed(POSTMASTER_UNCONFIRMED)
-            return RepeatPending(POSTMASTER_UNCONFIRMED)
+            return WaitingCopy()
         target = pending.get("recipient")
         if target is not None and postmaster.receipt_has_recipient_fields(receipt) and (
                 target["kind"] == "relay-process" or "generation" not in target
@@ -3687,10 +3724,12 @@ def claim(message: Message, recipient: StableRecipient, repeat: timedelta | None
             if attempt is None or "owner_pid" not in attempt or attempt["started"] != state["last"].get(alias):
                 continue
             if not _owner_released(attempt):
-                return RepeatPending(f"key {message.key!r}: an earlier send to {recipient.value} is pending; not yet accepted")
+                return WaitingCopy()
             del state["last"][alias]
             if "pending" in state:
                 _ = state["pending"].pop(alias, None)
+        if copy := waiting_copy(state, addresses, pending, at):
+            return copy
         # An abandoned delivery must not block a window with no end.
         timestamps: list[str] = []
         for alias in addresses:
@@ -10255,8 +10294,10 @@ def staff_key_before_wait(message: Message, options: Options, director: staff.St
             return prior.skipped(review_delivery=message.review_delivery)
         if isinstance(prior, RepeatPending):
             return Result("pending", prior.reason)
-    if kept is None and window is not None and (worker_notice or after_wait):
+    if kept is None and (worker_notice or after_wait):
         prior = recorded_delivery(replace(message, to=stable.value), window, at, aliases=addresses)
+        if isinstance(prior, WaitingCopy):
+            return prior.result()
         if isinstance(prior, RepeatAccepted):
             return prior.skipped(review_delivery=message.review_delivery)
     return None
@@ -10697,6 +10738,8 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
                                       aliases=(attempt.value, staff_queue_key(row.id)))
         if isinstance(prior, RepeatAccepted):
             return prior.skipped(review_delivery=message.review_delivery)
+        if isinstance(prior, WaitingCopy):
+            return prior.result()
         if isinstance(prior, RepeatPending):
             return Result("pending", prior.reason)
         if is_director and not review_hold.director_batch_fits(batch_key, saved):
@@ -10753,10 +10796,11 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
                 _save_transport_proof(message.acceptance, "rejected")
             raise
         if isinstance(kept, review_hold.AlreadyKeptForReview):
+            if not message.once_per_key:
+                _save_transport_proof(message.acceptance, "rejected")
+                return WaitingCopy(wait=HandoffWait.BATCH).result()
             _save_transport_proof(message.acceptance, "accepted")
-            return BatchHandoff("skipped", ONCE_ACCEPTED if message.once_per_key
-                                or isinstance(message.acceptance, StaffTransportAcceptance)
-                                else f"key {message.key!r} is already held for {row.name}")
+            return BatchHandoff("skipped", ONCE_ACCEPTED)
         _save_transport_proof(message.acceptance, "accepted")
         if urgent:
             # The saved group can now survive a timeout. Release only the conversation lock.
@@ -11189,6 +11233,10 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             if urgent_producer:
                 _ = conversation_lock.enter_context(review_hold.producer_release())
             current = staff.authority_snapshot().by_id(director.id)
+            # Read the batch under the conversation lock, before a due release can remove it.
+            if (ordinary_delivery and key and batch_key is not None and not message.once_per_key
+                    and review_hold.producer_key_is_saved(batch_key, key)):
+                return report(WaitingCopy(wait=HandoffWait.BATCH).result())
             waits_for_input = (
                 wait is review_hold.BatchWait.WHILE_TYPING and batch_key is not None
                 and not announcement_to_open_session and not batch_delivery and pause_delivery is PauseDelivery.ORDINARY
@@ -11265,7 +11313,9 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                             return BatchHandoff("skipped", ONCE_ACCEPTED if message.once_per_key else
                                                 f"key {key!r} is already held for {director.name}")
                     evidence = recorded_delivery(replace(message, to=stable.value), window, started,
-                                                 aliases=(attempt_recipient.value, destination))
+                                                 aliases=(attempt_recipient.value, destination), paused=True)
+                    if isinstance(evidence, WaitingCopy):
+                        return report(evidence.result())
                     if isinstance(evidence, RepeatAccepted):
                         return evidence.skipped(review_delivery=options.review_delivery)
                     if isinstance(evidence, RepeatPending):
@@ -11391,7 +11441,8 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
         aliases = ((route.claim_recipient.value, *pane_aliases) if isinstance(route, CodexPaneRecipient)
                    else legacy_aliases if unproved_claude else (postmaster_identity.to, *legacy_aliases))
         claim_result = (ClaimGranted() if refused or held is not None else
-                        recorded_delivery(identity, window, started, live=live, aliases=aliases, push=push_identity))
+                        recorded_delivery(identity, window, started, live=live, aliases=aliases, push=push_identity,
+                                          draining=options.kept_entry is not None))
     else:
         claim_result = ClaimGranted() if refused or held is not None else claim(
             message, attempt_recipient, window, started, delivery_limit=send_budget.seconds(options.timeout) if emergency else options.timeout,
@@ -11424,6 +11475,8 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
         new_message_result = ExhaustedRelayDelivery("failed", claim_result.reason)
     elif isinstance(claim_result, RepeatUnconfirmed):
         new_message_result = UnconfirmedRepeatDelivery("failed", claim_result.reason)
+    elif isinstance(claim_result, WaitingCopy):
+        new_message_result = claim_result.result()
     elif isinstance(claim_result, RepeatCodexPanePending):
         new_message_result = Result("pending", claim_result.reason)
     elif isinstance(claim_result, RepeatPending):

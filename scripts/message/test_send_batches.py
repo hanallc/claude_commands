@@ -257,10 +257,11 @@ class SendTests(SendFixture):
             outcome = send_result.send_outcome(code, output.getvalue())
             assert isinstance(outcome, send_result.ConfirmedSendOutcome)
             self.assertEqual(outcome.header.outcome, expected)
-            self.assertIs(send_result.handoff_wait(outcome.header), send_result.HandoffWait.RESUME)
+            self.assertIs(outcome.header.wait, send_result.HandoffWait.RESUME)
 
         submit("kept")
-        submit("skipped")
+        submit("pending")
+        submit("pending")
         self.assertEqual(self.relayed, [])
         self.assertEqual(send.send(self.resume_recipient(row)).outcome, "sent")
         submit("skipped")
@@ -2266,7 +2267,9 @@ class SendTests(SendFixture):
         self.assertEqual(self.log()[-1]["outcome"], "kept")
         with mock.patch.object(send, "now", return_value=at + timedelta(seconds=30)):
             self.assertEqual(self.send_producer("Second update.").outcome, "kept")
-            self.assertEqual(send.send(local_options(args)).outcome, "skipped")
+            self.assertEqual(send.send(local_options(args)), send.Result("pending", "one copy waits"))
+            self.assertEqual(send.send(local_options(args)._replace(repeat_minutes=None)),
+                             send.Result("pending", "one copy waits"))
         self.assertEqual(self.relayed, [])
         self.assertEqual(send.pending("session:recipient"), "")
 

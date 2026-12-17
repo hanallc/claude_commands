@@ -2180,7 +2180,8 @@ class SendTests(SendFixture):
                     self.assertEqual(send.pending("session:recipient"), "")
                 self.assertEqual(outcomes, ["kept"] if transport == "relay-owner-died"
                                  else ["pending", "failed", "skipped"] if transport == "relay-retry-failed"
-                                 else ["pending", "skipped"] if transport in ("relay-completed", "relay-queue", "relay-logical", "relay-address") else ["pending"])
+                                 else ["pending", "pending"] if transport == "relay-queue"
+                                 else ["pending", "skipped"] if transport in ("relay-completed", "relay-logical", "relay-address") else ["pending"])
                 self.assertEqual(len(texts), 0 if transport == "relay-absent" else 2 if transport == "relay-retry-failed" else 1)
                 if transport == "postmaster":
                     self.assertEqual(self.relayed, [])
@@ -2610,7 +2611,7 @@ class SendTests(SendFixture):
             with self.subTest(fault=fault), socket.socket(socket.AF_UNIX) as listener:
                 self.check_keyed_relay_retry(fault, detail, listener)
 
-    def test_postmaster_success_retires_queued_copy_for_key(self) -> None:
+    def test_postmaster_waits_for_the_queued_copy_before_reusing_the_key(self) -> None:
         clock = self.postmaster_clock()
         self.session("recipient", "Recipient")
         self.session("worker", "Postmaster")
@@ -2619,6 +2620,8 @@ class SendTests(SendFixture):
         self.assertEqual(send.send(options).outcome, "queued")
         self.postmaster_heartbeat(clock)
         self.postmaster_mod(clock, [])
+        self.assertEqual(send.send(options), send.Result("pending", "one copy waits"))
+        self.assertEqual(send.pending("session:recipient").count("body"), 1)
         self.assertEqual(send.send(options).outcome, "sent")
         self.assertEqual(send.pending("session:recipient"), "")
         self.assertEqual(len(self.relayed), 1)
@@ -3900,7 +3903,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
             try:
                 self.assertTrue(held.wait(TEST_HANG_GUARD_SECS))
                 self.assertEqual(send.send(notice).outcome, "queued")
-                self.assertEqual(send.send(notice).outcome, "skipped")
+                self.assertEqual(send.send(notice).outcome, "pending")
                 entry, = self.kept_entries(member)
                 self.assertEqual(entry["key"], notice.key)
                 self.assertEqual(self.relayed, [])
@@ -3994,7 +3997,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         self.assertEqual(self.relayed, [])
         self.assertEqual([entry["text"] for entry in self.kept_entries(member)], ["Kept during a pause."])
 
-    def test_a_delivered_keyed_send_retires_its_queued_copy(self) -> None:
+    def test_retirement_allows_a_new_keyed_send(self) -> None:
         self.session("id-1", "recipient")
         self.outcome = send.Result("queued", "relay unavailable")
         first = send.send(local_options([
@@ -4002,6 +4005,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
             "--text", "restart_support first",
         ]))
         self.assertEqual(first.outcome, "queued")
+        self.assertEqual(send.retire("session:id-1", "shutdown", "shutdown-owner-id-1"), 1)
 
         self.outcome = send.Result("sent", "ok")
         delivered = send.send(local_options([
@@ -4012,7 +4016,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         self.assertEqual(delivered.outcome, "sent")
         self.assertEqual(send.pending("recipient"), "")
 
-    def test_successful_keyed_send_by_roster_name_retires_queue_under_given_name(
+    def test_retirement_by_roster_name_allows_a_new_keyed_send(
         self,
     ) -> None:
         _ = self.staff_rows.pop("recipient")
@@ -4023,6 +4027,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
             "--text", "restart_support first",
         ]))
         self.assertEqual(queued.outcome, "queued")
+        self.assertEqual(send.retire("recipient", "shutdown", "shutdown-owner-id-1"), 1)
 
         self.session("id-1", "recipient")
         recipient = roster.RosterEntry(
@@ -4106,7 +4111,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         options = send.parse(push_texts.user_send_argv(rendered, key="ups-shutdown")[2:])
         self.assertEqual((options.key, options.need), ("ups-shutdown", "blocked"))
 
-    def test_keyed_shutdown_result_survives_restart_retire_and_replaces_older_result(
+    def test_first_keyed_shutdown_result_survives_restart_retire(
         self,
     ) -> None:
         address = "session:id-1"
@@ -4130,7 +4135,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
                 arguments[4:4] = ["--key", key]
             self.assertEqual(
                 send.send(local_options(arguments)).outcome,
-                "queued",
+                "pending" if text == "latest stop result" else "queued",
             )
 
         self.assertEqual(
@@ -4150,9 +4155,9 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
 
         self.session("id-1", "returned")
         pending = send.pending("returned")
-        self.assertNotIn("first stop result", pending)
+        self.assertIn("first stop result", pending)
         self.assertNotIn("old unkeyed stop result", pending)
-        self.assertIn("latest stop result", pending)
+        self.assertNotIn("latest stop result", pending)
 
     def test_unique_claude_roster_name_delivers_to_its_session_address(self) -> None:
         recipient = self.claude_row("id-1", "recipient")
