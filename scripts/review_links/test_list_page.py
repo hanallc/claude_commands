@@ -53,6 +53,22 @@ from scripts.worktree import worktree_records, worktrees
 
 
 class ListPageTests(ListPageFixture):
+    def test_late_chip_counts_and_filters_working_items(self) -> None:
+        first = self.add("First")
+        second = self.add("Second")
+        _ = self.add("Later")
+        _ = self.add("New item", list_records.ItemState.NEW)
+        _ = the_list.update(MORTY.id, first.id, {"eta": NOW - timedelta(minutes=1)}, source="morty")
+        _ = the_list.update(MORTY.id, second.id, {"eta": list_records.EtaStatus.NO_ETA_YET}, source="morty")
+        page = without_scripts(list_page.render(self.root / "reviews", include_counts=False, query="show=late").decode())
+        self.assertRegex(page, r'data-filter-value="late" aria-pressed="true" data-filter-count="2"')
+        self.assertRegex(page, r'data-filter-value="working"[^>]*data-filter-count="3"')
+        rows = re.finditer(r'<tbody data-list-item[^>]*data-number="(\d+)"([^>]*)>(.*?)</tbody>', page, re.S)
+        visible = {int(row[1]): row[3] for row in rows if " hidden" not in row[2]}
+        self.assertEqual(set(visible), {first.number, second.number})
+        self.assertIn("Late: the ETA passed", visible[first.number])
+        self.assertIn("Late: no ETA", visible[second.number])
+
     def refusal_question_fixture(self) -> tuple[update_registration.QuestionRecord, list_records.ListItem]:
         folder = record_store.default_question_folder(MORTY.id)
         record = update_registration.QuestionRecord(folder / f"question-{DWIGHT.id}-refusal-{uuid4().hex}.md",

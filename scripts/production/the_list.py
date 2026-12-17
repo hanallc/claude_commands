@@ -134,6 +134,7 @@ class ListChip(StrEnum):
     ALL = "all"
     NEW = "new"
     WORKING = "working"
+    LATE = "late"
     NEEDS_ME = "needs-me"
     # Item 1037: a question item is in one of three chips until it closes.
     # Question: the question waits for nate's answer.
@@ -795,14 +796,24 @@ def _with_working_eta(item: ListItem) -> ListItem:
     return replace(item, eta=eta) if eta != item.eta else item
 
 
-def eta_due(eta: Eta) -> datetime | None:
+def eta_due(eta: Eta, *, zone: tzinfo | None = None) -> datetime | None:
     if isinstance(eta, datetime):
         return eta
     if isinstance(eta, date) and eta < date.max:
-        return datetime.combine(eta + timedelta(days=1), time.min, tzinfo=user_zone())
+        return datetime.combine(eta + timedelta(days=1), time.min, tzinfo=zone or user_zone())
     if isinstance(eta, EtaRange):
         return eta.latest
     return None
+
+
+def late_reason(item: ListItem | ListSummary, moment: datetime, *, zone: tzinfo | None = None) -> str:
+    """Use the end of a date or range as the deadline."""
+    if item.state is not ItemState.WORKING:
+        return ""
+    due = eta_due(item.eta, zone=zone)
+    if due is None:
+        return "Late: no ETA"
+    return "Late: the ETA passed" if due < moment else ""
 
 
 _SOURCE_CLOCK = re.compile(r"(?:^|(?<=[\s,]))(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:[.,]\d+)?)?"
@@ -5715,7 +5726,48 @@ def fire_scheduled(interval: timedelta) -> None:
         if resume_after != previous:
             write_text_atomic(cursor, resume_after + "\n")
         with suppress(TimeoutError):
-            remind_unanswered_questions(store, staff.snapshot())
+            members = staff.snapshot()
+            remind_unanswered_questions(store, members)
+            remind_late_producers(store, members, now())
+
+
+def remind_late_producers(store: record_store.NumberedRecords, members: staff.StaffSnapshot, moment: datetime) -> None:
+    """The single scheduled job retries unfinished sends on the next check."""
+    local = moment.astimezone(user_zone())
+    if local.time() < time.fromisoformat(conf.read("the_list").text("late_working_time")):
+        return
+    day = local.date().isoformat()
+    receipts = store.folder() / ".late-working"
+    complete = receipts / "complete"
+    if complete.exists() and complete.read_text().strip() == day:
+        return
+    rows: list[ListItem | ListSummary] = display_projected_list_records(
+        lambda row: row.summary, lambda _, item, _projection: item)
+    groups: dict[staff.StaffId, list[str]] = {}
+    for item in rows:
+        operation_deadline.check()
+        if reason := late_reason(item, moment, zone=local.tzinfo):
+            groups.setdefault(item.producer, []).append(f"L{item.number} {item.title[:80]} — {reason}")
+    receipts.mkdir(mode=0o700, exist_ok=True)
+    finished = True
+    for producer, lines in groups.items():
+        receipt = receipts / producer
+        if receipt.exists() and receipt.read_text().strip() == day:
+            continue
+        target = members.by_id(producer)
+        if target is None:
+            continue
+        if _scheduled_send_budget_is_short(operation_deadline.remaining()):
+            return
+        try:
+            text = f"Late Working items for {day} ({len(lines)})\n" + "\n".join(lines)
+            _send_assignment_notice(target, text, once_key=f"list-late:{day}:{producer}", accept_deferred=True)
+            write_text_atomic(receipt, day + "\n", new_file_mode=0o600)
+        except (ListError, ValueError, OSError, subprocess.SubprocessError) as error:
+            finished = False
+            print(f"the_list: {producer}: late Working items: {error}", file=sys.stderr)
+    if finished:
+        write_text_atomic(complete, day + "\n", new_file_mode=0o600)
 
 
 class QuestionReminder(StrEnum):
