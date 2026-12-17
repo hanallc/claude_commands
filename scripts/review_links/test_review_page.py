@@ -1,5 +1,7 @@
 """Check the shared review records, signed actions and table behavior."""
 from __future__ import annotations
+from scripts.production import list_destination
+from scripts.production import list_records
 from scripts.console_text.test_support import accepting_console_text
 from scripts.lint.memory_test_support import write_config_fixture
 
@@ -544,14 +546,14 @@ class ReviewPageTests(unittest.TestCase):
         route = the_list.exchange_reservation(key)
         assert isinstance(route, the_list.ExchangeDestination)
         destination = route.destination
-        path = the_list.folder(destination.keeper) / f'L{destination.number}.md'
+        path = list_records.folder(destination.keeper) / f'L{destination.number}.md'
         content = path.read_text()
         self.assertIn('state: "New"', content)
         _ = path.write_text(content.replace('state: "New"', 'state: "Closed"', 1)
                             .replace('closed: ""', f'closed: "{the_list.now().isoformat()}"', 1)
                             .replace('closing_words: ""', 'closing_words: "Closed in Studio."', 1)
-                            .replace('closed_by: ""', f'closed_by: "{the_list.PAGE_SOURCE}"', 1))
-        self.assertIs(the_list.load(destination.keeper, f'L{destination.number}').state, the_list.ItemState.CLOSED)
+                            .replace('closed_by: ""', f'closed_by: "{list_records.PAGE_SOURCE}"', 1))
+        self.assertIs(list_records.load(destination.keeper, f'L{destination.number}').state, list_records.ItemState.CLOSED)
 
         self.assertEqual(update_registration.read_question_record(question.path, question.owner).status, 'open')
         self.assertFalse(any(row.key == key for row in for_you.read().open_rows))
@@ -561,7 +563,7 @@ class ReviewPageTests(unittest.TestCase):
         self.assertIn(f'data-review-item-link="" aria-haspopup="dialog" href="{href}"'.encode(), snapshot.body(key))
 
     def test_studio_actions_keep_or_close_the_native_refusal(self) -> None:
-        source = the_list.PAGE_SOURCE
+        source = list_records.PAGE_SOURCE
         now = the_list.now()
         until = now + timedelta(days=1)
         for action in ('Answer', 'Close', 'Mark read', 'Turn into', 'Later'):
@@ -599,14 +601,14 @@ class ReviewPageTests(unittest.TestCase):
                 stays_open = action in ('Mark read', 'Later')
                 self.assertEqual(saved.status, 'open' if stays_open else 'closed')
                 self.assertEqual(any(row.key == key for row in for_you.read().open_rows), action == 'Mark read')
-                item = the_list.load(keeper, identity)
+                item = list_records.load(keeper, identity)
                 self.assertEqual(the_list.has_open_question_to_nate(item), stays_open)
                 if action == 'Close':
-                    self.assertIs(item.state, the_list.ItemState.CLOSED)
+                    self.assertIs(item.state, list_records.ItemState.CLOSED)
                 elif action == 'Later':
                     self.assertEqual(item.parked_until, until)
                 elif action == 'Turn into':
-                    self.assertIs(the_list.item_type(item), the_list.ItemType.BUG)
+                    self.assertIs(list_records.item_type(item), list_records.ItemType.BUG)
 
     def test_studio_converts_a_refusal_with_a_missing_source_and_closes_its_prompt(self) -> None:
         question = self.file_refusal(self.fixture.unit)
@@ -614,16 +616,16 @@ class ReviewPageTests(unittest.TestCase):
         route = the_list.exchange_reservation(key)
         assert isinstance(route, the_list.ExchangeDestination)
         keeper, identity = route.destination.keeper, f'L{route.destination.number}'
-        before = the_list.load(keeper, identity)
+        before = list_records.load(keeper, identity)
         prompt, = before.filed_exchanges
         self.assertTrue(the_list.has_open_question_to_nate(before))
         question.path.unlink()
 
-        _ = the_list.make_work_item(keeper, identity, the_list.WorkItemKind.BUG, source=the_list.PAGE_SOURCE)
+        _ = the_list.make_work_item(keeper, identity, the_list.WorkItemKind.BUG, source=list_records.PAGE_SOURCE)
 
-        item = the_list.load(keeper, identity)
-        self.assertIs(item.state, the_list.ItemState.WORKING)
-        self.assertIs(the_list.item_type(item), the_list.ItemType.BUG)
+        item = list_records.load(keeper, identity)
+        self.assertIs(item.state, list_records.ItemState.WORKING)
+        self.assertIs(list_records.item_type(item), list_records.ItemType.BUG)
         self.assertFalse(the_list.has_open_question_to_nate(item))
         self.assertEqual(item.filed_exchanges, (replace(prompt, answer=list_exchange.QuestionWithoutAnswer.CLOSED),))
         self.assertFalse(question.path.exists())
@@ -634,11 +636,11 @@ class ReviewPageTests(unittest.TestCase):
         route = the_list.exchange_reservation(key)
         assert isinstance(route, the_list.ExchangeDestination)
         keeper, identity = route.destination.keeper, f'L{route.destination.number}'
-        before = the_list.load(keeper, identity)
+        before = list_records.load(keeper, identity)
         with (patch('scripts.production.the_list._save', side_effect=OSError('Cannot save Later.')),
               self.assertRaisesRegex(OSError, 'Cannot save Later')):
-            _ = the_list.park(keeper, identity, the_list.now() + timedelta(days=1), source=the_list.PAGE_SOURCE)
-        self.assertEqual(the_list.load(keeper, identity), before)
+            _ = the_list.park(keeper, identity, the_list.now() + timedelta(days=1), source=list_records.PAGE_SOURCE)
+        self.assertEqual(list_records.load(keeper, identity), before)
         self.assertEqual(update_registration.read_question_record(question.path, question.owner), question)
         self.assertTrue(any(row.key == key for row in for_you.read().open_rows))
 
@@ -649,15 +651,15 @@ class ReviewPageTests(unittest.TestCase):
         assert isinstance(route, the_list.ExchangeDestination)
         keeper, identity = route.destination.keeper, f'L{route.destination.number}'
         until = the_list.now() + timedelta(days=1)
-        _ = the_list.park(keeper, identity, until, source=the_list.PAGE_SOURCE)
+        _ = the_list.park(keeper, identity, until, source=list_records.PAGE_SOURCE)
         self.assertFalse(any(row.key == key for row in for_you.read().open_rows))
         with patch.object(the_list, 'now', return_value=until):
             self.assertTrue(any(row.key == key for row in for_you.read().open_rows))
             notice = the_list.PageItemNotice('close-refusal', 'Studio: nate closed the item.', 'remove', '')
-            _ = the_list.close(keeper, identity, 'Closed in Studio.', source=the_list.PAGE_SOURCE, notice=notice)
+            _ = the_list.close(keeper, identity, 'Closed in Studio.', source=list_records.PAGE_SOURCE, notice=notice)
             self.assertFalse(any(row.key == key for row in for_you.read().open_rows))
         self.assertEqual(update_registration.read_question_record(question.path, question.owner).status, 'closed')
-        self.assertIs(the_list.load(keeper, identity).state, the_list.ItemState.CLOSED)
+        self.assertIs(list_records.load(keeper, identity).state, list_records.ItemState.CLOSED)
 
     def test_refusal_scan_files_a_saved_studio_close_after_filing_fails(self) -> None:
         question = self.file_refusal(self.fixture.unit)
@@ -667,22 +669,22 @@ class ReviewPageTests(unittest.TestCase):
         destination = route.destination
         identity = f'L{destination.number}'
         until = the_list.now() + timedelta(days=1)
-        _ = the_list.park(destination.keeper, identity, until, source=the_list.PAGE_SOURCE)
+        _ = the_list.park(destination.keeper, identity, until, source=list_records.PAGE_SOURCE)
         errors = io.StringIO()
         with (patch('scripts.production.the_list._save_linked_exchanges', side_effect=OSError('Cannot file close.')),
               redirect_stderr(errors)):
             _ = the_list.make_work_item(destination.keeper, identity, the_list.WorkItemKind.BUG,
-                                        source=the_list.PAGE_SOURCE)
+                                        source=list_records.PAGE_SOURCE)
         self.assertIn('Cannot file close.', errors.getvalue())
         saved = update_registration.read_question_record(question.path, question.owner)
         self.assertEqual(saved.status, 'closed')
-        item = the_list.load(destination.keeper, identity)
+        item = list_records.load(destination.keeper, identity)
         self.assertTrue(the_list.has_open_question_to_nate(item))
         self.assertEqual(item.parked_until, until)
 
         members = staff.snapshot()
         update_registration.file_open_refusal_in_studio(saved, members)
-        item = the_list.load(destination.keeper, identity)
+        item = list_records.load(destination.keeper, identity)
         self.assertFalse(the_list.has_open_question_to_nate(item))
         self.assertEqual(item.parked_until, until)
         self.assertEqual(the_list.confirmed_exchanges(key, destination, item.filed_exchanges),
@@ -709,7 +711,7 @@ class ReviewPageTests(unittest.TestCase):
         saved = update_registration.read_question_record(question.path, question.owner)
         self.assertEqual(saved.status, 'closed')
         self.assertEqual(saved.item.get('closed_by'), 'nate')
-        self.assertTrue(the_list.has_open_question_to_nate(the_list.load(destination.keeper, identity)))
+        self.assertTrue(the_list.has_open_question_to_nate(list_records.load(destination.keeper, identity)))
 
         members = staff.snapshot()
         scratch = self.fixture.temporary
@@ -718,7 +720,7 @@ class ReviewPageTests(unittest.TestCase):
                                          refused_actions.RefusalCommandLimits(2000, 40))
         refused_actions.scan(job, members)
 
-        item = the_list.load(destination.keeper, identity)
+        item = list_records.load(destination.keeper, identity)
         self.assertFalse(the_list.has_open_question_to_nate(item))
         exchange, = item.filed_exchanges
         assert isinstance(exchange.answer, list_exchange.ExchangeAnswer)
@@ -783,7 +785,7 @@ class ReviewPageTests(unittest.TestCase):
         route = the_list.exchange_reservation(key)
         assert isinstance(route, the_list.ExchangeDestination)
         destination = route.destination
-        item = the_list.load(destination.keeper, f'L{destination.number}')
+        item = list_records.load(destination.keeper, f'L{destination.number}')
         sources: list[Path] = []
         self.assertTrue(the_list.confirmed_exchanges(key, destination, item.filed_exchanges, sources=sources))
         receipt, = [path for path in sources if path.suffix == '.saved']
@@ -963,7 +965,7 @@ class ReviewPageTests(unittest.TestCase):
         withdrawal = update_registration.list_question_withdrawal(source)
         assert isinstance(withdrawal, update_registration.ListQuestionWithdrawal)
         self.assertEqual(withdrawal.words, words)
-        self.assertEqual(closed.state, the_list.ItemState.CLOSED)
+        self.assertEqual(closed.state, list_records.ItemState.CLOSED)
         self.assertEqual(retried, closed)
         initial, current = the_list.question_item_exchanges(closed)
         assert isinstance(initial.answer, list_exchange.ExchangeAnswer)
@@ -988,11 +990,11 @@ class ReviewPageTests(unittest.TestCase):
         pending = update_registration.read_question_record(reopened.path, reopened.owner)
         self.assertEqual(pending.item.get('followup', {}).get('text'), 'Which file failed?')
         answer_sources.file_saved_question(pending, staff.snapshot())
-        waiting = the_list.load(destination.keeper, f'L{destination.number}')
-        self.assertIs(waiting.state, the_list.ItemState.WORKING)
+        waiting = list_records.load(destination.keeper, f'L{destination.number}')
+        self.assertIs(waiting.state, list_records.ItemState.WORKING)
         self.assertTrue(the_list.has_open_followup(waiting))
         answer_sources.file_saved_question(pending, staff.snapshot())
-        self.assertEqual(the_list.load(destination.keeper, waiting.id), waiting)
+        self.assertEqual(list_records.load(destination.keeper, waiting.id), waiting)
 
     def test_refusal_answers_in_the_question_queue_keep_the_reopening_id(self) -> None:
         unit = self.fixture.unit
@@ -2828,16 +2830,16 @@ function installCardTransport(view){
         self.assertNotIn(created.key, {item.key for item in review_items.read_open(self.root)})
         record = investigation.load(created.saved.owner, created.saved.id)
         destination = record.list_destination
-        assert isinstance(destination, investigation.ListDestination)
+        assert isinstance(destination, list_destination.ListDestination)
         link = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(destination.keeper, destination.number)
         self.assertIn(f'<a href="{link}">Open List item {destination.number}</a>'.encode(), card)
         evidence_link = "http://console.test" + review_page.PAGE_PATH + "#" + urlencode({"item": created.key})
         prefix = change_page.list_report_delivery_prefix(record, f"Feedback\n\nEvidence in Review\n{evidence_link}")
         self.assertEqual(prefix, "Feedback\n\nEvidence on the List\nhttp://console.test" + link)
-        row = the_list.load(destination.keeper, f"L{destination.number}")
-        assert isinstance(row.report, the_list.ListReport)
+        row = list_records.load(destination.keeper, f"L{destination.number}")
+        assert isinstance(row.report, list_records.ListReport)
         self.assertEqual((row.report.kind, row.report.evidence_key, row.report.words),
-                         (the_list.ReportKind.INVESTIGATION, created.key, request.words))
+                         (list_records.ReportKind.INVESTIGATION, created.key, request.words))
         self.assertEqual(record.answer, 'The display is correct.')
 
     def test_bug_card_shows_the_screenshot_without_page_details_or_data(self) -> None:
@@ -3060,7 +3062,7 @@ function installCardTransport(view){
                               source='test', changes={}, number=2262)
         key = self.fixture.file_user_question(question='Can we check item 2262?\n\nUse List 2262 after 3 runs.')
         snapshot = review_page.build_snapshot(self.root)
-        with patch.object(the_list, 'load', side_effect=AssertionError('A Review body read a List item.')):
+        with patch.object(list_records, 'load', side_effect=AssertionError('A Review body read a List item.')):
             body = snapshot.body(key).decode()
         place = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(keeper, target.number, only_item=True)
         href = html.escape(place)
@@ -3267,13 +3269,13 @@ function installCardTransport(view){
                                      for entry in review_page.waiting_items(request, snapshot=source)))
 
     def assert_filed_decision(self, snapshot: review_page.ReviewSnapshot, key: str,
-                              kind: the_list.ReportKind) -> the_list.ListItem:
+                              kind: list_records.ReportKind) -> list_records.ListItem:
         destination = snapshot.records[key].moved_report
-        assert isinstance(destination, investigation.ListDestination), key
-        row = the_list.load(destination.keeper, f"L{destination.number}")
-        assert isinstance(row.report, the_list.ListReport), row.id
+        assert isinstance(destination, list_destination.ListDestination), key
+        row = list_records.load(destination.keeper, f"L{destination.number}")
+        assert isinstance(row.report, list_records.ListReport), row.id
         self.assertEqual((row.report.kind, row.report.evidence_key), (kind, key))
-        self.assertEqual(the_list.item_type(row), the_list.TYPE_BY_REPORT[kind])
+        self.assertEqual(list_records.item_type(row), list_records.TYPE_BY_REPORT[kind])
         self.assert_studio_report(snapshot, key, review_page.filed_item_target(destination, snapshot.item_targets).studio_url())
         return row
 
@@ -3290,7 +3292,7 @@ function installCardTransport(view){
         key = review_items.proposal_record_key(path)
         snapshot = review_page.build_snapshot(self.root)
         self.assertIn(key, snapshot.records)
-        _ = self.assert_filed_decision(snapshot, key, the_list.ReportKind.PROPOSAL)
+        _ = self.assert_filed_decision(snapshot, key, list_records.ReportKind.PROPOSAL)
         self.assertIn(b'Run fewer checks.', retained_body(snapshot, key))
 
     def test_review_scope_after_efficiency_record_command(self) -> None:
@@ -3307,8 +3309,8 @@ function installCardTransport(view){
         key = f'efficiency/{folder / "ledger.md"}/0'
         snapshot = review_page.build_snapshot(self.root)
         self.assertIn(key, snapshot.records)
-        row = self.assert_filed_decision(snapshot, key, the_list.ReportKind.EFFICIENCY)
-        self.assertIn(the_list.Tag("efficiency"), row.tags)
+        row = self.assert_filed_decision(snapshot, key, list_records.ReportKind.EFFICIENCY)
+        self.assertIn(list_records.Tag("efficiency"), row.tags)
         self.assertIn(b'Faster checks', retained_body(snapshot, key))
 
     def test_generated_style_proposal_saves_its_list_report_before_receipt(self) -> None:
@@ -3336,7 +3338,7 @@ function installCardTransport(view){
         self.assertFalse(publish())
         self.assertEqual(result.read_text(), str(path))
         snapshot = review_page.build_snapshot(self.root)
-        _ = self.assert_filed_decision(snapshot, review_items.proposal_record_key(path), the_list.ReportKind.PROPOSAL)
+        _ = self.assert_filed_decision(snapshot, review_items.proposal_record_key(path), list_records.ReportKind.PROPOSAL)
 
     def test_raw_investigation_filing_saves_its_list_report(self) -> None:
         owner = self.fixture.unit.id
@@ -3344,7 +3346,7 @@ function installCardTransport(view){
                                     waiting_why="The owner checks the report.")
         key = review_items.investigation_record_key(report)
         snapshot = review_page.build_snapshot(self.root)
-        row = self.assert_filed_decision(snapshot, key, the_list.ReportKind.INVESTIGATION)
+        row = self.assert_filed_decision(snapshot, key, list_records.ReportKind.INVESTIGATION)
         self.assertEqual(report.list_destination, snapshot.records[key].moved_report)
         self.assertEqual(row.title, report.title)
 
@@ -3361,7 +3363,7 @@ function installCardTransport(view){
         self.assertEqual(len(ledger.read_text().splitlines()), 1)
         key = f'proposal/backlog: {ledger}: {title}'
         snapshot = review_page.build_snapshot(self.root)
-        _ = self.assert_filed_decision(snapshot, key, the_list.ReportKind.PROPOSAL)
+        _ = self.assert_filed_decision(snapshot, key, list_records.ReportKind.PROPOSAL)
         self.assertEqual(snapshot.records[key].text, f'{title}\n{ledger}')
         self.assertEqual(snapshot.records[key].actions, ())
 
@@ -3384,7 +3386,7 @@ function installCardTransport(view){
         self.assertIn("cargo-liner/P815", output.getvalue())
         self.assertIn("bob/P814", output.getvalue())
         self.assertIn("L2246", output.getvalue())
-        self.assertIs(the_list.load(keeper.id, row.id).report, the_list.NoListReport.ABSENT)
+        self.assertIs(list_records.load(keeper.id, row.id).report, list_records.NoListReport.ABSENT)
 
     def test_review_scope_after_an_action_and_reply(self) -> None:
         proposal, efficiency = self.decisions()
@@ -3427,7 +3429,7 @@ function installCardTransport(view){
             self.assertTrue(review_items.on_list(before.records[key]))
             url = review_page.filed_item_target(destination, before.item_targets).studio_url()
             self.assert_studio_report(before, key, url)
-            path = the_list.folder(destination.keeper) / f'L{destination.number}.md'
+            path = list_records.folder(destination.keeper) / f'L{destination.number}.md'
             path.unlink()
             moved[path] = review_page.source_stamp(path)
         after = review_page.refresh_list_handoffs(before, moved, review_root=self.root)
@@ -3468,12 +3470,12 @@ function installCardTransport(view){
                           '0 efficiencies move: 0 open, 0 closed.', '0 List items of efficiencies get the tag efficiency.',
                           '0 List items of closed efficiencies close.'])
         opened, closed, _ = sorted(the_list.records(keeper.id, include_closed=True), key=lambda row: row.number)
-        efficiency = the_list.Tag('efficiency')
-        self.assertEqual((opened.title, opened.state, opened.tags), ('tests: Faster checks', the_list.ItemState.NEW, (efficiency,)))
+        efficiency = list_records.Tag('efficiency')
+        self.assertEqual((opened.title, opened.state, opened.tags), ('tests: Faster checks', list_records.ItemState.NEW, (efficiency,)))
         self.assertEqual((closed.state, closed.tags, closed.closing_words),
-                         (the_list.ItemState.CLOSED, (efficiency,), 'The efficiency ledger records: declined.'))
+                         (list_records.ItemState.CLOSED, (efficiency,), 'The efficiency ledger records: declined.'))
         self.assertEqual([row.report for row in (opened, closed)],
-                         [the_list.ListReport(the_list.ReportKind.EFFICIENCY, key, title)
+                         [list_records.ListReport(list_records.ReportKind.EFFICIENCY, key, title)
                           for key, title in ((open_key, 'tests: Faster checks'), (closed_key, 'tests: An old change'))])
         snapshot = review_page.build_snapshot(self.root)
         self.assertFalse([entry['key'] for entry in snapshot.entries if entry['key'].startswith('efficiency/')])
@@ -3494,15 +3496,15 @@ function installCardTransport(view){
         with patch.object(review_link, 'review_root', return_value=self.root), redirect_stdout(io.StringIO()) as output:
             self.assertEqual(decision_items.move('efficiency', write=True), 0)
         self.assertIn('0 List items of closed efficiencies close.', output.getvalue().splitlines())
-        self.assertIs(the_list.load(keeper.id, 'L3').state, the_list.ItemState.NEW)
+        self.assertIs(list_records.load(keeper.id, 'L3').state, list_records.ItemState.NEW)
         _ = the_list.close(keeper.id, 'L3', 'Done with it.', source='morty')
         self.assertTrue(ledger.read_text().splitlines()[2].endswith(' — proposed'))
-        _ = the_list.close(keeper.id, 'L1', 'Not now.', source=the_list.PAGE_SOURCE)
+        _ = the_list.close(keeper.id, 'L1', 'Not now.', source=list_records.PAGE_SOURCE)
         self.assertTrue(ledger.read_text().splitlines()[0].endswith(' — declined'))
         self.assertEqual([event.words for event in efficiency_reviews.read(ledger)['E1'].log],
                          ['moved to List item 1', 'Decline: #1 closed'])
-        done = the_list.load(keeper.id, 'L1')
-        self.assertEqual((done.state, done.closing_words), (the_list.ItemState.CLOSED, 'Not now.'))
+        done = list_records.load(keeper.id, 'L1')
+        self.assertEqual((done.state, done.closing_words), (list_records.ItemState.CLOSED, 'Not now.'))
 
         with self.subTest(source='producer command'):
             producer = fixture_member('producer', name='brain')
@@ -3517,8 +3519,8 @@ function installCardTransport(view){
             result = subprocess.run(command, env={**os.environ, 'CODEX_THREAD_ID': '',
                                     'CLAUDE_CODE_SESSION_ID': producer.current_session},
                                     capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
-            saved = the_list.load(keeper.id, item.id)
-            self.assertEqual((saved.state, saved.closing_words), (the_list.ItemState.CLOSED, words))
+            saved = list_records.load(keeper.id, item.id)
+            self.assertEqual((saved.state, saved.closing_words), (list_records.ItemState.CLOSED, words))
             self.assertEqual((result.returncode, result.stderr), (0, ''), result.stderr)
             self.assertEqual(ledger.read_text().splitlines()[3], '- 2026-11-04 tests: Shorter checks — declined')
             self.assertEqual([event.words for event in efficiency_reviews.read(ledger)['E4'].log],
@@ -3544,14 +3546,14 @@ function installCardTransport(view){
         self.assertEqual(lines[:2], ['4 proposals move: 3 open, 1 closed.', '0 List items of closed proposals close.'])
         opened, declined, later, logs = sorted(the_list.records(keeper.id, include_closed=True), key=lambda row: row.number)
         self.assertEqual([(row.title, row.state, row.tags) for row in (opened, declined, later, logs)],
-                         [('Fewer checks', the_list.ItemState.NEW, ()),
-                          ('Old idea', the_list.ItemState.CLOSED, ()),
-                          ('Some later idea', the_list.ItemState.NEW, ()),
-                          ('Tidy logs', the_list.ItemState.NEW, ())])
+                         [('Fewer checks', list_records.ItemState.NEW, ()),
+                          ('Old idea', list_records.ItemState.CLOSED, ()),
+                          ('Some later idea', list_records.ItemState.NEW, ()),
+                          ('Tidy logs', list_records.ItemState.NEW, ())])
         self.assertEqual(declined.closing_words, 'You declined the proposal.')
         self.assertEqual([(row.report.kind, row.report.evidence_key) for row in (opened, declined, later, logs)
-                          if isinstance(row.report, the_list.ListReport)],
-                         [(the_list.ReportKind.PROPOSAL, key) for key in (open_key, declined_key, later_key, logs_key)])
+                          if isinstance(row.report, list_records.ListReport)],
+                         [(list_records.ReportKind.PROPOSAL, key) for key in (open_key, declined_key, later_key, logs_key)])
         snapshot = review_page.build_snapshot(self.root)
         self.assertFalse([entry['key'] for entry in snapshot.entries if entry['key'].startswith('proposal/')])
         with self.assertRaises(review_page.OpenStudioReport):
@@ -3568,8 +3570,8 @@ function installCardTransport(view){
         self.assertIsInstance(proposal_issue.proposal_progress(issue), proposal_issue.InProgress)
         self.assertEqual(issue.value('unit'), self.fixture.unit.id)
         self.assertIn('Approve: #1 assigned to', proposal_issue.review_log(issue)[-1].words)
-        self.assertIs(the_list.load(keeper.id, 'L1').state, the_list.ItemState.NEW)
-        _ = the_list.close(keeper.id, 'L4', 'Not now.', source=the_list.PAGE_SOURCE)
+        self.assertIs(list_records.load(keeper.id, 'L1').state, list_records.ItemState.NEW)
+        _ = the_list.close(keeper.id, 'L4', 'Not now.', source=list_records.PAGE_SOURCE)
         logs_issue = Issue(folder / 'Tidy logs.md', issue_store.frontmatter(folder / 'Tidy logs.md'))
         self.assertIsInstance(proposal_issue.decision_answer(logs_issue), proposal_issue.DeclinedDecision)
         self.assertEqual(logs_issue.value('style_answer_words'), 'Not now.')
@@ -3581,8 +3583,8 @@ function installCardTransport(view){
         self.assertEqual(output.getvalue().splitlines(),
                          ['0 proposals move: 0 open, 0 closed.', '1 List items of closed proposals close.',
                           'List item 3: closed'])
-        self.assertEqual(the_list.load(keeper.id, 'L3').closing_words, 'The proposal is closed.')
-        self.assertIs(the_list.load(keeper.id, 'L1').state, the_list.ItemState.NEW)
+        self.assertEqual(list_records.load(keeper.id, 'L3').closing_words, 'The proposal is closed.')
+        self.assertIs(list_records.load(keeper.id, 'L1').state, list_records.ItemState.NEW)
 
     def test_save_projection_matches_the_current_snapshot_for_every_source(self) -> None:
         issue, efficiency = self.decisions()
@@ -3993,10 +3995,10 @@ function installCardTransport(view){
         return keeper
 
     def file_list_handoff(self, keeper: staff.StaffId) -> Path:
-        report = the_list.ListReport(the_list.ReportKind.CHANGE, 'page-owner/C1', 'Check the moved change.')
+        report = list_records.ListReport(list_records.ReportKind.CHANGE, 'page-owner/C1', 'Check the moved change.')
         saved = the_list.file_report(keeper, report, 'Check the moved change', owner=self.fixture.unit.id,
                                      producer=keeper, unit='', source='test')
-        return the_list.folder(keeper) / f'L{saved.number}.md'
+        return list_records.folder(keeper) / f'L{saved.number}.md'
 
     def done_change_and_list_item(self) -> tuple[staff.StaffId, str, str]:
         with patch.object(change_review, '_commit'):
@@ -4025,7 +4027,7 @@ function installCardTransport(view){
         cache = FixtureCache(self.root, start_worker=False)
         self.addCleanup(cache.close)
         before = cache.get()
-        path = the_list.folder(keeper) / f'{identity}.md'
+        path = list_records.folder(keeper) / f'{identity}.md'
         review_list = self.fixture.review_list
         build = review_page.build_snapshot
 
@@ -4075,7 +4077,7 @@ function installCardTransport(view){
         unrelated = self.legacy_investigation()
         _ = investigation.mark_read(unrelated.owner, unrelated.id)
         unrelated_path = investigation.review_record_path(unrelated.owner, unrelated.id)
-        row = the_list.folder(keeper) / f'{identity}.md'
+        row = list_records.folder(keeper) / f'{identity}.md'
         with patch.object(investigation, 'read_review_record', wraps=investigation.read_review_record) as read_body:
             cache = FixtureCache(self.root, start_worker=False, interval=0.02)
         self.addCleanup(cache.close)
@@ -4085,7 +4087,7 @@ function installCardTransport(view){
         status = change_page.DeliveryStatus(self.root)
 
         def detail(snapshot: review_page.ReviewSnapshot) -> bytes:
-            item = the_list.load(keeper, identity)
+            item = list_records.load(keeper, identity)
             return list_page.render_item_detail(self.root, list_page.ListRecord(keeper, item), status=status,
                                                 review_records=snapshot.records)
 
@@ -4155,7 +4157,7 @@ function installCardTransport(view){
 
     def test_linked_question_uses_the_same_copy_as_the_full_read(self) -> None:
         keeper, identity, key, current, archived = self.linked_question_copies()
-        path = the_list.folder(keeper) / f'{identity}.md'
+        path = list_records.folder(keeper) / f'{identity}.md'
         with (patch.object(review_items, 'question_items', wraps=review_items.question_items) as questions,
               patch.object(review_items, 'investigation_items', wraps=review_items.investigation_items) as reports):
             snapshot = review_page.build_snapshot(self.root)
@@ -4169,7 +4171,7 @@ function installCardTransport(view){
         self.assertEqual(review_items.source_path(disk[key]), archived)
         records = snapshot.records
         assert isinstance(records, review_page.ReviewCardRecords)
-        entry = list_page.ListRecord(keeper, the_list.load(keeper, identity))
+        entry = list_page.ListRecord(keeper, list_records.load(keeper, identity))
         with patch.object(list_page, 'read_linked_reviews', wraps=list_page.read_linked_reviews) as read:
             self.assertEqual(review_items.source_path(
                 list_page.linked_reviews(self.root, snapshot.members, records, entry.item)[key]), current.path)
@@ -4187,7 +4189,7 @@ function installCardTransport(view){
 
     def test_snapshot_uses_the_list_projection_and_reads_a_stale_row(self) -> None:
         keeper, identity, key, _, _ = self.linked_question_copies()
-        path = the_list.folder(keeper) / f'{identity}.md'
+        path = list_records.folder(keeper) / f'{identity}.md'
         original_open = Path.open
         reads: list[Path] = []
 
@@ -4235,6 +4237,27 @@ function installCardTransport(view){
         rebuilt = review_page.build_snapshot(self.root, prepared=review_page.prepare_review_questions(
             self.root, question_queue=queue))
         self.assertEqual(review_items.source_path(rebuilt.list_detail_records[key]), current.path)
+
+    def test_a_completed_question_loads_its_body_only_for_a_link(self) -> None:
+        question = self.question('Can we preserve the old answer?')
+        path = self.question_path(question)
+        record = update_registration.read_question_record(path)
+        update_registration.write_question_record(replace(record, status='closed'))
+        key = review_items.question_record_key(record)
+        queue = review_items.QuestionQueueCache()
+        with patch.object(update_registration, 'read_question_record', wraps=update_registration.read_question_record) as read:
+            snapshot = review_page.build_snapshot(self.root, prepared=review_page.prepare_review_questions(
+                self.root, question_queue=queue))
+            read.assert_not_called()
+            cold, = (item for item in snapshot.numbered_reviews if item.key == key)
+            self.assertIsInstance(cold.source, review_items.ColdQuestionSource)
+            self.assertEqual(cold.log, ())
+            links = queue.completed_links(snapshot.members, snapshot.zone, frozenset({key}),
+                                          review_items.ReviewSourceStamps())
+            read.assert_called_once()
+        item, = links.candidates
+        self.assertEqual(item.title, 'Can we preserve the old answer?')
+        self.assertTrue(item.log)
 
     def test_linked_done_question_checks_its_copy_and_search_folders(self) -> None:
         _, _, key, current, archive = self.linked_question_copies()
@@ -4299,7 +4322,7 @@ function installCardTransport(view){
 
     def test_full_list_item_uses_the_retained_question_copy(self) -> None:
         keeper, identity, key, current, archived = self.linked_question_copies()
-        entry = list_page.ListRecord(keeper, the_list.load(keeper, identity))
+        entry = list_page.ListRecord(keeper, list_records.load(keeper, identity))
         marker = b'<div data-list-review-links>'
         for source, summary in ((current.path, b'1 review for you'), (archived, b'Reviews done')):
             with self.subTest(source=source):
@@ -4333,7 +4356,7 @@ function installCardTransport(view){
                 source = current.path if has_current else archived
                 self.assertEqual(review_items.source_path(snapshot.list_detail_records[key]), source)
                 summary = '1 review for you' if has_current else 'Reviews done'
-                entry = list_page.ListRecord(keeper, the_list.load(keeper, identity))
+                entry = list_page.ListRecord(keeper, list_records.load(keeper, identity))
                 request, token = list_page.signed_item_request(entry, list_page.form_secret(self.root))
                 body = urlencode(dict(keeper=keeper, id=identity, request=request, token=token,
                                       action='read', words='', until=''))
@@ -4460,7 +4483,7 @@ function installCardTransport(view){
         self.assertTrue(partial.partial)
         self.assertEqual(partial.list_detail_records[key].state, review_items.ReviewState.DONE)
         self.assertEqual(partial.saved_list_records[key], partial.list_detail_records[key])
-        entry = list_page.ListRecord(keeper, the_list.load(keeper, identity))
+        entry = list_page.ListRecord(keeper, list_records.load(keeper, identity))
         self.assertTrue(archive.is_file())
         request, token = list_page.signed_item_request(entry, list_page.form_secret(self.root))
         body = urlencode(dict(keeper=keeper, id=identity, request=request, token=token, action='read', words='', until=''))
@@ -4603,7 +4626,7 @@ function installCardTransport(view){
         item = the_list.add(keeper, 'Follow up on the investigation', owner=owner, source='test', changes={})
         before = review_page.build_snapshot(self.root)
         item = the_list.link(keeper, item.id, (key,), source='test')
-        path = the_list.folder(keeper) / f'{item.id}.md'
+        path = list_records.folder(keeper) / f'{item.id}.md'
         snapshot = review_page.build_snapshot(self.root)
         refreshed = review_page.refresh_list_handoffs(
             before, {path: review_page.source_stamp(path)}, review_root=self.root)
@@ -4661,7 +4684,7 @@ function installCardTransport(view){
         before = review_page.build_snapshot(self.root)
         _ = the_list.link(keeper, identity, (key,), source='test')
         after = review_page.build_snapshot(self.root)
-        path = the_list.folder(keeper) / f'{identity}.md'
+        path = list_records.folder(keeper) / f'{identity}.md'
         refreshed = review_page.refresh_list_handoffs(
             before, {path: review_page.source_stamp(path)}, review_root=self.root)
         self.assertEqual(after.version, before.version)
@@ -4719,7 +4742,7 @@ function installCardTransport(view){
         previous = cache.get()
         self.assertIn('page-owner/C1', previous.records)
         self.assertFalse(previous.entries)
-        path = the_list.folder(keeper) / 'L2.md'
+        path = list_records.folder(keeper) / 'L2.md'
 
         def change_handoff() -> None:
             atomic_file.write_bytes_atomic(path, path.read_bytes().replace(b'page-owner/C1', b'page-owner/C2'))
@@ -4794,7 +4817,7 @@ function installCardTransport(view){
     def assert_list_scan_failure_rebuilds_snapshot(self, *, unreadable_folder: bool) -> None:
         keeper = self.prepare_list_handoff('C1')
         path = self.file_list_handoff(keeper)
-        unknown_folder = the_list.folder(staff.StaffId('unindexed-list-keeper'))
+        unknown_folder = list_records.folder(staff.StaffId('unindexed-list-keeper'))
         unknown_folder.mkdir(parents=True)
         reported = threading.Event()
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False, interval=0.02,
@@ -4850,7 +4873,7 @@ function installCardTransport(view){
         keeper = fixture_member("producer", name="morty").id
         native = investigation.write_record(self.fixture.unit.id, "Check the menu", "The last entry clips.",
                                     waiting_why="The owner checks the menu.", kind=investigation.InvestigationKind.BUG)
-        path = the_list.folder(keeper) / "L9.md"
+        path = list_records.folder(keeper) / "L9.md"
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text("Invalid row.")
         self.assertFalse(the_list.handoff_index_path().exists())
@@ -5368,7 +5391,7 @@ function installCardTransport(view){
                 raise TimeoutError('The test did not release the old read.')
             return previous
 
-        destination: investigation.ListDestination
+        destination: list_destination.ListDestination
         with patch.object(review_page, 'build_snapshot', side_effect=rebuild):
             cache.start()
             cache.invalidate()
@@ -5391,8 +5414,8 @@ function installCardTransport(view){
         current = cache.get()
         self.assertNotIn(key, {entry['key'] for entry in current.entries})
         self.assertNotIn(key, current.records)
-        item = the_list.load(destination.keeper, f'L{destination.number}')
-        self.assertIs(item.state, the_list.ItemState.WORKING)
+        item = list_records.load(destination.keeper, f'L{destination.number}')
+        self.assertIs(item.state, list_records.ItemState.WORKING)
 
     def test_snapshot_skips_a_malformed_question_at_startup_and_during_updates(self) -> None:
         key = self.question()
@@ -9886,7 +9909,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                 self.assertIn(f'data-filter-value="staff:{waiting.owner}"', owner_menu,
                               'F002: the unit Owner option remains when its Show view has no rows')
 
-    def studio_item_detail(self, keeper: staff.StaffId, item: the_list.ListItem) -> str:
+    def studio_item_detail(self, keeper: staff.StaffId, item: list_records.ListItem) -> str:
         return list_page.render_item_detail(self.root, list_page.ListRecord(keeper, item),
             status=self.status, review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
 
@@ -9910,7 +9933,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
 
         def fail_archive(store: investigation.Investigations, item: investigation.Investigation,
                          path: Path) -> investigation.Investigation:
-            if isinstance(item.list_destination, investigation.ListDestination):
+            if isinstance(item.list_destination, list_destination.ListDestination):
                 raise OSError("The fixture interrupted the archive write.")
             return save(store, item, path)
 
@@ -9922,7 +9945,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                 _ = the_list.move_review_bugs(staff.snapshot())
         partial, = the_list.records(keeper.id)
         self.assertEqual(partial.number, 1)
-        with self.assertRaisesRegex(investigation.InvestigationError, "A move to the List is pending"):
+        with self.assertRaisesRegex(list_destination.InvestigationError, "A move to the List is pending"):
             _ = investigation.mark_read(owner.id, old.id)
         during = review_page.build_snapshot(self.root)
         self.assertIn(key, during.records)
@@ -9942,8 +9965,8 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
             self.assertEqual(done.state, investigation.InvestigationState.READ)
             self.assertEqual(done.log[-1].words, "moved to List item 1")
             self.assertEqual(done.question, f"{words}\n\n{new_item_dialog.MOCKUP_FIRST}")
-            self.assertIsInstance(moved.report, the_list.ListReport)
-            assert isinstance(moved.report, the_list.ListReport)
+            self.assertIsInstance(moved.report, list_records.ListReport)
+            assert isinstance(moved.report, list_records.ListReport)
             self.assertEqual(moved.report.words, f"{words}\n\n{new_item_dialog.MOCKUP_FIRST}")
             after = review_page.build_snapshot(self.root)
             self.assertFalse(any(entry["key"] == key for entry in after.entries))
@@ -9989,10 +10012,10 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertEqual(path.read_bytes(), prior)
         self.assertEqual(the_list.records(keeper.id), [])
 
-        invalid = the_list.folder(keeper.id) / "L9.md"
+        invalid = list_records.folder(keeper.id) / "L9.md"
         invalid.parent.mkdir(parents=True, exist_ok=True)
         _ = invalid.write_text("Invalid row.")
-        with self.assertRaises(the_list.IncompleteListScan):
+        with self.assertRaises(list_records.IncompleteListScan):
             _ = the_list.move_review_bugs(members)
         pending = investigation.PendingListMove(investigation.ListFilingMode.MOVE_BUG)
         self.assertEqual(investigation.load(native.owner, native.id), replace(native, list_move=pending))
@@ -10004,7 +10027,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         with patch.object(the_list, "_save", side_effect=OSError("The List write stopped.")):
             with self.assertRaisesRegex(OSError, "The List write stopped"):
                 _ = the_list.move_review_bugs(members)
-        destination = investigation.ListDestination(keeper.id, 1)
+        destination = list_destination.ListDestination(keeper.id, 1)
         self.assertEqual(investigation.load(native.owner, native.id),
                          replace(native, list_move=replace(pending, destination=destination)))
         self.assertEqual(investigation.records(keeper.id), [])
@@ -10031,7 +10054,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
 
         def fail_completion(store: investigation.Investigations, item: investigation.Investigation,
                             path: Path) -> investigation.Investigation:
-            if isinstance(item.list_destination, investigation.ListDestination):
+            if isinstance(item.list_destination, list_destination.ListDestination):
                 raise OSError("The completion write stopped.")
             return save(store, item, path)
 
@@ -10043,12 +10066,12 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
             with self.assertRaisesRegex(OSError, "The completion write stopped"):
                 _ = the_list.move_review_bugs(members)
         row, = the_list.records(keeper.id)
-        destination = investigation.ListDestination(keeper.id, row.number)
+        destination = list_destination.ListDestination(keeper.id, row.number)
         state = investigation.load(native.owner, native.id)
         self.assertEqual(state.list_move, investigation.PendingListMove(investigation.ListFilingMode.MOVE_BUG, destination))
         self.assertEqual(state.purpose, native.purpose)
 
-        path = the_list.folder(keeper.id) / f"{row.id}.md"
+        path = list_records.folder(keeper.id) / f"{row.id}.md"
         contents = path.read_bytes()
         _ = path.write_bytes(b"Unreadable List row.")
         fresh, card = cache.publish_record(initial, key, members=members)
@@ -10058,11 +10081,11 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertIn(key, {entry["key"] for entry in review_page.build_snapshot(self.root).entries})
         with self.assertRaisesRegex(review_items.ReviewRecordChanged, "A move to the List is pending"):
             _ = review_page.submit(self.root, request, self.status, snapshot=fresh)
-        with self.assertRaisesRegex(investigation.InvestigationError, "A move to the List is pending"):
+        with self.assertRaisesRegex(list_destination.InvestigationError, "A move to the List is pending"):
             _ = investigation.mark_read(native.owner, native.id)
-        with self.assertRaisesRegex(investigation.InvestigationError, "A move to the List is pending"):
+        with self.assertRaisesRegex(list_destination.InvestigationError, "A move to the List is pending"):
             _ = review_actions.move_wait_to_list(self.root, card, members)
-        with self.assertRaises(the_list.IncompleteListScan):
+        with self.assertRaises(list_records.IncompleteListScan):
             _ = the_list.move_review_bugs(members)
         self.assertEqual(investigation.load(native.owner, native.id), state)
 
@@ -10108,7 +10131,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
             with self.assertRaisesRegex(OSError, "The readback stopped"):
                 _ = the_list.move_review_bugs(staff.snapshot())
         pending = investigation.load(native.owner, native.id)
-        destination = investigation.ListDestination(keeper.id, 1)
+        destination = list_destination.ListDestination(keeper.id, 1)
         self.assertEqual(pending.list_move, investigation.PendingListMove(investigation.ListFilingMode.MOVE_BUG, destination))
         before = review_page.build_snapshot(self.root).body(key)
         self.assertEqual(before.count(reply.encode()), 2)
@@ -10141,7 +10164,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertIs(pending.state, investigation.InvestigationState.ANSWER_READY)
         self.assertIsInstance(pending.list_move, investigation.PendingListMove)
         self.assertNotIn(key, {entry["key"] for entry in review_page.build_snapshot(self.root).entries})
-        self.assertEqual(the_list.move_review_waits(self.root, members), [investigation.ListDestination(keeper.id, row.number)])
+        self.assertEqual(the_list.move_review_waits(self.root, members), [list_destination.ListDestination(keeper.id, row.number)])
         done = investigation.load(native.owner, native.id)
         self.assertIs(done.list_move, investigation.NoListMove.ABSENT)
         self.assertIs(done.state, investigation.InvestigationState.ANSWER_READY)
@@ -10169,12 +10192,12 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         created = cache.create_submission(request)
         _ = cache.create_submission(request)
         row, = the_list.records(keeper.id)
-        self.assertEqual((row.owner, row.state), (owner.id, the_list.ItemState.NEW))
+        self.assertEqual((row.owner, row.state), (owner.id, list_records.ItemState.NEW))
         self.assertIsInstance(row.state_entered, datetime)
-        assert isinstance(row.report, the_list.ListReport)
+        assert isinstance(row.report, list_records.ListReport)
         self.assertEqual((row.report.kind, row.report.words, row.report.evidence_key),
-                         (the_list.ReportKind.INVESTIGATION, words, created.key))
-        url = review_page.report_url(investigation.ListDestination(keeper.id, row.number))
+                         (list_records.ReportKind.INVESTIGATION, words, created.key))
+        url = review_page.report_url(list_destination.ListDestination(keeper.id, row.number))
         self.assert_studio_report(cache.get(), created.key, url + '&reveal=1')
         self.assert_studio_report(review_page.build_snapshot(self.root), created.key, url)
         self.assertIn('Keep the timing from the log.', self.studio_item_detail(keeper.id, row))
@@ -10191,15 +10214,15 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                 self.assertIsInstance(saved.detail, review_page.ClosedReviewDetail)
                 self.assertFalse(any(entry['key'] == key for entry in cache.get().entries))
                 row = next(item for item in the_list.records(keeper.id) if key in item.reviews)
-                self.assertEqual(row.state, the_list.ItemState.NEW)
-                assert isinstance(row.report, the_list.ListReport)
-                self.assertEqual((row.report.kind, row.report.words), (the_list.ReportKind.CHANGE, words))
+                self.assertEqual(row.state, list_records.ItemState.NEW)
+                assert isinstance(row.report, list_records.ListReport)
+                self.assertEqual((row.report.kind, row.report.words), (list_records.ReportKind.CHANGE, words))
 
     def test_feedback_reply_appears_on_the_report_item_without_the_review_link(self) -> None:
         keeper = fixture_member('producer', name='morty').id
         owner = self.fixture.unit.id
         first_key, key = 'page-owner/C2', 'page-owner/C1'
-        first_report = the_list.ListReport(the_list.ReportKind.CHANGE, first_key, 'Check the font.')
+        first_report = list_records.ListReport(list_records.ReportKind.CHANGE, first_key, 'Check the font.')
         first = the_list.file_report(keeper, first_report, 'Check the font', owner=owner, producer=keeper,
                                      unit='', source='test')
         holder = the_list.link(keeper, f'L{first.number}', (key,), source='test')
@@ -10216,7 +10239,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         original, report_item = the_list.records(keeper)
         self.assertEqual(original, holder)
         self.assertEqual(report_item.reviews, ())
-        self.assertEqual(report_item.report, the_list.ListReport(the_list.ReportKind.CHANGE, key, 'Check the margin.'))
+        self.assertEqual(report_item.report, list_records.ListReport(list_records.ReportKind.CHANGE, key, 'Check the margin.'))
         answer = review_page.answer_section(words)
         self.assertEqual(sum(self.studio_item_detail(keeper, item).count(answer) for item in the_list.records(keeper)), 1)
         updates = list_page.render_review_updates(self.root, staff.snapshot(), {})
@@ -10262,11 +10285,11 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertNotIn(review_page.answer_section(other_reply), detail.get('detail_html', ''))
         moved, = (row['#'] for row in change_review.pending(self.fixture.review_list) if row['Change'] == 'Another change')
         self.assertNotEqual(moved, 'C1')
-        other_report = the_list.ListReport(the_list.ReportKind.CHANGE, f'page-owner/{moved}', 'Check the shield again.')
+        other_report = list_records.ListReport(list_records.ReportKind.CHANGE, f'page-owner/{moved}', 'Check the shield again.')
         filed = the_list.file_report(keeper, other_report, 'Another change', owner=self.fixture.unit.id,
                                      producer=keeper, unit='', source='test')
         self.assertNotEqual(filed.number, report_item.number)
-        self.assertEqual(the_list.load(keeper, f'L{filed.number}').report, other_report)
+        self.assertEqual(list_records.load(keeper, f'L{filed.number}').report, other_report)
 
     def test_failed_list_filing_leaves_a_change_return_ready_to_retry(self) -> None:
         keeper = fixture_member('producer', name='morty')
@@ -10287,7 +10310,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         saved = cache.save(request, self.status)
         self.assertIsInstance(saved.detail, review_page.ClosedReviewDetail)
         report, = the_list.records(keeper.id)
-        assert isinstance(report.report, the_list.ListReport)
+        assert isinstance(report.report, list_records.ListReport)
         self.assertEqual((report.report.evidence_key, report.report.words), (key, words))
 
     def test_change_return_follows_a_manual_link_move(self) -> None:
@@ -10300,7 +10323,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         _ = the_list.close(keeper, old.id, 'Finished', source='test')
         current = the_list.add(keeper, 'Current work', owner=owner, source='test', changes={})
         _ = the_list.link(keeper, current.id, (key,), source='test')
-        closed = the_list.load(keeper, old.id)
+        closed = list_records.load(keeper, old.id)
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
         self.addCleanup(cache.close)
 
@@ -10308,10 +10331,10 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         saved = cache.save(self.card_body(cache.get(), key, 'not works', words), self.status)
 
         self.assertIsInstance(saved.detail, review_page.ClosedReviewDetail)
-        item = the_list.load(keeper, current.id)
+        item = list_records.load(keeper, current.id)
         self.assertEqual((item.reviews, item.state), ((key,), current.state))
-        self.assertEqual(item.report, the_list.ListReport(the_list.ReportKind.CHANGE, key, words))
-        self.assertEqual(the_list.load(keeper, old.id), closed)
+        self.assertEqual(item.report, list_records.ListReport(list_records.ReportKind.CHANGE, key, words))
+        self.assertEqual(list_records.load(keeper, old.id), closed)
         row = next(row for row in change_review.review_rows(self.fixture.review_list) if row['#'] == 'C1')
         self.assertEqual((row[change_review.ITEM], row['Verdict']), (current.id, 'not works: ' + words))
 
@@ -10321,7 +10344,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.addCleanup(cache.close)
         key = 'page-owner/C1'
         words = 'Check the dialog twice.'
-        linked = the_list.add_review_item(keeper.id, 'Check the dialog', item_type=the_list.ItemType.TASK, owner=self.fixture.unit.id,
+        linked = the_list.add_review_item(keeper.id, 'Check the dialog', item_type=list_records.ItemType.TASK, owner=self.fixture.unit.id,
                                           producer=keeper.id, unit='', words='The existing List item.',
                                           evidence='', review_key=key, source='morty',
                                           reservation=self.fixture.temporary/'validation-number')
@@ -10333,13 +10356,13 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertEqual(member.kind, 'showrunner')
         row, = the_list.records(keeper.id)
         self.assertEqual((row.number, row.owner, row.state, row.reviews),
-                         (linked, owner, the_list.ItemState.NEW, (key,)))
+                         (linked, owner, list_records.ItemState.NEW, (key,)))
         self.assertIsInstance(row.state_entered, datetime)
-        assert isinstance(row.report, the_list.ListReport)
-        self.assertEqual((row.report.kind, row.report.words), (the_list.ReportKind.VALIDATION, words))
+        assert isinstance(row.report, list_records.ListReport)
+        self.assertEqual((row.report.kind, row.report.words), (list_records.ReportKind.VALIDATION, words))
         self.assertFalse(any(entry['key'] == key for entry in cache.get().entries))
 
-    def publish_validation_change(self, keeper: staff.StaffId) -> the_list.ListItem:
+    def publish_validation_change(self, keeper: staff.StaffId) -> list_records.ListItem:
         change = change_review.Visible('Dialog change', 'Open the dialog', 'Check the margin')
         with patch.object(change_review, '_commit'):
             _ = change_review.append_rows(
@@ -10363,8 +10386,8 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         older, current = the_list.records(keeper.id, include_closed=True)
         self.assertEqual(older, replace(original, reviews=()))
         self.assertEqual((current.id, current.reviews), (selected.id, (key,)))
-        assert isinstance(current.report, the_list.ListReport)
-        self.assertIs(current.report.kind, the_list.ReportKind.VALIDATION)
+        assert isinstance(current.report, list_records.ListReport)
+        self.assertIs(current.report.kind, list_records.ReportKind.VALIDATION)
         row = next(row for row in change_review.pending(self.fixture.review_list) if row['#'] == 'C4')
         self.assertEqual(row[change_review.ITEM], selected.id)
 
@@ -10381,8 +10404,8 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         older, current = the_list.records(keeper.id, include_closed=True)
         self.assertEqual(older, closed)
         self.assertEqual(current.reviews, ())
-        assert isinstance(current.report, the_list.ListReport)
-        self.assertIs(current.report.kind, the_list.ReportKind.VALIDATION)
+        assert isinstance(current.report, list_records.ListReport)
+        self.assertIs(current.report.kind, list_records.ReportKind.VALIDATION)
         row = next(row for row in change_review.pending(self.fixture.review_list) if row['#'] == 'C4')
         self.assertEqual(row[change_review.ITEM], original.id)
 
@@ -10398,7 +10421,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertIsInstance(saved.delivery, change_page.MessageDelivery)
         older, current = the_list.records(keeper.id, include_closed=True)
         self.assertEqual((older.reviews, current.reviews), ((key,), ()))
-        assert isinstance(current.report, the_list.ListReport)
+        assert isinstance(current.report, list_records.ListReport)
         self.assertEqual(current.report.evidence_key, key)
         row = next(row for row in change_review.pending(self.fixture.review_list) if row['#'] == 'C1')
         self.assertEqual(row.get(change_review.ITEM, ''), '')
@@ -10414,13 +10437,13 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
             with self.assertRaisesRegex(question_record.AnswerRefused, 'The answer could not be saved'):
                 _ = cache.save(self.card_body(cache.get(), key, 'not works', first_words), self.status)
         first, = the_list.records(keeper.id)
-        self.assertEqual(first.report, the_list.ListReport(the_list.ReportKind.CHANGE, key, first_words))
+        self.assertEqual(first.report, list_records.ListReport(list_records.ReportKind.CHANGE, key, first_words))
         self.assertFalse(change_review.review_rows(self.fixture.review_list)[0].get('Verdict'))
 
         _ = cache.save(self.card_body(cache.get(), key, 'not works', new_words), self.status)
         saved, = the_list.records(keeper.id)
         self.assertEqual(saved.number, first.number)
-        self.assertEqual(saved.report, the_list.ListReport(the_list.ReportKind.CHANGE, key, new_words))
+        self.assertEqual(saved.report, list_records.ListReport(list_records.ReportKind.CHANGE, key, new_words))
         row = next(row for row in change_review.review_rows(self.fixture.review_list) if row['#'] == 'C1')
         self.assertEqual(row['Verdict'], 'not works: '+new_words)
 
@@ -10454,7 +10477,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertIsInstance(result, change_review.VerdictSaved)
         other = the_list.add(keeper.id, 'Other work', owner=original.owner, source='test', changes={})
         _ = the_list.link(keeper.id, other.id, (key,), source='test')
-        report_item = the_list.load(keeper.id, original.id)
+        report_item = list_records.load(keeper.id, original.id)
         self.assertEqual(report_item.reviews, ())
         review_records = {item.key: item for item in review_items.read(self.root)}
         result_html = '<h3>Validation result</h3><p>' + words + '</p>'
@@ -10462,7 +10485,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertIn(result_html, details)
         self.assertNotIn('data-list-review-card', details)
         self.assertNotIn(result_html, list_page.review_links(
-            the_list.load(keeper.id, other.id), review_records, the_list.now()))
+            list_records.load(keeper.id, other.id), review_records, the_list.now()))
         self.assertEqual(sum(self.studio_item_detail(keeper.id, item).count(result_html)
                              for item in the_list.records(keeper.id)), 1)
 
@@ -10487,10 +10510,10 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         original = self.publish_validation_change(keeper.id)
         first_key, second_key = 'page-owner/C1', 'page-owner/C4'
         _ = the_list.link(keeper.id, original.id, (first_key,), source='test')
-        report = the_list.ListReport(the_list.ReportKind.CHANGE, first_key, 'Check the first change.')
+        report = list_records.ListReport(list_records.ReportKind.CHANGE, first_key, 'Check the first change.')
         _ = the_list.file_report(keeper.id, report, original.title, owner=original.owner, producer=keeper.id,
                                  unit=original.unit, source='test')
-        before = the_list.load(keeper.id, original.id)
+        before = list_records.load(keeper.id, original.id)
 
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
         self.addCleanup(cache.close)
@@ -10500,8 +10523,8 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         current, filed = the_list.records(keeper.id)
         self.assertEqual(current, before)
         self.assertEqual(filed.reviews, ())
-        assert isinstance(filed.report, the_list.ListReport)
-        self.assertEqual((filed.report.kind, filed.report.evidence_key), (the_list.ReportKind.VALIDATION, second_key))
+        assert isinstance(filed.report, list_records.ListReport)
+        self.assertEqual((filed.report.kind, filed.report.evidence_key), (list_records.ReportKind.VALIDATION, second_key))
         row = next(row for row in change_review.pending(self.fixture.review_list) if row['#'] == 'C4')
         self.assertEqual(row[change_review.ITEM], original.id)
 
@@ -10514,8 +10537,8 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
             with self.assertRaisesRegex(OSError, 'The delivery slot cannot be saved.'):
                 _ = review_page.submit(self.root, request, self.status, snapshot=first)
         original, = the_list.records(keeper.id)
-        self.assertEqual(original.report, the_list.ListReport(
-            the_list.ReportKind.VALIDATION, key, 'Check the first row.',
+        self.assertEqual(original.report, list_records.ListReport(
+            list_records.ReportKind.VALIDATION, key, 'Check the first row.',
             validation_log=review_items.ValidationLogStart(1)))
 
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
@@ -10531,8 +10554,8 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         html = self.studio_item_detail(keeper.id, updated)
         self.assertTrue('<h3>Validation result</h3><p>'+result_words+'</p>' in html)
         self.assertEqual(updated.number, original.number)
-        self.assertEqual(updated.report, the_list.ListReport(
-            the_list.ReportKind.VALIDATION, key, words, validation_log=review_items.ValidationLogStart(2)))
+        self.assertEqual(updated.report, list_records.ListReport(
+            list_records.ReportKind.VALIDATION, key, words, validation_log=review_items.ValidationLogStart(2)))
 
     def test_validation_list_details_show_only_the_filed_attempt(self) -> None:
         keeper = fixture_member('producer', name='morty')
@@ -10556,7 +10579,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         result = change_review.save_verdict(self.fixture.review_list, 'C1', current_words, self.fixture.production,
                                             validation_id=second.delivery.attempt)
         self.assertIsInstance(result, change_review.VerdictSaved)
-        completed = self.studio_item_detail(keeper.id, the_list.load(keeper.id, item.id))
+        completed = self.studio_item_detail(keeper.id, list_records.load(keeper.id, item.id))
         self.assertIn('<h3>Validation result</h3><p>'+current_words+'</p>', completed)
         self.assertFalse('<h3>Validation result</h3><p>'+prior_words+'</p>' in completed,
                          'The result omits the previous failure.')
@@ -10591,7 +10614,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         third_result = change_review.save_verdict(self.fixture.review_list, 'C1', 'The third check failed.',
                                                   self.fixture.production, validation_id=third.attempt)
         self.assertIsInstance(third_result, change_review.VerdictSaved)
-        page = self.studio_item_detail(keeper.id, the_list.load(keeper.id, saved.id))
+        page = self.studio_item_detail(keeper.id, list_records.load(keeper.id, saved.id))
         self.assertEqual(re.findall(r'<h3>Validation result</h3><p>(.*?)</p>', page), [words])
 
     def test_move_review_waits_retries_without_duplicate_items_or_log_lines(self) -> None:
@@ -10622,15 +10645,15 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         current = review_page.build_snapshot(self.root)
         self.assertTrue({key, report_key}.isdisjoint(entry['key'] for entry in current.entries))
         for row in rows:
-            assert isinstance(row.report, the_list.ListReport)
+            assert isinstance(row.report, list_records.ListReport)
             moved_key = row.report.evidence_key
             record = current.records[moved_key]
             self.assertEqual(record.log[:-1], before[moved_key].log)
             self.assertEqual(record.log[-1].words, f'moved to List item {row.number}')
         native = investigation.load(report.owner, report.id)
         self.assertEqual(native.question, report.question)
-        self.assertIsInstance(native.list_destination, investigation.ListDestination)
-        self.assertEqual(partial.report, the_list.ListReport(the_list.ReportKind.VALIDATION, key, 'Check the result.',
+        self.assertIsInstance(native.list_destination, list_destination.ListDestination)
+        self.assertEqual(partial.report, list_records.ListReport(list_records.ReportKind.VALIDATION, key, 'Check the result.',
                                                            validation_log=review_items.ValidationLogStart(1)))
 
     def test_move_review_waits_keeps_sources_that_open_after_the_scan(self) -> None:
@@ -10667,7 +10690,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         _, queue = review_items.next_queue('investigation', owner, False, staff.snapshot())
         self.assertEqual(queue, [])
         self.assertEqual(review_items.ready_investigations(owner.id), 0)
-        item = the_list.load(keeper.id, f"L{destination.number}")
+        item = list_records.load(keeper.id, f"L{destination.number}")
         page = self.studio_item_detail(keeper.id, item)
         self.assertIn('Read the startup log.', page)
         self.assertEqual(page.count(review_page.answer_section('The service starts.')), 1)
@@ -10687,10 +10710,10 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
 
         _ = the_list.move_review_waits(self.root, staff.snapshot())
         report, = the_list.records(keeper.id)
-        self.assertEqual(report.report, the_list.ListReport(the_list.ReportKind.CHANGE, key, words))
+        self.assertEqual(report.report, list_records.ListReport(list_records.ReportKind.CHANGE, key, words))
         self.assertTrue(self.status.answer_question(delivery.page, delivery.row, question.question_id, 'The entry is present.'))
         self.assertNotIn(key, {item.key for item in review_items.read_open(self.root)})
-        page = self.studio_item_detail(keeper.id, the_list.load(keeper.id, report.id))
+        page = self.studio_item_detail(keeper.id, list_records.load(keeper.id, report.id))
         self.assertIn(words, page)
         self.assertIn('The entry is present.', page)
 
@@ -10704,7 +10727,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
 
         _ = the_list.move_review_waits(self.root, staff.snapshot())
         row, = the_list.records(keeper.id)
-        self.assertEqual(row.report, the_list.ListReport(the_list.ReportKind.EFFICIENCY, key, words))
+        self.assertEqual(row.report, list_records.ListReport(list_records.ReportKind.EFFICIENCY, key, words))
 
     def test_investigation_file_command_uses_the_shared_list_report(self) -> None:
         keeper = fixture_member('producer', name='morty')
@@ -10715,11 +10738,11 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                 '--question', 'Read the startup log.', '--waiting-why', 'A check is due.']), 0)
         report = investigation.load(owner.id, result.getvalue().strip())
         item, = the_list.records(keeper.id)
-        self.assertEqual(report.list_destination, investigation.ListDestination(keeper.id, item.number))
+        self.assertEqual(report.list_destination, list_destination.ListDestination(keeper.id, item.number))
         key = review_items.investigation_record_key(report)
-        self.assertEqual(item.report, the_list.ListReport(the_list.ReportKind.INVESTIGATION, key, report.question))
+        self.assertEqual(item.report, list_records.ListReport(list_records.ReportKind.INVESTIGATION, key, report.question))
         self.assert_studio_report(review_page.build_snapshot(self.root), key,
-                                  review_page.report_url(investigation.ListDestination(keeper.id, item.number)))
+                                  review_page.report_url(list_destination.ListDestination(keeper.id, item.number)))
 
     def test_investigation_file_reuses_the_native_id_after_interrupted_list_filing(self) -> None:
         keeper = fixture_member('producer', name='morty')
@@ -10793,7 +10816,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertTrue(error.startswith(f'investigation: {path}:'), error)
         report = investigation.load(owner.id, filed.getvalue().strip())
         row, = the_list.records(keeper.id)
-        self.assertEqual(report.list_destination, investigation.ListDestination(keeper.id, row.number))
+        self.assertEqual(report.list_destination, list_destination.ListDestination(keeper.id, row.number))
         self.assertEqual(path.read_text(), contents)
 
     def test_investigation_file_skips_an_unrelated_pending_record_with_invalid_utf8(self) -> None:
@@ -10817,7 +10840,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertEqual(identity, f'I{int(damaged.id[1:])+1}')
         report = investigation.load(owner.id, identity)
         row, = the_list.records(keeper.id)
-        self.assertEqual(report.list_destination, investigation.ListDestination(keeper.id, row.number))
+        self.assertEqual(report.list_destination, list_destination.ListDestination(keeper.id, row.number))
         self.assertEqual(path.read_bytes(), contents)
 
         with (patch.object(staff, 'caller_identity', return_value=owner.current_session),
@@ -12123,8 +12146,8 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         legacy = self.legacy_investigation()
         _ = investigation.mark_read(unit, legacy.id)
 
-        def items() -> dict[str, the_list.ListItem]:
-            return {report.evidence_key if isinstance(report := entry.item.report, the_list.ListReport) else entry.item.id:
+        def items() -> dict[str, list_records.ListItem]:
+            return {report.evidence_key if isinstance(report := entry.item.report, list_records.ListReport) else entry.item.id:
                     entry.item for entry in the_list.display_list_records(include_closed=True)}
 
         def move(*arguments: str) -> str:
@@ -12142,13 +12165,13 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
             self.assertEqual(len(after), len(before) + 2)
             moved = after[review_items.investigation_record_key(waiting)]
             # The report kind gives the type; a moved investigation gets no tag (item 941).
-            self.assertIsInstance(moved.report, the_list.ListReport)
-            assert isinstance(moved.report, the_list.ListReport)
+            self.assertIsInstance(moved.report, list_records.ListReport)
+            assert isinstance(moved.report, list_records.ListReport)
             self.assertEqual((moved.report.kind, moved.tags, moved.state),
-                             (the_list.ReportKind.INVESTIGATION, (), the_list.ItemState.NEW))
+                             (list_records.ReportKind.INVESTIGATION, (), list_records.ItemState.NEW))
             self.assertEqual(moved.title, 'Why is the page slow?')
-            self.assertIsNot(moved.state, the_list.ItemState.CLOSED)
-            self.assertIs(after[review_items.investigation_record_key(legacy)].state, the_list.ItemState.CLOSED)
+            self.assertIsNot(moved.state, list_records.ItemState.CLOSED)
+            self.assertIs(after[review_items.investigation_record_key(legacy)].state, list_records.ItemState.CLOSED)
             self.assertFalse(any(entry['key'].startswith('investigation/')
                                  for entry in review_page.build_snapshot(self.root).entries))
             _ = investigation.answer(unit, waiting.id, 'The page reads every file twice.')
@@ -12869,12 +12892,12 @@ window.fetch=async(url,options={})=>{
         if expect_report:
             self.assertIsInstance(created.saved.record, investigation.Investigation)
             row = review_actions.submission_report_row(created.saved)
-            assert isinstance(row, the_list.ListItem)
-            assert isinstance(row.report, the_list.ListReport)
+            assert isinstance(row, list_records.ListItem)
+            assert isinstance(row.report, list_records.ListReport)
             mockup = "" if kind == new_item_dialog.SubmissionKind.INVESTIGATION else f"\n\n{new_item_dialog.MOCKUP_FIRST}"
             self.assertEqual((row.report.kind.value.lower(), row.report.evidence_key, row.report.words),
                              (kind, created.key, request.words + mockup))
-            assert not isinstance(row.owner, the_list.UnassignedOwner)
+            assert not isinstance(row.owner, list_records.UnassignedOwner)
             receipt.update(list_number=row.number, list_owner=review_items.name(row.owner, created.members),
                            list_producer=review_items.name(row.producer, created.members))
         values['receipt'] = receipt
@@ -14901,7 +14924,7 @@ void fetch('/results',{method:'POST',body:JSON.stringify(hidden && review.datase
             exchange.answer.text
             for entry in list_page.records()
             for exchange in the_list.confirmed_exchanges(
-                filed_key, investigation.ListDestination(entry.keeper, entry.item.number), entry.item.filed_exchanges)
+                filed_key, list_destination.ListDestination(entry.keeper, entry.item.number), entry.item.filed_exchanges)
             if isinstance(exchange.answer, list_exchange.ExchangeAnswer)
         ]
         self.assertEqual(confirmed_answers, [filed.answer])

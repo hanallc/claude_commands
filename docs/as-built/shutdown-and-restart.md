@@ -59,8 +59,11 @@ The staff owner checks the name and ID together before it creates the row.
 The row stores the launch folder and account for ordinary restart and resume.
 Messages to each name resolve to that session's native ID.
 
-`agents pause NAME [--keep-workers] --why TEXT` pauses a director.
-The director finishes its current turn and holds at the prompt.
+`agents pause NAME [--keep-workers] --why TEXT` pauses a unit or a producer or showrunner tree.
+Each director finishes its current turn and holds at the prompt.
+The staff hierarchy defines the showrunner tree. The producer map defines the producer tree.
+A split showrunner continues when a producer pauses. Its units mapped to that producer pause.
+Use `agents resume NAME` with the parent of a paused tree to resume its members.
 By default, pause stops the workers.
 With `--keep-workers`, the workers continue their current work.
 The command refuses `--keep-workers` for Codex directors and offers the default pause.
@@ -622,8 +625,7 @@ Each producer uses its own tab in the `producers` workspace of the shared herdr 
 It takes the family, model, and effort from the current producer profile.
 `pane_launch` reads `--effort` and `--autocompact` as options with a value.
 
-Until the 6b publication, Claude launches read the role window from `[compact_windows]` in `config/models.conf`.
-After publication, Claude launches read the role's `.compact_window` setting from `[roles]`.
+Claude launches read the role window from `[compact_windows]` in `config/models.conf`.
 The role window applies on start, restart, account move, relaunch, transfer, and resume.
 The unit session's recorded window takes precedence over its role setting.
 An absent key or the value `auto` leaves the window to Claude.
@@ -640,16 +642,15 @@ A retry uses the saved admission record to complete the launch or bind the live 
 If an interruption occurs after tab creation and before the admission write, a retry can leave an extra shell tab open.
 
 `agents set-model producers` saves the default producer profile as `family:model:effort`.
-Until the 6b publication, the command writes `model` in `[producer_defaults]`.
-After publication, the command writes `producer.model` in `[roles]`.
+The command writes `producer` in `[roles]`.
 `models_registry.producer_launch_settings()` validates the profile for each producer start, restart, resume, move, transfer, and clone.
-A named producer profile in `[roles]` uses `producer.instance.model`.
+A named producer profile in `[roles]` uses `producer.name`.
 
-After the 6b publication, the default row has this form.
+The default row has this form.
 
 ```ini
 [roles]
-producer.model=claude:fable:medium
+producer=claude:fable:medium
 ```
 
 The model name is an alias that the shared model registry resolves.

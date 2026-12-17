@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
+from scripts.production import list_records
 from scripts.lib import prompt_ledger
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import behavior_request, staff, the_list
@@ -89,6 +90,6 @@ class BehaviorRequestTests(TestCase):
             with patch.object(the_list, "now", return_value=moment):
                 _ = the_list.save_image_answer(keeper.id, item.id, "review:fixture", words,
                                                image_id=image, approved=False)
-            source = the_list.folder(keeper.id) / f"{item.id}.md"
+            source = list_records.folder(keeper.id) / f"{item.id}.md"
             self.assertEqual(list(behavior_request.source_words(source)), [NateWords(words, moment)])
             self.assertEqual(behavior_request.verified_dates(source, {feedback}), {feedback: moment.date()})

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from enum import StrEnum
@@ -19,6 +19,7 @@ import sys
 import time
 from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
+from scripts.accounts import account_colors
 from scripts.accounts import account_faults, accounts, login_sittings, moves, next_moves, refusals, role_activity, role_map, session_state
 from scripts.accounts.accounts import InvalidQuotaThresholds as InvalidQuotaThresholds
 from scripts.hooks import context_usage
@@ -257,7 +258,7 @@ def save_color(key: str, value: str) -> Saved | Refused | SaveFailed:
         colors = conf.read("statusline").values()
     except (OSError, ValueError) as error:
         return SaveFailed(" ".join(str(error).split()))
-    configured = key in colors and (key.startswith(("account.", "model.")) or key in accounts.ROLE_COLOR_KEYS.values())
+    configured = key in colors and (key.startswith(("account.", "model.")) or key in account_colors.ROLE_COLOR_KEYS.values())
     if not configured and not waiting_rows.model_color_key("statusline", key):
         return Refused("The page has no configured color for that key.")
     if not waiting_rows.model_color_value(value):
@@ -481,8 +482,8 @@ def page_url() -> str:
 def _spans(spans: list[accounts.BoardSpan], *, attributes: str = "") -> str:
     parts: list[str] = []
     for span in spans:
-        color = accounts.account_color(span.get("color", ""))
-        style = f' style="color:{color.css}"' if isinstance(color, accounts.AccountColor) else ""
+        color = account_colors.account_color(span.get("color", ""))
+        style = f' style="color:{color.css}"' if isinstance(color, account_colors.AccountColor) else ""
         if "color_key" in span:
             style += f' data-color-text="{html.escape(span["color_key"], quote=True)}"'
         parts.append(f'<span{attributes} class="{span["tone"]}{" bold" if span["kind"] == "bold" else ""}"{style}>{html.escape(span["text"])}</span>')
@@ -582,8 +583,8 @@ def _swatch(spans: list[accounts.BoardSpan]) -> str:
     if not spans or "color_key" not in spans[0]:
         return ""
     name = html.escape(spans[0]["text"], quote=True)
-    color = accounts.account_color(spans[0].get("color", ""))
-    css = color.css.lower() if isinstance(color, accounts.AccountColor) else ""
+    color = account_colors.account_color(spans[0].get("color", ""))
+    css = color.css.lower() if isinstance(color, account_colors.AccountColor) else ""
     background = f' style="background:{css}"' if css else ""
     key = html.escape(spans[0]["color_key"], quote=True)
     return (f'<button type="button" class="color-swatch" data-color-key="{key}" '
@@ -795,8 +796,8 @@ def _tip_target(target_id: str, css: str, attributes: str, content: str, text: s
 
 
 def _pair_tint(colors: Mapping[str, str]) -> str:
-    color = accounts.account_color(colors.get(PAIR_TINT_KEY, ""))
-    if not isinstance(color, accounts.AccountColor):
+    color = account_colors.account_color(colors.get(PAIR_TINT_KEY, ""))
+    if not isinstance(color, account_colors.AccountColor):
         return ""
     return f' style="background:color-mix(in srgb,{color.css} {PAIR_TINT_PERCENT}%,transparent)"'
 
@@ -993,8 +994,8 @@ def _shown_weekly_left(row: accounts.StatusRow, current: run_out.Reading | run_o
     return run_out.estimated_weekly_left(readings, current, points_per_hour, now)
 
 
-def _shown_fable_left(row: accounts.StatusRow, measured_left: float, inputs: accounts.AccountUsageRateInputs) -> int | float:
-    measured = round(measured_left, 1) if 0 < measured_left < 1 else round(measured_left)
+def _shown_fable_left(row: accounts.StatusRow, measured_left: float, inputs: accounts.AccountUsageRateInputs) -> float:
+    measured = round(measured_left, 1)
     observation = row.fable_observation_time
     if not isinstance(observation, accounts.FableObservationTime) or not isinstance(observation.reset, datetime):
         return measured
@@ -1067,7 +1068,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         measured_left_tone = cells["left"][0]["tone"]
         fable = row.fable_left_percent if row.tool == "claude" and isinstance(row.fable_left_percent, (int, float)) else None
         shown_fable = _shown_fable_left(row, fable, rate_inputs) if fable is not None else None
-        fable_left = f"{shown_fable}%" if shown_fable is not None else "—"
+        fable_left = f"{shown_fable:.1f}%" if shown_fable is not None else "—"
         if shown_fable == 0 and fable is not None and fable > 0:
             fable_left = "<0.1%"
         fable_text = "" if row.tool == "codex" else DASH
@@ -1167,10 +1168,10 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
         workers_target = workers_picker and accounts.has_move_target(label, row.tool)
         scheduled_target = pilot_enabled and (workers_target or accounts.has_move_target(label, row.tool))
         if row.tool == "claude" or workers_target or scheduled_target:
-            color = accounts.account_color(labels[label].get("color", ""))
+            color = account_colors.account_color(labels[label].get("color", ""))
             weekly_reset = row.resets_at if isinstance(row.resets_at, datetime) and row.resets_at > now else None
             target: MoveTarget = (label, weekly_text,
-                                  color.css if isinstance(color, accounts.AccountColor) else "", left_tone,
+                                  color.css if isinstance(color, account_colors.AccountColor) else "", left_tone,
                                   fable_left if row.tool == "claude" else "", fable_tone,
                                   weekly_reset.isoformat() if weekly_reset else "",
                                   _reset_text(weekly_reset, reading.zone) if weekly_reset else "")
@@ -1482,11 +1483,11 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
                            **{key: 0 for key in ROLE_COUNT_COLUMNS}})
             placements.append([accounts.AccountRowPlacement(index=len(rows), details=True)])
             role_span = [accounts.board_role_span(role, colors)]
-            color = accounts.account_color(role_span[0].get("color", ""))
+            color = account_colors.account_color(role_span[0].get("color", ""))
             zero = "".join(_cell("0" + (_not_running_slot(f"role-not-running-{role}", "", icon) if key == "total" else ""),
                                  "right") for key in ROLE_COUNT_COLUMNS)
             rows.append("<tr>" + _cell(_spans(role_span)) + _cell(_swatch(role_span)) + _context_cell(role, context)
-                        + _cell(_busy_line(role, color.css if isinstance(color, accounts.AccountColor) else "", samples,
+                        + _cell(_busy_line(role, color.css if isinstance(color, account_colors.AccountColor) else "", samples,
                                            reading.checked_at, reading.zone), "left busy-cell")
                         + _cell('<span class="next-muted">no capacity</span>') + _cell(DASH, "left next-cell")
                         + zero + "</tr>")
@@ -1529,8 +1530,8 @@ def _roles_table(reading: accounts.StatusReading, groups: dict[str, list[tuple[s
                        "next": _next_sort_value(move),
                        **{key: _role_count_total(assignments, key) for key in ROLE_ACTIVITY_COLUMNS},
                        CODE_MODE_COLUMN: len(code_mode)})
-        color = accounts.account_color(role_span[0].get("color", ""))
-        line_color = color.css if isinstance(color, accounts.AccountColor) else ""
+        color = account_colors.account_color(role_span[0].get("color", ""))
+        line_color = color.css if isinstance(color, account_colors.AccountColor) else ""
         group_rows = [accounts.AccountRowPlacement(index=len(rows), details=True)]
         placements.append(group_rows)
         rows.append("<tr>" + _cell(_spans(role_span)) + _cell(_swatch(role_span)) + _context_cell(role, context)
@@ -1705,7 +1706,7 @@ def _board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | N
     if page_settings is None:
         page_settings = conf.read("review_links")
     if colors is None:
-        colors = accounts.role_colors()
+        colors = account_colors.role_colors()
     thresholds = accounts.quota_tone_thresholds(page_settings)
     lines = accounts.status_board(reading, account_config=account_settings, include_empty_total=True, colors=colors,
                                   thresholds=thresholds)["rows"]
@@ -1742,7 +1743,7 @@ def _model_cell(row: accounts.ModelsBoardRow, column: accounts.BoardColumn) -> s
 
 def models_board(reading: accounts.StatusReading, *, colors: dict[str, str] | None = None) -> str:
     if colors is None:
-        colors = accounts.role_colors()
+        colors = account_colors.role_colors()
     table = accounts.models_board(reading, colors)
     jobs = tuple(role for role in DOCUMENT_ROLES if any(role in row.roles for row in reading.rows))
     columns = (*accounts.MODEL_COLUMNS[:-1],
@@ -1782,32 +1783,38 @@ def _token_steps(token: token_expiry.TokenExpiry) -> str:
 
 
 def github_unlock_board(reading: accounts.StatusReading, *, notice_days: int) -> str:
-    notice = timedelta(days=notice_days)
-    rows: list[str] = []
-    for observation in github_unlock.read_all(reading.checked_at):
+    day = timedelta(days=1)
+    lines: list[str] = []
+    for observation in github_unlock.read_all(reading.checked_at, include_stale=True):
+        if observation.checked_at is None:
+            continue
         machine = html.escape(observation.machine)
         state = observation.state
-        end = days = DASH
         if isinstance(state, github_unlock.Warm):
             remaining = state.ends_at - reading.checked_at
-            if remaining > notice:
+            if remaining > notice_days * day:
                 continue
             at = state.ends_at.astimezone(reading.zone)
             end = f'<time datetime="{state.ends_at.isoformat()}">{at:%a %m-%d %H:%M %Z}</time>'
-            days = str(ceil(remaining / timedelta(days=1)))
-            status = ('<span class="warning">Unlocked</span>' if remaining <= timedelta(days=1) else "Unlocked")
+            days = ceil(remaining / day)
+            unit = "day" if days == 1 else "days"
+            tone = "warning" if remaining <= day else "default"
+            message = f"GitHub access ends {end}, in {days} {unit}."
         elif isinstance(state, github_unlock.Locked):
-            status = f'<span class="error">Locked: run <code>github-warmup</code> at a terminal on {machine}</span>'
+            tone = "error"
+            message = ("git and gh cannot reach GitHub. Run <code>github-warmup</code> "
+                       + f"at a terminal on {machine} to enter the passphrase.")
         else:
             continue
-        rows.append("<tr>" + _cell(machine) + _cell(end) + _cell(days, "right") + _cell(status) + "</tr>")
-    if not rows:
+        if observation.late:
+            minutes = (reading.checked_at - observation.checked_at) // timedelta(minutes=1)
+            age = f"{minutes // 60} h" if minutes >= 60 else f"{minutes} min"
+            tone = "muted"
+            message = f"not known. The last check was {age} ago."
+        lines.append(f'<p class="{tone}">{machine}: {message}</p>')
+    if not lines:
         return ""
-    head = "".join(f'<th class="{align}" scope="col">{heading}</th>' for heading, align in (
-        ("machine", "left"), ("ends", "left"), ("days left", "right"), ("state", "left")))
-    return ('<section class="card github-unlock-card"><h2>GitHub unlock</h2><div class="scroll">'
-            f'<table aria-label="GitHub unlock"><thead><tr>{head}</tr></thead>'
-            f'<tbody>{"".join(rows)}</tbody></table></div></section>')
+    return f'<section class="card github-unlock-card"><h2>GitHub access</h2>{"".join(lines)}</section>'
 
 
 def tokens_board(reading: accounts.StatusReading) -> str:
@@ -2235,33 +2242,33 @@ def _fault_time(at: datetime, now: datetime, zone: tzinfo) -> str:
     return f"{local:%H:%M}" if local.date() == now.astimezone(zone).date() else f"{local:%a %H:%M}"
 
 
-def _fault_bug(fault: account_faults.ActiveFault, now: datetime, zone: tzinfo,
-               listed: Callable[[int], account_faults.ListedBug | None]) -> str:
-    if not fault.bug:
-        return (f'<span class="next-muted">No bug yet: a bug at {_fault_time(fault.bug_at, now, zone)}'
-                ' if it stays</span>')
-    found = listed(fault.bug)
-    if found is None:
-        return f"#{fault.bug}"
-    link = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(found.keeper, fault.bug)
-    unit = f" · {html.escape(found.unit)}" if found.unit else ""
-    return (f'<a href="{html.escape(link, quote=True)}" target="_top">#{fault.bug} '
-            f'{html.escape(found.title.removeprefix("Bug: "))}</a>{unit}')
+def _fault_alert(fault: account_faults.ActiveFault, now: datetime, zone: tzinfo) -> str:
+    if fault.last_alert is not None:
+        return f"alert sent {_fault_time(fault.last_alert, now, zone)}"
+    if now >= fault.alert_at:
+        return '<span class="next-muted">Alert pending</span>'
+    return f'<span class="next-muted">Alert at {_fault_time(fault.alert_at, now, zone)} if it stays</span>'
 
 
-def faults_dialog(faults: Sequence[account_faults.ActiveFault], now: datetime, zone: tzinfo, hold: timedelta,
-                  listed: Callable[[int], account_faults.ListedBug | None]) -> str:
-    """Show each active fault and the List bug filed from it, in the dialog of the Active faults page action."""
+def faults_dialog(faults: Sequence[account_faults.ActiveFault], now: datetime, zone: tzinfo, hold: timedelta) -> str:
+    """Show each active fault and when its alert was sent."""
     minutes = round(hold.total_seconds() / 60)
-    note = (f'<p class="fault-note next-muted">A fault that stays {minutes} minutes makes one List bug for brain. '
-            'A repeat updates the count on that bug.</p>')
+    hold_note = f"A fault that stays {minutes} minutes is due for an alert."
+    try:
+        holder = staff.duty_holder(staff.snapshot(), staff.Duty.ACCOUNT_FAULTS)
+    except (OSError, ValueError, staff.StaffRefused):
+        alert_note = hold_note + " The account-faults duty holder is unavailable."
+    else:
+        alert_note = (f"A fault that stays {minutes} minutes sends an alert to {html.escape(holder.name)}."
+                      if isinstance(holder, staff.StaffRow) else hold_note + " No one holds the account-faults duty.")
+    note = f'<p class="fault-note next-muted">{alert_note}</p>'
     if faults:
         head = "".join(f'<th class="{side}" scope="col">{name}</th>' for side, name in (
-            ("left", "fault"), ("left", "machine"), ("left", "first"), ("left", "last"), ("right", "count"), ("left", "bug")))
+            ("left", "fault"), ("left", "machine"), ("left", "first"), ("left", "last"), ("right", "count"), ("left", "alert")))
         rows = "".join(
             "<tr>" + _cell(html.escape(fault.note)) + _cell(fault.machine) + _cell(_fault_time(fault.first, now, zone))
             + _cell(_fault_time(fault.last, now, zone)) + _cell(str(fault.count), "right")
-            + _cell(_fault_bug(fault, now, zone, listed)) + "</tr>" for fault in faults)
+            + _cell(_fault_alert(fault, now, zone)) + "</tr>" for fault in faults)
         body = ('<div class="scroll"><table aria-label="Active faults"><thead><tr>' + head + "</tr></thead><tbody>"
                 + rows + "</tbody></table></div>")
     else:
@@ -2271,10 +2278,9 @@ def faults_dialog(faults: Sequence[account_faults.ActiveFault], now: datetime, z
 
 
 def active_faults(reading: accounts.StatusReading) -> str:
-    """Render the faults that the last fault watch pass saw, with their List bugs."""
+    """Show the faults and alert times from the last read."""
     hold = account_faults.hold_time()
-    return faults_dialog(account_faults.active(hold), reading.checked_at, reading.zone, hold,
-                         account_faults.BrainList().listed)
+    return faults_dialog(account_faults.active(hold), reading.checked_at, reading.zone, hold)
 
 
 def moves_dialog(history: Sequence[moves.MoveProgress], zone: tzinfo,
@@ -2318,7 +2324,7 @@ def logins_board(reading: accounts.StatusReading, *, settings: conf.ConfigRead |
     except (OSError, ValueError):
         return heading + '<p class="lg-next next-muted">Login requests unavailable.</p></section>'
     if colors is None:
-        colors = accounts.role_colors()
+        colors = account_colors.role_colors()
     rows: list[str] = []
     for end in requests.current:
         account = _spans([accounts.account_label_span(end.account, colors)])
@@ -2327,7 +2333,7 @@ def logins_board(reading: accounts.StatusReading, *, settings: conf.ConfigRead |
         tone = "error" if remaining < thresholds.error else "warning" if remaining < thresholds.warning else "default"
         when = f'<time datetime="{end.at.isoformat()}"><span class="{tone}">{at:%a %m-%d %H:%M %Z}</span></time>'
         action = f"/login in a {html.escape(end.account)} session"
-        rows.append("<tr>" + _cell(account) + _cell(when) + _cell(action) + "</tr>")
+        rows.append("<tr>" + _cell(account) + _cell(html.escape(end.machine)) + _cell(when) + _cell(action) + "</tr>")
     upcoming = ""
     if isinstance(requests.upcoming, login_sittings.ScheduledLoginRequest):
         next_end = min(requests.upcoming.batch.ends, key=lambda end: (end.at, end.account))
@@ -2335,7 +2341,7 @@ def logins_board(reading: accounts.StatusReading, *, settings: conf.ConfigRead |
         upcoming = (f'<p class="lg-next next-muted">Next request: {html.escape(next_end.account)}, '
                     f'{at:%a %m-%d}</p>')
     headers = "".join(f'<th class="left" scope="col">{name}</th>'
-                      for name in ("account", "login ends", "action"))
+                      for name in ("account", "machine", "login ends", "action"))
     return (heading + '<div class="scroll"><table aria-label="Logins">'
             + f'<thead><tr>{headers}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
             + upcoming + "</section>")
@@ -2367,21 +2373,16 @@ class NextJobProfileRevision(StrEnum):
 def _role_profiles(registry: str, revision: int | NextJobProfileRevision) -> str:
     snapshot = models_registry.ConfigurationSources(
         models_registry.registry_path(), registry, registry_rows.configuration_rows(registry))
-    settings = {(row.section, row.key): row.value for row in snapshot.rows}
     jobs: list[str] = []
     for role in DOCUMENT_ROLES:
         setting = models_registry.role_setting(snapshot, role, "", "model")
         if isinstance(setting, models_registry.RoleSettingValue):
             profile = models_registry.parse_role_profiles(setting.value)[0].value()
-            section, key = registry_rows.role_write_address(registry_rows.parse_role_key(setting.key), role_first=True,
-                approved=registry_rows.approved_role_form(registry))
+            section, key = registry_rows.role_write_address(registry_rows.parse_role_key(setting.key))
             source = f"{section}.{key}"
         else:
-            family = settings.get(("assignments", "design_roles"), "codex")
-            section = f"design_roles.{family}"
-            pair = settings.get((section, role), "")
-            profile = f"{family}:{pair}" if pair else "Unavailable"
-            source = f"{section}.{role}"
+            profile = "Unavailable"
+            source = "roles.design_reviewer" if role == "reviewer" else f"roles.{role}"
         version = f' data-job-revision="{revision}"' if isinstance(revision, int) else ""
         jobs.append(f'<li data-job-profile="{role}"{version}><strong>{role}</strong> '
                     + f'<span data-job-setting title="{html.escape(source, quote=True)}">{html.escape(profile)}</span>'
@@ -2448,7 +2449,7 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
         raise ValueError(f"Cannot read max context from the model registry. {error}") from error
     account_settings = conf.read("accounts")
     settings = conf.read("review_links")
-    colors = accounts.role_colors()
+    colors = account_colors.role_colors()
     with snapshot.share():
         configured = os.environ.get("CLAUDE_CONFIG_DIR")
         home = (agent_accounts.ClaudeConfigHome(Path(configured).expanduser(), agent_accounts.ClaudeConfigLayout.EXPLICIT)
@@ -2597,6 +2598,9 @@ font:13px/18px system-ui,sans-serif;cursor:pointer}
 [data-moves-history] td:nth-child(4){width:100%}
 .card{--column-gap:1.125rem;--table-font-size:.86rem;width:fit-content;max-width:100%;padding-right:var(--column-gap)}
 .lg-card,.github-unlock-card{box-sizing:border-box;width:895px;max-width:100%}
+.github-unlock-card p{margin:0;font-weight:inherit;overflow-wrap:anywhere}
+.github-unlock-card p + p{margin-top:4px}
+.github-unlock-card p.muted{color:var(--ink-2)}
 .lg-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px}
 .lg-heading h2{margin:0}
 [data-read-logins]{font-size:.86rem}
@@ -4151,12 +4155,12 @@ function describePilotMove(preview){
 function moveProfileSource(source){
  if(!source) return '';
  if(source.endsWith('.model')) source=source.slice(0,-6);
- const defaults={producer:'Producer default',producer_defaults:'Producer default',unit:'Unit director default',
+ const defaults={producer:'Producer default',unit:'Unit director default',
   showrunner:'Showrunner default',worker:'Worker default','worker.impl':'Implementer default',
   'worker.test':'Tester default','worker.fix':'Repair worker default','worker.review':'Reviewer default',
-  designer:'Designer default',reviewer:'Reviewer default','worker.implement':'Implementer default',
-  'roles.designer':'Designer default','roles.reviewer':'Reviewer default','roles.design_reviewer':'Reviewer default',
-  'design_roles.codex.designer':'Designer default','design_roles.codex.reviewer':'Reviewer default'};
+  designer:'Designer default',reviewer:'Reviewer default',design_reviewer:'Reviewer default',
+  'worker.implement':'Implementer default','roles.designer':'Designer default',
+  'roles.reviewer':'Reviewer default','roles.design_reviewer':'Reviewer default'};
  if(Object.hasOwn(defaults,source)) return defaults[source];
  return /^(producer|showrunner|unit|worker)\./.test(source) ? 'Member override' : 'Role default';
 }

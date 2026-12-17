@@ -3048,7 +3048,7 @@ def _stopped_pass_receipt(instance: str, fields: dict[str, object]) -> StoppedPa
                                     pass_recorder.string(receipt.get("sender_native_id")))
              if worker_id and worker_name and director_id else MissingStoppedDiagnosticRoute.UNRECORDED)
     return StoppedPassReceipt(instance, pass_recorder.string(receipt.get("line")),
-                              pass_recorder.string(receipt.get("completion_id")) or instance, pass_recorder.string(receipt.get("reply_file")),
+                              pass_recorder.string(receipt.get("completion_id")) or instance, pass_recorder.reply_file_text(receipt.get("reply_file")),
                               results, pass_recorder.string(receipt.get("worker_session")), route)
 
 

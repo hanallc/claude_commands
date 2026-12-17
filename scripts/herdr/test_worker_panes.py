@@ -34,7 +34,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import fake_unit_host, staff, test_holds, worker_admission
 from scripts.production.production_doc import EnrolledPaths
 from scripts.herdr import herdr_types
-from scripts.agents import member_launch, pane_record, remote, restart, stop_resume
+from scripts.agents import member_launch, pane_record, remote, restart, shutdown_record, stop_resume
 from scripts.agents.stop_results import SourceReleased
 from scripts.production.staff_test_support import (
     FixtureMachine, StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id,
@@ -51,7 +51,7 @@ from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.accounts import accounts, moves, role_map
 from scripts.whoami import agent_accounts, note_file
-from scripts.herdr import foreground_test_support, herdr, pane_launch, worker_panes
+from scripts.herdr import foreground_test_support, herdr, pane_end, pane_launch, worker_panes
 from scripts.direct import progress_history
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
@@ -685,31 +685,23 @@ class WorkerPaneTests(StaffTestCase):
         final_reply(result)
         return result
 
-    def test_worker_launch_arguments_keep_tiers_in_both_configuration_formats(self) -> None:
+    def test_worker_launch_arguments_use_role_service_tiers(self) -> None:
         registry = self.root / "conf/models.conf"
-        for approved in (False, True):
-            with self.subTest(approved=approved):
-                source = ('[roles]\nworker.implement=codex:gpt-fixture:high\nworker.test=codex:gpt-fixture:high\n'
-                          + 'worker.review=claude:opus:high\nworker.fix=codex:gpt-fixture:\n'
-                          + '[service_tiers]\nworker=flex\nworker.implement=fast\n'
-                          if approved else '[assignments]\ndirect=codex\ndirect.review=claude\n'
-                          + '[direct.codex]\nimpl=gpt-fixture:high\ntest=gpt-fixture:high\nfix=gpt-fixture:high\n'
-                          + '[direct.claude]\nreview=opus:high\n'
-                          + '[direct.options]\ncodex_service_tier=flex\ncodex_service_tier.impl=fast\n')
-                catalog = '[codex.agents]\ngpt-fixture=high\n[claude.agents]\nopus=high\n'
-                _ = registry.write_text(source + catalog)
-                launch = worker_panes.launch_arguments
-                tiers: tuple[tuple[staff.WorkerRole, str], ...] = (("impl", "fast"), ("test", "flex"))
-                for role, tier in tiers:
-                    self.assertIn(f'service_tier="{tier}"', launch(worker_panes.launch_policy(role), "", self.root))
-                claude = launch(worker_panes.launch_policy("review"), "", self.root)
-                self.assertTrue(all("service_tier" not in argument for argument in claude))
-                fallback = "worker=flex\n" if approved else "codex_service_tier=flex\n"
-                _ = registry.write_text(source.replace(fallback, "") + catalog)
-                native = launch(worker_panes.launch_policy("fix"), "", self.root)
-                self.assertTrue(all("service_tier" not in argument for argument in native))
-                if approved:
-                    self.assertTrue(all("model_reasoning_effort" not in argument for argument in native))
+        source = ('[roles]\nworker.implement=codex:gpt-fixture:high\nworker.test=codex:gpt-fixture:high\n'
+                  + 'worker.review=claude:opus:high\nworker.fix=codex:gpt-fixture:\n'
+                  + '[service_tiers]\nworker=flex\nworker.implement=fast\n')
+        catalog = '[codex.agents]\ngpt-fixture=high\n[claude.agents]\nopus=high\n'
+        _ = registry.write_text(source + catalog)
+        launch = worker_panes.launch_arguments
+        tiers: tuple[tuple[staff.WorkerRole, str], ...] = (("impl", "fast"), ("test", "flex"))
+        for role, tier in tiers:
+            self.assertIn(f'service_tier="{tier}"', launch(worker_panes.launch_policy(role), "", self.root))
+        claude = launch(worker_panes.launch_policy("review"), "", self.root)
+        self.assertTrue(all("service_tier" not in argument for argument in claude))
+        _ = registry.write_text(source.replace("worker=flex\n", "") + catalog)
+        native = launch(worker_panes.launch_policy("fix"), "", self.root)
+        self.assertTrue(all("service_tier" not in argument for argument in native))
+        self.assertTrue(all("model_reasoning_effort" not in argument for argument in native))
 
     def test_worker_account_pin_uses_the_saved_kind(self) -> None:
         identity = staff.StaffId("worker-profile")
@@ -731,9 +723,9 @@ class WorkerPaneTests(StaffTestCase):
         row = self.worker("i1716-00e4a339-6-receipt", family="codex")
         row = staff.set_worker_role(row.id, staff.KnownWorkerRole("impl"))
         registry = self.root / "conf/models.conf"
-        _ = write_registry(registry, {"roles": {"worker.implement.model": "codex:unavailable-default:high",
-                                                f"worker.{row.id}.model": "codex:gpt-test:high",
-                                                f"worker.{row.id}.service_tier": "flex"}}, update=True)
+        _ = write_registry(registry, {"roles": {"worker.implement": "codex:unavailable-default:high",
+                       f"worker.{row.id}": "codex:gpt-test:high"},
+             "service_tiers": {f"worker.{row.id}": "flex"}}, update=True)
         name = staff.WorkerName.parse(row.name)
         binding = worker_panes.bind_worker_launch(staff.snapshot(), self.parent, name, "impl")
         self.assertIsInstance(binding, worker_panes.WorkerLaunchBinding)
@@ -760,7 +752,7 @@ class WorkerPaneTests(StaffTestCase):
 
     def test_new_test_worker_binds_only_the_test_account(self) -> None:
         self.use_test_parent()
-        _ = write_registry(self.root / "conf/models.conf", {"roles": {"worker.implement.model": "codex:gpt-test:high"}}, update=True)
+        _ = write_registry(self.root / "conf/models.conf", {"roles": {"worker.implement": "codex:gpt-test:high"}}, update=True)
         configuration = models_registry.launch_snapshot()
         name = staff.WorkerName.parse("fixture-new-worker")
         groups = checked_groups_file(self.root / "groups.json")
@@ -1872,6 +1864,8 @@ class WorkerPaneTests(StaffTestCase):
         self.assertEqual(len(self.world.launches), 1)
         self.assertEqual(self.world.stops, [])
 
+        _ = write_registry(self.root / "conf/models.conf",
+                           {"roles": {"worker.implement": "claude:opus:high"}}, update=True)
         selected_home = Path.home() / ".claude2"
         caller = claude_catalog_environment(self.root / "caller-claude", {"opus": "claude-opus-caller-fixture"})
         _ = claude_catalog_environment(selected_home, {"opus": "claude-opus-reuse-fixture"})
@@ -1898,7 +1892,9 @@ class WorkerPaneTests(StaffTestCase):
 
     def test_open_worker_follows_its_family_account_in_the_same_pane(self) -> None:
         for family in ("codex", "claude"):
-            _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": family}})
+            _ = write_registry(self.root / "conf/models.conf", {
+                'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'},
+            })
             launches_before = len(self.world.launches)
             stops_before = self.world.stops.copy()
             source_label, target_label = (("codex1", "codex2") if family == "codex" else ("claude2", "claude3"))
@@ -2097,9 +2093,11 @@ class WorkerPaneTests(StaffTestCase):
 
     def test_worker_launch_uses_the_requested_pass_window(self) -> None:
         row = replace(self.worker("window-worker"), role=staff.KnownWorkerRole("impl"))
-        _ = write_registry(self.root / "conf/models.conf", {"roles": {"worker": "claude:opus:high"},
-            "claude.agents": {"opus": "high"}, "compact_windows": {"worker.implement": "280000",
-                "worker.test": "320000"}}, base_text="[test_fixture]\n")
+        _ = write_registry(self.root / "conf/models.conf", {
+            'claude.agents': {'opus': 'high'},
+            'compact_windows': {'worker.implement': '280000', 'worker.test': '320000'},
+            'roles': {'worker': 'claude:opus:high'},
+        }, base_text="[test_fixture]\n")
         policy = worker_panes.launch_policy("test", member=row)
         self.assertEqual(policy.compact_window, ("--autocompact", "320000"))
 
@@ -2107,7 +2105,9 @@ class WorkerPaneTests(StaffTestCase):
         for family in ("codex", "claude"):
             with self.subTest(family=family):
                 _ = write_registry(self.root / "conf/models.conf", {
-                    "assignments": {"direct": family}, "roles": {"worker.compact_window": "200k"}})
+                    'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'},
+                    'compact_windows': {'worker': '200k'},
+                })
                 first = self.start("folder-" + family)
                 self.assertIsInstance(first, worker_panes.OpenWorker)
                 assert isinstance(first, worker_panes.OpenWorker)
@@ -2136,7 +2136,7 @@ class WorkerPaneTests(StaffTestCase):
                         self.assertEqual(launch[launch.index("--autocompact") + 1], "200k")
 
     def test_parked_launch_keeps_saved_settings_and_uses_the_worker_compact_window(self) -> None:
-        _ = write_registry(self.root / "conf/models.conf", {"roles": {"worker.compact_window": "200k"}})
+        _ = write_registry(self.root / "conf/models.conf", {'compact_windows': {'worker': '200k'}})
         for family in ("claude", "codex"):
             with self.subTest(family=family):
                 row = self.worker(f"parked-{family}", family=family)
@@ -2177,7 +2177,9 @@ worker.{row.id}=320000
         self.assertEqual(policy.compact_window, ("--autocompact", "320000"))
 
     def test_claude_launch_ignores_the_codex_compaction_limit(self) -> None:
-        _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": "claude"}})
+        _ = write_registry(self.root / "conf/models.conf", {
+            'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high'},
+        })
         config = self.root / "conf/direct.conf"
         write_text_atomic(config, config.read_text().replace("unit_compact_above_tokens=43000",
                                                              "unit_compact_above_tokens=invalid"))
@@ -2210,7 +2212,9 @@ worker.{row.id}=320000
     def test_same_role_keeps_a_worker_without_the_compaction_option(self) -> None:
         for family in ("codex", "claude"):
             with self.subTest(family=family):
-                _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": family}})
+                _ = write_registry(self.root / "conf/models.conf", {
+                    'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'},
+                })
                 before = len(self.world.launches), self.world.stops.copy()
                 name = "same-role-" + family
                 result = self.start(name)
@@ -2885,6 +2889,74 @@ worker.{row.id}=320000
                     self.assertEqual(closed, worker_panes.Kept(hold.reason))
                     self.assertIn(pane, self.world.locations)
 
+    def test_an_ended_process_closes_its_pane_with_open_work_but_not_with_a_live_detached_run(self) -> None:
+        ended = worker_panes.CloseEndedPane.PROCESS_ENDED
+        open_work = worker_panes.DispatchHoldsWorker("submitted pass awaits completion")
+        cases: tuple[tuple[bool, worker_panes.DispatchHoldsWorker, bool], ...] = (
+            (False, open_work, True),
+            (True, open_work, False),
+            (False, worker_panes.DispatchHoldsWorker("a detached run is live"), False),
+        )
+        for index, (live, hold, closes) in enumerate(cases):
+            with self.subTest(live=live, hold=hold.blocker):
+                row = self.worker(f"ended{index}")
+                name = staff.WorkerName.parse(row.name)
+                pane = "w1:p-" + row.name
+                self.world.add(row, pane, live=live)
+                observed = self.observation(row)
+                assert isinstance(observed, (worker_panes.OpenWorker, worker_panes.StoppedWorker))
+                with patch.object(worker_panes, "worker_dispatch_state", return_value=hold):
+                    self.assertEqual(worker_panes.can_close(observed, park=ended),
+                                     worker_panes.Kept(hold.reason) if live else
+                                     worker_panes.Kept("the worker lock is unavailable for an ended process"))
+                with (worker_panes.worker_lock(self.parent.id, name, blocking=True) as lock,
+                      patch.object(worker_panes, "worker_dispatch_state", return_value=hold)):
+                    assert isinstance(lock, worker_panes.WorkerLockHold)
+                    closed = worker_panes.close(self.parent.id, name, lock=lock, park=ended)
+                if closes:
+                    self.assertEqual(closed, worker_panes.Closed())
+                    self.assertNotIn(pane, self.world.locations)
+                else:
+                    self.assertEqual(closed, worker_panes.Kept(hold.blocker))
+                    self.assertIn(pane, self.world.locations)
+
+    def test_the_ended_process_check_keeps_the_pane_of_an_account_move_and_closes_any_other(self) -> None:
+        claim = cast(moves.MemberMoveClaim, object())
+        for moving in (True, False):
+            with self.subTest(moving=moving):
+                row = self.worker("moving" if moving else "killed")
+                pane = "w1:p-" + row.name
+                self.world.add(row, pane, live=False)
+                claims = moves.MemberMoveClaims(admitted=claim) if moving else moves.MemberMoveClaims()
+                with (patch.object(pane_launch, "read", return_value={pane: {"staff_id": str(row.id)}}),
+                      patch.object(moves, "read_member_move_claims", return_value=claims),
+                      patch.object(shutdown_record, "read", return_value=[]),
+                      patch.object(worker_panes, "worker_dispatch_state",
+                                   return_value=worker_panes.DispatchHoldsWorker("submitted pass awaits completion"))):
+                    outcome = pane_end.close_ended("agents", pane, "")
+                if moving:
+                    self.assertEqual(outcome, "kept: an account move owns the worker")
+                    self.assertIn(pane, self.world.locations)
+                else:
+                    self.assertEqual(outcome, "closed")
+                    self.assertNotIn(pane, self.world.locations)
+
+    def test_the_ended_process_check_closes_a_consultation_pane_only_at_its_shell(self) -> None:
+        entry = {"session_id": "thread", "name": "astra-review"}
+        row = {"pane_id": "w1:p9", "label": "astra-review", "terminal_id": "terminal-9"}
+        for activity, outcome in ((herdr.PaneAtShell(), "closed"),
+                                  (herdr.PaneRunning(("codex",)), "kept: the consultation pane has foreground work")):
+            with self.subTest(outcome=outcome):
+                with (patch.object(pane_launch, "read", return_value={"w1:p9": entry}),
+                      patch.object(self.world, "pane_row", return_value=row, create=True),
+                      patch.object(self.world, "pane_activity", return_value=activity, create=True),
+                      patch.object(self.world, "close_retained_pane", return_value=True, create=True) as close):
+                    self.assertEqual(pane_end.close_ended("agents", "w1:p9", "terminal-9"), outcome)
+                if outcome == "closed":
+                    close.assert_called_once_with("w1:p9", terminal="terminal-9")
+                else:
+                    close.assert_not_called()
+
     def test_worker_name_does_not_select_the_dispatch_role(self) -> None:
         result = self.start("impl2", "review")
         self.assertIsInstance(result, worker_panes.OpenWorker)
@@ -3125,7 +3197,9 @@ worker.{row.id}=320000
         self.assertEqual(self.world.closed, [])
 
     def test_incomplete_start_keeps_the_agent_and_does_not_launch_twice(self) -> None:
-        _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": "claude"}}, update=True)
+        _ = write_registry(self.root / "conf/models.conf", {
+            'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high'},
+        }, update=True)
         self.world.outcome = herdr.PromptNotSubmitted("startup prompt not submitted")
         result = self.start()
         self.assertIsInstance(result, worker_panes.IncompleteStart)
@@ -3308,7 +3382,9 @@ worker.{row.id}=320000
                     with self.subTest(family=family, source_state=source_state, failure=failure):
                         self.world.foreground = {"w1:p0": self.world.foreground["w1:p0"]}
                         destination_family: Literal["claude", "codex"] = "codex" if family == "claude" else "claude"
-                        _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": destination_family}})
+                        _ = write_registry(self.root / "conf/models.conf", {
+                            'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high' if destination_family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high' if destination_family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high' if destination_family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if destination_family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'},
+                        })
                         row = self.worker(f"retry-{family}-{source_state}-{failure}", family=family)
                         if family == "claude" and failure == "none":
                             row = staff.set_home(row.id, staff.SessionHome(self.root / ".claude1"))
@@ -3448,7 +3524,9 @@ worker.{row.id}=320000
                     with self.subTest(family=family, source_state=source_state, terminal_state=terminal_state):
                         self.world.foreground = {"w1:p0": self.world.foreground["w1:p0"]}
                         destination_family = "codex" if family == "claude" else "claude"
-                        _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": destination_family}})
+                        _ = write_registry(self.root / "conf/models.conf", {
+                            'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high' if destination_family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high' if destination_family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high' if destination_family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if destination_family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'},
+                        })
                         row = self.worker(f"retained-{family}-{source_state}-{terminal_state}", family=family)
                         closed = self.world.closed.copy()
                         if source_state == "open":
@@ -3609,7 +3687,7 @@ worker.{row.id}=320000
 
     def test_interrupted_test_start_requires_the_test_account_to_adopt(self) -> None:
         self.use_test_parent()
-        _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct.review": "claude"}})
+        _ = write_registry(self.root / "conf/models.conf", {"roles": {"worker.review": "claude:opus:xhigh"}})
         self.world.interrupt = "agent"
         name = "i1716-fixture-interrupted-reviewer"
         _ = self.start(name, "review")
@@ -3724,7 +3802,9 @@ worker.{row.id}=320000
         pid, kind, arguments = self.world.foreground[result.pane]
         changed = [*arguments, "--model", "hand-selected-model"]
         self.world.foreground[result.pane] = pid, kind, changed
-        _ = write_registry(self.root / "conf/models.conf", {"direct.codex": {"impl": "gpt-test:low"}})
+        _ = write_registry(self.root / "conf/models.conf", {
+            'roles': {'worker.implement': 'codex:gpt-test:low, claude:opus:high'},
+        })
         self.assertEqual(self.start(), result)
         self.assertEqual((len(self.world.launches), self.world.stops), (1, []))
 
@@ -3854,7 +3934,9 @@ worker.{row.id}=320000
         self.assertIn("warning:", errors.getvalue())
 
     def test_invalid_registry_settings_are_reported_before_backend_creation(self) -> None:
-        _ = write_registry(self.root / "conf/models.conf", {"direct.codex": {"impl": "missing:high"}})
+        _ = write_registry(self.root / "conf/models.conf", {
+            'roles': {'worker.implement': 'codex:missing:high, claude:opus:high'},
+        })
         with patch.dict(os.environ, {"CODEX_THREAD_ID": self.parent.current_session}):
             code, output, errors = self.command("start-or-resume", "new", "--role", "impl")
         self.assertEqual((code, output), (worker_panes.ExitCode.REFUSED, ""))
@@ -3903,7 +3985,9 @@ worker.{row.id}=320000
         _ = claude_catalog_environment(Path.home() / ".claude2", {"opus": "claude-opus-selected-fixture"})
         for family in ("claude", "codex"):
             with self.subTest(family=family):
-                _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": family}})
+                _ = write_registry(self.root / "conf/models.conf", {
+                    'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'},
+                })
                 row = self.worker("typed-" + family, family=family)
                 pane = "w1:p-typed-" + family
                 self.world.add(row, pane, live=False)
@@ -3934,7 +4018,9 @@ worker.{row.id}=320000
     def test_each_family_resumes_on_destination_and_source_accounts_in_the_same_pane(self) -> None:
         for family in ("claude", "codex"):
             with self.subTest(family=family):
-                _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": family}})
+                _ = write_registry(self.root / "conf/models.conf", {
+                    'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'},
+                })
                 row = self.worker("account-" + family, family=family)
                 pane = "w1:p-" + family
                 self.world.add(row, pane, live=False)
@@ -4023,7 +4109,9 @@ worker.{row.id}=320000
                 self.assertEqual((self.world.stops, self.prompts()), ([], []))
 
     def test_refused_pass_allows_a_stopped_close_and_a_role_change(self) -> None:
-        _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": "claude"}}, update=True)
+        _ = write_registry(self.root / "conf/models.conf", {
+            'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high'},
+        }, update=True)
         row = self.worker()
         self.world.add(row, "w1:p1", live=False)
         self.dispatch(row, "impl")
@@ -4288,7 +4376,9 @@ worker.{row.id}=320000
         self.write_test_route(self.root / "home", codex="codex9")
         run = self.run_state()
         for family in ("codex", "claude"):
-            _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": family}})
+            _ = write_registry(self.root / "conf/models.conf", {
+                'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'},
+            })
             for live, busy, passed in ((False, False, "none"), (True, False, "none"), (True, True, "none"),
                                        (True, False, "stale active"), (True, False, "completed")):
                 with self.subTest(family=family, live=live, busy=busy, passed=passed):
@@ -4376,17 +4466,21 @@ worker.{row.id}=320000
             with self.subTest(family=family, approved=approved):
                 if family == "codex":
                     self.select_codex_account("codex1")
-                _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": family}})
+                _ = write_registry(self.root / "conf/models.conf", {
+                    'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'},
+                })
                 name = "keep-approved-" + family if approved else "keep-" + family
                 opened = self.start(name)
                 assert isinstance(opened, worker_panes.OpenWorker)
                 row, pane = opened.row, opened.pane
                 self.world.record(row, pane, family)
                 self.world.locations[pane]["agent_status"] = "working"
-                _ = write_registry(self.root / "conf/models.conf", {"assignments": {"direct": other}})
+                _ = write_registry(self.root / "conf/models.conf", {
+                    'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high' if other == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high' if other == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high' if other == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if other == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'},
+                })
                 if approved:
                     _ = write_registry(self.root / "conf/models.conf",
-                                       {"roles": {"worker.implement.model": "codex:gpt-test:high"}}, update=True)
+                                       {'roles': {'worker.implement': 'codex:gpt-test:high'}}, update=True)
                 target = self.root / (family + "2")
                 common = moves.MoveCommon(at="2026-11-13T21:21:24+00:00", tool=family, subject=row.id, move_id=row.name)
                 if family == "codex":

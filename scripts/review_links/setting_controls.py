@@ -13,6 +13,7 @@ class SwitchHook(StrEnum):
     CREDIT_ACCOUNT = "data-credit-account"
     MACHINE_SETTING = "data-switch"
     MACHINE_TYPE = "data-machine-switch"
+    PAUSE_MEMBER = "data-pause-member"
 
 
 @dataclass(frozen=True)

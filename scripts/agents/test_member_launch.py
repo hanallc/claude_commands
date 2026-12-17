@@ -962,6 +962,14 @@ class ConfiguredLaunchTests(unittest.TestCase):
                               current_session=staff.StaffId(self.conversation),
                               worktree=staff.PresentWorktree("fixture-machine", self.unit))
 
+    def test_test_unit_without_a_parent_requires_a_showrunner_for_named_profiles(self) -> None:
+        row = replace(self.row, kind="test_unit")
+        record = staff.StaffSnapshot((row,))
+        _ = self.registry.write_text("[roles]\nunit=claude:opus:xhigh\nunit.fixture=claude:opus:high\n")
+        configuration = models_registry.launch_snapshot()
+        with self.assertRaisesRegex(ValueError, "has no verified showrunner"):
+            _ = member_launch.staff_launch_settings(row, record, configuration)
+
     def test_approved_worker_launch_uses_staff_id_kind_then_default(self) -> None:
         from scripts.lib import registry_rows
 
@@ -1012,8 +1020,8 @@ gpt-test=medium,high
         self.unit = self.root / "unit"
         self.unit.mkdir()
         self.registry = self.root / "models.conf"
-        _ = self.registry.write_text("[production.claude]\ndirector=opus:xhigh\nshowrunner=opus:xhigh\n"
-                                     + "[direct.claude]\nimpl=opus:xhigh\n[producer_defaults]\nmodel=claude:opus:xhigh\n"
+        _ = self.registry.write_text("[roles]\nunit=claude:opus:xhigh\nshowrunner=claude:opus:xhigh\n"
+                                     + "worker=claude:opus:xhigh\nproducer=claude:opus:xhigh\n"
                                      + "[claude.agents]\nopus=xhigh\nfable=high\n")
         self.groups = self.root / "groups.json"
         _ = self.groups.write_text('{"units": "claude2"}')
@@ -1233,8 +1241,8 @@ gpt-test=medium,high
 
     def test_nix_codex_exec_uses_the_configured_producer_account_and_settings(self) -> None:
         row = replace(self.row, kind="producer")
-        _ = self.registry.write_text("[assignments]\ndirect=codex\n\n[producer_defaults]\nmodel=codex:gpt-6.2-sol:medium\n"
-                                     + f"[roles]\nproducer.{row.name}.model=claude:opus:xhigh\n"
+        _ = self.registry.write_text("[roles]\nproducer=claude:opus:xhigh\n"
+                                     + f"producer.{row.name}=codex:gpt-6.2-sol:medium\n"
                                      + "[codex.agents]\ngpt-6.2-sol=medium\n")
         program = self.root / "codex"
         _ = program.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
@@ -1466,7 +1474,7 @@ gpt-test=medium,high
         with patch.object(role_map, "read_authoritative_role_map", return_value=routes):
             self.assertEqual(member_launch.document_job_account(settings).account.label, "codex9")
 
-    def test_a_staff_role_without_effort_refuses_a_start(self) -> None:
-        _ = self.registry.write_text("[production.claude]\ndirector=opus\n[claude.agents]\nopus=xhigh\n")
-        with self.assertRaisesRegex(member_launch.LaunchConfigurationRefused, "production.director: missing effort"):
+    def test_an_invalid_staff_role_refuses_a_start(self) -> None:
+        _ = self.registry.write_text("[roles]\nunit=claude:opus\n[claude.agents]\nopus=xhigh\n")
+        with self.assertRaisesRegex(member_launch.LaunchConfigurationRefused, "expected <family>:<model>:<effort>"):
             _ = member_launch.configured_launch(self.row.id)

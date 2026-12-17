@@ -32,7 +32,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[2]
-from scripts.lib import conf
+from scripts.lib import conf, registry_rows
 from scripts.lib.transcripts import open_transcript, transcript_fields, transcript_paths, uncompressed_path
 from scripts.lib.user_zone import user_zone
 from scripts.accounts import accounts, moves, next_moves, refusals, role_map
@@ -922,6 +922,8 @@ class RefusalOwner(TypedDict):
     session_id: str
     name: str
     config_dir: str
+    pid: int
+    proc_start: str
 
 
 @herdr.process_action()
@@ -956,7 +958,8 @@ def live_owners(*, only: frozenset[str] = NO_SESSION_FILTER) -> list[RefusalOwne
     for _, directory, observation in sorted(attributed, key=lambda item: item[0]):
         session = observation.record
         session_id = session["sessionId"]
-        if session_id in retired or not session.get("procStart"):
+        proc_start = session.get("procStart")
+        if session_id in retired or not proc_start:
             continue
         row = membership.by_current_session(session_id)
         if row is not None and is_test_kind(row.kind):
@@ -965,7 +968,7 @@ def live_owners(*, only: frozenset[str] = NO_SESSION_FILTER) -> list[RefusalOwne
                   else observation.details.get("kind") == "bg")
         if not worker:
             owners[session_id] = RefusalOwner(session_id=session_id, name=row.name if row is not None else "",
-                                              config_dir=str(directory))
+                                              config_dir=str(directory), pid=session["pid"], proc_start=proc_start)
     return list(owners.values())
 
 
@@ -1186,8 +1189,15 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
     refusing_logins: set[str] = set()
     step_times: dict[moves.MoveStep, float] = {}
     owner_started = monotonic()
-    owners = live_owners(only=refused_ids) if refused_ids else []
+    owners: list[RefusalOwner] = []
     if refused_ids:
+        for owner in live_owners(only=refused_ids):
+            refusal = detected[owner["session_id"]]
+            if isinstance(refusal, TranscriptRefusal):
+                started = accounts.session_started_at(owner["pid"], owner["proc_start"])
+                if isinstance(started, accounts.NoRunningSessionStart) or refusal.refused_at.at < started:
+                    continue
+            owners.append(owner)
         step_times[moves.MoveStep.OWNER_LOOKUP] = monotonic() - owner_started
     discovery_started = monotonic()
     all_members: dict[accounts.ClaudeGroup, list[accounts.LiveGroupMember]] = (
@@ -1198,8 +1208,11 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
         member.session_id: member.group for members in all_members.values() for member in members}
     owners = [session for session in owners if not isinstance(detected[session["session_id"]], ProofRefusal)
               or session["session_id"] not in owner_groups]
-    group_families = {group: accounts.group_family(group) for group in set(owner_groups.values())
-                      if group != "ungrouped"}
+    try:
+        group_families = {group: accounts.group_family(group) for group in set(owner_groups.values())
+                          if group != "ungrouped"}
+    except registry_rows.ObsoleteRoleSection as error:
+        return [*lines, str(error)]
     weekly_limits: dict[accounts.ClaudeGroup, WeeklyLimitMove] = {}
     weekly_limit_owners: set[str] = set()
     for session in owners:
@@ -1414,8 +1427,13 @@ def _run(now: datetime, dry_run: bool, proof_group: frozenset[str] = NO_SESSION_
                                    reading_age_minutes=stale_minutes,
                                    family=families.pop() if len(families) == 1 else refusals.UNKNOWN_FAMILY)
         else:
-            placed = accounts.placement(group_name, now, exclude=frozenset(excluded), reading_age_minutes=stale_minutes,
-                                        family=group_families[group_name])
+            try:
+                placed = accounts.placement(group_name, now, exclude=frozenset(excluded), reading_age_minutes=stale_minutes,
+                                            family=group_families[group_name])
+            except registry_rows.ObsoleteRoleSection as error:
+                lines.append(f"{group_name}: move refused: {error}")
+                busy_groups.add(group_name)
+                continue
             if isinstance(placed.reason, accounts.GroupNoRoom):
                 chosen = placed.reason.outcome
             else:
@@ -1643,7 +1661,11 @@ def _complete_groups(now: datetime, *, dry_run: bool, selected_groups: accounts.
                 latest_requests.get(session.session_id), target, selected_at)]
             if not members:
                 continue
-            target_refused = _target_refused(target, group_name, now, stale_after)
+            try:
+                target_refused = _target_refused(target, group_name, now, stale_after)
+            except registry_rows.ObsoleteRoleSection as error:
+                lines.append(f"{group_name}: move refused: {error}")
+                continue
             if dry_run:
                 if target_refused:
                     lines.append(f"{group_name}: move refused: {target} holds an unresolved refusal")
@@ -2240,9 +2262,13 @@ def _run_auto_moves_locked(now: datetime, *, source_readings: AutoMoveSourceRead
         if weekly_limits and limit is None:
             continue
         preparation = limit.preparation if limit is not None else moves.MovePreparation(monotonic())
-        check = _check_auto_move(rule, selection, observed_at, hold, now, account_config,
-                                 dry_run=dry_run, moved_groups=moved_groups, source_readings=source_readings,
-                                 weekly_limit=limit is not None)
+        try:
+            check = _check_auto_move(rule, selection, observed_at, hold, now, account_config,
+                                     dry_run=dry_run, moved_groups=moved_groups, source_readings=source_readings,
+                                     weekly_limit=limit is not None)
+        except registry_rows.ObsoleteRoleSection as error:
+            lines.append(f"{rule.group}: move refused: {error}")
+            continue
         try:
             with nullcontext(PreviewSelection()) if dry_run else _write_for_selection(rule.group, selection) as claim:
                 lines.extend(_apply_auto_move_check(rule, selection, check, state, now, account_config, claim, preparation,

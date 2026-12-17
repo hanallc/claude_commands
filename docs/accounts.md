@@ -28,6 +28,7 @@ For the selected account, follow these steps.
 
 A new login appears after natedev's next usage read.
 In `config/agent_notes.conf`, `parts.notes.interval_seconds` sets the interval for scheduled notes updates, which read usage.
+The Logins card shows the account, machine, login end, and action for each reported date.
 A renewed login leaves the Logins card. The page hides the card when no login is due.
 
 A token refresh does not extend the server end date.
@@ -63,6 +64,11 @@ Clone removal deletes the complete project entry for its exact recorded folder k
 
 Open Hana console, Accounts to see the accounts board.
 The page refreshes every 15 seconds.
+The **GitHub access** card shows machines that need attention.
+If a current check shows that a machine is locked, run `github-warmup` in a terminal on that machine.
+If a check is late, the card shows its age and marks access as unknown.
+A check is late when its age exceeds three GitHub read intervals. The default limit is 15 minutes.
+If access ends soon, the card shows the end time and days left.
 The board's `next` column shows the first queued account for each group.
 The terminal table shows upcoming moves under the table and before the problems.
 It uses the exact group text from `accounts.py next list`.
@@ -598,7 +604,7 @@ The ranking chooses the soonest weekly reset, then the most weekly allowance lef
 A caller can keep the current account while it has room.
 Run `~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py placement --explain` to see each account's readings and selection reason.
 
-Claude accounts have room until they have an unresolved provider refusal for the work's model family. A model family refusal (for example Fable) blocks only work of that family; work of an unknown family treats it as a block. The producers use the family of `producer_defaults.model` in `config/models.conf`; unit directors and showrunners use `[production.claude]`. Without an account move entry, low and zero percentages do not move a group or remove room. Readings rank accounts: units use the soonest weekly reset, breaking ties by most weekly left; showrunners use most weekly left. A group with an account move entry waits for its head; refusal fallback runs only when that group has no entry. Completing off-target members onto its already-selected account still runs; if fallback finds no destination with room, the group keeps its account and the existing no-room notice names the earliest reset. Codex still uses fresh allowance and credits.
+Claude accounts have room until they have an unresolved provider refusal for the work's model family. A model family refusal (for example Fable) blocks only work of that family; work of an unknown family treats it as a block. The `producer`, `unit`, and `showrunner` rows in `[roles]` set the default families in `config/models.conf`. Without an account move entry, low and zero percentages do not move a group or remove room. Readings rank accounts: units use the soonest weekly reset, breaking ties by most weekly left; showrunners use most weekly left. A group with an account move entry waits for its head; refusal fallback runs only when that group has no entry. Completing off-target members onto its already-selected account still runs; if fallback finds no destination with room, the group keeps its account and the existing no-room notice names the earliest reset. Codex still uses fresh allowance and credits.
 
 natedev holds the role map for both machines.
 Under `~/.local/state/accounts/`, `groups.json` holds Claude groups, `accounts.json` holds worker selection, and `roles.jsonl` records changes.

@@ -214,7 +214,7 @@ def parse_session(parsed: object) -> RegistryEntry:
     session_id = data.get("sessionId")
     name = data.get("name")
     socket_path = data.get("messagingSocketPath")
-    updated_at = data.get("updatedAt")
+    updated_at = data.get("updatedAt", data.get("startedAt"))
     proc_start = data.get("procStart")
     tmux = data.get("tmux")
     former = data.get("formerNames")

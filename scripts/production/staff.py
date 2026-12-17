@@ -90,6 +90,7 @@ class Duty(StrEnum):
     GO_COPIES = "go-copies"
     CHANGE_RECORD_ALERTS = "change-record-alerts"
     BUILD_READING_ALERTS = "build-reading-alerts"
+    ACCOUNT_FAULTS = "account-faults"
 
 
 @dataclass(frozen=True)
@@ -3116,9 +3117,9 @@ def find(*, kind: Kind | None = None, parent: StaffId | None = None) -> list[Sta
     return snapshot().find(kind=kind, parent=parent)
 
 
-def serving_merge_unit(production_staff_id: str) -> StaffRow | None:
-    """Find the merge unit of the production or its nearest ancestor."""
-    record = snapshot()
+def serving_merge_unit(production_staff_id: str, record: StaffSnapshot | None = None) -> StaffRow | None:
+    """Find the merge unit of the production or its nearest ancestor, in the given record or the current one."""
+    record = record or snapshot()
     production = record.by_id(StaffId(production_staff_id))
     while production is not None and base_kind(production.kind) == "showrunner":
         unit = next((row for row in record.children(production.id, "unit")
@@ -5362,7 +5363,6 @@ class _ProfileRegistry(Protocol):
 
     def registry_path(self) -> Path: ...
     def registry_text(self, registry: Path | None = None) -> str: ...
-    def roles_configured(self, configuration: str) -> bool: ...
     def member_profile_keys(self, record: StaffSnapshot, row: StaffRow) -> tuple[str, ...]: ...
     def matches_profile_ownership(self, path: Path, transitions: Sequence[ProfileRowTransition], *, after: bool) -> bool: ...
     def publish_profile_ownership(self, path: Path, transitions: tuple[ProfileRowTransition, ...],
@@ -5657,8 +5657,6 @@ def _registry_profile_changes(text: str, members: Sequence[ProfileMemberChange],
     from scripts.lib import registry_rows
 
     saved = registry_rows.role_values(text)
-    role_first = _profile_registry().roles_configured(text)
-    approved = registry_rows.approved_role_form(text)
     edits: list[registry_rows.RowChange] = []
     targets: set[tuple[str, str]] = set()
     keys = sorted({setting for member in members for key in (*member.old_keys, *member.new_keys)
@@ -5701,17 +5699,15 @@ def _registry_profile_changes(text: str, members: Sequence[ProfileMemberChange],
                 if source == staff_key:
                     preferred.add(new_key)
                 elif new_key in preferred:
-                    shadowed.add(registry_rows.role_write_address(registry_rows.parse_role_key(new_key),
-                                                                  role_first=role_first, approved=approved))
+                    shadowed.add(registry_rows.role_write_address(registry_rows.parse_role_key(new_key)))
                     continue
                 if ("roles", new_key) in targets:
                     raise StaffRefused(f"{member.before.id}: destination profile {new_key} already has a [roles] row")
                 targets.add(("roles", new_key))
-            edits.extend(change for change in registry_rows.move_role_rows(text, old_role, new_role, role_first=role_first)
+            edits.extend(change for change in registry_rows.move_role_rows(text, old_role, new_role)
                          if (change.section, change.key) not in shadowed)
-    wanted = registry_rows.role_values(registry_rows.replay_role_edits(text, edits))
-    return tuple(ProfileRowTransition(*registry_rows.role_write_address(registry_rows.parse_role_key(key),
-            role_first=role_first, approved=approved),
+    wanted = registry_rows.role_values(registry_rows.replay(text, edits, False))
+    return tuple(ProfileRowTransition(*registry_rows.role_write_address(registry_rows.parse_role_key(key)),
                                       profile_row_presence(saved.get(("roles", key))),
                                       profile_row_presence(wanted.get(("roles", key)))) for key in keys)
 
@@ -5841,7 +5837,7 @@ def _profile_edit(identity: StaffId, destination: ProfileDestination,
         nonlocal legacy
         before = _required(rows, identity)
         named_role = base_kind(before.kind) in ("unit", "showrunner", "producer")
-        approved_rename = named_role and isinstance(destination, ProfileRename) and _approved_registry_profiles()
+        approved_rename = named_role and isinstance(destination, ProfileRename)
         if not named_role or (not approved_rename and not is_test_kind(before.kind)):
             legacy = True
             return edit(rows)
@@ -5908,23 +5904,7 @@ def _profile_edit(identity: StaffId, destination: ProfileDestination,
     return _recover_profile_operation(result, publication) if isinstance(result, ProfileOperationReceipt) else result
 
 
-def _approved_registry_profiles() -> bool:
-    from scripts.lib.registry_rows import approved_role_form
-
-    try:
-        return approved_role_form(_profile_registry().registry_text())
-    except (OSError, UnicodeError):
-        return False
-
-
 def _find_profile_rename(old: str, new: str, *, recover: bool) -> StaffRow | None:
-    if not _approved_registry_profiles():
-        record = initial_snapshot()
-        row = record.resolve_member_reference(old)
-        if row is UnresolvedStaffName.UNLISTED:
-            row = record.resolve_member_reference(new)
-        if not isinstance(row, StaffRow) or not is_test_kind(row.kind):
-            return None
     if not is_owner():
         result = _remote(["profile-operation", "recover-rename" if recover else "pending-rename"],
                          input_text=json.dumps([old, new]))
@@ -6245,6 +6225,10 @@ def publish_native_ids(expected: StaffSnapshot, identities: Mapping[StaffId, Sta
     return _record_transaction(edit)
 
 
+# A rename keeps the old name of these kinds, so a send to the old name can name the new one.
+FORMER_NAME_KINDS = frozenset(("unit", "producer", "showrunner"))
+
+
 def rename(staff_id: StaffId, new_name: str, *,
            showrunner_log: ShowrunnerLog | ShowrunnerLogUnfilled = SHOWRUNNER_LOG_UNFILLED) -> StaffRow:
     if not is_owner():
@@ -6261,10 +6245,10 @@ def rename(staff_id: StaffId, new_name: str, *,
             former_names = row.former_names
             if new_name != row.name and base_kind(row.kind) != "producer":
                 require_available_name(new_name, others)
+            if base_kind(row.kind) in FORMER_NAME_KINDS and new_name != row.name and row.name not in former_names:
+                former_names = (*former_names, row.name)
             if base_kind(row.kind) == "unit":
                 validate_unit_name_for_write(new_name)
-                if new_name != row.name and row.name not in former_names:
-                    former_names = (*former_names, row.name)
             elif base_kind(row.kind) == "producer":
                 validate_name(row.kind, new_name)
                 if row.name.casefold() == "morty" or row.awaits_legacy_removal:
@@ -6293,14 +6277,14 @@ def rename(staff_id: StaffId, new_name: str, *,
 
 
 def _add_former_name(staff_id: StaffId, name: str) -> StaffRow:
-    validate_name("unit", name)
     if not is_owner():
         return _remote_row(["add-former-name", staff_id, f"--name={name}"])
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, staff_id)
-        if base_kind(row.kind) != "unit":
-            raise StaffRefused(f"{row.name}: adding a former name requires a unit")
+        if base_kind(row.kind) not in FORMER_NAME_KINDS:
+            raise StaffRefused(f"{row.name}: adding a former name requires a unit, producer or showrunner")
+        validate_name(row.kind, name)
         others = tuple(other for other in rows if other.id != row.id)
         _require_available_current_name(name, others)
         require_available_name(name, others)
@@ -7858,9 +7842,9 @@ def _parser() -> argparse.ArgumentParser:
     _ = rename_parser.add_argument("target")
     _ = rename_parser.add_argument("--name", required=True)
     _ = rename_parser.add_argument("--showrunner-log", default="")
-    former_name = verbs.add_parser("add-former-name", help="record a unit name from before a rename")
-    _ = former_name.add_argument("target", help="unit staff id")
-    _ = former_name.add_argument("--name", required=True, help="former unit name")
+    former_name = verbs.add_parser("add-former-name", help="record a name from before a rename")
+    _ = former_name.add_argument("target", help="unit, producer or showrunner staff id")
+    _ = former_name.add_argument("--name", required=True, help="former name")
     _ = former_name.add_argument("--json", action="store_true")
     move_parser = verbs.add_parser("move", help="move a unit and its live tab to another showrunner")
     _ = move_parser.add_argument("target", help="<showrunner production_name>/<unit>")

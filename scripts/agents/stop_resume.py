@@ -43,7 +43,7 @@ from scripts.accounts import accounts, moves, role_map
 from scripts.production.staff import STAFF_ROOT
 from scripts.whoami import account as account_reader
 from scripts.whoami import agent_accounts, note_file
-from scripts.lib import agent_program, agent_scope, build_folders, conf, file_lock, limit_stops, lock_holder, models_registry, nix_env, operation_deadline, registry_rows, session_folder
+from scripts.lib import agent_program, agent_scope, build_folders, conf, file_lock, limit_stops, lock_holder, models_registry, nix_env, operation_deadline, session_folder
 from scripts.lib.probe_session import PROBE_ENV
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
@@ -370,8 +370,7 @@ def _producer_start_request(row: StaffRow) -> ProducerFirstStart:
 
 def _reserve_producer_pane(request: ProducerFirstStart, kind: Literal["claude", "codex"], home: Path,
                            client: herdr.Herdr, configuration: models_registry.LaunchModelConfiguration |
-                           models_registry.FreshLaunchConfiguration = models_registry.FRESH_LAUNCH_CONFIGURATION, *,
-                           member_kind: staff.Kind | None = None
+                           models_registry.FreshLaunchConfiguration = models_registry.FRESH_LAUNCH_CONFIGURATION
                            ) -> PendingProducerAdmission:
     workspace = conf.read_or_repository("staff").text("producer_workspace")
     environment = (account_reader.named_account_environment(home) if kind == "claude"
@@ -383,7 +382,7 @@ def _reserve_producer_pane(request: ProducerFirstStart, kind: Literal["claude", 
         prepared = herdr.codex_environment(prepared)
     environment = prepared.env
     if isinstance(configuration, models_registry.LaunchModelConfiguration) and models_registry.producer_profile_is_bound(
-            request.name, configuration, kind=member_kind):
+            request.name, configuration):
         environment = configuration.environment(environment)
     pane = client.open_tab(workspace, request.name, str(request.folder), environment)
     row = client.pane_row(pane)
@@ -567,7 +566,7 @@ def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, 
             entry["name"] = request.name
             machine = remote.local_machine()
             member_kind = member.kind if isinstance(member, staff.StaffRow) else staff.admission_kind("producer", request.name)
-            bound = models_registry.producer_profile_is_bound(request.name, configuration, kind=member_kind)
+            bound = models_registry.producer_profile_is_bound(request.name, configuration)
             producer_start: staff.NativeOwnerStart | Literal["probe"] = "probe"
             if bound:
                 if not entry["pane_id"] or kind != settings.kind or home.path.resolve() != configured_home.resolve():
@@ -776,13 +775,8 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
         configured = (member_launch.configured_launch(member.id, configuration=configuration)
                       if isinstance(member, staff.StaffRow)
                       else member_launch.producer_launch(request.name, kind=member_kind, configuration=configuration))
-        if registry_rows.approved_role_form(configuration.text):
-            tier = configured.service_tier
-        else:
-            legacy = (models_registry.producer_launch_settings(name=request.name, kind=member_kind, configuration=configuration)
-                      if test_role else models_registry.producer_launch_settings(configuration=configuration))
-            tier = legacy.service_tier
-        settings = models_registry.LaunchSettings(configured.account.tool, configured.model, configured.effort, tier)
+        settings = models_registry.LaunchSettings(
+            configured.account.tool, configured.model, configured.effort, configured.service_tier)
         kind = settings.kind
         selected = accounts.configured_launch_account(configured)
         configured_home = selected.dir if isinstance(selected, accounts.NamedAccount) else selected.home
@@ -854,7 +848,7 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
             _check_producer_admission_account(pending, to)
             _write_producer_reservation(request, pending)
         else:
-            pending = replace(_reserve_producer_pane(request, kind, configured_home, client, configuration, member_kind=member_kind),
+            pending = replace(_reserve_producer_pane(request, kind, configured_home, client, configuration),
                               source_owner=source_owner)
             _save_producer_reservation(request, pending, client)
         pane_row = client.pane_row(pending.pane)
@@ -865,7 +859,7 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
             retained = pane_record.read_strict(client.session).get(lost.pane)
             if retained is not None and not isinstance(herdr.read_conversation(pane_record.resume_launch(retained)["session_id"], kind), herdr.StoppedConversation):
                 raise ValueError("retained producer conversation is not proved stopped; retain its admission record")
-            pending = _reserve_producer_pane(request, kind, lost.home, client, configuration, member_kind=member_kind)
+            pending = _reserve_producer_pane(request, kind, lost.home, client, configuration)
             pending = replace(pending, opening=lost.opening, source_owner=lost.source_owner)
             if retained is not None:
                 replacement = retained.copy()
@@ -944,7 +938,7 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
                 or Path(entry["cwd"]).resolve() != request.folder.resolve()):
             raise ValueError("producer process differs from its reserved folder or account")
         identity = staff.native_id(entry["session_id"])
-        if models_registry.producer_profile_is_bound(request.name, configuration, kind=member_kind):
+        if models_registry.producer_profile_is_bound(request.name, configuration):
             _verify_producer_admission_profile(client, entry, settings, pending.home, configuration)
         if isinstance(pending.opening, ConfirmedProducerOpening) and identity != pending.opening.identity:
             raise ValueError("the opening prompt was confirmed for another conversation")
@@ -3578,7 +3572,7 @@ def _resume_once(session: str, *, why: str, to: str | None = None, requester: st
         expectation = None
         if row is not None and base_kind(row.kind) == "producer":
             if (is_test_kind(row.kind) and configuration is not None
-                    and models_registry.producer_profile_is_bound(row.name, configuration, kind=row.kind)):
+                    and models_registry.producer_profile_is_bound(row.name, configuration)):
                 profile = models_registry.producer_launch_settings(name=row.name, staff_id=row.id, kind=row.kind, configuration=configuration)
                 expectation = pane_record.producer_launch_request(
                     row, row.current_session, Path(entry["cwd"]), target_dir, profile, configuration)
@@ -3835,6 +3829,10 @@ def notify_ready(ready_fd: int | None, *, systemd: bool, acknowledge: bool = Fal
             _ = notifier.send(b"READY=1")
 
 
+# A detached child is no caller session: a check of its own session must not find the caller.
+_CALLER_IDS = ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")
+
+
 def _detach(arguments: list[str], task: str, *, program: Path = _STOP_RESUME_PROGRAM, log: Path | None = None,
             log_fd: int | None = None, initiator: moves.MoveInitiator = moves.MoveInitiator.HAND) -> Path:
     """Run lifecycle work outside the caller's stop boundary."""
@@ -3850,7 +3848,8 @@ def _detach(arguments: list[str], task: str, *, program: Path = _STOP_RESUME_PRO
         logs.mkdir(parents=True, exist_ok=True)
         log = logs / f"{task}-{uuid4().hex}.log"
     environment = dict(os.environ)
-    _ = environment.pop("CLAUDE_CODE_SESSION_ID", None)
+    for caller in _CALLER_IDS:
+        _ = environment.pop(caller, None)
     origin: tuple[str, ...] = ()
     if initiator is moves.MoveInitiator.CONSOLE:
         environment[_MOVE_INITIATOR_ENV] = initiator.value
@@ -3872,7 +3871,8 @@ def _detach(arguments: list[str], task: str, *, program: Path = _STOP_RESUME_PRO
                 _ = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", "--service-type=notify",
                                     "--expand-environment=no", *(f"--setenv={setting}" for setting in origin),
                                     f"--property=StandardOutput=append:{source}",
-                                    "--property=StandardError=journal", "--property=UnsetEnvironment=CLAUDE_CODE_SESSION_ID",
+                                    "--property=StandardError=journal",
+                                    *(f"--property=UnsetEnvironment={caller}" for caller in _CALLER_IDS),
                                     *_with_options(command, "--notify-systemd")], env=environment, stdin=subprocess.DEVNULL,
                                    capture_output=True, text=True, errors="replace" if batch_launch else None,
                                    check=True, timeout=_DETACHED_START_SECONDS)
@@ -3899,7 +3899,7 @@ def _detach(arguments: list[str], task: str, *, program: Path = _STOP_RESUME_PRO
     else:
         try:
             _ = subprocess.run(["systemd-run", "--user", "--collect", "--quiet", "--no-block",
-                                "env", "-u", "CLAUDE_CODE_SESSION_ID", *origin, *command],
+                                "env", *(option for caller in _CALLER_IDS for option in ("-u", caller)), *origin, *command],
                                env=environment, stdin=subprocess.DEVNULL, capture_output=True,
                                text=True, check=True, timeout=_DETACHED_START_SECONDS)
         except subprocess.TimeoutExpired:
@@ -3980,7 +3980,7 @@ def _failure_stay_deadline(identity: str, account: str, pid: int, generation: st
         failure = shutdown_failures.active(identity, account)
         if isinstance(failure, shutdown_failures.ActiveRestartFailure):
             stay = conf.read("shutdown").number("stay_seconds")
-            began = accounts._session_started_at(pid, generation)  # pyright: ignore[reportPrivateUsage]
+            began = accounts.session_started_at(pid, generation)
             deadline = observed_at + stay
             if isinstance(began, datetime):
                 age = (datetime.now(timezone.utc) - began).total_seconds()
@@ -5231,7 +5231,7 @@ def _read_move_source(member: ResolvedMoveMember, identity: str, record: StaffSn
                     if is_test_kind(owner.kind):
                         configuration = models_registry.launch_snapshot()
                         kind = models_registry.producer_launch_settings(name=owner.name, staff_id=owner.id, kind=owner.kind, configuration=configuration).kind
-                        if models_registry.producer_profile_is_bound(owner.name, configuration, kind=owner.kind):
+                        if models_registry.producer_profile_is_bound(owner.name, configuration):
                             observed = _producer_current_kind(owner, publication.entry if publication is not None else None)
                             if isinstance(observed, str):
                                 kind = observed

@@ -24,7 +24,7 @@ from scripts.build_queue.scheduled_run_texts import TIMER_TEXT
 from scripts.lib import conf, machines
 from scripts.lib.showrunner_state import state_root
 from scripts.lib.user_zone import user_zone
-from scripts.production import land_runs, staff, the_list
+from scripts.production import land_runs, staff, list_records
 
 DAY_SECONDS = 24 * 60 * 60
 HISTORY_SECONDS = 7 * DAY_SECONDS
@@ -347,7 +347,7 @@ def read_fix_times(records: Collection[NightlyRed]) -> dict[str, float]:
             matches = wanted.keys() & set(NIGHTLY_RESULT_ID.findall(path.read_text()))
             if not matches:
                 continue
-            item = the_list.load(staff.StaffId(path.parent.parent.name), path.stem)
+            item = list_records.load(staff.StaffId(path.parent.parent.name), path.stem)
             if isinstance(item.closed, datetime):
                 closed = item.closed.timestamp()
                 for identity in matches:

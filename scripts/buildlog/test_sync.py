@@ -392,6 +392,7 @@ class SyncTests(unittest.TestCase):
         read.assert_called_once_with(conf.path("aws_target"), folder, allow_aws_unavailable=True)
 
     def test_aws_page_publishes_from_the_installed_settings_and_state_directory(self) -> None:
+        from scripts.alerts import aws_reads
         from scripts.aws_target import aws_page
         from scripts.aws_target.aws_cli import AwsCli
         from scripts.build_targets import target_config
@@ -410,7 +411,8 @@ class SyncTests(unittest.TestCase):
         image_api = kwargs["image_api"]
         assert isinstance(image_api, AwsCli)
         self.assertEqual(image_api.profile, conf.read(settings).text("credentials_profile"))
-        self.assertEqual(kwargs, {"settings_path": settings, "image_api": image_api, "force_image_read": False})
+        self.assertEqual(kwargs, {"settings_path": settings, "image_api": image_api, "force_image_read": False,
+                                  "notice_sender": aws_reads.send_notice})
 
     def test_screenshot_hourly_invokes_report_hourly_once(self) -> None:
         commands: list[tuple[list[str], bool, int]] = []

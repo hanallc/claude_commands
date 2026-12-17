@@ -5,7 +5,9 @@ import argparse
 import sys
 from typing import cast
 
-from scripts.production import investigation, staff, the_list
+from scripts.production import list_destination
+from scripts.production import list_records
+from scripts.production import staff, the_list
 from scripts.review_links import decision_items, review_items, review_link
 
 NEW_PROPOSAL = "cargo-liner/P815"
@@ -31,14 +33,14 @@ def repair(members: staff.StaffSnapshot, *, write: bool = False) -> int:
     if len(rows) != 1:
         raise ValueError(f"{LINKED_ROW}: expected one row with the {LINKED_PROPOSAL} link.")
     row, = rows
-    destination = investigation.ListDestination(row.keeper, row.item.number)
+    destination = list_destination.ListDestination(row.keeper, row.item.number)
     current = row.item.report
-    if isinstance(current, the_list.ListReport) and (
-            current.kind is not the_list.ReportKind.PROPOSAL or current.evidence_key != linked.key):
+    if isinstance(current, list_records.ListReport) and (
+            current.kind is not list_records.ReportKind.PROPOSAL or current.evidence_key != linked.key):
         raise ValueError(f"{LINKED_ROW}: the row has a different report.")
     new = selected[NEW_PROPOSAL]
     if not write:
-        if isinstance(new.moved_report, investigation.ListDestination):
+        if isinstance(new.moved_report, list_destination.ListDestination):
             print(f"{NEW_PROPOSAL}: reuse L{new.moved_report.number}.")
         else:
             print(f"{NEW_PROPOSAL}: file a Proposal List item.")
