@@ -56,7 +56,7 @@ from scripts.build_hold import build_hold, hold_enforcer, shared_state_defaults
 from scripts.direct import progress_history, recorder_state
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib import (atomic_file, conf, file_lock, module_budget, process_group, process_start, process_stop, session_call,
-                         transcripts, unit_runs)
+                         testing_marker, transcripts, unit_runs)
 from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.conf_fixture import write_session_retries_fixture
@@ -696,6 +696,27 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertEqual(len(errors.getvalue().splitlines()), 1)
         self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
         self.assertEqual(self.sent, [])
+
+    def test_start_names_the_copy_variable_that_excludes_the_director_run(self) -> None:
+        source = (self.root / "install").resolve()
+        entry = source / "scripts/agents/detached_runs.py"
+        runs = self.session.resolve() / detached_runs.DETACHED_RUNS_DIR
+        director = detached_runs.DirectorCaller(self.unit.name, self.unit.id)
+        for lease, variable in (("3", "COPIES_COMMAND_LEASE_FDS"), ("", "NUMBERED_COPY_LOCK_FD")):
+            with (self.subTest(variable=variable),
+                  patch.dict(os.environ, {"DEVTOOLS_TEST_RUN_FOLDER": "", "GATE_MODULE_TEMP_DIR": "",
+                                          "COPIES_COMMAND_LEASE_FDS": lease, "NUMBERED_COPY_LOCK_FD": "4"}),
+                  patch.object(testing_marker, "active_test_run_folder", return_value=None),
+                  patch.object(detached_runs, "__file__", str(entry)),
+                  patch.object(detached_runs, "caller_from_environment", return_value=director),
+                  patch.object(detached_runs, "director_run_folder", return_value=self.session),
+                  patch.object(subprocess, "Popen") as launch,
+                  contextlib.redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(detached_runs.main(["start", "--", "true"]), 2)
+                self.assertEqual(errors.getvalue(), f"detached_runs: {runs} is outside the private run root {source} "
+                                 + f"(set by {variable}). Started nothing.\n")
+                launch.assert_not_called()
+                self.assertFalse(runs.exists())
 
     def test_start_refuses_read_only_reviewers_before_writing(self) -> None:
         roles: tuple[staff.WorkerRole, ...] = ("review", "astra-reviewer")
@@ -3451,6 +3472,22 @@ sys.exit(1)
         saved = worker_lifecycle.read_json_object(path)
         self.assertNotIn("scope_attempted", saved)
         self.assertNotIn("exit_code", saved)
+
+    def test_stop_names_the_private_root_for_an_outside_record_path_or_run_id(self) -> None:
+        path = self.record(["true"], run_id="outside").resolve()
+        _ = staff.set_run(self.unit.id, staff.OpenRun(self.session))
+        root = self.root / "private"
+        for argument in (str(path), path.stem):
+            with (self.subTest(argument=argument),
+                  patch.dict(os.environ, {"DEVTOOLS_TEST_RUN_FOLDER": str(root)}),
+                  patch.object(subprocess, "Popen") as launch,
+                  patch.object(detached_runs, "stop_command") as stop,
+                  contextlib.redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(detached_runs.main(["stop", "--reason", "fixture stop", argument]), 1)
+                self.assertEqual(errors.getvalue(), f"detached_runs: {path} is outside the private run root {root} "
+                                 + "(set by DEVTOOLS_TEST_RUN_FOLDER). Started nothing.\n")
+                launch.assert_not_called()
+                stop.assert_not_called()
 
     def test_stop_finds_the_record_of_a_bare_run_id_supervised_from_a_scripts_copy(self) -> None:
         # List 1194: widget passed the bare run id of a run that verify.sh supervised from a session copy.
