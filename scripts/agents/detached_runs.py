@@ -6216,8 +6216,9 @@ def command_finish_folder(args: argparse.Namespace) -> int:
     delay = conf.read("detached_runs").number("result_push_retry_seconds")
     stop_due: dict[Path, float] = {}
     blocked: set[Path] = set()
-    deliveries: dict[str, subprocess.Popen[bytes]] = {}
-    delivery_due: dict[str, float] = {}
+    # Pending results share a worker slot. Each accepted result retries completion in its own slot.
+    deliveries: dict[str | Path, tuple[Path, subprocess.Popen[bytes]]] = {}
+    delivery_due: dict[Path, float] = {}
     delivery_blocked = False
     records: dict[Path, tuple[tuple[tuple[int, int], ...], RunRecord]] = {}
     from scripts.lib.release_waiter import LocalReleaseEvents, local_release_waiter
@@ -6229,7 +6230,7 @@ def command_finish_folder(args: argparse.Namespace) -> int:
             now = time.monotonic()
             next_attempt = now + delay
             active = False
-            ready: dict[str, tuple[tuple[str, str], Path]] = {}
+            ready: dict[str | Path, tuple[tuple[str, str], Path]] = {}
             paths = sorted(set(runs.glob("*.json")) | {exit_file.with_suffix(".json") for exit_file in runs.glob("*.exit")})
             if isinstance(changes, LocalReleaseEvents):
                 changes.wake_files = tuple(file for path in paths for file in (
@@ -6248,7 +6249,7 @@ def command_finish_folder(args: argparse.Namespace) -> int:
                     continue
                 try:
                     signaled = queue / f"{path.stem}.signaled"
-                    stamp = tuple(_queue_stamp(file) for file in (job, waiting, exit_file, queue / path.name, signaled))
+                    stamp = tuple(_queue_stamp(file) for file in (path, job, waiting, exit_file, queue / path.name, signaled))
                     cached = records.get(path)
                     if cached and cached[0] == stamp:
                         record = cached[1]
@@ -6281,48 +6282,53 @@ def command_finish_folder(args: argparse.Namespace) -> int:
                             (queue / path.name).unlink(missing_ok=True)
                             signaled.unlink(missing_ok=True)
                         if job.is_symlink() or waiting.exists():
-                            owner = record["staff_id"] or record["worker"]
+                            slot: str | Path = record["staff_id"] or record["worker"]
+                            if (_result_delivery_accepted(record.get("delivery", ""))
+                                    and not _waiter_result_retry_pending(record)):
+                                slot = path
                             candidate = (_finish_order(record), path)
-                            if owner not in ready or candidate < ready[owner]:
-                                ready[owner] = candidate
+                            if slot not in ready or candidate < ready[slot]:
+                                ready[slot] = candidate
                 except (OSError, ValueError, SystemExit) as error:
                     print(f"detached_runs: {path.stem}: result completion failed: {error}", file=sys.stderr)
                     active = True
             completed = False
             with cancellation.deferred_stops():
-                for owner, child in list(deliveries.items()):
+                for slot, (path, child) in list(deliveries.items()):
                     cancellation.check()
                     status = child.poll()
                     if status is None:
                         continue
-                    del deliveries[owner]
+                    del deliveries[slot]
                     completed = True
                     if status == os.EX_CONFIG:
                         delivery_blocked = True
                     elif status not in (0, FINISH_RETRY_NOW):
-                        delivery_due[owner] = time.monotonic() + delay
+                        delivery_due[path] = time.monotonic() + delay
             if completed:
                 continue
             # The oldest result keeps its place while it waits for a worker event.
-            ready = {owner: item for owner, item in ready.items() if _delivery_job(item[1]).is_symlink()}
+            ready = {slot: item for slot, item in ready.items() if _delivery_job(item[1]).is_symlink()}
             if not delivery_blocked:
-                for owner, (_, path) in ready.items():
-                    if owner in deliveries:
+                running = {item[0] for item in deliveries.values()}
+                for slot, (_, path) in ready.items():
+                    if slot in deliveries or path in running:
                         continue
-                    due = delivery_due.get(owner, 0.0)
+                    due = delivery_due.get(path, 0.0)
                     if due > now:
                         next_attempt = min(next_attempt, due)
                         continue
                     try:
-                        deliveries[owner] = _launch_finished_delivery(path)
+                        deliveries[slot] = (path, _launch_finished_delivery(path))
                     except OSError as error:
                         print(f"detached_runs: could not start result delivery: {error}", file=sys.stderr)
-                        delivery_due[owner] = time.monotonic() + delay
+                        delivery_due[path] = time.monotonic() + delay
             if delivery_blocked and not deliveries:
                 return os.EX_CONFIG
             if not (active or deliveries or ready):
                 return 0
-            _wait_for_results(changes, deliveries.values(), max(0.0, next_attempt - time.monotonic()))
+            children = [item[1] for item in deliveries.values()]
+            _wait_for_results(changes, children, max(0.0, next_attempt - time.monotonic()))
 
 
 def command_record_exit(args: argparse.Namespace) -> int:

@@ -1829,6 +1829,49 @@ class DetachedRunsTests(unittest.TestCase):
             _ = stream.write((json.dumps(reply) + "\n").encode())
         self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
 
+    def test_an_accepted_result_retries_completion_beside_the_next_delivery(self) -> None:
+        first = self.finished_run("first", delivery=f"sent: worker {WORKER} at w1:p1", completion_pending=True)
+        self.assert_folder_retry_order(first, ["first", "later", "first"])
+
+    def test_an_undelivered_result_retries_before_the_next_delivery(self) -> None:
+        first = self.finished_run("older")
+        self.assert_folder_retry_order(first, ["older", "older", "later"])
+
+    def test_acceptance_during_delivery_releases_the_worker_before_the_completion_retry(self) -> None:
+        first = self.finished_run("older")
+        self.assert_folder_retry_order(first, ["older", "later", "older"], accept_on_first_attempt=True)
+
+    def assert_folder_retry_order(self, first: Path, expected: list[str], *, accept_on_first_attempt: bool = False) -> None:
+        second = self.finished_run("later", finished_at="2099-01-01T00:00:00+00:00")
+        queue = self.root / "state" / detached_runs.FINISH_QUEUE_NAME
+        queue.mkdir(parents=True, exist_ok=True)
+        for path in (first, second):
+            (queue / path.with_suffix(".delivery-job").name).symlink_to(path)
+        attempts: list[str] = []
+        now = 0.0
+
+        def launch(path: Path) -> SimpleNamespace:
+            attempts.append(path.stem)
+            if attempts == [first.stem]:
+                if accept_on_first_attempt:
+                    self.update_record(first, delivery=f"sent: worker {WORKER} at w1:p1", completion_pending=True)
+                return SimpleNamespace(poll=lambda: detached_runs.FINISH_RETRY)
+            (queue / path.with_suffix(".delivery-job").name).unlink()
+            return SimpleNamespace(poll=lambda: 0)
+
+        def advance_to_retry(changes: object, children: object, delay: float) -> None:
+            nonlocal now
+            del changes
+            if not children:
+                now += delay
+
+        with ((first.parent / detached_runs.FOLDER_FINISH_LOCK).open("a") as lock,
+              patch.object(time, "monotonic", side_effect=lambda: now),
+              patch.object(detached_runs, "_wait_for_results", side_effect=advance_to_retry),
+              patch.object(detached_runs, "_launch_finished_delivery", side_effect=launch)):
+            self.assertEqual(detached_runs.main(["finish-folder", str(first.parent), str(lock.fileno())]), 0)
+        self.assertEqual(attempts, expected)
+
     def test_start_cleanup_skips_a_locked_folder_and_reads_only_new_transcript_bytes(self) -> None:
         transcript = self.save_pass_stage()
         append_transcript_message(transcript, "user", "x" * 1_000_000)
