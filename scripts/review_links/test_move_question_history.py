@@ -191,12 +191,13 @@ registration: {json.dumps(entry)}
             "path": str(self.item), "item_id": self.item.stem, "question_id": "Q9", "words": "Missing?"}}})
 
     def check_missing_question(self, data: dict[str, object]) -> None:
+        before = self.item.read_bytes()
         name = change_routing.delivery_name(self.item, self.item.stem)
         _ = self.write(str(history.REVIEW / name), json.dumps(data))
         result = history.move(self.home, self.output)
         self.assertIn(f"{KEEPER.id}/{self.item.stem}", result.failures)
         self.assertEqual(result.counts["moved"] + result.counts["merged"], 0)
-        self.assertIsNone(list_records.load(KEEPER.id, self.item.stem).question_history)
+        self.assertEqual(self.item.read_bytes(), before)
 
     def test_superseded_submission_keeps_original_question(self) -> None:
         self.check_submission("When?")
