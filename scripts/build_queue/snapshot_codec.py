@@ -78,15 +78,13 @@ def record_field_names(schema: type) -> tuple[str, ...]:
 def old_machine_permission(record: dict[str, object]) -> dict[str, object]:
     """Read a machine permission saved before the one-machine pin (List 2602).
 
-    The old record has no end time, so its grant time is its end.
-    An unused one ends at its next read; a taken one keeps its run until the run ends.
+    A taken one keeps its run until the run ends; the service drops one with no run at load (L3033).
     """
     machines = record.get("machines")
-    granted = record.get("granted_at")
-    if not isinstance(machines, list) or len(cast(list[object], machines)) != 1 or not isinstance(granted, int | float):
+    if not isinstance(machines, list) or len(cast(list[object], machines)) != 1:
         raise ValueError(f"old machine permission of {record.get('member')} names {machines!r}, not one machine")
     kept = {name: value for name, value in record.items() if name not in ("machines", "granted_at")}
-    return {**kept, "machine": cast(list[object], machines)[0], "until": float(granted)}
+    return {**kept, "machine": cast(list[object], machines)[0]}
 
 
 # The record of a run with no AWS pin.
@@ -98,10 +96,6 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
     if (not writing and schema.__module__ == "scripts.build_queue.admission_wire"
             and schema.__name__ == "MachinePermission" and "machines" in record):
         record = old_machine_permission(record)
-    if (writing and schema.__module__ == "scripts.build_queue.admission_wire"
-            and schema.__name__ == "MachinePermission" and record.get("older") == []):
-        # A permission with no run in line at its grant keeps the state format from before L2602 part b.
-        del record["older"]
     if writing and "job" in record and record["job"] == {"kind": "GateJobNotRecorded"}:
         del record["job"]
     if writing and record.get("aws_only") == NO_PIN_RECORD:

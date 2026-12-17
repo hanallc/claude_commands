@@ -202,7 +202,7 @@ class ObservedAdmissionServer(service.AdmissionServer):
         if (pin is None or not pin.machine or pin.machine == "mac" or not isinstance(ruled, wire.PlacementRequest)
                 or named_machines.writes_tree(ruled)):
             return ruled
-        permission = wire.MachinePermission("fixture", "fixture", pin.producer, pin.machine, pin.words, float("inf"))
+        permission = wire.MachinePermission("fixture", "fixture", pin.producer, pin.machine, pin.words)
         pinned = named_machines.pinned_request(self.permitted_candidates(ruled, permission), permission)
         return ruled if isinstance(pinned, wire.Refused) else pinned
 

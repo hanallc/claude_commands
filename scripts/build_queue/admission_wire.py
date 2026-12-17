@@ -450,38 +450,83 @@ class ServiceReloadRequest(CallerCode):
 
 
 @dataclass(frozen=True)
-class MachinePermissionRequest(CallerCode):
-    """A producer pins the next run of one staff member to one machine until a time (List 2602)."""
+class MachinePinRequest(CallerCode):
+    """verify.sh asks which machine the queue pinned the caller's run to (List 2602)."""
     request_id: str
-    member: str
-    machine: str
-    until: float
-    words: str
-
-
 
 
 @dataclass(frozen=True)
-class MachinePinRequest(CallerCode):
-    """verify.sh asks which machine a producer pinned the caller's next run to (List 2602)."""
+class RunAskRequest(CallerCode):
+    """verify.sh asks its producer for one machine for its run and gives the reason in words (L3033).
+
+    The run names no machine. Until the producer answers, the run is not in the queue.
+    """
     request_id: str
+    run: RunIdentity
+    words: str
+
+
+@dataclass(frozen=True)
+class AskAllow:
+    """The producer gives the run one machine."""
+    machine: str
+
+
+@dataclass(frozen=True)
+class AskRefuse:
+    """The producer refuses the ask and gives the reason in words."""
+    words: str
+
+
+@dataclass(frozen=True)
+class RunAskAnswer(CallerCode):
+    """The producer of the asking run answers its ask (L3033)."""
+    request_id: str
+    ask: str
+    answer: AskAllow | AskRefuse
+
+
+@dataclass(frozen=True)
+class AskOpen:
+    """The producer has not answered."""
+
+
+@dataclass(frozen=True)
+class AskRefused:
+    """The producer refused; the run reads the refusal once and ends."""
+    producer: str
+    words: str
+
+
+@dataclass(frozen=True)
+class RunAsk:
+    """A run that waits outside the queue for its producer's answer (L3033).
+
+    It holds no place and no memory. The ask ends with the run process.
+    """
+    ask: str
+    run: RunIdentity
+    member_id: str
+    member: str
+    producer: str
+    words: str
+    asked_at: float
+    answer: AskOpen | AskRefused = AskOpen()
 
 
 @dataclass(frozen=True)
 class MachinePermission:
-    """A producer pins one run of a staff member to one machine (List 2602).
+    """The producer gave one run of a staff member one machine (List 2602, L3033).
 
-    The next run of the member takes the permission before `until`. Later steps of that run keep the pin until the run ends.
-    A run or step that was in line at the grant never takes it: `older` names their run keys and episodes (L2602 part b).
+    Every step of the run goes to that machine until the run ends. A state from before L3033 can hold
+    a permission with no run: the service drops it at load.
     """
     member_id: str
     member: str
     producer: str
     machine: str
     words: str
-    until: float
     run: RunIdentity | NoRun = NO_RUN
-    older: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -650,16 +695,15 @@ class Ok:
 
 
 @dataclass(frozen=True)
-class MachinePermissionGranted:
-    """The reply names the member, the machine and the time at which the permission ends if no run uses it."""
-    member: str
-    machine: str
-    until: float
+class RunAskWaiting:
+    """The run waits for the answer of its producer (L3033)."""
+    ask: str
+    producer: str
 
 
 @dataclass(frozen=True)
 class MachinePin:
-    """The machine a producer pinned the caller's next run to; empty when no permission waits (List 2602)."""
+    """The machine that the producer gave the run (List 2602, L3033)."""
     machine: str
     producer: str = ""
     words: str = ""
@@ -912,12 +956,12 @@ Request = (VerifyRunSlotRequest | ServiceEstimateRequest | AdmitRequest | Launch
            | ReleaseRequest | WidthRequest | ParentGateTargets | ViewRequest
            | BuildHistoryRequest | ExplainRequest | MineRequest | PrioritySetRequest | PriorityClearRequest
            | QueueMoveRequest | QueueUndoRequest | KeptPlaceEndRequest | ServiceReloadRequest | RunWithdrawRequest
-           | MachinePermissionRequest | MachinePinRequest | TokenWaitRequest | EndStepPlanRequest
+           | RunAskRequest | RunAskAnswer | MachinePinRequest | TokenWaitRequest | EndStepPlanRequest
            | PlacementRequest | PlacementStatusRequest | ClaimFailure | ConsumePermission | ExecutionReport
            | SettlementRequest | PrerequisiteReport | CancelPlacement)
 
 Reply = (VerifyRunSlotWaiting
-         | Wait | RunnerAdmitted | Admitted | LaunchAdmitted | Refused | Ok | MachinePermissionGranted | MachinePin | BuildHistoryReply
+         | Wait | RunnerAdmitted | Admitted | LaunchAdmitted | Refused | Ok | RunAskWaiting | MachinePin | BuildHistoryReply
          | PlacementWait | Assignment | LocalPlacementGranted | FirstAuthorization | DispatchStatus | PlacementStatusReply
          | QueueMoved | QueueMoveConflict)
 
@@ -930,7 +974,8 @@ _REQUESTS: dict[str, type] = {
     "build_history": BuildHistoryRequest, "mine": MineRequest,
     "queue_move": QueueMoveRequest, "queue_undo": QueueUndoRequest, "kept_place_end": KeptPlaceEndRequest,
     "service_reload": ServiceReloadRequest, "run_withdraw": RunWithdrawRequest,
-    "machine_permission": MachinePermissionRequest,
+    "run_ask": RunAskRequest,
+    "run_ask_answer": RunAskAnswer,
     "machine_pin": MachinePinRequest,
     "end_step_plan": EndStepPlanRequest,
     "priority_set": PrioritySetRequest, "priority_clear": PriorityClearRequest, "token_wait": TokenWaitRequest,
@@ -944,7 +989,7 @@ REPLY_TYPES: dict[str, type] = {
     "wait": Wait, "runner_admitted": RunnerAdmitted, "admitted": Admitted, "launch_admitted": LaunchAdmitted,
     "queue_moved": QueueMoved, "queue_move_conflict": QueueMoveConflict,
     "build_history": BuildHistoryReply, "refused": Refused, "ok": Ok,
-    "machine_permission_granted": MachinePermissionGranted,
+    "run_ask_waiting": RunAskWaiting,
     "machine_pin": MachinePin,
     "placement_wait": PlacementWait, "assignment": Assignment,
     "first_authorization": FirstAuthorization, "dispatch_status": DispatchStatus,

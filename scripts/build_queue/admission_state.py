@@ -332,9 +332,10 @@ class ServiceState:
     mac_outages: dict[str, MacOutageFence] = field(default_factory=dict, kw_only=True)
     planned_slots: dict[str, records.BetweenStepsSlot] = field(default_factory=dict, kw_only=True)
     ended_step_plans: dict[str, wire.RunIdentity] = field(default_factory=dict, kw_only=True)
+    # Each key is the run key of the run that holds the permission (L3033).
     machine_permissions: dict[str, wire.MachinePermission] = field(default_factory=dict, kw_only=True)
-    # The assignment takes the permission of the member who pinned the episode.
-    pinned_episodes: dict[str, str] = field(default_factory=dict, kw_only=True)
+    # Runs that wait for their producer's answer, by ask id (L3033).
+    run_asks: dict[str, wire.RunAsk] = field(default_factory=dict, kw_only=True)
     run_steps: dict[str, wire.RunSteps] = field(default_factory=dict, kw_only=True)
     # The hex digest of the bytes of each episode's first send; a reload keeps the repeat-send check (bob 00:54, point 3).
     placement_request_digests: dict[str, str] = field(default_factory=dict, kw_only=True)

@@ -96,12 +96,21 @@ def setUpModule() -> None:
 
 
 def pin_caller_to_mac(fixture: AdmissionFixture) -> None:
-    """A producer pins the caller's run to the Mac; no caller word names a machine (L2602 part a)."""
+    """A producer allowed the Mac for the caller's run; no caller word names a machine (L3033).
+
+    The test steps send no run identity, so each step holds the permission.
+    """
     from scripts.build_queue import named_machines
 
     fixture.caller_role = lambda pid: named_machines.NotProducer("a unit", member_id="pinned-unit")
-    fixture.server.machine_permissions["pinned-unit"] = wire.MachinePermission(
-        "pinned-unit", "pinned unit", "fixture producer", "mac", "the step needs the Mac", fixture.clock.now() + 3600)
+    permission = wire.MachinePermission("pinned-unit", "pinned unit", "fixture producer", "mac", "the step needs the Mac")
+    fixture.server.machine_permissions["pinned-unit"] = permission
+
+    def held(request: wire.PlacementRequest) -> wire.MachinePermission:
+        del request
+        return permission
+
+    setattr(fixture.server, "_held_permission", held)
 
 
 def placement_process_environment(root: Path) -> dict[str, str]:
