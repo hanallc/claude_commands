@@ -409,7 +409,8 @@ if not changed.exists():
         def wake(production: str, branch: str, group_id: str, tip: str) -> None:
             wakes.append((production, branch, group_id, tip))
 
-        with self.gate(lambda _: self.red()), patch.object(land_queue, "wake_published", side_effect=wake):
+        with (self.gate(lambda _: self.red()), patch.object(land_queue, "wake_published", side_effect=wake),
+              patch.object(merge_checkpoint, "send_showrunner_message") as notice):
             result = self.batch(alpha, beta)
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -419,6 +420,10 @@ if not changed.exists():
         self.assertEqual({member.published_tip for member in group.members}, {tip})
         self.assertEqual(wakes, [(group.pinned.production, group.pinned.merge_branch, group.group_id, tip)])
         self.assertEqual(self.origin_tip(), self.start)
+        lines = [f"Published to production at {tip}."]
+        lines.extend(f"{member.row.unit} phase 2, row {member.title}, merge {member.completion_receipt}"
+                     for member in group.members)
+        notice.assert_called_once_with("example", "example", "\n".join(lines), "publish notice for example", urgent=True)
         self.assertCountEqual([line for line in result.stdout.splitlines() if line.startswith("send ")], [
             f"send {member.row.unit}: phase 2 published to production as {member.completion_receipt}, not on main; "
             + "wait for the on-main notice before the next step" for member in group.members
@@ -435,10 +440,7 @@ if not changed.exists():
             f"send {row.unit}: phase 2 on main {tip}; continue with the next step" for row in (alpha, beta)
         ])
 
-    def test_each_owner_gets_one_urgent_notice_at_push_even_if_the_group_resumes(self) -> None:
-        # List 3064. The owners need their hashes before the group starts promotion.
-        self.promotions = ""
-        self.production_doc(merge_tests_line=f"- **Merge tests:** `{GROUP_GATE}`", change_review=self.review)
+    def test_each_owner_gets_one_urgent_notice_after_promotion_even_if_the_group_resumes(self) -> None:
         rows = self.row("alpha", 1), self.row("beta", 2), self.row("gamma", 3)
         notices: list[tuple[str, str, bool]] = []
 
@@ -451,28 +453,40 @@ if not changed.exists():
             return production
 
         def send(recipient: str, _sender: str, message: str, _failure_label: str, *, urgent: bool = False) -> None:
+            self.assertIs(self.group().step, merge_group_record.Step.PROMOTED)
             notices.append((recipient, message, urgent))
 
         with (self.gate(lambda _: self.red()),
               patch.object(merge_checkpoint.MergeRequest, "parent_production", property(parent)),
               patch.object(merge_checkpoint, "send_showrunner_message", side_effect=send)):
-            with patch.object(merge_checkpoint, "_complete_group_part", side_effect=OSError("stop after push")):
+            with patch.object(land_queue, "wake_published", side_effect=OSError("stop after promotion")):
                 stopped = self.batch(*rows)
             self.assertEqual(stopped.returncode, 1, self.last_batch_output)
-            self.assertIs(self.group().step, merge_group_record.Step.PUSHED)
+            self.assertIs(self.group().step, merge_group_record.Step.PROMOTED)
             self.assertEqual(len(notices), 2)
-            tip = self.origin_tip("production")
+            tip = self.origin_tip()
             resumed = self.batch(*rows, approve=False)
 
         self.assertEqual(resumed.returncode, 0, self.last_batch_output)
         members = self.group().members
         self.assertEqual(len(members), 3)
         for owner, units in (("example", {"alpha", "gamma"}), ("familyplan", {"beta"})):
-            lines = [f"Published to production at {tip}."]
+            lines = [f"On main at {tip}."]
             lines.extend(f"{member.row.unit} phase 2, row {member.title}, merge {member.completion_receipt}"
                          for member in members if member.row.unit in units)
             self.assertIn((owner, "\n".join(lines), True), notices)
         self.assertEqual(len(notices), 2)
+
+    def test_a_held_promotion_sends_no_owner_notice(self) -> None:
+        alpha = self.row("alpha", 1)
+        hold = checkpoint_gate.Stop("promote", "held", "main moved", "retry")
+        with (self.gate(lambda _: self.red()), patch.object(merge_checkpoint, "promote", side_effect=hold) as promote,
+              patch.object(merge_checkpoint, "send_showrunner_message") as notice):
+            result = self.batch(alpha)
+        self.assertEqual(result.returncode, 1, self.last_batch_output)
+        promote.assert_called_once()
+        notice.assert_not_called()
+        self.assertEqual(self.origin_tip(), self.start)
 
     def test_a_failed_owner_notice_does_not_stop_the_group(self) -> None:
         alpha = self.row("alpha", 1)

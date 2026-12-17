@@ -3129,8 +3129,6 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
                             checkpoint_gate.report("push", "ok", f"{request.production.merge_branch} already pushed at {tip}")
                         else:
                             tip = publish_checkpoint(request, request.scratch, candidate.tip)
-                        if bump_claim is not None:
-                            _notify_bump_owner(request, merge_head, tip)
                         if isinstance(shared, PublishNow) or shared.tip != tip:
                             advance_showrunner_checkout(production, tip)
                         if isinstance(shared, PublishNow) or not shared.tip:
@@ -3141,6 +3139,8 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
                             start_gate(request, paths, merge_head, tip)
                         gate_lock.close()
                         published = promote(request, tip, local_only=True)
+                        if bump_claim is not None:
+                            _notify_bump_owner(request, merge_head, tip)
                         delete_landed_branch(request, work_branch, published, tip)
             finally:
                 if tip:
@@ -5062,7 +5062,6 @@ def _push_group_part(batch: _GroupBatch, group: merge_group_record.GroupRecord, 
     with cancellation.defer_cleanup_signals():
         group = group.begin(merge_group_record.Step.PUSHED, tip=tip)
         _ = CHECKPOINT_PUBLISHED.set(True)
-    _notify_publish_owners(production, tip, ((member.title, request, head) for member, request, head in rows))
     return group
 
 
@@ -5147,15 +5146,13 @@ def _record_row_on_main(batch: _GroupBatch, member: merge_group_record.Member, m
 
 
 def _complete_group_part(batch: _GroupBatch, group: merge_group_record.GroupRecord,
-                         action: merge_bisect.Publish, *, resuming: bool = False) -> merge_group_record.GroupRecord:
+                         action: merge_bisect.Publish) -> merge_group_record.GroupRecord:
     from scripts.production import delivery_store
 
     tip = group.tip
     _checkout_group_tip(batch.production, tip)
     rows = _group_part_merges(batch, group, action)
     shared = rows[0][1]
-    if resuming and group.step is merge_group_record.Step.PUSHED:
-        _notify_publish_owners(batch.production, tip, ((member.title, request, head) for member, request, head in rows))
     if group.resume_action() is merge_group_record.ResumeAction.PROMOTE:
         group = group.begin(merge_group_record.Step.PROMOTING, tip=tip)
         advance_showrunner_checkout(batch.production, tip)
@@ -5165,6 +5162,7 @@ def _complete_group_part(batch: _GroupBatch, group: merge_group_record.GroupReco
             delete_landed_branch(request, checkpoint_work_branch(request, already_merged=True), published, tip)
         finish_promotion(shared, published)
         group = group.begin(merge_group_record.Step.PROMOTED, tip=tip)
+    _notify_publish_owners(shared, tip, ((member.title, request, head) for member, request, head in rows))
     # A resumed completion can wake again; the key of the notice collapses the repeat.
     land_queue.wake_published(group.pinned.production, group.pinned.merge_branch, group.group_id, tip)
     group = group.begin(merge_group_record.Step.COMPLETING, tip=tip)
@@ -5425,7 +5423,7 @@ def _publish_group_part(batch: _GroupBatch, group: merge_group_record.GroupRecor
                     return _resume_group_base(batch, group, upstream, main)
                 return _regate_group_part(batch, group, action, action.commit)
         if group.resume_action() in (merge_group_record.ResumeAction.PROMOTE, merge_group_record.ResumeAction.COMPLETE):
-            return _complete_group_part(batch, group, action, resuming=True)
+            return _complete_group_part(batch, group, action)
         _checkout_group_tip(batch.production, action.commit)
         try:
             with tested_main_push(batch.production, action.commit, lambda _paths, _tip: None,
@@ -6024,12 +6022,16 @@ def _notify_bump_owner(request: MergeRequest, head: str, tip: str) -> None:
             label = row["label"]
     except (OSError, ValueError, KeyError) as error:
         print(f"bump notice: cannot read the row label for {label}: {error}", flush=True)
-    _notify_publish_owners(request.production, tip, ((label, request, head),))
+    _notify_publish_owners(request, tip, ((label, request, head),))
 
 
-def _notify_publish_owners(production: ProductionDocument, tip: str,
+def _notify_publish_owners(shared: MergeRequest, tip: str,
                            rows: Iterable[tuple[str, MergeRequest, str]]) -> None:
-    """Send one urgent notice per owner before promotion or the next bisect run."""
+    """Send one urgent notice per owner after the promotion step succeeds."""
+    production = shared.production
+    branch = production.merge_branch
+    location = (f"On main at {tip}." if isinstance(shared.promotion, production_doc.PromoteTo)
+                else f"Published to {branch} at {tip}.")
     by_owner: dict[str, list[str]] = {}
     for label, request, head in rows:
         try:
@@ -6041,9 +6043,8 @@ def _notify_publish_owners(production: ProductionDocument, tip: str,
 
     for owner, lines in by_owner.items():
         failure = f"publish notice for {owner}"
-        branch = production.merge_branch
         key = hashlib.sha256(f"{branch}\n{owner}".encode()).hexdigest()
-        message = "\n".join([f"Published to {branch} at {tip}.", *lines])
+        message = "\n".join([location, *lines])
         try:
             # Reserve the send before delivery. A stop can leave delivery uncertain.
             receipt = production_checkpoint_step_record(production, tip, f"owner-notice-{key}")

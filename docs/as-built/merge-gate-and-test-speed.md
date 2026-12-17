@@ -1508,6 +1508,11 @@ The runner reuses the saved gate result unless the base or gate policy changed.
 It retains the merge lock across this reload.
 A resumed publication checks origin before it retries a push.
 An accepted push resumes at promotion or completion.
+After successful promotion, the queue sends one urgent notice to each owner showrunner for a group part or a claimed bump.
+The notice says `On main at <tip>.` and lists each unit, phase, row label, and merge hash.
+Without a configured promotion, the notice says `Published to <branch> at <tip>.`
+A failed or held promotion sends no notice.
+The queue reserves each notice before delivery so a resumed run skips it. A send failure prints a warning and the run continues.
 A direct push to main reports `merged and pushed as <hash>` and tells the unit to continue.
 When main lacks an integration merge, the notice gives the branch and merge hash.
 The notice tells the unit to wait for the on-main notice.

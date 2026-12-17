@@ -625,12 +625,18 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         def held(claim_id: str, _arguments: list[str]) -> Generator[land_queue.BumpExecution]:
             yield Claim(claim_id, ("example", "production"))
 
-        with mock.patch.object(land_queue, "run_bump_claim", side_effect=held):
+        with (mock.patch.object(land_queue, "run_bump_claim", side_effect=held),
+              mock.patch.object(land_queue, "pending_bump", return_value={"label": "queue repair"}),
+              mock.patch.object(merge_checkpoint, "send_showrunner_message") as notice):
             result = self.run_checkpoint(self.checkpoint(), "--bump", "--bump-claim", "c" * 64)
         self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
         self.assertNotIn("mac-installed", result.process.stdout)
         self.assertEqual(self.events("ssh"), [])
         tip = self.git("rev-parse", "production", cwd=self.origin)
+        self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
+        notice.assert_called_once_with("example", "example",
+                                       f"On main at {tip}.\nalpha phase 2, row queue repair, merge {tip}",
+                                       "publish notice for example", urgent=True)
         _ = self.wait_bump_gate_runs(1)
         _ = self.wait_bump_result(tip)
         self.assertEqual(finished, [False])
@@ -654,16 +660,13 @@ class MergeCheckpointTests(MergeCheckpointFixture):
 
         checkpoint = self.checkpoint()
         with (mock.patch.object(land_queue, "run_bump_claim", side_effect=held),
-              mock.patch.object(land_queue, "pending_bump", return_value={"label": "queue repair"}),
               mock.patch.object(merge_checkpoint, "send_showrunner_message") as notice,
               mock.patch.object(merge_checkpoint, "promote", side_effect=checkpoint_gate.Stop(
                   "promote", "failed", "cannot read live state", "retry"))):
             result = self.run_checkpoint(checkpoint, "--bump", "--bump-claim", "c" * 64)
         self.assertEqual(result.process.returncode, 1, result.process.stdout + result.process.stderr)
         tip = self.git("rev-parse", "production", cwd=self.origin)
-        notice.assert_called_once_with("example", "example",
-                                       f"Published to production at {tip}.\nalpha phase 2, row queue repair, merge {tip}",
-                                       "publish notice for example", urgent=True)
+        notice.assert_not_called()
         _ = self.wait_bump_gate_runs(1)
         _ = self.wait_bump_result(tip)
         self.assertEqual(finished, [False])
