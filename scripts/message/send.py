@@ -3162,9 +3162,9 @@ def director_relay_limit_reached(pending: PendingDelivery) -> bool:
 
 def _only_prepared_relay(state: KeyState, reservation: PostmasterReservation) -> bool:
     """A refusal proves absence for the whole group only before its sole submission starts."""
-    batch = state.get("batch_submission")
-    return (reservation["stage"] == "direct-relay-ready" and batch is not None and batch["stage"] == "prepared"
-            and batch.get("entry_id") == reservation["entry_id"] and len(pending_deliveries(state)) == 1)
+    return (reservation["stage"] == "direct-relay-ready"
+            and state.get("batch_submission") == {"stage": "prepared", "entry_id": reservation["entry_id"]}
+            and len(pending_deliveries(state)) == 1)
 
 
 def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
