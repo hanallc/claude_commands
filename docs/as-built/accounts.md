@@ -921,7 +921,7 @@ A move stops no live unit when the current pane evidence cannot prove its later 
 A unit that stays down after a failed move start sends one alert.
 A queued recovery holds the same row lock through its liveness check and resume.
 Historical jobs remain keyed by session id.
-Account notes keep historical rows without using them as current counts.
+Account notes count sessions from the local roster only. Historical rows stay in the notes.
 A failed roster read reports one anomaly and sets the derived count to zero.
 Recovery keeps its grace period, dispatch limit, and result until a fresh observation confirms the session state.
 The watchdog sends no phone push, showrunner notice, or message to a live session.
@@ -946,11 +946,9 @@ The `board` comes from `accounts.status_board()`.
 The console uses its cells to build the Accounts and Roles tables.
 `accounts.models_board()` groups the same role counts by full model ID and effort.
 Herdr upkeep saves the account and session observations for the Accounts page.
-It refreshes the saved peer counts through the existing peer reader.
 The page reads current quota, role assignments, move progress, and settings with the saved observations.
 If the local observation is missing or unreadable, the page shows that it is unavailable.
 The render does not inspect credentials, account identity files, process environments, or transcripts.
-The render does not start a peer refresh.
 The live footer supplies the model and effort when it shows both values.
 `SessionModelReader` finds the pane of a session in the pane list of the shared herdr session.
 If the pane list has no session ID for a worker, the reader uses the pane that the staff scan matches to that worker.
@@ -976,7 +974,6 @@ The Accounts page reads the saved observations at each refresh.
 A session gives `unknown` when the available evidence lacks a full model ID or a known effort.
 A paused or exited session has no live screen and gives `unknown`.
 The Models table uses local role counts, model counts, and session names.
-The peer count reader validates each stored document job entry before it merges entries with the same model and effort.
 The Models table puts the remainder of each role count in the `unknown` row.
 Hover over a positive count or focus it to see the session names in order.
 The tooltip uses the staff name or the Claude registry name.
@@ -1052,8 +1049,7 @@ Both check for the presence of override variables before they enforce the weekly
 The stop saves process lifetimes before it sends signals and checks that each signaled process exits.
 The setting `all` keeps the existing behavior.
 The default `all` enables every Claude account.
-If you turn off one account while `all` is set, the save lists the remaining accounts on both machines.
-The save keeps `all` if it cannot read either inventory.
+When you disable one account under `all`, the save lists the remaining local Claude labels.
 Use `none` for an empty list.
 The Credits column shows Claude's reported credit use and USD amounts.
 If a successful response omits credit data, the column shows an unknown state with the new read time.
@@ -1351,30 +1347,18 @@ Retry clears the saved group request after the member resumes on its saved desti
 Role counts are `busy`, `idle`, `paused`, `exited` and `total`.
 The accounts board has no activity column, the same as the cargo-handler accounts table.
 The activity of each session shows only in the cargo-handler tiles, from `cargo-handler census --json`.
-An older peer's document holds waiting within busy and starting within idle, with separate `starting` and `waiting` fields.
-The decoder moves that peer's `starting` count from idle to busy.
 Claude and Codex producers count under `producers` with the same hold and activity rules.
 A live producer counts on the account from its process environment.
 Without a live Claude session, producers count on their launch account.
 Without a live Codex session, producers count on their recorded home or the selected workers account.
 Claude producers use the producers move group.
 Codex producers retain their workers move group.
-`session-counts-read` prints the same live count document without publishing a file.
-Peer counts use the shared role-map transport in a detached fetch.
-One claim prevents concurrent fetches.
-The normal status path never waits for that fetch.
-The cache keeps each machine's counts separate and uses the `usage_stale_minutes` age limit from `config/accounts.conf`.
-Canonical `mac` and `natedev` names identify observations independently of a desktop hostname.
 The board uses local counts for each assigned role and for the total.
 Only an unreadable local Claude registry makes the Claude roles and the total unknown.
-An unreadable Claude registry in a fresh peer copy adds one Problems line.
 The JSON field `role_counts_by_machine` uses the local key for each assigned role.
-A peer key can supply a `spare` count for an existing spare row. The spare count cells stay blank.
-It shows the time and age of usable Mac counts after a failed fetch or once the copy is one minute old.
-It reports the peer as unavailable when no usable copy exists.
+The spare count cells stay blank.
 
-`status --stored` reads saved usage, role maps, and peer counts.
-It does not wait for the detached counts fetch.
+`status --stored` reads saved usage and role maps.
 Local session counts still use current local registry evidence.
 The count reads detached command records from each owner's open run, worker fallback run, and dispatch links.
 It also checks older run folders that contain a `detached_runs` entry.
