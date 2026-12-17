@@ -108,13 +108,18 @@ An ordinary send that joins a group for the same director also retries the group
 The unlock alone starts no retry after the release takes the lock.
 The callback and sender check the same saved group and receipt to prevent duplicate delivery.
 Each message retains the “release by” time that the sender saw.
-After one more `session_batch_minutes` interval, a retry sends the sender one failure notice per late message.
-Producer batches use `producer_batch_minutes` for this interval.
+Send saves `notice_at` in each new group message.
+The deadline is one interval after the release time.
+Director groups use `session_batch_minutes`. Producer groups use `producer_batch_minutes`.
+At or after the deadline, a retry sends one failure notice per late message.
+The worker delivers older messages without a deadline and sends no late notice for them.
 Each producer timer retry checks for late messages.
 One release worker serves the timers and kept messages on each machine.
 A timer saves a request and checks the worker lock before it starts Python.
 If the worker already runs, the timer wakes it through a pipe.
-The worker scans the saved batches at startup and tries each group without an active timer.
+At startup, the worker calls `deliver_kept` once for each staff mailbox with kept rows.
+It processes one mailbox at a time in the same process, even without a release request.
+It then tries each saved group without an active timer.
 It waits for each conversation in turn for up to `director_batch_retry_seconds`.
 The worker replaces old timers with timers that check the worker lock.
 If the timer that started the worker still has work, the worker sets a separate retry timer.
@@ -122,7 +127,14 @@ A busy producer without a timer gets a new timer after the first bounded wait.
 The worker exits after two idle retry intervals if no notice is due later.
 The director release waits for the shared message lock before it takes the conversation locks.
 Director and producer releases try the shared lock without a wait while they hold a conversation lock.
-If the shared lock is busy, the producer keeps the group for retry.
+An urgent producer send checks the key and assigns the queue order without waiting under the conversation lock.
+If shared state is busy, Send releases the conversation lock before it waits.
+It uses the remaining delivery timeout and checks the group again before delivery.
+After Send saves an urgent producer message, it releases the conversation lock.
+It waits up to `delivery_timeout` for the shared lock before it takes the conversation lock again.
+If the wait expires, the producer keeps the group for retry.
+The producer release holds the conversation lock during the relay.
+A slow relay can delay other sends to that producer until the relay returns.
 Send checks staff records and relay transcripts outside the shared lock.
 The relay excludes descriptors for the shared lock when it passes the session folder descriptor.
 A standalone release receives only the conversation lock on standard input.
