@@ -1,7 +1,7 @@
 """Read Nate's words from typed turns and saved records."""
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from datetime import date, datetime
 from pathlib import Path
 import re
@@ -23,13 +23,32 @@ QUESTION_TEXT_FIELDS = ("text", "question", "reviewed")
 
 
 def list_words(path: Path, keeper: staff.StaffId) -> Iterator[NateWords]:
+    yield from (words for words, _shown in _list_answers(list_records.load(keeper, path.stem), lambda _key: ""))
+
+
+def list_answers(path: Path, keeper: staff.StaffId) -> Iterator[tuple[NateWords, str]]:
+    """Give each page answer on a List item with the text that it answers."""
     item = list_records.load(keeper, path.stem)
+    pictures: list[image_store.ImageRecord] | None = None
+
+    def picture_text(key: str) -> str:
+        nonlocal pictures
+        if pictures is None:
+            pictures = [record for record in image_store.records(change_routing.review_root())
+                        if record.get("list_item") == item.id and record.get("list_keeper", keeper) == keeper]
+        return _answered_picture_text(pictures, key)
+
+    yield from _list_answers(item, picture_text)
+
+
+def _list_answers(item: list_records.ListItem, picture_text: Callable[[str], str]) -> Iterator[tuple[NateWords, str]]:
+    item_text = _joined((item.title, item.description, item.next_step, item.needs_me_sentence))
     for event in item.log:
         if isinstance(event, list_records.ImageAnswerChange):
-            yield NateWords(event.what, event.time)
+            yield NateWords(event.what, event.time), picture_text(event.key)
         elif (list_records.is_page_source(event.source) and isinstance(event.what, list_records.PageFeedback)
                 and event.what.action == "tell" and event.what.state == "sent"):
-            yield NateWords(event.what.words, event.time)
+            yield NateWords(event.what.words, event.time), item_text
     for question in item.questions:
         answer = question.answer
         if answer is None:
@@ -37,7 +56,25 @@ def list_words(path: Path, keeper: staff.StaffId) -> Iterator[NateWords]:
         events = [event for event in item.log if isinstance(event.what, list_records.QuestionAnswered)
                   and event.what.question_id == question.question_id]
         if len(events) == 1 and events[0].source == "nate":
-            yield NateWords(answer.text, datetime.fromisoformat(answer.answered_at))
+            yield NateWords(answer.text, datetime.fromisoformat(answer.answered_at)), question.words
+
+
+def _joined(texts: Iterable[str | None]) -> str:
+    return "\n".join(text for text in texts if text)
+
+
+def _answered_picture_text(pictures: Iterable[image_store.ImageRecord], key: str) -> str:
+    """Give the texts of the picture whose saved answer has this key, or no text."""
+    directory = change_routing.review_root() / image_store.IMAGES_FOLDER
+    for record in pictures:
+        try:
+            attempts = image_store.read_answers(directory, record["id"])["attempts"]
+        except (OSError, ValueError):
+            continue
+        if any(saved.partition("/")[0] == key for saved in attempts):
+            return _joined((record["title"], *record["look_for"],
+                            *(question["words"] for question in record.get("questions", []))))
+    return ""
 
 
 def question_answers(path: Path, legacy_owner: str) -> Iterator[NateWords]:
@@ -101,30 +138,17 @@ def staff_question_path(source_key: str) -> Path | None:
                  if (path := folder / name).is_file()), None)
 
 
-def _picture_texts(keeper: staff.StaffId, identity: str) -> Iterator[str]:
-    for record in image_store.records(change_routing.review_root()):
-        if record.get("list_item") == identity and record.get("list_keeper", keeper) == keeper:
-            yield record["title"]
-            yield from record["look_for"]
-            yield from (question["words"] for question in record.get("questions", []))
-
-
-def source_screen(path: Path) -> str:
-    """Return the text that nate saw on the page with a saved record: the item, its questions and its pictures."""
+def source_answers(path: Path) -> Iterator[tuple[NateWords, str]]:
+    """Give each page answer in a saved record with the text that it answers."""
     if (source := _saved_record(path)) is None:
-        return ""
-    texts: list[str] = []
+        return
     if (keeper := _list_keeper(source)) is not None:
-        item = list_records.load(keeper, source.stem)
-        texts = [item.title, item.description, item.next_step, item.needs_me_sentence,
-                 *(question.words for question in item.questions),
-                 *(exchange.question for exchange in item.filed_exchanges),
-                 *(text for ask in item.asks for text in (ask.what, ask.why)),
-                 *_picture_texts(keeper, item.id)]
+        yield from list_answers(source, keeper)
     elif source.name.startswith("question-"):
-        fields = update_registration.read_question_record(source, _question_owner(source)).item
-        texts = [text for key in QUESTION_TEXT_FIELDS if isinstance(text := fields.get(key), str)]
-    return "\n".join(text for text in texts if text)
+        owner = _question_owner(source)
+        fields = update_registration.read_question_record(source, owner).item
+        shown = _joined(text for key in QUESTION_TEXT_FIELDS if isinstance(text := fields.get(key), str))
+        yield from ((words, shown) for words in question_answers(source, owner))
 
 
 def verified_times(path: Path, quotes: set[str], *, refresh_queued: bool = True) -> dict[str, datetime]:

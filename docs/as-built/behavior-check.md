@@ -45,7 +45,7 @@ A line is not a clear yes when it holds a question mark or a question word, for 
 So "approved" in one line and a question in the next line is a yes. A question in the next line can be about the same item, so dwight reads the prompt before he runs `record`.
 The text that Nate saw must show each name.
 In a session, that is the assistant text before the yes. It starts after the last earlier clear yes, so it holds a question of Nate and its answer.
-In a saved record, that is the item text, its question texts and the texts of its pictures (`behavior_request.source_screen`).
+In a saved record, each answer keeps only the text it answers (`behavior_request.source_answers`): a Mockups answer the texts of its picture, a List question answer the words of the question, a List page Tell the item text, and a staff question answer its own fields.
 A refusal makes no record and tells dwight to ask Nate again.
 Each record in `typed-yes` under the review root keeps the session or the source record path, the time, Nate's exact words and the names.
 The check reads each source again, so a changed or hand-written record approves nothing.

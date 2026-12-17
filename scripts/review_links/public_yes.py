@@ -8,7 +8,7 @@ to the source of the yes. The public item check reads each pointer and verifies 
 2. The words are a clear yes with no part-yes words.
 3. The text that nate saw names each public name. In a session record, that is the assistant text before
    the prompt, after the last earlier clear yes, so a question and its answer stay in it. In a saved record,
-   that is the item text, its question texts and the texts of its pictures.
+   each answer keeps only the text of the thing nate answered: a picture, a question, or the item.
 
 A pointer that fails a check approves nothing, so a record written by a claim alone does nothing.
 """
@@ -90,13 +90,17 @@ class SessionPrompts:
 
 @dataclass(frozen=True)
 class RecordPrompts:
-    """The page answers in one saved record, and the text that nate saw with them."""
+    """The page answers in one saved record, each with the text that it answers."""
 
-    prompts: tuple[NateWords, ...]
-    text: str
+    answers: tuple[tuple[NateWords, str], ...]
 
-    def screen(self, _prompt: NateWords) -> str:
-        return self.text
+    @property
+    def prompts(self) -> tuple[NateWords, ...]:
+        return tuple(words for words, _shown in self.answers)
+
+    def screen(self, prompt: NateWords) -> str:
+        """Give only the text of the thing that nate answered with these words."""
+        return "\n".join(shown for words, shown in self.answers if words == prompt)
 
 
 type Prompts = SessionPrompts | RecordPrompts
@@ -189,8 +193,7 @@ def read_source(source: Source) -> Prompts:
         return read_session(transcript_path(source.session_id))
     if behavior_request.is_session_record(source):
         return read_session(source)
-    return RecordPrompts(tuple(behavior_request.source_words(source, refresh_queued=False)),
-                         behavior_request.source_screen(source))
+    return RecordPrompts(tuple(behavior_request.source_answers(source)))
 
 
 def _list_record(identity: str) -> Path:

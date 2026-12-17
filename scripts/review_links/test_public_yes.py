@@ -30,6 +30,7 @@ KEEPER = staff.StaffRow(staff.StaffId("b4fa4921-ac38-4516-ac9d-c4a0478aca47"), "
 ASKER = staff.StaffRow(staff.StaffId("c5fb5a32-bd49-4627-bd5a-d5b1589bdb58"), "showrunner", "fixture-asker",
                        staff.StaffRoot(), current_session=staff.StaffId("c5fb5a32-bd49-4627-bd5a-d5b1589bdb58"))
 PICTURE = "00000000000a"
+OTHER_PICTURE = "00000000000b"
 
 
 class PublicYesTests(TestCase):
@@ -181,14 +182,23 @@ class PublicYesTests(TestCase):
     def item(self, title: str) -> list_records.ListItem:
         return the_list.add(KEEPER.id, title, owner=KEEPER.id, source="nate", changes={})
 
-    def picture(self, item: list_records.ListItem, question: str) -> None:
-        folder = image_store.images_root(self.root / "review") / PICTURE
+    def picture(self, item: list_records.ListItem, question: str, identity: str = PICTURE) -> None:
+        folder = image_store.images_root(self.root / "review") / identity
         folder.mkdir(parents=True)
         record: image_store.ImageRecord = {
-            "id": PICTURE, "owner": KEEPER.id, "registered_at": SHOWN.isoformat(), "title": "The cable names",
+            "id": identity, "owner": KEEPER.id, "registered_at": SHOWN.isoformat(), "title": "The cable names",
             "subject": "", "look_for": [], "file": "fixture.png", "list_item": item.id, "list_keeper": KEEPER.id,
             "questions": [question_record.stored(question_record.Question("Q1", SHOWN.isoformat(), question))]}
         image_store.write_record(folder, record)
+
+    def answer_picture(self, item: list_records.ListItem, identity: str, key: str) -> None:
+        """Save nate's approved answer for one picture, as the Mockups page does."""
+        attempt: image_store.ImageAnswer = {"message": "approved", "answered": [], "recipients": [], "confirmed": []}
+        image_store.write_answers(image_store.images_root(self.root / "review"), {
+            "id": identity, "owner": KEEPER.id, "registered_at": SHOWN.isoformat(), "attempts": {f"{key}/1": attempt}})
+        with patch.object(the_list, "now", return_value=SHOWN + timedelta(minutes=1)):
+            _ = the_list.save_image_answer(KEEPER.id, item.id, key, f"Image {identity}: approved",
+                                           image_id=identity, approved=True)
 
     def staff_question(self, item: list_records.ListItem, question: str, answer: str) -> Path:
         """File a staff question on the item, with nate's answer only in the question record, as List 2615."""
@@ -227,14 +237,23 @@ class PublicYesTests(TestCase):
         self.pages()
         item = self.item("Approve the cable names")
         self.picture(item, f"Do you approve {NAME}?")
-        with patch.object(the_list, "now", return_value=SHOWN + timedelta(minutes=1)):
-            _ = the_list.save_image_answer(KEEPER.id, item.id, "review:fixture", f"Image {PICTURE}: approved",
-                                           image_id=PICTURE, approved=True)
+        self.answer_picture(item, PICTURE, "review:fixture")
         for source in (item.id, PICTURE):
             with self.subTest(source=source):
                 code, text = self.run_record(NAME, source=source)
                 self.assertEqual(code, 0, text)
         self.assertEqual(public_yes.approved_names({NAME}), {NAME})
+
+    def test_a_yes_on_one_picture_does_not_approve_a_name_only_in_another_picture_question(self) -> None:
+        self.pages()
+        item = self.item("Approve the cable names")
+        self.picture(item, "Do you approve the colors?")
+        self.picture(item, f"Do you approve {NAME}?", OTHER_PICTURE)
+        self.answer_picture(item, PICTURE, "review:colors")
+        code, text = self.run_record(NAME, source=item.id)
+        self.assertEqual(code, 1, text)
+        self.assertIn(f"does not show {NAME}", text)
+        self.assertEqual(public_yes.approved_names({NAME}), set())
 
     def test_a_list_page_tell_approves_and_a_part_yes_refuses(self) -> None:
         self.pages()
