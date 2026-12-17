@@ -177,7 +177,10 @@ The answer stays visible after **Mark read**. The folded Log keeps the history.
 The List refuses **Mark read** if a new answer arrives after the form loads.
 A parked item with an unread change answer appears under **Needs me**.
 
-The command to answer or withdraw a staff question checks for a pending follow-up on the source and its linked List row.
+Staff and Studio start each new question on a List item.
+The item stores the Q number and the first message together.
+The owner index at `list-question-links/<owner>/Q<number>` contains only the keeper and the List filename.
+For older questions, the command to answer or withdraw checks the source and the linked List item.
 A saved reply clears only its own follow-up. The command checks both records for that reply.
 For a conversation with a verified source, the List item stores the ordered messages, origin, and turn.
 List, Studio, and Review save each new Ask before they send it.

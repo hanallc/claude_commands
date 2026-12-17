@@ -3542,7 +3542,9 @@ A failed save shows its reason in the queue head and reads the queue again.
 #### Question and answer inventory
 
 Review and Studio use the List conversation when they can verify the link to the List item.
-The source Question keeps its registration and original reply address.
+Staff and Studio store each new question and its registration on the List item.
+Review resolves an owner and Q number to the List item through the owner index.
+Older questions keep their original reply address until phase 4 of List 2973.
 A new Ask sends a reply command that names the List item and its question ID.
 The List item holds the new words and the send intent before the server starts delivery.
 To check older records in a private copy, run

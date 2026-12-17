@@ -1602,6 +1602,12 @@ def resolve_legacy_question_destination(
     studio: StudioRouteOwner = StudioRouteOwner.OTHER_WRITER,
 ) -> ResolvedQuestionDestination | QuestionRoute:
     """Resolve the original List destination from durable question records."""
+    if isinstance(record, update_registration.QuestionRecord) and update_registration.list_question_path(record.path):
+        keeper = staff.StaffId(record.path.parent.parent.name)
+        item = list_records.load(keeper, record.path.stem)
+        if item.native_question != origin:
+            return QuestionRoute.UNRESOLVED
+        return ResolvedQuestionDestination(list_destination.ListDestination(keeper, item.number), origin)
     request = origin.source_key.removeprefix("submission/question/")
     folder: Path | None = None
     studio_route = QuestionRoute.NEW
@@ -2144,8 +2150,17 @@ def _saved_question_reload(record: update_registration.QuestionRecord, members: 
     return reload
 
 
+def create_question(record: update_registration.QuestionRecord, members: staff.StaffSnapshot) -> None:
+    key = (f"submission/question/{new_item_dialog.read_submission(record.item['review_submission']).request_id}"
+           if "review_submission" in record.item else update_registration.staff_question_source_key(record))
+    opening, = ExchangeVerifier(record, user_zone(), members).resolve(key, ())
+    the_list.create_question(record, members, list_exchange.FiledExchange.from_exchange(opening))
+
+
 def file_saved_question(record: update_registration.QuestionRecord, members: staff.StaffSnapshot, *,
                         required: bool = False) -> None:
+    if update_registration.list_question_path(record.path):
+        return
     filing = _LiveFiling.BEST_EFFORT
     if required:
         filing = _LiveFiling.REQUIRED if record.status == "open" else _LiveFiling.EXISTING
@@ -2260,6 +2275,12 @@ def save_source_reply(record: update_registration.QuestionRecord, members: staff
     source = conversation_source(record, members, allow_import=allow_import)
     if source is None:
         return None
+    if update_registration.list_question_path(record.path) and "review_submission" not in record.item:
+        matches = [entry for entry in source.conversation.messages if entry.local_question and entry.words == prompt
+                   and entry.id not in source.conversation.replies() and entry.id not in source.conversation.cancelled]
+        if len(matches) != 1:
+            return None
+        question_id = matches[0].id
     request = f"source-reply/{question_id}"
     prior = next((message for message in source.conversation.messages if message.request == request), None)
     if prior is not None:
@@ -2272,7 +2293,8 @@ def save_source_reply(record: update_registration.QuestionRecord, members: staff
     slots = {list_exchange.exchange_message_id(exchange): exchange.binding.slot_id
              for exchange in source.exchanges if isinstance(exchange.binding, ExchangeBinding)}
     candidates = tuple(message for message in conversation.messages
-                       if message.id.startswith(prefix) and message.action is list_exchange.ConversationAction.ASK
+                       if (message.id.startswith(prefix) or update_registration.list_question_path(record.path) and message.id == question_id)
+                       and message.action is list_exchange.ConversationAction.ASK
                        and message.recipient is not None and message.words == prompt
                        and message.id not in replies and message.id not in conversation.cancelled)
     exact = tuple(message for message in candidates
@@ -2318,6 +2340,16 @@ def file_list_submission_question(record: update_registration.QuestionRecord,
                                   members: staff.StaffSnapshot, *,
                                   skip_unavailable_producer: Callable[[the_list.UnavailableListProducer], None]) -> None:
     """File the question under the recipient locks before the first notice."""
+    if update_registration.list_question_path(record.path):
+        row = saved_conversation_item(record)
+        if row is None:
+            raise OSError("Cannot verify the List question.")
+        current = the_list.review_reservation(reservation)
+        if isinstance(current, list_destination.ListDestination) and not the_list.same_destination(current, row.destination):
+            raise OSError("The saved List destination changed.")
+        if current is the_list.NextNumber.AVAILABLE:
+            the_list.confirm_question_destination(reservation, row.destination)
+        return
     origin = _native_question_origin(record)
     key = origin.source_key
     with the_list.lock_exchange_source(key):

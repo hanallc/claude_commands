@@ -424,6 +424,11 @@ class SavedMessage:
     repeated: bool = False
 
 
+def _append_message(item: ListItem, conversation: list_exchange.Conversation,
+                    message: list_exchange.Message, moment: datetime) -> ListItem:
+    return list_records.project_conversation_questions(replace(item, updated=moment, conversation=conversation.append(message)))
+
+
 def save_message(
     keeper: staff.StaffId, identity: str, *, sender: staff.StaffId | list_exchange.Nate,
     action: list_exchange.ConversationAction, words: str, reply_to: str = "", request: str,
@@ -473,7 +478,7 @@ def save_message(
         intent = list_exchange.SendIntent(recipient, secrets.token_hex(32)) if notify and recipient is not None else None
         message = list_exchange.Message(key, sender, words, answered_at or moment, reply_to, request, action,
                                         intent, local_id, recipient if opened else None, unavailable_producer)
-        changed = list_records.project_conversation_questions(replace(item, updated=moment, conversation=conversation.append(message)))
+        changed = _append_message(item, conversation, message, moment)
         if outbound_words and intent is not None:
             notice = PageFeedback(intent.key, outbound_words, action="action-words", recipient=intent.recipient,
                                   origin=PageNoticeOrigin.CLI, carries_action_words=True)
@@ -1091,6 +1096,8 @@ def _item_text(item: ListItem) -> record_store.RecordText:
     questions = _legacy_list_questions(item)
     if questions:
         fields["questions"] = json.dumps([question_record.stored(question) for question in questions], ensure_ascii=False)
+    if item.question_registration:
+        fields["question_registration"] = item.question_registration
     if item.conversation is not None:
         fields["conversation"] = list_exchange.encode_conversation(item.conversation)
     if item.filed_exchanges:
@@ -2555,6 +2562,10 @@ def _numeric_review_reservation(path: Path, number: int,
     raise ListError(f"{path}: cannot verify the keeper for a numeric List reservation")
 
 
+def confirm_question_destination(path: Path, destination: list_destination.ListDestination) -> None:
+    _ = _save_review_reservation(path, destination)
+
+
 def _save_review_reservation(path: Path, destination: list_destination.ListDestination) -> list_destination.ListDestination:
     payload = destination.encode() + "\n"
     if not record_store.saved_path_exists(path) or path.read_text(encoding="utf-8") != payload:
@@ -3642,10 +3653,65 @@ def _save_linked_exchanges(store: record_store.NumberedRecords, item: ListItem, 
     return changed
 
 
+def allocate_question(asker: staff.StaffId, members: staff.StaffSnapshot) -> Path:
+    store = item_store(report_route(asker, members).keeper)
+    with _list_allocation(store):
+        number = store.next_number()
+        store.reserve_number(number)
+    return store.path(f"L{number}")
+
+
+def save_question_registration(record: update_registration.QuestionRecord) -> None:
+    keeper = staff.StaffId(record.path.parent.parent.name)
+    with _LockedListStore.hold(keeper) as locked:
+        store = locked.records()
+        item = list_records.load(keeper, record.path.stem)
+        if not item.question_registration or item.conversation is None:
+            raise ListError(f"{item.id} has no question registration.")
+        pending = record.item.get("followup")
+        if record.status == "closed" and item.state is not ItemState.CLOSED:
+            item = _move_question(_close_conversation(item), QuestionMove.FILE, ItemState.CLOSED, now(), PAGE_SOURCE)
+        elif pending is not None and "review_submission" not in record.item and not any(
+                message.local_question and message.words == pending["text"]
+                and message.id not in item.conversation.replies() and message.id not in item.conversation.cancelled
+                for message in item.conversation.messages):
+            saved = save_message(keeper, item.id, sender=list_exchange.Nate.USER,
+                                 action=list_exchange.ConversationAction.ASK, words=pending["text"],
+                                 request=secrets.token_hex(24), recipient=pending.get("recipient", record.asker),
+                                 locked_store=locked)
+            if saved is None:
+                raise ListError("Cannot save the follow-up.")
+            item = saved.item
+        _save(store, replace(item, question_registration=update_registration.question_metadata(record)))
+
+
+def create_question(record: update_registration.QuestionRecord, members: staff.StaffSnapshot,
+                    exchange: list_exchange.FiledExchange) -> None:
+    route = report_route(record.asker, members)
+    store = item_store(route.keeper)
+    number = int(record.path.stem[1:])
+    destination = list_destination.ListDestination(route.keeper, number)
+    if record.path != store.path(record.path.stem):
+        raise ListError("The List keeper changed.")
+    with lock_exchange_source(exchange.source_key) as source, store.locked():
+        if record.path.exists() or isinstance(_exchange_reservation(source.reservation), ExchangeDestination):
+            raise ListError("The question already has a List item.")
+        link = update_registration.question_link(record)
+        receipt = source.reservation.with_suffix(".saved")
+        with (record_store.keep_file_on_error(link), record_store.keep_file_on_error(source.reservation),
+              record_store.keep_file_on_error(receipt)):
+            _save_exchange_reservation(source.reservation, destination, "new")
+            write_text_atomic(link, f"{route.keeper}/{record.path.name}\n", new_file_mode=0o600)
+            write_text_atomic(receipt, _exchange_receipt_line(destination, exchange) + "\n", new_file_mode=0o600)
+            _ = _save_new_exchanges(store, number, record.item["text"], record.asker, route,
+                                    (exchange,), QuestionFiling.LIVE, members, closing_source="the List",
+                                    registration=update_registration.question_metadata(record))
+
+
 def _save_new_exchanges(store: record_store.NumberedRecords, number: int, title: str, owner: staff.StaffId,
                         route: ReportRoute, exchanges: tuple[list_exchange.FiledExchange, ...], filing: QuestionFiling,
                         members: staff.StaffSnapshot, *,
-                        closing_source: str) -> ListItem:
+                        closing_source: str, registration: str = "") -> ListItem:
     first = exchanges[0]
     kind = native_question_kind(first)
     requested_by: ListRequester = RequestedBy.NATE
@@ -3657,6 +3723,12 @@ def _save_new_exchanges(store: record_store.NumberedRecords, number: int, title:
     origin = NativeQuestionItem(kind, first.source_key) if isinstance(kind, QuestionItemKind) else kind
     item = _with_filed_exchanges(replace(item, unread_since=NoTimestamp.UNSET), exchanges, filing, origin,
                                  closing_source=closing_source)
+    if registration:
+        opening = message_conversation(item, store.owner, source=exchanges)
+        if opening is None or len(opening.messages) != 1:
+            raise ListError("The question needs one opening message.")
+        empty = replace(opening, first="", messages=())
+        item = _append_message(replace(item, question_registration=registration), empty, opening.messages[0], now())
     with _keep_list_projection_on_error(store, store.path(item.id)):
         _save(store, item)
     return item

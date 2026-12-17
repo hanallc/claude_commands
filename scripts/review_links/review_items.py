@@ -1229,6 +1229,10 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
             start = len(sources) if isinstance(sources, QuestionQueueSources) else 0
             names = None if selected_questions is None or not whole_queues.isdisjoint(identities) else {
                 name for owner in identities for name in selected_questions[owner]}
+            for identity in identities:
+                for path in update_registration.list_question_paths(identity, sources):
+                    if names is None or path.name in names:
+                        paths.setdefault(path, []).append(identity)
             for path in store_paths((folder,), sources, names=names):
                 paths.setdefault(path, []).extend(identities)
             if isinstance(sources, QuestionQueueSources):
@@ -2115,7 +2119,10 @@ def read_reply_target(root: Path, key: str, members: staff.StaffSnapshot) -> Rev
                 folder = update_registration.question_folder(doc, update_registration.QuestionStaff.for_record(members))
                 if isinstance(folder, update_registration.QuestionFolder):
                     current = (folder.path,)
-            for path in store_paths(record_store.known_folders(store, owner, current, document=doc), None):
+            paths = list(store_paths(record_store.known_folders(store, owner, current, document=doc), None))
+            if store == record_store.RecordKind.QUESTION:
+                paths.extend(update_registration.list_question_paths(owner))
+            for path in paths:
                 if store == record_store.RecordKind.QUESTION:
                     if shown_id is not None:
                         try:

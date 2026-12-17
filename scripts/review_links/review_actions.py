@@ -455,6 +455,8 @@ def list_question_action(
 ) -> tuple[change_page.MessageDelivery | ListFeedbackDelivery | change_page.NoMessageDelivery, str] | None:
     from scripts.review_links.answer_sources import conversation_source
 
+    if not request and update_registration.list_question_path(record.path):
+        request = secrets.token_hex(24)
     if not request or "permission_refusals" in record.item or "refusal_card" in record.item:
         return None
     if destination is None:

@@ -908,6 +908,7 @@ class ListItem:
     retired_eta: RetiredEta | NoRetiredEta = NoRetiredEta.ABSENT
     eta_move_request: EtaMoveRequest = EtaMoveRequest.ABSENT
     closed_by: str = ""
+    question_registration: str = ""
     conversation: list_exchange.Conversation | None = None
 
     @property
@@ -2530,6 +2531,7 @@ def decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bod
                     marks=read_marks(cast(object, json.loads(fields.get("marks", "[]")))),
                     retired_eta=retired_eta, eta_move_request=EtaMoveRequest(fields.get("eta_move_request", "")),
                     closed_by=fields.get("closed_by", ""),
+                    question_registration=fields.get("question_registration", ""),
                     conversation=list_exchange.decode_conversation(fields.get("conversation", "")))
     return _project_wait_state(project_conversation_questions(item), stored_state)
 

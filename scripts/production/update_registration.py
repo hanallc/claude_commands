@@ -49,7 +49,7 @@ from scripts.production.store_owner import showrunner_id
 from scripts.console_text import check as console_text
 from scripts.production import list_exchange, new_item_answer, production_log, record_store
 from scripts.production.record_store import has_line_break, state_root
-from scripts.production.issues import Issue, frontmatter, issue_text_header
+from scripts.production.issues import Issue, frontmatter, issue_text_header, source_paths
 from scripts.lib import urgency
 from scripts.lib.urgency import Urgency, UrgencyError
 from scripts.lib.atomic_file import existing_writer_lock, write_locked_atomic, write_text_atomic
@@ -1205,6 +1205,67 @@ class QuestionRecord:
         return self.read_snapshot
 
 
+def list_question_path(path: Path) -> bool:
+    return path.parent.name == "list" and re.fullmatch(r"L[1-9][0-9]*[.]md", path.name) is not None
+
+
+def question_link(record: QuestionRecord) -> Path:
+    return state_root() / "list-question-links" / record.owner / _numbered_question_id(record)
+
+
+def list_question_paths(owner: staff.StaffId, sources: list[Path] | None = None) -> Iterator[Path]:
+    if not owner:
+        return
+    for link in source_paths(state_root() / "list-question-links" / owner, "Q*", sources=sources):
+        if sources is not None:
+            sources.append(link)
+        keeper, _, name = link.read_text(encoding="utf-8").strip().partition("/")
+        if not re.fullmatch(r"L[1-9][0-9]*[.]md", name):
+            raise OSError(f"Invalid List destination in {link}.")
+        path = list_records.folder(staff.StaffId(keeper)) / name
+        if path.is_file():
+            yield path
+
+
+def question_metadata(record: QuestionRecord) -> str:
+    fields = dict(record.item)
+    _ = fields.pop("question", None)
+    return json.dumps([record.owner, record.status, fields], ensure_ascii=False)
+
+
+def _list_issue(path: Path, sources: list[Path] | None = None) -> Issue:
+    row = list_records.load(staff.StaffId(path.parent.parent.name), path.stem, sources=sources)
+    if not row.question_registration or not row.conversation:
+        return Issue(path, {})
+    owner, status, fields = cast(tuple[str, str, dict[str, object]], json.loads(row.question_registration))
+    conversation = row.conversation
+    fields["question"] = conversation.messages[0].words
+    if conversation.turn is list_exchange.ConversationTurn.CLOSED:
+        status = "closed"
+    if "review_submission" not in fields:
+        replies = conversation.replies()
+        pending = next((message for message in reversed(conversation.messages)
+                        if message.local_question and message.recipient and message.id not in replies
+                        and message.id not in conversation.cancelled), None)
+        if pending is not None and isinstance(pending.time, datetime):
+            fields["followup"] = {"text": pending.words, "sent": pending.time.isoformat(timespec="minutes"), "recipient": pending.recipient}
+        else:
+            _ = fields.pop("followup", None)
+    return Issue(path, {"record_type": ["question"], "status": [status], "production_id": [owner],
+                        "asked_by": [str(fields["asked_by"])], "registration": [json.dumps(fields)]})
+
+
+def _allocate_question(record: QuestionRecord, members: staff.StaffSnapshot) -> QuestionRecord:
+    allocate = cast(Callable[[staff.StaffId, staff.StaffSnapshot], Path], _list_module().allocate_question)
+    return replace(record, path=allocate(record.asker, members))
+
+
+def _create_question(record: QuestionRecord, members: staff.StaffSnapshot) -> None:
+    create = cast(Callable[[QuestionRecord, staff.StaffSnapshot], None],
+                  import_module("scripts.review_links.answer_sources").create_question)
+    create(record, members)
+
+
 def staff_question_source_key(record: QuestionRecord) -> str:
     """Identify the native question in the List."""
     return f"question/{record.owner}/{record.path.name}"
@@ -1246,7 +1307,7 @@ def question_records_for_document(doc: Path | staff.StaffRow, identities: Questi
         # Use the Question filename in the shared current folder. The proposal reader reads its other headers.
         shared = source.resolve() if isinstance(doc, Path) and owner and source != record_store.default_question_folder(owner) else None
         paths = (path for path in paths if path.parent != shared or path.name.startswith("question-"))
-    return selected_question_records(sorted(paths), statuses, owner_ids, sources, owner, strict=strict)
+    return selected_question_records(sorted({*paths, *list_question_paths(owner, sources)}), statuses, owner_ids, sources, owner, strict=strict)
 
 
 def review_question_path(folder: QuestionFolder, request_id: str) -> Path:
@@ -1279,7 +1340,7 @@ def find_review_question_in_folder(folder: QuestionFolder,
 # TEMPORARY: removed in List 2973 phase 4
 def read_question_record(path: Path, owner: str = "", *, index_only: bool = False) -> QuestionRecord:
     """Read one question at its native path."""
-    fields = (record_store.read_question_index_header(path, None)
+    fields = (_list_issue(path).fields if list_question_path(path) else record_store.read_question_index_header(path, None)
               if index_only else record_store.read_header(path, strict=True))
     records = _question_records([Issue(path, fields)], legacy_owner=owner)
     if len(records) != 1:
@@ -1327,6 +1388,11 @@ def selected_question_records(paths: list[Path], statuses: tuple[str, ...], owne
     if shown_id:
         keys = keys | {"registration"}
     for path in paths:
+        if list_question_path(path):
+            issue = _list_issue(path, sources)
+            if wanted(issue):
+                issues.append(issue)
+            continue
         if index_only:
             fields = record_store.read_question_index_header(path, sources, keys=keys, select=wanted)
         elif strict:
@@ -1427,7 +1493,7 @@ def close_questions(document: Path, identities: QuestionStaff) -> None:
 
 
 def _question_fields(path: Path, owner: staff.StaffId) -> Issue | None:
-    issue = Issue(path, record_store.read_header(path, strict=True))
+    issue = _list_issue(path) if list_question_path(path) else Issue(path, record_store.read_header(path, strict=True))
     if issue.value("record_type") == "question" and record_store.record_owner(record_store.RecordKind.QUESTION, issue, owner) == owner:
         return issue
     return None
@@ -1458,7 +1524,8 @@ def _known_question_paths(owner: staff.StaffId, *folders: Path, document: Path |
                           strict: bool = False, require_document: bool = True) -> Iterator[Path]:
     roots = record_store.known_folders(record_store.RecordKind.QUESTION, owner, folders, document=document,
                                        strict=strict, require_document=require_document)
-    return record_store.stored_paths(roots, strict=strict)
+    yield from record_store.stored_paths(roots, strict=strict)
+    yield from list_question_paths(owner)
 
 
 def _question_number_lock(owner: staff.StaffId, *, existing_only: bool = False, wait: bool = True) -> AbstractContextManager[None]:
@@ -1472,6 +1539,8 @@ class UnreadableQuestionNumber(OSError):
 
 def question_number_at(path: Path) -> str:
     """Read the ID of a Question from its header."""
+    if list_question_path(path):
+        return _stored_question_id(_list_issue(path))
     try:
         fields = record_store.number_fields(path, frozenset(("record_type", "registration")))
         return _stored_question_id(fields) if fields.value("record_type") == "question" else ""
@@ -1545,34 +1614,24 @@ def _file_question(record: QuestionRecord,
         pending["sent"] = sent.replace(tzinfo=sent.tzinfo or user_zone()).astimezone(timezone.utc).isoformat(timespec="minutes")
     with _question_number_lock(record.owner), question_numbers() as numbers:
         folder = record.path.parent
-        names = {path.name for path in _known_question_paths(record.owner, folder, strict=True)}
         identity = numbers.next_id(folder)
-        while True:
-            path = record_store.free_record_path(record.path, names)
-            filed = replace(record, path=path, item={**record.item, "review_id": identity})
-            text = _question_text(filed, new_record=True)
-            assert text is not None
-            try:
-                with numbers.write(path, identity, record.owner, new_record=True,
-                                   before_write=lambda: before_write(identity, path)):
-                    try:
-                        details = new_item_dialog.read_submission(filed.item.get("review_submission"))
-                        proof_id = details.proof_identity(identity)
-                        with reply_proofs.publishing(proof_id, reply_proofs.NoteProof(reply=reply_proof)):
-                            # TEMPORARY: removed in List 2973 phase 2
-                            record_store.create_record_text(path, text)
-                        record_store.prepare_question_encoding(path)
-                    except record_store.ReusedReviewRecord:
-                        # TEMPORARY: removed in List 2973 phase 4
-                        filed = read_review_question(path, record.owner)
-                        if filed.owner != record.owner or not (saved_id := _numbered_question_id(filed)):
-                            raise OSError(f"Cannot read a saved question at {path}.") from None
-                        before_write(saved_id, path)
-            except record_store.OccupiedRecordPath:
-                names.add(path.name)
-                identity = numbers.next_id_after_collision(identity, path)
-                continue
-            return filed
+        members = staff.snapshot()
+        filed = _allocate_question(replace(record, item={**record.item, "review_id": identity}), members)
+        _ = _question_text(filed, new_record=True)
+        try:
+            with numbers.write(filed.path, identity, record.owner, folder=folder, new_record=True,
+                               before_write=lambda path=filed.path: before_write(identity, path)):
+                details = new_item_dialog.read_submission(filed.item.get("review_submission"))
+                with reply_proofs.publishing(details.proof_identity(identity), reply_proofs.NoteProof(reply=reply_proof)):
+                    _create_question(filed, members)
+        except record_store.ReusedReviewRecord:
+            filed = find_review_question_in_folder(QuestionFolder(folder, record.owner),
+                                                  new_item_dialog.ByRequestId(new_item_dialog.read_submission(
+                                                      record.item.get("review_submission")).request_id))
+            if filed is None:
+                raise OSError("Cannot find the saved question.") from None
+            before_write(_numbered_question_id(filed), filed.path)
+        return filed
 
 
 # TEMPORARY: removed in List 2973 phase 2
@@ -2126,6 +2185,11 @@ def _write_question_text(record: QuestionRecord, text: str | None,
                          closed: list[Path] | None = None) -> None:
     if text is None:
         return
+    if list_question_path(record.path):
+        if not preview:
+            save = cast(Callable[[QuestionRecord], None], _list_module().save_question_registration)
+            save(record)
+        return
     write = write_text_atomic if write is None else write
     with (_committed_question_writes() if closed is None else nullcontext(closed)) as committed:
         if identity := _numbered_question_id(record):
@@ -2156,7 +2220,8 @@ def _closer_header(item: OutstandingItem) -> str:
 
 def _question_text(record: QuestionRecord, *, new_record: bool = False) -> str | None:
     item = record.item
-    stored = _question_records([Issue(record.path, record_store.read_header(record.path, strict=True))],
+    stored = _question_records([_list_issue(record.path) if list_question_path(record.path) else
+                                Issue(record.path, record_store.read_header(record.path, strict=True))],
                                legacy_owner=record.owner) if not new_record and record.path.exists() else []
     old = stored[0].item if stored else None
     old_id = old.get("review_id", "") if old is not None else ""
@@ -2210,6 +2275,10 @@ def write_review_submission(record: QuestionRecord, fields: dict[str, object]) -
 
 
 def _write_registration(record: QuestionRecord, item: OutstandingItem) -> QuestionRecord:
+    if list_question_path(record.path):
+        changed = replace(record, item=item)
+        _write_question_text(changed, _question_text(changed))
+        return changed
     text = record.path.read_text(encoding="utf-8", newline="")
     # TEMPORARY: removed in List 2973 phase 2
     _write_question_text(record, _registration_text(record, item, text), write=write_locked_atomic)
@@ -2383,13 +2452,16 @@ def store_questions(production: QuestionScope, entries: list[OutstandingItem], i
             write(record, text)
         write_list()
         for record, text in final:
-            if isinstance(request, reply_proofs.NoStaffQuestionRequest):
+            if record.path.exists():
                 write(record, text)
-            else:
-                with reply_proofs.publishing(_staff_question_identity(record), reply_proofs.NoteProof(request=request)):
-                    write(record, text)
-    for record, _text in final:
-        _file_list_exchange(record, identities.record)
+                continue
+            filed = _allocate_question(record, identities.record)
+            with numbers.write(filed.path, _numbered_question_id(filed), owner, folder=folder.path, new_record=True):
+                if isinstance(request, reply_proofs.NoStaffQuestionRequest):
+                    _create_question(filed, identities.record)
+                else:
+                    with reply_proofs.publishing(_staff_question_identity(filed), reply_proofs.NoteProof(request=request)):
+                        _create_question(filed, identities.record)
 
 
 class _FileSavedQuestion(Protocol):
@@ -2577,7 +2649,7 @@ def _open_question_view(record: QuestionRecord, sources: list[Path] | None) -> O
                         if message.action is list_exchange.ConversationAction.ASK and message.id not in replies
                         and message.id not in conversation.cancelled and message.recipient == conversation.turn), None)
         if pending is not None and isinstance(pending.time, datetime):
-            fields["followup"] = {"text": pending.words, "sent": pending.time.isoformat(),
+            fields["followup"] = {"text": pending.words, "sent": pending.time.isoformat(timespec="minutes"),
                                   "recipient": staff.StaffId(conversation.turn)}
     else:
         _ = fields.pop("followup", None)
@@ -3166,7 +3238,8 @@ def _current_question(record: QuestionRecord, action: QuestionAction) -> Questio
     identity = _numbered_question_id(record)
     if not identity:
         return _current_legacy_question(record)
-    current = _find_question(record.owner, identity, action, record.path.parent, request_id=_question_request_id(record))
+    folders = () if list_question_path(record.path) else (record.path.parent,)
+    current = _find_question(record.owner, identity, action, *folders, request_id=_question_request_id(record))
     if current is None:
         raise RegistrationFailure(action, f"{record.owner}/{identity}: no longer open")
     return current
@@ -3416,6 +3489,7 @@ def read_filed_staff_question(owner: staff.StaffId, filename: str, members: staf
             raise
         folders = (record_store.default_question_folder(owner),)
     candidates = dict.fromkeys(_matching_question_paths(folders, lambda name: name == filename))
+    candidates.update(dict.fromkeys(path for path in list_question_paths(owner) if path.name == filename))
     paths = [path for path in candidates if stat.S_ISREG(path.stat().st_mode)]
     records = selected_question_records(paths, (), None, owner=owner, strict=True)
     if len(records) > 1:
@@ -3515,7 +3589,8 @@ def set_waiting_why(record: QuestionRecord, text: str) -> None:
     from scripts.review_links.review_events import require_waiting_why
     reason = require_waiting_why(text)
     with outstanding_lock(state_root() / "outstanding" / (record.owner + ".json")):
-        current = _question_records([Issue(record.path, frontmatter(record.path))])[0]
+        # TEMPORARY: List 2973 phase 4 removes old Question reads.
+        current = read_question_record(record.path, record.owner)
         if current.status != "open" or "followup" not in current.item:
             raise RegistrationFailure("waiting-why", "The item is not Waiting.")
         current.item["waiting_why"] = reason
@@ -3622,7 +3697,10 @@ class _SaveSourceReply(Protocol):
 def _save_list_reply(record: QuestionRecord, members: staff.StaffSnapshot, *,
                      words: str, question_id: str, prompt: str) -> bool | None:
     save = cast(_SaveSourceReply, import_module("scripts.review_links.answer_sources").save_source_reply)
-    return save(record, members, words=words, question_id=question_id, prompt=prompt)
+    result = save(record, members, words=words, question_id=question_id, prompt=prompt)
+    if result is None and list_question_path(record.path):
+        raise RegistrationFailure("reply", "Cannot select one open List question.")
+    return result
 
 
 def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKey, words: str, token: str, *,
