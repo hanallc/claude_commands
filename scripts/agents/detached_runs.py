@@ -5379,7 +5379,7 @@ def _count_failed_push(path: Path, delivery: str, *, checking_receipt: bool = Fa
         return
     with record_lock(path):
         current = _read_record(path)
-        if current.get("delivery") == delivery and _needs_push_retry(current):
+        if current.get("delivery") == delivery and not current.get("push_alert_delivery") and _needs_push_retry(current):
             current["push_retries"] = current.get("push_retries", 0) + 1
             write_text_atomic(path, json.dumps(current, indent=2, sort_keys=True))
 

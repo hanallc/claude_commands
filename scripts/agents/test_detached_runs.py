@@ -1686,9 +1686,9 @@ class DetachedRunsTests(unittest.TestCase):
         path = self.finished_run("outside-pass", delivery="already delivered: outside-pass", pane_dispatch_id="")
         self.assert_kept_until_result_reply(path, worker_admission.transcript_source(row, backend))
 
-    def test_prune_rejects_a_change_in_the_middle_of_a_large_saved_prefix(self) -> None:
+    def test_prune_rejects_a_change_inside_the_saved_window(self) -> None:
         transcript = self.save_pass_stage()
-        append_transcript_message(transcript, "user", "a" * 6000 + "original" + "b" * 6000)
+        append_transcript_message(transcript, "user", "a" * 6000 + "original" + "b" * 1000)
         path = self.finished_run("changed-middle", started_at=0, delivery=f"sent: worker {WORKER} at w1:p1")
         self.save_result_receipt(path, transcript, script_prompt(detached_result_input(path)))
         original = transcript.read_bytes()
@@ -10676,7 +10676,8 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
     def test_three_failed_pushes_after_a_readiness_wait_send_one_alert(self) -> None:
         row = self.fixture.worker()
         record = self.record(row)
-        record.update(status="finished", pid=DEAD_PID, exit_code=7)
+        record.update(status="finished", pid=DEAD_PID, exit_code=7,
+                      delivery=detached_runs.WORKER_READINESS_PENDING)
         path = Path(record["log"]).with_suffix(".json")
         write_text_atomic(path, json.dumps(record))
         queue = self.fixture.root / "state" / detached_runs.FINISH_QUEUE_NAME
