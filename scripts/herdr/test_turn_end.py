@@ -850,6 +850,31 @@ class TurnEndTests(unittest.TestCase):
             + f"Run worker.py end {row.name} to save this in the reply file and end the pass."))
         self.assertIn(str(self.case.fixture.parent.id), str(notice.selection))
 
+    def test_an_error_after_an_ordinary_result_reaches_the_director(self) -> None:
+        _ = write_registry(self.case.fixture.root / "conf/models.conf", {"roles": {"worker": "codex:gpt-test:high"}})
+        _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/accounts.conf",
+                                     self.case.fixture.root / "conf/accounts.conf")
+        self.case.agent.finish_after = 1
+        self.assertIs(self.case.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane = self.case.agent.submitted[-1][0]
+        row = self.case.agent.row(pane)
+        instance = str(worker_panes.worker_pass(row, self.case.run_dir)["instance_id"])
+        self.case.agent.append(pane, "assistant", "The check is running.")
+        self.case.agent.append(pane, "user", "Detached run: check\nResult: PASS")
+        self.case.agent.append_codex_record(pane, {"timestamp": datetime.now(timezone.utc).isoformat(),
+            "type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": None,
+                                             "error": {"message": "Turn failed."}}})
+        with patch.object(send, "send", return_value=send.Result("sent", "")) as report:
+            self.assertEqual(turn_end.report_ended_turns(), [])
+            report.assert_called_once()
+            notice = cast(send.Options, report.call_args.args[0])
+            self.assertEqual(notice.key, f"worker-turn-ended:{row.id}:{instance}")
+            self.assertIn(str(self.case.fixture.parent.id), str(notice.selection))
+            self.assertIn(f"Detached run check. {worker.TURN_ERROR_LINE}Turn failed.", notice.text)
+            self.case.agent.append(pane, "user", "Continue the check.")
+            self.assertEqual(turn_end.report_ended_turns(), [])
+            report.assert_called_once()
+
     def test_a_codex_quota_refusal_is_reported_once_with_its_stopped_command(self) -> None:
         for shared_sessions in (False, True):
             with self.subTest(shared_sessions=shared_sessions):
@@ -1933,11 +1958,11 @@ class TurnEndTests(unittest.TestCase):
         source = Path(__file__).resolve().parents[2] / "config"
         for config in ("detached_runs.conf", "postmaster.conf", "codex_daemon.conf"):
             _ = shutil.copyfile(source / config, self.case.fixture.root / "conf" / config)
-        for case in ("done", "result", "retry-close", "role-change", "stage-one"):
+        for case in ("done", "result", "retry-close", "role-change", "held-lock", "stage-one"):
             with self.subTest(park=case):
                 self.check_parked_pass(case)
 
-    def check_parked_pass(self, case: Literal["done", "result", "retry-close", "role-change", "stage-one"]) -> None:
+    def check_parked_pass(self, case: Literal["done", "result", "retry-close", "role-change", "held-lock", "stage-one"]) -> None:
         done = case in ("done", "stage-one")
         name = f"parked-{case}"
         run = self.case.run_dir
@@ -2012,17 +2037,34 @@ class TurnEndTests(unittest.TestCase):
 
         def submit(*arguments: str, deadline: float = math.inf) -> str:
             result = run_command(*arguments, deadline=deadline)
-            if arguments[:2] == ("agent", "prompt") and f"Detached run: {name}\n" in arguments[3]:
+            if not done and arguments[:2] == ("agent", "prompt") and self.case.agent.row(arguments[2]).id == row.id:
                 target, text = arguments[2:4]
                 submissions.append((target, text))
+                if f"Detached run: {name}\n" not in text:
+                    return result
                 self.case.agent.append(target, "user", text)
                 self.case.fixture.world.locations[target]["agent_status"] = "working"
             return result
 
         if case == "role-change":
             _ = write_registry(registry, {'roles': {'worker': 'claude:opus:high, codex:gpt-test:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high'}}, update=True)
+        def deliver_result(record_path: Path) -> int:
+            return detached_runs.main(["deliver", str(record_path)])
+
         with patch.object(self.case.fixture.world, "run", side_effect=submit):
-            self.assertEqual(detached_runs.main(["deliver", str(path)]), 0)
+            if case == "held-lock":
+                detached_runs._queue_delivery(path)  # pyright: ignore[reportPrivateUsage]
+                command = ["deliver-finished", str(path), "--automatic"]
+                with (worker_panes.worker_lock(self.case.fixture.parent.id, staff.WorkerName.parse(name)) as hold,
+                      patch.object(detached_runs, "deliver_in_fresh_process", side_effect=deliver_result)):
+                    self.assertIsInstance(hold, worker_panes.WorkerLockHold)
+                    self.assertEqual(detached_runs.main(command), detached_runs.FINISH_RETRY)
+                    self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], detached_runs.RESULT_RELAY_PENDING)
+                    self.assertTrue(progress_history.parked_worker_pass(worker_panes.worker_pass(row, run)))
+                    self.assertEqual(submissions, [])
+                self.assertEqual(detached_runs.main(command), 0)
+            else:
+                self.assertEqual(detached_runs.main(["deliver", str(path)]), 0)
             if done:
                 self.assertEqual(detached_runs.reap_orphans(str(self.case.run_dir)), [])
             else:
@@ -2059,9 +2101,11 @@ class TurnEndTests(unittest.TestCase):
                 family, arguments, _ = self.case.fixture.world.requests[-1]
                 self.assertEqual((family, arguments[arguments.index("--model"):]),
                                  (original_family, original_args[original_args.index("--model"):]))
-            self.case.agent.append(target, "assistant", f"DONE {active.instance_id}")
-            self.case.fixture.world.locations[target]["agent_status"] = "done"
-            self.assertEqual(self.case.finish(name), turn_end.TurnOutcome.DONE)
+            with patch.object(self.case.fixture.world, "run", side_effect=submit):
+                self.case.agent.append(target, "assistant", f"DONE {active.instance_id}")
+                self.case.fixture.world.locations[target]["agent_status"] = "done"
+                self.assertEqual(self.case.finish(name), turn_end.TurnOutcome.DONE)
+            self.assertEqual(submissions, [(target, text)])
 
     def test_two_native_turns_with_the_same_run_wait_send_one_notice(self) -> None:
         self.case.agent.without_done = True

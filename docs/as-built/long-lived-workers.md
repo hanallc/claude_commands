@@ -849,10 +849,6 @@ The finished run leaves the live-run limit and keeps its record and log.
 Pruning keeps a director's finished run for `finished_director_run_keep_seconds` (24 h) after its end, though a newer run started.
 The start lock serializes orphan scans.
 Only one start cleanup runs per folder. A second cleanup skips a busy folder.
-Cleanup saves the byte position after the last complete line for receipts with a verified prefix.
-When the transcript grows, cleanup checks the inode, the size and the hash of the last 4 KiB before the saved position.
-If the hash matches, cleanup decodes only the new lines.
-Cleanup checks the receipts again after a prefix change, a new receipt, or a transcript replacement.
 The reaper saves an ended orphan as finished before it makes one delivery attempt.
 Its result names the waiter loss. An unreadable exit file leaves that run pending while the scan continues.
 The reaper alerts the director if a finished run still has a failed push and its supervisor is gone.

@@ -128,8 +128,6 @@ class DispatchSubmitted:
     turn: TranscriptTurn | NoTranscriptTurn = field(default=NoTranscriptTurn.UNRECORDED, compare=False)
     # The error that ended the last turn with no reply; Codex runs no Stop hook for that turn (List 2830).
     turn_error: str = ""
-    # The delivered results whose turn ended with an error; no DONE follows them (List 2840).
-    failed_turn_runs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -201,6 +199,8 @@ class DispatchAwaitingReply:
     runs: tuple[str, ...]
     matching_done: DispatchComplete | NoMatchingDone
     unanswered_runs: frozenset[str] = frozenset()
+    turn: TranscriptTurn | NoTranscriptTurn = field(default=NoTranscriptTurn.UNRECORDED, compare=False)
+    turn_error: str = ""
 
 
 DispatchReceipt = (DispatchNotSubmitted | DispatchSubmitted | DispatchComplete | DispatchEvidenceUnknown
@@ -291,6 +291,8 @@ class _TranscriptReceiptState:
 
     def user_message(self, text: str, cursor: TranscriptCursor | NoMatchingDone) -> None:
         self.turn_has_reply = False
+        if isinstance(self.reply, DispatchAwaitingReply):
+            self.reply = replace(self.reply, turn=NoTranscriptTurn.UNRECORDED, turn_error="")
         input_text = text
         text = text.strip()
         results = {part.removeprefix("Detached run: ") for part in text.splitlines()
@@ -387,7 +389,7 @@ class _TranscriptReceiptState:
             self.reply = DispatchSubmitted(text, turn=turn)
 
     def turn_ended(self, cursor: TranscriptCursor | NoMatchingDone, error: str = "") -> None:
-        if self.submitted and self.responding and isinstance(self.reply, DispatchSubmitted):
+        if self.submitted and self.responding and isinstance(self.reply, (DispatchSubmitted, DispatchAwaitingReply)):
             error = "" if self.turn_has_reply else error
             if not self.turn_has_reply and isinstance(cursor, TranscriptCursor):
                 self.reply = replace(self.reply, turn=TranscriptTurn(cursor, ""), turn_error=error)
@@ -842,14 +844,8 @@ def dispatch_receipt(row: staff.StaffRow, line: str, dispatch_id: str, *,
     pending = unseen | live_ids | reap_required
     pending.update(run_id for run_id, result in deliveries.items()
                    if result.requires_done_after_finish and run_id not in covered)
-    failed_turns = {run_id for run_id, result in deliveries.items()
-                    if result.delivered_at is detached_runs.WorkerResultDeliverySuppressed.TURN_FAILED}
     if isinstance(reply, DispatchAwaitingReply):
-        if reply.runs and failed_turns.issuperset(reply.runs):
-            # The turn that took these results ended with an error, so no DONE follows (List 2840).
-            reply = DispatchSubmitted(reply.last_reply, failed_turn_runs=tuple(sorted(failed_turns)))
-        else:
-            pending.update(reply.runs)
+        pending.update(reply.runs)
     if unseen and isinstance(reply, DispatchComplete) and isinstance(verified, VerifiedPassDone):
         done_at = verified.done_at
         after_done = tuple(sorted(run_id for run_id in unseen if not (
@@ -3231,7 +3227,7 @@ def turn_left(receipt: DispatchWaitingForRuns | DispatchAwaitingReply | Dispatch
     """Give what the last turn left: its reply text and its error line, or the no-reply line (List 2830)."""
     turn = receipt.reply if isinstance(receipt, DispatchWaitingForRuns) else receipt
     text = turn.last_reply if isinstance(turn, DispatchAwaitingReply) else turn.reply
-    error = turn.turn_error if isinstance(turn, DispatchSubmitted) else ""
+    error = turn.turn_error if isinstance(turn, (DispatchSubmitted, DispatchAwaitingReply)) else ""
     left = ([text.rstrip()] if text.strip() else []) + ([TURN_ERROR_LINE + error] if error else [])
     return left or [NO_TURN_REPLY]
 
@@ -3259,7 +3255,7 @@ def _stop_pass_with_finished_results(row: staff.StaffRow, director: staff.StaffR
     results, _ = detached_runs.worker_results(directory, row, since=started,
                                                pane_dispatch_id=instance, include_legacy_pass=True)
     # A turn that ended with an error after it took results still hands those results to the director (List 2840).
-    runs = receipt.failed_turn_runs if isinstance(receipt, DispatchSubmitted) else receipt.runs
+    runs = () if isinstance(receipt, DispatchSubmitted) else receipt.runs
     if (not isinstance(receipt, DispatchSubmitted) and not runs) or any(
             run_id not in results or results[run_id].run["status"] != "finished"
             or Path(results[run_id].run["session_dir"]).resolve() != run.resolve() for run_id in runs):
@@ -3341,9 +3337,6 @@ def end(parent: StaffId, name: WorkerName, *,
         retire: bool = True, expected_worker: StaffId | WorkerIdAtUse = WorkerIdAtUse.BY_NAME) -> ExitCode:
     expected = worker_admission.find_worker(staff.snapshot(), parent, name.value)
     with ExitStack() as operations:
-        # The failed turn notice goes after the worker lock is released (List 2840).
-        failed_turns: list[tuple[Path, staff.StaffRow, str]] = []
-        _ = operations.callback(lambda: [detached_runs.report_failed_turns(*failed) for failed in failed_turns])
         hold = operations.enter_context(worker_panes.worker_lock(parent, name, blocking=True)) if isinstance(lock, worker_panes.WorkerLockAtUse) else lock
         if isinstance(hold, worker_panes.Kept):
             print(hold.blocker, file=sys.stderr)
@@ -3383,8 +3376,6 @@ def end(parent: StaffId, name: WorkerName, *,
                 completion = progress_history.hook_completion(passed)
                 receipt = (dispatch_receipt(row, delivery.line, delivery.completion_id, run=run, require_transcript=True)
                            if passed.get("status") in ("active", "refused") and delivery.line else DispatchNotSubmitted())
-                if isinstance(receipt, DispatchSubmitted) and receipt.failed_turn_runs and isinstance(lock, worker_panes.WorkerLockAtUse):
-                    failed_turns.append((run, row, pass_recorder.string(passed.get("instance_id"))))
                 # One rule (List 2830): a pass whose last turn ended with no DONE, for any reason, can be stopped.
                 # Only a live turn or a live detached run refuses. A prompt whose turn has not started can be ended.
                 if (isinstance(completion, progress_history.NoHookCompletion)

@@ -53,7 +53,7 @@ from scripts.buildlog import treekey
 from scripts.build_hold import build_hold, hold_enforcer, shared_state_defaults
 from scripts.direct import progress_history, recorder_state
 from scripts.direct.wait_for_test_state import wait_until
-from scripts.lib import (atomic_file, conf, file_lock, module_budget, process_group, process_start, process_stop, session_call,
+from scripts.lib import (atomic_file, conf, module_budget, process_group, process_start, process_stop, session_call,
                          testing_marker, transcripts, unit_runs)
 from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.atomic_file import write_text_atomic
@@ -115,7 +115,7 @@ def private_supervisor(test: unittest.TestCase, path: Path) -> int:
 
 def deliver_in_fixture(path: Path) -> int:
     """Keep fake pane and sender calls inside the test process."""
-    return detached_runs.main(["deliver", "--automatic", str(path)])
+    return detached_runs.main(["deliver", str(path)])
 
 
 @contextlib.contextmanager
@@ -5265,7 +5265,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
             if kind != "uncovered":
                 record["pane_dispatch_id"] = "earlier-pass" if kind == "other-pass" else instance
             if kind == "uncertain":
-                record["delivery"] = detached_runs.WORKER_INPUT_CHECKPOINT
+                record["delivery"] = detached_runs.UNCONFIRMED_WORKER_RESULT + "the prompt may have sent input"
             path = Path(record["log"]).with_suffix(".json")
             with detached_runs.record_lock(path):
                 write_text_atomic(path, json.dumps(record))
@@ -5559,7 +5559,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
         pane = "w1:p1"
         self.fixture.world.add(row, pane, family=family)
         original, _ = self.begin_pane_pass(row)
-        uncertainty = (detached_runs.WORKER_INPUT_CHECKPOINT if family == "claude"
+        uncertainty = (detached_runs.UNCONFIRMED_WORKER_RESULT + "the prompt may have sent input" if family == "claude"
                        else detached_runs.UNCONFIRMED_RESULT_PUSH + "no receipt")
         earlier = self.record(row, f"{original}-a")
         earlier.update(status="finished", pid=DEAD_PID, exit_code=0, pane_dispatch_id=original,
@@ -8918,69 +8918,6 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
         self.fixture.world.add(row, "w1:p1")
         self.fixture.world.locations["w1:p1"]["agent_status"] = "blocked"
         self.assert_holder_result(self.record(row), "worker is blocked")
-
-    def test_a_result_whose_turn_ended_with_an_error_reaches_the_director_once(self) -> None:
-        row = self.fixture.worker("turn-error", family="codex")
-        pane = "w1:p7"
-        self.fixture.world.add(row, pane, family="codex")
-        backend = staff.backend(row)
-        assert isinstance(backend, staff.CodexBackend)
-        source = worker_admission.transcript_source(row, backend)
-        submitted_at = time.time() - 2
-        record = self.record(row, "turn-error")
-        record.update(status="finished", exit_code=0, pid=DEAD_PID, completion_pending=True,
-                      delivery=f"already delivered: {record['run_id']}", delivered_at=submitted_at + 1,
-                      worker_result_attempt={"session": str(row.current_session), "submitted_at": submitted_at,
-                                             "transcript_path": str(source),
-                                             "transcript_identity": file_lock.device_key(source)})
-        path = Path(record["log"]).with_suffix(".json")
-        write_text_atomic(path, json.dumps(record))
-        # The error comes before delivered_at; the first submit bounds the read.
-        error_at = datetime.fromtimestamp(submitted_at + 0.5, timezone.utc).isoformat()
-        with source.open("a", encoding="utf-8") as stream:
-            _ = stream.write(json.dumps({"timestamp": error_at, "type": "event_msg", "payload": {
-                "type": "task_complete", "last_agent_message": None,
-                "error": {"message": "This content was flagged for possible cybersecurity risk."}}}) + "\n")
-        with patch.object(send, "send", return_value=send.Result("sent", "notice accepted")) as notify:
-            for _ in range(2):
-                _ = waiter_fixture.finish(path, 0)
-        notify.assert_called_once()
-        notice = send.body_text(cast(send.Options, notify.call_args.args[0]))
-        self.assertIn(f"Detached run {record['run_id']}. The worker took the result, and its turn ended with an error.", notice)
-        self.assertIn("Error: This content was flagged for possible cybersecurity risk.", notice)
-        self.assertIs(worker_lifecycle.read_json_object(path).get("turn_failed_notice_accepted"), True)
-
-    def test_a_result_the_worker_did_not_take_gives_no_failed_turn_notice(self) -> None:
-        row = self.fixture.worker("turn-error-undelivered", family="codex")
-        pane = "w1:p8"
-        self.fixture.world.add(row, pane, family="codex")
-        backend = staff.backend(row)
-        assert isinstance(backend, staff.CodexBackend)
-        source = worker_admission.transcript_source(row, backend)
-        submitted_at = time.time() - 2
-        error_at = datetime.fromtimestamp(submitted_at + 0.5, timezone.utc).isoformat()
-        with source.open("a", encoding="utf-8") as stream:
-            _ = stream.write(json.dumps({"timestamp": error_at, "type": "event_msg", "payload": {
-                "type": "task_complete", "last_agent_message": None,
-                "error": {"message": "This content was flagged for possible cybersecurity risk."}}}) + "\n")
-        # The last case is the control: the same record with an "already delivered" text sends the notice.
-        cases = (("sent", f"sent: worker {row.name} at {pane}", 0),
-                 ("unconfirmed", "unconfirmed: herdr agent prompt: agent_prompt_stalled", 0),
-                 ("none", "", 0), ("delivered", "already delivered: ", 1))
-        for run_id, delivery, notices in cases:
-            with self.subTest(delivery=delivery):
-                record = self.record(row, f"undelivered-{run_id}")
-                record.update(status="finished", exit_code=0, pid=DEAD_PID, pane_dispatch_id=run_id,
-                              delivery=delivery + (record["run_id"] if delivery.startswith("already") else ""),
-                              worker_result_attempt={"session": str(row.current_session), "submitted_at": submitted_at,
-                                                     "transcript_path": str(source),
-                                                     "transcript_identity": file_lock.device_key(source)})
-                path = Path(record["log"]).with_suffix(".json")
-                write_text_atomic(path, json.dumps(record))
-                with patch.object(send, "send", return_value=send.Result("sent", "notice accepted")) as notify:
-                    detached_runs.report_failed_turns(self.run_dir, row, run_id)
-                self.assertEqual(notify.call_count, notices)
-                self.assertIs(worker_lifecycle.read_json_object(path).get("turn_failed_notice_accepted"), bool(notices) or None)
 
     def test_retired_worker_self_stop_reaches_the_director_and_can_be_pruned(self) -> None:
         for case in ("direct", "deferred", "unreadable", "offline"):

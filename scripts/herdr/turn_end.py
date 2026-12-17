@@ -1644,10 +1644,6 @@ def _handle_locked(event: WorkerEvent,
             event = replace(event, thread_id=str(row.current_session))
         run = worker_panes.worker_run(row, record=record)
         passed = worker_panes.worker_pass(row, run, record=record)
-        if event.kind == EventKind.TURN_END:
-            # A turn that took a result can end with an error after the result settled (List 2840).
-            _ = after_unlock.callback(detached_runs.report_failed_turns, run, row,
-                                      pass_recorder.string(passed.get("instance_id")))
         worker.CompletionArtifacts(parent, run).validate_status(passed)
 
         raw_instance = passed.get("instance_id")
@@ -2047,10 +2043,17 @@ def report_ended_turns() -> list[str]:
                 continue
             receipt = worker.dispatch_receipt(row, delivery.line, delivery.completion_id, run=run,
                                               require_transcript=True)
-            if (not isinstance(receipt, worker.DispatchSubmitted) or receipt.reply.strip()
-                    or not isinstance(receipt.turn, worker.TranscriptTurn)):
+            if isinstance(receipt, worker.DispatchWaitingForRuns) and isinstance(receipt.reply, worker.DispatchAwaitingReply):
+                receipt = receipt.reply
+            if isinstance(receipt, worker.DispatchAwaitingReply):
+                if not receipt.turn_error or not isinstance(receipt.turn, worker.TranscriptTurn):
+                    continue
+                reason = f"Detached run {', '.join(receipt.runs)}. {worker.TURN_ERROR_LINE}{receipt.turn_error}"
+            elif (isinstance(receipt, worker.DispatchSubmitted) and not receipt.reply.strip()
+                  and isinstance(receipt.turn, worker.TranscriptTurn)):
+                reason = " ".join(worker.turn_left(receipt))
+            else:
                 continue
-            reason = " ".join(worker.turn_left(receipt))
             text = (f"{row.name}: the last turn of pass {instance} ended with no DONE. {send.one_line(reason)}\n"
                     f"Run worker.py end {row.name} to save this in the reply file and end the pass.")
             options = send.parse(session_send.send_arguments(
