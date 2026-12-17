@@ -1107,6 +1107,10 @@ class RelayTransportFailure(Result):
     """The relay could not complete the transport."""
 
 
+class ExhaustedRelayDelivery(RelayTransportFailure):
+    """The recipient queue can accept the message after the last receipt check."""
+
+
 class RecipientNotReached(Result):
     """The send attempt transmitted no message bytes to the recipient."""
 
@@ -5005,9 +5009,12 @@ def _matched_recipient(
 ) -> SessionRecipient | RemoteDelivery | RecipientLookupFailed:
     from scripts.message import roster
 
-    if len(matches) > 1:
-        _ambiguous_name(to, matches)
     entry = matches[0]
+    if len(matches) > 1:
+        if (not isinstance(entry.reach, roster.Messageable)
+                or any(row.reach != entry.reach for row in matches)):
+            _ambiguous_name(to, matches)
+        entry = next((row for row in matches if isinstance(row.daemon, codex_daemon.CodexDaemon)), entry)
     if isinstance(entry.reach, roster.CannotReceiveMessages):
         _cannot_receive_message(entry)
     if roster_worker and to.startswith(WORKER_PREFIX):
@@ -8205,7 +8212,9 @@ def send_once(options: Options, key: str) -> Result:
     if isinstance(prior, BatchSubmissionUnconfirmed):
         return UncertainBatchDelivery("pending", prior.reason)
     if isinstance(prior, RelayTriesExhausted):
-        return Result("failed", prior.reason)
+        if pause_notice or batch_release or options.director_release:
+            return Result("failed", prior.reason)
+        return _send_once_attempt(options, key)
     if isinstance(prior, RepeatPending):
         return Result("pending", prior.reason)
     return _send_once_attempt(options, key)
@@ -10174,7 +10183,10 @@ def staff_key_before_wait(message: Message, options: Options, director: staff.St
                 if prior.wait is not HandoffWait.QUEUED:
                     return Result("skipped", ONCE_ACCEPTED)
             elif isinstance(prior, RelayTriesExhausted):
-                return Result("failed", prior.reason)
+                if kept is None:
+                    return ExhaustedRelayDelivery("failed", prior.reason)
+                # The queue already owns the message. Retry it under the same key.
+                release_postmaster_claim(state, address, pending_deliveries(state)[address])
             elif isinstance(prior, RepeatUnconfirmed):
                 return UnconfirmedPostmasterDelivery("failed", prior.reason)
             elif isinstance(prior, RepeatPending):
@@ -10182,7 +10194,7 @@ def staff_key_before_wait(message: Message, options: Options, director: staff.St
     if kept is None and isinstance(recipient, StaffClaudeRecipient):
         prior = _legacy_staff_reservation(key, recipient)
         if isinstance(prior, RelayTriesExhausted):
-            return Result("failed", prior.reason)
+            return ExhaustedRelayDelivery("failed", prior.reason)
         if isinstance(prior, RepeatAccepted):
             return prior.skipped(review_delivery=message.review_delivery)
         if isinstance(prior, RepeatPending):
@@ -11054,9 +11066,36 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                        and (options.urgent or text.startswith(review_hold.URGENT_PREFIX)))
     urgent_wait.before_delivery = urgent_producer
     deadline = urgent_wait.deadline
+    def keep_exhausted(result: Result) -> Result:
+        if not isinstance(result, ExhaustedRelayDelivery):
+            return result
+        if options.kept_entry is not None:
+            return QueuedHandoff("kept", "The message remains in the recipient queue.")
+        if not _can_keep_transport(options, message, pause_delivery):
+            return result
+        if isinstance(recipient, RelayProcessRecipient):
+            target = recipient.reply_to
+        else:
+            target = recipient
+        if isinstance(target, NoRelayReplyMailbox):
+            return result
+        reason = "The relay received no receipt. The recipient queue has the message."
+        message.acceptance.start()
+        if isinstance(director, staff.StaffRow) and key and key.startswith("worker-completion:"):
+            saved = keep_failed_worker_notice(director.id, sender, text, message.stamp, key)
+            _save_transport_proof(message.acceptance, "accepted")
+            return saved
+        enqueue(replace(message, review_queue_recipient=stable.value), reason, started,
+                order=new_queue_order(), membership=membership, mailbox=target,
+                kept_after_busy=isinstance(target, StaffClaudeRecipient))
+        _save_transport_proof(message.acceptance, "accepted")
+        if isinstance(target, StaffClaudeRecipient):
+            review_hold.request_kept_delivery(target.staff_id)
+        return QueuedHandoff("kept", reason)
+
     prior = urgent_wait.check_key(key_check) if urgent_producer else key_check()
     if prior is not None:
-        return report(prior)
+        return report(keep_exhausted(prior))
     if ordinary_delivery and options.kept_entry is None:
         release_legacy_before_send(route, recipient, membership)
     if keyed_pause and not isinstance(director, staff.StaffRow) and not isinstance(route, RemoteDelivery):
@@ -11072,7 +11111,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                 if isinstance(route, (RecipientLookupFailed, RecipientClosed, RecipientAbsent)):
                     raise
                 if (prior := key_check(after_wait=True)) is not None:
-                    return report(prior)
+                    return report(keep_exhausted(prior))
                 return keep_after_busy_lock(message, options, director, membership, started, str(error),
                                             keeps=not batch_delivery and pause_delivery is PauseDelivery.ORDINARY)
             if urgent_producer:
@@ -11309,7 +11348,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
         else:
             new_message_result = claim_result.skipped(review_delivery=options.review_delivery)
     elif isinstance(claim_result, RelayTriesExhausted):
-        new_message_result = Result("failed", claim_result.reason)
+        new_message_result = ExhaustedRelayDelivery("failed", claim_result.reason)
     elif isinstance(claim_result, RepeatUnconfirmed):
         new_message_result = UnconfirmedPostmasterDelivery("failed", claim_result.reason)
     elif isinstance(claim_result, RepeatCodexPanePending):
@@ -11451,7 +11490,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                 completed = complete_postmaster_fallback(postmaster_identity, stable, entry_id, started, relayed, receipt=receipt)
                 if isinstance(completed, RelayTriesExhausted):
                     claim_result = completed
-                    return Result("failed", completed.reason)
+                    return ExhaustedRelayDelivery("failed", completed.reason)
                 if not completed:
                     claim_result = RepeatPending("a later send took the key")
                 elif postmaster_identity.key is not None and isinstance(relayed, QueuedHandoff):
@@ -11495,7 +11534,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                 if not isinstance(reservation, ClaimGranted):
                     claim_result = reservation
                     if isinstance(reservation, RelayTriesExhausted):
-                        result = Result("failed", reservation.reason)
+                        result = ExhaustedRelayDelivery("failed", reservation.reason)
                     elif isinstance(reservation, RepeatUnconfirmed):
                         result = UnconfirmedPostmasterDelivery("failed", reservation.reason)
                     elif isinstance(reservation, RepeatAccepted):
@@ -11545,7 +11584,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
         return result
 
     urgent_wait.before_delivery = False
-    result = new_message_result if new_message_result is not None else deliver()
+    result = keep_exhausted(new_message_result if new_message_result is not None else deliver())
     _finish_urgent_delivery(urgent_producer, conversation_lock)
     if keyed_pause and key is not None and isinstance(director, staff.StaffRow) and result.outcome == "sent":
         record_once(key)

@@ -1963,22 +1963,29 @@ class SendTests(SendFixture):
             self.assertIn("FAILED: postmaster delivery is unconfirmed", ordinary.getvalue())
         self.assertEqual(len(self.relayed), 1)
 
-    def test_legacy_unconfirmed_relay_stops_at_the_configured_limit(self) -> None:
-        # Reproduce a claim from before the queue handoff.
-        _ = self.enterContext(mock.patch.object(send, "_can_keep_transport", return_value=False))
+    def test_exhausted_direct_relay_keeps_the_message_for_the_recipient(self) -> None:
         self.session("recipient", "Recipient")
         self.outcome = send.UncertainRelayDelivery("failed", "The proxy forwarded the message.")
         _ = write_config_fixture(self.root / "config/review_links.conf", "delivery_tries=2\n")
         _ = write_config_fixture(self.root / "config/detached_runs.conf", "result_push_retries=2\n")
+        address = "session:recipient"
         for key, options, limit in (("review:limit", ["--review-delivery"], 2), ("notice", [], 3)):
-            args = ["--here", "--to", "session:recipient", "--from", "Sender", "--text", key,
+            args = ["--here", "--to", address, "--from", "Sender", "--text", key,
                     "--key", key, "--recipient-key", "stable-recipient", "--repeat-minutes", "60", *options]
             with mock.patch.object(send, "_owner_released", return_value=True):
-                for attempt in range(1, limit + 3):
-                    with redirect_stdout(io.StringIO()) as output:
-                        code = send.main(args)
-                    self.assertEqual(code, 5 if options and attempt < limit else 3)
-                    self.assertEqual(send.RELAY_FAILED in output.getvalue(), attempt >= limit, output.getvalue())
+                # Reproduce a claim from before the queue handoff.
+                with mock.patch.object(send, "_can_keep_transport", return_value=False):
+                    for _ in range(limit - 1):
+                        with redirect_stdout(io.StringIO()):
+                            self.assertEqual(send.main(args), 5 if options else 3)
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(send.main(args), 0)
+                self.assertTrue(output.getvalue().startswith("KEPT: "), output.getvalue())
+                self.assertNotIn("Delivery failed", output.getvalue())
+            entry, = send.read_queue(send.queue_for(address))
+            self.assertEqual((entry["key"], entry["text"]), (key, key))
+            self.assertIn(key, send.pending(address))
+            self.assertEqual(send.pending(address), "")
         self.assertEqual(len(self.relayed), 2)
 
     def test_review_key_keeps_an_abandoned_postmaster_send_on_repeat(self) -> None:
@@ -3709,9 +3716,28 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         self.assertEqual([item.key for item in self.relayed], [key])
         self.assertEqual(self.kept_entries(member), [])
 
+    def test_next_delivery_retries_an_exhausted_direct_relay(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        key = "style-sync:cargo-liner-style"
+        args = local_options(["--to", member.name, "--from", "style_sync", "--text", "Update the style.",
+                              "--key", key, "--repeat-minutes", "30"])
+        _ = write_config_fixture(self.root / "config/detached_runs.conf", "result_push_retries=1\n")
+        self.outcome = send.UncertainRelayDelivery("failed", "The socket timed out.")
+        with mock.patch.object(send, "_can_keep_transport", return_value=False):
+            self.assertEqual(send.send(args).outcome, "failed")
+        with mock.patch.object(review_hold, "request_kept_delivery"):
+            self.assertEqual(send.send(args).outcome, "kept")
+        entry, = self.kept_entries(member)
+        self.assertEqual(entry["key"], key)
+        self.outcome = send.Result("sent", "accepted")
+        with mock.patch.object(review_hold, "start_kept_delivery"):
+            self.assertEqual(send.deliver_kept(member.id), 0)
+        self.assertEqual([(item.key, item.text) for item in self.relayed], [(key, "Update the style.")] * 2)
+        self.assertEqual(self.kept_entries(member), [])
+
     def test_legacy_kept_worker_notice_uses_a_separate_receipt_after_relay_failure(self) -> None:
         # Reproduce a claim from before the queue handoff.
-        _ = self.enterContext(mock.patch.object(send, "_can_keep_transport", return_value=False))
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")
         key = "worker-completion:exhausted:done"
@@ -3723,14 +3749,14 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         self.outcome = send.UncertainRelayDelivery("failed", "The socket timed out.")
         with (mock.patch.object(send, "_owner_released", return_value=True),
               mock.patch.object(send, "relay_transcript_received", return_value=False)):
-            self.assertEqual(send.send(args).outcome, "failed")
-            self.assertEqual(send.send(args).detail, send.RELAY_FAILED)
+            with mock.patch.object(send, "_can_keep_transport", return_value=False):
+                self.assertEqual(send.send(args).outcome, "failed")
+            with mock.patch.object(review_hold, "start_kept_delivery"):
+                self.assertEqual(send.send(args).outcome, "kept")
         self.assertEqual(len(self.relayed), 1)
         self.relayed.clear()
         self.outcome = send.Result("sent", "accepted")
         with mock.patch.object(review_hold, "start_kept_delivery"):
-            result = send.keep_failed_worker_notice(member.id, "fixture", body, send.UnavailableSender(), key)
-            self.assertEqual(result.outcome, "kept")
             self.crash_at_the_removal(member)
             self.assertEqual(send.deliver_kept(member.id), 0)
         delivered, = self.relayed
@@ -4525,7 +4551,7 @@ class AccountDaemonRoutingTests(unittest.TestCase):
             "UNIT_HISTORY_DIR": str(self.root / "history"),
         }, clear=True)))
 
-    def serve_loaded_thread(self, connection: socket.socket, *, name: str = "Account window") -> None:
+    def serve_loaded_thread(self, connection: socket.socket, *, name: str, thread: str) -> None:
         initialize = receive_frame(connection)
         self.assertEqual(initialize["method"], "initialize")
         reply(connection, initialize, {})
@@ -4538,10 +4564,10 @@ class AccountDaemonRoutingTests(unittest.TestCase):
             method = request["method"]
             params = cast(dict[str, object], request["params"])
             if method == "thread/loaded/list":
-                reply(connection, request, {"data": ["account-thread"]})
+                reply(connection, request, {"data": [thread]})
             elif method == "thread/read":
                 reply(connection, request, {"thread": {
-                    "id": "account-thread", "name": name, "cwd": str(self.root),
+                    "id": thread, "name": name, "cwd": str(self.root),
                     "status": {"type": "idle"},
                 }})
             elif method == "thread/queue/add":
@@ -4550,10 +4576,10 @@ class AccountDaemonRoutingTests(unittest.TestCase):
             else:
                 self.fail(f"unexpected daemon method: {method}")
 
-    def daemon(self, home: Path, *, name: str = "Account window") -> FakeDaemon:
+    def daemon(self, home: Path, *, name: str = "Account window", thread: str = "account-thread") -> FakeDaemon:
         self.members = [replace(row, name=name) for row in self.members]
         return FakeDaemon(home / "app-server-control/app-server-control.sock",
-                          partial(self.serve_loaded_thread, name=name), repeat=True)
+                          partial(self.serve_loaded_thread, name=name, thread=thread), repeat=True)
 
     def command(self, script: str, *arguments: str) -> subprocess.CompletedProcess[str]:
         runner = self.root / "run_with_staff.py"
@@ -4589,14 +4615,14 @@ class AccountDaemonRoutingTests(unittest.TestCase):
         self.assert_queues_unchanged()
 
     def test_names_that_differ_only_in_case_are_ambiguous_even_with_an_exact_match(self) -> None:
-        with self.daemon(self.homes[0], name="Morty"), self.daemon(self.homes[1], name="morty"):
+        with self.daemon(self.homes[0], name="Morty"), self.daemon(self.homes[1], name="morty", thread="another-thread"):
             for target in ("MORTY", "Morty", "morty"):
                 with self.subTest(target=target):
                     delivered = self.command("send.py", "--here", "--to", target, "--from", "sdlc", "--text", "hello")
                     self.assertEqual(delivered.returncode, 2, delivered.stdout + delivered.stderr)
                     self.assertIn(f"{target} matches 2 sessions:", delivered.stderr)
-                    for label, home in zip(("codex1", "codex2"), self.homes):
-                        self.assertIn(f"codex:account-thread (freestanding, {label}, {home})", delivered.stderr)
+                    for label, home, thread in zip(("codex1", "codex2"), self.homes, ("account-thread", "another-thread")):
+                        self.assertIn(f"codex:{thread} (freestanding, {label}, {home})", delivered.stderr)
         self.assertEqual(self.queued, [])
         self.assertFalse((self.root / "state/message/queue").exists())
         self.assert_queues_unchanged()
@@ -4625,15 +4651,21 @@ class AccountDaemonRoutingTests(unittest.TestCase):
         self.assertEqual(self.queued, [])
         self.assert_queues_unchanged()
 
-    def test_a_thread_loaded_in_two_accounts_is_refused_with_both_account_names(self) -> None:
+    def test_a_thread_loaded_in_two_accounts_receives_one_message(self) -> None:
         with self.daemon(self.homes[0]), self.daemon(self.homes[1]):
             delivered = self.command("send.py", "--here", "--to", "codex:account-thread", "--from", "sdlc", "--text", "reply")
-        self.assertEqual(delivered.returncode, 2)
-        self.assertIn("codex:account-thread matches 2 sessions:", delivered.stderr)
-        for label in ("codex1", "codex2"):
-            self.assertIn(label, delivered.stderr)
-        self.assertEqual(self.queued, [])
+        self.assertEqual(delivered.returncode, 0, delivered.stdout + delivered.stderr)
+        self.assert_daemon_payload("reply")
         self.assert_queues_unchanged()
+
+    def test_a_duplicate_thread_prefers_its_owning_daemon(self) -> None:
+        with self.daemon(self.homes[1]):
+            listed = self.command("roster.py", "--here", "--snapshot")
+        entry, = roster.RosterSnapshot.decode(listed.stdout).result.entries
+        duplicate = replace(entry, daemon=roster.NotDaemonSession())
+        target = send.resolve_recipient("codex:account-thread", send.LocalOnly(), roster.Roster([duplicate, entry], []))
+        assert isinstance(target, send.CodexSessionRecipient)
+        self.assertEqual(target.daemon, entry.daemon)
 
     def test_a_process_reply_without_a_process_home_reaches_the_loaded_account_socket(self) -> None:
         with self.daemon(self.homes[1]):
