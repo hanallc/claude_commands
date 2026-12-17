@@ -3607,6 +3607,8 @@ A Question report filed by `move-review-waits` keeps its ordinary List workflow.
 - When the keeper returns, recovery reserves one List number and moves the conversation with its replies.
 - A retry keeps public messages and adds missing private messages before it updates the Q number link.
 - Recovery reports each invalid registration or conflicting message and continues with the next question.
+- A registration without an `asked_by` field stops recovery of the remaining questions.
+- If the private question was withdrawn before publication ends, recovery keeps the open public copy.
 - If a refusal cannot get a Q number, filing fails and the refusal stays pending.
 - Legacy Question notes use the resolver in `file_saved_question` and `file_list_submission_question` until List 2973 phase 5.
 - `move-review-waits` calls the resolver under the question and exchange locks before it files a Question report.
