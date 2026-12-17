@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from types import MappingProxyType
@@ -320,6 +320,44 @@ def start(rows: tuple[str, ...], contains: Mapping[str, frozenset[str]], main_co
 
 def next_action(plan: Plan) -> Run | Publish | None:
     return plan.action
+
+
+def level_runs(plan: Plan) -> tuple[Run, ...]:
+    """Give the next run and each run of the same bisect level that can run at the same time.
+
+    After the first red run, pinned main and both halves run at once. Each next level runs both halves of the red
+    part at once (List 3025). A green half on the current tip publishes first.
+    """
+    action = next_action(plan)
+    if not isinstance(action, Run) or plan.stage not in (_Stage.MAIN, _Stage.BISECT):
+        return (action,) if isinstance(action, Run) else ()
+    history = _History(plan)
+    pending = _pending(plan)
+    runs = [action]
+    for part in plan.parts[:2]:
+        rows = tuple(row for row in part if row in pending)
+        if not rows:
+            continue
+        run = _run(plan, Purpose.BISECT, rows)
+        if run not in runs and _gate(plan, history, run, confirm=len(rows) == 1) == run:
+            runs.append(run)
+    return tuple(runs)
+
+
+def observe_level(plan: Plan, observed: Sequence[tuple[Run | GateToRun, GateResult | MergeConflict]]) -> Plan:
+    """Record the results of the runs of one level, in level order, then plan the next action."""
+    level = level_runs(plan)
+    runs = [action.run if isinstance(action, GateToRun) else action for action, _ in observed]
+    if not runs or runs != [run for run in level if run in runs] or len(set(runs)) != len(runs):
+        raise ValueError("The results must match runs of the current level.")
+    for action, result in observed:
+        run = action.run if isinstance(action, GateToRun) else action
+        gate = result if isinstance(result, GateResult) else None
+        if isinstance(action, GateToRun) and (
+                gate is None or (gate.commit, gate.tree, gate.selected) != (action.commit, action.tree, action.selected)):
+            raise ValueError("The result must match the authorized gate.")
+        plan = _record(plan, run, result)
+    return _finish_run(plan)
 
 
 def next_run_id(plan: Plan) -> str:
@@ -688,6 +726,14 @@ def _advance(plan: Plan) -> Plan:
                         plan = replace(plan, stage=_Stage.RECHECK)
                         continue
                     plan = _rejoin(plan)
+                red_row = _red_row(plan, history, pending)
+                if isinstance(red_row, Plan):
+                    if red_row.action is not None or red_row.hold is not None:
+                        return red_row
+                    plan = red_row
+                    continue
+                if (early := _green_part(plan, history, pending)) is not None:
+                    return early
                 part, *rest = plan.parts
                 rows = tuple(row for row in part if row in pending)
                 if not rows:
@@ -718,6 +764,64 @@ def _advance(plan: Plan) -> Plan:
                 plan = _rejoin(plan)
             case _Stage.RECHECK:
                 return _recheck(plan, history)
+
+
+def _red_row(plan: Plan, history: _History, pending: frozenset[str]) -> Plan | None:
+    """Decide a later part of one row that was red on the current tip, before a publication moves the tip.
+
+    Only a level run gives a later part a gate on the current tip. The row runs its second time on the same tree.
+    """
+    for part in plan.parts[1:]:
+        rows = tuple(row for row in part if row in pending)
+        run = _run(plan, Purpose.BISECT, rows)
+        if len(rows) != 1 or run.rows != rows:
+            continue
+        observation = history.complete.get((run.base_commit, run.rows, plan.scope))
+        if observation is None or observation.gate.green or not history.executed(observation):
+            continue
+        gate = _gate(plan, history, run, confirm=True)
+        if isinstance(gate, Run):
+            return replace(plan, action=gate)
+        decision = _row_decision(plan, history, rows[0], run, gate)
+        if decision is None:
+            return replace(plan, hold=Hold.UNSETTLED)
+        return replace(_record_decision(plan, decision), parts=tuple(other for other in plan.parts if other != part))
+    return None
+
+
+def _green_part(plan: Plan, history: _History, pending: frozenset[str]) -> Plan | None:
+    """Offer the first part with an executed green gate on the current tip.
+
+    Only a level run gives a part other than the next one a gate on the current tip. The publication moves the tip,
+    so each other part that was red on this tip splits at once, and its halves run on the new tip without a second
+    run of the whole part. A later publication also ends the implied red of the first part's second half.
+    A red row alone is decided first.
+    """
+    for index, part in enumerate(plan.parts):
+        rows = tuple(row for row in part if row in pending)
+        if not rows:
+            continue
+        run = _run(plan, Purpose.BISECT, rows)
+        observation = history.complete.get((run.base_commit, run.rows, plan.scope))
+        if observation is None or not observation.gate.green or not history.executed(observation):
+            continue
+        head = tuple(row for row in plan.parts[0] if row in pending)
+        if index and len(head) == 1 and _run(plan, Purpose.BISECT, head).rows == head and history.complete.get(
+                (plan.base_commit, head, plan.scope)) is not None:
+            # A red row alone is decided on this tip first, so its two runs see the same tree.
+            return None
+        parts: list[tuple[str, ...]] = []
+        for other in plan.parts:
+            other_rows = tuple(row for row in other if row in pending)
+            other_run = _run(plan, Purpose.BISECT, other_rows)
+            other_gate = history.complete.get((plan.base_commit, other_rows, plan.scope))
+            if (other is not part and len(other_rows) > 1 and other_run.rows == other_rows and other_gate is not None
+                    and not other_gate.gate.green and history.executed(other_gate)):
+                parts.extend(_split(other_rows))
+            else:
+                parts.append(other)
+        return _offer(replace(plan, parts=tuple(parts), implied=() if index else plan.implied), run, observation)
+    return None
 
 
 def _events(plan: Plan, history: _History) -> tuple[EventResult, ...]:
