@@ -2688,12 +2688,12 @@ class ProfileWorkerGroupTests(unittest.TestCase):
         _ = write_registry(registry, {"roles": {
             "worker.implement": "codex:sol:high", "worker.test": "codex:sol:high",
             "worker.fix": "codex:sol:high", "worker.review": "codex:sol:high",
-        }}, replace_sections=("assignments",), update=True)
+        }}, update=True)
         initial = registry.read_text()
         _ = write_config_fixture(fixture.root / "conf/set_model.conf")
         scopes: tuple[tuple[str, staff.WorkerRole, str], ...] = (
-            ("workers", "impl", "implement"), ("impl", "impl", "implement"), ("test", "test", "test"),
-            ("fix", "fix", "fix"), ("review", "review", "review"),
+            ("workers", "impl", "worker"), ("impl", "impl", "worker.implement"), ("test", "test", "worker.test"),
+            ("fix", "fix", "worker.fix"), ("review", "review", "worker.review"),
         )
         for scope, role, key in scopes:
             with self.subTest(scope=scope):
@@ -2720,8 +2720,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
                 passed_rows = cast(list[staff.StaffRow], update.call_args.args[0])
                 self.assertEqual([row.id for row in passed_rows], [worker.id])
                 saved = models_registry.parse_registry(registry.read_text())
-                saved_key = "worker" if scope == "workers" else f"worker.{key}"
-                self.assertEqual(saved["roles"][saved_key], "codex:sol:medium")
+                self.assertEqual(saved["roles"][key], "codex:sol:medium")
 
     def test_live_set_model_keeps_the_account_usage_errors(self) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
@@ -2760,7 +2759,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
             "producer": "claude:fable:high", "showrunner": "claude:opus:high", "unit": "claude:opus:xhigh",
             "worker": "codex:sol:high", "worker.implement": f"{family}:{model}:high",
             "designer": "codex:astra:xhigh", "design_reviewer": "codex:astra:xhigh",
-        }}, replace_sections=("assignments",), update=True)
+        }}, update=True)
 
     def test_a_paused_worker_saves_the_profile_for_its_next_authorized_start(self) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
@@ -3624,8 +3623,9 @@ class NativeGroupAdmissionTests(unittest.TestCase):
         config = Path(os.environ["CONF_DIR"])
         _ = cast(object, scope.enter_context(patch.dict(os.environ, {"MODELS_CONFIG_PUBLISH": "0"})))
         _ = write_registry(config / "models.conf")
+        _ = scope.enter_context(patch.object(staff, "pending_profile_owner", return_value=()))
         settings = models_registry.LaunchSettings(family, "gpt-test" if family == "codex" else "opus", "high", "")
-        _ = scope.enter_context(patch.object(models_registry, "launch_settings", return_value=settings))
+        _ = scope.enter_context(patch.object(models_registry, "_resolve_settings", return_value=settings))
         _ = scope.enter_context(patch.object(models_registry, "producer_launch_settings", return_value=settings))
         _ = scope.enter_context(patch.object(pane_launch, "native_kind", return_value=family))
         if family == "codex":
@@ -3771,7 +3771,7 @@ class NativeGroupAdmissionTests(unittest.TestCase):
         set_test_account("claude4")
         settings = models_registry.LaunchSettings("claude", "opus", "high", "")
         with (self.native_attempts(fixture.home, owner, source="claude6") as attempts,
-              patch.object(models_registry, "worker_launch_settings", return_value=settings)):
+              patch.object(models_registry, "_resolve_settings", return_value=settings)):
             result = accounts.move(identity, "claude4")
         self.assertIsInstance(result, accounts.MoveStarted, result)
         self.assertEqual(attempts, ["claude4"])

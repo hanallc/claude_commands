@@ -569,10 +569,12 @@ class HeldRolePaneTests(HeldRolePaneCase):
     def assert_held_role_family(self, family: Literal["claude", "codex"],
                                 models: tuple[str, str], efforts: tuple[str, str],
                                 permission_flag: str, permissions: tuple[str, str]) -> None:
-        _ = write_registry((Path(os.environ["CONF_DIR"]) / "models.conf"), {
-            "assignments": {"design_roles": family},
-            "design_roles." + family: dict(zip(("designer", "reviewer"),
-                (model + ":" + effort for model, effort in zip(models, efforts, strict=True)), strict=True)),
+        alternate = ", codex:gpt-test:high" if family == "claude" else ""
+        _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {
+            "roles": {
+                role: f"{family}:{model}:{effort}{alternate}"
+                for role, model, effort in zip(("designer", "design_reviewer"), models, efforts, strict=True)
+            },
         })
         designer = self.panes.open("designer")
         reviewer = self.panes.open("reviewer")
@@ -754,7 +756,10 @@ class DurableRolesTests(HeldRolePaneCase):
         _ = staff.update_current_session(unit.current_session, staff.native_id(self.holder_session))
         _ = staff.set_worktree(unit.id, staff.PresentWorktree("natedev", self.repository), expected=unit.worktree)
         config = Path(os.environ["CONF_DIR"]) / "models.conf"
-        _ = write_registry(config, {'assignments': {'design_roles': 'codex'}, 'design_roles.codex': {'designer': 'gpt-fixture:xhigh', 'reviewer': 'gpt-review-fixture:high'}, 'codex.agents': {'gpt-fixture': 'xhigh', 'gpt-review-fixture': 'high'}})
+        _ = write_registry(config, {
+            'codex.agents': {'gpt-fixture': 'xhigh', 'gpt-review-fixture': 'high'},
+            'roles': {'designer': 'codex:gpt-fixture:xhigh', 'design_reviewer': 'codex:gpt-review-fixture:high'},
+        })
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "HOME": str(self.root / "home"), "DESIGN_ROLES_STATE": str(self.root / "roles"),
             "DESIGN_OWNERSHIP_STATE": str(self.root / "ownership"), "DESIGN_ROLES_HOST": "natedev",
@@ -1874,7 +1879,7 @@ class DurableRolesTests(HeldRolePaneCase):
         self.assertEqual(list((self.root / "roles").glob("*/design.json")), [])
 
     def test_invalid_model_registry_refuses_before_thread_creation(self) -> None:
-        write_text_atomic((Path(os.environ["CONF_DIR"]) / "models.conf"), "[design_roles.codex\ndesigner=gpt-fixture:xhigh\n")
+        write_text_atomic((Path(os.environ["CONF_DIR"]) / "models.conf"), "[roles\ndesigner=codex:gpt-fixture:xhigh\n")
         with self.assertRaises(design_roles.RoleRefused):
             _ = self.open_designer()
         self.assertEqual(self.launches, [])
@@ -1885,8 +1890,10 @@ class DurableRolesTests(HeldRolePaneCase):
             document = f"configuration-{index}.md"
             write_text_atomic(self.repository / document, "# Private design\n")
             with self.subTest(model=model):
-                _ = write_registry(config, {"design_roles.codex": {"designer": model},
-                                            "codex.agents": {"gpt-fixture": "xhigh"}})
+                _ = write_registry(config, {
+                    'codex.agents': {'gpt-fixture': 'xhigh'},
+                    'roles': {"designer": f"codex:{model}" if model is not None else None},
+                })
                 with self.assertRaisesRegex(design_roles.RoleRefused, "invalid role configuration"):
                     _ = self.open_designer(document=document)
         self.assertEqual(self.launches, [])
