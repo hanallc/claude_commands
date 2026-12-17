@@ -1907,7 +1907,8 @@ def lock(fd, operation):
     return flock(fd, operation)
 with (patch.object(fcntl, 'flock', lock),
       patch.object(detached_runs, 'deliver', return_value='fixture'),
-      patch.object(detached_runs.subprocess, 'Popen', return_value=SimpleNamespace(pid=4321))):
+      patch.object(detached_runs, '_launch_start_cleanup'),
+      patch.object(detached_runs, '_launch_supervisor', return_value=SimpleNamespace(pid=4321))):
     args = [sys.argv[1], '--session-dir', sys.argv[2]]
     if sys.argv[1] == 'start':
         args += ['--to', sys.argv[3], '--', 'new-check']
