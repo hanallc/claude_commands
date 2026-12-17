@@ -206,6 +206,62 @@ class SyncTests(unittest.TestCase):
                         self.assertNotIn(str(self.root / store.CI_DIR), pushes[0])
                 self.assertNotIn("--include=/ci/***", self.commands[-1])
 
+    def test_push_appends_only_monthly_logs_and_replaces_other_files(self) -> None:
+        logs = {"natedev/2026-12.jsonl", "natedev/samples-2026-11.jsonl", "ci/2026-12.jsonl"}
+        replaced = {"ci/polled.json", "natedev/latest-module-reads.json", "natedev/hold-builds-a.jsonl",
+                    "natedev/logs/2026-12.jsonl", "ci/samples-2026-12.jsonl", "natedev/2026-13.jsonl"}
+        excluded = {"ci/pending-steps/2026-12.jsonl", "natedev/old.jsonl.bak", "natedev/index.sqlite"}
+        destination = self.root / "peer"
+        for name in logs | replaced | excluded:
+            source, target = self.root / name, destination / name
+            source.parent.mkdir(parents=True, exist_ok=True)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _ = source.write_text("first\nsecond\n" if name in logs else "new\n")
+            _ = target.write_text("first\n" if name in logs else "old value\n")
+        self.responses = [subprocess.CompletedProcess(["ssh"], 0, "rc=0\n", ""),
+                          *[subprocess.CompletedProcess(["rsync"], 0, "", "") for _ in range(3)]]
+        with mock.patch.object(store, "host_name", return_value="natedev"):
+            self.assertEqual(sync.sync(), 0)
+        _, append, replace, pull = self.commands
+        self.assertIn("--append-verify", append)
+        self.assertNotIn("--append-verify", replace)
+        self.assertNotIn("--append-verify", pull)
+        for command in (append, replace):
+            self.assertIn("--stats", command)
+            self.assertEqual(command[-1], "test-mac:.local/state/buildlog/")
+            process = subprocess.Popen([*command[:-1], f"{destination}/"], stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, text=True)
+            output, errors = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+            self.assertEqual(process.returncode, 0, output + errors)
+            for name in logs:
+                target = destination / name
+                if command is append:
+                    self.assertEqual(target.read_text(), "first\nsecond\n")
+                    _ = target.write_text("keep\n")
+                else:
+                    self.assertEqual(target.read_text(), "keep\n")
+            for name in replaced | excluded:
+                expected = "new\n" if command is replace and name in replaced else "old value\n"
+                self.assertEqual((destination / name).read_text(), expected, name)
+
+    def test_failed_push_prints_stats_and_last_error_and_stops(self) -> None:
+        folder = self.root / "natedev"
+        folder.mkdir(parents=True)
+        _ = (folder / "2026-12.jsonl").write_text("row\n")
+        stats = "Number of files: 2\nLiteral data: 4 bytes\nTotal bytes sent: 42\nTotal bytes received: 12\n"
+        self.responses = [subprocess.CompletedProcess(["ssh"], 0, "rc=0\n", ""),
+                          subprocess.CompletedProcess(["rsync"], 255, stats, "earlier error\nlink closed\n")]
+        output = StringIO()
+        with mock.patch.object(store, "host_name", return_value="natedev"), redirect_stdout(output):
+            self.assertEqual(sync.sync(), 1)
+            self.assertTrue(sync.failed("pull", None))
+        self.assertIn(stats, output.getvalue())
+        self.assertIn("failed: link closed", output.getvalue())
+        self.assertNotIn("earlier error", output.getvalue())
+        self.assertIn("pull failed: timed out", output.getvalue())
+        self.assertIs(self.status()["ok"], False)
+        self.assertEqual(len(self.commands), 2)
+
     def test_ssh_255_is_peer_unavailable(self) -> None:
         self.responses = [subprocess.CompletedProcess(["ssh"], 255, stdout="", stderr="unreachable")]
 

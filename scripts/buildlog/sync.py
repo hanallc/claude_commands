@@ -1,7 +1,8 @@
 """Exchange host-owned build records with each configured SSH peer.
 
 Natedev initiates every exchange. Each peer keeps its own success record.
-Rsync replaces complete files and excludes local admission and pending state.
+Rsync appends monthly logs on push and replaces other files.
+Both directions exclude local admission and pending state.
 """
 
 from __future__ import annotations
@@ -284,6 +285,8 @@ def failed(step: str, result: subprocess.CompletedProcess[str] | None) -> bool:
         return False
     detail = "timed out" if result is None else (result.stderr.strip().splitlines() or ["no output"])[-1]
     print(f"buildlog sync: {step} failed: {detail}")
+    if result is not None and result.stdout.strip():
+        print(result.stdout.rstrip())
     return True
 
 
@@ -353,6 +356,22 @@ def ssh_options(host: str) -> list[str]:
     return ["-o", "BatchMode=yes", "-o", f"ConnectTimeout={timeout:g}"]
 
 
+def append_logs(folders: list[Path]) -> list[str]:
+    """Select only the monthly logs that the local writers append."""
+    logs: list[str] = []
+    for folder in folders:
+        if folder.name not in ("natedev", store.CI_DIR):
+            continue
+        for path in folder.glob("*.jsonl"):
+            if not re.fullmatch(r"(?:samples-)?[0-9]{4}-(?:0[1-9]|1[0-2])\.jsonl", path.name):
+                continue
+            if folder.name == store.CI_DIR and path.name.startswith("samples-"):
+                continue
+            if path.is_file() and not path.is_symlink():
+                logs.append(f"/{folder.name}/{path.name}")
+    return sorted(logs)
+
+
 def sync_peer(peer: SyncPeer, root: Path, host: str, options: list[str],
               reach_timeout: float, rsync_timeout: float) -> int:
     remote_refresh = ("mkdir -p " + REMOTE_ROOT + '; echo "rc=$?"; '
@@ -373,13 +392,21 @@ def sync_peer(peer: SyncPeer, root: Path, host: str, options: list[str],
     exclusions = ["--exclude=admission/", "--exclude=pending-steps/", "--exclude=pending-launches/",
                   "--exclude=*.lock", "--exclude=*.tmp", "--exclude=*.sqlite*", "--exclude=*.bak*"]
     push_folders = (host, store.CI_DIR) if host == "natedev" else (host,)
-    sources = [str(root / name) for name in push_folders if (root / name).is_dir()]
-    if sources and failed(
-        f"push to {peer.host}",
-        run(["rsync", "-rt", "--compress", "-e", shell, *exclusions, *sources, f"{peer.host}:{REMOTE_ROOT}"], rsync_timeout),
-    ):
-        write_status(peer.host, False, peer.target)
-        return 1
+    folders = [root / name for name in push_folders if (root / name).is_dir()]
+    if folders:
+        logs = append_logs(folders)
+        push = ["rsync", "-rt", "--compress", "-e", shell, *exclusions]
+        paths = [*map(str, folders), f"{peer.host}:{REMOTE_ROOT}"]
+        if logs:
+            append = [*push, "--append-verify", "--include=/*/",
+                      *(f"--include={log}" for log in logs), "--exclude=*", *paths]
+            if failed(f"log push to {peer.host}", run(append, rsync_timeout)):
+                write_status(peer.host, False, peer.target)
+                return 1
+        replace = [*push, *(f"--exclude={log}" for log in logs), *paths]
+        if failed(f"push to {peer.host}", run(replace, rsync_timeout)):
+            write_status(peer.host, False, peer.target)
+            return 1
     # Host-owned append files keep their paths across peers. Never replace local files.
     owned_hosts = record.synchronized_hosts() if peer.legacy_override else record.target_hosts(peer.target)
     pull = [
