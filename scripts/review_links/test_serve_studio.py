@@ -2144,7 +2144,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         _, case, cache = self.review_save_fault_fixture()
         form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep the words.')
         stale = re.sub(r'revision=[^&]+', 'revision=old', form)
-        _ = write_config_fixture(conf.path("accounts"), "fault_bug.repeat_minutes=2\n")
+        _ = write_config_fixture(conf.path("review_links"), "save_fault.repeat_minutes=2\n")
         with patch.object(review_save_bug, "datetime", wraps=datetime) as clock:
             for minute in (0, 1, 2):
                 clock.now = Mock(return_value=datetime(2026, 6, 3, 12, tzinfo=timezone.utc) + timedelta(minutes=minute))
