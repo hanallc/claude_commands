@@ -29,9 +29,9 @@ from scripts.copies import remote_copy_records
 from scripts.buildlog.store import host_name
 from scripts.copies import copies
 from scripts.lib.build_copies_test_support import private_copy_config
-from scripts.copies.copies_test_support import activate_fixture_receive, copies_environment, fake_remote_removal, mirror_arguments, publish_mirror
+from scripts.copies.copies_test_support import copies_environment, fake_remote_removal, mirror_arguments, publish_mirror
 from scripts.copies.remote_test_support import local_remote_transport, own_cgroup_process_scan, warm_claim_servers
-from scripts.lib import build_folder_lock, build_folders, conf, file_lock, process_start
+from scripts.lib import build_folder_lock, build_folders, conf, file_lock, folder_publication, process_start
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.mac_test import floor_claims
 from scripts.lint import tmp_sweep
@@ -70,7 +70,6 @@ class RemoteCopiesTests(unittest.TestCase):
         self.source = ImmutableGitSeed.create(self.root, "main", "Copy Tests", "copy@example.invalid",
                                              {"Cargo.toml": "[workspace]\n", "source.txt": "committed\n", "stable.txt": "stable\n"}).checkout
         self.mirror = self.root / "mirrors/repository"
-        _ = activate_fixture_receive(self.root)
 
     def remote(self, owner: str = "alpha", path: str = "mirror/repository") -> remote_copy_records.RemoteMirror:
         return remote_copy_records.RemoteMirror(owner, copies.SelectedRepository(self.source.name), "host", path, "holder-session")
@@ -271,18 +270,14 @@ class RemoteCopiesTests(unittest.TestCase):
             _ = copies.mirror_run(args)
         self.assertFalse(tree.parent.exists())
 
-    def test_receive_refuses_unfenced_mover_version(self) -> None:
+    def test_mac_mirror_receive_without_activation_record(self) -> None:
         _ = write_config_fixture(conf.path("mac_test"), "mirror_root=~/mirrors\n")
-        record = activate_fixture_receive(self.root)
-        active = record.read_bytes()
-        record.unlink()
+        record = folder_publication.publication_state((self.root,)) / "mirror-receive"
+        self.assertFalse(record.exists())
         args = mirror_arguments(self.remote(path=str(self.mirror)), "mirror-receive")
-        for evidence in (b"", b"active legacy-mac drained old\n", b"inactive " + active):
-            if evidence:
-                _ = record.write_bytes(evidence)
-            with self.subTest(evidence=evidence), self.assertRaisesRegex(copies.CopyError, "unverified mover"):
-                _ = copies.mirror_run(args)
-            self.assertFalse(self.mirror.parent.exists())
+        self.assertEqual(copies.mirror_run(args), 0)
+        self.assertTrue(self.mirror.is_dir())
+        self.assertFalse(record.exists())
 
     def test_missing_fixed_parent_requires_a_receipt(self) -> None:
         root = build_folders.build_root()
@@ -968,7 +963,6 @@ class RemoteCopiesTests(unittest.TestCase):
             with self.subTest(action=action), local_remote_transport(root), \
                     mock.patch.dict(os.environ, private_copy_config(root).environment), \
                     warm_claim_servers(), ExitStack() as contexts:
-                _ = activate_fixture_receive(root)
                 mirror = self.remote(path=str(root / "scratch/mirror"))
                 self.assertEqual(publish_mirror(mirror), 0)
                 payload = Path(mirror.path) / "saved-work"

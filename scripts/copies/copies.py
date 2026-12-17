@@ -5453,29 +5453,9 @@ class ReceiveDestination:
             raise CopyError(f"{self.requested}: the receiver has no publication name for the move lease")
         return names
 
-    def verify_activation(self) -> None:
-        from scripts.lib import folder_publication
-
-        names = self.receive_names()
-        state = folder_publication.publication_state(tuple(name.root for name in names), paths=(self.canonical,))
-        record = state / "mirror-receive"
-        expected = folder_publication.receive_activation()
-        try:
-            descriptor = os.open(record, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(descriptor, "rb") as stream:
-                info = os.fstat(descriptor)
-                if (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o022
-                        and stream.read(len(expected) + 1) == expected and record.resolve() == record
-                        and os.path.samestat(info, record.lstat())):
-                    return
-        except OSError:
-            pass
-        raise CopyError(f"{self.requested}: unverified mover version or receive activation")
-
     def verify_hold(self, publication: build_folders.PublicationHold) -> None:
         if not all(publication.covers(key) for key in build_folders.publication_keys(self.receive_names())):
             raise CopyError(f"{self.requested}: missing move lease")
-        self.verify_activation()
 
     def recheck(self) -> None:
         self.parent.recheck(self.checked_name)
@@ -5639,7 +5619,6 @@ def _receive_mirror(tree: Path, args: CopyArguments, command: list[str]) -> int:
             if is_rsync_receiver(command):
                 check_rsync_destination(command, tree, destination.canonical)
             holder = receive_holder(destination)
-            destination.verify_activation()
             _ = active_process_groups()
             try:
                 return _receive_at_destination(destination, args, command, executable, holder, mode)

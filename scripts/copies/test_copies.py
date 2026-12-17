@@ -18,7 +18,6 @@ from unittest import mock
 from scripts.buildlog import store
 from scripts.buildlog.store import host_name
 from scripts.copies import remote_copy_records
-from scripts.copies.copies_test_support import activate_fixture_receive
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.build_queue import admission_records as records, first_step, placement
@@ -1339,7 +1338,6 @@ class RemoteMirrorLeaseTests(unittest.TestCase):
             return 0
 
         with mock.patch.dict(os.environ, {**private_copy_config(root).environment, "TMPDIR": str(root)}):
-            _ = activate_fixture_receive(root)
             try:
                 with (mock.patch.object(build_folders, "is_fixed_build_folder", return_value=True),
                       mock.patch.object(copies, "run_mirror_receiver", side_effect=transfer)):
@@ -1386,7 +1384,6 @@ class RemoteMirrorLeaseTests(unittest.TestCase):
               mock.patch.object(copies, "local_mirror_lease", legacy),
               mock.patch.object(build_folders, "is_fixed_build_folder", return_value=True),
               mock.patch.object(copies, "run_mirror_receiver", return_value=0)):
-            _ = activate_fixture_receive(root)
             self.assertEqual(receiver(mirror, args, ["true"]), 0)
         self.assertEqual(events, ["SHARED", "legacy", "release", "SHARED", "UPGRADE", "legacy", "release"])
 
