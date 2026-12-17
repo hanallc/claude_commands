@@ -55,7 +55,7 @@ from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError
 from scripts.whoami import quota_state
 
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 
 StaffId = staff.StaffId
 
@@ -475,13 +475,13 @@ def transcript_receipt(entries: Iterable[str | dict[str, object] | worker_admiss
 
 def consultation_reply(client: herdr.Herdr, pane: str, source: Path, question: str) -> str:
     """Require acceptance before the turn end and its final reply."""
-    deadline = time.monotonic() + herdr.PROGRAM_TIMEOUT_SECONDS
+    deadline = time.monotonic() + pane_reader.PROGRAM_TIMEOUT_SECONDS
     receipt = transcript_receipt(worker_admission.transcript_entries(source, set()), question, FinalReply()).receipt
     while True:
         accepted = isinstance(receipt, (DispatchSubmitted, DispatchComplete))
         if not accepted and time.monotonic() >= deadline:
             raise ValueError("question was not accepted")
-        ended = client.wait_turn_end(pane, int(herdr.PROGRAM_TIMEOUT_SECONDS * 1000))
+        ended = client.wait_turn_end(pane, int(pane_reader.PROGRAM_TIMEOUT_SECONDS * 1000))
         if not accepted:
             remaining = deadline - time.monotonic()
             if remaining > 0:
@@ -1051,7 +1051,7 @@ def _agent_command(client: herdr.Herdr, worker: worker_panes.OpenWorker, action:
     command = client.argv(*arguments)
     _ = on_submission()
     result = subprocess.run(command, text=True, capture_output=True, check=False)
-    herdr.require_success(result, f"herdr agent {action}")
+    pane_reader.require_success(result, f"herdr agent {action}")
 
 
 @dataclass(frozen=True)
@@ -2138,7 +2138,7 @@ def _dispatch_ready(parent: StaffId, current: worker_panes.OpenWorker, client: h
         try:
             _ = client.wait_turn_end(current.pane, int(conf.read("direct").number("worker_settle_seconds") * 1000))
             observed = worker_panes.observe_worker(parent, current.row, staff.snapshot())
-        except herdr.AgentBlocked as error:
+        except pane_reader.AgentBlocked as error:
             if codex:
                 observed = worker_panes.observe_worker(parent, current.row, staff.snapshot())
                 if isinstance(observed, worker_panes.OpenWorker):
@@ -2280,11 +2280,11 @@ def dispatch_turn(parent: StaffId, started: worker_panes.OpenWorker, client: her
         raise OSError(f"{reason}; prompt delivered to pane {current.pane}") from error
     except (herdr_types.HerdrFailure, subprocess.TimeoutExpired) as error:
         if test_role and isinstance(error, herdr_types.HerdrFailure) and (
-                isinstance(error, herdr.AgentBlocked) or error.code in ("agent_not_found", "agent_not_ready", "wrong_target")):
+                isinstance(error, pane_reader.AgentBlocked) or error.code in ("agent_not_found", "agent_not_ready", "wrong_target")):
             if (reservation := transport.reservation) is not None:
                 progress_history.settle_assignment_input(run, instance_id, reservation, "rejected")
             return _busy_dispatch(str(error))
-        if isinstance(error, herdr.AgentBlocked) and codex:
+        if isinstance(error, pane_reader.AgentBlocked) and codex:
             return _blocked_question(client, current, delivered_to=current.pane)
         reason = " ".join(str(error).splitlines())
         print(f"{reason}; prompt delivered to pane {current.pane}", file=sys.stderr)
@@ -2722,16 +2722,8 @@ def select_worker(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot
     candidates = worker_panes.observe_selected(parent, record, names)
     candidates.sort(key=lambda item: _assignment_role_number(item.row, role))
     reusable = [item for item in candidates if worker_panes.worker_state(item) == "idle"]
-    if reusable:
-        runs = (_assignment_runs(record, parent, role, additional=additional_runs)
-                if runs is None else runs)
-        detached = _worker_detached_work(record, runs, (item.row.id for item in reusable))
-        directories = dict.fromkeys(run for paths in detached.launcher_runs.by_worker.values() for run in paths)
-        with progress_history.dispatch_reads(record, directories):
-            for item in reusable:
-                state = _assignment_hold(item.row, record, detached, retry=AssignmentCheckStage.SELECTION)
-                if isinstance(state, worker_panes.CloseAllowed):
-                    return WorkerName.parse(item.row.name)
+    if (chosen := _first_reusable(parent, role, record, reusable, runs=runs, additional_runs=additional_runs)) is not None:
+        return chosen
     for item in candidates:
         if isinstance(item, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
             return item
@@ -2739,6 +2731,23 @@ def select_worker(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot
         unavailable = ", ".join(item.row.name for item in candidates)
         return worker_panes.StartRefused(worker_panes.StartRefusal.BUSY_ROLE_CHANGE, f"workers unavailable: {unavailable}")
     return _free_name(parent, role, record)
+
+
+def _first_reusable(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot,
+                    reusable: list[worker_panes.WorkerPane], *, runs: unit_runs.LauncherRunDirectories | None,
+                    additional_runs: tuple[Path, ...]) -> WorkerName | None:
+    """Return the first idle worker that no open pass, live run or running status holds."""
+    if not reusable:
+        return None
+    runs = _assignment_runs(record, parent, role, additional=additional_runs) if runs is None else runs
+    detached = _worker_detached_work(record, runs, (item.row.id for item in reusable))
+    directories = dict.fromkeys(run for paths in detached.launcher_runs.by_worker.values() for run in paths)
+    with progress_history.dispatch_reads(record, directories):
+        for item in reusable:
+            state = _assignment_hold(item.row, record, detached, retry=AssignmentCheckStage.SELECTION)
+            if isinstance(state, worker_panes.CloseAllowed):
+                return WorkerName.parse(item.row.name)
+    return None
 
 
 def _free_name(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot) -> WorkerName:
@@ -2771,8 +2780,10 @@ def add(parent: StaffId, role: WorkerRole, *, name: str = "",
         configuration: models_registry.LaunchModelConfiguration | None = None) -> worker_panes.WorkerStart:
     with staff.row_operation(parent):
         if not name:
+            # An idle worker takes the work first; a new name only when none is free (List 2996).
             record = staff.snapshot()
-            name = _free_name(parent, role, record).value
+            chosen = select_worker(parent, role, record)
+            name = (chosen if isinstance(chosen, WorkerName) else _free_name(parent, role, record)).value
         return worker_panes.start_or_resume(parent, WorkerName.parse(name), role, configuration=configuration)
 
 
@@ -3097,7 +3108,7 @@ def _submit_answer(parent: StaffId, row: staff.StaffRow, run: Path, record: staf
     if use_box:
         try:
             client.answer_question(state.pane, submitted, target=str(row.current_session))
-        except herdr.HerdrCommandNotStarted:
+        except pane_reader.HerdrCommandNotStarted:
             artifacts.unlink(path)
             raise
         return ExitCode.OK
@@ -3105,7 +3116,7 @@ def _submit_answer(parent: StaffId, row: staff.StaffRow, run: Path, record: staf
     try:
         client.prompt(state.pane, submitted, target=str(row.current_session), on_submission=submission)
     except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
-        refused_before_input = isinstance(error, (herdr.AgentBlocked, herdr.HerdrCommandNotStarted)) or (
+        refused_before_input = isinstance(error, (pane_reader.AgentBlocked, pane_reader.HerdrCommandNotStarted)) or (
             isinstance(error, herdr_types.HerdrFailure)
             and error.code in ("agent_not_found", "agent_not_ready", "wrong_target"))
         if refused_before_input or not submission.may_have_submitted:

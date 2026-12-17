@@ -45,7 +45,7 @@ from scripts.lib.file_lock import LockResult
 from scripts.message import send_result
 from scripts.message.address import STAFF_PREFIX
 from scripts.production import change_review as change_review
-from scripts.production import investigation, proposal_issue, session_staff, unit_lookup, record_store
+from scripts.production import investigation, list_exchange, proposal_issue, session_staff, unit_lookup, record_store
 from scripts.production.issues import Issue
 from scripts.production import new_item_answer, update_registration
 from scripts.production import unrouted_alert, change_routing, delivery_state, duty_alert, next_item, showrunners, staff
@@ -508,7 +508,7 @@ def studio_review_delivery(page: ReviewPage) -> bool:
 
 def _is_studio_refusal_answer(page: UserQuestionPage, row: str) -> bool:
     return (page.saved.get("kind") == "answer" and page.saved.get("studio_delivery_row") == row
-            and page.review_list.match(refusal_answer_index.SOURCE_PATTERN))
+            and refusal_answer_index.question_path(page.review_list))
 
 
 @dataclass(frozen=True)
@@ -1027,7 +1027,8 @@ def _open_list_question(listing: record_store.NumberedRecords,
         raise ValueError("The List question source has a different item ID.")
     if fields["state"] == "Closed":
         raise ClosedQuestionSource("The List question source is Closed.")
-    questions = delivery_state.read_list_questions(fields.get("questions", "[]"))
+    questions = list_exchange.project_questions(delivery_state.read_list_questions(fields.get("questions", "[]")),
+                                                list_exchange.decode_conversation(fields.get("conversation", "")))
     question = _verify_open_question(record, questions)
     if question.recipient_id(listing.owner) != record.recipient_id:
         raise StaleQuestionAttempt("The List question has a different recipient.")
@@ -1587,7 +1588,7 @@ class DeliveryStatus:
         question = Path(fields["review_list"])
         row = fields["row"]
         track = (refusal_answer_index.track(refusal_answer_index.delivery_path(path), question)
-                 if question.match(refusal_answer_index.SOURCE_PATTERN) and "/Studio/" in row else nullcontext())
+                 if refusal_answer_index.question_path(question) and "/Studio/" in row else nullcontext())
         with track:
             atomic_file.write_bytes_atomic(path, (json.dumps(fields) + "\n").encode("utf-8"), mode=0o600)
 
@@ -3535,6 +3536,7 @@ class SavedNativeAsk:
 def saved_native_ask(page: UserQuestionPage, question: OpenQuestion) -> SavedNativeAsk | None:
     """Find the saved Ask while the caller holds the delivery lock."""
     try:
+        # TEMPORARY: removed in List 2973 phase 4
         record = update_registration.read_question_record(page.review_list, page.saved["owner"])
         events = review_events.decode(record.item.get("review_log", ""))
     except (OSError, ValueError, update_registration.InputError) as error:
@@ -3823,6 +3825,7 @@ def delayed_ask_message(original: str, command: str) -> str:
 def read_delivery_question(source: Path, owner: str = "") -> update_registration.QuestionRecord:
     """Report unreadable Questions as delivery errors."""
     try:
+        # TEMPORARY: removed in List 2973 phase 4
         return update_registration.read_question_record(source, owner)
     except (update_registration.RegistrationFailure, update_registration.InputError) as error:
         raise OSError(str(error)) from error
@@ -4713,7 +4716,7 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
                            question_id: str, text: str, who: str, status: DeliveryStatus,
                            members: staff.StaffSnapshot) -> bool:
     """Save a tracked reply and file it on the linked Studio item."""
-    from scripts.review_links.answer_sources import file_saved_question
+    from scripts.review_links.answer_sources import file_saved_question, save_source_reply
 
     recovered_record: update_registration.QuestionRecord | None = None
     recovered_slots: DeliverySlots | None = None
@@ -4745,6 +4748,7 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
         return status.question_for_reply(slots, question_id, text)
 
     def read_current() -> update_registration.QuestionRecord:
+        # TEMPORARY: removed in List 2973 phase 4
         current = update_registration.read_question_record(record.path, record.owner)
         identity = record.item.get("review_id", "")
         if (current.owner != record.owner or current.item.get("review_id", "") != identity
@@ -4779,6 +4783,16 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
         if changed:
             if question.text != selected.text:
                 raise update_registration.RegistrationFailure("reply", "The selected Question changed.")
+            # A legacy delivery needs its answer in the original slot until List 2973 phase 5.
+            first = latest_slot and not slots.earlier_questions and not current.item.get("followups")
+            saved_reply = save_source_reply(current, members, words=saved_words, question_id=question_id,
+                                            prompt=question.text, allow_import=first, allow_create=False)
+            if saved_reply is not None:
+                if latest_slot:
+                    answered = AnsweredQuestion(question_id, question.text, saved_words)
+                    status.write_slots(status.metadata_page(page), row, replace(slots, question=answered))
+                console_text.clear_refusal(review_key)
+                return saved_reply
             events = review_events.decode(current.item.get("review_log", ""))
             asks = native_asks(events)
             proof = delivered_ask(current, slots)
@@ -4808,6 +4822,7 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
             answer = review_events.decode(current.item.get("review_log", ""))[-1]
             current.item["review_log"] = review_events.encode(
                 (*events, replace(answer, feedback_request_id=answer_log_id(question_id))))
+            # TEMPORARY: removed in List 2973 phase 2
             update_registration.write_question_record(current)
             finish_slot = latest
         if finish_slot:

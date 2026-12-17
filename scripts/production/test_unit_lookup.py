@@ -25,7 +25,7 @@ from scripts.lib.socket_test_support import short_socket_directory
 from scripts.production import fake_unit_host
 from scripts.production import showrunners
 from scripts.production import unit_lookup
-from scripts.herdr import herdr, herdr_types, pane_launch
+from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch
 from scripts.herdr.fake_herdr_test_support import PROCESS_RUN_PROGRAM, fake_herdr_in_process
 from scripts.message import sessions
 from scripts.production.fake_unit_host import HostedUnit, labeled
@@ -462,7 +462,7 @@ print(observed.row.id)
         # Classify the unit from the proved foreground conversation.
         client = herdr.Herdr("agents")
         pane = client.pane_row("w4:p1")
-        assert not isinstance(pane, herdr.NoPane)
+        assert not isinstance(pane, pane_reader.NoPane)
         info = client.result("pane", "process-info", "--pane", pane["pane_id"]).get("process_info")
         conversation = herdr.foreground_pane_conversation(info, pane)
         assert isinstance(conversation, pane_launch.ProvedPaneConversation)
@@ -715,13 +715,13 @@ print(observed.row.id)
                              herdr.HerdrProcess(991099, place, {}, "claude", "")]
                 with (mock.patch.object(herdr, "herdr_processes", return_value=processes),
                       mock.patch.object(herdr, "live_sessions", return_value=[{"name": "native"}]),
-                      mock.patch.object(herdr.Herdr, "listed", return_value=[{"pane_id": place.pane}]),
-                      mock.patch.object(herdr.Herdr, "result", return_value={"process_info": {
+                      mock.patch.object(pane_reader.HerdrReader, "listed", return_value=[{"pane_id": place.pane}]),
+                      mock.patch.object(pane_reader.HerdrReader, "result", return_value={"process_info": {
                           "foreground_processes": [{"pid": 991099, "argv": ["claude"]}]}}),
-                      mock.patch.object(herdr, "read_foreground_pane_owner", return_value=herdr.NativeAgentProcess(
-                          herdr.EnvironmentThread(row.current_session), "1", {}))):
+                      mock.patch.object(pane_reader, "read_foreground_pane_owner", return_value=pane_reader.NativeAgentProcess(
+                          pane_reader.EnvironmentThread(row.current_session), "1", {}))):
                     if unavailable:
-                        with mock.patch.object(herdr, "linux_process_parent", side_effect=OSError("parent unavailable")):
+                        with mock.patch.object(pane_reader, "linux_process_parent", side_effect=OSError("parent unavailable")):
                             observed = unit_lookup.observed_session_labels(record=staff.snapshot(), running=running)
                     else:
                         observed = unit_lookup.observed_session_labels(record=staff.snapshot(), running=running)
@@ -738,13 +738,13 @@ print(observed.row.id)
         shell, detached, holder = 991001, 991080, 991081
         self.hosts({"pane": labeled(place.session, place.pane, row.name,
                                     CLAUDE_CODE_SESSION_ID=row.current_session)})
-        group = f"0::/user.slice/app.slice/{herdr.server_unit(place.session)}\n"
+        group = f"0::/user.slice/app.slice/{pane_reader.server_unit(place.session)}\n"
         proc = self.root / "proc"
         _ = (proc / "991000/cgroup").write_text(group)
         self.process(detached, 1, ["python3", "supervise"], HERDR_PANE_ID=place.pane,
                      CLAUDE_CODE_SESSION_ID="detached-candidate")
         _ = (proc / str(detached) / "cgroup").write_text(group)
-        read_environment = herdr._process_environment  # pyright: ignore[reportPrivateUsage]
+        read_environment = pane_reader.read_process_environment
 
         def write_stat(pid: int, parent: int, terminal: str, started: str = "1") -> None:
             _ = (proc / str(pid) / "stat").write_text(
@@ -780,7 +780,7 @@ print(observed.row.id)
                                  CLAUDE_CODE_SESSION_ID="pane-candidate")
                     _ = (proc / str(holder) / "cgroup").write_text(group)
                     write_stat(holder, parent, terminal)
-                with mock.patch.object(herdr, "_process_environment",
+                with mock.patch.object(pane_reader, "read_process_environment",
                                        side_effect=readers.get(case, read_environment)):
                     observed = unit_lookup.observed_session_labels(running=(), probe_address=False)
                 pane, = observed.labels
@@ -804,7 +804,7 @@ print(observed.row.id)
                             frozenset({row.current_session, "pane-candidate"})))
                 else:
                     self.assertEqual(pane.claude, ClaudeNotRunning())
-                    self.assertEqual(pane.empty, herdr.ObservedEmpty(place, shell))
+                    self.assertEqual(pane.empty, pane_reader.ObservedEmpty(place, shell))
                     self.assertEqual(pane.identity, session_staff.UnprovedPaneIdentity(
                         frozenset({row.current_session})))
 
@@ -813,12 +813,12 @@ print(observed.row.id)
         place = herdr.HerdrPlace("native", "w1:p1")
         self.hosts({"pane": labeled(place.session, place.pane, row.name,
                                     CLAUDE_CODE_SESSION_ID=row.current_session)})
-        foreground_test_support.write_argv(herdr.proc_root(), 991002, ["sleep", "1"], parent=991001)
+        foreground_test_support.write_argv(pane_reader.proc_root(), 991002, ["sleep", "1"], parent=991001)
         with (mock.patch.object(herdr, "herdr_processes", return_value=[]),
               mock.patch.object(herdr, "live_sessions", return_value=[{"name": place.session}]),
-              mock.patch.object(herdr.Herdr, "listed", return_value=[{
+              mock.patch.object(pane_reader.HerdrReader, "listed", return_value=[{
                   "pane_id": place.pane, "agent_session": {"kind": "id", "value": row.current_session}}]),
-              mock.patch.object(herdr.Herdr, "result", return_value={"process_info": {
+              mock.patch.object(pane_reader.HerdrReader, "result", return_value={"process_info": {
                   "shell_pid": 991001, "foreground_process_group_id": 991002,
                   "foreground_processes": [{"pid": 991002, "argv": ["sleep", "1"]}],
               }})):
@@ -836,9 +836,9 @@ print(observed.row.id)
         processes = [herdr.HerdrProcess(holder, place, {}, "sleep", str(self.root), ancestry)]
         with (mock.patch.object(herdr, "herdr_processes", return_value=processes),
               mock.patch.object(herdr, "live_sessions", return_value=[{"name": place.session}]),
-              mock.patch.object(herdr.Herdr, "listed", return_value=[{
+              mock.patch.object(pane_reader.HerdrReader, "listed", return_value=[{
                   "pane_id": place.pane, "agent_session": {"kind": "id", "value": row.current_session}}]),
-              mock.patch.object(herdr.Herdr, "result", return_value={"process_info": {
+              mock.patch.object(pane_reader.HerdrReader, "result", return_value={"process_info": {
                   "shell_pid": shell, "foreground_process_group_id": shell, "foreground_processes": [],
               }})):
             marked = unit_lookup.observed_session_labels(running=(), probe_address=False)
@@ -858,11 +858,11 @@ print(observed.row.id)
                      herdr.HerdrProcess(991200, place, {"CLAUDE_CODE_SESSION_ID": row.current_session}, "claude", "")]
         with (mock.patch.object(herdr, "herdr_processes", return_value=processes),
               mock.patch.object(herdr, "live_sessions", return_value=[{"name": "native"}]),
-              mock.patch.object(herdr.Herdr, "listed", return_value=[{"pane_id": place.pane}]),
-              mock.patch.object(herdr.Herdr, "result", return_value={"process_info": {
+              mock.patch.object(pane_reader.HerdrReader, "listed", return_value=[{"pane_id": place.pane}]),
+              mock.patch.object(pane_reader.HerdrReader, "result", return_value={"process_info": {
                   "foreground_processes": [{"pid": 991099, "argv": ["claude"]}]}}),
-              mock.patch.object(herdr, "read_foreground_pane_owner", return_value=herdr.NativeAgentProcess(
-                  herdr.EnvironmentThread(row.current_session), "1", {}))):
+              mock.patch.object(pane_reader, "read_foreground_pane_owner", return_value=pane_reader.NativeAgentProcess(
+                  pane_reader.EnvironmentThread(row.current_session), "1", {}))):
             observed = unit_lookup.observed_session_labels(record=staff.snapshot(), running=running)
         self.assertEqual([pane.process.pid for pane in observed.labels
                           if isinstance(pane.process, session_staff.ObservedProcess)], [991099])
@@ -878,15 +878,15 @@ print(observed.row.id)
         self.assertIsInstance(unit_lookup.checked_unit("show", "trunk"), unit_lookup.ProvedLiveUnit)
         other = fixture_runtime_id("replacement-foreground")
         cases = (
-            (herdr.NativeAgentProcess(herdr.EnvironmentThread(other), started, {}),
+            (pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(other), started, {}),
              "Claude registry does not match"),
-            (herdr.NativeAgentProcess(herdr.EnvironmentThread(row.current_session), "other-generation", {}),
+            (pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(row.current_session), "other-generation", {}),
              "Claude registry does not match"),
             (herdr_types.HerdrFailure("native identity denied"), "native identity denied"),
         )
         for native, reason in cases:
             with (self.subTest(native=native),
-                  mock.patch.object(herdr, "read_foreground_pane_owner", return_value=native,
+                  mock.patch.object(pane_reader, "read_foreground_pane_owner", return_value=native,
                                     side_effect=native if isinstance(native, Exception) else None) as read):
                 checked = unit_lookup.checked_unit("show", "trunk")
                 assert isinstance(checked, unit_lookup.UnknownUnit), checked
@@ -924,7 +924,7 @@ print(observed.row.id)
         self.herdr_session()
         self.claude("current", "")
         run = subprocess.run
-        with (mock.patch.object(herdr, "run_program", PROCESS_RUN_PROGRAM), mock.patch("shutil.which", return_value=None),
+        with (mock.patch.object(pane_reader, "run_program", PROCESS_RUN_PROGRAM), mock.patch("shutil.which", return_value=None),
               mock.patch.object(subprocess, "run", wraps=run) as commands):
             found = unit_lookup.every_labeled_session()
         self.assertEqual(list(found.units["show"]), ["trunk"])
@@ -1021,7 +1021,7 @@ print(observed.row.id)
         del fields["procStart"]
         _ = record.write_text(json.dumps(fields))
         # The native reader can return the same legacy ID for a reused PID.
-        self.assertEqual(herdr.native_process(pid, "claude").current_identity, row.current_session)
+        self.assertEqual(pane_reader.native_process(pid, "claude").current_identity, row.current_session)
         for placement in ("pane", "standalone", "standalone with invalid socket"):
             with self.subTest(placement=placement):
                 if placement == "standalone":

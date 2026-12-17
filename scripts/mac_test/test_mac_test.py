@@ -27,6 +27,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, NotRequired, TypedDict, cast, final, override
 
+from scripts.mac_test import command_capture
 from scripts.build_queue import execution_identity
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib import process_start as process_identity
@@ -3339,6 +3340,34 @@ class ClaimWatchTests(NotificationGuardedTestCase):
             result = mac_test.adopt_wait_claim(args, self.paths, scope, session=NoOwningSession())
         self.assertIsInstance(result, mac_test.ClaimFinished)
 
+    def test_an_ended_copy_claim_frees_the_lane_for_cleanup(self) -> None:
+        """Dec 17 13:09 +07: an ended copy's kept claim made the Mac read busy while status said free."""
+        from scripts.mac_test import eligibility
+
+        key = "https://github.com/hanallc/hana"
+        scope = claim_state.RepositoryScope("hana", key)
+        path = mac_test.claim_path(self.paths, scope)
+        path.parent.mkdir(parents=True)
+        mirror = claim_state.MacRepositoryIdentity(key, scope.name, path.name, path.stem,
+                                                   claim_state.KnownMacHistoryKey(key))
+        copy: claim_state.RemoteJobClaim = {
+            "claim_id": "copy", "episode": "copy", "attempt": "copy", "submitting_session": "",
+            "pid": os.getpid(), "proc_start": "ended-start", "what": "nextest hana", "worktree": str(self.root),
+            "since": self.now.isoformat(), "copy": True, "repo_name": scope.name, "repo_key": key,
+            "mac_repository": mirror.record(), "remote_host": "fixture-mac",
+        }
+        live = process_identity.process_start(os.getpid())
+        assert isinstance(live, process_identity.Started), live
+        for owner_start, status, answer in (
+                ("ended-start", mac_test.LaneClaimStatus.RECOVERABLE_CLEANUP, "free"),
+                (live.start, mac_test.LaneClaimStatus.HELD, "busy")):
+            with self.subTest(owner_start=owner_start):
+                mac_test.write_json(path, {**copy, "proc_start": owner_start})
+                claim, = mac_test.read_claims(self.paths)
+                self.assertIs(mac_test.claim_lane_status(self.paths, claim, scope), status)
+                self.assertEqual(mac_test.free_now(self.paths, eligibility.DEFAULT_MAC_SETTINGS, self.root,
+                                                   mac_scope=scope), answer)
+
     def write_claim(self, **changes: object) -> dict[str, object]:
         record: dict[str, object] = {
             "claim_id": "fixture-claim", "episode": "fixture-episode", "attempt": "fixture-attempt",
@@ -5176,8 +5205,8 @@ class DelayedMacLaunchTests(OffloadCommandFixture):
             return floor_command(mirror, command)
 
         def launch(controller: offload.ProcessController, arguments: Sequence[str],
-                   limit: offload.CleanupAfterVerdict | offload.CleanupOnly | offload.NoCommandTimeLimit
-                   = offload.NO_COMMAND_TIME_LIMIT) -> offload.RemoteRunStatus:
+                   limit: offload.CleanupAfterVerdict | offload.CleanupOnly | command_capture.NoCommandTimeLimit
+                   = command_capture.NO_COMMAND_TIME_LIMIT) -> offload.RemoteRunStatus:
             self.assertIsInstance(limit, offload.CleanupAfterVerdict)
             self.assertIsInstance(controller.mac_attempt_boot, claim_state.MacAttemptBoot)
             for boot, status, expected in ((new_boot, 75, ""), (original_boot, 0, payload)):

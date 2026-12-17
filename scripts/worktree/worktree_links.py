@@ -282,14 +282,14 @@ class TranscriptMoves:
 
 
 def _require_idle_temp_folders(sources: tuple[Path, ...]) -> None:
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader
     from scripts.lint import tmp_sweep
 
     prefixes = tuple(map(str, sources))
     if sys.platform == "darwin":
         uses = tmp_sweep.lsof_paths(prefixes)
     else:
-        uses = tmp_sweep.process_paths(str(herdr.proc_root()), prefixes)
+        uses = tmp_sweep.process_paths(str(pane_reader.proc_root()), prefixes)
     if isinstance(uses, tmp_sweep.ProcessUsesUnavailable):
         raise ValueError(f"{sources[0]}: cannot check for live processes that use the session temp folders")
     for name, pid, how in uses.paths:
@@ -314,7 +314,7 @@ class BackgroundJobsUnknown:
 
 def session_background_jobs(session: str) -> tuple[BackgroundJob, ...] | BackgroundJobsUnknown:
     """Name the session's running background tasks, which end when the session stops."""
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader
     from scripts.lint import tmp_sweep
 
     temp_name = f"claude-{os.getuid()}"
@@ -323,7 +323,7 @@ def session_background_jobs(session: str) -> tuple[BackgroundJob, ...] | Backgro
     if not session or not folders:
         return ()
     uses = (tmp_sweep.lsof_paths(folders) if sys.platform == "darwin"
-            else tmp_sweep.process_paths(str(herdr.proc_root()), folders))
+            else tmp_sweep.process_paths(str(pane_reader.proc_root()), folders))
     if isinstance(uses, tmp_sweep.ProcessUsesUnavailable):
         return BackgroundJobsUnknown(f"cannot read the processes that use {folders[0]}")
     holders: dict[str, int] = {}
@@ -335,10 +335,10 @@ def session_background_jobs(session: str) -> tuple[BackgroundJob, ...] | Backgro
 
 
 def _process_command(pid: int) -> str:
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader
 
     try:
-        arguments = (herdr.proc_root() / str(pid) / "cmdline").read_bytes().split(b"\0")
+        arguments = (pane_reader.proc_root() / str(pid) / "cmdline").read_bytes().split(b"\0")
     except OSError:
         return f"pid {pid}"
     command = " ".join(argument.decode(errors="replace") for argument in arguments if argument)
@@ -408,7 +408,7 @@ def _linux_agents(root: Path) -> dict[int, dict[str, str] | OSError]:
 
 
 def _darwin_agents() -> dict[int, dict[str, str] | OSError]:
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader
 
     listed = subprocess.run(["ps", "-axo", "uid=,pid=,comm="], check=True, capture_output=True, text=True)
     found: dict[int, dict[str, str] | OSError] = {}
@@ -418,7 +418,7 @@ def _darwin_agents() -> dict[int, dict[str, str] | OSError]:
             continue
         pid = int(pid_text)
         try:
-            found[pid] = herdr.darwin_process_environment(pid)
+            found[pid] = pane_reader.darwin_process_environment(pid)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             found[pid] = OSError(str(error))
     return found
@@ -426,7 +426,7 @@ def _darwin_agents() -> dict[int, dict[str, str] | OSError]:
 
 def live_session_starts() -> SessionStarts:
     """Read lexical start paths. Unreadable evidence protects every old link."""
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader
     from scripts.message import session_records
 
     directories = {session_records.sessions_dir().resolve()}
@@ -441,7 +441,7 @@ def live_session_starts() -> SessionStarts:
             record = observation.record
             if session_records.running_session(record):
                 records.setdefault(record["pid"], []).append(record)
-    agents = _darwin_agents() if sys.platform == "darwin" else _linux_agents(herdr.proc_root())
+    agents = _darwin_agents() if sys.platform == "darwin" else _linux_agents(pane_reader.proc_root())
     sessions: list[SessionStart] = []
     for pid in sorted(agents.keys() | records.keys()):
         environment = agents.get(pid, {})

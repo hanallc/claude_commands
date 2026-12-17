@@ -2683,7 +2683,8 @@ def write_role_map(change: RoleMapChange | role_map.WorkersClaudeRouteChange | r
                     raise moves.GroupAdmissionClosed(moves.USER_STOP_REASON)
                 if re.fullmatch(r"[a-f0-9]{32}", change.move_id):
                     moves.save_selection_progress(group, change.move_id, groups, _previous_group_account(groups, group))
-                role_map.write_role_map(change, resolve_legacy_group_source=_legacy_group_source)
+                with moves.group_signal_fence(group, exclusive=True):
+                    role_map.write_role_map(change, resolve_legacy_group_source=_legacy_group_source)
         else:
             role_map.write_role_map(change, resolve_legacy_group_source=_legacy_group_source)
     except role_map.RoleMapWriteRefused as error:
@@ -2852,15 +2853,18 @@ def check_remote_group_admission(intent: moves.SelectedGroupMove, batch_id: str)
 
 
 @contextmanager
-def group_member_admission(intent: moves.SelectedGroupMove, batch_id: str) -> Generator[None]:
+def group_member_admission(intent: moves.SelectedGroupMove, batch_id: str, *,
+                           on_lock: Callable[[], None] = lambda: None) -> Generator[None]:
     """Check admission with the member's row locked."""
     selection = intent.selection_id
     if role_map.is_role_map_host():
-        with moves.group_admission_lock(intent.group):
+        with moves.group_signal_fence(intent.group):
+            on_lock()
             _check_group_admission(intent.group, batch_id, selection)
             yield
         return
-    with moves.remote_member_check_lock(intent.group):
+    with moves.group_signal_fence(intent.group):
+        on_lock()
         check_remote_group_admission(intent, batch_id)
         yield
 
@@ -3062,8 +3066,9 @@ def stop_group_move(group: ClaudeGroup) -> str:
                     or progress.selection_id == moves.completion_selection_id(groups, group) for progress in running)
         local = {progress.batch_id for progress in running if not progress.machine}
         remote_batch_ids = {progress.batch_id for progress in running if progress.machine}
-        moves.request_group_stop(group, local | remote_batch_ids, selections, restore=restore, now=now,
-                                 paused_revision=revision if paused else "")
+        with moves.group_signal_fence(group, exclusive=True):
+            moves.request_group_stop(group, local | remote_batch_ids, selections, restore=restore, now=now,
+                                     paused_revision=revision if paused else "")
         _mark_stopped_group_history(group, selections if restore is None else selections - {restore.selection})
         _ = _recover_group_stop(group)
     deadline = time.monotonic() + conf.read("accounts").whole("group_stop_drain_seconds")
@@ -5649,6 +5654,8 @@ def _publish_role_swap(plan: RoleSwap, now: datetime, *, resume: bool = False,
             else:
                 moves.register_remote_group_batch(leg.group, batch_id, leg.selection, registrations[index])
         if not current:
+            for leg in ordered:
+                _ = admission.enter_context(moves.group_signal_fence(leg.group, exclusive=True))
             role_map.write_role_swap((first.change(now), second.change(now)), resolve_legacy_group_source=_legacy_group_source)
     return True
 
@@ -10245,7 +10252,7 @@ class SessionModelReader:
     def _worker_launch(identity: str, kind: Literal["claude", "codex"], pane: str,
                        pid: int | None) -> WorkerModelLaunch | None:
         from scripts.agents import pane_record
-        from scripts.herdr import herdr
+        from scripts.herdr import pane_reader, herdr
 
         if pane:
             try:
@@ -10256,7 +10263,7 @@ class SessionModelReader:
                 pass
         if pid is not None:
             try:
-                process = herdr.native_process(pid, kind)
+                process = pane_reader.native_process(pid, kind)
                 if process.current_identity == identity:
                     arguments = pane_record.process_arguments(pid)
                     if process_start.process_start(pid) == process_start.Started(process.started):
@@ -10411,7 +10418,7 @@ def codex_pane_models(client: herdr.Herdr, pane: str, terminal: str, identity: s
                       footer: tuple[str, ...], *, retry_rollout: bool = False,
                       owner_kind: staff.Kind | None = None) -> set[session_footer.ScreenModel]:
     """Read the checked footer. Use the Codex rollout if a cut hides the profile."""
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader, herdr
     from scripts.production import staff
     from scripts.production.development_roles import is_test_kind
 
@@ -10442,7 +10449,7 @@ def codex_pane_models(client: herdr.Herdr, pane: str, terminal: str, identity: s
     started = session_started_at(launch.pid, launch.process.started)
     if not isinstance(started, datetime):
         return set()
-    deadline = time.monotonic() + operation_deadline.remaining(herdr.PROGRAM_TIMEOUT_SECONDS) if retry_rollout else 0.0
+    deadline = time.monotonic() + operation_deadline.remaining(pane_reader.PROGRAM_TIMEOUT_SECONDS) if retry_rollout else 0.0
     with operation_deadline.within(deadline) if retry_rollout else nullcontext():
         while True:
             try:
@@ -10486,7 +10493,7 @@ class CodexRoleProcesses(dict[str | int, CodexRoleProcess]):
 def _local_codex_processes() -> dict[str | int, CodexRoleProcess]:
     """Read native Codex activity by conversation ID or PID."""
     from scripts.agents import pane_record
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader, herdr
     from scripts.message import process_table
 
     try:
@@ -10527,27 +10534,27 @@ def _local_codex_processes() -> dict[str | int, CodexRoleProcess]:
         for pid, arguments, started in candidates:
             observed.unreadable.add(pid)
             try:
-                native = herdr.native_process(pid, "codex")
-                if not isinstance(native.identity, herdr.LaunchArgument):
+                native = pane_reader.native_process(pid, "codex")
+                if not isinstance(native.identity, pane_reader.LaunchArgument):
                     observed.unreadable.remove(pid)
                     identity = native.current_identity
                     current = CodexRoleProcess(pid, activities.get(identity, "idle"), native.started)
                     if observed.setdefault(identity, current) != current:
                         observed.duplicates.add(identity)
                     continue
-            except herdr.CodexPaneStarting:
+            except pane_reader.CodexPaneStarting:
                 pass
             except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
                 try:
-                    launch = herdr.codex_launch_identity(pid, "")
+                    launch = pane_reader.codex_launch_identity(pid, "")
                 except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
                     continue
-                if isinstance(launch, herdr.CodexLaunchIdentityUnknown):
+                if isinstance(launch, pane_reader.CodexLaunchIdentityUnknown):
                     offset = 2 if Path(arguments[0]).name in {"node", "nodejs"} else 1
                     if (launch.reason.endswith(": unsupported subcommand")
                             or arguments[offset:] in (["--help"], ["-h"], ["--version"], ["-V"])):
                         observed.unreadable.remove(pid)
-                if not isinstance(launch, (herdr.LaunchArgument, herdr.StartingCodexPane)):
+                if not isinstance(launch, (pane_reader.LaunchArgument, pane_reader.StartingCodexPane)):
                     continue
             if isinstance(started, process_start.Started):
                 observed[pid] = CodexRoleProcess(pid, "idle", started.start)
@@ -10714,7 +10721,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                             include_activity: bool = True) -> LocalRoleSessions:
     from scripts.agents import code_mode
     from scripts.message import sessions
-    from scripts.herdr import herdr, pane_launch
+    from scripts.herdr import pane_reader, pane_launch
     from scripts.production import development_roles, session_staff, staff
 
     checked_at = datetime.now(timezone.utc)
@@ -10905,7 +10912,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
             record_name(directory, identity, (named_staff.name if named_staff else "") or session["name"])
             if include_models:
                 try:
-                    environment = herdr.process_environment(session["pid"])
+                    environment = pane_reader.process_environment(session["pid"])
                 except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError):
                     environment = (launch["environment"] if launch is not None
                                    and pane_launch.reference_id(launch) == identity else {})

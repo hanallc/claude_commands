@@ -49,7 +49,7 @@ from scripts.production.staff_test_support import (fixture_member, fixture_runti
 from scripts.production import fake_unit_host
 from scripts.production.fake_unit_host import HostedUnit
 from scripts.herdr import fake_herdr
-from scripts.herdr import herdr, worker_panes
+from scripts.herdr import pane_reader, herdr, worker_panes
 from scripts.production import checkpoint_store, land_runs, stall_watch, stranded_checkpoints
 from scripts.production.session_pane import HerdrFailure, read_place, agent_status
 from scripts.production.update_registration import STALL_WATCH_INTERVAL_MINUTES
@@ -800,7 +800,7 @@ runpy.run_path(str(script), run_name='__main__')
                                    str(self.root / "former-held"), str(SCRIPT)], env=environment,
                                   cwd=checkout, capture_output=True, text=True,
                                   check=False, timeout=TEST_HANG_GUARD_SECS)
-        # Keep herdr.run_program, its sanitized environment, and every parser.
+        # Keep pane_reader.run_program, its sanitized environment, and every parser.
         # Only the recording fake's interpreter startup is removed.
         real_run = subprocess.run
         real_start = cast(Callable[..., subprocess.Popen[str]], subprocess.Popen)
@@ -2380,8 +2380,8 @@ raise SystemExit(stall_watch.main())
         shell = herdr.HerdrProcess(991001, place, {"CLAUDE_CODE_SESSION_ID": other.current_session},
                                    "zsh", str(self.root))
         with (mock.patch.object(herdr, "live_sessions", return_value=[{"name": place.session}]),
-              mock.patch.object(herdr.Herdr, "listed", return_value=[{"pane_id": place.pane}]),
-              mock.patch.object(herdr.Herdr, "result", return_value={"process_info": {
+              mock.patch.object(pane_reader.HerdrReader, "listed", return_value=[{"pane_id": place.pane}]),
+              mock.patch.object(pane_reader.HerdrReader, "result", return_value={"process_info": {
                   "shell_pid": shell.pid, "foreground_process_group_id": shell.pid,
                   "foreground_processes": [{"pid": shell.pid, "argv": ["zsh"]}],
               }})):
@@ -3121,7 +3121,7 @@ raise SystemExit(stall_watch.main())
         self.assertEqual([item["to"] for item in self.sent()], [f"session:{unit_session('priority-producer')}", "user"])
 
     def test_producer_delegate_prompt_uses_the_shared_refusal_checks(self) -> None:
-        from scripts.production.delegate import DELEGATE_ASK_RULE
+        from scripts.production.delegate import DELEGATE_ASK_RULES
 
         self.states["unit-one"] = "run-finished"
         for name in ("delegate-producer", "other-producer"):
@@ -3131,7 +3131,7 @@ raise SystemExit(stall_watch.main())
         name = "delegate-producer"
         path = self.stage_priority_prompt(name, command=command, tool="toolu_delegate")
         self.panes[name]["pane"] = str(self.panes[name]["pane"]).replace(
-            " Do you want to proceed?", f" Rule {DELEGATE_ASK_RULE} from user settings says to ask.\n Do you want to proceed?"
+            " Do you want to proceed?", f" Rule {DELEGATE_ASK_RULES[0]} from user settings says to ask.\n Do you want to proceed?"
         )
         _ = self.stage_priority_prompt("other-producer", command=f'echo "{command}"')
         due = START + self.priority_delay()
@@ -4976,7 +4976,7 @@ raise SystemExit(stall_watch.main())
 
     def test_failed_label_read_keeps_the_permission_prompt_path(self) -> None:
         self.panes["unit-one"].update(session="agents", label="build-unit", agent_status="blocked", pane=EDIT_PROMPT)
-        with mock.patch.object(herdr.Herdr, "panes", side_effect=HerdrFailure("fixture labels unavailable")):
+        with mock.patch.object(pane_reader.HerdrReader, "panes", side_effect=HerdrFailure("fixture labels unavailable")):
             for at in (START, START + 60, START + 120):
                 result = self.tick(at)
                 self.assertEqual(result.returncode, 0, result.stderr)

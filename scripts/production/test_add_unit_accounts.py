@@ -24,7 +24,7 @@ from scripts.lib.test_models_registry import registry_text, write_registry
 from scripts.agents import inventory, member_launch, pane_record
 from scripts.accounts import accounts, role_map, worker_names
 from scripts.accounts.test_role_map import set_fixture_test_route
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.lint.memory_test_support import write_main_checkout_fixture
 from scripts.message import sessions
 from scripts.whoami import agent_accounts
@@ -648,7 +648,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         native_environment: dict[str, str] = {}
         pane, terminal, pid = "w1:p1", "term-director", 199100
         running = False
-        process = herdr.NativeAgentProcess(herdr.EnvironmentThread(identity), "fixture-start", native_environment)
+        process = pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(identity), "fixture-start", native_environment)
 
         def start(host: str, destination: herdr.ExistingPane, prepared: herdr.PreparedAgentEnvironment,
                   kind: str, agent_arguments: list[str], opening: object, timeout_ms: int, *,
@@ -710,14 +710,14 @@ class AddUnitAccountsTests(AddUnitTestCase):
               patch.object(herdr, "launch_prepared_agent", side_effect=start),
               patch.object(herdr.Herdr, "open_tab", return_value=pane) as opened,
               patch.object(herdr.Herdr, "command_terminal", return_value=terminal),
-              patch.object(herdr.Herdr, "pane_row", return_value={"terminal_id": terminal}),
+              patch.object(pane_reader.HerdrReader, "pane_row", return_value={"terminal_id": terminal}),
               patch.object(herdr.Herdr, "pane_activity", side_effect=activity),
               patch.object(herdr, "read_conversation", side_effect=reach),
               patch.object(herdr.Herdr, "codex_launch", side_effect=foreground),
               patch.object(herdr.Herdr, "pane_agent_process", side_effect=foreground_process),
               patch.object(herdr, "local_process_generation_matches", return_value=True),
               patch.object(herdr.Herdr, "wait_turn_end", return_value=herdr.ObservedAgentState(herdr.AgentStatus.DONE)),
-              patch.object(herdr, "native_process", return_value=process),
+              patch.object(pane_reader, "native_process", return_value=process),
               patch.object(pane_record, "process_arguments", side_effect=arguments),
               patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=submit)):
             wrong_family = self.cli(*command, "--account", "claude2")

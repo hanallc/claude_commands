@@ -12,8 +12,8 @@ from typing import Literal, NamedTuple
 
 from scripts.whoami.note_file import canonical_label
 
-SessionRole = Literal["showrunner", "unit", "worker", "freestanding"]
-ROLE_ORDER: tuple[SessionRole, ...] = ("showrunner", "unit", "worker", "freestanding")
+SessionRole = Literal["producer", "showrunner", "unit", "worker", "session", "freestanding"]
+ROLE_ORDER: tuple[SessionRole, ...] = ("producer", "showrunner", "unit", "worker", "session", "freestanding")
 HEADING = "## Live sessions"
 SECTION = re.compile(r"^## (?:Live sessions|Session history)[ \t]*(?:\n|$)", re.MULTILINE)
 NEXT_HEADING = re.compile(r"^#{1,2} ", re.MULTILINE)
@@ -130,7 +130,8 @@ def live_sessions(environment: Mapping[str, str]) -> ReadSessions | SessionsUnre
             machines_read.add(roster.remote.other_machine())
         entries += peer.entries
     rows: dict[str, list[SessionRow]] = {}
-    roles: dict[str, SessionRole] = {"showrunner": "showrunner", "unit director": "unit",
+    roles: dict[str, SessionRole] = {"producer": "producer", "session": "session",
+                                    "showrunner": "showrunner", "unit director": "unit",
                                     "worker": "worker", "freestanding": "freestanding"}
     unattributed = 0
     for entry in entries:

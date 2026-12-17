@@ -1113,7 +1113,7 @@ def launch(target: worker_panes.PaneTarget, policy: worker_panes.LaunchPolicy, *
 
 def execute_consultation(args: Arguments, cwd: Path) -> int:
     """Start a consultation without a staff row."""
-    from scripts.herdr import herdr, herdr_types, side_pane, worker_panes
+    from scripts.herdr import pane_reader, herdr, herdr_types, side_pane, worker_panes
     from scripts.lib import conf
     from scripts.lib.atomic_file import write_text_atomic
     from scripts.production import worker_admission
@@ -1140,7 +1140,7 @@ def execute_consultation(args: Arguments, cwd: Path) -> int:
             return 0
         opened = current
         client = herdr.Herdr(herdr.shared_session())
-        deadline = time.monotonic() + herdr.PROGRAM_TIMEOUT_SECONDS
+        deadline = time.monotonic() + pane_reader.PROGRAM_TIMEOUT_SECONDS
         while True:
             try:
                 thread = client.native_session(current.pane, "codex", max(0, deadline - time.monotonic()))
@@ -1150,7 +1150,7 @@ def execute_consultation(args: Arguments, cwd: Path) -> int:
                     raise
                 _ = threading.Event().wait(max(0, min(0.1, deadline - time.monotonic())))
         process = client.pane_agent_process(current.pane, current.terminal)
-        home = Path(herdr.process_environment(process.pid).get("CODEX_HOME") or Path.home() / ".codex")
+        home = Path(pane_reader.process_environment(process.pid).get("CODEX_HOME") or Path.home() / ".codex")
         source = worker_admission.codex_transcript_source(thread, home)
         reply = staff_worker.consultation_reply(client, current.pane, source, question)
         write_text_atomic(Path(args.reply_file), reply + "\n")
@@ -1544,10 +1544,11 @@ def execute_document_job(args: Arguments, role: staff.DocumentJobRole) -> int:
     from scripts.astra import astra_work
     from scripts.herdr import herdr_types
     from scripts.production import document_job, staff, worker_admission
+    from scripts.production.development_roles import document_job_admits
 
     try:
         record = staff.snapshot()
-        parent = worker_admission.document_job_caller(record, staff.runtime_id())
+        parent = document_job.verified_document_job_caller(record, staff.runtime_id())
         identity = astra_work.document_job_id(parent.id, args.request_id)
         folder = astra_work.job_folder(identity)
         checkout = Path(args.cwd).expanduser().resolve()
@@ -1582,6 +1583,9 @@ def execute_document_job(args: Arguments, role: staff.DocumentJobRole) -> int:
                 if not staff.same_worktree_host(saved_host.host, remote.local_machine()):
                     print(f"Document job {identity} is recorded on {saved_host.host} at {folder}.")
                     return 0
+            elif not document_job_admits(parent.kind):
+                refuse("Fresh document jobs require an admitted producer, showrunner or unit. "
+                       + f"This host uses held design roles. {staff.HELD_DESIGN_HELP}")
             revisions = dict(inputs)
             for path in allowed:
                 revisions[path] = astra_work.job_revision(checkout, path)

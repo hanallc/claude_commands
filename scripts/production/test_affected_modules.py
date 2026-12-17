@@ -419,6 +419,63 @@ class AffectedModulesTests(unittest.TestCase):
     def cache_file(self) -> Path:
         return self.cache_dir() / affected.FACT_CACHE_NAME
 
+    def test_sample_text_does_not_select_a_sibling(self) -> None:
+        self.write("scripts/component/subject.py", "VALUE = 1\n")
+        self.add_test("component/test_affected_modules.py",
+                      'self.write(path, "from scripts.component import subject\\n" if enabled else "")\n')
+        self.add_test("component/test_dynamic.py", 'exec("from scripts.component import subject")\n')
+        self.add_test("component/test_real.py", 'module = import_module("scripts.component.subject")\n')
+        self.certify()
+        self.write("scripts/component/subject.py", "VALUE = 2\n")
+        _ = self.commit()
+        self.assertCountEqual([m.name for m in self.selection().modules], ["test_dynamic.py", "test_real.py"])
+
+    def test_send_doubles_do_not_select_the_real_script(self) -> None:
+        self.write("scripts/message/send.py", "VALUE = 1\n")
+        self.add_test("checks/test_reply.py", 'message = subprocess.CompletedProcess(["send.py"], 1, "", "")\n')
+        self.add_test("checks/test_stub.py", 'message = self.executable(self.bin / "send.py", STUB)\n')
+        self.add_test("checks/test_real.py", 'message = self.bin / "send.py"\nread("scripts/message/send.py")\n')
+        self.add_test("checks/test_call.py", 'message = subprocess.run(["send.py"])\n')
+        self.certify()
+        self.write("scripts/message/send.py", "VALUE = 2\n")
+        _ = self.commit()
+        self.assertCountEqual([m.name for m in self.selection().modules], ["test_real.py", "test_call.py"])
+
+    def test_gate_fixture_only_selects_its_callers(self) -> None:
+        self.write("scripts/production/gate.py", "VALUE = 1\n")
+        helper = "scripts/lib/checkout_test_support.py"
+        source = ("def copy_runtime(): pass\n"
+                  "def run_gate_test_fixture():\n    from scripts.production import gate\n    return gate.VALUE\n")
+        self.write(helper, source)
+        self.add_test("checks/test_copy.py", "from scripts.lib.checkout_test_support import copy_runtime\ncopy_runtime()\n")
+        self.add_test("checks/test_alias.py",
+                      "from scripts.lib.checkout_test_support import run_gate_test_fixture as run\nrun()\n")
+        self.add_test("checks/test_module.py", "from scripts.lib import checkout_test_support as c\nc.run_gate_test_fixture()\n")
+        self.certify()
+        self.write("scripts/production/gate.py", "VALUE = 2\n")
+        _ = self.commit()
+        self.assertCountEqual([m.name for m in self.selection().modules], ["test_alias.py", "test_module.py"])
+        self.write(helper, "from scripts.production import gate\n" + source)
+        self.certify()
+        self.write("scripts/production/gate.py", "VALUE = 3\n")
+        _ = self.commit()
+        self.assertEqual(len(self.selection().modules), 3)
+
+    def test_affected_reads_fill_a_missing_full_record(self) -> None:
+        row = {"suite": "checks", "module": "test_reader.py", "attempt": 1, "status": 0,
+               "config_reads": [], "folder_scans": [], "content_reads": ["assets/data"]}
+        run = {**gate_run(), "kind": "gate_run", "v": 1, "id": "full", "host": "mac",
+               "selection": "full", "aborted": False, "dirty": False, "status": 0,
+               "modules": [{**row, "module": "test_other.py"}]}
+        later = {**run, "id": "later", "selection": "affected", "started_at": "2026-11-03T13:00:00Z",
+                 "ended_at": "2026-11-03T13:01:00Z", "modules": [row]}
+        self.write(".git/buildlog/mac/fixture.jsonl", json.dumps(run) + "\n" + json.dumps(later) + "\n")
+        with buildlog_index.gate_history_reader() as db:
+            before = affected.CompletedBefore(datetime(2026, 11, 3, 13, 1, tzinfo=UTC))
+            self.assertNotIn("scripts/checks/test_reader.py", affected.full_run_reads(db, completed_before=before))
+            reads = affected.full_run_reads(db)
+        self.assertEqual(reads.get("scripts/checks/test_reader.py"), module_read_record([], [], ["assets/data"]))
+
     def test_config_selection_uses_the_newest_full_record_and_direct_names(self) -> None:
         self.write("config/limits.conf", "value=one\n")
         self.write("scripts/reader.py", 'from scripts.lib import conf\nconf.read("limits")\n')

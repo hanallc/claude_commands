@@ -1209,7 +1209,7 @@ bugFrame.addEventListener('load',()=>bugFrame.contentDocument?.addEventListener(
   !bugFrame.contentDocument.querySelector('dialog[open]')) bugDialog.close();
 }));
 document.addEventListener('click',event=>{
- const link=event.target.closest('a[data-review-item-link], #review-draft-list a[data-review-bug-link]');
+ const link=event.target.closest('a[data-review-item-link]');
  if(!link || event.defaultPrevented || event.button!==0 || event.metaKey || event.ctrlKey ||
   event.shiftKey || event.altKey) return;
  event.preventDefault();

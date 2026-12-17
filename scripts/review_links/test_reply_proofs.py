@@ -17,6 +17,7 @@ from typing import cast, override
 from unittest.mock import patch
 from uuid import uuid4
 
+from scripts.production.question_test_support import legacy_question_store
 from scripts.agents.remote import local_machine
 from scripts.lib import atomic_file, conf
 from scripts.lib.fixture_test_support import set_up_fixture
@@ -41,6 +42,7 @@ class ReplyProofTests(unittest.TestCase):
     def setUp(self) -> None:
         _ = self.enterContext(patch.object(record_store, "configured_review_vaults", return_value=()))
 
+    @legacy_question_store()
     def _archive_legacy_question_in_former_store(self, *, local_checkout: bool = False) -> ArchivedLegacyQuestion:
         case = set_up_fixture(self.addCleanup, test_review_submissions.ReviewSubmissionTests())
         git = test_record_store.NumberedRecordsTests().git

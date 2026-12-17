@@ -27,7 +27,7 @@ from scripts.accounts.test_role_map import set_fixture_test_route as set_fixture
 from scripts.backup import state_backup, state_backup_peer
 from scripts.agents import member_launch, pane_record, remote, restart, set_model, shutdown, stop_resume, test_stop_resume, worker_lifecycle
 from scripts.agents.stop_results import shutdown_state_root
-from scripts.herdr import herdr, herdr_types
+from scripts.herdr import pane_reader, herdr, herdr_types
 from scripts.lib import conf_fixture, models_registry, registry_rows, session_footer
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
@@ -122,7 +122,7 @@ class FakeHerdr(herdr.Herdr):
         super().__init__(session)
 
     @override
-    def pane_row(self, pane: str) -> herdr.PaneIdentity:
+    def pane_row(self, pane: str) -> pane_reader.PaneIdentity:
         assert pane in self.fixtures
         return {"pane_id": pane, "workspace_id": "fixture", "terminal_id": f"terminal-{pane}",
                 "session_id": f"native-{pane}"}
@@ -276,13 +276,13 @@ unit.director=flex
         })
 
     def native_pane_process(self, pane: str, kind: str, timeout: float, *,
-                            pane_row: object = None) -> herdr.NativeAgentProcess:
+                            pane_row: object = None) -> pane_reader.NativeAgentProcess:
         del timeout, pane_row
         fixture = FakeHerdr.fixtures[pane]
         assert fixture.family == kind
         identity = fixture.conversation or f"native-{pane}"
         home_key = "CODEX_HOME" if kind == "codex" else "CLAUDE_CONFIG_DIR"
-        return herdr.NativeAgentProcess(herdr.EnvironmentThread(identity), "fixture-start",
+        return pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(identity), "fixture-start",
                                         {home_key: str(self.root)})
 
     def write_catalog(self, directory: Path, opus: str) -> None:
@@ -636,7 +636,7 @@ unit.director=flex
                         fixture.status = f"claude1 | {status}{ellipsis}" if ellipsis else status
 
                 def check_process(pane_id: str, kind: str, timeout: float, *,
-                                  pane_row: object = None) -> herdr.NativeAgentProcess:
+                                  pane_row: object = None) -> pane_reader.NativeAgentProcess:
                     nonlocal now
                     if scenario == "process check timed out" and fixture.status == "Opus 5.5 high":
                         now += timeout
@@ -711,6 +711,23 @@ unit.director=flex
                                            set_model.ProfileMoveTarget("opus", "high", "", False), "job-model-change")
         self.assertEqual(self.registry.read_bytes(), before)
         self.assertEqual(FakeHerdr.calls, [])
+
+    def test_live_document_job_keeps_its_profile_during_a_worker_model_change(self) -> None:
+        parent = staff.native_id(fixture_runtime_id("live-profile-parent"))
+        native = staff.native_id(fixture_runtime_id("live-profile-job"))
+        row = staff.StaffRow(native, "worker", "live-profile-job", staff.ReportsTo(parent), current_session=native,
+                             ownership=staff.RecordedOwnership(1, "codex", "natedev"), role=staff.KnownWorkerRole("impl"),
+                             job_binding=staff.DocumentJobBinding("a" * 64, "reviewer", 1, live_worker=True))
+        record = staff.StaffSnapshot((row,))
+        before = self.registry.read_bytes()
+        with patch.object(staff, "initial_snapshot", return_value=record):
+            with self.assertRaisesRegex(ValueError, "/set_model astra-reviewer MODEL EFFORT"):
+                _ = set_model.preview_move(set_model.ProfileMoveScope("workers", row.name),
+                                           set_model.ProfileMoveTarget("sol", "high", "", False), "live-job-model-change")
+        self.assertEqual(self.registry.read_bytes(), before)
+        with patch.object(set_model, "_update_sessions", return_value={}) as update:
+            self.assert_panes(self.invoke("workers", "sol", "high", absent=(row,)), 0, "100 percent\n")
+        self.assertEqual(update.call_args.args[0], [])
 
     def test_role_defaults_reach_their_launch_readers(self) -> None:
         for role, model, section, key, kind, slug in (
@@ -1465,7 +1482,7 @@ unit.director=flex
             pid, _, _ = fixture.world.foreground[started.pane]
             process = fixture.world.processes[pid]
             fixture.world.locations[started.pane]["agent_session"] = {"value": process.identity.id}
-            fixture.world.processes[pid] = replace(process, identity=herdr.PaneSessionReport(process.identity.id))
+            fixture.world.processes[pid] = replace(process, identity=pane_reader.PaneSessionReport(process.identity.id))
             return started
 
         def receive_prompt(pane_id: str, prompt: str, *, target: str) -> None:
@@ -2237,7 +2254,7 @@ unit.director=flex
         other = self.root / "other-claude"
         self.write_catalog(other, "claude-opus-5-6")
         row, pane = self.row("brain", FakePane("claude", "Fixture history"))
-        process = herdr.NativeAgentProcess(herdr.EnvironmentThread(row.current_session), "fixture-start", {})
+        process = pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(row.current_session), "fixture-start", {})
         with patch.object(FakeHerdr, "native_pane_process", return_value=process):
             self.assert_panes(self.invoke("producers", "opus", panes=((row, pane),)),
                               1, "brain: the selected pane's Claude account is unresolved: the process home is unknown\n")
@@ -2282,7 +2299,7 @@ unit.director=flex
             with self.subTest(label=label):
                 moves.write_move_progress(before)
 
-                def read_process(pane: str, kind: str, timeout: float) -> herdr.NativeAgentProcess:
+                def read_process(pane: str, kind: str, timeout: float) -> pane_reader.NativeAgentProcess:
                     nonlocal during
                     del pane, kind, timeout
                     if label in ("starts after save", "peer starts after save"):
@@ -2290,7 +2307,7 @@ unit.director=flex
                         if label == "peer starts after save":
                             during = replace(during, remote_expires=during.updated + timedelta(minutes=1))
                     moves.write_move_progress(during)
-                    raise herdr.NativeRegistryChanging(process_error)
+                    raise pane_reader.NativeRegistryChanging(process_error)
 
                 with patch.object(FakeHerdr, "native_pane_process", side_effect=read_process) as read:
                     self.assert_panes(self.invoke("units", "opus", "high", panes=((row, pane),)),
@@ -2320,10 +2337,10 @@ unit.director=flex
                         return session_staff.SessionLabelObservations((), registry_failures=(reason,))
                     return session_staff.SessionLabelObservations((pane,))
 
-                def read_process(pane: str, kind: str, timeout: float) -> herdr.NativeAgentProcess:
+                def read_process(pane: str, kind: str, timeout: float) -> pane_reader.NativeAgentProcess:
                     del pane, kind, timeout
                     moves.write_move_progress(moving)
-                    raise herdr.NativeRegistryChanging(reason)
+                    raise pane_reader.NativeRegistryChanging(reason)
 
                 def run_peer(arguments: list[str], *, limit: remote.RemoteCallLimit) -> tuple[int, str]:
                     del limit

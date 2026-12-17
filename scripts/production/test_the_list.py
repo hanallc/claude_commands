@@ -35,7 +35,7 @@ from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import atomic_file, conf, main_publish, operation_deadline
-from scripts.lib.user_zone import shown_time
+from scripts.lib.user_zone import shown_time, user_zone
 from scripts.message import send_result, session_send
 from scripts.notify import review
 from scripts.production import list_records
@@ -59,6 +59,7 @@ LIST_TEXT_LIMITS = {
     "max_chars.next_step": 72,
     "max_chars.evidence_line": 90,
 }
+LIST_CACHE_SETTINGS = "# whole: 1..\ndetail_cache_bytes=16777216\n# whole: 1..\nprojection_cache_rows=8192\n"
 
 
 def scheduled_send_seconds() -> float:
@@ -192,7 +193,8 @@ class TheListTests(unittest.TestCase):
         _ = self.list_config.with_name("console.conf").write_text(f"page.list.owner={MORTY.id}\n")
         settings = {**LIST_TEXT_LIMITS, "series_run_limit": 730, "confirm_wait_minutes": 15, "max_tags": 3,
                     "question_answer.owner_minutes": 10, "question_answer.producer_minutes": 10}
-        _ = self.list_config.write_text("".join(f"# whole: 1..\n{key}={limit}\n" for key, limit in settings.items()))
+        text_settings = "".join(f"# whole: 1..\n{key}={limit}\n" for key, limit in settings.items())
+        _ = self.list_config.write_text(LIST_CACHE_SETTINGS + text_settings)
         _ = self.enterContext(patch.object(the_list, "now", return_value=START))
         self.enterContext(accepting_console_text())
         _ = self.send_patch.start()
@@ -226,6 +228,114 @@ class TheListTests(unittest.TestCase):
         rows = the_list.display_list_records(include_closed=True, only_items=selected)
         self.assertEqual([row.item for row in rows], [second])
         self.assertEqual(the_list.display_list_records(include_closed=True, only_items=frozenset()), [])
+
+    def test_conversation_saves_once_and_waits_for_both_replies(self) -> None:
+        item = self.add()
+
+        def ask(request: str) -> the_list.SavedMessage:
+            saved = the_list.save_message(
+                MORTY.id, item.id, sender=list_exchange.Nate.USER, action=list_exchange.ConversationAction.ASK,
+                words="What changed?", request=request, recipient=RUNNER.id, notify=True)
+            assert saved is not None
+            return saved
+
+        first = ask("first")
+        repeated = ask("first")
+        self.assertTrue(repeated.repeated)
+        self.assertEqual(first.message, repeated.message)
+        second = ask("second")
+        self.assertNotEqual(first.message.id, second.message.id)
+        for index, question in enumerate((second, first)):
+            result = the_list.save_message(
+                MORTY.id, item.id, sender=RUNNER.id, action=list_exchange.ConversationAction.REPLY,
+                words="The gate passed.", request=f"reply-{index}", reply_to=question.message.id)
+            assert result is not None and result.item.conversation is not None
+            expected = (list_exchange.ConversationMembership.WAITING if index == 0
+                        else list_exchange.ConversationMembership.ANSWERED)
+            self.assertIs(result.item.conversation.membership(), expected)
+        saved = list_records.load(MORTY.id, item.id)
+        assert saved.conversation is not None
+        self.assertEqual(len(saved.conversation.messages), 4)
+        self.assertEqual(saved.conversation.messages[0].intent, first.message.intent)
+        self.assertEqual([question.answer is not None for question in saved.questions], [True, True])
+
+    def test_the_detail_cache_evicts_records_by_bytes_and_forgets_deleted_records(self) -> None:
+        first, second = self.add("First"), self.add("Later")
+        folder = list_records.folder(MORTY.id)
+        path = folder / f"{first.id}.md"
+        kept = list_records.load(MORTY.id, first.id)
+        cache = list_records._decoded_items  # pyright: ignore[reportPrivateUsage]
+        limit = cache[path].size
+        with patch.object(list_records, "_detail_cache_limit", return_value=limit):
+            self.assertEqual(list_records.load(MORTY.id, second.id), second)
+            self.assertNotIn(path, cache)
+            self.assertEqual(again := list_records.load(MORTY.id, first.id), first)
+            self.assertIsNot(again, kept)
+        path.unlink()
+        _ = the_list.list_projections()
+        self.assertNotIn(path, cache)
+
+    def test_projection_cache_uses_its_limit_and_forgets_deleted_records(self) -> None:
+        first, second = self.add("First"), self.add("Later")
+        with patch.object(the_list, "_projection_cache_limit", return_value=1):
+            scan = the_list.list_projections()
+        self.assertEqual({row.number for row in scan.rows}, {first.number, second.number})
+        cache = the_list._decoded_projections  # pyright: ignore[reportPrivateUsage]
+        folder = list_records.folder(MORTY.id).resolve()
+        kept = [path for path in cache if path.parent == folder]
+        self.assertEqual(len(kept), 1)
+        kept[0].unlink()
+        scan = the_list.list_projections()
+        self.assertEqual(len(scan.rows), 1)
+        self.assertNotIn(kept[0], cache)
+
+    def test_detail_hit_applies_a_lower_limit_with_one_read(self) -> None:
+        first, second = self.add("First"), self.add("Later")
+        kept = list_records.load(MORTY.id, first.id)
+        _ = list_records.load(MORTY.id, second.id)
+        cache = list_records._decoded_items  # pyright: ignore[reportPrivateUsage]
+        path = list_records.folder(MORTY.id) / f"{first.id}.md"
+        with patch.object(list_records, "_detail_cache_limit", return_value=cache[path].size) as limit:
+            self.assertIs(list_records.load(MORTY.id, first.id), kept)
+            limit.assert_called_once_with()
+        self.assertEqual(list(cache), [path])
+
+    def test_projection_hit_applies_a_lower_limit_with_one_read(self) -> None:
+        first, second = self.add("First"), self.add("Later")
+        _ = the_list.list_projections()
+        cache = the_list._decoded_projections  # pyright: ignore[reportPrivateUsage]
+        with (patch.object(the_list, "_projection_cache_limit", return_value=1) as limit,
+              patch.object(the_list, "_studio_display_item", side_effect=AssertionError("decoded again"))):
+            row = the_list.read_review_handoff(MORTY.id, second.id, user_zone())
+            limit.assert_called_once_with()
+        self.assertEqual(row.item.number, second.number)
+        self.assertEqual(len(cache), 1)
+        with patch.object(the_list, "_projection_cache_limit", return_value=1) as limit:
+            scan = the_list.list_projections()
+            limit.assert_called_once_with()
+        self.assertEqual({row.number for row in scan.rows}, {first.number, second.number})
+
+    def test_projection_repair_decodes_only_the_new_projection(self) -> None:
+        item = self.add("Old title")
+        path = list_records.folder(MORTY.id) / f"{item.id}.md"
+        _ = path.write_text(path.read_text().replace("Old title", "New title"))
+        with patch.object(the_list, "_studio_display_item",
+                          wraps=the_list._studio_display_item) as decode:  # pyright: ignore[reportPrivateUsage]
+            scan = the_list.refresh_list_projections()
+        self.assertFalse(scan.unindexed)
+        row, = scan.rows
+        self.assertEqual(row.summary.title, "New title")
+        decode.assert_called_once()
+
+    def test_the_list_reports_each_missing_cache_limit(self) -> None:
+        item = self.add()
+        with patch.dict(os.environ, {"CONF_DIR": str(self.list_config.parent)}):
+            _ = self.list_config.write_text("# whole: 1..\ndetail_cache_bytes=16777216\n")
+            with self.assertRaisesRegex(conf.Unusable, r"the_list\.conf: projection_cache_rows='<missing>'"):
+                _ = the_list.list_projections()
+            _ = self.list_config.write_text("# whole: 1..\nprojection_cache_rows=8192\n")
+            with self.assertRaisesRegex(conf.Unusable, r"the_list\.conf: detail_cache_bytes='<missing>'"):
+                _ = list_records.load(MORTY.id, item.id)
 
     def test_unanswered_question_orders_the_owner_then_the_producer(self) -> None:
         """List 2495: the owner gets an urgent order first. The producer wait starts at the owner order."""
@@ -2938,12 +3048,12 @@ the_list.fire_scheduled(timedelta(minutes=2))
         item = self.add()
         for setting in ("", "# whole: 1..\nmax_chars.latest_status=0\n"):
             with self.subTest(setting=setting):
-                _ = self.list_config.write_text(setting)
+                _ = self.list_config.write_text(LIST_CACHE_SETTINGS + setting)
                 self.assertEqual(self.command("update", "--id", item.id, "--source", "nate", "--latest-status", "ok"),
                                  (1, "", f"the_list: --latest-status needs a valid max_chars.latest_status in "
                                          + f"{self.list_config}\n"))
                 self.assertEqual(list_records.load(MORTY.id, item.id), item)
-        _ = self.list_config.write_text("# whole: 1..\nmax_chars.latest_status=2\n")
+        _ = self.list_config.write_text(LIST_CACHE_SETTINGS + "# whole: 1..\nmax_chars.latest_status=2\n")
         self.assertEqual(self.command("update", "--id", item.id, "--source", "nate", "--latest-status", "ok"),
                          (0, "", ""))
         self.assertEqual(list_records.load(MORTY.id, item.id).latest_status, "ok")
@@ -4522,6 +4632,20 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual(reported, [(list_records.folder(MORTY.id) / f"{held.id}.md", error,
                                      the_list.SavedHandoffMatch.KNOWN)])
         self.assertEqual(printed.getvalue(), f"List item {MORTY.id}/{held.id}: damaged row\n")
+
+    def test_review_handoff_scan_reports_an_empty_folder_and_a_read_row(self) -> None:
+        row = self.add("Read this List row")
+        empty = the_list.folder(staff.StaffId("fixture-empty"))
+        empty.mkdir(parents=True)
+        the_list.handoff_index_path().unlink(missing_ok=True)
+        found: list[Path] = []
+        failed = Mock()
+        _ = the_list.review_handoff_list_records(
+            {"runner/C11"}, set(), ZoneInfo("UTC"), sources=[], on_read_error=failed,
+            on_read_success=found.append, index=the_list.ReviewHandoffIndex())
+        failed.assert_not_called()
+        self.assertIn(empty, found)
+        self.assertIn(the_list.folder(MORTY.id) / f"{row.id}.md", found)
 
     def test_unreadable_handoff_row_matches_the_index_that_selected_it(self) -> None:
         item = self.add("Report item")
@@ -6478,13 +6602,14 @@ the_list.fire_scheduled(timedelta(minutes=2))
         assert isinstance(answer, question_record.Answer)
         self.assertEqual(answer.text, words)
         self.assertEqual(saved.questions, (replace(closed.questions[0], answer=answer),))
-        exchange, = saved.filed_exchanges
-        self.assertIs(exchange.source, list_exchange.Source.LIST)
-        self.assertEqual(exchange.question, closed.questions[0].words)
-        self.assertEqual(exchange.answer, list_exchange.ExchangeAnswer(
-            words, datetime.fromisoformat(answer.answered_at), list_exchange.AnswerRead.UNREAD))
+        assert saved.conversation is not None
+        question, reply = saved.conversation.messages
+        self.assertEqual((question.local_question, question.words), ("Q1", closed.questions[0].words))
+        self.assertEqual((reply.reply_to, reply.words, reply.time),
+                         (question.id, words, datetime.fromisoformat(answer.answered_at)))
+        self.assertEqual(list_records.unread_answer_ids(saved), {"Q1"})
         self.assertEqual(replace(saved, updated=closed.updated, unread_since=closed.unread_since,
-                                 log=closed.log, questions=closed.questions, filed_exchanges=closed.filed_exchanges), closed)
+                                 log=closed.log, questions=closed.questions, conversation=None), closed)
 
         for read, key, keys, unread in (
             (False, "runner/C11", ("runner/C11",), answered_at),

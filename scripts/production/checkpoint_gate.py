@@ -22,13 +22,14 @@ from threading import Thread
 from typing import Literal, NamedTuple, NotRequired, TypedDict, cast, overload
 
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
+from scripts.build_queue import placement
 from scripts.buildlog.parse import PASSED as NEXTEST_PASSED, TEST_LINE as NEXTEST_RESULT, TIMED_OUT as NEXTEST_TIMED_OUT
 from scripts.copies import copies
 from scripts.direct.verify_metadata import CargoMetadata
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import (
     GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_SCRIPTS, GATE_UNSETTLED_LAUNCH_STATUS, OtherCommand,
-    command_program, parse_command_program, verify_command,
+    VerifyCommand, command_program, parse_command_program, verify_command,
 )
 from scripts.lib.cargo_target_config import cargo_home_folder, cargo_workspace_manifest
 from scripts.lib.process_failure import failure_detail
@@ -38,6 +39,17 @@ from scripts.production import merge_bisect, production_log, showrunners, staff
 from scripts.production.production_doc import ProductionDocument
 
 TREE_CHANGED_STATUS = 77
+_TEST_RUN_KIND = ContextVar[placement.RunKind]("checkpoint_test_run_kind", default=placement.STANDARD_RUN)
+
+
+@contextmanager
+def merge_test_run() -> Generator[None]:
+    """Mark the tests in one merge run."""
+    token = _TEST_RUN_KIND.set(placement.MERGE_TEST_RUN)
+    try:
+        yield
+    finally:
+        _TEST_RUN_KIND.reset(token)
 
 
 class Stop(Exception):
@@ -292,7 +304,23 @@ def gate_step_command(command: list[str], folder: Path, locks: tuple[int, ...]) 
     return [str(scripts / "lib/py"), str(scripts / "copies/copies.py"), "gate-step",
             "--repo", str(folder.absolute()),
             *(word for fd in locks for word in ("--lease-fd", str(fd))),
+            *merge_test_options(command),
             *command[:start], "--", *command[start:]]
+
+
+def merge_test_options(command: Sequence[str]) -> tuple[str, ...]:
+    """Mark a gate that runs tests in a merge checkpoint (List 1670)."""
+    if isinstance(_TEST_RUN_KIND.get(), placement.MergeTestRun) and copies.is_test_gate(gate_command_words(command)):
+        return (copies.MERGE_TEST_FLAG,)
+    return ()
+
+
+def merge_test_environment(command: Sequence[str]) -> dict[str, str]:
+    """Mark a verify command that runs tests in a merge checkpoint (List 1670)."""
+    if (isinstance(_TEST_RUN_KIND.get(), placement.MergeTestRun)
+            and isinstance(verify_command(gate_command_words(command)), VerifyCommand)):
+        return {placement.MERGE_TEST_RUN_ENV: "1"}
+    return {}
 
 
 class GateStepLaunch(NamedTuple):
@@ -396,22 +424,26 @@ def run_test_command(command: list[str], folder: Path, *, merge_head: str = "",
     use_copy = bool(merge_head) and is_gate_command(command)
     if use_copy:
         submitted = [str(scripts / "lib/py"), str(scripts / "copies/copies.py"), "run",
-                     "--repo", str(folder.resolve()), "--commit", merge_head, *command[:start], "--",
-                     *gate_copy_command(command[start:])]
+                     "--repo", str(folder.resolve()), "--commit", merge_head, *merge_test_options(command),
+                     *command[:start], "--", *gate_copy_command(command[start:])]
     try:
         if not use_copy and is_gate_command(command) and checkpoint_gate_targets(command, folder):
             submitted = gate_step_command(command, folder, locks)
             return run_gate_step_command(submitted, folder, locks)
+        merge_test = merge_test_environment(command)
         if use_copy and (config := os.environ.get("CONF_DIR")) and not Path(config).expanduser().is_absolute():
             return subprocess.run(submitted, cwd=folder, capture_output=True, text=True, check=False, pass_fds=locks,
-                                  env=supervisor_environment(os.environ))
+                                  env={**supervisor_environment(os.environ), **merge_test})
         if os.environ.get("BUILDLOG_FIRST_STEP_ASSIGNMENT") and not isinstance(verify_command(command), OtherCommand):
             # Give the prepared assignment to one Verify process. Later commands request their own placement.
-            environment = dict(os.environ)
+            environment = {**os.environ, **merge_test}
             for name in ("BUILDLOG_FIRST_STEP_ASSIGNMENT", "BUILDLOG_FIRST_STEP_ROUTE", "BUILDLOG_FIRST_STEP_SINCE"):
                 _ = os.environ.pop(name, None)
             return subprocess.run(submitted, cwd=folder, capture_output=True, text=True, check=False, pass_fds=locks,
                                   env=environment)
+        if merge_test:
+            return subprocess.run(submitted, cwd=folder, capture_output=True, text=True, check=False, pass_fds=locks,
+                                  env={**os.environ, **merge_test})
         return subprocess.run(submitted, cwd=folder, capture_output=True, text=True, check=False, pass_fds=locks)
     except OSError as error:
         if raise_start_errors and not use_copy:

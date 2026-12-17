@@ -40,7 +40,7 @@ One staff snapshot selects each staff recipient.
 Unit names also accept the form from copies.unit_owner. Ambiguous staff names stop delivery.
 Use a staff name or staff:<id> to reach the current staff conversation.
 An explicit session or registered socket address keeps its native conversation.
-A name without a staff row matches a live freestanding Claude session's registry name.
+A name without a staff row matches the registry name of a Claude producer, session, or freestanding agent.
 An unmatched name is refused without a relay or queue.
 Explicit non-staff addresses keep their transport and queue behavior.
 Worker addresses use native IDs from the local or peer roster for staff lookup.
@@ -4977,7 +4977,7 @@ def _registry_name_matches(to: str, entries: list[roster.RosterEntry]) -> list[r
     if to.startswith(("session:", "worker:", "codex:", "uds:")):
         return []
     return [entry for entry in entries
-            if entry.kind == "claude" and entry.role == "freestanding"
+            if entry.kind == "claude" and entry.role in ("producer", "session", "freestanding")
             and isinstance(entry.registry_name, roster.RegistryName)
             and entry.registry_name.value.casefold() == to.casefold()]
 
@@ -6688,7 +6688,7 @@ def _release_codex_pane_claim(key: str, recipient: StableRecipient, started: dat
 
 def _submit_codex_batch_pane(key: str, recipient: CodexPaneRecipient, text: str, timeout: float,
                              acceptance: SendAcceptance) -> Result:
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader
     from scripts.lib.script_envelope import script_prompt
 
     prompt = script_prompt(f"{text}\n\nBatch receipt: {key}")
@@ -6704,7 +6704,7 @@ def _submit_codex_batch_pane(key: str, recipient: CodexPaneRecipient, text: str,
     except DeliveryReservationLost:
         refuse_codex_batch_submission(key)
         raise
-    except herdr.HerdrCommandNotStarted as error:
+    except pane_reader.HerdrCommandNotStarted as error:
         _save_transport_proof(acceptance, "rejected")
         refuse_codex_batch_submission(key)
         return Result("failed", str(error))
@@ -6718,7 +6718,7 @@ def _submit_codex_batch_pane(key: str, recipient: CodexPaneRecipient, text: str,
 def _submit_codex_pane(message: Message, recipient: CodexPaneRecipient, text: str, timeout: float, *,
                        repeat: timedelta | None, logical_recipient: str, aliases: tuple[str, ...]) -> Result:
     """Save the key claim before the pane can receive the prompt."""
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader
 
     key = message.key
     if message.review_batch and key is not None:
@@ -6758,11 +6758,11 @@ def _submit_codex_pane(message: Message, recipient: CodexPaneRecipient, text: st
             _ = _release_codex_pane_claim(key, identity, started, error)
         raise
     except (herdr_types.HerdrFailure, OSError) as error:
-        if isinstance(error, herdr.HerdrCommandNotStarted):
+        if isinstance(error, pane_reader.HerdrCommandNotStarted):
             _save_transport_proof(message.acceptance, "rejected")
         if key is None:
             return Result("failed", str(error))
-        if isinstance(error, herdr.HerdrCommandNotStarted):
+        if isinstance(error, pane_reader.HerdrCommandNotStarted):
             return _release_codex_pane_claim(key, identity, started, error, acceptance=message.acceptance)
         confirmation_error = str(error) or CODEX_PANE_UNCONFIRMED
     else:
@@ -8230,7 +8230,7 @@ def _prompt_pane(place: HerdrPlace, text: str, *, target: str, timeout: float,
                  before_prompt: Callable[[], None] = lambda: None,
                  acceptance: SendAcceptance = ORDINARY_SEND_ACCEPTANCE) -> None:
     """Submit text and require the selected pane to start a turn."""
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader, herdr
 
     def submission_starts() -> None:
         acceptance.start()
@@ -8243,7 +8243,7 @@ def _prompt_pane(place: HerdrPlace, text: str, *, target: str, timeout: float,
         client.prompt(place.pane, text, target=target, proof=proof, on_submission=submission)
     except (herdr_types.HerdrFailure, OSError) as error:
         if not submission.may_have_submitted:
-            raise herdr.HerdrCommandNotStarted(str(error)) from error
+            raise pane_reader.HerdrCommandNotStarted(str(error)) from error
         raise
 
 
@@ -8673,7 +8673,7 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                         ) -> Result | WorkerResultHolderRelay | WorkerResultSubmitted:
     """Deliver to a proved pane or retain the message through its holder."""
     from scripts.herdr import worker_panes
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader, herdr
 
     holder = membership.parent_of(worker)
     worker_only = isinstance(receipt, (WorkerResultProbe, WorkerResultSubmission)) and receipt.worker_only
@@ -8799,7 +8799,7 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                             checking_target or isinstance(error, _WorkerResultReadinessFailure)):
                         return WorkerResultNotReady("retry", reason)
                     if isinstance(receipt, OrdinaryWorkerMessage):
-                        if isinstance(error, herdr.HerdrCommandNotStarted):
+                        if isinstance(error, pane_reader.HerdrCommandNotStarted):
                             _save_transport_proof(acceptance, "rejected")
                         if isinstance(batch_prompt, LegacyWorkerBatchPrompt):
                             if submission.may_have_submitted:
@@ -8816,7 +8816,7 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                         missing_target = (isinstance(error, herdr_types.HerdrFailure)
                                           and error.code in ("pane_not_found", "agent_not_found"))
                         if (not attempting_input or missing_target
-                                or isinstance(error, (herdr.HerdrCommandNotStarted, herdr.AgentBlocked))):
+                                or isinstance(error, (pane_reader.HerdrCommandNotStarted, pane_reader.AgentBlocked))):
                             result_submission.may_have_submitted = False
                             return WorkerResultNotSubmitted("retry", reason)
                     else:

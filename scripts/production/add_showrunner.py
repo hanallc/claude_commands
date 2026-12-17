@@ -48,7 +48,7 @@ from scripts.production.staff_sources import ensure_staff_showrunner as ensure_s
 from scripts.production import showrunners
 from scripts.production import showrunner_tree
 from scripts.production.production_doc import DefaultShowrunnerLog, LegacyProduction, Production, ProductionDocument, Refusal, read_new_production, read_production
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import pane_reader, herdr, pane_launch
 
 if TYPE_CHECKING:
     from scripts.accounts.accounts import ClaudeLaunchAccount, CodexWorkersAccount
@@ -127,29 +127,29 @@ def finish_publication(receipt: completion_receipt.OwnedReceipt) -> completion_r
     return completion_receipt.OwnedReceipt(owner, fields)
 
 
-def launch_place(identity: ShowrunnerLaunch) -> herdr.HerdrPlace | herdr.NotInHerdr:
+def launch_place(identity: ShowrunnerLaunch) -> herdr.HerdrPlace | pane_reader.NotInHerdr:
     from scripts.message import sessions
 
     observed = sessions.session_liveness(identity.session_id)
     if isinstance(observed, sessions.SessionLivenessUnknown):
         raise Refusal(f"cannot locate session {identity.session_id}: {observed.reason}")
     if isinstance(observed, sessions.SessionNotLive):
-        return herdr.NotInHerdr()
-    place = herdr.process_placement(observed.pid)
-    if isinstance(place, herdr.UnprovedHerdrPlacement):
+        return pane_reader.NotInHerdr()
+    place = pane_reader.process_placement(observed.pid)
+    if isinstance(place, pane_reader.UnprovedHerdrPlacement):
         raise Refusal(place.reason)
-    if isinstance(place, herdr.NotInHerdr):
+    if isinstance(place, pane_reader.NotInHerdr):
         raise Refusal(f"session {identity.session_id} runs outside herdr")
     return place
 
 
-def codex_launch_place(identity: ShowrunnerLaunch) -> herdr.HerdrPlace | herdr.NotInHerdr:
+def codex_launch_place(identity: ShowrunnerLaunch) -> herdr.HerdrPlace | pane_reader.NotInHerdr:
     observed = herdr.read_conversation(identity.session_id, "codex")
     if isinstance(observed, herdr.StoppedConversation):
-        return herdr.NotInHerdr()
+        return pane_reader.NotInHerdr()
     if not isinstance(observed, herdr.LiveConversation) or len(observed.pids) != 1:
         raise Refusal(f"{identity.session_id}: no unique Codex process")
-    place = herdr.process_placement(observed.pids[0])
+    place = pane_reader.process_placement(observed.pids[0])
     if not isinstance(place, herdr.HerdrPlace):
         raise Refusal(f"{identity.session_id}: the Codex pane is unavailable")
     return place
@@ -235,26 +235,26 @@ def pending_codex_claim(child: ProductionDocument) -> Path:
 
 def recover_pending_codex(child: ProductionDocument, caller: str, resume: str, home: Path,
                           settings: models_registry.ResolvedProfile, where: Path,
-                          ) -> tuple[add_unit.VerifiedCodexLaunch, datetime, str] | herdr.NotInHerdr:
+                          ) -> tuple[add_unit.VerifiedCodexLaunch, datetime, str] | pane_reader.NotInHerdr:
     path = pending_codex_claim(child)
     fields = add_unit.read_opening(path)
     if not fields:
-        return herdr.NotInHerdr()
+        return pane_reader.NotInHerdr()
     if (fields.get("caller"), fields.get("resume"), fields.get("home"), fields.get("profile")) != (
             caller, resume, str(home), settings.triple.value()):
         raise Refusal(f"{child.name}: the pending Codex launch binding changed")
     place = herdr.HerdrPlace(fields["herdr_session"], fields["pane"])
     client = herdr.Herdr(place.session)
     row = client.pane_row(place.pane)
-    if isinstance(row, herdr.NoPane):
+    if isinstance(row, pane_reader.NoPane):
         path.unlink()
-        return herdr.NotInHerdr()
+        return pane_reader.NotInHerdr()
     previous_terminal = fields.get("terminal")
     if previous_terminal and row.get("terminal_id") != previous_terminal:
         raise Refusal(f"{child.name}: the pending Codex terminal changed")
     if isinstance(client.pane_activity(place.pane), herdr.PaneAtShell):
         path.unlink()
-        return herdr.NotInHerdr()
+        return pane_reader.NotInHerdr()
     if not previous_terminal:
         raise Refusal(f"{child.name}: the pending Codex launch has no saved terminal ID")
     pane = add_unit.verify_codex_director(place, home, where, settings.settings)
@@ -471,7 +471,7 @@ def _main(argv: list[str]) -> int:
             selected = account_for_launch(resume, cast(str, args.account), cast(str, args.config_dir), test_role=test_role)
             home = selected.dir
         identity = ShowrunnerLaunch(resume or "", home, datetime.now(UTC))
-        place: herdr.HerdrPlace | herdr.NotInHerdr = herdr.NotInHerdr()
+        place: herdr.HerdrPlace | pane_reader.NotInHerdr = pane_reader.NotInHerdr()
         prompt_attempted = False
         opening_receipt: herdr.PromptSubmitted | None = None
         terminal = ""
@@ -507,7 +507,7 @@ def _main(argv: list[str]) -> int:
                     raise Refusal(f"{child.name}: unfinished launch belongs to {identity.config_dir}")
                 place = codex_launch_place(identity) if family == "codex" else launch_place(identity)
                 prompt_attempted = fields.get("prompt_attempted") is True
-                if family == "codex" and prompt_attempted and isinstance(place, herdr.NotInHerdr):
+                if family == "codex" and prompt_attempted and isinstance(place, pane_reader.NotInHerdr):
                     transcript = herdr.SessionTranscript(identity.config_dir, identity.session_id)
                     prompt = f"/showrunner:produce {child.doc}" + (" resume" if resume else "")
                     receipt = add_unit.codex_opening_receipt(transcript, prompt, identity.started_at)
@@ -526,16 +526,16 @@ def _main(argv: list[str]) -> int:
                 if (isinstance(place, herdr.HerdrPlace)
                         and herdr.Herdr(place.session).native_session(place.pane, family, 90) != identity.session_id):
                     raise Refusal(f"session {identity.session_id} does not own {child.name}'s tab")
-        if (isinstance(place, herdr.NotInHerdr) and family == "codex"
+        if (isinstance(place, pane_reader.NotInHerdr) and family == "codex"
                 and test_role and not cast(bool, args.check)):
             pending = recover_pending_codex(child, receipt_caller, resume or "", home, profile, where)
-            if not isinstance(pending, herdr.NotInHerdr):
+            if not isinstance(pending, pane_reader.NotInHerdr):
                 pane, started_at, terminal = pending
                 place = pane.place
                 identity = ShowrunnerLaunch(pane.transcript.session_id, pane.transcript.config_dir, started_at)
         ending = EndingUnitTab(place.pane) if isinstance(place, herdr.HerdrPlace) else NO_ENDING_TAB
         checked(child, producer if producer is not None else caller, ending=ending, start_in=cwd, config_dir=home)
-        if resume and isinstance(place, herdr.NotInHerdr):
+        if resume and isinstance(place, pane_reader.NotInHerdr):
             from scripts.message import sessions
             if family == "codex":
                 if not isinstance(herdr.read_conversation(resume, "codex"), herdr.StoppedConversation):

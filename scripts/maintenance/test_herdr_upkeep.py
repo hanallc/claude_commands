@@ -369,7 +369,13 @@ class UpkeepTests(unittest.TestCase):
             self.assertEqual(set(launches), {*before, rows["failed"].current_session})
             _ = errors.truncate(0)
             _ = errors.seek(0)
-            job.upkeep()
+            for name in ("alpha", "failed", "omega"):
+                _ = staff.set_home(rows[name].id, staff.SessionHome(case.root / ".claude3"))
+            with (patch.object(staff, "row_operation", wraps=staff.row_operation) as lock,
+                  patch.object(case.client, "scan_row_panes", wraps=case.client.scan_row_panes) as scan):
+                job.upkeep()
+                lock.assert_not_called()
+                scan.assert_not_called()
             self.assertEqual(attempts.count("omega"), 1)
             self.assertEqual(restores, ["agents"] * 3)
 

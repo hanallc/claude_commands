@@ -1145,7 +1145,7 @@ class AgentNotesTests(unittest.TestCase):
 
     def test_notes_pass_shares_process_scan_without_changing_outputs_or_decisions(self) -> None:
         from scripts.accounts import unit_watchdog
-        from scripts.herdr import herdr
+        from scripts.herdr import pane_reader, herdr
         proc = self.root / "proc"
         proc.mkdir()
         home = self.root / ".codex"
@@ -1168,8 +1168,8 @@ class AgentNotesTests(unittest.TestCase):
             events.append("refusal")
             return ["fixture refusal decision", *unit_watchdog.run(self.now, dry_run=False)]
         with (patch.object(sys, "argv", ["agent_notes.py"]),
-              patch.object(herdr, "proc_root", return_value=proc),
-              patch.object(herdr, "_process_sessions", wraps=herdr._process_sessions) as scans,  # pyright: ignore[reportPrivateUsage]
+              patch.object(pane_reader, "proc_root", return_value=proc),
+              patch.object(pane_reader, "process_sessions", wraps=pane_reader.process_sessions) as scans,
               patch.object(agent_notes, "live_reports", return_value=[report]) as reports,
               patch.object(agent_notes, "resolve_workers_home", return_value=home),
               patch.object(five_hour, "watch", return_value=[]),
