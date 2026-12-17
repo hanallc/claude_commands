@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import pwd
 from tempfile import mkdtemp
-from threading import Barrier, Event
+from threading import Barrier
 from types import SimpleNamespace
 from typing import cast, override
 from unittest import mock
@@ -295,43 +295,33 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         rows = cast(list[dict[str, str]], json.loads((folder / "tests.json").read_text()))
         return [row["test"] for row in rows]
 
-    def test_split_review_serializes_staff_opens_before_replies(self) -> None:
+    def test_split_review_opens_a_fresh_job_for_each_part_and_waits_for_both(self) -> None:
         args, key = self.split_range("VALUE = 'new'\n")
         director = replace(self.producer, kind="unit")
-        start = Barrier(2, timeout=5)
-        collision = Event()
         opened: list[Path] = []
 
-        def write_prompt(path: Path, prompt: str) -> None:
-            _ = self.write(path, prompt)
-            _ = start.wait()
-
-        def open_part(reply: Path, log: Path, target: str, _cwd: Path, _lock: file_lock.ExclusiveLock) -> int:
-            self.assertEqual(target, "staff-worker")
-            with file_lock.exclusive(self.root / "caller-row.lock", wait=False) as held:
-                if held is file_lock.LockResult.BUSY:
-                    _ = self.write(log, "another operation holds this row\n")
-                    collision.set()
-                    return 2
-                opened.append(reply)
-                if len(opened) == 1:
-                    _ = collision.wait(2)
-                return worker.DispatchSubmission.SUBMITTED
+        def open_part(folder: Path, _prompt: str, _cwd: Path, caller: staff.StaffRow, *, documents: tuple[Path, ...]) -> int:
+            self.assertEqual(caller, director)
+            self.assertIn(folder / "tests.json", documents)
+            opened.append(folder)
+            return worker.DispatchSubmission.SUBMITTED
 
         with (mock.patch.object(astra_review, "review_attempt_folder", side_effect=lambda: Path(mkdtemp(dir=self.root))),
               mock.patch.object(staff, "runtime_id", return_value=director.current_session),
               mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((director,))),
-              mock.patch.object(astra_review, "write_text_atomic", side_effect=write_prompt),
-              mock.patch.object(astra_review, "_managed_review", side_effect=open_part)):
+              mock.patch.object(astra_review, "fresh_review", side_effect=open_part)):
             code, output = self.cli("run", *args)
 
         self.assertEqual(code, 1, output)
         self.assertNotIn("The reviewer exited", output)
-        self.assertFalse(collision.is_set())
         self.assertEqual(len(opened), 2)
-        for reply in opened:
-            self.assertIn(f"The land waits for the independent review in {reply.parent}.", output)
-            self.assertFalse(reply.exists())
+        self.assertNotEqual(opened[0], opened[1])
+        record = behavior_check.record_path(key)
+        parts = [behavior_review.part_pointer(record, number) for number in (1, 2)]
+        self.assertCountEqual(opened, [behavior_review.review_folder(pointer) for pointer in parts])
+        for folder in opened:
+            self.assertIn(f"The land waits for the independent review in {folder}.", output)
+            self.assertFalse((folder / "completed-reply.txt").exists())
         self.assertIs(behavior_check.read_record(key), behavior_check.NoReview.MISSING)
 
     def test_split_review_reopens_only_the_part_whose_open_failed(self) -> None:
