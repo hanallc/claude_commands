@@ -904,6 +904,8 @@ The publisher reads a version 1 or 2 ledger as one JSON document because it hold
 It publishes both files together in a new scratch folder after it checks that the source revision still matches.
 It keeps the original booking facts and uses the saved pricing inputs to calculate the spending totals.
 For a migrated ledger, the queue spending check reads ended bookings under both spending locks.
+Queue passes on the same thread reuse the parsed ledger and selected bookings while file versions and selection criteria match.
+A nonempty SQLite write-ahead log prevents history reuse.
 It adds their charges in the version 2 order to preserve the same Decimal rounding.
 The backup stages the ledger before it takes an SQLite snapshot of the history.
 Backup and restore check that the snapshot contains the ledger's ended bookings.
