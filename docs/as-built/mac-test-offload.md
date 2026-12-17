@@ -1249,7 +1249,7 @@ Use local checkouts and choose tests that will still run when you restart the Ma
 ```bash
 ~/.claude/scripts/lib/py ~/.claude/scripts/mac_test/restart_proof.py \
   --mac-repo ~/rust/cargo-liner --mac-package cargo-berth \
-  --guest-repo ~/.claude --guest-module production/test_gate.py \
+  --guest-repo ~/.claude --guest-module production/test_gate_checkout.py \
   --start-seconds 1800 --restart-seconds 600 --recovery-seconds 1800 --poll-seconds 5
 ```
 
