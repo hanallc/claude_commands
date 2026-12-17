@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import redirect_stdout
+from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 from typing import final
@@ -20,6 +21,7 @@ from scripts.production.checkpoint_run_test_support import (
     GROUP_GATE, GROUP_MAIN, GROUP_X, GROUP_Y, GroupGateCall, MergeGroupBatchFixture, setUpModule as setUpModule,
 )
 from scripts.production.merge_checkpoint_test_support import STUB, invoke_checkpoint
+from scripts.production.production_doc import Production
 
 
 @final
@@ -432,6 +434,54 @@ if not changed.exists():
         self.assertCountEqual([line for line in output.getvalue().splitlines() if line.startswith("send ")], [
             f"send {row.unit}: phase 2 on main {tip}; continue with the next step" for row in (alpha, beta)
         ])
+
+    def test_each_owner_gets_one_urgent_notice_at_push_even_if_the_group_resumes(self) -> None:
+        # List 3064. The owners need their hashes before the group starts promotion.
+        self.promotions = ""
+        self.production_doc(merge_tests_line=f"- **Merge tests:** `{GROUP_GATE}`", change_review=self.review)
+        rows = self.row("alpha", 1), self.row("beta", 2), self.row("gamma", 3)
+        notices: list[tuple[str, str, bool]] = []
+
+        def parent(request: merge_checkpoint.MergeRequest) -> Production:
+            production = request.production
+            if isinstance(production, merge_checkpoint.GateProduction):
+                production = production.showrunner
+            if request.unit.name == "beta":
+                return replace(production, owner=replace(production.owner, name="familyplan"))
+            return production
+
+        def send(recipient: str, _sender: str, message: str, _failure_label: str, *, urgent: bool = False) -> None:
+            notices.append((recipient, message, urgent))
+
+        with (self.gate(lambda _: self.red()),
+              patch.object(merge_checkpoint.MergeRequest, "parent_production", property(parent)),
+              patch.object(merge_checkpoint, "send_showrunner_message", side_effect=send)):
+            with patch.object(merge_checkpoint, "_complete_group_part", side_effect=OSError("stop after push")):
+                stopped = self.batch(*rows)
+            self.assertEqual(stopped.returncode, 1, self.last_batch_output)
+            self.assertIs(self.group().step, merge_group_record.Step.PUSHED)
+            self.assertEqual(len(notices), 2)
+            tip = self.origin_tip("production")
+            resumed = self.batch(*rows, approve=False)
+
+        self.assertEqual(resumed.returncode, 0, self.last_batch_output)
+        members = self.group().members
+        self.assertEqual(len(members), 3)
+        for owner, units in (("example", {"alpha", "gamma"}), ("familyplan", {"beta"})):
+            lines = [f"Published to production at {tip}."]
+            lines.extend(f"{member.row.unit} phase 2, row {member.title}, merge {member.completion_receipt}"
+                         for member in members if member.row.unit in units)
+            self.assertIn((owner, "\n".join(lines), True), notices)
+        self.assertEqual(len(notices), 2)
+
+    def test_a_failed_owner_notice_does_not_stop_the_group(self) -> None:
+        alpha = self.row("alpha", 1)
+        with (self.gate(lambda _: self.red()),
+              patch.object(merge_checkpoint, "send_showrunner_message", side_effect=OSError("sender unavailable"))):
+            result = self.batch(alpha)
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertIn("publish notice for example: sender unavailable", self.last_batch_output)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED)
 
     def test_a_push_with_no_connection_keeps_the_group_open_for_run_group(self) -> None:
         # List 2831 (Dec 14): a DNS fault failed a group push, and the stop told the units the showrunner would inspect it.
