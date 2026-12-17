@@ -3551,7 +3551,10 @@ A failed save shows its reason in the queue head and reads the queue again.
 8. Repeat the same command after a write failure. Keep the original `history.zip`.
 
 The tool makes one archive before it writes any List item.
+It includes the staff file when present and refuses symbolic links in the copy.
 It checks the sources against the archive on each retry.
+The saved source path in a List item identifies the original destination on a retry.
+The tool reports ambiguous history matches and continues after each invalid JSON line.
 The tool keeps all sources. It sends no messages.
 It checks saved List references, filing reservations, review keys, delivery paths, and owner records.
 Each log line with a question counts as one record. Each picture question counts separately.

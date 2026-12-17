@@ -26,7 +26,8 @@ REVIEW = Path(".local/share/review-links")
 ASKS = Path(".local/state/message/review-asks.jsonl")
 VAULT = Path("rust/hanadocs/issues")
 CHANGES = Path("rust/hanadocs/change-review")
-PATTERNS = (f"{CHANGES}/change-review - *.md", f"{STATE}/*/list/L*.md", f"{STATE}/*/questions/*.md", f"{VAULT}/*.md",
+STAFF = ".local/state/staff/staff.json"
+PATTERNS = (STAFF, f"{CHANGES}/change-review - *.md", f"{STATE}/*/list/L*.md", f"{STATE}/*/questions/*.md", f"{VAULT}/*.md",
             f"{STATE}/outstanding/*.jsonl", f"{STATE}/.list-exchanges/*", str(ASKS),
             f"{REVIEW}/.review-link-delivery-*", f"{REVIEW}/images/*/.review-link-image.json",
             f"{REVIEW}/images/.review-link-image-answers-*.json")
@@ -79,6 +80,7 @@ class Row:
     item: list_records.ListItem
     records: dict[str, str] = field(default_factory=dict)
     exchanges: dict[str, ex.FiledExchange] = field(default_factory=dict)
+    slots: dict[str, tuple[str, str]] = field(default_factory=dict)
     intents: dict[str, tuple[ex.SendIntent, str]] = field(default_factory=dict)
 
     def include(self, value: ex.Exchange) -> None:
@@ -158,6 +160,10 @@ class Row:
                         raise ValueError("Two messages have the same time without a reply link.")
             elif len(ordered) > 1 and not (len(ordered) == 2 and ordered[1].reply_to == ordered[0].id):
                 raise ValueError("Cannot prove the message order.")
+        for name, (words, answer) in self.slots.items():
+            if not any(m.words.split() == words.split() and (not answer or any(
+                    reply.reply_to == m.id and reply.words == answer for reply in ordered)) for m in ordered):
+                raise ValueError(f"Missing conversation words for {name}")
         if (old.messages if old else ()) == ordered and before.question_history == encoded:
             return False
         the_list.save_question_history(self.keeper, before, encoded, ordered, origin, frozenset(cancelled))
@@ -170,6 +176,8 @@ class Move:
         self.members: staff.StaffSnapshot = members
         self.rows: dict[str, Row] = {}
         self.index: defaultdict[str, set[str]] = defaultdict(set)
+        self.previous: defaultdict[str, set[str]] = defaultdict(set)
+        self.note_counts: Counter[str] = Counter()
         self.change_logs: dict[str, tuple[str, str]] = {}
         self.counts: Counter[str] = Counter()
         self.missing: dict[str, str] = {}
@@ -185,7 +193,7 @@ class Move:
             self.index[change_routing.delivery_name(base / self.name(path), path.stem)].add(address)
 
     def destination(self, name: str, keys: list[str]) -> Row | None:
-        matches = {address for key in keys for address in self.index.get(key, ())}
+        matches = self.previous.get(name) or {address for key in keys for address in self.index.get(key, ())}
         if len(matches) != 1 or not matches.issubset(self.rows):
             self.missing[name] = "missing link" if not matches else "missing or conflicting item " + ", ".join(sorted(matches))
             return None
@@ -198,6 +206,8 @@ class Move:
         item = list_records.load(keeper, path.stem)
         address = f"{keeper}/{item.id}"
         row = self.rows[address] = Row(keeper, item)
+        for name in read(item.question_history or "{}"):
+            self.previous[name].add(address)
         self.bind(path, address)
         for key in (address, f"list/{address}", item.id, *item.reviews):
             self.index[key].add(address)
@@ -221,6 +231,9 @@ class Move:
         self.counts["notes"] += 1
         # TEMPORARY. Phase 5 removes the source Question reader.
         record = update_registration.read_question_record(path)
+        question = record.item.get("question", record.item["text"])
+        signature = json.dumps([record.owner, record.item["text"], question])
+        self.note_counts[signature] += 1
         key = update_registration.staff_question_source_key(record)
         if "review_submission" in record.item:
             request = new_item_dialog.read_submission(record.item["review_submission"]).request_id
@@ -235,8 +248,7 @@ class Move:
         address = self.assigned[name]
         self.bind(path, address)
         self.index[update_registration.staff_question_source_key(record)].add(address)
-        question = record.item.get("question", "")
-        self.index[json.dumps([record.owner, record.item["text"], question])].add(address)
+        self.index[signature].add(address)
         saved = tuple(value for value in row.exchanges.values() if value.source_key == key)
         events = review_events.decode(record.item.get("review_log", ""))
         for exchange in saved:
@@ -247,6 +259,15 @@ class Move:
         accepted = answer_sources.ExchangeVerifier(record, user_zone(), self.members, saved).resolve(key, ())
         for exchange in accepted:
             row.include(exchange)
+        if "review_submission" in record.item and not any(
+                value.source_key == key and value.question == question for value in row.exchanges.values()):
+            superseded = any(e.who == "nate" and e.words == "Superseded followup: " + question for e in events)
+            if not superseded and record.status != "closed":
+                raise ValueError("Cannot verify the original submission status.")
+            row.include(ex.Exchange(ex.Source.SCOPED_REPLY, key, "initial", ex.Direction.ANSWER_TO_NATE,
+                question, review_items.moment(record.item["since"], user_zone()), ex.Nate.USER, record.owner,
+                ex.QuestionWithoutAnswer.CLOSED,
+                binding=ex.ExchangeBinding(ex.QuestionRecord("initial"), ex.ReplyWithoutEvent.NO_ANSWER)))
         row.records[name] = raw
 
     def picture(self, path: Path) -> None:
@@ -283,19 +304,25 @@ class Move:
     def log(self, path: Path) -> None:
         # TEMPORARY. Phase 5 removes both legacy log readers.
         for number, line in enumerate(path.read_text().splitlines(), 1):
-            entry = read(line)
-            if path.name == ASKS.name:
-                keys = re.findall(r"--item\s+['\"]?([^\s'\"]+)", str(entry.get("text", "")))
-                kind = "review_asks"
-            elif "question" in entry:
-                keys = [json.dumps([path.name.split(".")[0], entry["text"], entry["question"]])]
-                kind = "answers" if ".answered." in path.name else "history"
-            else:
-                continue
-            self.counts[kind] += 1
             name = f"{self.name(path)}:{number}"
-            if row := self.destination(name, keys):
-                row.records[name] = line
+            try:
+                entry = read(line)
+                if path.name == ASKS.name:
+                    keys = re.findall(r"--item\s+['\"]?([^\s'\"]+)", str(entry.get("text", "")))
+                    kind = "review_asks"
+                elif "question" in entry:
+                    keys = [json.dumps([path.name.split(".")[0], entry["text"], entry["question"]])]
+                    kind = "answers" if ".answered." in path.name else "history"
+                else:
+                    continue
+                self.counts[kind] += 1
+                if kind != "review_asks" and self.note_counts[keys[0]] > 1:
+                    self.missing[name] = "ambiguous question history"
+                    continue
+                if row := self.destination(name, keys):
+                    row.records[name] = line
+            except (ValueError, KeyError) as error:
+                self.failures[name] = str(error)
 
     def changes(self, path: Path) -> None:
         # TEMPORARY. Phase 5 removes the Change row lookup.
@@ -314,8 +341,7 @@ class Move:
             for base in (self.root, Path.home()):
                 name = change_routing.delivery_name(base / self.name(path), cells[0])
                 self.index[name].update(links)
-                if "Review log" in row:
-                    self.change_logs[name] = key, change_review._plain(row["Review log"])  # pyright: ignore[reportPrivateUsage]
+                self.change_logs[name] = key, change_review._plain(row.get("Review log", ""))  # pyright: ignore[reportPrivateUsage]
 
     def delivery(self, path: Path) -> None:
         # TEMPORARY. Phase 5 removes the delivery file reader.
@@ -336,12 +362,13 @@ class Move:
         row = self.destination(name, keys)
         if row is None:
             return
+        slot = fields(data.get("question", {}))
         if change := self.change_logs.get(path.name):
             key, log = change
             if log:
                 row.records[name + "#review-log"] = log
-            slot = fields(data.get("question", {}))
-            if slot and slot.get("kind") != "feedback" and isinstance(answer := slot.get("answer"), str) and answer:
+            if slot and slot.get("kind") != "feedback":
+                answer = str(slot.get("answer") or "")
                 events = review_items.dated_review_log(log, user_zone())
                 identity = str(slot["question_id"])
                 words = str(slot["text"])
@@ -349,11 +376,23 @@ class Move:
                            and e.feedback_request_id in ("", identity)]
                 replies = [e for e in events if e.words == "Answer: " + answer
                            and e.feedback_request_id in ("", "answer:" + identity)]
-                if len(prompts) == len(replies) == 1 and replies[0].time >= prompts[0].time:
-                    row.include(ex.Exchange(ex.Source.SCOPED_REPLY, key, identity, ex.Direction.ANSWER_TO_NATE,
-                        words, prompts[0].time, ex.Nate.USER, ex.resolved_answerer(replies[0].who, self.members),
-                        ex.ExchangeAnswer(answer, replies[0].time, ex.AnswerRead.UNKNOWN),
-                        binding=ex.ExchangeBinding(ex.QuestionSlot(identity), ex.ReplyWithoutEvent.SLOT)))
+                if len(prompts) > 1 or len(replies) > 1:
+                    raise ValueError("Ambiguous question or answer time.")
+                if answer:
+                    responder = ex.resolved_answerer(replies[0].who, self.members) if replies else ex.UNRECORDED_ANSWERER
+                    response = ex.ExchangeAnswer(answer, replies[0].time if replies else ex.TimeNotRecorded.ABSENT,
+                                                 ex.AnswerRead.UNKNOWN)
+                else:
+                    if isinstance(row.item.owner, list_records.UnassignedOwner) or not prompts:
+                        raise ValueError("Missing Change question owner or prompt.")
+                    responder = row.item.owner
+                    response = ex.QuestionWithoutAnswer.OPEN
+                row.include(ex.Exchange(ex.Source.SCOPED_REPLY, key, identity, ex.Direction.ANSWER_TO_NATE,
+                    words, prompts[0].time if prompts else ex.TimeNotRecorded.ABSENT, ex.Nate.USER, responder,
+                    response, binding=ex.ExchangeBinding(ex.QuestionSlot(identity),
+                        ex.ReplyWithoutEvent.SLOT if answer else ex.ReplyWithoutEvent.NO_ANSWER)))
+        if slot and slot.get("kind") != "feedback":
+            row.slots[name] = str(slot["text"]), str(slot.get("answer") or "")
         if attempt and attempt.get("state") not in ("sent", "failed"):
             identity = str(source["question_id"])
             if source.get("item_id") != row.item.id:
@@ -422,11 +461,15 @@ def move(root: Path, output: Path, *, live: bool = False) -> Move:
         raise ValueError("Use a copy of the home directory. Only --live permits the actual home directory.")
     if output.is_relative_to(root) or any(output.is_relative_to(home / folder) for folder in (STATE, REVIEW, VAULT)):
         raise ValueError("Keep the archive outside the record folders.")
+    if not live:
+        for path in root.rglob("*"):
+            if path.is_symlink():
+                raise ValueError(f"Cannot use a linked path {path}")
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
     files = archive(root, output)
     with patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(root / STATE), "REVIEW_LINKS_ROOT": str(root / REVIEW),
-                                "STAFF_FILE": str(root / ".local/state/staff/staff.json")}):
-        members = staff.local_snapshot() if (root / ".local/state/staff/staff.json").is_file() else staff.StaffSnapshot(())
+                                "STAFF_FILE": str(root / STAFF)}):
+        members = staff.local_snapshot() if (root / STAFF).is_file() else staff.StaffSnapshot(())
         result = Move(root, members)
         result.run(files, output)
         return result

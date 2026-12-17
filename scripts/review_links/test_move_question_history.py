@@ -12,7 +12,7 @@ from typing import override
 from zipfile import ZipFile
 
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import list_exchange as ex, list_records, staff, the_list
+from scripts.production import change_routing, list_exchange as ex, list_records, staff, the_list
 from scripts.review_links import move_question_history as history
 from scripts.review_links.test_answer_sources import KEEPER, MEMBERS, OWNER
 
@@ -71,6 +71,7 @@ registration: {json.dumps(entry)}
     def test_staff_note_logs_and_missing_vault_destination(self) -> None:
         path = self.note(history.STATE / OWNER.id / "questions", "question-example.md")
         missing = self.note(history.VAULT, "question-other.md")
+        _ = missing.write_text(missing.read_text().replace("Which plan?", "Another plan?"))
         key = f"question/{OWNER.id}/{path.name}"
         self.link(self.item, key)
         _ = self.write(str(history.ASKS), json.dumps({"text": f"reply --item {key} --text words"}))
@@ -83,6 +84,7 @@ registration: {json.dumps(entry)}
         self.assertEqual(result.counts["moved"], 4)
         self.assertEqual(set(result.missing), {result.name(missing)})
         with ZipFile(self.output / "history.zip") as archive:
+            self.assertEqual(archive.read(history.STAFF), (self.home / history.STAFF).read_bytes())
             self.assertEqual(archive.read(result.name(path)), path.read_bytes())
             self.assertEqual(archive.read(result.name(self.item)), before)
         item = list_records.load(KEEPER.id, self.item.stem)
@@ -167,3 +169,70 @@ registration: {json.dumps(entry)}
         with patch.object(Path, "home", return_value=self.home), self.assertRaisesRegex(ValueError, "--live"):
             _ = history.move(self.home, self.output)
         self.assertFalse(self.output.exists())
+
+    def test_change_slot_without_log_keeps_both_messages(self) -> None:
+        path = self.write(str(history.CHANGES / "change-review - owner.md"), "| # | Item |\n| C9 | L1 |\n")
+        name = change_routing.delivery_name(path, "C9")
+        _ = self.write(str(history.REVIEW / name), json.dumps({"question": {
+            "question_id": "abc", "text": "Why?", "answer": "Because."}}))
+        result = history.move(self.home, self.output)
+        self.assertEqual(result.failures, {})
+        self.assertEqual(result.counts["moved"], 1)
+        conversation = list_records.load(KEEPER.id, self.item.stem).conversation
+        assert conversation is not None
+        self.assertEqual([m.words for m in conversation.messages], ["Why?", "Because."])
+        self.assertEqual(conversation.messages[1].reply_to, conversation.messages[0].id)
+
+    def test_superseded_submission_keeps_original_question(self) -> None:
+        path = self.note(history.VAULT, "question-old.md")
+        entry: dict[str, object] = {"text": "Choose a plan", "question": "Which plan?", "asked_by": OWNER.id,
+                 "since": "2026-11-24T13:00+00:00", "review_id": "Q19",
+                 "review_submission": {"request_id": "abc", "request_digest": "a" * 64,
+                                       "images": [], "evidence": {"kind": "none"}},
+                 "review_log": json.dumps([{"time": "2026-11-24T14:00+00:00", "who": "nate",
+                                            "words": "Superseded followup: Which plan?"}]),
+                 "followup": {"text": "When?", "sent": "2026-11-24T15:00+00:00"}}
+        _ = path.write_text(path.read_text().split("registration:")[0] + "registration: " + json.dumps(entry) + "\n---\n")
+        self.link(self.item, "submission/question/abc")
+        result = history.move(self.home, self.output)
+        self.assertEqual(result.failures, {})
+        conversation = list_records.load(KEEPER.id, self.item.stem).conversation
+        assert conversation is not None
+        self.assertEqual([m.words for m in conversation.messages], ["Which plan?", "When?"])
+        self.assertIn(conversation.first, conversation.cancelled)
+
+    def test_unlinked_twin_blocks_history_match(self) -> None:
+        path = self.note(history.VAULT, "question-first.md")
+        _ = self.note(history.VAULT, "question-second.md")
+        self.link(self.item, f"question/{OWNER.id}/{path.name}")
+        log = self.write(f"{history.STATE}/outstanding/{OWNER.id}.history.jsonl",
+                         json.dumps({"text": "Choose a plan", "question": "Which plan?"}))
+        result = history.move(self.home, self.output)
+        self.assertIn("ambiguous", result.missing[result.name(log) + ":1"])
+
+    def test_retry_keeps_original_destination(self) -> None:
+        other = self.add("Other")
+        path = self.note(history.VAULT, "question-first.md")
+        key = f"question/{OWNER.id}/{path.name}"
+        self.link(self.item, key)
+        first = history.move(self.home, self.output)
+        self.link(self.item, "other")
+        self.link(other, key)
+        retry = history.move(self.home, self.output)
+        self.assertEqual(retry.assigned, first.assigned)
+        self.assertEqual(retry.counts["items_written"], 0)
+        self.assertIsNone(list_records.load(KEEPER.id, other.stem).conversation)
+
+    def test_bad_log_line_does_not_hide_next_record(self) -> None:
+        path = self.write(str(history.ASKS), 'bad\n{"text":"missing"}\n')
+        result = history.move(self.home, self.output)
+        self.assertIn(result.name(path) + ":2", result.missing)
+        self.assertIn(result.name(path) + ":1", result.failures)
+
+    def test_projection_link_outside_copy_is_refused(self) -> None:
+        folder = self.item.parent.with_name(".list-projection")
+        if folder.exists():
+            _ = folder.rename(folder.with_suffix(".original"))
+        folder.symlink_to(self.home.parent)
+        with self.assertRaisesRegex(ValueError, "linked"):
+            _ = history.move(self.home, self.output)

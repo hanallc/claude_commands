@@ -180,7 +180,15 @@ A parked item with an unread change answer appears under **Needs me**.
 The history move uses the same message writer and turn rule.
 It keeps the original read marks and pending send IDs.
 The List item keeps the source evidence in `question_history`.
-This includes delivery records, answer receipts, and log entries with their original times.
+The tool saves these records only in `question_history` as evidence.
+
+- Review asks and outstanding history lines
+- Answer receipts, feedback records and picture answer files
+- Delivery metadata and the original Review logs
+
+The tool checks each delivery question and its answer against the conversation before it counts the move.
+It keeps a superseded original question in the conversation as a closed question.
+A saved reply link proves the order of a single question and answer when the times are missing.
 A record without a verified message order stays in the archive if the writer cannot save the item.
 See the history move instructions in `review-links.md`.
 
