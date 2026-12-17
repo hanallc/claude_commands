@@ -3162,6 +3162,8 @@ class ChangePageTests(unittest.TestCase):
                 _ = staff.update_current_session(current.current_session, previous_session)
                 page = change_page.AssignedReviewPage(self.review_list, self.production, (row,), self.page.token, owner)
                 delivery = change_page.submit(page, urlencode(self.answer(row, outcome, feedback)), status)
+                if outcome == "question":
+                    _ = staff.update_current_session(previous_session, new_session)
                 change_page.deliver(delivery, status)
         self.assertEqual(sum(recipient == f"session:{new_session}" for recipient, _, _ in self.raw_messages), 3)
         for detail in ("not works", "validate this", "user asks a question"):

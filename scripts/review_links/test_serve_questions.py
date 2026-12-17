@@ -1435,7 +1435,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             markup = re.sub(r'<script\b[^>]*>.*?</script>', '', opened.body.decode(), flags=re.DOTALL)
             self.assertRegex(markup, r'<tbody data-list-item[^>]*data-waiting-for-answer="false"[^>]*">')
             self.assertIn('data-open-question="true"', markup)
-            self.assertEqual(markup.count("Question not delivered."), 1)
+            self.assertNotIn("Question not delivered.", markup)
             self.assertNotIn('value="resend-', markup)
             self.assertNotIn("ready to send", markup)
             code, _ = self.post(list_page.PAGE_PATH, urlencode({**fields, "action": "resend-Q1"}))

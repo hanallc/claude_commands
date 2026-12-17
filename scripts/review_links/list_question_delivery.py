@@ -4,12 +4,14 @@ from __future__ import annotations
 import hashlib
 import json
 import secrets
-from contextlib import nullcontext, suppress
+from collections.abc import Generator
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from scripts.production import list_records
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.file_lock import exclusive
 from scripts.production import delivery_state, list_destination, list_exchange, the_list, staff, update_registration
 from scripts.review_links import change_page, list_draft, page_question, question_record
 
@@ -192,6 +194,18 @@ def work_questions(item: list_records.ListItem, key: str) -> tuple[question_reco
     return list_exchange.work_questions(item.questions, item.conversation, key)
 
 
+@contextmanager
+def lock_questions(keeper: staff.StaffId, identity: str,
+                   questions: tuple[question_record.Question, ...]) -> Generator[frozenset[str]]:
+    """Take the question locks in order before the List lock."""
+    ids = frozenset(q.question_id for q in questions if q.answer is None)
+    with ExitStack() as locks:
+        for question_id in sorted(ids):
+            source = list_records.item_store(keeper).path(identity)
+            _ = locks.enter_context(exclusive(question_record.lock_path(source, question_id)))
+        yield ids
+
+
 def ask_work(keeper: staff.StaffId, identity: str, key: str, recipient: staff.StaffId,
              words: str, status: change_page.DeliveryStatus, *,
              attempt: str = "", replace_wait: bool = False, reserved_questions: tuple[str, ...] = ()
@@ -201,7 +215,8 @@ def ask_work(keeper: staff.StaffId, identity: str, key: str, recipient: staff.St
     if not words or not recipient:
         raise question_record.AnswerRefused("Enter a question and select a recipient.")
     try:
-        with the_list.locked_store(keeper) as locked:
+        previous = work_questions(list_records.load(keeper, identity), key) if replace_wait else ()
+        with lock_questions(keeper, identity, previous) as guarded, the_list.locked_store(keeper) as locked:
             item = list_records.load(keeper, identity)
             if item.state is list_records.ItemState.CLOSED:
                 raise question_record.AnswerRefused("This List item is closed.")
@@ -218,10 +233,13 @@ def ask_work(keeper: staff.StaffId, identity: str, key: str, recipient: staff.St
             elif repeated is not None and item.conversation is not None:
                 message = next(entry for entry in item.conversation.messages if entry.local_question == repeated.question_id)
             else:
+                supersedes = frozenset(q.question_id for q in questions if replace_wait and q.answer is None)
+                if not supersedes <= guarded:
+                    raise question_record.AnswerRefused("The open question changed. Check the item again.")
                 saved = the_list.save_message(
                     keeper, identity, sender=list_exchange.Nate.USER, action=list_exchange.ConversationAction.ASK,
                     words=words, request=request, recipient=recipient,
-                    supersedes=frozenset(q.question_id for q in questions if replace_wait and q.answer is None),
+                    supersedes=supersedes,
                     notify=True, reserved_questions=reserved_questions, locked_store=locked)
                 if saved is None:
                     raise question_record.AnswerRefused("The List cannot verify the earlier conversation.")

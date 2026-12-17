@@ -938,7 +938,7 @@ def ready_question(path: Path, record: QuestionAttempt, saved: SavedQuestionDeli
 
 
 def send_question(recipient: staff.StaffId, message: str, message_id: str) -> tuple[ConsoleWordsOutcome, str]:
-    """Pass the same message ID to the transport on every attempt."""
+    """Pass the saved message ID to the transport."""
     members = staff.snapshot()
     if members.by_id(recipient) is None:
         return send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("refused", "No staff record.", "")), "No staff record."
@@ -3658,6 +3658,7 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
                             question: OpenQuestion) -> DeliveryOutcome:
     """Send the saved question once to each recipient."""
     page, row = delivery.page, delivery.row
+    studio = studio_review_delivery(page)
     started = False
     finished = False
     outbound = OutboundReviewMessage(delivery.message)
@@ -3669,15 +3670,21 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
             slots = status.slots(page, row)
             if intent not in slots.intents() or review_open_question(page, slots, intent) != question:
                 raise StaleQuestionAttempt("The Review question has changed.")
-            check_review_question_source(page, row, question)
+            if not studio:
+                check_review_question_source(page, row, question)
             metadata = status.metadata_page(page)
             if isinstance(metadata, (ReviewMessagePage, UserQuestionPage)):
                 if metadata.saved["message"] != delivery.message:
                     raise ValueError("The saved Review message does not match this delivery.")
                 if not metadata.saved["saved"] and not status.has_review_save_receipt(page, row, intent):
                     raise ValueError("The Review question save is unconfirmed.")
-            outbound = outbound_review_message(delivery)
-            if isinstance(page, UserQuestionPage) and page.saved.get("kind") == "question" and "scoped_reply" not in page.saved:
+            if studio and isinstance(page, UserQuestionPage):
+                outbound = OutboundReviewMessage(studio_question_message(delivery, status),
+                                                 review_ask=page.saved.get("review_ask", ""))
+            else:
+                outbound = outbound_review_message(delivery)
+            if (not studio and isinstance(page, UserQuestionPage) and page.saved.get("kind") == "question"
+                    and "scoped_reply" not in page.saved):
                 reference = page.saved.get("review_ask", "")
                 if not reference and (ask := saved_native_ask(page, question)) is not None:
                     reference = ask.reference(question.question_id)
@@ -3687,7 +3694,6 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
                     finished = True
                     raise StaleQuestionAttempt("The Review question has a delivery result.")
                 started = True
-
 
     def send(recipient: staff.StaffId | MissingRecipient) -> DeliveryFailure | QuestionSendState:
         if isinstance(recipient, MissingRecipient):
@@ -3699,7 +3705,8 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
         return QuestionSendState.UNKNOWN if isinstance(outcome, DeliveryUnconfirmed) else QuestionSendState.SENT
 
     try:
-        delivery, question = restore_review_ask_save(delivery, status, intent, question)
+        if not studio:
+            delivery, question = restore_review_ask_save(delivery, status, intent, question)
         page = delivery.page
         recipients: tuple[staff.StaffId | MissingRecipient, ...] = delivery.recipients or (MissingRecipient(),)
         failures: list[DeliveryFailure] = []
@@ -3729,6 +3736,16 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
         if isinstance(error, reply_tokens.UnavailableReplyToken):
             _defer_question_error(status, status.path(page, row), row, error, delivery=delivery)
             return DeliveryUnconfirmed()
+        if studio and error is not None and not started:
+            return defer_studio_review(status, delivery, intent, [DeliveryFailure(recipients[0], str(error))], 1)
+        if studio and failures:
+            with status.locked():
+                slots = status.slots(page, row)
+                if intent in slots.intents():
+                    status.record_studio_failure_locked(delivery, failures, 1, message=studio_question_message(delivery, status))
+                    status.finish_intent_locked(delivery, slots, intent)
+            status.send_pending_alerts(status.closeout_path(page, row))
+            return FailedDelivery(intent.attempt, page.review_list, row, failures[-1].error)
         ended = next((failure for failure in failures if relay_failed(failure.error)), None)
         if unknown and not failures and error is None:
             with status.locked():
@@ -3919,7 +3936,11 @@ def deliver_with_outcome(delivery: MessageDelivery | NoMessageDelivery, status: 
         if intent is None:
             _ = status.request_attempts.pop(delivery.attempt, None)
             return DeliveryUnconfirmed()
-        question = NoQuestion() if studio else review_open_question(page, slots, intent)
+        question = review_open_question(page, slots, intent)
+        if isinstance(question, NoQuestion) and isinstance(page, UserQuestionPage) and page.saved.get("kind") == "question":
+            status.finish_intent_locked(delivery, slots, intent)
+            _ = status.request_attempts.pop(delivery.attempt, None)
+            return DeliveryUnconfirmed()
         if isinstance(question, NoQuestion):
             settings = conf.read("review_links")
             tries = settings.whole("delivery_tries")
@@ -3954,16 +3975,8 @@ def deliver_with_outcome(delivery: MessageDelivery | NoMessageDelivery, status: 
     else:
         key = review_delivery_key(page.review_list, delivery.row, delivery.attempt)
 
-        def current_question_message() -> OutboundReviewMessage:
-            assert isinstance(page, UserQuestionPage)
-            with status.locked():
-                message = studio_question_message(delivery, status)
-                return OutboundReviewMessage(message, review_ask=page.saved.get("review_ask", ""))
-
-        studio_ask = studio and isinstance(page, UserQuestionPage) and page.saved.get("kind") == "question"
-        message = current_question_message if studio_ask else outbound.text
         pending: set[staff.StaffId] = set()
-        failures = (send_with_retries(SENDER, delivery.recipients, message, tries, pause,
+        failures = (send_with_retries(SENDER, delivery.recipients, outbound.text, tries, pause,
                                        key=key, confirm=confirm, pending_recipients=pending) if delivery.recipients
                     else [DeliveryFailure(MissingRecipient(), "no showrunner to send to")])
         # A Change verdict send still unconfirmed after its tries is a failure that alerts.

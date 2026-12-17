@@ -16,7 +16,7 @@ from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 from urllib.parse import urlencode
 from uuid import uuid4
 from xml.etree import ElementTree
@@ -32,7 +32,7 @@ from scripts.production import (
     change_routing, delivery_state, investigation, list_exchange, repeat_rule, session_pane, staff, the_list,
     unrouted_alert,
 )
-from scripts.review_links import go_ledger, list_page, staff_names
+from scripts.review_links import go_ledger, list_page, list_question_delivery, staff_names
 from scripts.review_links import answer_sources, change_page, decision_items, question_answers, question_record
 from scripts.review_links import review_actions, review_events, review_items, review_page, send_hold
 from scripts.review_links.test_staff_names import without_role_colors
@@ -401,7 +401,8 @@ class ListPageDeliveryTests(ListPageFixture):
                 raise RuntimeError("The owner is offline.")
             alerted.set()
 
-        with (patch.object(change_page, "send_to_staff", side_effect=send),
+        with (patch.object(change_page, "send_question", return_value=question_outcome("refused", "The owner is offline.")) as question,
+              patch.object(change_page, "send_to_staff", side_effect=send),
               self.studio_review_server() as origin):
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
@@ -420,6 +421,8 @@ class ListPageDeliveryTests(ListPageFixture):
  check(!dialog.open,'Close dismisses the overlay.');
 """)
             self.assertTrue(alerted.wait(TEST_HANG_GUARD_SECS))
+            question.assert_called_once()
+            self.assertEqual(question.call_args.args[0], DWIGHT.id)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_review_mark_read_closes_the_window_and_keeps_the_send(self) -> None:
@@ -1099,8 +1102,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                         for match in re.finditer(r'<section class="page-question" data-question="(Q[12])">(.*?)</section>',
                                                  markup, re.DOTALL)}
                     self.assertEqual(set(sections), {"Q1", "Q2"})
-                    self.assertEqual(sections["Q1"].count("Question not delivered."), 1)
-                    self.assertNotIn("Question not delivered.", sections["Q2"])
+                    self.assertNotIn("Question not delivered.", markup)
                     self.assertNotIn('value="resend-', markup)
 
     def test_a_malformed_job_id_keeps_sender_exclusion_until_the_lock_releases(self) -> None:
@@ -1234,10 +1236,10 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         self.assertEqual(len(lines), 1)
         self.assertTrue(lines[0].startswith(f"review-links question {delivery.row}: "))
         self.assertIn(attempt_lock.name, lines[0])
-        send.assert_not_called()
+        send.assert_called_once_with(MORTY.id, claimed.message, claimed.message_id)
         self.assertFalse(reopened.has_deferred_questions())
         saved = change_page.read_question_attempt(path)
-        self.assertIs(saved.state, delivery_state.QuestionSendState.UNKNOWN)
+        self.assertIs(saved.state, delivery_state.QuestionSendState.SENT)
         self.assertEqual(saved.attempt_id, claimed.attempt_id)
 
     def test_ask_sends_to_the_keeper_when_the_producer_is_unavailable(self) -> None:
@@ -1324,6 +1326,30 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         self.assertEqual(receiver, renamed.name)
         self.assertEqual(questions[1].recipient_id(MORTY.id), renamed.id)
         self.assertEqual(send.call_args.args[0], renamed.id)
+
+    def test_supersede_and_remove_lock_the_open_list_question(self) -> None:
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        item = self.add("The open question")
+        source = list_records.item_store(MORTY.id).path(item.id)
+        locks: list[file_lock.LockResult] = []
+
+        def check(*_args: object, **_kwargs: object) -> object:
+            with file_lock.exclusive(question_record.lock_path(source, f"Q{len(locks)+1}"), wait=False) as lock:
+                locks.append(lock)
+            return DEFAULT
+
+        with patch.object(change_page, "send_question", return_value=question_outcome()):
+            first = list_question_delivery.ask_work(MORTY.id, item.id, "proposal/test", OWNER.id, "First?", status)
+            change_page.deliver(first, status)
+            with patch.object(the_list, "save_message", wraps=the_list.save_message, side_effect=check):
+                second = list_question_delivery.ask_work(MORTY.id, item.id, "proposal/test", OWNER.id, "Second?",
+                                                         status, replace_wait=True)
+            change_page.deliver(second, status)
+        fields = self.fields(list_records.load(MORTY.id, item.id), "remove", words="Done")
+        with patch.object(the_list, "close", wraps=the_list.close, side_effect=check):
+            _ = list_page.submit(root, urlencode(fields), status)
+        self.assertEqual(locks, [file_lock.LockResult.BUSY] * 2)
 
     def test_list_answer_and_send_share_the_question_lock(self) -> None:
         root = self.root / "reviews"

@@ -4538,8 +4538,9 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
             if picture_links.same_request_words((receipt.form_words, legacy_words)):
                 saved_words = legacy_words
         notice = the_list.PageItemNotice(request, message, "remove", saved_words, recipient=recipient)
-        changed = the_list.close(keeper, identity, words or "Closed by nate on the Studio.", source=list_records.PAGE_SOURCE,
-                                 notice=notice, schedule_scope=submitted.scope, expected_schedule=expected)
+        with list_question_delivery.lock_questions(keeper, identity, item.questions):
+            changed = the_list.close(keeper, identity, words or "Closed by nate on the Studio.", source=list_records.PAGE_SOURCE,
+                                     notice=notice, schedule_scope=submitted.scope, expected_schedule=expected)
     elif action == "park":
         if until != list_records.ParkUntilDelivered.DELIVERED and list_records.ISO_TIME.fullmatch(until) is None:
             raise question_record.AnswerRefused("choose Until delivered, a parking date, or a time with a UTC offset")
