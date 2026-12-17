@@ -392,7 +392,15 @@ class TheListTests(unittest.TestCase):
                        eta=list_records.EtaStatus.NO_ETA_YET)
         rows = [item, replace(item, number=2, title="Second", eta=START),
                 replace(item, number=3, title="Third", producer=BOB.id)]
-        with patch.object(the_list, "display_projected_list_records", return_value=rows):
+
+        def record_late(recipient: staff.StaffRow, text: str, *, once_key: str, accept_deferred: bool) -> None:
+            self.assertTrue(accept_deferred)
+            self.assertEqual(once_key, f"list-late:2026-11-16:{recipient.id}")
+            self.assertTrue(text.startswith("Late Working items for 2026-11-16"))
+            self.notices.append((recipient.id, text))
+
+        with (patch.object(the_list, "display_projected_list_records", return_value=rows),
+              patch.object(the_list, "_send_assignment_notice", side_effect=record_late)):
             the_list.remind_late_producers(store, members, START)
             self.assertEqual(self.notices, [])
             due = START + timedelta(hours=10, minutes=59)
