@@ -335,7 +335,7 @@ class CodexDaemonTests(unittest.TestCase):
             "CODEX_HOME": str(self.root / "caller"), "ROSTER_CODEX_SOCKET": str(chosen),
         }), mock.patch.object(subprocess, "run") as run:
             result = codex_daemon.queue(codex_daemon.CodexDaemon(chosen.parent.parent, chosen), "thread", "message", timeout=1)
-        self.assertIsInstance(result, codex_daemon.QueueFailed)
+        self.assertIs(type(result), codex_daemon.QueueFailed)
         if not isinstance(result, codex_daemon.QueueFailed):
             self.fail("A selected daemon refusal must be returned to its caller")
         self.assertIn("thread refused", result.reason)
@@ -382,8 +382,15 @@ class CodexDaemonTests(unittest.TestCase):
         owner = codex_daemon.CodexDaemon(self.root, self.root / "missing.sock")
         with mock.patch.object(subprocess, "run", side_effect=AssertionError("no CLI queue")):
             result = codex_daemon.queue(owner, "thread-one", "please review", timeout=4.5)
-        self.assertIsInstance(result, codex_daemon.QueueFailed)
+        self.assertIsInstance(result, codex_daemon.QueueDisconnected)
         self.assertFalse((self.root / "queue_1.sqlite").exists())
+
+    def test_queue_retries_a_temporary_websocket_failure(self) -> None:
+        owner = codex_daemon.CodexDaemon(self.root, self.root / "busy.sock")
+        with mock.patch.object(socket, "socket") as connection:
+            connection.configure_mock(**{"return_value.recv.side_effect": [bytes([byte]) for byte in b"HTTP/1.1 503 Busy\r\n\r\n"]})
+            result = codex_daemon.queue(owner, "thread-one", "please review", timeout=4.5)
+        self.assertIsInstance(result, codex_daemon.QueueDisconnected)
 
     def test_queue_requires_an_object_acknowledgement_from_the_owner(self) -> None:
         chosen = self.root / "invalid-result.sock"

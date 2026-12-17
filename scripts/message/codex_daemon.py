@@ -183,7 +183,7 @@ class _WebSocket:
             first_line = bytes(response).split(b"\r\n", 1)[0]
             if not first_line.startswith(b"HTTP/1.1 101 "):
                 detail = first_line.decode("utf-8", errors="replace")
-                raise _RequestRejected(f"WebSocket upgrade was refused: {detail}")
+                raise ConnectionError(f"WebSocket upgrade was refused: {detail}")
         except BaseException:
             self._socket.close()
             raise
@@ -257,7 +257,7 @@ class _WebSocket:
 
 @final
 class _RequestRejected(ValueError):
-    """The daemon refused the WebSocket upgrade or the JSON-RPC request."""
+    """The daemon refused the JSON-RPC request."""
 
 
 @final
@@ -418,7 +418,7 @@ def _queue_socket(socket_path: Path, thread_id: str, text: str, timeout: float,
         if message_id and submitted:
             return QueueUnconfirmed(reason)
         if isinstance(error, ConnectionError) or (
-                isinstance(error, OSError) and error.errno in (errno.EAGAIN, errno.EBUSY)):
+                isinstance(error, OSError) and error.errno in (errno.EAGAIN, errno.EBUSY, errno.ENOENT, errno.ETIMEDOUT, errno.ENOBUFS)):
             return QueueDisconnected(reason)
         return QueueFailed(reason)
     finally:
