@@ -1000,6 +1000,34 @@ class MachinePermissionTests(unittest.TestCase):
         self.assertEqual((saved.route, saved.constraints.selection, saved.constraints.candidates),
                          (kept.route, kept.constraints.selection, kept.constraints.candidates))
 
+    def test_another_worker_does_not_see_a_mac_pin_while_the_first_run_waits(self) -> None:
+        _ = self.allow()
+        self.as_showrunner()
+        _ = self.step()
+        peer, other = socket.socketpair()
+        with peer, other:
+            replies = self.case.fixture.server.handle_request(
+                wire.MachinePinRequest(uuid.uuid4().hex), service.Connection(peer))
+        self.assertEqual(replies, [wire.MachinePin("")])
+        other_run = self.case.request(names=None, facts=("macos",), command=("cargo", "mend"))
+        self.assertTrue(named_refusals(self.case.replies(other_run)))
+
+    def test_a_second_grant_cannot_displace_a_waiting_mend_before_clippy(self) -> None:
+        _ = self.allow()
+        self.as_showrunner()
+        mend = self.case.request(names=None, facts=("macos",), command=("cargo", "mend"))
+        mend = replace(mend, constraints=replace(mend.constraints, command_kind="lint"))
+        _ = self.send(mend)
+        second, = self.allow(words="another Mac test")
+        self.as_showrunner()
+        fixture = cast(PlacementFixture, self.case.fixture)
+        _ = publish_candidate(fixture, fixture.server.placement_requests[mend.episode])
+        assignment, = self.case.replies(mend)
+        self.assertIsInstance(assignment, wire.Assignment)
+        clippy = self.case.request(names=None, facts=("macos",), command=("cargo", "clippy"))
+        _ = self.send(replace(clippy, run=mend.run, constraints=replace(clippy.constraints, command_kind="lint")))
+        self.assertIsInstance(second, wire.Refused)
+
     def test_a_second_permission_for_the_same_machine_is_refused_while_a_live_run_holds_one(self) -> None:
         _ = self.allow()
         self.as_showrunner()

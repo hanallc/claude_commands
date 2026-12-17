@@ -10963,6 +10963,22 @@ done
         saved = self.run_steps.get(key, wire.RunSteps(request.run))
         self.run_steps[key] = replace(saved, steps=(*saved.steps, step))
 
+    def _permission_waiter(self, key: str, permission: wire.MachinePermission) -> wire.RunIdentity | wire.NoRun:
+        """Reserve the pin for the first waiting run. Only assignment takes the permission (section 4c).
+
+        The last waiting episode releases the reservation when it leaves the queue.
+        An old episode cannot reserve a later grant for the same machine (L2602 part b).
+        """
+        for episode, pinned in self.pinned_episodes.items():
+            if pinned not in (key, permission.member_id):
+                continue
+            request = self.placement_requests.get(episode)
+            if request is not None and not self._in_line_at_grant(request, permission):
+                holder = _permission_holder(request)
+                if self._run_alive(holder):
+                    return holder
+        return wire.NO_RUN
+
     def _held_permission(self, member_id: str, request: wire.PlacementRequest
                          ) -> tuple[str, wire.MachinePermission] | None:
         """The permission this run holds, or the unused one it can take before its end time; nothing is taken here.
@@ -10986,8 +11002,12 @@ done
             elif now >= permission.until:
                 del self.machine_permissions[key]
                 changed = True
-            elif unused is None and not self._in_line_at_grant(request, permission):
-                unused = key, permission
+            elif not self._in_line_at_grant(request, permission):
+                waiting = self._permission_waiter(key, permission)
+                if waiting == run:
+                    return key, permission
+                if isinstance(waiting, wire.NoRun) and unused is None:
+                    unused = key, permission
         if changed:
             self.persist()
         return unused
@@ -11021,11 +11041,12 @@ done
 
         The rule only checks the permission, so a send again before the assignment still finds it.
         """
-        key = self.pinned_episodes.pop(request.episode, None)
+        key = self.pinned_episodes.get(request.episode)
         if key is None:
             return
         # An older state names the unit alone; its unit holds one permission.
         held = self._held_permission(key.split("\t", 1)[0], request)
+        del self.pinned_episodes[request.episode]
         if held is not None and (held[0] == key or "\t" not in key):
             self._take_permission(held[0], _permission_holder(request), held[1])
         self.persist()
@@ -11069,9 +11090,9 @@ done
         if not isinstance(role, named_machines.NotProducer) or not role.member_id:
             return wire.MachinePin("")
         now = self.clock.now()
-        waiting = [permission for permission in self.machine_permissions.values()
+        waiting = [permission for key, permission in self.machine_permissions.items()
                    if permission.member_id == role.member_id and not isinstance(permission.run, wire.RunIdentity)
-                   and now < permission.until]
+                   and now < permission.until and isinstance(self._permission_waiter(key, permission), wire.NoRun)]
         if not waiting:
             return wire.MachinePin("")
         # A run that asks this starts now, after every grant, so the first waiting permission is its pin.
@@ -11113,6 +11134,9 @@ done
         held = self.machine_permissions.get(key)
         if held is not None and isinstance(held.run, wire.RunIdentity) and self._run_alive(held.run):
             return wire.Refused(f"a live run of {held.member} holds a permission for {held.machine} until the run ends")
+        if (held is not None and isinstance(held.run, wire.NoRun) and now < held.until
+                and isinstance(self._permission_waiter(key, held), wire.RunIdentity)):
+            return wire.Refused(f"a run of {held.member} already waits for {held.machine} with this permission")
         # The next run goes there: a run or step already in line does not take it (L2602 part b, nate's model).
         self.machine_permissions[key] = wire.MachinePermission(
             holder, row.name, role.name, machine, words, request.until, older=self._in_line())
