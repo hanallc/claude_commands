@@ -569,7 +569,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/new_item_dialog.py` | read | StaffId (type) identifies the selected recipient and the recipient in the scoped reply key. |
 | `scripts/review_links/page_frame.py` | read | StaffRow and StaffSnapshot (types) carry the page owner and the staff rows that name it in the owner control. |
 | `scripts/review_links/page_question.py` | read | StaffId (type) identifies the question recipient. |
-| `scripts/review_links/public_yes.py` | read | caller_identity gives the default session for a typed yes record |
+| `scripts/review_links/public_yes.py` | read | caller_identity gives the default session for a saved yes record |
 | `scripts/review_links/question_record.py` | read | StaffId (type) identifies the saved recipient of a question. |
 | `scripts/review_links/repair_list_1669.py` | read | `snapshot` supplies the staff rows for proposal lookup and List filing. |
 | `scripts/review_links/review_items.py` | read | snapshot, by_id and parent_of resolve the Review owner and source unit |
