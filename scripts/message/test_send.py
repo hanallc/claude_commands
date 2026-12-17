@@ -18748,6 +18748,87 @@ class PaneWorkerMessageTests(unittest.TestCase):
                                  recipient.current_session)
         self.assertNotEqual(self.row.id, self.row.current_session)
 
+    def test_result_submission_resumes_at_the_saved_byte_and_preserves_the_receipt(self) -> None:
+        from scripts.herdr import worker_panes
+        from scripts.production import worker_admission
+
+        capture = send._result_submission_boundary  # pyright: ignore[reportPrivateUsage]
+        confirm = send._confirm_worker_result  # pyright: ignore[reportPrivateUsage]
+        source = self.fixture.root / "result.jsonl"
+        row = self.row
+        membership = staff.snapshot()
+        text = "Detached run: fixture\nResult: PASS"
+        record = stream({"type": "user", "message": {"role": "user", "content": script_prompt(text)}}).encode()
+        offset = source.write_bytes(record)
+        name = worker_panes.transcript_stream(row, source)
+        positions: list[int] = []
+
+        class CheckedTranscript(io.FileIO):
+            @override
+            def __next__(self) -> bytes:
+                positions.append(self.tell())
+                return super().__next__()
+
+        def checked(path: Path) -> io.FileIO:
+            return CheckedTranscript(path, "rb")
+
+        with (mock.patch.object(worker_admission, "transcript_source", return_value=source),
+              mock.patch.object(transcripts, "open_transcript", side_effect=checked)):
+            first = capture(row, membership)
+            assert isinstance(first.cursor, send.ResultByteCursor)
+            self.assertEqual(first.cursor.offset, offset)
+            positions.clear()
+            with source.open("ab") as output:
+                _ = output.write(b'{"type":"assistant"}\n')
+            boundary = capture(row, membership)
+            assert isinstance(boundary.cursor, send.ResultByteCursor)
+            self.assertEqual(positions[0], offset)
+            positions.clear()
+            with source.open("ab") as output:
+                _ = output.write(record)
+            result = confirm(row, "w1:p1", "terminal", text, boundary.cursor)
+            assert isinstance(result, send.WorkerResultSubmitted)
+            self.assertEqual(min(positions), boundary.cursor.offset)
+            _, original = list(worker_panes.transcript_record_cursors(worker_admission.transcript_records(source), name))[-1]
+            self.assertEqual(result.cursor, original)
+            for replacement in (True, False):
+                with self.subTest(replacement=replacement):
+                    if replacement:
+                        _ = source.rename(source.with_suffix(".old"))
+                    size = source.write_bytes(record * 4 if replacement else record)
+                    positions.clear()
+                    current = capture(row, membership).cursor
+                    assert isinstance(current, send.ResultByteCursor)
+                    self.assertEqual(current.offset, size)
+                    self.assertEqual(positions[0], 0)
+                    positions.clear()
+                    _ = capture(row, membership)
+                    self.assertEqual(positions, [size])
+
+    def test_old_result_receipt_saves_a_byte_cursor_after_verification(self) -> None:
+        from scripts.herdr import worker_panes
+        from scripts.production import worker_admission
+
+        capture = send._result_submission_boundary  # pyright: ignore[reportPrivateUsage]
+        source = self.fixture.root / "legacy.jsonl"
+        row = self.row
+        membership = staff.snapshot()
+        body = script_prompt("Detached run: old\nResult: PASS")
+        offset = source.write_text(stream({"type": "assistant"}))
+        with source.open("a") as output:
+            _ = output.write(stream({"type": "user", "message": {"role": "user", "content": body}}))
+        name = worker_panes.transcript_stream(row, source)
+        _, old = list(worker_panes.transcript_record_cursors(worker_admission.transcript_records(source), name))[-1]
+        with (mock.patch.object(worker_admission, "transcript_source", return_value=source),
+              mock.patch.object(worker_admission, "transcript_stream_records",
+                                wraps=worker_admission.transcript_stream_records) as reads):
+            for start in (0, offset):
+                self.assertTrue(send.worker_result_input_matches(row, membership, "old", old,
+                                                                 worker_panes.worker_input_digest(body)))
+                self.assertEqual(reads.call_args.kwargs["offset"], start)
+            _ = capture(row, membership)
+            self.assertEqual(reads.call_args.kwargs["offset"], source.stat().st_size)
+
     def test_fixed_worker_result_checks_the_current_session_after_waiting_for_idle(self) -> None:
         from scripts.herdr import herdr
 

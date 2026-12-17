@@ -127,6 +127,7 @@ except FileNotFoundError:
     pass
 
 import argparse
+import ctypes
 import fcntl
 import hashlib
 import json
@@ -142,7 +143,7 @@ import sys
 import time
 import uuid
 from collections import Counter
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, MutableMapping
+from collections.abc import Callable, Generator, Iterable, Mapping, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar, copy_context
@@ -153,7 +154,7 @@ from functools import cache, partial
 from io import StringIO
 from pathlib import Path
 from stat import S_ISREG
-from typing import TYPE_CHECKING, BinaryIO, Literal, NamedTuple, NoReturn, NotRequired, TextIO, TypedDict, cast, get_args, overload
+from typing import TYPE_CHECKING, BinaryIO, Literal, NamedTuple, NoReturn, NotRequired, TextIO, TypedDict, cast, final, get_args, overload
 
 from scripts.accounts import claude_login
 from scripts.alerts import registry, switch
@@ -8312,17 +8313,130 @@ def _result_transcript_source(worker: staff.StaffRow, membership: staff.StaffSna
         return NoResultTranscript.UNRECORDED
 
 
-def _result_transcript_cursors(source: Path, stream: str
-                               ) -> Iterator[tuple[dict[str, object], worker_panes.TranscriptCursor]]:
-    from scripts.herdr import worker_panes
-    from scripts.production import worker_admission
+@cache
+def _result_crypto() -> ctypes.CDLL | None:
+    """Use the same OpenSSL library as Python when it supports SHA256_CTX."""
+    try:
+        import _hashlib
 
-    records = worker_admission.transcript_records(
-        source, boundary=worker_admission.TranscriptRecordBoundary.COMPLETE_LINES_WITH_TAIL)
-    for entry, cursor in worker_panes.transcript_record_cursors(records, stream):
-        if isinstance(entry, worker_admission.TornTranscriptRecord):
-            raise ValueError("worker transcript has incomplete records")
-        yield entry, cursor
+        library = ctypes.CDLL(_hashlib.__file__)
+        library.SHA256_Init.argtypes = [ctypes.c_void_p]
+        library.SHA256_Update.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
+        library.SHA256_Final.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        return library
+    except (ImportError, AttributeError, OSError):
+        return None
+
+
+@final
+class _ResultPrefix:
+    """Keep the receipt hash compatible with worker.py and detached_runs.py across sends."""
+
+    def __init__(self) -> None:
+        self.library = _result_crypto()
+        self.digest = hashlib.sha256()
+        # OpenSSL stores eight hash words, two length words, a block, its used length and the digest length.
+        self.context = (ctypes.c_uint32 * 28)()
+        if self.library and self.library.SHA256_Init(self.context) != 1:
+            self.library = None
+
+    def restore(self, saved: bytes) -> bool:
+        if not self.library or len(saved) != ctypes.sizeof(self.context):
+            return False
+        context = type(self.context).from_buffer_copy(saved)
+        if context[26] != (context[8] // 8) % 64 or context[27] != 32:
+            return False
+        self.context = context
+        return True
+
+    def update(self, entry: dict[str, object]) -> None:
+        data = json.dumps(entry, sort_keys=True).encode() + b"\n"
+        if self.library is None:
+            self.digest.update(data)
+        elif self.library.SHA256_Update(self.context, data, len(data)) != 1:
+            raise ValueError("cannot hash the result transcript")
+
+    def hexdigest(self) -> str:
+        if self.library is None:
+            return self.digest.hexdigest()
+        output = ctypes.create_string_buffer(32)
+        if self.library.SHA256_Final(output, type(self.context).from_buffer_copy(self.context)) != 1:
+            raise ValueError("cannot finish the result transcript hash")
+        return output.raw.hex()
+
+
+@dataclass(frozen=True)
+class ResultByteCursor:
+    stream: str
+    file: str
+    offset: int
+    position: int
+    state: str
+
+    @staticmethod
+    def path(stream: str, receipt: str = "") -> Path:
+        return STATE / "result-cursors" / hashlib.sha256((stream + "\0" + receipt).encode()).hexdigest()
+
+    def save(self, receipt: str = "") -> None:
+        if self.state:
+            with suppress(OSError):
+                write_atomic(self.path(self.stream, receipt), json.dumps(asdict(self)), new_file_mode=0o600)
+
+    @classmethod
+    def load(cls, stream: str, receipt: str = "") -> ResultByteCursor | None:
+        try:
+            data = cast(object, json.loads(cls.path(stream, receipt).read_text()))
+        except (OSError, ValueError):
+            return None
+        match data:
+            case {"stream": str(name), "file": str(file), "offset": int(offset),
+                  "position": int(position), "state": str(state)} if name == stream and 0 <= position <= offset:
+                return cls(stream, file, offset, position, state)
+            case _:
+                return None
+
+
+@final
+class _ResultScan:
+    def __init__(self, source: Path, stream: str) -> None:
+        self.source = source
+        self.stream = stream
+        self.prefix = _ResultPrefix()
+        self.file = ""
+        self.position = self.offset = 0
+        self.before: ResultByteCursor | None = None
+
+    def boundary(self) -> ResultByteCursor:
+        state = bytes(self.prefix.context).hex() if self.prefix.library else ""
+        return ResultByteCursor(self.stream, self.file, self.offset, self.position, state)
+
+    def receipt(self) -> worker_panes.TranscriptCursor:
+        from scripts.herdr import worker_panes
+
+        return worker_panes.TranscriptCursor(self.stream, self.position, self.prefix.hexdigest())
+
+    def records(self, saved: ResultByteCursor | None, *, capture: int = -1) -> Generator[dict[str, object]]:
+        from scripts.production import worker_admission
+
+        with transcripts.open_transcript(self.source) as handle:
+            status = os.fstat(handle.fileno())
+            self.file = f"{status.st_dev}:{status.st_ino}"
+            if saved and saved.stream == self.stream and saved.file == self.file and saved.offset <= status.st_size:
+                with suppress(ValueError):
+                    if self.prefix.restore(bytes.fromhex(saved.state)):
+                        self.position, self.offset = saved.position, saved.offset
+            records = worker_admission.transcript_stream_records(
+                handle, offset=self.offset, boundary=worker_admission.TranscriptRecordBoundary.COMPLETE_LINES_WITH_TAIL)
+            for entry in records:
+                if isinstance(entry, worker_admission.TornTranscriptRecord):
+                    raise ValueError("worker transcript has incomplete records")
+                if capture == 0 or capture == self.position + 1:
+                    self.before = self.boundary()
+                self.prefix.update(entry)
+                self.position += 1
+                self.offset = handle.tell()
+                yield entry
+            self.offset = handle.tell()
 
 
 def _result_transcript_identity(source: Path) -> WorkerResultTranscript | UnverifiedWorkerResultTranscript:
@@ -8335,7 +8449,7 @@ def _result_transcript_identity(source: Path) -> WorkerResultTranscript | Unveri
 
 @dataclass(frozen=True)
 class WorkerResultSubmissionBoundary:
-    cursor: worker_panes.TranscriptCursor
+    cursor: ResultByteCursor | worker_panes.TranscriptCursor
     transcript: WorkerResultTranscript | UnverifiedWorkerResultTranscript
 
 
@@ -8348,12 +8462,15 @@ def _result_submission_boundary(worker: staff.StaffRow, membership: staff.StaffS
         raise ValueError(source.value)
     transcript = _result_transcript_identity(source)
     stream = worker_panes.transcript_stream(worker, source)
-    boundary = worker_panes.TranscriptCursor(stream, 0, hashlib.sha256().hexdigest())
-    for _, boundary in _result_transcript_cursors(source, stream):
+    scan = _ResultScan(source, stream)
+    for _ in scan.records(ResultByteCursor.load(stream)):
         pass
+    boundary = scan.boundary()
     if _result_transcript_identity(source) != transcript:
         transcript = UnverifiedWorkerResultTranscript.UNAVAILABLE
-    return WorkerResultSubmissionBoundary(boundary, transcript)
+    else:
+        boundary.save()
+    return WorkerResultSubmissionBoundary(boundary if boundary.state else scan.receipt(), transcript)
 
 
 @dataclass(frozen=True)
@@ -8375,7 +8492,7 @@ class WorkerResultSubmitted:
 
 
 def _confirm_worker_result(worker: staff.StaffRow, pane: str, terminal: str, text: str,
-                           boundary: worker_panes.TranscriptCursor | NoResultTranscript,
+                           boundary: ResultByteCursor | worker_panes.TranscriptCursor | NoResultTranscript,
                            ) -> WorkerResultSubmitted | WorkerResultUnconfirmed:
     from scripts.herdr import worker_panes
     from scripts.lib.script_envelope import script_prompt
@@ -8390,18 +8507,26 @@ def _confirm_worker_result(worker: staff.StaffRow, pane: str, terminal: str, tex
     if isinstance(source, NoResultTranscript):
         return missing
     stream = worker_panes.transcript_stream(current, source)
-    if isinstance(boundary, worker_panes.TranscriptCursor) and boundary.stream != stream:
+    if not isinstance(boundary, NoResultTranscript) and boundary.stream != stream:
         return missing
-    beyond_boundary = isinstance(boundary, NoResultTranscript) or boundary.position == 0
+    scan = _ResultScan(source, stream)
+    saved = boundary if isinstance(boundary, ResultByteCursor) else None
     submitted = script_prompt(text)
     expected = "user:\n" + submitted.rstrip()
     found: list[worker_panes.TranscriptCursor] = []
-    for entry, cursor in _result_transcript_cursors(source, stream):
-        if beyond_boundary and entry.get("isMeta") is not True:
-            if worker_admission.transcript_entry(entry, set()).rstrip() == expected:
-                found.append(cursor)
-        if cursor == boundary:
-            beyond_boundary = True
+    for entry in scan.records(saved, capture=0):
+        if isinstance(boundary, worker_panes.TranscriptCursor):
+            if scan.position < boundary.position:
+                continue
+            if scan.position == boundary.position:
+                if scan.receipt() != boundary:
+                    return missing
+                continue
+        if entry.get("isMeta") is not True and worker_admission.transcript_entry(entry, set()).rstrip() == expected:
+            found.append(scan.receipt())
+            if scan.before is not None:
+                scan.before.save(found[-1].prefix)
+    scan.boundary().save()
     if len(found) != 1:
         return missing
     return WorkerResultSubmitted(worker.id, worker.current_session, pane, terminal, worker.name, found[0],
@@ -8420,11 +8545,16 @@ def worker_result_input_matches(worker: staff.StaffRow, membership: staff.StaffS
     stream = worker_panes.transcript_stream(worker, source)
     if stream != expected.stream:
         return False
-    for entry, cursor in _result_transcript_cursors(source, stream):
-        if cursor.position != expected.position:
+    scan = _ResultScan(source, stream)
+    saved = ResultByteCursor.load(stream, expected.prefix)
+    for entry in scan.records(saved, capture=expected.position):
+        if scan.position < expected.position:
             continue
-        if cursor != expected or entry.get("isMeta") is True:
+        if scan.receipt() != expected or entry.get("isMeta") is True:
             return False
+        if scan.before is not None and scan.before != saved:
+            scan.before.save(expected.prefix)
+            scan.boundary().save()
         text = worker_admission.transcript_entry(entry, set())
         if not text.startswith("user:\n"):
             return False
@@ -8450,8 +8580,10 @@ def worker_result_turn_ended(worker: staff.StaffRow, membership: staff.StaffSnap
     stream = worker_panes.transcript_stream(worker, source)
     if stream != expected.stream:
         return False
-    return any(cursor.position > expected.position and worker_panes.transcript_turn_boundary(entry)
-               for entry, cursor in _result_transcript_cursors(source, stream))
+    scan = _ResultScan(source, stream)
+    saved = ResultByteCursor.load(stream, expected.prefix)
+    return any(scan.position > expected.position and worker_panes.transcript_turn_boundary(entry)
+               for entry in scan.records(saved))
 
 
 class OrdinaryWorkerMessage(Enum):
@@ -8545,7 +8677,7 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
         if isinstance(state, worker_panes.OpenWorker):
             checking_target = False
             attempting_input = False
-            boundary: worker_panes.TranscriptCursor | NoResultTranscript = NoResultTranscript.UNRECORDED
+            boundary: ResultByteCursor | worker_panes.TranscriptCursor | NoResultTranscript = NoResultTranscript.UNRECORDED
             transcript: WorkerResultTranscript | UnverifiedWorkerResultTranscript = (
                 UnverifiedWorkerResultTranscript.UNAVAILABLE)
             ordinary_states = (herdr.AgentStatus.WORKING, herdr.AgentStatus.IDLE, herdr.AgentStatus.DONE)
