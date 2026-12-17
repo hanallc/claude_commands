@@ -3542,8 +3542,14 @@ class WorkerCommandTests(unittest.TestCase):
                         if outcome == "missing transcript":
                             _ = failures.enter_context(patch.object(worker, "dispatch_receipt",
                                 return_value=worker.DispatchNotSubmitted()))
-                            _ = failures.enter_context(patch.object(worker_admission, "transcript_source",
-                                side_effect=ValueError("no source transcript found")))
+                            lookup = failures.enter_context(patch.object(worker_admission, "transcript_source",
+                                wraps=worker_admission.transcript_source))
+
+                            def missing_once(*_args: object) -> Path:
+                                lookup.side_effect = None
+                                raise ValueError("no source transcript found")
+
+                            lookup.side_effect = missing_once
                         if outcome == "first staff read":
                             _ = failures.enter_context(patch.object(staff, "snapshot", side_effect=staff_read))
                         if outcome == "hook write":
@@ -4021,7 +4027,8 @@ class WorkerCommandTests(unittest.TestCase):
             code = worker.finish_dispatch(parent, opened.row.id, self.run_dir, instance, second_id)
 
         dispatch.assert_called_once_with(parent, opened, self.fixture.world, second.line, second_id,
-                                         run=self.run_dir, instance_id=instance, before_input=ANY, on_submission=ANY)
+                                         run=self.run_dir, instance_id=instance, before_input=ANY,
+                                         defer_compaction=worker.AttachedCompaction.DEFERRED, on_submission=ANY)
         self.assertTrue(callable(cast(object, dispatch.call_args.kwargs["before_input"])))
         self.assertTrue(callable(cast(object, dispatch.call_args.kwargs["on_submission"])))
         self.assertEqual(code, worker.ExitCode.REFUSED)
