@@ -323,7 +323,7 @@ class RunnerCompletionTests(unittest.TestCase):
                     _ = launch.enter_context(controller.own_captures())
                 try:
                     with (mock.patch.object(subprocess, "Popen", return_value=child),
-                          mock.patch.object(offload, registration, side_effect=KeyboardInterrupt) as register,
+                          mock.patch.object(command_capture, registration, side_effect=KeyboardInterrupt) as register,
                           mock.patch.object(process_group, "send_process_group",
                                             wraps=process_group.send_process_group) as kill_group):
                         with self.assertRaises(KeyboardInterrupt):
