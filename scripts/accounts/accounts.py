@@ -572,7 +572,6 @@ class CommandLine(argparse.Namespace):
     resume_swap: bool = False
     server: str = ""
     direction: McpDirection = "off"
-    counts_lock: int = -1
     claude_stop_request: str = ""
     codex_stop_request: str = ""
     claude_weekly_logins: Sequence[str] = ()
@@ -6810,60 +6809,6 @@ def claude_status_labels() -> frozenset[str]:
     return frozenset(_noted_labels() | {named.label for named in _existing_named_accounts()})
 
 
-def _peer_claude_labels_copy() -> Path:
-    return _accounts_state_dir() / "peer_claude_labels.json"
-
-
-def _stored_peer_claude_labels(peer: str, error: Exception) -> frozenset[str]:
-    """Read the last good copy of the peer's Claude labels and name its age; refuse with no copy."""
-    path = _peer_claude_labels_copy()
-    try:
-        value = cast(object, json.loads(path.read_text(encoding="utf-8")))
-        saved = os.stat(path).st_mtime
-    except (OSError, ValueError):
-        raise conf.Unusable(f"Cannot read the Claude account inventory on {peer}: {error}") from error
-    if not isinstance(value, list) or not all(isinstance(label, str) for label in cast(list[object], value)):
-        raise conf.Unusable(f"Cannot read the Claude account inventory on {peer}: {error}") from error
-    age = max(0, int((time.time() - saved) // 60))
-    print(f"accounts: {peer} not reached ({error}); its Claude labels come from a copy {age} min old", file=sys.stderr)
-    return frozenset(cast(list[str], value))
-
-
-def claude_status_labels_on_both_machines() -> frozenset[str]:
-    """Combine this machine's labels with the peer's stored Accounts inventory.
-
-    A peer that does not answer gives the last good copy of its labels, with its age on stderr.
-    """
-    local = claude_status_labels()
-    peer = remote.other_machine()
-    try:
-        document = cast(object, json.loads(role_map.ssh_role_map(("status", "--stored", "--json"), machine=peer)))
-        if not isinstance(document, dict) or not isinstance(rows := cast(dict[str, object], document).get("accounts"), list):
-            raise ValueError("Invalid Accounts inventory.")
-        labels: set[str] = set()
-        for row in cast(list[object], rows):
-            if not isinstance(row, dict):
-                raise ValueError("Invalid Accounts row.")
-            fields = cast(dict[str, object], row)
-            label, tool = fields.get("label"), fields.get("tool")
-            if not isinstance(label, str) or not isinstance(tool, str) or tool not in {"claude", "codex"}:
-                raise ValueError("Invalid Accounts label or tool.")
-            if tool != "claude":
-                continue
-            account = note_file.parse_account_label(label)
-            if not isinstance(account, note_file.NumberedAccountLabel) or account.tool != "claude" or account.label != label:
-                raise ValueError("Invalid Claude account label.")
-            labels.add(label)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        return local | _stored_peer_claude_labels(peer, error)
-    try:
-        _peer_claude_labels_copy().parent.mkdir(parents=True, exist_ok=True)
-        atomic_file.write_text_atomic(_peer_claude_labels_copy(), json.dumps(sorted(labels)))
-    except OSError:
-        pass
-    return local | labels
-
-
 def _stored_claude_weekly(logins: Collection[str], now: datetime, stale_after: timedelta) -> dict[str, usage_store.StoredUsage]:
     stored = usage_store.load()
     readings: dict[str, usage_store.StoredUsage] = {}
@@ -7318,13 +7263,6 @@ class ModelSessionNames:
 
     def display_lines(self) -> tuple[str, ...]:
         return tuple(sorted(self.names, key=lambda name: (name.casefold(), name)))
-
-
-class SessionModelCountDocument(TypedDict):
-    model: str
-    effort: str
-    count: int
-    names: NotRequired[list[str]]
 
 
 @dataclass(frozen=True)
@@ -9121,10 +9059,6 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
     if "producers" not in groups:
         rows = tuple(replace(row, inherited_roles=("producers",)) if "producers" in row.selected_roles else row
                      for row in rows)
-    counts = _machine_role_counts(rows, now, zone=zone, account_config=account_config,
-        claude_registry_unreadable=local_sessions.claude_registry_unreadable, refresh_peer=saved is None)
-    rows = counts.rows
-    session_inputs = (*session_inputs, str(_session_counts_cache()))
     diagnostics = [problem for local in (*claude_problems, *codex_problems) for problem in local]
     problems: list[StatusProblem] = list(store_problems)
     problems.extend(_map_provenance_problem(role_map.observed_map_provenance()))
@@ -9157,9 +9091,13 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
     notes: list[str] = [status_note.StatusNote(render_status_problem(problem),
         login_state_unknown=problem.login_state_unknown) for problem in merged]
     hand_steps = tuple(render_status_problem(problem) for problem in merged if is_hand_step(problem))
-    notes.extend(counts.problems)
+    if local_sessions.claude_registry_unreadable:
+        rows = tuple(
+            replace(row, models_by_role={}, model_names_by_role={}, role_counts_by_machine={_session_counts_machine(): {}},
+                    role_counts=tuple(NoRoleCount() if role == "spare" else UnknownRoleCounts() for role in row.roles))
+            if row.tool == "claude" else row for row in rows)
+        notes.append(f"{_session_counts_machine()}: Claude session registry unreadable. Claude session counts are unknown.")
     notes.extend(local_sessions.native_account_problems)
-    notes.extend(counts.peer_count_notes)
     if saved is not None and not saved.available:
         missing_note = "The saved Accounts observation is unavailable."
         notes.append(missing_note)
@@ -9172,7 +9110,7 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: bool = Fa
         detail_lines = (*(f"{row.label}: {_role_count_text(row, role)}" for row in rows for role in row.roles if role != "spare"), *live_lines,
             *_move_status_lines(moves.account_moves(journal), zone, account_config=account_config), *_routing_status_lines(journal, zone))
     return StatusReading(rows, tuple(notes), detail_lines, zone, now, tuple(represented_stderr), session_inputs,
-                         claude_registry_unreadable=counts.claude_registry_unreadable,
+                         claude_registry_unreadable=local_sessions.claude_registry_unreadable,
                          live_claude_accounts=local_sessions.live_claude_accounts, hand_steps=hand_steps,
                          explicit_role_assignments=explicit_role_assignments, local_sessions=local_sessions, test_routes=test_routes,
                          legacy_workers_target=(saved.legacy_workers_target(source.legacy_claude_home, group_directories)
@@ -10623,11 +10561,6 @@ def _session_config_dir(pid: int) -> account.ConfiguredClaudeFolder | account.No
     return account.ConfiguredClaudeFolder(Path(directory)) if directory else account.NoAccountSetting()
 
 
-def _local_session_counts(*, include_models: bool = False) -> LocalRoleSessions:
-    with role_map.stored_role_map():
-        return _read_local_role_sessions(group_accounts(), include_models=include_models)
-
-
 def _moving_role_suffix(role: str, label: str, groups: GroupAccounts) -> str:
     if role in CLAUDE_GROUPS and (role != "producers" or role in groups):
         selected = group_label(groups, role)
@@ -10668,7 +10601,6 @@ def record_worker_models() -> None:
 
 def record_accounts_page_observation() -> None:
     """Publish account and session facts during Herdr upkeep."""
-    _ = _start_session_counts_fetch()
     warnings = LaunchWarningStream(sys.stderr)
     try:
         boot = _worker_models_boot()
@@ -11047,6 +10979,7 @@ def _count_role_sessions(rows: tuple[StatusRow, ...], observed: LocalRoleSession
             counts[key] = remaining
         else:
             del counts[key]
+    local = _session_counts_machine()
     counted: list[StatusRow] = []
     for row in rows:
         directory = Path(row.folder).expanduser()
@@ -11074,6 +11007,11 @@ def _count_role_sessions(rows: tuple[StatusRow, ...], observed: LocalRoleSession
                 named[role] = tuple(role_named)
         homes = row.codex_homes_with_same_login or (directory,)
         start = min((observed.running_since[home] for home in homes if home in observed.running_since), default=None)
+        local_counts = {role: _role_session_counts(tuple(counts.get((directory, role), {}).values()), row.tool)
+                        for role in roles if role != "spare"}
+        by_role = {role: RoleSessionCountsDocument(busy=count.busy, idle=count.idle, paused=count.paused,
+                                                   exited=count.exited, total=count.total)
+                   for role, count in local_counts.items()}
         counted.append(replace(row, roles=roles,
             has_running_claude_session=row.tool == "claude" and directory in observed.running_claude_folders,
             running_since=start if start is not None else NoRunningSessionStart(),
@@ -11082,338 +11020,13 @@ def _count_role_sessions(rows: tuple[StatusRow, ...], observed: LocalRoleSession
             models_by_role=models,
             model_names_by_role=model_names,
             named_sessions_by_role=named,
-            role_counts=tuple(NoRoleCount() if role == "spare" else _role_session_counts(
-                tuple(counts.get((directory, role), {}).values()), row.tool) for role in roles)))
+            role_counts_by_machine={local: by_role},
+            role_counts=tuple(NoRoleCount() if role == "spare" else local_counts[role] for role in roles)))
     return tuple(counted), observed.inputs
 
 
-class MachineSessionCounts(TypedDict):
-    machine: str
-    at: str
-    accounts: dict[str, dict[str, RoleSessionCountsDocument]]
-    claude_registry_unreadable: NotRequired[Literal[True]]
-    models: NotRequired[dict[str, dict[str, list[SessionModelCountDocument]]]]
-    unknown_model_names: NotRequired[dict[str, dict[str, list[str]]]]
-
-
-def _session_counts_cache() -> Path:
-    return _accounts_state_dir() / "peer_session_counts.json"
-
-
 def _session_counts_machine() -> str:
-    """Use the workstation alias paired with the shared peer resolver."""
-    return "mac" if remote.other_machine() == "natedev" else "natedev"
-
-
-def _session_counts_document(counts: dict[tuple[Path, str], dict[str, session_state.SessionState]], *,
-                             claude_registry_unreadable: bool = False,
-                             models: Mapping[tuple[Path, str], ObservedSessionModel] | None = None,
-                             names: Mapping[tuple[Path, str], str] | None = None) -> MachineSessionCounts:
-    """Publish the four session states for each account and role."""
-    from scripts.production.development_roles import TEST_KINDS
-
-    mapped: dict[tuple[str, str], dict[str, tuple[session_state.SessionState, SessionModel, str]]] = {}
-    unknown = SessionModelUnknown()
-    models = models or {}
-    names = names or {}
-    for (directory, role), members in counts.items():
-        if role in (*DOCUMENT_ROLES, *TEST_KINDS):
-            continue
-        label = directory.name.removeprefix(".")
-        if re.fullmatch(r"codex(?:[1-9][0-9]*)?", label):
-            label = codex_home_label(directory)
-        if not re.fullmatch(r"(?:claude|codex)[1-9][0-9]*", label) or (
-                claude_registry_unreadable and label.startswith("claude")):
-            continue
-        mapped.setdefault((label, role), {}).update({identity: (state, models.get((directory, identity), unknown),
-                                                names.get((directory, identity), "")) for identity, state in members.items()})
-    values: dict[str, dict[str, RoleSessionCountsDocument]] = {}
-    model_counts: dict[str, dict[str, list[SessionModelCountDocument]]] = {}
-    unknown_names: dict[str, dict[str, list[str]]] = {}
-    for (label, role), members in mapped.items():
-        tool = "codex" if label.startswith("codex") else "claude"
-        count = _role_session_counts(tuple(state for state, _, _ in members.values()), tool)
-        values.setdefault(label, {})[role] = RoleSessionCountsDocument(busy=count.busy, idle=count.idle,
-            paused=count.paused, exited=count.exited, total=count.total)
-        known: dict[ObservedSessionModel, SessionModelCountDocument] = {}
-        missing: list[str] = []
-        for _, model, name in members.values():
-            if isinstance(model, ObservedSessionModel):
-                if model not in known:
-                    known[model] = SessionModelCountDocument(model=model.model, effort=model.effort, count=0)
-                entry = known[model]
-                entry["count"] += 1
-                if name:
-                    entry.setdefault("names", []).append(name)
-            elif name:
-                missing.append(name)
-        if known:
-            model_counts.setdefault(label, {})[role] = list(known.values())
-        if missing:
-            unknown_names.setdefault(label, {})[role] = missing
-    document = MachineSessionCounts(machine=_session_counts_machine(),
-        at=datetime.now(timezone.utc).isoformat(), accounts=values)
-    if claude_registry_unreadable:
-        document["claude_registry_unreadable"] = True
-    if model_counts:
-        document["models"] = model_counts
-    if unknown_names:
-        document["unknown_model_names"] = unknown_names
-    return document
-
-
-def _decode_model_names(value: object, count: int) -> list[str]:
-    """Ignore unusable names and retain the verified count."""
-    if not isinstance(value, list):
-        return []
-    items = cast(list[object], value)
-    if len(items) > count:
-        return []
-    names: list[str] = []
-    for item in items:
-        if not isinstance(item, str) or len(item.splitlines()) != 1 or not (name := item.strip()):
-            continue
-        try:
-            _ = name.encode("utf-8")
-        except UnicodeEncodeError:
-            continue
-        names.append(name)
-    return names
-
-
-def _decode_model_count(value: object, total: int, prefix: str = "") -> list[SessionModelCountDocument]:
-    """Read each stored entry and check its count against the verified role total."""
-    if not isinstance(value, list):
-        return []
-    entries: list[SessionModelCountDocument] = []
-    for item in cast(list[object], value):
-        fields = _model_fields(item)
-        model, effort, count = fields.get("model"), fields.get("effort"), fields.get("count")
-        if (not isinstance(model, str) or not _full_session_model(model) or not model.startswith(prefix)
-                or not isinstance(effort, str) or effort not in MODEL_EFFORTS
-                or not isinstance(count, int) or isinstance(count, bool) or not 0 < count <= total):
-            return []
-        entry = SessionModelCountDocument(model=model, effort=effort, count=count)
-        if names := _decode_model_names(fields.get("names"), count):
-            entry["names"] = names
-        entries.append(entry)
-        total -= count
-    return entries
-
-
-def _merge_model_counts(entries: Sequence[SessionModelCountDocument]) -> list[SessionModelCountDocument]:
-    models: dict[tuple[str, str], SessionModelCountDocument] = {}
-    for entry in entries:
-        model, effort = entry["model"], entry["effort"]
-        merged = models.setdefault((model, effort), SessionModelCountDocument(model=model, effort=effort, count=0))
-        merged["count"] += entry["count"]
-        if names := entry.get("names"):
-            merged.setdefault("names", []).extend(names)
-    return list(models.values())
-
-
-def _validate_job_metadata(counts: Mapping[str, Mapping[str, RoleSessionCountsDocument]],
-                           models: Mapping[str, object], names: Mapping[str, object], *,
-                           claude_registry_unreadable: bool) -> None:
-    for label in models.keys() | names.keys():
-        if claude_registry_unreadable and label.startswith("claude"):
-            continue
-        model_roles = _model_fields(models.get(label))
-        name_roles = _model_fields(names.get(label))
-        for role in DOCUMENT_ROLES:
-            if role not in model_roles and role not in name_roles:
-                continue
-            count = counts.get(label, {}).get(role)
-            if count is None:
-                raise ValueError("document job metadata has no matching role count")
-            raw_models = model_roles.get(role, [])
-            if not isinstance(raw_models, list):
-                raise ValueError("invalid document job model counts")
-            items = cast(list[object], raw_models)
-            entries = _decode_model_count(items, count["total"], "claude-" if label.startswith("claude") else "gpt-")
-            if len(entries) != len(items):
-                raise ValueError("invalid document job model counts")
-            for item, entry in zip(items, entries):
-                raw_names = _model_fields(item).get("names", [])
-                if not isinstance(raw_names, list) or len(entry.get("names", [])) != len(cast(list[object], raw_names)):
-                    raise ValueError("invalid document job model names")
-            raw_names = name_roles.get(role, [])
-            remainder = count["total"] - sum(entry["count"] for entry in entries)
-            if not isinstance(raw_names, list) or (
-                    len(_decode_model_names(cast(list[object], raw_names), remainder)) != len(cast(list[object], raw_names))):
-                raise ValueError("invalid document job names")
-
-
-def _decode_session_counts(text: str, machine: str) -> MachineSessionCounts:
-    """Count an older peer's starting sessions as busy; its busy count already holds waiting."""
-    value = cast(object, json.loads(text))
-    if not isinstance(value, dict):
-        raise ValueError("invalid session counts")
-    fields = cast(dict[str, object], value)
-    stamp, accounts = fields.get("at"), fields.get("accounts")
-    if fields.get("machine") != machine or not isinstance(stamp, str) or _stored_time(stamp) is None or not isinstance(accounts, dict):
-        raise ValueError("invalid session counts")
-    claude_registry_unreadable = fields.get("claude_registry_unreadable") is True
-    checked: dict[str, dict[str, RoleSessionCountsDocument]] = {}
-    for label, roles in cast(dict[str, object], accounts).items():
-        if not re.fullmatch(r"(?:claude|codex)[1-9][0-9]*", label) or not isinstance(roles, dict):
-            raise ValueError("invalid account counts")
-        if claude_registry_unreadable and label.startswith("claude"):
-            continue
-        checked[label] = {}
-        for role, raw in cast(dict[str, object], roles).items():
-            if role not in (*MODEL_ROLES, *DOCUMENT_ROLES, "spare") or not isinstance(raw, dict):
-                raise ValueError("invalid role counts")
-            count = cast(dict[str, object], raw)
-            starting = count.get("starting", 0)
-            busy, idle, paused, exited, total = (count.get(key) for key in ("busy", "idle", "paused", "exited", "total"))
-            if any(type(value) is not int for value in (busy, starting, idle, paused, exited, total)):
-                raise ValueError("invalid activity counts")
-            starting = cast(int, starting)
-            busy, idle, paused, exited, total = (cast(int, value) for value in (busy, idle, paused, exited, total))
-            if min(busy, starting, idle - starting, paused, exited, total) < 0 or busy + idle + paused + exited != total:
-                raise ValueError("invalid count total")
-            checked[label][role] = RoleSessionCountsDocument(busy=busy + starting, idle=idle - starting, paused=paused, exited=exited, total=total)
-    payload = _model_fields(fields.get("models"))
-    names_payload = _model_fields(fields.get("unknown_model_names"))
-    _validate_job_metadata(checked, payload, names_payload, claude_registry_unreadable=claude_registry_unreadable)
-    document = MachineSessionCounts(machine=machine, at=stamp, accounts=checked)
-    if claude_registry_unreadable:
-        document["claude_registry_unreadable"] = True
-    models: dict[str, dict[str, list[SessionModelCountDocument]]] = {}
-    unknown_names: dict[str, dict[str, list[str]]] = {}
-    for label, roles in checked.items():
-        model_roles = _model_fields(payload.get(label))
-        name_roles = _model_fields(names_payload.get(label))
-        for role, count in roles.items():
-            entries = _decode_model_count(model_roles.get(role), count["total"])
-            if entries:
-                models.setdefault(label, {})[role] = _merge_model_counts(entries)
-            remainder = count["total"] - sum(entry["count"] for entry in entries)
-            if names := _decode_model_names(name_roles.get(role), remainder):
-                unknown_names.setdefault(label, {})[role] = names
-    if models:
-        document["models"] = models
-    if unknown_names:
-        document["unknown_model_names"] = unknown_names
-    return document
-
-
-def _session_counts_failure() -> Path:
-    return _session_counts_cache().with_name("peer_session_counts_failed.json")
-
-
-def _session_counts_failed_after(published_at_ns: int) -> bool:
-    """Compare local file times so peer clock differences do not hide a failure."""
-    try:
-        return _session_counts_failure().stat().st_mtime_ns > published_at_ns
-    except OSError:
-        return False
-
-
-def _fetch_session_counts() -> int:
-    """Fetch the other machine's counts; a failed read keeps the last good copy for its age limit."""
-    try:
-        machine = remote.other_machine()
-        text = role_map.ssh_role_map(("session-counts-read",), machine=machine)
-        _ = _decode_session_counts(text, machine)
-        atomic_file.write_text_atomic(_session_counts_cache(), text)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        atomic_file.write_text_atomic(_session_counts_failure(), json.dumps({
-            "at": datetime.now(timezone.utc).isoformat(), "reason": f"{type(error).__name__}: {error}"}))
-        return 1
-    return 0
-
-
-def _start_session_counts_fetch() -> bool:
-    """Transfer a nonblocking lock to one detached fetch process."""
-    try:
-        path = _session_counts_cache().with_suffix(".lock")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return True
-            _ = subprocess.Popen([str(SCRIPTS / "lib" / "py"), str(Path(__file__).resolve()),
-                "session-counts-fetch", "--counts-lock", str(lock.fileno())],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                start_new_session=True, pass_fds=(lock.fileno(),))
-    except OSError:
-        return False
-    return True
-
-
-@dataclass(frozen=True)
-class MachineRoleCounts:
-    """Local role counts, optional peer spare counts, and local registry availability."""
-
-    rows: tuple[StatusRow, ...]
-    problems: tuple[str, ...]
-    claude_registry_unreadable: bool
-    peer_count_notes: tuple[str, ...] = ()
-
-    def __iter__(self) -> Generator[tuple[StatusRow, ...] | tuple[str, ...]]:
-        """Keep two-value unpacking for existing callers."""
-        yield self.rows
-        yield self.problems
-
-
-_PEER_SESSIONS_UNREADABLE_NOTE = "{peer} Claude sessions unreadable: Claude counts are {local} only"
-
-
-def _machine_role_counts(
-    rows: tuple[StatusRow, ...], now: datetime,
- *, claude_registry_unreadable: bool = False,
- zone: tzinfo = timezone.utc,
- account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
- refresh_peer: bool = True) -> MachineRoleCounts:
-    account_config = read_account_settings(account_config)
-    local, peer = _session_counts_machine(), remote.other_machine()
-    peer_registry_unreadable = False
-    peer_count_notes: tuple[str, ...] = ()
-    try:
-        with _session_counts_cache().open() as cache:
-            document = _decode_session_counts(cache.read(), peer)
-            published_at_ns = os.fstat(cache.fileno()).st_mtime_ns
-        stamp = _stored_time(document["at"])
-        if stamp is None or _reading_is_old(stamp, now, account_config=account_config):
-            raise ValueError("old counts")
-        observed = stamp.astimezone(zone)
-        age_minutes = max(0, (now - stamp) // timedelta(minutes=1))
-        peer_accounts = document["accounts"]
-        peer_registry_unreadable = document.get("claude_registry_unreadable", False)
-    except (OSError, OverflowError, ValueError):
-        peer_accounts = {}
-        observed = None
-        age_minutes = 0
-        published_at_ns = 0
-    fetch_started = _start_session_counts_fetch() if refresh_peer else True
-    if peer == "mac" and observed is not None:
-        if age_minutes or not fetch_started or _session_counts_failed_after(published_at_ns):
-            time_format = "%H:%M %Z" if observed.date() == now.astimezone(zone).date() else "%Y-%m-%d %H:%M %Z"
-            peer_count_notes = (f"{peer} counts from {observed:{time_format}}, {age_minutes} min old",)
-    counted: list[StatusRow] = []
-    for row in rows:
-        local_unknown = row.tool == "claude" and claude_registry_unreadable
-        local_counts = {role: count
-            for role, count in zip(row.roles, row.role_counts) if isinstance(count, RoleSessionCounts) and not local_unknown}
-        machines = {local: {role: RoleSessionCountsDocument(busy=count.busy,
-            idle=count.idle, paused=count.paused, exited=count.exited, total=count.total)
-            for role, count in local_counts.items()}}
-        if "spare" in row.roles and (peer_spare := peer_accounts.get(row.label, {}).get("spare")) is not None:
-            machines[peer] = {"spare": peer_spare}
-        role_counts = tuple(NoRoleCount() if role == "spare" else UnknownRoleCounts() if local_unknown
-                            else local_counts.get(role, RoleSessionCounts(0, 0, 0, 0)) for role in row.roles)
-        counted.append(replace(row, role_counts=role_counts, role_counts_by_machine=machines,
-                               models_by_role={} if local_unknown else row.models_by_role,
-                               model_names_by_role={} if local_unknown else row.model_names_by_role))
-    problems = (() if observed is not None else (f"{peer} unavailable: counts are {local} only",))
-    if peer_registry_unreadable:
-        problems += (_PEER_SESSIONS_UNREADABLE_NOTE.format(peer=peer, local=local),)
-    if claude_registry_unreadable:
-        problems += (f"{local}: Claude session registry unreadable. Claude session counts are unknown.",)
-    return MachineRoleCounts(tuple(counted), problems, claude_registry_unreadable, peer_count_notes)
+    return "mac" if sys.platform == "darwin" else "natedev"
 
 
 def _role_count_text(row: StatusRow, role: str) -> str:
@@ -11530,13 +11143,10 @@ def _parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
             _ = control.add_argument("selection_id")
         if action in ("group-move-register", "group-move-close", "group-move-report"):
             _ = control.add_argument("change")
-    _ = commands.add_parser("session-counts-read")
     claude_stop = commands.add_parser("claude-stop-local")
     _ = claude_stop.add_argument("claude_stop_request")
     codex_stop = commands.add_parser("codex-stop-local")
     _ = codex_stop.add_argument("codex_stop_request")
-    counts_fetch = commands.add_parser("session-counts-fetch")
-    _ = counts_fetch.add_argument("--counts-lock", type=int, required=True)
     writer = commands.add_parser("role-map-write")
     _ = writer.add_argument("change")
     _ = writer.add_argument("--check-move-capacity", action="store_true", help=argparse.SUPPRESS)
@@ -12153,17 +11763,6 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
             except (OSError, ValueError) as error:
                 raise AccountsError(f"accounts: Mac Codex stop: {error}") from error
             return 0
-        if options.action == "session-counts-read":
-            observed = _local_session_counts(include_models=True)
-            print(json.dumps(_session_counts_document(observed.counts, models=observed.models,
-                names=observed.model_session_names,
-                claude_registry_unreadable=observed.claude_registry_unreadable)))
-            return 0
-        if options.action == "session-counts-fetch":
-            try:
-                return _fetch_session_counts()
-            finally:
-                os.close(options.counts_lock)
         if options.action == "trust":
             return trust_accounts()
         if options.action == "migrate-accounts-state":

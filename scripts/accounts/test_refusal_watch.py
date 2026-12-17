@@ -74,10 +74,6 @@ else:
     pane_record = import_module("scripts.agents.pane_record")
 
 
-def setUpModule() -> None:
-    _ = unittest.enterModuleContext(patch.object(accounts, "_start_session_counts_fetch", return_value=True))
-
-
 @contextmanager
 def observe_whole_reads() -> Generator[Mock]:
     """Record settings reads with the existing file and key evidence."""

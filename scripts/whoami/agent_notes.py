@@ -65,52 +65,15 @@ from scripts.whoami import usage_store
 from scripts.lib import conf, file_lock
 from scripts.maintenance.schedule import ScheduleBusy, locked_history, schedule_directory
 from scripts.maintenance.settings import InvalidPartSchedule, Part, part_cadence, positive, usage_only_intervals
-from scripts.lib.user_zone import user_zone
 
 
 # Expand at refresh time so callers can use a scratch home.
-SESSIONS_SEEN = Path("~/.local/state/agent-notes/sessions_seen.json")
+
 # Read low accounts every two minutes so exhaustion moves keep their cadence.
 LIVE_USAGE_REMAINING_THRESHOLD = 10
 # natedev's refusal part waits one interval after its last run ends, then the next job tick, so two plans can be
 # almost two intervals apart. A third interval covers a slow pass.
 COMPLETION_PLAN_INTERVALS = 3
-
-
-def read_sessions_seen() -> dict[str, str]:
-    """Read valid machine observations; missing or damaged state never blocks notes."""
-    try:
-        data = cast(object, json.loads(SESSIONS_SEEN.expanduser().read_text(encoding="utf-8")))
-    except (OSError, UnicodeError, ValueError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    seen: dict[str, str] = {}
-    for machine, value in cast(dict[str, object], data).items():
-        if not isinstance(value, str):
-            continue
-        try:
-            at = datetime.fromisoformat(value)
-        except ValueError:
-            continue
-        if at.utcoffset() is not None:
-            seen[machine] = value
-    return seen
-
-
-def write_sessions_seen(seen: dict[str, str]) -> None:
-    """Replace the machine observations once, outside the vault."""
-    path = SESSIONS_SEEN.expanduser()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    output = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
-                                         prefix=".sessions-seen-", delete=False)
-    temporary = Path(output.name)
-    try:
-        with output:
-            _ = output.write(json.dumps(seen, sort_keys=True) + "\n")
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 class StoredReading(TypedDict):
@@ -542,17 +505,9 @@ def update_alert_pass(selection: ClaudeAccountsInUse, workers_home: Path | NoWor
         groups = None
     group_roles: tuple[tuple[accounts.ClaudeGroup, str], ...] = (("showrunners", "showrunner"), ("units", "unit"), ("producers", "producer"))
     sessions = session_table.live_sessions(os.environ)
-    machines_seen: dict[str, str] = {}
     if isinstance(sessions, session_table.SessionsUnread):
         messages.append(f"sessions: anomaly: {sessions.reason}")
-    else:
-        machines_seen = read_sessions_seen()
-        machines_seen.update({machine: checked_at.astimezone(user_zone()).isoformat(timespec="seconds")
-                              for machine in sessions.machines_read})
-        try:
-            write_sessions_seen(machines_seen)
-        except OSError as error:
-            messages.append(f"sessions seen: {error}")
+    rows = sessions.rows_by_label if isinstance(sessions, session_table.ReadSessions) else {}
     stamp = {"date_modified": f'"[[{checked_at.astimezone().strftime("%Y-%m-%d")}]]"'}
     for note in notes:
         updates = merged[note.label]
@@ -561,7 +516,6 @@ def update_alert_pass(selection: ClaudeAccountsInUse, workers_home: Path | NoWor
                                     if groups.get(group) == note.label)
         elif note.tool == "codex" and isinstance(codex_readings.selected_account, KnownCodexAccount):
             updates["role"] = ("worker",) if note.label == codex_readings.selected_account.label else ()
-        rows = sessions.rows_by_label if isinstance(sessions, session_table.ReadSessions) else {}
         updates["sessions"] = str(len(rows.get(note.label, ())))
         _ = write_note(note, updates, remove=frozenset({"state"}), stamp=stamp)
     if readings:
