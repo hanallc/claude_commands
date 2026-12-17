@@ -25,12 +25,16 @@ Workers compact between assignments when their recorded context exceeds the conf
 The launcher returns when a child accepts that dispatch through `scripts.lib.detached.start_detached`.
 The child uses a separate session, so a signal to the caller's process group does not stop it.
 `worker_compact_seconds` sets the deadline for `/compact --wait --timeout` and the following turn-end wait.
-Only a new compaction record in the transcript proves completion.
+Only a new record of completed compaction in the transcript proves completion.
+For a nested `contextCompaction` item, only `item_completed` proves completion.
+An `item_started` event cannot reset the token count or permit prompt delivery.
 If the deadline expires, the worker checks for this record before it reports a timeout.
 A complete compaction record lets the worker send the assignment.
 The child then sends the prompt and confirms its transcript receipt within `worker_settle_seconds`.
 It writes its output to `compact-<dispatch id>.log` in the run folder.
-A compaction failure sends no prompt and clears only matching `/compact` composer text.
+If compaction fails, the helper returns `REFUSED` (2) and reports the cause on one line.
+It sends no prompt and clears only matching `/compact` composer text.
+An incomplete worker launch returns `UNCERTAIN` (8) before compaction starts.
 A detached delivery failure ends the pass with `error` and reports through the existing completion hook.
 Unit pause, move, and end use staff membership.
 Usage reports compare checkpointed phases through the usage store.

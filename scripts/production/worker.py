@@ -1064,6 +1064,13 @@ class CompactionNotRequired(Enum):
     SKIP = "the conversation needs no compaction"
 
 
+def _compaction_finished(record: rollouts.RolloutRecordJson) -> bool:
+    """A nested compaction item can also mark the start of the operation."""
+    event = rollouts.payload_of(record).get("type")
+    return (record.get("type") == "compacted" or event in ("compacted", "contextCompaction")
+            or (event == "item_completed" and rollouts.is_compaction(record)))
+
+
 def _compaction_plan(row: staff.StaffRow) -> CompactionRequired | CompactionNotRequired:
     backend = staff.backend(row)
     if not isinstance(backend, staff.CodexBackend):
@@ -1078,7 +1085,7 @@ def _compaction_plan(row: staff.StaffRow) -> CompactionRequired | CompactionNotR
             record = rollouts.decode_rollout(line)
             if record is None:
                 continue
-            if rollouts.is_compaction(record):
+            if _compaction_finished(record):
                 tokens = 0
             usage = rollouts.token_usage(record)
             if usage is not None:
@@ -1109,7 +1116,7 @@ def _compact_before_dispatch(client: herdr.Herdr, current: worker_panes.OpenWork
             if not line.endswith(b"\n"):
                 break
             record = rollouts.decode_rollout(line.decode("utf-8"))
-            if record is not None and rollouts.is_compaction(record):
+            if record is not None and _compaction_finished(record):
                 return
     if timed_out:
         raise herdr_types.HerdrFailure("compaction did not finish before the compaction bound", "timeout")

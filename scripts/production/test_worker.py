@@ -2969,6 +2969,7 @@ class WorkerCommandTests(unittest.TestCase):
         for outcome in ("new worker", "old helper arguments", "helper import failure", "exit zero without a byte",
                         "missing startup deadline", "failure before input", "failure after input",
                         "receipt with failed confirmation", "compacted", "timeout with proof", "no proof", "timeout", "no receipt", "first staff read",
+                        "prior start", "start only", "completed item",
                         "hook write",
                         "reply write", "notice failure", "attached", "admission waits for dispatch",
                         "live detached run", "busy twice", "confirmed before notice", "replaced before notice",
@@ -2990,6 +2991,9 @@ class WorkerCommandTests(unittest.TestCase):
                     _ = stream.write(json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {
                         "last_token_usage": {"input_tokens": 43000 if outcome == "attached" else 43001,
                                              "cached_input_tokens": 0, "output_tokens": 0}}}}) + "\n")
+                    if outcome == "prior start":
+                        _ = stream.write(json.dumps({"type": "event_msg", "payload": {
+                            "type": "item_started", "item": {"type": "contextCompaction"}}}) + "\n")
                 if outcome == "missing startup deadline":
                     config = self.fixture.root / "conf/direct.conf"
                     original = config.read_text()
@@ -3032,7 +3036,17 @@ class WorkerCommandTests(unittest.TestCase):
                 wait_turn_end = self.fixture.world.wait_turn_end
 
                 def finish_compaction(pane: str, timeout_ms: int) -> herdr.ObservedAgentState | herdr.WaitTimedOut:
-                    if outcome == "timeout":
+                    if outcome in {"start only", "completed item"}:
+                        event = "item_started" if outcome == "start only" else "item_completed"
+                        with source.open("a") as stream:
+                            _ = stream.write(json.dumps({"type": "event_msg", "payload": {
+                                "type": event, "item": {"type": "contextCompaction"}}}) + "\n")
+                        self.agent.compact_inputs[pane] = ""
+                        _ = wait_turn_end(pane, timeout_ms)
+                        if outcome == "completed item":
+                            order.append("compacted")
+                        return herdr.WaitTimedOut()
+                    if outcome in {"timeout", "prior start"}:
                         return herdr.WaitTimedOut()
                     if outcome == "run starts during compaction":
                         live_runs.enter_context(pane_fixtures.live_detached_run(self.run_dir, current.row))
@@ -3541,7 +3555,12 @@ class WorkerCommandTests(unittest.TestCase):
                         if outcome == "reply write":
                             _ = failures.enter_context(patch.object(worker, "save_reply", side_effect=OSError("reply write failed")))
                         code = worker.main(commands[0][2:])
-                if outcome in {"compacted", "timeout with proof"}:
+                if outcome in {"prior start", "start only"}:
+                    self.assertEqual(len(self.agent.submitted), before)
+                    self.assertEqual(code, worker.ExitCode.REFUSED)
+                    self.assertEqual(len(errors.getvalue().splitlines()), 1)
+                    self.assertIn("compaction did not finish", errors.getvalue())
+                if outcome in {"compacted", "timeout with proof", "completed item"}:
                     self.assertEqual(code, worker.ExitCode.OK)
                     self.assertEqual(order, ["returned", "compacted", "prompt"])
                     self.assertEqual(len(self.agent.submitted), before + 1)
