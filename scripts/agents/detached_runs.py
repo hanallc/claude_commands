@@ -3926,7 +3926,6 @@ def _restore_result_pane(record: RunRecord, member: staff.StaffRow, membership: 
     """Resume only a worker that parked for this pass."""
     from scripts.direct import progress_history
     from scripts.herdr import worker_panes
-    from scripts.production import worker
 
     run = Path(record["session_dir"])
     passed = worker_panes.worker_pass(member, run, record=membership)
@@ -3943,9 +3942,13 @@ def _restore_result_pane(record: RunRecord, member: staff.StaffRow, membership: 
     current = worker_panes.worker_pass(member, run)
     if not progress_history.parked_worker_pass(current) or result_submission_pass(current) != stage:
         return "the parked pass changed"
-    if not worker.restore_parked_worker(member, parent.id, hold):
+    worker = import_module("scripts.production.worker")
+    restore = cast(Callable[[staff.StaffRow, staff.StaffId, worker_panes.WorkerLockHold], bool],
+                   worker.restore_parked_worker)
+    clear = cast(Callable[[staff.StaffRow, worker_panes.ParkWaitingPass], bool], worker.clear_result_park)
+    if not restore(member, parent.id, hold):
         return "the parked pane could not resume"
-    if not worker.clear_result_park(member, worker_panes.ParkWaitingPass(run, stage.instance, stage.completion)):
+    if not clear(member, worker_panes.ParkWaitingPass(run, stage.instance, stage.completion)):
         return "the parked pass changed"
     return ""
 

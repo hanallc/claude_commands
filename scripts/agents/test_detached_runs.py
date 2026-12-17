@@ -33,7 +33,6 @@ from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from functools import partial
 from importlib import import_module
 from pathlib import Path
 from threading import Event, current_thread
@@ -8824,7 +8823,7 @@ Path({str(modules)!r}).write_text('\\n'.join(sorted(loaded)))
                                      f"sent: worker {row.name} at {pane}")
                     self.assertEqual(detached_runs.main(["deliver", str(path)]), 0)
                     saved = detached_run_record.read_detached_record(path)
-                    self.assertFalse(detached_runs._result_retry_pending(saved))  # pyright: ignore[reportPrivateUsage]
+                    self.assertFalse(detached_runs._result_retry_pending(cast(detached_runs.RunRecord, saved)))  # pyright: ignore[reportPrivateUsage]
                     retry.assert_not_called()
                 self.assertEqual(len(self.inputs), index)
                 self.assertIn(f"Detached run: {status}", self.inputs[-1][1])
