@@ -2960,33 +2960,6 @@ class PaneWorkerMessageTests(unittest.TestCase):
                                  recipient.current_session)
         self.assertNotEqual(self.row.id, self.row.current_session)
 
-    def test_old_result_receipt_saves_a_byte_cursor_after_verification(self) -> None:
-        from scripts.herdr import worker_panes
-        from scripts.production import worker_admission
-
-        _ = self.enterContext(mock.patch.object(review_hold, "message_state_directory", return_value=self.state))
-        source = self.fixture.root / "legacy.jsonl"
-        row = self.row
-        membership = staff.snapshot()
-        body = script_prompt("Detached run: old\nResult: PASS")
-        offset = source.write_text(stream({"type": "assistant"}))
-        with source.open("a") as output:
-            _ = output.write(stream({"type": "user", "message": {"role": "user", "content": body}}))
-        name = worker_panes.transcript_stream(row, source)
-        _, old = list(worker_panes.transcript_record_cursors(worker_admission.transcript_records(source), name))[-1]
-        with (mock.patch.object(worker_admission, "transcript_source", return_value=source),
-              mock.patch.object(worker_admission, "transcript_stream_records",
-                                wraps=worker_admission.transcript_stream_records) as reads):
-            # A mismatched legacy digest must not create a byte cursor.
-            wrong = worker_panes.TranscriptCursor(name, old.position, "0" * 64)
-            self.assertFalse(send.worker_result_input_matches(row, membership, "old", wrong,
-                                                              worker_panes.worker_input_digest(body)))
-            self.assertIsNone(send.ResultByteCursor.load(name, wrong.prefix))
-            for start in (0, offset):
-                self.assertTrue(send.worker_result_input_matches(row, membership, "old", old,
-                                                                 worker_panes.worker_input_digest(body)))
-                self.assertEqual(reads.call_args.kwargs["offset"], start)
-
     def test_full_worker_path_accepts_an_outside_sender_and_a_showrunner_holder(self) -> None:
         root = staff.snapshot().parent_of(self.fixture.parent)
         assert root is not None

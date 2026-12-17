@@ -873,39 +873,12 @@ class WorkerCommandTests(unittest.TestCase):
                     _ = case.doCleanups()
         for cause in ("saved deferral", "orphan", "unidentified at reap", "unidentified at startup",
                       "assignment changes after reap", "pane closes during recovery",
-                      "legacy result without the prompt", "result with unknown ownership"):
+                      "result with unknown ownership"):
             with self.subTest(parked_result=cause):
                 case = WorkerCommandTests("runTest")
                 case.setUp()
                 try:
                     case.check_restore_parked_account(cause)
-                finally:
-                    _ = case.doCleanups()
-
-    def test_restore_checks_the_saved_result_receipt_on_a_second_invocation(self) -> None:
-        for evidence in (
-            "valid", "former pane after turn end", "different session", "different pane", "different prefix",
-            "different input",
-            "different run id", "different worker", "different folder", "conflicting pass",
-            "wrong record id", "wrong record owner", "wrong record folder",
-            "absent", "malformed", "previous pass", "previous stage", "idle", "closed",
-        ):
-            with self.subTest(evidence=evidence):
-                case = WorkerCommandTests("runTest")
-                case.setUp()
-                try:
-                    case.check_restore_parked_account("legacy result without the prompt", retry=evidence)
-                finally:
-                    _ = case.doCleanups()
-
-    def test_restore_rejects_incomplete_result_receipt_evidence(self) -> None:
-        for evidence in ("partial input", "missing digest", "invalid digest", "empty saved stage",
-                         "current stage lost", "malformed outer record", "different terminal"):
-            with self.subTest(evidence=evidence):
-                case = WorkerCommandTests("runTest")
-                case.setUp()
-                try:
-                    case.check_restore_parked_account("legacy result without the prompt", retry=evidence)
                 finally:
                     _ = case.doCleanups()
 
@@ -1041,81 +1014,6 @@ class WorkerCommandTests(unittest.TestCase):
                 self.assertIn(until.isoformat(), diagnostic)
                 self.assertEqual(len(case.fixture.world.launches), before)
 
-    def test_restore_requires_assignment_acceptance_before_using_a_result_receipt(self) -> None:
-        for state in ("working", "idle", "stopped", "closed"):
-            with self.subTest(state=state):
-                case = WorkerCommandTests("runTest")
-                case.setUp()
-                try:
-                    case.check_unaccepted_result(state)
-                finally:
-                    _ = case.doCleanups()
-
-    def test_restore_filters_metadata_from_assignment_evidence(self) -> None:
-        self.check_unaccepted_result("working", assignment="metadata only")
-
-    def test_restore_accepts_a_real_assignment_after_metadata(self) -> None:
-        self.check_unaccepted_result("working", assignment="real after metadata")
-
-    def check_unaccepted_result(self, state: str, *, assignment: str = "absent") -> None:
-        opened = self.opened()
-        row, pane = opened.row, opened.pane
-        instance = progress_history.begin_dispatch(self.run_dir, slot=row.name, phase="8", role="impl",
-            worker_name=row.name, worker_id=row.id, launcher_command=["assign.sh"], prompt=self.prompt, kind="impl", lens="")
-        line = f"Review the files. End your final reply with DONE {instance}."
-        progress_history.save_dispatch_delivery(self.run_dir, instance, pass_recorder.DispatchDelivery(
-            line, instance, str(self.reply)))
-        if assignment != "absent":
-            backend = staff.backend(row)
-            assert isinstance(backend, staff.CodexBackend)
-            source = worker_admission.transcript_source(row, backend)
-            with source.open("a", encoding="utf-8") as stream:
-                _ = stream.write(json.dumps({"type": "user", "isMeta": True,
-                                             "message": {"role": "user", "content": line}}) + "\n")
-            if assignment == "real after metadata":
-                self.agent.append(pane, "user", line)
-        path, record = self.detached_record(row, "never-accepted")
-        record.update(pane_dispatch_id=instance, exit_code=0,
-                      finished_at=datetime.now(timezone.utc).isoformat())
-        atomic_file.write_text_atomic(path, json.dumps(record))
-        send_input = self.fixture.world.run
-
-        def accept_result(*arguments: str, deadline: float = math.inf) -> str:
-            if arguments[:3] == ("agent", "prompt", pane):
-                self.agent.append(pane, "user", arguments[3])
-            return send_input(*arguments, deadline=deadline)
-
-        self.fixture.world.locations[pane]["agent_status"] = "idle"
-        with patch.object(self.fixture.world, "run", new=accept_result):
-            self.assertEqual(detached_runs.deliver(record, detached_runs.CompletedCommand(0)),
-                             f"sent: worker {row.name} at {pane}")
-        self.save_legacy_receipt(path, row, pane)
-        if state == "closed":
-            self.fixture.world.remove_pane(pane)
-        elif state == "stopped":
-            _ = self.fixture.world.stop(row, self.fixture.world)
-        else:
-            self.fixture.world.locations[pane]["agent_status"] = state
-        report = worker.RestoreReport()
-        launches = len(self.fixture.world.launches)
-        accepted = assignment == "real after metadata"
-        with patch.object(worker, "_resume_launcher", return_value=worker.ExitCode.OK) as resume:
-            result = worker.restore(self.fixture.parent.id, only=frozenset({row.id}), report=report)
-        if accepted:
-            self.assertIs(result, worker.ExitCode.OK)
-            self.assertEqual(report.restored, {row.id})
-            self.assertEqual(report.failures, {})
-        else:
-            self.assertIs(result, worker.ExitCode.UNCERTAIN)
-            self.assertIn("does not prove assignment acceptance", report.failures[row.id][1])
-            self.assertEqual(report.restored, set())
-        dispatch = progress_history.active_dispatch(row.id, self.run_dir)
-        assert isinstance(dispatch, progress_history.ActiveDispatch)
-        self.assertIsInstance(worker.resume_receipt(row, dispatch, run=self.run_dir),
-                              worker.DispatchAwaitingReply if accepted else worker.DispatchNotSubmitted)
-        self.assertEqual(len(self.fixture.world.launches), launches)
-        resume.assert_not_called()
-
     def test_claude_launcher_requires_conversational_assignment_evidence(self) -> None:
         from scripts.direct import claude_worker
 
@@ -1152,165 +1050,7 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertIs(worker_admission.dispatch_record(self.run_dir, row.name).state,
                       worker_admission.SwitchState.ASSIGNMENT_ACCEPTED)
 
-    def test_restart_plain_report_gives_the_cause_for_an_unresolved_worker(self) -> None:
-        self.check_restore_parked_account("legacy result without the prompt", retry="plain report")
-
-    def test_restart_bulk_report_explains_an_unresolved_worker(self) -> None:
-        self.check_restore_parked_account("legacy result without the prompt", retry="bulk report")
-
-    def test_restore_keeps_an_accepted_result_for_director_review(self) -> None:
-        cases = ("retained working", "retained idle", "retained stopped", "retained closed",
-                 "cleared idle", "cleared stopped", "cleared closed", "creation crash",
-                 "continuation crash", "clearance crash", "changed during clearance", "waiting for runs")
-        for evidence in cases:
-            with self.subTest(evidence=evidence):
-                case = WorkerCommandTests("runTest")
-                case.setUp()
-                try:
-                    case.check_restore_parked_account("legacy result without the prompt", retry="review " + evidence)
-                finally:
-                    _ = case.doCleanups()
-
-    def check_result_review(self, row: staff.StaffRow, pane: str, prior_park: dict[str, object],
-                            evidence: str, *, report_format: Literal["plain report", "bulk report", "none"] = "none") -> None:
-        from scripts.agents import restart, shutdown_record
-
-        original_park = progress_history.record_worker_park
-        deliver = pass_recorder.dispatch_delivery(prior_park)
-        instance = str(prior_park["instance_id"])
-        saved_launch = progress_history.parked_worker_launch(prior_park)
-        assert isinstance(saved_launch, progress_history.ParkedWorkerLaunch)
-        saved_launch = replace(saved_launch, model="retained-result-model")
-        parked = not evidence.startswith("cleared") and evidence not in ("creation crash", "clearance crash")
-        if parked:
-            self.assertTrue(original_park(self.run_dir, row.id, instance, deliver.completion_id, launch=saved_launch))
-        expects_working = evidence in ("retained working", "changed during clearance")
-        if evidence == "creation crash":
-            backend = staff.backend(row)
-            assert isinstance(backend, staff.CodexBackend)
-            source = worker_admission.transcript_source(row, backend)
-            transcript = source.read_bytes()
-            self.fixture.world.remove_pane(pane)
-            replacement = "w1:p99"
-            with patch.dict(os.environ, {"CODEX_HOME": str(backend.codex_home)}):
-                self.fixture.world.add(row, replacement, family="codex")
-            record = staff.snapshot()
-            observed = worker_panes.observe_worker(self.fixture.parent.id, row, record)
-            assert isinstance(observed, worker_panes.OpenWorker)
-            self.assertNotEqual(observed.pane, pane)
-            self.assertEqual(observed.pane, replacement)
-            self.assertEqual(observed.row.current_session, row.current_session)
-            self.assertEqual(worker_admission.transcript_source(observed.row, backend).read_bytes(), transcript)
-        elif evidence.endswith("closed"):
-            self.fixture.world.remove_pane(pane)
-        elif evidence.endswith("stopped"):
-            _ = self.fixture.world.stop(row, self.fixture.world)
-        else:
-            self.fixture.world.locations[pane]["agent_status"] = "working" if expects_working else "idle"
-
-        sent: list[tuple[str, str]] = []
-        before = len(self.fixture.world.launches)
-        run_command = self.fixture.world.run
-        restart_entry = [str(row.id)]
-        shutdown_record.save(restart_entry)
-
-        def record_input(*args: str, deadline: float = math.inf) -> str:
-            if args[:2] == ("agent", "prompt"):
-                sent.append((args[2], args[3]))
-            return run_command(*args, deadline=deadline)
-
-        def change_stage(run: Path, _identity: staff.StaffId, pass_id: str, _stage: str, *,
-                         launch: progress_history.ParkedWorkerLaunch | progress_history.ClearWorkerPark) -> bool:
-            self.assertIs(launch, progress_history.ClearWorkerPark.MARKER)
-            progress_history.save_dispatch_delivery(run, pass_id, replace(deliver, completion_id="changed-stage"))
-            return False
-
-        def restore(report: worker.RestoreReport) -> worker.ExitCode:
-            return worker.restore(self.fixture.parent.id, only=frozenset({row.id}), report=report)
-
-        with (patch.object(self.fixture.world, "run", new=record_input),
-              patch.object(turn_end, "recover_completion", return_value=worker.CompletionRecovery.WAITING_ON_REPLY)
-              as recovery):
-            if evidence == "waiting for runs":
-                recovery.return_value = worker.CompletionRecovery.WAITING_ON_RUNS
-                failure = worker.RestoreReport()
-                self.assertIs(restore(failure), worker.ExitCode.UNCERTAIN)
-                self.assertEqual(failure.restored, set())
-                self.assertEqual(sent, [])
-                self.assertTrue(progress_history.parked_worker_pass(worker_panes.worker_pass(row, self.run_dir)))
-                recovery.return_value = worker.CompletionRecovery.WAITING_ON_REPLY
-            if evidence == "changed during clearance":
-                failure = worker.RestoreReport()
-                with patch.object(progress_history, "record_worker_park", new=change_stage):
-                    self.assertIs(restore(failure), worker.ExitCode.UNCERTAIN)
-                self.assertEqual(failure.restored, set())
-                self.assertIn("changed before park clearance", failure.failures[row.id][1])
-                self.assertEqual(sent, [])
-                self.assertEqual(self.fixture.world.launches[before:], [])
-                return
-            for _attempt in range(2):
-                report = worker.RestoreReport()
-                result = restore(report)
-                current = worker_panes.worker_pass(row, self.run_dir)
-                if expects_working:
-                    self.assertIs(result, worker.ExitCode.OK, report.failures)
-                    self.assertEqual(report.restored, {row.id})
-                    self.assertFalse(progress_history.parked_worker_pass(current))
-                else:
-                    self.assertIs(result, worker.ExitCode.UNCERTAIN, report.failures)
-                    self.assertEqual(report.restored, set())
-                    self.assertIn("The director must inspect the worker", report.failures[row.id][1])
-                    self.assertEqual(progress_history.parked_worker_pass(current), parked)
-                    if parked:
-                        self.assertEqual(progress_history.parked_worker_launch(current), saved_launch)
-                    owner = self.fixture.parent
-                    results = restart.WorkerRestoreReports({owner.id: (owner, report)})
-                    self.assertNotIn(row.id, results.resolved(owner.id))
-                    self.assertEqual(shutdown_record.read(), restart_entry)
-                    if evidence == "creation crash":
-                        self.assertIn("result delivery is uncertain", report.failures[row.id][1])
-                    if _attempt == 0 and report_format != "none":
-                        with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
-                            if report_format == "bulk report":
-                                def report_bulk() -> int:
-                                    results.report()
-                                    return 0
-
-                                self.assertEqual(restart.run_command(report_bulk, restart.BulkCommand()), 0)
-                                message = output.getvalue()
-                                self.assertIn("The result arrived.", message)
-                                self.assertNotIn("The director must inspect the worker", message)
-                            else:
-                                results.report()
-                                message = errors.getvalue()
-                                self.assertIn("The result arrived", message)
-                                self.assertNotIn("The director must inspect the worker", message)
-                        self.assertNotIn("worker.py restore", message)
-                        self.assertEqual(shutdown_record.read(), restart_entry)
-        self.assertEqual(sent, [])
-        self.assertEqual(self.fixture.world.launches[before:], [])
-
-    def save_legacy_receipt(self, path: Path, row: staff.StaffRow, pane: str, *, parked: bool = False) -> None:
-        """Build a receipt from an older installation for restore tests."""
-        backend = staff.backend(row)
-        assert isinstance(backend, staff.CodexBackend)
-        source = worker_admission.transcript_source(row, backend)
-        stream = worker_panes.transcript_stream(row, source)
-        entry, cursor = list(worker_panes.transcript_record_cursors(worker_admission.transcript_records(source), stream))[-1]
-        assert isinstance(entry, dict)
-        body = worker_admission.transcript_entry(entry, set()).removeprefix("user:\n")
-        stage = detached_runs.result_submission_pass(worker_panes.worker_pass(row, self.run_dir))
-        assert isinstance(stage, detached_runs.ResultSubmissionPass)
-        state = worker_panes.observe_worker(self.fixture.parent.id, row, staff.snapshot())
-        assert isinstance(state, worker_panes.OpenWorker)
-        receipt = detached_runs.WorkerResultReceipt(path.stem, self.run_dir, row.id, row.current_session,
-            pane, state.terminal, stage, cursor, worker_panes.worker_input_digest(body),
-            detached_runs.ParkedAssignmentAcceptance.VERIFIED if parked else detached_runs.ParkedAssignmentAcceptance.UNRECORDED)
-        record = worker_lifecycle.read_json_object(path)
-        record.update(delivery=f"sent: worker {row.name} at {pane}", worker_result_receipt=receipt.to_json())
-        atomic_file.write_text_atomic(path, json.dumps(record))
-
-    def check_restore_parked_account(self, cause: str, *, retry: str = "") -> None:
+    def check_restore_parked_account(self, cause: str) -> None:
         from scripts.whoami import agent_accounts
 
         source = Path(__file__).resolve().parents[2] / "config"
@@ -1334,11 +1074,8 @@ class WorkerCommandTests(unittest.TestCase):
             self.assertEqual(self.finish(name), turn_end.TurnOutcome.WAITING_ON_RUNS)
             self.assertNotIn(pane, self.fixture.world.locations)
         record["exit_code"] = 0
-        if cause in ("legacy result without the prompt", "result with unknown ownership"):
-            if cause == "legacy result without the prompt":
-                del record["pane_dispatch_id"]
-            else:
-                record["pane_dispatch_id"] = {"unavailable": "the fixture could not read the pass"}
+        if cause == "result with unknown ownership":
+            record["pane_dispatch_id"] = {"unavailable": "the fixture could not read the pass"}
             backend = staff.backend(row)
             assert isinstance(backend, staff.CodexBackend)
             transcript = worker_admission.transcript_source(row, backend)
@@ -1350,13 +1087,11 @@ class WorkerCommandTests(unittest.TestCase):
         if cause == "orphan":
             self.assertEqual(record["status"], "running")
             self.assertNotIn("delivery", record)
-        elif cause == "legacy result without the prompt":
-            self.fixture.world.add(row, pane, family="codex")
-            self.agent.append(pane, "user", f"Detached run: {name}\nResult: PASS (exit 0)")
-            self.fixture.world.locations[pane]["agent_status"] = "working"
-            self.save_legacy_receipt(path, row, pane, parked=True)
-        else:
+        elif cause == "result with unknown ownership":
             self.assertEqual(detached_runs.main(["deliver", str(path)]), 0)
+        else:
+            record["delivery"] = "deferred: the worker is parked"
+            atomic_file.write_text_atomic(path, json.dumps(record))
         run_command = self.fixture.world.run
         received: list[str] = []
 
@@ -1431,7 +1166,7 @@ class WorkerCommandTests(unittest.TestCase):
             if cause == "assignment changes after reap":
                 _ = context.enter_context(patch.object(detached_runs, "reap_orphans", new=replace_after_reap))
                 _ = context.enter_context(patch.object(worker, "_resume_launcher", new=capture_resume))
-            if cause in ("legacy result without the prompt", "result with unknown ownership"):
+            if cause == "result with unknown ownership":
                 _ = context.enter_context(patch.object(worker, "_resume_launcher", new=record_resume))
             if cause == "pane closes during recovery":
                 self.fixture.world.add(row, pane, family="codex")
@@ -1444,9 +1179,6 @@ class WorkerCommandTests(unittest.TestCase):
         if cause == "assignment changes after reap":
             self.assertTrue(replacement)
             self.assertEqual(len(resumed), 1, report.failures)
-            self.assertEqual(set(started_panes), {row.id})
-            self.assertEqual(received, [])
-            return
         if cause == "pane closes during recovery":
             self.assertIs(outcome, worker.ExitCode.OK)
             current = worker_panes.worker_pass(row, self.run_dir)
@@ -1455,7 +1187,7 @@ class WorkerCommandTests(unittest.TestCase):
                              progress_history.parked_worker_launch(parked_before))
             self.assertNotIn(pane, self.fixture.world.locations)
             return
-        if cause in ("legacy result without the prompt", "result with unknown ownership"):
+        if cause == "result with unknown ownership":
             self.assertEqual(resumed, [])
         if cause == "result with unknown ownership":
             self.assertIs(outcome, worker.ExitCode.UNCERTAIN)
@@ -1465,7 +1197,7 @@ class WorkerCommandTests(unittest.TestCase):
             self.assertEqual(received, [])
             self.assertTrue(progress_history.parked_worker_pass(worker_panes.worker_pass(row, self.run_dir)))
             return
-        if cause == "unidentified at reap":
+        if cause.startswith("unidentified"):
             self.assertIs(outcome, worker.ExitCode.UNCERTAIN)
             self.assertEqual(len(self.fixture.world.launches), launches)
             self.assertEqual(started_panes, {})
@@ -1473,200 +1205,9 @@ class WorkerCommandTests(unittest.TestCase):
             return
         self.assertIs(outcome, worker.ExitCode.OK)
         self.assertEqual(worker_lifecycle.read_json_object(path)["status"], "finished")
-        self.assertEqual(received, [])
-        self.assertEqual(started_panes, {})
-        if cause == "legacy result without the prompt":
-            self.assertEqual(report.restored, {row.id})
-            saved_record = worker_lifecycle.read_json_object(path)
-            self.assertIn("worker_result_receipt", saved_record)
-            evidence = detached_runs.read_worker_result_receipt(saved_record)
-            assert isinstance(evidence, detached_runs.WorkerResultReceipt)
-            self.assertIs(evidence.park_acceptance, detached_runs.ParkedAssignmentAcceptance.VERIFIED)
-            if retry:
-                reopened = pane
-                if retry.startswith("review "):
-                    self.check_result_review(self.agent.row(reopened), reopened, parked_before,
-                                             retry.removeprefix("review "))
-                elif retry in ("plain report", "bulk report"):
-                    self.check_result_review(self.agent.row(reopened), reopened, parked_before, "retained idle",
-                                             report_format=retry)
-                elif retry in ("restart with receipt", "restart awaiting DONE"):
-                    self.check_restart_result_notice(self.agent.row(reopened), reopened, path,
-                                                     awaits_done=retry == "restart awaiting DONE")
-                else:
-                    self.check_saved_result_restore(self.agent.row(reopened), reopened, active, path, retry)
-
-    def test_restart_forwards_an_arrived_result_from_its_receipt(self) -> None:
-        self.check_restore_parked_account("legacy result without the prompt", retry="restart with receipt")
-
-    def test_restart_forwards_a_result_that_awaits_matching_done(self) -> None:
-        self.check_restore_parked_account("legacy result without the prompt", retry="restart awaiting DONE")
-
-    def check_restart_result_notice(self, row: staff.StaffRow, pane: str, path: Path, *, awaits_done: bool) -> None:
-        self.fixture.world.locations[pane]["agent_status"] = "idle"
-        saved = worker_lifecycle.read_json_object(path)
-        passed = worker_panes.worker_pass(row, self.run_dir)
-        instance = pass_recorder.string(passed.get("instance_id"))
-        run_id = path.stem
-        notice_start = len(self.agent.notices)
-        original_reply = self.reply.read_bytes() if self.reply.exists() else None
-        if awaits_done:
-            del saved["worker_result_receipt"]
-            saved["delivery"] = f"already delivered: {run_id}"
-            atomic_file.write_text_atomic(path, json.dumps(saved))
-            pending_launch = progress_history.ParkedWorkerLaunch(row.current_session, "codex", "fixture-model",
-                                                                 "", "", "", "")
-            completion = pass_recorder.dispatch_delivery(passed).completion_id
-            self.assertTrue(progress_history.record_worker_park(self.run_dir, row.id, instance, completion,
-                                                                launch=pending_launch))
-        # Preserve the active pass. The notice reports the run's result only.
-        with ExitStack() as fixtures:
-            _ = fixtures.enter_context(patch.object(turn_end, "recover_completion",
-                                                    return_value=worker.CompletionRecovery.WAITING_ON_REPLY))
-            if awaits_done:
-                _ = fixtures.enter_context(patch.object(worker, "dispatch_receipt", return_value=
-                    worker.DispatchAwaitingReply("", (run_id,), worker.NoMatchingDone.UNRECORDED)))
-            for _attempt in range(2):
-                report = worker.RestoreReport()
-                self.assertIs(worker.restore(self.fixture.parent.id, only=frozenset({row.id}), report=report,
-                                             mode=worker.RestoreMode.RESTART), worker.ExitCode.OK, report.failures)
-                self.assertEqual(report.restored, {row.id})
-                self.assertEqual(report.failures, {})
-        notice, = (text for text in self.agent.notices[notice_start:] if f"{row.name}: done; pass {instance}\n" in text)
-        self.assertIn(f"Detached run: {run_id}\n", notice)
-        self.assertTrue(pass_notices.is_settled(self.run_dir, instance, f"detached-result:{run_id}"))
-        active = progress_history.active_dispatch(row.id, self.run_dir)
-        assert isinstance(active, progress_history.ActiveDispatch)
-        self.assertEqual(active.instance_id, instance)
-        self.assertEqual(self.reply.read_bytes() if self.reply.exists() else None, original_reply)
-
-    def check_saved_result_restore(self, row: staff.StaffRow, pane: str, active: progress_history.ActiveDispatch,
-                                   path: Path, evidence: str) -> None:
-        passed = worker_panes.worker_pass(row, self.run_dir)
-        self.assertFalse(progress_history.parked_worker_pass(passed))
-        original = pass_recorder.dispatch_delivery(passed)
-        backend = staff.backend(row)
-        assert isinstance(backend, staff.CodexBackend)
-        source = worker_admission.transcript_source(row, backend)
-        record = worker_lifecycle.read_json_object(path)
-        receipt = cast(dict[str, object], record["worker_result_receipt"])
-        expected_pass = active.instance_id
-        expected_command = active.launcher_command
-        if evidence == "different session":
-            transcript = source.read_bytes()
-            self.fixture.world.remove_pane(pane)
-            row = staff.update_current_session(row.current_session, staff.native_id(fixture_runtime_id("new-receipt-session")))
-            self.fixture.world.add(row, pane, family="codex")
-            _ = worker_admission.transcript_source(row, backend).write_bytes(transcript)
-            self.fixture.world.locations[pane]["agent_status"] = "working"
-        elif evidence == "different pane":
-            receipt["pane"] = "w1:p999"
-        elif evidence == "former pane after turn end":
-            receipt["pane"] = "w1:p999"
-            self.agent.append_codex_record(pane, {"type": "event_msg", "payload": {"type": "task_complete"}})
-        elif evidence == "different terminal":
-            receipt["terminal"] = "another-terminal"
-        elif evidence == "different prefix":
-            first, separator, rest = source.read_text().partition("\n")
-            fields = cast(dict[str, object], json.loads(first))
-            fields["fixture_rewrite"] = True
-            atomic_file.write_text_atomic(source, json.dumps(fields) + separator + rest)
-        elif evidence in ("different input", "partial input"):
-            self.agent.append(pane, "user", f"Detached run: {record['run_id']}\nPartial message."
-                              if evidence == "partial input" else "An ordinary input.")
-            stream = worker_panes.transcript_stream(row, source)
-            _, cursor = list(worker_panes.transcript_record_cursors(
-                worker_admission.transcript_records(source), stream))[-1]
-            receipt["cursor"] = asdict(cursor)
-        elif evidence == "missing digest":
-            _ = receipt.pop("input_digest", None)
-        elif evidence == "invalid digest":
-            receipt["input_digest"] = "invalid digest"
-        elif evidence in ("empty saved stage", "current stage lost"):
-            progress_history.save_dispatch_delivery(self.run_dir, active.instance_id, replace(original, completion_id=""))
-            if evidence == "empty saved stage":
-                receipt["completion_id"] = ""
-        elif evidence == "malformed outer record":
-            record["command"] = "not an argument list"
-        elif evidence == "different run id":
-            receipt["run_id"] = "different-run"
-        elif evidence == "different worker":
-            receipt["worker"] = self.fixture.parent.id
-        elif evidence == "different folder":
-            receipt["session_dir"] = str(self.fixture.root)
-        elif evidence == "conflicting pass":
-            record["pane_dispatch_id"] = active.instance_id
-            receipt["pass_id"] = "different-pass"
-        elif evidence == "wrong record id":
-            record["run_id"] = "different-record"
-        elif evidence == "wrong record owner":
-            record["staff_id"] = self.fixture.parent.id
-        elif evidence == "wrong record folder":
-            record["session_dir"] = str(self.fixture.root)
-        elif evidence == "absent":
-            del record["worker_result_receipt"]
-        elif evidence == "malformed":
-            record["worker_result_receipt"] = "invalid receipt"
-        elif evidence == "previous pass":
-            progress_history.complete_dispatch(self.run_dir, "impl", active.instance_id)
-            expected_pass = progress_history.begin_dispatch(self.run_dir, slot="impl", phase="8", role="impl",
-                worker_name=row.name, worker_id=row.id, launcher_command=["assign.sh"], prompt=self.prompt,
-                kind="impl", lens="")
-            expected_command = ("assign.sh",)
-            progress_history.save_dispatch_delivery(self.run_dir, expected_pass,
-                replace(original, line=original.line.replace(original.completion_id, expected_pass),
-                        completion_id=expected_pass))
-        elif evidence == "previous stage":
-            second_stage = worker_panes.stage_two_completion_id(original.completion_id)
-            progress_history.save_dispatch_delivery(self.run_dir, active.instance_id,
-                replace(original, line=original.line.replace(original.completion_id, second_stage),
-                        completion_id=second_stage))
-        elif evidence == "idle":
-            self.fixture.world.locations[pane]["agent_status"] = "idle"
-        elif evidence == "closed":
-            self.fixture.world.remove_pane(pane)
-
-        atomic_file.write_text_atomic(path, json.dumps(record))
-        report = worker.RestoreReport()
-        steps: list[worker.WorkerResume] = []
-        launches = len(self.fixture.world.launches)
-
-        def capture_resume(_opened: worker_panes.OpenWorker, plan: worker.WorkerResume,
-                           **_options: object) -> worker.ExitCode:
-            steps.append(plan)
-            if evidence in ("previous pass", "previous stage"):
-                delivery = pass_recorder.dispatch_delivery(worker_panes.worker_pass(row, self.run_dir))
-                self.agent.append(pane, "user", delivery.line)
-            return worker.ExitCode.OK
-
-        with patch.object(worker, "_resume_launcher", new=capture_resume):
-            result = worker.restore(self.fixture.parent.id, only=frozenset({row.id}), report=report)
-        if evidence == "former pane after turn end":
-            # The settled result no longer blocks restore; the normal resume sends the assignment again.
-            self.assertIs(result, worker.ExitCode.OK, report.failures)
-            self.assertEqual([step.step for step in steps], [worker.UnsubmittedAssignment(expected_pass, expected_command)])
-        elif evidence == "valid":
-            self.assertIs(result, worker.ExitCode.OK, report.failures)
-            self.assertEqual(report.restored, {row.id})
-            self.assertEqual(steps, [])
-            self.assertEqual(len(self.fixture.world.launches), launches)
-        elif evidence in ("previous pass", "previous stage"):
-            self.assertIs(result, worker.ExitCode.OK, report.failures)
-            self.assertEqual(report.restored, {row.id})
-            self.assertEqual([step.step for step in steps], [worker.UnsubmittedAssignment(expected_pass, expected_command)])
-        elif evidence in ("idle", "closed"):
-            self.assertIs(result, worker.ExitCode.UNCERTAIN, report.failures)
-            self.assertEqual(report.restored, set())
-            self.assertEqual(steps, [])
-            self.assertEqual(len(self.fixture.world.launches), launches)
-            self.assertIn("The director must inspect the worker", report.failures[row.id][1])
-        else:
-            self.assertIs(result, worker.ExitCode.UNCERTAIN, report.failures)
-            self.assertIn("result delivery is uncertain", report.failures[row.id][1])
-            self.assertEqual(report.restored, set())
-            self.assertEqual(steps, [])
-            self.assertEqual(len(self.fixture.world.launches), launches)
-
+        self.assertEqual(received, [started_panes[row.id]])
+        self.assertEqual(self.fixture.world.requests[-1][2]["CODEX_HOME"], str(target_home))
+        self.assertEqual(self.agent.row(started_panes[row.id]).current_session, row.current_session)
 
     def test_restore_continues_an_active_pass_after_production_pause_and_resume(self) -> None:
         # Only this test runs shutdown; its import costs about 0.8 s for each module that loads this file.
@@ -5308,7 +4849,7 @@ class WorkerCommandTests(unittest.TestCase):
             with self.subTest(delivery=delivery):
                 record.update(pane_dispatch_id=str(passed["instance_id"]), delivery=delivery, completion_pending=True)
                 atomic_file.write_text_atomic(path, json.dumps(record))
-                evidence = detached_runs.restore_result_evidence(self.run_dir, observed, passed, staff.snapshot())
+                evidence = detached_runs.restore_result_evidence(self.run_dir, observed, passed)
                 if expected is None:
                     self.assertIsInstance(evidence, detached_runs.UncertainResultDelivery)
                 else:
@@ -5327,13 +4868,13 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertIsNone(staff.by_id(row.id))
         self.assertNotIn(pane, self.fixture.world.locations)
 
-    def test_stopped_run_reaches_the_holder_for_a_parked_worker(self) -> None:
+    def test_stopped_run_restores_the_worker_for_a_parked_worker(self) -> None:
         self.check_stopped_parked_worker(prior_done=True)
 
-    def test_stopped_run_reaches_the_holder_without_a_prior_done(self) -> None:
+    def test_stopped_run_restores_the_worker_without_a_prior_done(self) -> None:
         self.check_stopped_parked_worker(prior_done=False)
 
-    def test_stopped_run_reaches_the_holder_after_park_close(self) -> None:
+    def test_stopped_run_restores_the_worker_after_park_close(self) -> None:
         self.check_stopped_parked_worker(prior_done=False, close_pending=True)
 
     def test_park_retry_accepts_a_closed_worker_from_before_terminal_ids(self) -> None:
@@ -5500,11 +5041,23 @@ class WorkerCommandTests(unittest.TestCase):
             with (patch.object(process_stop, "slice_has_ended", return_value=True),
                   patch.object(self.fixture.world, "run", side_effect=accept_result)):
                 _ = detached_runs.main(["deliver", str(path)])
-                self.assertEqual(received, [])
-                self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], "sent: private director")
-                self.assertTrue(any("Result: STOPPED (exit 143)" in text and "Stop reason: Stop the fixture check" in text
-                                    for text in self.agent.notices))
-                self.assertNotIn(pane, self.fixture.world.locations)
+                self.assertEqual(len(received), 1, worker_lifecycle.read_json_object(path).get("delivery"))
+                reopened, message = received[0]
+                self.assertEqual(self.agent.row(reopened).current_session, row.current_session)
+                self.assertIn("Result: STOPPED (exit 143)", message)
+                self.assertIn("Stop reason: Stop the fixture check", message)
+                if prior_done:
+                    self.assertIn(f"DONE {instance}", message)
+                self.agent.append(reopened, "assistant", f"The stop result arrived.\nDONE {instance}")
+                self.fixture.world.locations[reopened]["agent_status"] = "done"
+                self.assertEqual(self.finish(), turn_end.TurnOutcome.DONE)
+
+        following = self.run_dir / "next-prompt.md"
+        atomic_file.write_text_atomic(following, "Start the next assignment.\n")
+        result = self.command("assign", "impl", str(following), "--name", row.name, "--slot", "impl", "--phase", "8",
+                              "--kind", "assign", "--session-dir", str(self.run_dir), "--launcher-command", '["assign.sh"]')
+        self.assertEqual(result, (0, "submitted\n", ""))
+        self.assertNotEqual(worker_panes.worker_pass(row, self.run_dir)["instance_id"], instance)
 
     def save_stop_canceled_worker_runs(self) -> tuple[staff.StaffRow, str, str]:
         self.agent.without_done = True
@@ -5607,7 +5160,7 @@ class WorkerCommandTests(unittest.TestCase):
                     path, detached_runs.SUPERVISOR_GONE_REASON, stop_pass=True,
                     verify_group=lambda: detached_runs.CommandGroup(1234, "100"), signal_group=lambda _group, _signal: None))
                 stopped = cast(detached_runs.RunRecord, cast(object, worker_lifecycle.read_json_object(path)))
-                stopped.update(status="finished", ended="supervisor gone", delivery=detached_runs.PARKED_WORKER_RESULT,
+                stopped.update(status="finished", ended="supervisor gone", delivery="deferred: the worker is parked",
                                completion_pending=True)
                 atomic_file.write_text_atomic(path, json.dumps(stopped))
                 self.assertIsInstance(self.receipt(), worker.DispatchSubmitted)
@@ -5671,7 +5224,7 @@ class WorkerCommandTests(unittest.TestCase):
         path, record = self.detached_record(row, "parked-stop")
         pid = 24680
         record.update(status="running", pane_dispatch_id=instance, command_pid=pid, command_group=pid,
-                      command_started="100", delivery=detached_runs.PARKED_WORKER_RESULT, completion_pending=True)
+                      command_started="100", delivery="deferred: the worker is parked", completion_pending=True)
         atomic_file.write_text_atomic(path, json.dumps(record))
         self.assertTrue(detached_runs.stop_with_reason(
             path, detached_runs.SUPERVISOR_GONE_REASON, stop_pass=False,
@@ -5699,7 +5252,7 @@ class WorkerCommandTests(unittest.TestCase):
         for live in (False, True):
             with self.subTest(scope_leader_live=live):
                 record.update(status="running", pane_dispatch_id=instance, command_slice=scope,
-                              command_pid=24680, command_started="100", delivery=detached_runs.PARKED_WORKER_RESULT)
+                              command_pid=24680, command_started="100", delivery="deferred: the worker is parked")
                 atomic_file.write_text_atomic(path, json.dumps(record))
                 with (patch.object(process_stop, "supported", return_value=True),
                       patch.object(process_stop, "slice_has_ended", return_value=False),
@@ -5742,7 +5295,7 @@ class WorkerCommandTests(unittest.TestCase):
     def test_release_uses_a_saved_stop_reason_and_a_parked_result(self) -> None:
         row, _, instance = self.save_stop_canceled_worker_runs()
         path, record = self.detached_record(row, "parked-stop")
-        record.update(pane_dispatch_id=instance, delivery=detached_runs.PARKED_WORKER_RESULT)
+        record.update(pane_dispatch_id=instance, delivery="deferred: the worker is parked")
         atomic_file.write_text_atomic(path, json.dumps(record))
         other, _ = self.detached_record(row, "unreceived-stop")
         other.unlink()
@@ -8987,25 +8540,6 @@ class WorkerCommandTests(unittest.TestCase):
                     self.assertEqual(rows[0][3], "review")
         self.fixture.dispatch(opened.row, "review", completed=True)
         self.assertEqual(self.text_command("list")[1][0][3], "impl")
-
-    def test_list_waiting_on_shows_held_results_in_text_and_json(self) -> None:
-        row = self.opened().row
-        path, record = self.detached_record(row, "draft-run")
-        atomic_file.write_text_atomic(path, json.dumps(record))
-        _ = detached_runs._save_delivery(path, detached_runs.DRAFT_WORKER_RESULT)  # pyright: ignore[reportPrivateUsage]
-        expected = "private verification (result held: a draft is in the input box)"
-        for scope in ((), ("--all-parents",)):
-            with (self.subTest(scope=scope),
-                  patch.object(detached_run_process, "supervisor_records", return_value={path: frozenset({1})}),
-                  patch.object(worker_lifecycle, "read_json_object", wraps=worker_lifecycle.read_json_object) as reads):
-                code, rows, errors = self.text_command("list", *scope)
-                self.assertEqual(code, 0, errors)
-                self.assertEqual(rows[0][-1], expected)
-                self.assertEqual(sum(call.args == (path,) for call in reads.call_args_list), 1)
-                code, output, errors = self.command("list", "--json", *scope)
-                self.assertEqual(code, 0, errors)
-                listing = cast(list[dict[str, object]], json.loads(output))
-                self.assertEqual(listing[0]["waiting_on"], expected)
 
     def test_list_waiting_on_omits_finished_results_without_a_hold(self) -> None:
         opened = self.opened("impl")

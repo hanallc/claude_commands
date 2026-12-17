@@ -190,7 +190,6 @@ from scripts.message import postmaster  # noqa: E402
 from scripts.message import codex_daemon  # noqa: E402
 if TYPE_CHECKING:
     from scripts.message import roster
-    from scripts.herdr import worker_panes
     from scripts.accounts import accounts
     from scripts.whoami.account import named_account_environment
 from scripts.notify import push_texts  # noqa: E402
@@ -8347,180 +8346,6 @@ def legacy_worker_prompt_received(key: str, target: LegacyWorkerPaneTarget) -> b
     return False
 
 
-class NoResultTranscript(Enum):
-    UNRECORDED = "the selected session does not have a transcript"
-
-
-def _result_transcript_source(worker: staff.StaffRow, membership: staff.StaffSnapshot
-                              ) -> Path | NoResultTranscript:
-    from scripts.production import worker_admission
-
-    backend = membership.backends.get(worker.id, staff.BACKEND_UNAVAILABLE)
-    if isinstance(backend, staff.BackendUnavailable):
-        raise ValueError("worker transcript backend is unavailable")
-    try:
-        return worker_admission.transcript_source(worker, backend)
-    except ValueError as error:
-        if str(error) != "no source transcript found":
-            raise
-        return NoResultTranscript.UNRECORDED
-
-
-def _result_window(handle: BinaryIO, offset: int) -> str:
-    """Check up to 256 bytes without moving the record reader."""
-    length = min(256, offset)
-    return hashlib.sha256(os.pread(handle.fileno(), length, offset - length)).hexdigest()
-
-
-@dataclass(frozen=True)
-class ResultByteCursor:
-    stream: str
-    file: str
-    offset: int
-    position: int
-    window: str
-    chain: str
-    record: str = ""
-
-    def save(self, receipt: str = "") -> None:
-        from scripts.herdr import worker_panes
-
-        path = worker_panes.result_cursor_path(self.stream, receipt)
-        if receipt:
-            # The full transcript reader uses this file to select the receipt format.
-            write_atomic(path, json.dumps(asdict(self)), new_file_mode=0o600)
-        else:
-            with suppress(OSError):
-                write_atomic(path, json.dumps(asdict(self)), new_file_mode=0o600)
-
-    @classmethod
-    def load(cls, stream: str, receipt: str = "") -> ResultByteCursor | None:
-        from scripts.herdr import worker_panes
-
-        try:
-            data = cast(object, json.loads(worker_panes.result_cursor_path(stream, receipt).read_text()))
-        except (OSError, ValueError):
-            return None
-        match data:
-            case {"stream": str(name), "file": str(file), "offset": int(offset),
-                  "position": int(position), "window": str(window), "chain": str(chain), "record": str(record)} if (
-                    name == stream and 0 <= position <= offset and re.fullmatch(r"[0-9a-f]{64}", chain)):
-                return cls(stream, file, offset, position, window, chain, record)
-            case _:
-                return None
-
-
-@final
-class _ResultScan:
-    def __init__(self, source: Path, stream: str) -> None:
-        self.source = source
-        self.stream = stream
-        self.chain = hashlib.sha256().hexdigest()
-        self.file = ""
-        self.position = self.offset = 0
-        self.before: ResultByteCursor | None = None
-        self.window = ""
-        self.legacy = hashlib.sha256()
-        self.resumed = False
-
-    def boundary(self) -> ResultByteCursor:
-        return ResultByteCursor(self.stream, self.file, self.offset, self.position, self.window, self.chain)
-
-    def receipt(self) -> worker_panes.TranscriptCursor:
-        from scripts.herdr import worker_panes
-
-        return worker_panes.TranscriptCursor(self.stream, self.position, self.chain)
-
-    def records(self, saved: ResultByteCursor | None, *, capture: int = -1) -> Generator[dict[str, object]]:
-        from scripts.herdr import worker_panes
-        from scripts.production import worker_admission
-
-        with transcripts.open_transcript(self.source) as handle:
-            status = os.fstat(handle.fileno())
-            self.file = f"{status.st_dev}:{status.st_ino}"
-            if (saved and saved.stream == self.stream and saved.file == self.file and saved.offset <= status.st_size
-                    and saved.window == _result_window(handle, saved.offset)):
-                self.position, self.offset, self.chain = saved.position, saved.offset, saved.chain
-                self.resumed = True
-            records = worker_admission.transcript_stream_records(
-                handle, offset=self.offset, boundary=worker_admission.TranscriptRecordBoundary.COMPLETE_LINES_WITH_TAIL)
-            for entry in records:
-                if isinstance(entry, worker_admission.TornTranscriptRecord):
-                    raise ValueError("worker transcript has incomplete records")
-                if capture == 0 or capture == self.position + 1:
-                    self.window = _result_window(handle, self.offset)
-                    self.before = self.boundary()
-                data = json.dumps(entry, sort_keys=True).encode() + b"\n"
-                if capture > 0 and not self.resumed:
-                    self.legacy.update(data)
-                self.chain = worker_panes.result_record_digest(self.chain, data)
-                self.position += 1
-                self.offset = handle.tell()
-                if capture == self.position:
-                    self.window = _result_window(handle, self.offset)
-                yield entry
-            self.offset = handle.tell()
-            self.window = _result_window(handle, self.offset)
-
-
-def worker_result_input_matches(worker: staff.StaffRow, membership: staff.StaffSnapshot, run_id: str,
-                                expected: worker_panes.TranscriptCursor, input_digest: str) -> bool:
-    from scripts.herdr import worker_panes
-    from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START
-    from scripts.production import worker_admission
-
-    source = _result_transcript_source(worker, membership)
-    if isinstance(source, NoResultTranscript):
-        return False
-    stream = worker_panes.transcript_stream(worker, source)
-    if stream != expected.stream:
-        return False
-    scan = _ResultScan(source, stream)
-    saved = ResultByteCursor.load(stream, expected.prefix)
-    for entry in scan.records(saved, capture=expected.position):
-        if scan.position < expected.position:
-            continue
-        if scan.position != expected.position or entry.get("isMeta") is True:
-            return False
-        if scan.resumed and saved:
-            if saved.record != scan.chain:
-                return False
-        elif expected.prefix not in (scan.chain, scan.legacy.hexdigest()):
-            return False
-        if scan.before is not None and not scan.resumed:
-            replace(scan.before, record=scan.chain).save(expected.prefix)
-            scan.boundary().save()
-        text = worker_admission.transcript_entry(entry, set())
-        if not text.startswith("user:\n"):
-            return False
-        body = text.removeprefix("user:\n")
-        if worker_panes.worker_input_digest(body) != input_digest:
-            return False
-        body = body.strip()
-        if body.startswith(SCRIPT_ENVELOPE_START) and body.endswith(SCRIPT_ENVELOPE_END):
-            body = body.removeprefix(SCRIPT_ENVELOPE_START).removesuffix(SCRIPT_ENVELOPE_END).strip()
-        first, _, rest = body.partition("\n")
-        return first == f"Detached run: {run_id}" and bool(rest.strip())
-    return False
-
-
-def worker_result_turn_ended(worker: staff.StaffRow, membership: staff.StaffSnapshot,
-                             expected: worker_panes.TranscriptCursor) -> bool:
-    """Tell if the worker transcript shows a turn end after the result input at the cursor."""
-    from scripts.herdr import worker_panes
-
-    source = _result_transcript_source(worker, membership)
-    if isinstance(source, NoResultTranscript):
-        return False
-    stream = worker_panes.transcript_stream(worker, source)
-    if stream != expected.stream:
-        return False
-    scan = _ResultScan(source, stream)
-    saved = ResultByteCursor.load(stream, expected.prefix)
-    return any(scan.position > expected.position and worker_panes.transcript_turn_boundary(entry)
-               for entry in scan.records(saved))
-
-
 def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot, text: str, *,
                         sender: str, timeout: float, reason: str = "",
                         selection: RecipientSelection | NoFixedStaffLookup = NO_FIXED_STAFF_LOOKUP,
@@ -8530,8 +8355,7 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                         announcement: bool = False,
                         ) -> Result:
     """Deliver to a proved pane or retain the message through its holder."""
-    from scripts.herdr import worker_panes
-    from scripts.herdr import pane_reader, herdr
+    from scripts.herdr import pane_reader, herdr, worker_panes
 
     holder = membership.parent_of(worker)
     if holder is None:

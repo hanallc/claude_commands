@@ -579,7 +579,7 @@ class TurnEndTests(unittest.TestCase):
         _ = self.stop_closed_worker(row)
         notices = len(self.case.agent.notices)
         launches = len(self.case.fixture.world.launches)
-        record.update(status="finished", exit_code=0, delivery=detached_runs.PARKED_WORKER_RESULT,
+        record.update(status="finished", exit_code=0, delivery="deferred: the worker is parked",
                       finished_at=datetime.now().astimezone().isoformat(timespec="microseconds"),
                       completion_pending=True)
         atomic_file.write_text_atomic(path, json.dumps(record))
@@ -592,7 +592,7 @@ class TurnEndTests(unittest.TestCase):
         results = [notice for notice in self.case.agent.notices[notices:]
                    if f"Detached run: {record['run_id']}\n" in notice]
         self.assertEqual(len(results), 1, self.case.agent.notices[notices:])
-        self.assertIn(str(path), results[0])
+        self.assertEqual(results[0].splitlines()[0], f"Worker {row.name}: worker pane is closed")
         self.assertNotIn(pane, self.case.fixture.world.locations)
         self.assertEqual(len(self.case.fixture.world.launches), launches)
 
@@ -2006,7 +2006,7 @@ class TurnEndTests(unittest.TestCase):
         record.update(status="finished", exit_code=0, completion_pending=True,
                       finished_at=datetime.now().astimezone().isoformat(timespec="microseconds"))
         atomic_file.write_text_atomic(path, json.dumps(record))
-        self.assertEqual(detached_runs.main(["deliver", str(path)]), 0)
+        original_family, original_args, _ = self.case.fixture.world.requests[-1]
         run_command = self.case.fixture.world.run
         submissions: list[tuple[str, str]] = []
 
@@ -2022,6 +2022,7 @@ class TurnEndTests(unittest.TestCase):
         if case == "role-change":
             _ = write_registry(registry, {'roles': {'worker': 'claude:opus:high, codex:gpt-test:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high'}}, update=True)
         with patch.object(self.case.fixture.world, "run", side_effect=submit):
+            self.assertEqual(detached_runs.main(["deliver", str(path)]), 0)
             if done:
                 self.assertEqual(detached_runs.reap_orphans(str(self.case.run_dir)), [])
             else:
@@ -2048,10 +2049,19 @@ class TurnEndTests(unittest.TestCase):
             self.assertEqual(worker_panes.worker_pass(row, self.case.run_dir)["status"], "completed")
             self.assertIs(worker_lifecycle.read_json_object(path).get("completion_pending"), False)
         else:
-            self.assertEqual(submissions, [])
-            self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], "sent: private director")
-            self.assertEqual(len(self.case.fixture.world.launches), launches)
-            self.assertTrue(any(f"Detached run: {name}" in text for text in self.case.agent.notices))
+            self.assertEqual(len(submissions), 1, worker_lifecycle.read_json_object(path).get("delivery"))
+            (target, text), = submissions
+            self.assertIn("The final type check passed.", text)
+            self.assertEqual(len(self.case.fixture.world.launches), launches + 1)
+            self.assertEqual(self.case.agent.row(target).current_session, row.current_session)
+            self.assertEqual(progress_history.active_dispatch(row.id, self.case.run_dir), active)
+            if case == "role-change":
+                family, arguments, _ = self.case.fixture.world.requests[-1]
+                self.assertEqual((family, arguments[arguments.index("--model"):]),
+                                 (original_family, original_args[original_args.index("--model"):]))
+            self.case.agent.append(target, "assistant", f"DONE {active.instance_id}")
+            self.case.fixture.world.locations[target]["agent_status"] = "done"
+            self.assertEqual(self.case.finish(name), turn_end.TurnOutcome.DONE)
 
     def test_two_native_turns_with_the_same_run_wait_send_one_notice(self) -> None:
         self.case.agent.without_done = True
@@ -3670,6 +3680,7 @@ class TurnEndTests(unittest.TestCase):
         for name in ("detached_runs.conf", "postmaster.conf", "codex_daemon.conf"):
             _ = shutil.copyfile(source / name, config / name)
         cases = (("during turn", False, False), ("after idle", False, False), ("after Stop", False, False),
+                 ("stage changed", False, False), ("terminal changed", False, False),
                  ("during turn", True, False), ("during turn", True, True))
         for index, (order, self_stop, transcript_unavailable) in enumerate(cases):
             with self.subTest(order=order, self_stop=self_stop,
@@ -3721,7 +3732,7 @@ class TurnEndTests(unittest.TestCase):
                     if order == "after idle":
                         with patch.object(detached_run_process, "supervises", return_value=True):
                             self.assertEqual(finish_turn(), turn_end.TurnOutcome.WAITING_ON_RUNS)
-                    elif order == "after Stop":
+                    elif order in ("after Stop", "stage changed", "terminal changed"):
                         reply = "The check is running."
                         self.case.agent.append(pane, "assistant", reply)
                         self.case.fixture.world.locations[pane]["agent_status"] = "working"
@@ -3729,9 +3740,20 @@ class TurnEndTests(unittest.TestCase):
                             self.native_stop(row, reply)
                         self.assertIn("waiting on runs", self.case.agent.notices[-1])
                         self.assertEqual(submitted, [])
+                        if order == "stage changed":
+                            passed = worker_panes.worker_pass(row, self.case.run_dir)
+                            stage = pass_recorder.dispatch_delivery(passed)
+                            next_id = f"{stage.completion_id}-2"
+                            line = stage.line.replace(f"DONE {stage.completion_id}", f"DONE {next_id}")
+                            progress_history.save_dispatch_delivery(self.case.run_dir, str(passed["instance_id"]),
+                                replace(stage, line=line, completion_id=next_id))
+                            self.case.agent.submitted.append((pane, line))
+                            self.case.agent.append(pane, "user", line)
+                        if order == "terminal changed":
+                            self.case.fixture.world.locations[pane]["terminal_id"] = "replacement-terminal"
                     with patch.object(detached_runs, "_result_received", side_effect=AssertionError("receipt read")):
                         status = waiter_fixture.run_and_finish(path, retry=False)
-                    self.assertIn(status, (0, detached_runs.FINISH_RETRY))
+                    self.assertEqual(status, detached_runs.FINISH_RETRY if order == "during turn" else 0)
                     result, = submitted
                     self.assertIn(f"Detached run: {name}", result)
                     self.assertIn(log, result)
@@ -3897,7 +3919,7 @@ class TurnEndTests(unittest.TestCase):
                       finished_at=datetime.now().astimezone().isoformat(timespec="microseconds"))
         deferred = order.startswith("result still deferred") or order == "legacy record"
         if deferred:
-            record["delivery"] = detached_runs.BUSY_WORKER_RESULT
+            record["delivery"] = "deferred: worker is working"
         self.case.fixture.world.locations[pane]["agent_status"] = "working"
         with detached_runs.record_lock(path):
             atomic_file.write_text_atomic(path, json.dumps(record))

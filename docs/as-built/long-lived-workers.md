@@ -232,7 +232,9 @@ A covering DONE leaves an unconfirmed delivery and its alert eligibility in the 
 Reap retries pending completion under the run's completion lock.
 The sender sends an ordinary message to a working, idle or done worker pane.
 It does not wait for idle, check for an empty input box or wait for a transcript receipt.
-The holder receives the result for a stopped, closed, retired or missing worker.
+The sender restores a worker that parked for this run.
+The holder receives the result for a blocked, stopped, retired, missing or otherwise closed worker.
+The holder also receives the result if Herdr refuses input to protect a draft or the delivery process fails before input.
 A run event uses the stable staff ID to find the worker's current session.
 A session change during the hook keeps the run event pending.
 A worker puts its question in its reply and ends the turn.
@@ -799,7 +801,7 @@ The cleanup process delivers old results and prunes finished runs.
 The run log records cleanup errors (List 433).
 During an account move, `send.py` uses the saved staff ID to send an ordinary message to the current worker pane.
 The holder receives the result if the worker cannot accept it.
-The director receives each unconfirmed result from an older worker record once, with the run ID and record path.
+The sender uses the same ordinary message for an unsent result from an older record.
 `detached_wait.sh` waits for the command. The waiter starts no Python process.
 `start` runs the waiter and the command's admission shell with `LC_ALL=C`, so neither loads a locale.
 The admission shell and the finish launcher give the caller's `LC_ALL` back before their exec, or unset it when the caller had none.
@@ -947,8 +949,9 @@ A retry saves the same confirmation when Herdr's pane list proves the saved term
 A retry returns `Closed` without confirmation when it finds a closed worker whose saved launch has no terminal ID.
 A stop that runs before the retry uses the usual cancellation rules if the park still lacks confirmation.
 The stop reads this confirmation under the worker lock.
-A confirmed park keeps the pass active for result delivery and its DONE reply.
-Restoring the pane for another result keeps the confirmation in the run record.
+A confirmed park keeps the pass active.
+The sender restores the pane for the result and keeps the park confirmation in the run record.
+The worker completes the pass with a DONE reply.
 A group stop with `self_stop: true` keeps the pass active and sends the result to the owning worker.
 The holder receives the result if the worker cannot take a message.
 If the worker's staff row is gone, the director receives the run result.
@@ -1133,13 +1136,14 @@ The completion hook closes a worker pane after DONE.
 An immediate repair or phase dispatch can retain the pane.
 A canceled pass permits closure when the agent is idle and no live run holds the pane.
 An interrupted pass permits closure under the same conditions before the matching DONE arrives.
-Pruning checks the saved receipt and reply for results from the current pass.
+Pruning keeps results while the current pass waits for DONE.
 A finished hook permits closure of an idle pane after pruning removes the detached run records.
 An idle worker parks when its pass waits only on live runs that name the pass.
 Parking closes the pane and keeps the pass, launch settings, and conversation.
 A failed close keeps the park marker while the pass waits only on live runs.
 A later event retries the close.
-The sender sends the result to the holder when the pane is closed. Result delivery does not restore a parked worker.
+When the run ends, the sender restores the parked pane with its saved launch settings and sends one ordinary message.
+If the pane cannot resume, the holder receives the result.
 A live detached run also keeps a stopped worker's pane at the shell, so the Codex capacity stop cannot close it.
 When that run ends, its run-end event checks whether the stopped pane can close.
 A run with a dead supervisor and a dead command stays live only if its saved group still has live members.
@@ -1214,9 +1218,9 @@ Open and closed filters use current pane evidence, including with `--all-parents
 
 Text output has aligned headers: `#`, `Name`, `Account`, `Activity`, `Pane`, `State`, and `Waiting on`.
 Activity uses the active dispatch kind, then the worker's role when no dispatch is active.
-Waiting on shows live detached run labels and held results with their reasons.
+Waiting on shows the labels of live detached runs or `worker DONE`.
 It shows `-` when the worker has nothing specific to wait for.
-JSON includes `waiting_on` when a result is held.
+JSON includes `waiting_on` for parked workers and workers that must send DONE.
 A parked worker shows `parked` in State.
 Text rows place open panes first and retain the current order inside each group.
 `_worker_pane_state` maps each observed worker to its pane and state words.

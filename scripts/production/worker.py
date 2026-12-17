@@ -12,6 +12,7 @@ from scripts.direct import pass_record as pass_recorder
 import argparse
 from collections.abc import Callable, Generator, Iterable
 from contextlib import ExitStack, contextmanager, redirect_stderr, suppress
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum, IntEnum
@@ -49,7 +50,7 @@ from scripts.lib.transcripts import open_transcript
 from scripts.lib.resume_message import BusyPass, IdleWorker, NoOwnPass, NO_OWN_PASS, PaneWorkerResume, ResumeWorkers, Unavailable, launcher_prompt, resume_message
 from scripts.lib.resume_message import UnsubmittedAssignment as UnsubmittedAssignment
 from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START, script_prompt
-from scripts.production import development_roles, display_cells, session_staff, staff, worker_admission
+from scripts.production import development_roles, display_cells, hold_registry, session_staff, staff, worker_admission
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError
 from scripts.whoami import quota_state
@@ -697,34 +698,16 @@ def _prove_result_delivery(directory: Path, row: staff.StaffRow, passed: dict[st
     candidates = transcript.result_replies
     if candidates[-1].reply.cursor == latest.cursor:
         candidates = candidates[-1:]
-    current = detached_runs.result_submission_pass(passed)
-    started = passed.get("started_at")
     records = {record["run_id"]: record for record in detached_runs.confirmed_worker_results(
         directory, row, {candidate.run_id for candidate in candidates})}
     for candidate in reversed(candidates):
         record = records.get(candidate.run_id)
         if record is None:
             continue
-        receipt = detached_runs.read_worker_result_receipt(record)
-        if receipt is detached_runs.MissingWorkerResultReceipt.ABSENT:
-            # Only one reply to the sent result can explain a reply after DONE.
-            if (sum(item.run_id == candidate.run_id for item in transcript.result_replies) == 1
-                    and _done_covers_run(done.done_at, record, detached_runs.run_finish_time(record))
-                    and (candidate.reply.cursor == latest.cursor
-                         or detached_runs.result_is_from_another_pass(record, passed.get("instance_id")))):
-                return ResultDeliveryProof(done.cursor, candidate, latest)
-            continue
-        if (not isinstance(receipt, detached_runs.WorkerResultReceipt)
-                or not isinstance(receipt.assignment, detached_runs.ResultSubmissionPass)
-                or not receipt.identifies(record, row, directory.parent)
-                or receipt.cursor != candidate.message.cursor or receipt.input_digest != candidate.message.digest
-                or not _done_covers_run(done.done_at, record, detached_runs.run_finish_time(record))):
-            continue
-        if receipt.assignment == current and candidate.reply.cursor == latest.cursor:
-            return ResultDeliveryProof(done.cursor, candidate, latest)
-        if (isinstance(current, detached_runs.ResultSubmissionPass)
-                and receipt.assignment.instance != current.instance
-                and isinstance(started, (int, float)) and record["started_at"] < started):
+        if (sum(item.run_id == candidate.run_id for item in transcript.result_replies) == 1
+                and _done_covers_run(done.done_at, record, detached_runs.run_finish_time(record))
+                and (candidate.reply.cursor == latest.cursor
+                     or detached_runs.result_is_from_another_pass(record, passed.get("instance_id")))):
             return ResultDeliveryProof(done.cursor, candidate, latest)
     return NoResultDeliveryProof.UNVERIFIED
 
@@ -3737,6 +3720,71 @@ def _restore_worker_pane(parent: StaffId, row: staff.StaffRow, hold: worker_pane
                                         selection=selection)
 
 
+@dataclass(frozen=True)
+class ParkedRestoreRequest:
+    """Apply the restore account and report the reap's worker start results."""
+
+    workers: frozenset[StaffId]
+    account: worker_panes.ConfiguredWorkerAccount | worker_panes.DestinationWorkerAccount | accounts.AccountSelection
+    started_panes: dict[StaffId, str]
+    codex: herdr.CodexConversations | herdr.CodexLaunchRead
+    held_workers: dict[StaffId, hold_registry.Hold] = field(default_factory=dict)
+
+
+class RestoreFromRunEvent(Enum):
+    CURRENT = "use the configured restore account"
+
+
+_parked_restore_request: ContextVar[ParkedRestoreRequest | RestoreFromRunEvent] = ContextVar(
+    "parked_restore_request", default=RestoreFromRunEvent.CURRENT)
+
+
+def current_parked_restore_request() -> ParkedRestoreRequest | RestoreFromRunEvent:
+    return _parked_restore_request.get()
+
+
+def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_panes.WorkerLockHold) -> bool:
+    """Restore the pane for a result without repeating its accepted assignment."""
+    record = staff.snapshot()
+    current = record.by_id(row.id)
+    holder = record.by_id(parent)
+    if (current is None or holder is None or hold.parent != parent or not hold.owns(current)
+            or current.name != hold.name.value or current.current_session != row.current_session):
+        return False
+    herdr.refresh_restore_pane_evidence()
+    selection = worker_panes.SelectedWorkerRows(frozenset({current.id}))
+    observed = worker_panes.observe_parents([holder], record, selection=selection)
+    state = next(iter(observed[parent]), None)
+    if isinstance(state, worker_panes.OpenWorker):
+        return True
+    if not isinstance(state, (worker_panes.ClosedWorker, worker_panes.StoppedWorker)):
+        return False
+    row = state.row
+    run = worker_panes.worker_run(row, record=record)
+    policy = worker_panes.parked_launch_policy(row, worker_panes.worker_pass(row, run, record=record))
+    if isinstance(policy, progress_history.ParkedLaunchUnavailable):
+        return False
+    if quota_state.no_worker_mode() and policy.settings.kind == "codex":
+        return False
+    request = current_parked_restore_request()
+    restore_request = request if isinstance(request, ParkedRestoreRequest) and row.id in request.workers else None
+    account = restore_request.account if restore_request is not None else worker_panes.ConfiguredWorkerAccount.CURRENT
+    if held := worker_panes.start_hold(lambda: policy.settings.kind, account):
+        if restore_request is None:
+            print(f"{row.name}: {held.refusal()}", file=sys.stderr)
+        else:
+            restore_request.held_workers[row.id] = held
+        return False
+    if restore_request is None:
+        result = _restore_worker_pane(parent, row, hold, selection=selection, policy=policy)
+    else:
+        result = _restore_worker_pane(parent, row, hold, selection=selection, policy=policy,
+                                      account=account, codex=restore_request.codex)
+        if isinstance(result, worker_panes.OpenWorker):
+            restore_request.started_panes[row.id] = result.pane
+    return startup_result(WorkerName.parse(row.name), result) == ExitCode.OK
+
+
 def park_waiting_worker(row: staff.StaffRow, hold: worker_panes.WorkerLockHold, park: worker_panes.ParkWaitingPass,
                         delivery: pass_recorder.DispatchDelivery, receipt: DispatchWaitingForRuns
                         ) -> worker_panes.Closed | worker_panes.Kept | worker_panes.UncertainWorker:
@@ -3755,12 +3803,6 @@ def _accepted_assignment(row: staff.StaffRow, passed: dict[str, object]) -> bool
     return isinstance(receipt, (DispatchSubmitted, DispatchAwaitingReply, DispatchComplete))
 
 
-def _accepted_result_assignment(row: staff.StaffRow, passed: dict[str, object],
-                                evidence: detached_runs.WorkerResultReceipt) -> bool:
-    return (evidence.park_acceptance is detached_runs.ParkedAssignmentAcceptance.VERIFIED
-            or _accepted_assignment(row, passed))
-
-
 def clear_result_park(row: staff.StaffRow, park: worker_panes.ParkWaitingPass) -> bool:
     """Clear the matching marker or check the pass after a failed comparison."""
     if progress_history.record_worker_park(park.run, row.id, park.instance, park.stage,
@@ -3773,8 +3815,7 @@ def clear_result_park(row: staff.StaffRow, park: worker_panes.ParkWaitingPass) -
 
 
 def _restore_finished_results(row: staff.StaffRow, director: staff.StaffRow, run: Path,
-                              passed: dict[str, object], hold: worker_panes.WorkerLockHold, *,
-                              receipt: detached_runs.WorkerResultReceipt | None = None) -> bool:
+                              passed: dict[str, object], hold: worker_panes.WorkerLockHold) -> bool:
     """Deliver finished results without closing the pass or adding a worker reply."""
     from scripts.herdr import pass_notices
 
@@ -3784,7 +3825,7 @@ def _restore_finished_results(row: staff.StaffRow, director: staff.StaffRow, run
     if (passed.get("worker_id") != row.id or not instance or not isinstance(started, (float, int))
             or not delivery.line or not delivery.completion_id):
         return False
-    ids = {receipt.run_id} if receipt is not None else set[str]()
+    ids: set[str] = set()
     awaiting = dispatch_receipt(row, delivery.line, delivery.completion_id, run=run, require_transcript=True)
     if (isinstance(awaiting, (DispatchAwaitingReply, DispatchWaitingForRuns))
             and waiting_recovery(awaiting) is CompletionRecovery.WAITING_ON_REPLY):
@@ -3839,20 +3880,30 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
     selected_workers = tuple(dict.fromkeys(state.row.name for state in states
         if state.row.id in only and isinstance(state, (worker_panes.OpenWorker,
             worker_panes.StoppedWorker, worker_panes.ClosedWorker)))) if only != "all" else ()
-    for run in held_runs:
-        for name in selected_workers if only != "all" else ("",):
-            try:
-                reaped = (detached_runs.reap_orphans(str(run), name) if name else
-                          detached_runs.reap_orphans(str(run)))
-                if report is None:
-                    for run_id in reaped:
-                        print(f"{holder.name}: reaped detached run {run_id}")
-            except OSError as error:
-                if report is None:
-                    print(f"anomaly: {run}: {error}", file=sys.stderr)
-                else:
-                    report.run_failures[run] = str(error)
-                outcome = ExitCode.UNCERTAIN
+    reaped_panes: dict[StaffId, str] = {}
+    request = ParkedRestoreRequest(
+        frozenset(state.row.id for state in states), launch_account, reaped_panes, codex)
+    token = _parked_restore_request.set(request)
+    try:
+        for run in held_runs:
+            for name in selected_workers if only != "all" else ("",):
+                try:
+                    reaped = (detached_runs.reap_orphans(str(run), name) if name else
+                              detached_runs.reap_orphans(str(run)))
+                    if report is None:
+                        for run_id in reaped:
+                            print(f"{holder.name}: reaped detached run {run_id}")
+                except OSError as error:
+                    if report is None:
+                        print(f"anomaly: {run}: {error}", file=sys.stderr)
+                    else:
+                        report.run_failures[run] = str(error)
+                    outcome = ExitCode.UNCERTAIN
+    finally:
+        _parked_restore_request.reset(token)
+    if isinstance(started_panes, dict):
+        started_panes.update(reaped_panes)
+    changed = bool(reaped_panes)
     runs = runs if runs is not None else {str(holder.current_session): [str(path) for path in observed.runs]}
     pending_completion = (CompletionRecovery.PENDING_CLOSE, CompletionRecovery.WAITING_ON_RUNS,
                           CompletionRecovery.WAITING_ON_REPLY)
@@ -3918,6 +3969,10 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
             began = time.monotonic()
             state = previous
             name = previous.row.name
+            if (held := request.held_workers.get(state.row.id)) is not None and state.row.id not in reaped_panes:
+                reason = held.refusal()
+                failed(state.row, reason, ExitCode.REFUSED, notice=f"{name}: {reason}")
+                continue
             if isinstance(previous, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
                 failed(previous.row, previous.reason)
                 continue
@@ -3956,11 +4011,11 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                     if isinstance(state, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
                         failed(state.row, state.reason)
                         continue
-                    evidence = detached_runs.restore_result_evidence(run, state, passed, current_record)
+                    evidence = detached_runs.restore_result_evidence(run, state, passed)
                     plan = None
                     if isinstance(worker_panes.enrolled_worker_owner(current_holder), EnrolledPaths):
                         if (isinstance(state, worker_panes.ClosedWorker) and not passed
-                                and evidence is detached_runs.NoCurrentResultDelivery.NONE
+                                and state.row.id not in reaped_panes and evidence is detached_runs.NoCurrentResultDelivery.NONE
                                 and (plan := _resume_needed(state, (run, *held_runs), current_record)) is None):
                             if restore_idle(state, hold, selected_row):
                                 continue
@@ -3975,13 +4030,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                     if isinstance(evidence, detached_runs.UncertainResultDelivery):
                         failed(state.row, evidence.reason, action=RestoreFailureAction.INSPECT_WORKER)
                         continue
-                    if (isinstance(evidence, detached_runs.WorkerResultReceipt)
-                            and not _accepted_result_assignment(state.row, passed, evidence)):
-                        failed(state.row, "The result receipt does not prove assignment acceptance",
-                               notice=f"anomaly: {name}: the result receipt does not prove assignment acceptance")
-                        continue
-                    recover_first = (parked or passed.get("status") == "canceled"
-                                     or isinstance(evidence, detached_runs.WorkerResultReceipt))
+                    recover_first = parked or passed.get("status") == "canceled" or state.row.id in reaped_panes
                     if plan is None and not recover_first:
                         plan = _resume_needed(state, (run, *held_runs), current_record)
                     recovery = CompletionRecovery.NO_PENDING_NOTICE
@@ -4004,7 +4053,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                             report.restored.add(state.row.id)
                             report.waiting_for_result.add(state.row.id)
                         continue
-                    if parked or isinstance(evidence, detached_runs.WorkerResultReceipt):
+                    if parked or state.row.id in reaped_panes:
                         fresh = read_locked_pane(current, current_holder, current_record, observed_rows)
                         if not isinstance(fresh, (worker_panes.OpenWorker, worker_panes.StoppedWorker,
                                                   worker_panes.ClosedWorker)):
@@ -4012,35 +4061,6 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                             failed(state.row, reason, notice=f"anomaly: {name}: {reason}")
                             continue
                         state = fresh
-                    if isinstance(evidence, detached_runs.WorkerResultReceipt):
-                        if recovery in (CompletionRecovery.PENDING_CLOSE, CompletionRecovery.WAITING_ON_RUNS):
-                            failed(state.row, recovery.value, notice=f"{name}: {recovery.value}")
-                            continue
-                        passed = worker_panes.worker_pass(current, run, record=current_record)
-                        fresh_evidence = detached_runs.restore_result_evidence(run, state, passed, current_record)
-                        if isinstance(fresh_evidence, detached_runs.UncertainResultDelivery):
-                            failed(state.row, fresh_evidence.reason, action=RestoreFailureAction.INSPECT_WORKER)
-                            continue
-                        if (fresh_evidence != evidence or not isinstance(evidence.assignment, detached_runs.ResultSubmissionPass)
-                                or not _accepted_result_assignment(state.row, passed, evidence)):
-                            failed(state.row, "The result or assignment evidence changed during restore")
-                            continue
-                        if not isinstance(state, worker_panes.OpenWorker) or state.status not in (
-                                herdr.AgentStatus.WORKING, herdr.AgentStatus.RUNNING):
-                            if (mode is RestoreMode.RESTART and _restore_finished_results(
-                                    state.row, current_holder, run, passed, hold, receipt=evidence)):
-                                report_restored(state.row)
-                            else:
-                                failed(state.row, "The result arrived", action=RestoreFailureAction.INSPECT_WORKER)
-                            continue
-                        if progress_history.parked_worker_pass(passed):
-                            park = worker_panes.ParkWaitingPass(run, evidence.assignment.instance, evidence.assignment.completion)
-                            if not clear_result_park(state.row, park):
-                                failed(state.row, "The worker pass changed before park clearance")
-                                continue
-                        if isinstance(report, RestoreReport):
-                            report.restored.add(state.row.id)
-                        continue
                     if (mode is RestoreMode.RESTART and recovery is CompletionRecovery.WAITING_ON_REPLY
                             and passed.get("status") != "canceled"
                             and _restore_finished_results(state.row, current_holder, run, passed, hold)):
@@ -4049,7 +4069,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                     if recovery is not CompletionRecovery.PENDING_CLOSE and parked:
                         if isinstance(state, worker_panes.ClosedWorker):
                             if isinstance(report, RestoreReport):
-                                report.skipped[state.row.id] = "The worker remains parked for its result"
+                                report.skipped[state.row.id] = "The worker waits for a run to restore its pane"
                             continue
                         delivery = pass_recorder.dispatch_delivery(passed)
                         park = worker_panes.ParkWaitingPass(run, str(passed["instance_id"]), delivery.completion_id)
@@ -4466,20 +4486,19 @@ def _listed_worker(state: worker_panes.WorkerPane, selection: WorkerFilter, *, p
             or selection is WorkerFilter.CLOSED and isinstance(state, worker_panes.ClosedWorker))
 
 
-def _waiting_on(row: staff.StaffRow, detached: session_state.RunningDetachedWork,
-                held: dict[StaffId, list[str]]) -> str:
-    return ", ".join((*detached.labels.get(row.id, ()), *held.get(row.id, ()))) or "-"
+def _waiting_on(row: staff.StaffRow, detached: session_state.RunningDetachedWork) -> str:
+    return ", ".join(detached.labels.get(row.id, ())) or "-"
 
 
 def _listed_detached_work(record: staff.StaffSnapshot, directories: unit_runs.LauncherRunDirectories,
-                          ) -> tuple[session_state.RunningDetachedWork, dict[StaffId, list[str]]]:
+                          ) -> session_state.RunningDetachedWork:
     owners: dict[Path, set[StaffId]] = {}
     for identity, folders in directories.by_worker.items():
         for folder in folders:
             owners.setdefault(folder, set()).add(identity)
     names = {row.id: row.name for row in record.find(kind="worker")}
     evidence = detached_runs.live_run_evidence_in_folders(
-        {folder: frozenset(identities) for folder, identities in owners.items()}, staff_names=names, include_held=True)
+        {folder: frozenset(identities) for folder, identities in owners.items()}, staff_names=names)
     evidence.report_errors()
     busy = frozenset(StaffId(item["staff_id"]) for item in evidence.runs)
     labels: dict[StaffId, list[str]] = {}
@@ -4489,10 +4508,7 @@ def _listed_detached_work(record: staff.StaffSnapshot, directories: unit_runs.La
     detached = session_state.RunningDetachedWork(
         busy, labels={identity: tuple(items) for identity, items in labels.items()}, launcher_runs=directories,
         unreadable_workers=frozenset(identity for error in evidence.read_errors for identity in error.staff_ids))
-    held: dict[StaffId, list[str]] = {}
-    for identity, label in evidence.held_results:
-        held.setdefault(identity, []).append(label)
-    return detached, held
+    return detached
 
 
 def list_all_workers(record: staff.StaffSnapshot, *, selection: WorkerFilter = WorkerFilter.ALL,
@@ -4501,7 +4517,7 @@ def list_all_workers(record: staff.StaffSnapshot, *, selection: WorkerFilter = W
     dispatches = _recorded_worker_dispatches(record, read=read)
     workers = record.find(kind="worker")
     directories = worker_panes.worker_run_directories(record, scanned=dispatches.by_session, read=read)
-    detached, held = _listed_detached_work(record, directories)
+    detached = _listed_detached_work(record, directories)
     states = {state.row.id: state for parent_id in dict.fromkeys(
         row.parent.id for row in workers if isinstance(row.parent, staff.ReportsTo))
         for state in worker_panes.observe(parent_id, record)} if selection is not WorkerFilter.ALL or not as_json else {}
@@ -4551,12 +4567,10 @@ def list_all_workers(record: staff.StaffSnapshot, *, selection: WorkerFilter = W
                 item["list_activity"] = activity or item["role"]
                 if pane != "-":
                     item["pane"] = pane
-            if row.id in held:
-                item["waiting_on"] = _waiting_on(row, detached, held)
-            elif _waiting_on_done(row, detached, record):
+            if _waiting_on_done(row, detached, record):
                 item["waiting_on"] = "worker DONE"
             elif parked or not as_json:
-                item["waiting_on"] = _waiting_on(row, detached, held)
+                item["waiting_on"] = _waiting_on(row, detached)
             listing.append(item)
     if not as_json:
         listing.sort(key=lambda fields: not (StaffId(str(fields["id"])) in states
@@ -4594,7 +4608,7 @@ def list_workers(parent: StaffId, record: staff.StaffSnapshot, *, as_json: bool 
     listing: list[dict[str, object]] = []
     rows = tuple(row for row in record.rows if base_kind(row.kind) != "worker" or row.reports_to(parent))
     directories = worker_panes.worker_run_directories(replace(record, rows=rows))
-    detached, held = _listed_detached_work(record, directories)
+    detached = _listed_detached_work(record, directories)
     observed = _read_workers(next(row for row in record.rows if row.id == parent), record,
                              scanned=detached.launcher_runs.by_session)
     dispatches = (_recorded_worker_dispatches(record, runs=observed.runs)
@@ -4625,12 +4639,10 @@ def list_workers(parent: StaffId, record: staff.StaffSnapshot, *, as_json: bool 
                 dispatch = progress_history.last_dispatch(state.row.id)
                 fields["list_activity"] = (dispatch.role if isinstance(dispatch, progress_history.RecordedDispatch)
                                            and dispatch.status in ("active", "refused") else fields["role"])
-            if state.row.id in held:
-                fields["waiting_on"] = _waiting_on(state.row, detached, held)
-            elif _waiting_on_done(state.row, detached, record):
+            if _waiting_on_done(state.row, detached, record):
                 fields["waiting_on"] = "worker DONE"
             elif parked or not as_json:
-                fields["waiting_on"] = _waiting_on(state.row, detached, held)
+                fields["waiting_on"] = _waiting_on(state.row, detached)
             listing.append(fields)
     return listing
 
