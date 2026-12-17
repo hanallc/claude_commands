@@ -9130,6 +9130,11 @@ def _followup_refusal(words: str, *recipients: str) -> str:
     return f"You cannot close this question while nate waits for a follow-up answer. Ask {who} to answer “{question}”."
 
 
+def _list_keeper_if_set() -> tuple[staff.StaffId, ...]:
+    keeper = staff.list_keeper_id_if_set()
+    return () if keeper is None else (keeper,)
+
+
 def _staff_question_followup_refusal(item: ListItem | None, keeper: staff.StaffId,
                                      source: update_registration.QuestionRecord) -> str:
     if item is not None and (conversation := item.conversation) is not None:
@@ -9137,7 +9142,7 @@ def _staff_question_followup_refusal(item: ListItem | None, keeper: staff.StaffI
         for message in reversed(conversation.messages):
             if (message.recipient is not None and message.action is list_exchange.ConversationAction.ASK
                     and message.id not in replies and message.id not in conversation.cancelled):
-                return _followup_refusal(message.words, message.recipient, keeper, staff.list_keeper_id())
+                return _followup_refusal(message.words, message.recipient, keeper, *_list_keeper_if_set())
         return ""
     pending = source.item.get("followup")
     if item is None:
@@ -9155,7 +9160,7 @@ def _staff_question_followup_refusal(item: ListItem | None, keeper: staff.StaffI
     # Studio saves its own follow-ups and their replies on the List row.
     for ask in _pending_question_followups(item):
         if isinstance(ask, question_record.Question):
-            return _followup_refusal(ask.words, ask.recipient_id(keeper), keeper, staff.list_keeper_id())
+            return _followup_refusal(ask.words, ask.recipient_id(keeper), keeper, *_list_keeper_if_set())
         if replies.get(ask.exchange_id) != ask.question.split():
             recipient = ask.answerer
             return _followup_refusal(ask.question, recipient.name if isinstance(recipient, list_exchange.RecordedAnswerer)
@@ -10373,7 +10378,7 @@ def _send_assignment_notice(recipient: staff.StaffRow, text: str, *, urgent: boo
     """An urgent notice passes the recipient's review hold at once."""
     delivery = ("--key", once_key, "--once-per-key") if once_key else ()
     command = session_send.send_argv("--to", recipient.id, "--recipient-kind", recipient.kind,
-                                     "--from", list_producer_row(staff.snapshot()).name, "--text", text, *delivery, urgent=urgent)
+                                     "--from", list_sender_name(staff.snapshot()), "--text", text, *delivery, urgent=urgent)
     result = subprocess.run(command, capture_output=True, text=True, check=False)
     outcome = send_result.send_outcome(result.returncode, result.stdout)
     if (isinstance(outcome, send_result.ConfirmedSendOutcome)
@@ -10796,6 +10801,14 @@ def _list_keeper_row(record: staff.StaffSnapshot) -> staff.StaffRow:
     if keeper is None:
         raise ListError(record_store.list_keeper_unavailable(settings, record))
     return keeper
+
+
+def list_sender_name(record: staff.StaffSnapshot) -> str:
+    """Give the List producer's name for a sender label; a message still goes when no row is found."""
+    try:
+        return list_producer_row(record).name
+    except ListError:
+        return "the List producer"
 
 
 def list_producer_row(record: staff.StaffSnapshot) -> staff.StaffRow:

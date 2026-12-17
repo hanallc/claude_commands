@@ -108,8 +108,14 @@ class RecordKind(StrEnum):
 
 
 def configured_list_producer(settings: conf.ConfigRead, members: staff.StaffSnapshot) -> staff.StaffRow | None:
-    """Read the producer that owns the List; raise staff.ListKeeperUnset when the key gives no staff ID."""
-    row = members.by_id(staff.list_keeper_id(settings))
+    """Read the producer that owns the List; give None when the key gives no staff ID.
+
+    list_keeper_unavailable says why no row is found.
+    """
+    keeper = staff.list_keeper_id_if_set(settings)
+    if keeper is None:
+        return None
+    row = members.by_id(keeper)
     return row if row is not None and row.kind in ("producer", "test_producer") else None
 
 

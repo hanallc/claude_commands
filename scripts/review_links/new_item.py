@@ -929,9 +929,9 @@ def _deliver_scheduled_notice(notice: review_submissions.ListAssignmentNotice, i
         owner = page_frame.console_owner(members, notice.recipient)
         if isinstance(owner, staff.LegacyOwner) or members.by_id(notice.recipient) is None:
             outcome, error = change_page.console_words_outcome(
-                notice.recipient, the_list.list_producer_row(members).name, message, key, notice.recipient, "--recipient-kind", notice.role)
+                notice.recipient, the_list.list_sender_name(members), message, key, notice.recipient, "--recipient-kind", notice.role)
         else:
-            outcome, error = change_page.owned_words_outcome(owner, the_list.list_producer_row(members).name, message, key, "--recipient-kind", notice.role)
+            outcome, error = change_page.owned_words_outcome(owner, the_list.list_sender_name(members), message, key, "--recipient-kind", notice.role)
     except (OSError, subprocess.SubprocessError, UnicodeError) as failure:
         error = str(failure)
     else:

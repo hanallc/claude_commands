@@ -6256,9 +6256,17 @@ def list_keeper_id(settings: conf.ConfigRead | None = None) -> StaffId:
         raise ListKeeperUnset(str(error)) from error
     if isinstance(configured, conf.UnavailableValue):
         raise ListKeeperUnset(configured.reason)
-    if not staff_record.valid_staff_id(configured.value):
-        raise ListKeeperUnset(f"{configured.value!r} is not a staff ID")
+    if not configured.value.strip():
+        raise ListKeeperUnset("the value is empty")
     return StaffId(configured.value)
+
+
+def list_keeper_id_if_set(settings: conf.ConfigRead | None = None) -> StaffId | None:
+    """Give list_keeper_id, or None when the key gives no staff ID: for a match test that needs no List producer."""
+    try:
+        return list_keeper_id(settings)
+    except ListKeeperUnset:
+        return None
 
 
 # A rename keeps the old name of these kinds, so a send to the old name can name the new one.
@@ -6287,7 +6295,7 @@ def rename(staff_id: StaffId, new_name: str, *,
                 validate_unit_name_for_write(new_name)
             elif base_kind(row.kind) == "producer":
                 validate_name(row.kind, new_name)
-                if row.id == list_keeper_id() or row.awaits_legacy_removal:
+                if row.id == list_keeper_id_if_set() or row.awaits_legacy_removal:
                     raise StaffRefused(f"{row.name}: this producer cannot be renamed")
                 _require_available_current_name(new_name, others)
                 require_available_name(new_name, others)
