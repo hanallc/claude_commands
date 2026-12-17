@@ -10809,8 +10809,6 @@ class FreshJobStopTests(StaffTestCase):
         launch = astra_work.JobLaunchProved("natedev", started.isoformat(), "fixture-herdr", str(home), native,
                                            "w1:p1", "fixture-terminal", "", 123)
         astra_work.write_document_job(folder, replace(job, launch=launch))
-        configuration = Path(os.environ["CONF_DIR"]) / "design_roles.conf"
-        _ = write_config_fixture(configuration, "new_open=false\n")
         _ = staff.reserve_document_job_host(parent, job.id, brief.digest, "natedev")
         row = staff.publish_document_job(parent, native, job.name, staff.SessionHome(home),
             staff.NativeOwnerStart("claude", "natedev", started), job.id, brief.role)
@@ -10820,7 +10818,7 @@ class FreshJobStopTests(StaffTestCase):
             resumed = resume_from_names(row.id, names, why="fixture", to=None, requester="",
                                        keep_workers=False, client=herdr.LaunchClientSource.NEW)
         self.assertEqual(resumed, stop_resume.ResumeFailed(row.id, "a fresh document job cannot resume as a continuing worker\n" +
-            "Run `/astra_review --retry <run folder>` or repeat the original `assign.sh` command with the same request ID."))
+            "Use `--resume` only for held roles. Run `/astra_review --retry <run folder>` or repeat the original `assign.sh` request with the same request ID."))
         pane: pane_reader.PaneIdentity = {"pane_id": launch.pane, "terminal_id": launch.terminal, "workspace_id": "w1",
                                    "session_id": native}
         with (patch.dict(os.environ, {"USAGE_STATE_DIR": str(self.root / "usage")}),

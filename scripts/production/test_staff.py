@@ -3220,9 +3220,7 @@ class StaffTests(StaffCommandTestCase):
         with self.machine("mac"):
             self.assertEqual(staff.reserve_document_job_host(peer, peer_job, digest, "mac", plan_paths=(plan,)), "mac")
 
-    def test_live_document_job_publication_uses_its_reservation_after_rollback(self) -> None:
-        configuration = Path(os.environ["CONF_DIR"]) / "design_roles.conf"
-        _ = write_config_fixture(configuration, "new_open=false\n")
+    def test_live_document_job_publication_uses_its_reservation(self) -> None:
         caller = fixture_member("producer", name="live-document-caller")
         name = "live-document-worker"
         native = staff.native_id(fixture_runtime_id(name))
@@ -3233,7 +3231,6 @@ class StaffTests(StaffCommandTestCase):
             _ = staff.publish_document_job(caller, native, name, home, proof, job_id, "reviewer")
         self.assertEqual(staff.reserve_document_job_host(caller, job_id, digest, "natedev"), "natedev")
 
-        _ = write_config_fixture(configuration, "new_open=true\n")
         self.assertEqual(staff.reserve_document_job_host(caller, job_id, digest, "natedev"), "natedev")
         with self.assertRaisesRegex(staff.StaffRefused, "launch host does not match"):
             _ = staff.publish_document_job(caller, native, name, home, replace(proof, host="mac"), job_id, "reviewer")
@@ -3242,7 +3239,6 @@ class StaffTests(StaffCommandTestCase):
         self.assertEqual(staff.publish_document_job(caller, native, name, home, proof, job_id, "reviewer"), row)
 
     def test_live_document_job_handoff_advances_binding_and_allows_retirement(self) -> None:
-        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "design_roles.conf", "new_open=false\n")
         caller = fixture_member("producer", name="document-handoff-caller")
         native = staff.native_id(fixture_runtime_id("document-handoff-worker"))
         next_native = staff.native_id(fixture_runtime_id("document-handoff-replacement"))
@@ -3266,7 +3262,6 @@ class StaffTests(StaffCommandTestCase):
         self.assertEqual(staff.document_job_reply(caller.id, job_id), reply)
 
     def test_one_live_document_job_reservation_binds_one_worker(self) -> None:
-        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "design_roles.conf", "new_open=false\n")
         caller = fixture_member("producer", name="document-reservation-caller")
         name = "document-reservation-worker"
         native = staff.native_id(fixture_runtime_id(name))

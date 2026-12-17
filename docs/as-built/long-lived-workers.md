@@ -716,13 +716,11 @@ A failed end retains its transition record for retry.
 `unbind-run` removes the binding without ending the role.
 `list` reports roles and problems without a network request for a local read.
 An ended identity cannot reopen.
-`new_open=false` in the `roles` group of `config/design_roles.conf` preserves existing roles and refuses new ones.
-The setting `new_open.<host>` overrides `new_open` on that host.
-A live producer, showrunner, or unit director can start a fresh document job when both hosts read `false`.
-The staff authority decides whether to reserve a fresh job after the caller's host reads `false`.
-If either host keeps held roles, `/astra_review` uses a held reviewer when one exists or uses its legacy launch route.
-In that case, `assign.sh --role designer` and `assign.sh --role reviewer` refuse new requests from live callers.
-Test callers take the fresh `/astra_review` route before the held route.
+Producers, showrunners and unit directors start fresh designer and reviewer jobs by default. This includes test callers.
+Fresh requests preserve existing held roles.
+Use `/astra_review --resume <document>` to continue a held review.
+Use `assign.sh --resume` with the role, one document and a prompt file to continue a held role.
+Both commands refuse the request if the document lacks the requested held role.
 A staff handoff advances the live job binding. Job completion uses the native ID in the launch record.
 If a handoff changes the native ID before cleanup, the live job stays pending.
 Cleanup keeps the native transcript, saves a copy and a usage receipt, and retires the job worker.
@@ -845,7 +843,7 @@ The drain saves exits while delivery is in progress. It uses `detached_runs.live
 The process that drains the queue uses its own source for `finish --save-only`.
 Start a test gate with the installed launcher. The test module and its waiter use state under temporary folders.
 A failed push saves the send error as pending delivery.
-The finished run leaves the live-run limit and keeps its record and log.
+The finished run keeps its record and log.
 Pruning keeps a director's finished run for `finished_director_run_keep_seconds` (24 h) after its end, though a newer run started.
 The start lock serializes orphan scans.
 Only one start cleanup runs per folder. A second cleanup skips a busy folder.

@@ -393,11 +393,12 @@ When you have no text for nate, end the turn with `—` alone.
 ---
 
 <HeldProductionDesign>
-The showrunner may hold one lasting Astra designer/reviewer pair for a production
-design through `design_roles.py`. It briefs, records cited rulings and acceptance, and
-keeps the same native conversations across rounds, restarts and account moves.
-Each held role uses a worker pane under the showrunner through `worker.py`.
-Pass `astra-designer` or `astra-reviewer` explicitly; reuse the existing worker row.
+Production design jobs start fresh by default.
+`assign.sh` and `/astra_review` use a held role only with `--resume`.
+`design_roles.py resume <instance_id> --prompt-file <file>` sends a brief directly to one held role.
+Use `assign.sh --role designer|reviewer --resume --document <path> --prompt <file>` or `/astra_review --resume <document>`.
+A held role keeps its native conversation across rounds, restarts and account moves.
+It uses a worker pane under the showrunner through `worker.py`.
 Configured `design_roles` models and explicit access policies apply. A writer needs an authorized
 production-design phase with exact output paths, baseline and reservation; until
 that phase exists, hold read-only roles only. New writing scope needs an idle
