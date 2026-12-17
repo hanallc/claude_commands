@@ -3814,6 +3814,9 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
             else:
                 pending.discard(recipient)
                 confirmed.add(recipient)
+                # The final result saves the receipt before the closeout.
+                if intent.kind == "question" and confirmed.issuperset(delivery.recipients):
+                    return QuestionSendState.SENT
         dispatch["pending"] = sorted(pending)
         dispatch["confirmed"] = sorted(confirmed)
         dispatch["exhausted"] = exhausted
