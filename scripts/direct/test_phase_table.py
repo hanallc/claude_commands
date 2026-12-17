@@ -30,6 +30,7 @@ from scripts.lint.memory_test_support import config_environment, write_config_fi
 from scripts.production import fake_showrunner, fake_unit_host, session_staff, showrunners, staff
 from scripts.production.staff_test_support import (
     isolated_staff_file, production_membership, showrunner_relationship, recorded_showrunner, recorded_unit, unit_membership,
+    use_test_tree,
 )
 
 
@@ -2800,6 +2801,18 @@ class PhaseTableTests(unittest.TestCase):
             },
             history_before,
         )
+
+    def test_refresh_writes_the_test_units_note_under_its_staff_name(self) -> None:
+        self.write_production_plan()
+        unit = use_test_tree(unit_membership("show", "table"))
+
+        result = self.run_refresh()
+
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        note = self.vault_root / "show" / f"{unit.name}.md"
+        text = note.read_text(encoding="utf-8")
+        self.assertIn(f"unit: {unit.id}\n", text)
+        self.assertIn(f"\n# {unit.name}\n", text)
 
     def test_refresh_with_no_open_phase_writes_done_count_and_body_heading(self) -> None:
         self.write_production_plan()
