@@ -142,11 +142,10 @@ import sys
 import time
 import uuid
 from collections import Counter
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, MutableMapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar, copy_context
-from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -578,7 +577,7 @@ class KeyState(CodexBatchReceiptTarget):
     batch_submission: NotRequired[BatchSubmission]
 
 
-KeyStates = dict[str, KeyState]
+KeyStates = MutableMapping[str, KeyState]
 
 
 @dataclass(frozen=True)
@@ -1508,12 +1507,12 @@ def locked() -> AbstractContextManager[None]:
 
 def write_key_states(states: KeyStates) -> None:
     """Replace and sync the key records before their next external step."""
-    review_hold.write_message_keys(STATE, states)
+    review_hold.write_message_keys(STATE, states.records if isinstance(states, review_hold.KeyChanges) else states)
 
 
-def read_key_states(*, require_readable: bool = False) -> KeyStates:
+def read_key_states(*, require_readable: bool = False) -> dict[str, KeyState]:
     try:
-        return cast(KeyStates, json.loads((STATE / "keys.json").read_text(encoding="utf-8")))
+        return cast(dict[str, KeyState], json.loads((STATE / "keys.json").read_text(encoding="utf-8")))
     except FileNotFoundError:
         return {}
     except (OSError, ValueError):
@@ -1523,15 +1522,13 @@ def read_key_states(*, require_readable: bool = False) -> KeyStates:
 
 
 @contextmanager
-def key_states(*, require_readable: bool = False, changed_keys: tuple[str, ...] = ()) -> Generator[KeyStates]:
-    """The key states, under the lock, written back on exit when changed."""
+def key_states(*, require_readable: bool = False) -> Generator[KeyStates]:
+    """Save the key file only if a record changed under the lock."""
     with locked():
-        states = read_key_states(require_readable=require_readable)
-        before = deepcopy(tuple(states.get(key) for key in changed_keys) if changed_keys else states)
+        states = review_hold.KeyChanges(read_key_states(require_readable=require_readable))
         yield states
-        after = tuple(states.get(key) for key in changed_keys) if changed_keys else states
-        if after != before:
-            write_key_states(states)
+        if states.changed():
+            write_key_states(states.records)
 
 
 def queue_path(key: str) -> Path:
@@ -7848,7 +7845,7 @@ def check_once_relay_status(key: str, scanned: dict[str, tuple[PendingDelivery, 
     if director is not None and retry_misses:
         with suppress(OSError, ValueError, staff.StaffRefused):
             membership = staff.authority_snapshot()
-    with key_states(require_readable=require_readable, changed_keys=(key,)) as states:
+    with key_states(require_readable=require_readable) as states:
         state = states.get(key, {"last": {}})
         if director:
             if state.get("director_relay_expired"):
@@ -9281,7 +9278,7 @@ def report_undeliverable_director_batch(batch: review_hold.ReservedMessageBatch,
 
 def remove_undeliverable_director_queue(session: str, owner: staff.StaffId | review_hold.NoDirectorBatchOwner,
                                        receipt: str, *, relay_limit_reached: bool = False) -> None:
-    with key_states(require_readable=True, changed_keys=(receipt,)) as states:
+    with key_states(require_readable=True) as states:
         queues = director_batch_queues(session, owner, receipt)
         for path, rows in queues.items():
             _rewrite_queue(path, [row for row in rows if not is_director_queue_entry(row, receipt)])
@@ -9321,7 +9318,7 @@ def undelivered_director_messages(batch: review_hold.ReservedMessageBatch, sessi
                 offsets = dict(claim.get("transcript_offsets", {}))
                 found = scan_fallback_transcripts(receipt, offsets)
                 scans[target] = (found, offsets)
-    with key_states(require_readable=True, changed_keys=keys) as states:
+    with key_states(require_readable=True) as states:
         for (key, address), (found, offsets) in scans.items():
             state = states.get(key, {"last": {}})
             attempt = pending_deliveries(state).get(address)
@@ -9903,7 +9900,7 @@ def staff_key_before_wait(message: Message, options: Options, director: staff.St
                   else SESSION_PREFIX + str(director.current_session))
         addresses = tuple(dict.fromkeys((attempt.value, staff_queue_key(director.id), native)))
         _ = recover_relay_body(message, stable, addresses, options.timeout)
-    with key_states(changed_keys=(key,)) as states:
+    with key_states() as states:
         state = states.get(key, {"last": {}})
         if kept is not None and isinstance(kept_key_status(kept, state, addresses), RepeatAccepted):
             return Result("skipped", ONCE_ACCEPTED)
@@ -10314,6 +10311,13 @@ def kept_for_batch(name: str, release: review_hold.ProducerReleaseTime | review_
     return BatchHandoff("kept", reason + "; release time unavailable")
 
 
+@dataclass
+class UrgentWait:
+    deadline: float
+    defer: bool = False
+    before_delivery: bool = False
+
+
 class UrgentStateBusy(Exception):
     """The urgent send needs shared state before it can save or deliver the message."""
 
@@ -10330,7 +10334,7 @@ def urgent_state_check() -> Generator[None]:
 
 def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableRecipient,
                        attempt: StableRecipient, started: datetime, window: timedelta | None, *,
-                       urgent: bool, wait: review_hold.BatchWait = review_hold.BatchWait.GROUP,
+                       urgent: bool, defer: bool = False, wait: review_hold.BatchWait = review_hold.BatchWait.GROUP,
                        saved: review_hold.ReviewMessage, conversation: ExitStack | None = None,
                        ) -> Result | repeat_guard.Decision | DirectorBatchFallback | None:
     is_director = wait is review_hold.BatchWait.DIRECTOR
@@ -10340,9 +10344,9 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
     try:
         if is_director:
             _ = release_director_batch(str(row.current_session), wait_for_message_state=False)
-        elif not urgent:
+        elif not urgent and not defer:
             _ = release_producer_batch(batch_key)
-        with urgent_state_check() if urgent else nullcontext():
+        with urgent_state_check() if urgent or defer else nullcontext():
             prior = recorded_delivery(replace(message, to=stable.value), window, started,
                                       aliases=(attempt.value, staff_queue_key(row.id)))
         if isinstance(prior, RepeatAccepted):
@@ -10456,34 +10460,39 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     text = body_text(options).rstrip("\n")
     if not text.strip() and not options.text_id:
         usage_error("the message is empty")
-    deadline = (time.monotonic() + options.timeout
-                if options.urgent or text.startswith(review_hold.URGENT_PREFIX) else math.inf)
+    urgent = options.urgent or text.startswith(review_hold.URGENT_PREFIX)
+    wait = UrgentWait(time.monotonic() + options.timeout if urgent else math.inf)
     while True:
         with ExitStack() as attempt:
+            wait.before_delivery = False
             try:
-                result = _send_review_text(options, text, membership, attempt, notices, owner, deadline)
-            except UrgentStateBusy as error:
-                if time.monotonic() >= deadline:
-                    return Result("failed", str(error))
+                result = _send_review_text(options, text, membership, attempt, notices, owner, wait)
+            except UrgentStateBusy:
+                pass
             except review_hold.DirectorReleaseLockBusy as error:
-                if not (options.urgent or text.startswith(review_hold.URGENT_PREFIX)):
+                if not urgent:
                     raise
-                # A relay can already have accepted the message. Never replay it here.
-                return Result("failed", str(error))
+                if not wait.before_delivery:
+                    # The relay can already have accepted this message.
+                    return Result("failed", str(error))
             else:
                 _ = delivery_access.enter_context(attempt.pop_all())
                 return result
-        # Release the conversation before waiting. Check the group and the key again on retry.
+        # Close the conversation before waiting. Recheck the recipient and key on retry.
+        if not wait.defer and time.monotonic() >= wait.deadline:
+            wait.defer = True
+            continue
         try:
-            with review_hold.lock_message_state(STATE, timeout=max(0.0, deadline - time.monotonic())):
+            timeout = None if wait.defer else max(0.0, wait.deadline - time.monotonic())
+            with review_hold.lock_message_state(STATE, timeout=timeout):
                 pass
-        except TimeoutError as error:
-            return Result("failed", str(error))
+        except TimeoutError:
+            wait.defer = True
 
 
 def _send_review_text(options: Options, text: str, membership: staff.StaffSnapshot,
                       delivery_access: ExitStack, notices: ExitStack,
-                      owner: staff.StaffOwner | UnqualifiedStaffLookup, deadline: float) -> Result:
+                      owner: staff.StaffOwner | UnqualifiedStaffLookup, urgent_wait: UrgentWait) -> Result:
     from scripts.message import roster
 
     first = next(iter(text.strip().splitlines()), options.summary or "")
@@ -10701,11 +10710,17 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
     report = partial(report_routed_send, options, message, plan, started, native_address=native_address, fixed=fixed)
     urgent_producer = (ordinary_delivery and options.kept_entry is None and wait is review_hold.BatchWait.GROUP
                        and (options.urgent or text.startswith(review_hold.URGENT_PREFIX)))
-    try:
-        with review_hold.limit_message_wait(deadline) if urgent_producer else nullcontext():
+    urgent_wait.before_delivery = urgent_producer
+    deadline = urgent_wait.deadline
+    if urgent_producer and not urgent_wait.defer:
+        try:
+            with review_hold.limit_message_wait(deadline):
+                prior = key_check()
+        except review_hold.DirectorReleaseLockBusy:
+            urgent_wait.defer = True
             prior = key_check()
-    except review_hold.DirectorReleaseLockBusy as error:
-        return Result("failed", str(error))
+    else:
+        prior = key_check()
     if prior is not None:
         return report(prior)
     if ordinary_delivery and options.kept_entry is None:
@@ -10717,7 +10732,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             and (key is not None or not announcement_to_open_session)):
         try:
             try:
-                timeout = max(0.0, deadline - time.monotonic()) if urgent_producer else options.timeout
+                timeout = max(0.0, deadline - time.monotonic()) if urgent_producer and not urgent_wait.defer else options.timeout
                 _ = conversation_lock.enter_context(review_hold.pause_lock(director.id, timeout=timeout))
             except TimeoutError as error:
                 if (prior := key_check(after_wait=True)) is not None:
@@ -10862,13 +10877,15 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             and isinstance(director, staff.StaffRow) and batch_key is not None
             and (wait is review_hold.BatchWait.GROUP or wait is review_hold.BatchWait.WHILE_TYPING and waits_for_input)):
         urgent = options.urgent or text.startswith(review_hold.URGENT_PREFIX)
+        defer = urgent and urgent_wait.defer
         with urgent_state_check() if urgent else nullcontext():
-            join_group = not urgent or review_hold.has_producer_batch(batch_key) and urgent_joins_group(batch_key)
+            join_group = defer or not urgent or review_hold.has_producer_batch(batch_key) and urgent_joins_group(batch_key)
         if join_group:
             producer_recipient = (stable if isinstance(options.recipient_identity, LogicalRecipientIdentity)
                                   else StableRecipient(staff_queue_key(director.id)))
+            urgent_wait.before_delivery = False
             result = keep_producer_send(message, director, producer_recipient, attempt_recipient, started, window,
-                                        urgent=urgent, wait=wait, conversation=conversation_lock,
+                                        urgent=urgent and not defer, defer=defer, wait=wait, conversation=conversation_lock,
                                         saved=batch_message(message, producer_recipient, started, membership, urgent=urgent))
             assert isinstance(result, Result)
             address = f"{CODEX_PREFIX if isinstance(route, (CodexPaneRecipient, CodexSessionRecipient))
@@ -11092,6 +11109,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                                         relay_membership=membership if announcement else None)
                 postmaster_recipient = _postmaster_recipient(plan, live, membership)
                 entry_id = postmaster.new_entry_id()
+                urgent_wait.before_delivery = urgent_producer
                 try:
                     if isinstance(postmaster_recipient, postmaster.RegisteredClaudeRecipient):
                         reservation = reserve_postmaster_claim(postmaster_identity, started, options.timeout, entry_id)
@@ -11101,6 +11119,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                 except BaseException:
                     cancel_unpublished_postmaster_claim(postmaster_identity, entry_id)
                     raise
+                urgent_wait.before_delivery = False
                 if not isinstance(reservation, ClaimGranted):
                     claim_result = reservation
                     if isinstance(reservation, RelayTriesExhausted):
@@ -11153,6 +11172,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                     log_route = ClaudeRoute("relay", "unresolved", time.monotonic() - claude_started)
         return result
 
+    urgent_wait.before_delivery = False
     result = new_message_result if new_message_result is not None else deliver()
     if keyed_pause and key is not None and isinstance(director, staff.StaffRow) and result.outcome == "sent":
         record_once(key)
