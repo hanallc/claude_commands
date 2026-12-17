@@ -25,6 +25,22 @@ TARGET_READING_UNAVAILABLE = "the target reading is unavailable"
 
 
 @dataclass(frozen=True)
+class StandardRun:
+    """The run follows the standard placement rules."""
+
+
+@dataclass(frozen=True)
+class MergeTestRun:
+    """The run tests an integration merge."""
+
+
+RunKind = StandardRun | MergeTestRun
+STANDARD_RUN = StandardRun()
+MERGE_TEST_RUN = MergeTestRun()
+MERGE_TEST_RUN_ENV = "BUILDLOG_MERGE_TEST_RUN"
+
+
+@dataclass(frozen=True)
 class GateTargets:
     """Keep the ordered target names and the reasons for excluded machines."""
 

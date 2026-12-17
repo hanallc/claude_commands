@@ -845,7 +845,7 @@ def waiter_place(row: records.Waiter, episode: str, *, run: wire.RunIdentity | w
         row.get("priority_since", OrderNotStarted()), row.get("token_left_at", TokenNotLeft()),
         queue_identity=gate.queue_life_identity(row), move_id=row.get("move_id", ""),
         ci_runner=row.get("ci_runner", ""), run=run, ci_job_start=records.waiter_job_start(row),
-        item=row.get("item"))
+        item=row.get("item"), run_kind=row.get("run_kind", placement.STANDARD_RUN))
 
 
 
@@ -1097,14 +1097,19 @@ def pinned_order(order: list[str], pins: QueuePins) -> list[str]:
                  and (isinstance(pin.anchor, QueueHeadAnchor) or pin.anchor.row_id in members)}
     pinned = set(followers.values())
     ordered: list[str] = []
+    seen: set[str] = set()
     roots = (QueueHeadAnchor(), *(QueueRowAnchor(row_id) for row_id in order if row_id not in pinned))
-    for anchor in roots:
-        if isinstance(anchor, QueueRowAnchor):
-            ordered.append(anchor.row_id)
-        while anchor in followers:
-            row_id = followers.pop(anchor)
-            ordered.append(row_id)
-            anchor = QueueRowAnchor(row_id)
+    # Visit rows left in a cycle in their original order.
+    for anchor in (*roots, *(QueueRowAnchor(row_id) for row_id in order)):
+        while True:
+            if isinstance(anchor, QueueRowAnchor):
+                if anchor.row_id in seen:
+                    break
+                seen.add(anchor.row_id)
+                ordered.append(anchor.row_id)
+            if anchor not in followers:
+                break
+            anchor = QueueRowAnchor(followers.pop(anchor))
     return ordered
 
 
@@ -1112,7 +1117,10 @@ def move_queue_pin(full_order: tuple[str, ...], queue_pins: QueuePins, row_id: s
                    destination: wire.QueueDrop | QueueAnchor, first_place: int = 0
                    ) -> tuple[tuple[str, ...], QueuePins]:
     order = list(full_order)
-    pins = {pin.row_id: pin.anchor for pin in queue_pins}
+    members = set(order)
+    other_pins = tuple(pin for pin in queue_pins if pin.row_id not in members)
+    pins = {pin.row_id: pin.anchor for pin in queue_pins if pin.row_id in members
+            and (isinstance(pin.anchor, QueueHeadAnchor) or pin.anchor.row_id in members)}
     old_index = order.index(row_id)
     old_anchor = queue_anchor_at(order, old_index)
     moved = QueueRowAnchor(row_id)
@@ -1126,13 +1134,13 @@ def move_queue_pin(full_order: tuple[str, ...], queue_pins: QueuePins, row_id: s
         index = order.index(destination.row_id) + 1
     else:
         index = order.index(destination.neighbor) + int(destination.side == "after")
-    index = max(index, first_place)
+    index = min(max(index, first_place), len(order))
     anchor = queue_anchor_at(order, index)
     if index < len(order) and pins.get(order[index]) == anchor:
         pins[order[index]] = moved
     pins[row_id] = anchor
     order.insert(index, row_id)
-    return tuple(order), tuple(QueuePin(member, pins[member]) for member in order if member in pins)
+    return tuple(order), (*other_pins, *(QueuePin(member, pins[member]) for member in order if member in pins))
 
 
 def preview_queue_move(revision: QueueMoveRevision, row_id: str,
@@ -1142,7 +1150,8 @@ def preview_queue_move(revision: QueueMoveRevision, row_id: str,
     if moving is None or not moving.movable:
         return None
     if isinstance(destination, wire.QueueDrop):
-        visible_order = list(members)
+        group = set(revision.full_order)
+        visible_order = [member for member in members if member in group]
         old_index = visible_order.index(row_id)
         del visible_order[old_index]
         if destination.neighbor not in visible_order:
@@ -4025,6 +4034,8 @@ class AdmissionServer:
                     {**place.queue_identity, "need": 0, "ci_runner": place.ci_runner})
                 if grant is None and place.item is not None:
                     row["item"] = place.item
+                if isinstance(place.run_kind, placement.MergeTestRun):
+                    row = {**row, "run_kind": place.run_kind}
                 if isinstance(place.ci_job_start, records.JobStart):
                     row = {**row, "ci_job_start": place.ci_job_start}
                 ranked = gate.rank_waiter({**row, "move_id": place.move_id,
@@ -4041,7 +4052,10 @@ class AdmissionServer:
             return self.run_places.get(records.run_owner(place.run.pid, place.run.start_time))
         return None
 
-    def _waiter_order(self, row: records.RankedWaiter) -> tuple[int, float, tuple[int, str], float, int, float, int]:
+    def _waiter_order(self, row: records.RankedWaiter
+                      ) -> tuple[bool, int, float, tuple[int, str], float, int, float, int]:
+        # Merge test runs go before standard runs and priority entries in each line (List 1670).
+        standard = not isinstance(row.get("run_kind"), placement.MergeTestRun)
         priority, order_since, since, pid = gate.waiter_order(row)
         row_id = row.get("move_id", "")
         group_order = (1, "")
@@ -4052,8 +4066,8 @@ class AdmissionServer:
         place = self._waiter_run_place(row)
         if place is not None and order_since == place.since:
             # Keep the run rank. Sort its steps by arrival time.
-            return priority, order_since, group_order, place.since, place.first_owner.pid, since, pid
-        return priority, order_since, group_order, since, pid, since, pid
+            return standard, priority, order_since, group_order, place.since, place.first_owner.pid, since, pid
+        return standard, priority, order_since, group_order, since, pid, since, pid
 
     def _full_queue_order(self, ranked: list[tuple[Path, records.RankedWaiter]]
                           ) -> list[tuple[Path, records.RankedWaiter]]:
@@ -4073,17 +4087,28 @@ class AdmissionServer:
 
     def _queue_ids(self, rows: Mapping[str, tuple[Path, records.RankedWaiter]]) -> list[str]:
         """Order the waiting ids and the kept place ids by rank, then apply the move pins (List 835)."""
-        kept, counts = records.kept_place_order(self.held_places, (row for _, row in rows.values()),
+        merge_tests = {row_id for row_id, (_, row) in rows.items()
+                       if isinstance(row.get("run_kind"), placement.MergeTestRun)}
+        standard = [row_id for row_id in rows if row_id not in merge_tests]
+        kept, counts = records.kept_place_order(self.held_places, (rows[row_id][1] for row_id in standard),
                                                 gate.waiter_order, self.priority)
         kept_ids = [records.kept_id(place) for place in kept]
+        merge_order = [row_id for row_id in rows if row_id in merge_tests]
         order: list[str] = []
         placed = 0
-        for row_id, count in zip(rows, counts, strict=True):
+        for row_id, count in zip(standard, counts, strict=True):
             order.extend(kept_ids[placed:max(placed, count)])
             placed = max(placed, count)
             order.append(row_id)
         order.extend(kept_ids[placed:])
-        return pinned_order(order, self.queue_pins)
+        return pinned_order(merge_order, self.queue_pins) + pinned_order(order, self.queue_pins)
+
+    def _move_group(self, order: Sequence[str], row_id: str) -> tuple[str, ...]:
+        """Read the current order of rows in the moved row's group."""
+        merge_tests = {place.move_id for place in self.places.values()
+                       if isinstance(place.run_kind, placement.MergeTestRun)}
+        merge = row_id in merge_tests
+        return tuple(member for member in order if (member in merge_tests) == merge)
 
     def _visible_queue_order(self, ordered: list[tuple[Path, records.RankedWaiter]]
                              ) -> list[tuple[Path, records.RankedWaiter]]:
@@ -4894,6 +4919,8 @@ class AdmissionServer:
             record_ordinary_job(row, request, self.proc.path)
         if identity.gate_targets is not None:
             row["gate_targets"] = identity.gate_targets
+        if isinstance(identity.run_kind, placement.MergeTestRun):
+            row["run_kind"] = identity.run_kind
         if isinstance(request, ServiceEstimatedAdmission):
             row["ci_runner"] = request.runner
             if isinstance(request.job_start, records.JobStart):
@@ -6310,11 +6337,11 @@ class AdmissionServer:
             first_launch = float(consumed_at)
         self.places[key] = replace(place, lost_launch_at=first_launch)
         self.lost_move_ids.add(place.move_id)
-        order = tuple(self._full_queue_ids())
+        order = self._move_group(self._full_queue_ids(), place.move_id)
         rank = (first_launch, place.since, place.owner.pid)
         earlier = {item.move_id for item in self.places.values() if item.move_id and isinstance(item.lost_launch_at, float)
                    and (item.lost_launch_at, item.since, item.owner.pid) < rank}
-        destination = queue_anchor_at(order, len(earlier))
+        destination = queue_anchor_at(order, sum(member in earlier for member in order))
         _, self.queue_pins = move_queue_pin(order, self.queue_pins, place.move_id, destination)
 
     def _hand_queue_id(self, kept_id: str, wait_id: str) -> None:
@@ -6338,7 +6365,7 @@ class AdmissionServer:
         if anchor is None:
             if departed not in pins.values():
                 return
-            order = self._full_queue_ids()
+            order = self._move_group(self._full_queue_ids(), row_id)
             index = order.index(row_id)
             anchor = queue_anchor_at(order, index)
         self.queue_pins = tuple(QueuePin(member, anchor if previous == departed else previous)
@@ -10519,6 +10546,8 @@ done
             if previous is not None and (previous.owner != request.owner or previous.since != request.since
                     or previous.run != request.run or previous.purpose != request.purpose):
                 return [wire.Refused("placement episode changed its owner, start, run or purpose")]
+            if previous is not None and previous.identity.run_kind != request.identity.run_kind:
+                return [wire.Refused("placement episode changed its run kind")]
             identity = self._source_identity(replace(request, identity=self._placement_identity(request)))
             if isinstance(identity, wire.Refused):
                 self.persist()
@@ -11568,12 +11597,13 @@ done
             reason = self.configuration.reason
             self._log_queue_move_refusal(request, reason, self.move_line.revision)
             return [wire.Refused(reason)]
-        full_order = self._full_queue_order(self._ranked_waiters())
+        ranked = self._ranked_waiters()
+        full_order = self._full_queue_order(ranked)
         hidden = self._hidden_speculative_waits()
         rows = self._published_queue_order(self._visible_queue_order(full_order), hidden)
         positions = self.published.wait_positions if isinstance(self.published, PublishedReplies) else {}
         line = self._current_move_line(rows, self._movable_wait_ids(check_owners=True) - hidden, positions)
-        result = self._move_destination(request, self.move_revision)
+        result = self._move_destination(request, self.move_revision, ranked)
         if isinstance(result, wire.QueueMoveConflict):
             self._log_queue_move_refusal(request, result.reason, line.revision)
             return self._mutation_reply(key, result)
@@ -11613,7 +11643,8 @@ done
         self._publish_replies(replace(published, view=view, wait_positions=positions, placement_waits={},
                                       view_bytes=wire.encode_reply(view).encode(), mine_bytes=b""))
 
-    def _move_destination(self, request: wire.QueueMoveRequest | wire.QueueUndoRequest, revision: QueueMoveRevision
+    def _move_destination(self, request: wire.QueueMoveRequest | wire.QueueUndoRequest, revision: QueueMoveRevision,
+                          ranked: list[tuple[Path, records.RankedWaiter]]
                           ) -> tuple[wire.QueueMoved, QueueAnchor] | wire.QueueMoveConflict:
         line, full_order = revision.line, revision.full_order
         # A move applies in any queue state; only a row that left the queue refuses it (List 944).
@@ -11639,15 +11670,33 @@ done
         else:
             destination = self._drop_beside_remaining_row(request.destination, request.revision, revision, row_id)
 
-        preview = preview_queue_move(revision, row_id, destination)
+        group = self._move_group(full_order, row_id)
+        notice = ""
+        if group != full_order:
+            group_head = group[0] == full_order[0]
+            neighbor = (destination.neighbor if isinstance(destination, wire.QueueDrop) else
+                        destination.row_id if isinstance(destination, QueueRowAnchor) else "")
+            if neighbor and neighbor not in group:
+                remaining = tuple(member for member in group if member != row_id)
+                destination = queue_anchor_at(remaining, len(remaining) if group_head else 0)
+                notice = ("The move stops at the end of the merge test group." if group_head else
+                          "The move stops at the start of the standard group.")
+            elif isinstance(destination, QueueHeadAnchor) and not group_head and not undo:
+                notice = "The move stops at the start of the standard group."
+        protected = sum(member in self.lost_move_ids for member in group)
+        group_revision = replace(revision, full_order=group, first_place=protected)
+        preview = preview_queue_move(group_revision, row_id, destination)
         if preview is None:
             return unavailable if undo else left
-        previous_anchor = queue_anchor_at(full_order, full_order.index(row_id))
+        previous_anchor = queue_anchor_at(group, group.index(row_id))
         self.queue_pins = preview.pins
-        updated = self._revise_move_line(preview.line.members, preview.line.kept_runs, preview.line.kept,
-                                         preview.full_order)
+        order, moved_line = preview.full_order, preview.line
+        if group != full_order:
+            order = tuple(self._queue_ids(self._saved_rows(ranked)))
+            moved_line = reordered_move_line(line, order)
+        updated = self._revise_move_line(moved_line.members, moved_line.kept_runs, moved_line.kept, order)
         new_index = next(index for index, member in enumerate(updated.order()) if member.row_id == row_id)
-        return wire.QueueMoved(row_id, updated, old_index + 1, new_index + 1), previous_anchor
+        return wire.QueueMoved(row_id, updated, old_index + 1, new_index + 1, notice), previous_anchor
 
     def _drop_beside_remaining_row(self, drop: wire.QueueDrop, seen_revision: str, current: QueueMoveRevision,
                                    row_id: str) -> wire.QueueDrop | QueueAnchor:
@@ -11839,12 +11888,14 @@ done
                 if not refusal:
                     full_index = full_order.index(action.step_key)
                     # The same pin move as a page move (List 944).
-                    _, self.queue_pins = move_queue_pin(tuple(full_order), self.queue_pins, action.step_key,
-                                                        QueueHeadAnchor(), len(self.lost_move_ids))
+                    group = self._move_group(full_order, action.step_key)
+                    protected = sum(member in self.lost_move_ids for member in group)
+                    _, self.queue_pins = move_queue_pin(group, self.queue_pins, action.step_key, QueueHeadAnchor(), protected)
                     self.pass_stale = True
                     if isinstance(place, WaiterPlace):
+                        position = self._full_queue_ids().index(action.step_key) + 1
                         moves = {**moves, place.episode: person_actions.AppliedBump(place.move_id, place.owner,
-                            place.since, bump.actor, action.from_place or full_index + 1, 1, bump.written_at)}
+                            place.since, bump.actor, action.from_place or full_index + 1, position, bump.written_at)}
             elif not refusal:
                 previous = self.priority
                 from_place = action.from_place if isinstance(action, person_actions.SetBump) else 0

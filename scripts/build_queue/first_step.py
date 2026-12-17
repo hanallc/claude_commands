@@ -210,7 +210,8 @@ def _placement_grant(request: wire.PlacementRequest) -> wire.LocalPlacementGrant
 def _program_request(command: Sequence[str], source: Path, owner: wire.Owner,
                      position: CopyQueuePosition, run: wire.RunIdentity,
                      targets: placement.GateTargets | None = None,
-                     replaces: tuple[wire.RunIdentity, ...] = ()) -> queue_place.RefreshedRequest:
+                     replaces: tuple[wire.RunIdentity, ...] = (), *,
+                     run_kind: placement.RunKind = placement.STANDARD_RUN) -> queue_place.RefreshedRequest:
     program = parse_command_program(command)
     script_arguments = () if isinstance(program, OtherCommand) else program[1]
     name = 'test-affected' if '--affected' in script_arguments else 'gate'
@@ -241,15 +242,16 @@ def _program_request(command: Sequence[str], source: Path, owner: wire.Owner,
     def refresh() -> wire.AdmitRequest:
         request = client.step_request(arguments, str(source), owner, position.since, '', position.episode, profile, run=run)
         return replace(request, identity=replace(request.identity, job=job, what=what, gate_targets=targets,
-                                                 replaces=replaces))
+                                                 replaces=replaces, run_kind=run_kind))
     return queue_place.RefreshedRequest(refresh)
 
 
 def _program_grant(command: Sequence[str], source: Path, owner: wire.Owner,
                    position: CopyQueuePosition, run: wire.RunIdentity,
                    targets: placement.GateTargets | None = None,
-                   replaces: tuple[wire.RunIdentity, ...] = ()) -> wire.Admitted:
-    program = _program_request(command, source, owner, position, run, targets, replaces)
+                   replaces: tuple[wire.RunIdentity, ...] = (), *,
+                   run_kind: placement.RunKind = placement.STANDARD_RUN) -> wire.Admitted:
+    program = _program_request(command, source, owner, position, run, targets, replaces, run_kind=run_kind)
     unit = ''
     def refresh() -> wire.AdmitRequest:
         nonlocal unit
@@ -496,14 +498,15 @@ def report_parent_gate_targets(parent: client.OuterReservation) -> Generator[Non
 
 def _gate_request(command: Sequence[str], source: Path, targets: placement.GateTargets,
                   owner: wire.Owner, position: CopyQueuePosition, run: wire.RunIdentity,
-                  sidecar: Path, replaces: tuple[wire.RunIdentity, ...] = (), *, no_handoff: bool = False
-                  ) -> wire.PlacementRequest:
+                  sidecar: Path, replaces: tuple[wire.RunIdentity, ...] = (), *, no_handoff: bool = False,
+                  run_kind: placement.RunKind = placement.STANDARD_RUN) -> wire.PlacementRequest:
     from scripts.build_targets.gate_targets import gate_placement, local_only_flag, parent_reservation
 
     arguments = tuple(command)
     if (flag := local_only_flag(arguments)) is not None:
         targets = restrict_local_gate_targets(targets, flag)
-    local = replace(_program_request(command, source, owner, position, run, replaces=replaces).refresh(), sidecar=str(sidecar),
+    local = replace(_program_request(command, source, owner, position, run, replaces=replaces,
+                                     run_kind=run_kind).refresh(), sidecar=str(sidecar),
                     trace_sampling=wire.ProcessTreeTraceSampling())
     # A placement with no source key always ends in the gate's source check refusal, so refuse before placement.
     tree_key = treekey.read_tree_key(str(source))
@@ -584,7 +587,8 @@ def admitted_run(command: Sequence[str], source: Path, *,
                  place_unnamed_gate: bool = True,
                  inherit_placement: bool = True,
                  replaces: tuple[wire.RunIdentity, ...] = (),
-                 no_handoff: bool = False) -> Generator[FirstStepAdmission]:
+                 no_handoff: bool = False,
+                 run_kind: placement.RunKind = placement.STANDARD_RUN) -> Generator[FirstStepAdmission]:
     """Admit the first step before any caller takes or prepares a copy.
 
     replaces names waiting runs of the caller's unit; this run takes the earliest of their places (List 590).
@@ -646,10 +650,12 @@ def admitted_run(command: Sequence[str], source: Path, *,
                 grant = _placement_grant(request)
             elif selection is not None and selection.names:
                 gate_request = _gate_request(command, source, selection, owner, position, run,
-                                             folder / 'placement.cgroup', replaces, no_handoff=no_handoff)
+                                             folder / 'placement.cgroup', replaces, no_handoff=no_handoff,
+                                             run_kind=run_kind)
                 grant = OwnedGatePlacement(_placement_grant(gate_request), gate_request)
             else:
-                grant = _program_grant(command, source, owner, position, run, selection if gate else None, replaces)
+                grant = _program_grant(command, source, owner, position, run, selection if gate else None, replaces,
+                                       run_kind=run_kind if gate else placement.STANDARD_RUN)
             admitted = FirstStepAdmission(position, grant, assignment_file)
             try:
                 if isinstance(grant, OwnedGatePlacement):
