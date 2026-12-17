@@ -4524,7 +4524,7 @@ def _publish_backfill_list(updates: Mapping[Path, bytes | None]) -> None:
 def _write_backfill(backup: _BackfillBackup, journal_path: Path, tables: _BackfillTables) -> list[_BackfillRow]:
     keeper = _list_items_api().change_backfill_keeper()
     if keeper != backup["keeper"]:
-        raise ChangeReviewError("The List keeper changed after backup. Create a new backup.")
+        raise ChangeReviewError("The List producer changed after backup. Create a new backup.")
     tables.require_unique()
     records = _BackfillListRecords.read()
     if journal_path.exists():

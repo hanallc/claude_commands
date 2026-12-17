@@ -5194,7 +5194,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         root = self.root / "reviews"
         item = self.add("Ask about the repair", owner=OTHER.id)
         asked = list_page.submit(root, urlencode(self.fields(item, "question", words="Which check passed?")))
-        refused = question_outcome("refused", "List keeper is offline.")
+        refused = question_outcome("refused", "List producer is offline.")
         with (patch.object(change_page, "send_question", return_value=refused) as send,
               patch.object(change_page, "send_to_staff") as alert,
               patch.object(change_page, "review_alert_showrunners") as fallback,

@@ -144,7 +144,7 @@ def _list_keeper_unavailable(settings: conf.ConfigRead, members: staff.StaffSnap
     try:
         keeper = staff.list_keeper_id(settings)
     except staff.ListKeeperUnset as error:
-        return f"The List keeper is unavailable: {error}"
+        return f"The List producer is unavailable: {error}"
     row = members.by_id(keeper)
     if row is None or row.id not in members.rows_by_id:
         cause = "no staff row has this ID"
@@ -160,7 +160,7 @@ def _list_keeper_unavailable(settings: conf.ConfigRead, members: staff.StaffSnap
         cause = "the row has a removed worktree"
     else:
         cause = "the row is active"
-    return (f"The List keeper is unavailable: {staff.LIST_KEEPER_KEY} is {keeper}, and {cause}. "
+    return (f"The List producer is unavailable: {staff.LIST_KEEPER_KEY} is {keeper}, and {cause}. "
             + f"Check the row with: {staff.row_check(keeper)}")
 
 
