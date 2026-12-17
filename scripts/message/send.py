@@ -190,7 +190,7 @@ from scripts.message import postmaster  # noqa: E402
 from scripts.message import codex_daemon  # noqa: E402
 if TYPE_CHECKING:
     from scripts.message import roster
-    from scripts.herdr import herdr, worker_panes
+    from scripts.herdr import worker_panes
     from scripts.accounts import accounts
     from scripts.whoami.account import named_account_environment
 from scripts.notify import push_texts  # noqa: E402
@@ -1058,45 +1058,6 @@ class PaneTextDelivered(Result):
 
 class WorkerMessageUnconfirmed(Result):
     """The ordinary message may have reached the worker pane."""
-
-
-class WorkerResultNotSubmitted(Result):
-    """The prompt failed before it could send input."""
-
-
-class WorkerResultNotReady(Result):
-    """The pane can still receive the result when it is ready."""
-
-
-class WorkerInputBoxNotReady(WorkerResultNotReady):
-    """Codex does not show an empty input box."""
-
-
-class WorkerInputDraft(WorkerInputBoxNotReady):
-    """The worker has a draft in its input box."""
-
-
-class WorkerResultUnconfirmed(Result):
-    """The prompt may have sent input, and the transcript receipt is missing."""
-
-
-class WorkerResultMissing(WorkerResultUnconfirmed):
-    """A complete scan of the same transcript found no result after the submission."""
-
-
-@dataclass(frozen=True)
-class WorkerResultHolderRelay:
-    """The holder can receive the result after the worker lock releases."""
-
-    detail: str
-    send_to_holder: Callable[[str, str], Result]
-
-
-@dataclass(frozen=True)
-class BlockedWorkerResult(WorkerResultHolderRelay):
-    """The worker needs input, and the result must wait for the pane."""
-
-    outcome: Literal["retry"] = field(init=False, default="retry")
 
 
 class RecordedDeliveryAcceptance(Result):
@@ -8308,10 +8269,6 @@ def _prompt_pane(place: HerdrPlace, text: str, *, target: str, timeout: float,
 @dataclass(frozen=True)
 class WorkerResultProbe:
     marker: str
-    wait_for_idle: bool = False
-    before_input: Callable[[], object] = lambda: None
-    worker_only: bool = False
-    before_holder: Callable[[], object] = lambda: None
 
     def received(self, worker: staff.StaffRow, membership: staff.StaffSnapshot) -> bool:
         from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START
@@ -8336,18 +8293,6 @@ class WorkerResultProbe:
         if incomplete:
             raise ValueError("worker transcript has incomplete records")
         return False
-
-
-# The older message callers use this name for a transcript probe.
-WorkerResultReceipt = WorkerResultProbe
-
-
-@dataclass(frozen=True)
-class WorkerResultTranscript:
-    """The exact transcript file read at the submission boundary."""
-
-    path: Path
-    identity: str
 
 
 @dataclass(frozen=True)
@@ -8380,21 +8325,6 @@ def legacy_worker_prompt_received(key: str, target: LegacyWorkerPaneTarget) -> b
     except (OSError, ValueError, staff.StaffRefused):
         pass
     return False
-
-
-class UnverifiedWorkerResultTranscript(Enum):
-    UNAVAILABLE = "the submission has no verified transcript file"
-
-
-@dataclass(frozen=True)
-class WorkerResultSubmission:
-    """Confirm new pane input and record when the input call returns."""
-
-    wait_for_idle: bool = False
-    before_input: Callable[[], object] = lambda: None
-    worker_only: bool = False
-    at_boundary: Callable[[float, WorkerResultTranscript | UnverifiedWorkerResultTranscript], object] = (
-        lambda _submitted_at, _transcript: None)
 
 
 class NoResultTranscript(Enum):
@@ -8513,122 +8443,6 @@ class _ResultScan:
             self.window = _result_window(handle, self.offset)
 
 
-def _result_transcript_identity(source: Path) -> WorkerResultTranscript | UnverifiedWorkerResultTranscript:
-    try:
-        resolved = source.resolve(strict=True)
-        return WorkerResultTranscript(resolved, file_lock.device_key(resolved))
-    except (OSError, ValueError, RuntimeError):
-        return UnverifiedWorkerResultTranscript.UNAVAILABLE
-
-
-@dataclass(frozen=True)
-class WorkerResultSubmissionBoundary:
-    cursor: ResultByteCursor
-    transcript: WorkerResultTranscript | UnverifiedWorkerResultTranscript
-
-
-def _result_submission_boundary(worker: staff.StaffRow, membership: staff.StaffSnapshot
-                                ) -> WorkerResultSubmissionBoundary:
-    from scripts.herdr import worker_panes
-
-    source = _result_transcript_source(worker, membership)
-    if isinstance(source, NoResultTranscript):
-        raise ValueError(source.value)
-    transcript = _result_transcript_identity(source)
-    stream = worker_panes.transcript_stream(worker, source)
-    scan = _ResultScan(source, stream)
-    for _ in scan.records(ResultByteCursor.load(stream)):
-        pass
-    boundary = scan.boundary()
-    if _result_transcript_identity(source) != transcript:
-        transcript = UnverifiedWorkerResultTranscript.UNAVAILABLE
-    else:
-        boundary.save()
-    return WorkerResultSubmissionBoundary(boundary, transcript)
-
-
-@dataclass(frozen=True)
-class WorkerResultSubmitted:
-    """The selected session records the result input after the submission boundary."""
-
-    worker: staff.StaffId
-    session: staff.StaffId
-    pane: str
-    terminal: str
-    name: str
-    cursor: worker_panes.TranscriptCursor
-    input_digest: str
-    outcome: Literal["sent"] = field(init=False, default="sent")
-
-    @property
-    def detail(self) -> str:
-        return f"worker {self.name} at {self.pane}"
-
-
-def _confirm_worker_result(worker: staff.StaffRow, pane: str, terminal: str, text: str,
-                           boundary: ResultByteCursor | NoResultTranscript,
-                           ) -> WorkerResultSubmitted | WorkerResultUnconfirmed:
-    from scripts.herdr import worker_panes
-    from scripts.lib.script_envelope import script_prompt
-    from scripts.production import worker_admission
-
-    membership = staff.local_snapshot()
-    current = membership.by_id(worker.id)
-    if current is None or current.current_session != worker.current_session:
-        return WorkerResultUnconfirmed("retry", "the worker session changed after submission")
-    missing = WorkerResultUnconfirmed("retry", "the worker transcript has no result receipt")
-    source = _result_transcript_source(current, membership)
-    if isinstance(source, NoResultTranscript):
-        return missing
-    stream = worker_panes.transcript_stream(current, source)
-    if not isinstance(boundary, NoResultTranscript) and boundary.stream != stream:
-        return missing
-    scan = _ResultScan(source, stream)
-    saved = boundary if isinstance(boundary, ResultByteCursor) else None
-    submitted = script_prompt(text)
-    expected = "user:\n" + submitted.rstrip()
-    found: list[tuple[worker_panes.TranscriptCursor, ResultByteCursor]] = []
-    for entry in scan.records(saved, capture=0):
-        if saved and not scan.resumed and scan.position <= saved.position:
-            if scan.position == saved.position and scan.chain != saved.chain:
-                return missing
-            continue
-        if entry.get("isMeta") is not True and worker_admission.transcript_entry(entry, set()).rstrip() == expected:
-            assert scan.before is not None
-            found.append((scan.receipt(), replace(scan.before, record=scan.chain)))
-    scan.boundary().save()
-    if not found and saved is not None and scan.position >= saved.position:
-        return WorkerResultMissing(*missing)
-    if len(found) != 1:
-        return missing
-    receipt, before = found[0]
-    before.save(receipt.prefix)
-    return WorkerResultSubmitted(worker.id, worker.current_session, pane, terminal, worker.name, receipt,
-                                 worker_panes.worker_input_digest(submitted))
-
-
-def _submitted_result(worker: staff.StaffRow, pane: str, terminal: str, text: str,
-                      boundary: ResultByteCursor | NoResultTranscript,
-                      transcript: WorkerResultTranscript | UnverifiedWorkerResultTranscript,
-                      timeout: float) -> WorkerResultSubmitted | WorkerResultUnconfirmed:
-    """Codex can publish the input after the prompt returns. Watch the file before the second scan."""
-    confirm = partial(_confirm_worker_result, worker, pane, terminal, text, boundary)
-    result = confirm()
-    if (not isinstance(result, WorkerResultMissing) or not isinstance(transcript, WorkerResultTranscript)
-            or not isinstance(staff.backend(worker), staff.CodexBackend) or timeout <= 0):
-        return result
-    deadline = time.monotonic() + operation_deadline.remaining(min(timeout, 2.0))
-    watch = worker_lifecycle.KqueueFileChanges if sys.platform == "darwin" else worker_lifecycle.LinuxFileChanges
-    reader, writer = socket.socketpair()
-    with reader, writer, closing(watch({transcript.path})) as changes:
-        while True:
-            result = confirm()
-            if not isinstance(result, WorkerResultMissing):
-                return result
-            if changes.wait(reader, deadline) is worker_lifecycle.WaitDeadlineExpired.EXPIRED:
-                return confirm()
-
-
 def worker_result_input_matches(worker: staff.StaffRow, membership: staff.StaffSnapshot, run_id: str,
                                 expected: worker_panes.TranscriptCursor, input_digest: str) -> bool:
     from scripts.herdr import worker_panes
@@ -8687,80 +8501,21 @@ def worker_result_turn_ended(worker: staff.StaffRow, membership: staff.StaffSnap
                for entry in scan.records(saved))
 
 
-class OrdinaryWorkerMessage(Enum):
-    SEND = "send a message without a detached run receipt"
-
-
-class _WorkerResultReadinessFailure(herdr_types.HerdrFailure):
-    """The checks could not prove that the worker can receive the result."""
-
-
-class _CodexInputBoxFailure(_WorkerResultReadinessFailure):
-    """The Codex input box is not shown."""
-
-
-_CODEX_INPUT_OCCUPIED = "the Codex input box holds other text"
-
-
-def _require_empty_codex_input(client: herdr.Herdr, pane: str) -> None:
-    """Refuse a result while Codex shows no input box or shows other text in it."""
-    from scripts.herdr import herdr
-    try:
-        composer = client.composer(pane, codex=True)
-    except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
-        raise _WorkerResultReadinessFailure(f"the Codex input box is unreadable: {error}") from error
-    # The screen can show a draft with private text, so the reason gives no screen text.
-    if isinstance(composer, herdr.NoComposer):
-        raise _CodexInputBoxFailure("the Codex input box is not shown")
-    if composer.text.strip():
-        raise herdr.CodexInputOccupied(_CODEX_INPUT_OCCUPIED)
-
-
-def _stalled_result_input(client: herdr.Herdr, pane: str, worker: staff.StaffRow, text: str, reason: str) -> str:
-    """Submit a result left in the input box once, or add the visible screen to the stall reason."""
-    from scripts.herdr import herdr
-    from scripts.lib.script_envelope import script_prompt
-
-    prompt = script_prompt(text)
-    try:
-        composer = client.composer(pane, codex=isinstance(staff.backend(worker), staff.CodexBackend))
-        if isinstance(composer, herdr.ComposerInput) and composer.matches(prompt):
-            client.send_keys(pane, "Enter", target=str(worker.current_session), expected_text=prompt)
-            return f"{reason}; the result stayed in the input box and was submitted once"
-    except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
-        return f"{reason}; the screen is unreadable: {str(error) or type(error).__name__}"
-    return _with_visible_screen(client, pane, reason)
-
-
-def _with_visible_screen(client: herdr.Herdr, pane: str, reason: str) -> str:
-    """Add the visible screen lines to a reason that a worker took no input."""
-    from scripts.herdr import herdr
-    try:
-        screen = client.read(pane, herdr.VISIBLE_SCREEN_LINES, joined=False, ansi=False)
-    except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
-        return f"{reason}; the screen is unreadable: {str(error) or type(error).__name__}"
-    lines = [line.strip() for line in screen.splitlines() if line.strip()]
-    # A dialog shows at the bottom of the screen, so the cut keeps the last lines.
-    return f"{reason}; screen: {last_line_text(' | '.join(lines)) or 'empty'}"
-
-
 def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot, text: str, *,
                         sender: str, timeout: float, reason: str = "",
-                        receipt: WorkerResultProbe | WorkerResultSubmission | OrdinaryWorkerMessage = OrdinaryWorkerMessage.SEND,
                         selection: RecipientSelection | NoFixedStaffLookup = NO_FIXED_STAFF_LOOKUP,
                         review_text: str = "", skip_closed: bool = False,
                         batch_prompt: LegacyWorkerBatchPrompt | OrdinaryWorkerPrompt = OrdinaryWorkerPrompt.SEND,
                         acceptance: SendAcceptance = ORDINARY_SEND_ACCEPTANCE,
                         announcement: bool = False,
-                        ) -> Result | WorkerResultHolderRelay | WorkerResultSubmitted:
+                        ) -> Result:
     """Deliver to a proved pane or retain the message through its holder."""
     from scripts.herdr import worker_panes
     from scripts.herdr import pane_reader, herdr
 
     holder = membership.parent_of(worker)
-    worker_only = isinstance(receipt, (WorkerResultProbe, WorkerResultSubmission)) and receipt.worker_only
     if holder is None:
-        return Result("retry" if worker_only else "failed", f"{worker.name}: worker holder is unavailable")
+        return Result("failed", f"{worker.name}: worker holder is unavailable")
 
     def send_to_holder(fallback_reason: str, body: str) -> Result:
         address = f"session:{holder.current_session}"
@@ -8769,48 +8524,11 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
         return _send(options._replace(selection=WorkerHolderRecipient(address, holder.id)), membership=membership)
 
     if not reason:
-        try:
-            state = next((item for item in worker_panes.observe(holder.id, membership) if item.row.id == worker.id), None)
-        except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
-            if isinstance(receipt, WorkerResultSubmission):
-                return WorkerResultNotReady("retry", str(error))
-            raise
+        state = next((item for item in worker_panes.observe(holder.id, membership) if item.row.id == worker.id), None)
         if isinstance(state, worker_panes.OpenWorker):
-            checking_target = False
-            attempting_input = False
-            boundary: ResultByteCursor | NoResultTranscript = NoResultTranscript.UNRECORDED
-            transcript: WorkerResultTranscript | UnverifiedWorkerResultTranscript = (
-                UnverifiedWorkerResultTranscript.UNAVAILABLE)
             ordinary_states = (herdr.AgentStatus.WORKING, herdr.AgentStatus.IDLE, herdr.AgentStatus.DONE)
             # The prompt still checks the worker's native identity when the status is unknown.
             open_with_unknown_status = announcement and state.status is herdr.AgentStatus.UNKNOWN
-
-            def check_readiness() -> None:
-                try:
-                    readiness = prompt_client.readiness(state.pane)
-                except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
-                    if isinstance(receipt, WorkerResultSubmission):
-                        raise _WorkerResultReadinessFailure(str(error)) from error
-                    raise
-                if not (readiness["agent_status"].idle and readiness["interactive_ready"]):
-                    raise _WorkerResultReadinessFailure("worker is not ready for input")
-                if isinstance(staff.backend(worker), staff.CodexBackend):
-                    _require_empty_codex_input(prompt_client, state.pane)
-            def require_idle() -> None:
-                nonlocal checking_target, attempting_input, boundary, transcript
-                checking_target = False
-                check_readiness()
-                assert isinstance(receipt, (WorkerResultProbe, WorkerResultSubmission))
-                _ = receipt.before_input()
-                if isinstance(receipt, WorkerResultSubmission):
-                    try:
-                        captured = _result_submission_boundary(worker, membership)
-                    except (OSError, ValueError, subprocess.SubprocessError) as error:
-                        raise _WorkerResultReadinessFailure(f"worker transcript is unavailable: {error}") from error
-                    boundary = captured.cursor
-                    transcript = captured.transcript
-                    check_readiness()
-                attempting_input = True
 
             def check_message_status() -> None:
                 if not open_with_unknown_status:
@@ -8821,32 +8539,16 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                     acceptance.start()
 
             submission = herdr.TrackedPromptSubmission(check_message_status)
-            result_submission = herdr.TrackedPromptSubmission(require_idle)
-
-            if isinstance(receipt, (WorkerResultProbe, WorkerResultSubmission)):
-                wait_for_idle = receipt.wait_for_idle and state.status == herdr.AgentStatus.WORKING
-                can_prompt = state.status.idle or wait_for_idle
-                on_submission = result_submission
-            else:
-                wait_for_idle = False
-                can_prompt = state.status in ordinary_states or open_with_unknown_status
-                on_submission = submission
-
-            if can_prompt:
-                fixed_message = isinstance(receipt, OrdinaryWorkerMessage) and isinstance(selection, FixedStaffLookup)
+            if state.status in ordinary_states or open_with_unknown_status:
+                fixed_message = isinstance(selection, FixedStaffLookup)
                 fixed_client = herdr.Herdr(herdr.shared_session()) if fixed_message else None
                 batch_target_saved = False
                 try:
                     prompt_client = fixed_client if fixed_client is not None else herdr.Herdr(herdr.shared_session())
-                    if wait_for_idle:
-                        _ = prompt_client.wait_turn_end(state.pane, int(timeout * 1000))
                     if isinstance(selection, FixedStaffLookup):
                         current = _current_staff_session(selection, ExpectedStaffSession(worker.current_session))
                         if isinstance(current, RecipientLookupFailed):
                             return Result("failed", current.reason)
-                    if isinstance(receipt, WorkerResultSubmission) and isinstance(staff.backend(worker), staff.CodexBackend):
-                        _require_empty_codex_input(prompt_client, state.pane)
-                    checking_target = True
                     prompt_text = review_text or text
                     proof = herdr.SubmitStarts(int(timeout * 1000))
                     if isinstance(batch_prompt, LegacyWorkerBatchPrompt):
@@ -8854,80 +8556,28 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                         batch_prompt.record_target(worker)
                         batch_target_saved = True
                         mark_batch_submitting(batch_prompt.key)
-                    try:
-                        prompt_client.prompt(state.pane, prompt_text, target=str(worker.current_session),
-                                             proof=proof, on_submission=on_submission)
-                    except herdr_types.HerdrFailure as error:
-                        if not isinstance(receipt, WorkerResultSubmission) or error.code != "agent_prompt_stalled":
-                            raise
-                        stalled = _stalled_result_input(prompt_client, state.pane, worker, prompt_text, str(error))
-                        raise herdr_types.HerdrFailure(stalled, error.code) from error
-                    if isinstance(receipt, OrdinaryWorkerMessage):
-                        _save_transport_proof(acceptance, "accepted")
-                        if isinstance(batch_prompt, LegacyWorkerBatchPrompt):
-                            record_once(batch_prompt.key)
-                        return PaneTextDelivered("sent", f"worker {worker.name} at {state.pane}")
+                    prompt_client.prompt(state.pane, prompt_text, target=str(worker.current_session),
+                                         proof=proof, on_submission=submission)
+                    _save_transport_proof(acceptance, "accepted")
+                    if isinstance(batch_prompt, LegacyWorkerBatchPrompt):
+                        record_once(batch_prompt.key)
+                    return PaneTextDelivered("sent", f"worker {worker.name} at {state.pane}")
                 except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
                     reason = str(error) or type(error).__name__
-                    draft_blocks_target = (checking_target and isinstance(staff.backend(worker), staff.CodexBackend)
-                        and isinstance(error, herdr_types.HerdrFailure) and error.code == "wrong_target"
-                        and reason.startswith("would overwrite unsaved input in session "))
-                    if isinstance(receipt, WorkerResultSubmission) and (
-                            isinstance(error, herdr.CodexInputOccupied) or draft_blocks_target):
-                        return WorkerInputDraft("retry", _CODEX_INPUT_OCCUPIED)
-                    if isinstance(receipt, WorkerResultSubmission) and isinstance(error, _CodexInputBoxFailure):
-                        return WorkerInputBoxNotReady("retry", reason)
-                    if isinstance(receipt, WorkerResultSubmission) and (
-                            checking_target or isinstance(error, _WorkerResultReadinessFailure)):
-                        return WorkerResultNotReady("retry", reason)
-                    if isinstance(receipt, OrdinaryWorkerMessage):
-                        if isinstance(error, pane_reader.HerdrCommandNotStarted):
-                            _save_transport_proof(acceptance, "rejected")
-                        if isinstance(batch_prompt, LegacyWorkerBatchPrompt):
-                            if submission.may_have_submitted:
-                                return UncertainBatchDelivery("pending", reason)
-                            if batch_target_saved:
-                                retry_batch_submission(batch_prompt.key)
-                            return Result("failed", reason)
+                    if isinstance(error, pane_reader.HerdrCommandNotStarted):
+                        _save_transport_proof(acceptance, "rejected")
+                    if isinstance(batch_prompt, LegacyWorkerBatchPrompt):
                         if submission.may_have_submitted:
-                            return WorkerMessageUnconfirmed("failed",
-                                f"worker message delivery unconfirmed: {reason}. "
-                                + "The message may already have arrived. Do not resend it.")
-                    elif (isinstance(receipt, WorkerResultSubmission)
-                            or isinstance(error, (herdr_types.HerdrFailure, OSError))):
-                        missing_target = (isinstance(error, herdr_types.HerdrFailure)
-                                          and error.code in ("pane_not_found", "agent_not_found"))
-                        if (not attempting_input or missing_target
-                                or isinstance(error, (pane_reader.HerdrCommandNotStarted, pane_reader.AgentBlocked))):
-                            result_submission.may_have_submitted = False
-                            return WorkerResultNotSubmitted("retry", reason)
-                    else:
-                        raise
-                finally:
-                    if isinstance(receipt, WorkerResultSubmission) and result_submission.may_have_submitted:
-                        _ = receipt.at_boundary(time.time(), transcript)
-                if isinstance(receipt, (WorkerResultProbe, WorkerResultSubmission)):
-                    try:
-                        if isinstance(receipt, WorkerResultSubmission):
-                            confirmed = _submitted_result(worker, state.pane, state.terminal, review_text or text,
-                                                          boundary, transcript, 0 if reason else timeout)
-                            if isinstance(confirmed, WorkerResultSubmitted) or not reason:
-                                return confirmed
-                        elif receipt.received(worker, membership):
-                            return PaneTextDelivered("sent", f"worker {worker.name} at {state.pane}")
-                    except (OSError, ValueError, subprocess.SubprocessError) as error:
-                        if not isinstance(receipt, WorkerResultSubmission) or not reason:
-                            reason = f"worker transcript is unavailable: {error}"
-                    return WorkerResultUnconfirmed("retry", reason or "the worker transcript has no result receipt")
+                            return UncertainBatchDelivery("pending", reason)
+                        if batch_target_saved:
+                            retry_batch_submission(batch_prompt.key)
+                        return Result("failed", reason)
+                    if submission.may_have_submitted:
+                        return WorkerMessageUnconfirmed("failed",
+                            f"worker message delivery unconfirmed: {reason}. "
+                            + "The message may already have arrived. Do not resend it.")
             else:
                 reason = f"worker is {state.status.value}"
-                if isinstance(receipt, WorkerResultSubmission) and state.status is herdr.AgentStatus.UNKNOWN:
-                    return WorkerResultNotReady("retry", reason)
-                if isinstance(receipt, (WorkerResultProbe, WorkerResultSubmission)):
-                    if state.status != herdr.AgentStatus.BLOCKED or worker_only:
-                        return Result("retry", reason)
-                    if not isinstance(selection, FixedStaffLookup):
-                        return BlockedWorkerResult(reason, send_to_holder)
         elif state is None:
             reason = "worker observation is unavailable"
         elif isinstance(state, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
@@ -8936,17 +8586,8 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
             if skip_closed:
                 return RecipientClosed(f"codex:{worker.current_session}").as_result()
             reason = "worker is stopped" if isinstance(state, worker_panes.StoppedWorker) else "worker pane is closed"
-        if isinstance(receipt, WorkerResultSubmission) and (
-                state is None or isinstance(state, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker))):
-            return WorkerResultNotReady("retry", reason)
-    if worker_only:
-        return Result("retry", reason)
     if isinstance(selection, FixedStaffLookup):
         return Result("failed", reason)
-    if isinstance(receipt, WorkerResultSubmission):
-        return WorkerResultHolderRelay(reason, send_to_holder)
-    if isinstance(receipt, WorkerResultProbe):
-        _ = receipt.before_holder()
     return send_to_holder(reason, text)
 
 

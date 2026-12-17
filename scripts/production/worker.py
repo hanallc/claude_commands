@@ -707,6 +707,14 @@ def _prove_result_delivery(directory: Path, row: staff.StaffRow, passed: dict[st
         if record is None:
             continue
         receipt = detached_runs.read_worker_result_receipt(record)
+        if receipt is detached_runs.MissingWorkerResultReceipt.ABSENT:
+            # Only one reply to the sent result can explain a reply after DONE.
+            if (sum(item.run_id == candidate.run_id for item in transcript.result_replies) == 1
+                    and _done_covers_run(done.done_at, record, detached_runs.run_finish_time(record))
+                    and (candidate.reply.cursor == latest.cursor
+                         or detached_runs.result_is_from_another_pass(record, passed.get("instance_id")))):
+                return ResultDeliveryProof(done.cursor, candidate, latest)
+            continue
         if (not isinstance(receipt, detached_runs.WorkerResultReceipt)
                 or not isinstance(receipt.assignment, detached_runs.ResultSubmissionPass)
                 or not receipt.identifies(record, row, directory.parent)

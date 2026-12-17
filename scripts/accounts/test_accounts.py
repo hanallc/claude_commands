@@ -11152,27 +11152,16 @@ class PaneWorkerMoveTests(unittest.TestCase):
                     self.world.prompt(pane, text, target=str(member.current_session))
                     return send.Result("sent", "moved worker received the result")
 
-                with (patch.object(detached_runs, "_result_received", return_value=False),
-                      patch.object(send, "deliver_worker_text", side_effect=deliver) as delivery,
+                record.update(status="finished", exit_code=0)
+                atomic_file.write_text_atomic(run_record, json.dumps(record))
+                with (patch.object(send, "deliver_worker_text", side_effect=deliver) as delivery,
                       patch.object(send_budget, "seconds", return_value=1),
                       patch.object(detached_runs, "result_text", return_value="The detached check passed.")):
                     result = detached_runs.CompletedCommand(0)
-                    if name == "parked":
-                        # The supervisor parks the result; the turn-end replay resumes the worker under its lock.
-                        record.update(status="finished")
-                        atomic_file.write_text_atomic(run_record, json.dumps(record))
-                        self.assertEqual(detached_runs.deliver(record, result), detached_runs.PARKED_WORKER_RESULT)
-                        with worker_panes.worker_lock(self.owner.id, staff.WorkerName.parse(name)) as hold:
-                            assert isinstance(hold, worker_panes.WorkerLockHold)
-                            held = hold
-                            _ = detached_runs.submit_finished_worker_result(
-                                self.run_dir, row, worker_input=detached_runs.WorkerResultInput.TYPE,
-                                resume_parked=lambda: worker.restore_parked_worker(row, self.owner.id, held),
-                                input_lock=held)
-                        parked_record = cast(detached_runs.RunRecord, json.loads(run_record.read_text()))
-                        self.assertIn("sent", parked_record.get("delivery", ""))
-                    else:
-                        self.assertIn("sent", detached_runs.deliver(record, result))
+                    self.assertEqual(detached_runs.deliver(record, result), "sent: moved worker received the result")
+                    self.assertEqual(detached_runs.deliver(record, result), f"already delivered: {row.name}")
+                saved_result = cast(detached_runs.RunRecord, json.loads(run_record.read_text()))
+                self.assertEqual(saved_result.get("delivery"), "sent: moved worker received the result")
                 delivery.assert_called_once()
                 result_prompt = next(command[-1] for command in reversed(self.world.commands)
                                      if command[:2] == ("agent", "prompt"))

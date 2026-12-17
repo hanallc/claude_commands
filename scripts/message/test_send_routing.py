@@ -41,7 +41,7 @@ from scripts.message import failed_lookup
 from scripts.message.send_result import SEND_ABSENT_EXIT, SEND_CLOSED_EXIT
 from scripts.message.roster import roster as read_roster
 from scripts.message import repeat_guard
-from scripts.lib import conf, process_start, models_registry, transcripts
+from scripts.lib import conf, process_start, models_registry
 from scripts.production import staff, stall_watch, unit_lookup
 from scripts.message.test_review_hold import FakeProducerTimers, write_legacy_hold
 from scripts.message import codex_daemon
@@ -2956,80 +2956,11 @@ class PaneWorkerMessageTests(unittest.TestCase):
                                  recipient.current_session)
         self.assertNotEqual(self.row.id, self.row.current_session)
 
-    def test_result_submission_resumes_at_the_saved_byte_and_preserves_the_receipt(self) -> None:
-        from scripts.herdr import worker_panes
-        from scripts.production import worker_admission
-
-        _ = self.enterContext(mock.patch.object(review_hold, "message_state_directory", return_value=self.state))
-        capture = send._result_submission_boundary  # pyright: ignore[reportPrivateUsage]
-        confirm = send._confirm_worker_result  # pyright: ignore[reportPrivateUsage]
-        source = self.fixture.root / "result.jsonl"
-        row = self.row
-        membership = staff.snapshot()
-        text = "Detached run: fixture\nResult: PASS"
-        record = stream({"type": "user", "message": {"role": "user", "content": script_prompt(text)}}).encode()
-        offset = source.write_bytes(record * 4)
-        name = worker_panes.transcript_stream(row, source)
-        positions: list[int] = []
-
-        class CheckedTranscript(io.FileIO):
-            @override
-            def __next__(self) -> bytes:
-                positions.append(self.tell())
-                return super().__next__()
-
-        def checked(path: Path) -> io.FileIO:
-            return CheckedTranscript(path, "rb")
-
-        with (mock.patch.object(worker_admission, "transcript_source", return_value=source),
-              mock.patch.object(transcripts, "open_transcript", side_effect=checked)):
-            first = capture(row, membership)
-            self.assertEqual(first.cursor.offset, offset)
-            positions.clear()
-            with source.open("ab") as output:
-                _ = output.write(b'{"type":"assistant"}\n')
-            boundary = capture(row, membership)
-            self.assertEqual(positions[0], offset)
-            positions.clear()
-            with source.open("ab") as output:
-                _ = output.write(record)
-            result = confirm(row, "w1:p1", "terminal", text, boundary.cursor)
-            assert isinstance(result, send.WorkerResultSubmitted)
-            self.assertEqual(min(positions), boundary.cursor.offset)
-            _, original = list(worker_panes.transcript_record_cursors(worker_admission.transcript_records(source), name))[-1]
-            self.assertEqual(result.cursor, original)
-            self.assertTrue(send.worker_result_input_matches(row, membership, "fixture", result.cursor, result.input_digest))
-            # Change a byte in the window without changing the inode or file size.
-            with source.open("r+b") as output:
-                _ = output.seek(boundary.cursor.offset - 5)
-                _ = output.write(b"X")
-            positions.clear()
-            changed = capture(row, membership).cursor
-            self.assertEqual(positions[0], 0)
-            self.assertNotEqual(changed.chain, result.cursor.prefix)
-            self.assertFalse(send.worker_result_input_matches(row, membership, "fixture", result.cursor, result.input_digest))
-            positions.clear()
-            _ = capture(row, membership)
-            self.assertEqual(positions, [changed.offset])
-            for replacement in (True, False):
-                with self.subTest(replacement=replacement):
-                    if replacement:
-                        _ = source.rename(source.with_suffix(".old"))
-                    size = source.write_bytes(record * 4 if replacement else record)
-                    positions.clear()
-                    current = capture(row, membership).cursor
-                    self.assertEqual(current.offset, size)
-                    self.assertEqual(positions[0], 0)
-                    positions.clear()
-                    _ = capture(row, membership)
-                    self.assertEqual(positions, [size])
-
     def test_old_result_receipt_saves_a_byte_cursor_after_verification(self) -> None:
         from scripts.herdr import worker_panes
         from scripts.production import worker_admission
 
         _ = self.enterContext(mock.patch.object(review_hold, "message_state_directory", return_value=self.state))
-        capture = send._result_submission_boundary  # pyright: ignore[reportPrivateUsage]
         source = self.fixture.root / "legacy.jsonl"
         row = self.row
         membership = staff.snapshot()
@@ -3051,44 +2982,6 @@ class PaneWorkerMessageTests(unittest.TestCase):
                 self.assertTrue(send.worker_result_input_matches(row, membership, "old", old,
                                                                  worker_panes.worker_input_digest(body)))
                 self.assertEqual(reads.call_args.kwargs["offset"], start)
-            _ = capture(row, membership)
-            self.assertEqual(reads.call_args.kwargs["offset"], source.stat().st_size)
-
-    def test_fixed_worker_result_checks_the_current_session_after_waiting_for_idle(self) -> None:
-        from scripts.herdr import herdr
-
-        pane = "w1:p1"
-        row = self.row
-        receipt = send.WorkerResultReceipt("Detached run: fixture", wait_for_idle=True)
-        selection = send.FixedStaffLookup(row.id, "worker")
-        self.fixture.world.locations[pane]["agent_status"] = "working"
-        with (self.subTest(session="same"),
-              mock.patch.object(send.WorkerResultReceipt, "received", return_value=True) as received):
-            membership = staff.snapshot()
-            result = send.deliver_worker_text(row, membership, "Detached run: fixture",
-                sender="fixture", timeout=send.delivery_timeout(), receipt=receipt, selection=selection)
-            self.assertIsInstance(result, send.PaneTextDelivered)
-            self.assertEqual([command[:3] for command in self.fixture.world.commands
-                              if command[:2] in (("agent", "wait"), ("agent", "prompt"))],
-                             [("agent", "wait", pane), ("agent", "prompt", pane)])
-            received.assert_called_once_with(row, membership)
-
-        self.fixture.world.commands.clear()
-        self.fixture.world.locations[pane]["agent_status"] = "working"
-
-        def move_worker(target: str, _timeout: int) -> herdr.ObservedAgentState:
-            self.assertEqual(target, pane)
-            _ = staff.update_current_session(row.current_session, staff.native_id(fixture_runtime_id("replacement-worker-session")))
-            self.fixture.world.locations[pane]["agent_status"] = "idle"
-            return herdr.ObservedAgentState(herdr.AgentStatus.IDLE)
-
-        with mock.patch.object(self.fixture.world, "wait_turn_end", side_effect=move_worker):
-            result = send.deliver_worker_text(row, staff.snapshot(), "Detached run: fixture",
-                sender="fixture", timeout=send.delivery_timeout(),
-                receipt=receipt, selection=selection)
-        self.assertEqual(result, send.Result("failed", f"the session changed for staff ID {row.id}"))
-        self.assertFalse(any(command[:2] == ("agent", "prompt") for command in self.fixture.world.commands))
-        self.assertEqual(send.pending(f"staff:{self.fixture.parent.id}"), "")
 
     def test_full_worker_path_accepts_an_outside_sender_and_a_showrunner_holder(self) -> None:
         root = staff.snapshot().parent_of(self.fixture.parent)
@@ -3121,96 +3014,6 @@ class PaneWorkerMessageTests(unittest.TestCase):
         self.assertEqual([command[2] for command in prompts], ["w2:p9"])
         self.assertIn("Use the current conversation.", prompts[0][3])
 
-    def test_transcript_read_failure_routes_the_result_to_the_holder_without_pane_input(self) -> None:
-        result = send.deliver_worker_text(self.row, staff.snapshot(), "Run result 42.", sender="detached-runs",
-                                           timeout=send.delivery_timeout(), reason="transcript read failed")
-        assert isinstance(result, send.Result)
-        self.assertEqual(result.outcome, "queued", result.detail)
-        retained = send.pending(f"staff:{self.fixture.parent.id}")
-        self.assertIn("Worker impl: transcript read failed", retained)
-        self.assertIn("Run result 42.", retained)
-        self.assertEqual(self.fixture.world.commands, [])
-
-    def stalled_result(self, composer: object, screen: str) -> send.Result | send.WorkerResultHolderRelay | send.WorkerResultSubmitted:
-        world = self.fixture.world
-        world.locations["w1:p1"]["agent_status"] = "idle"
-        pane_run = world.run
-        prompted: list[bool] = []
-
-        def run(*arguments: str, deadline: float = math.inf) -> str:
-            if arguments[:2] == ("agent", "prompt"):
-                _ = pane_run(*arguments, deadline=deadline)
-                prompted.append(True)
-                raise herdr_types.HerdrFailure("agent_prompt_stalled: no working or blocked state",
-                                               code="agent_prompt_stalled")
-            if arguments[:2] == ("pane", "read"):
-                return screen
-            return pane_run(*arguments, deadline=deadline)
-
-        def read_composer(_pane: str, *, codex: bool = False) -> object:
-            del codex
-            # The input box is empty before the result is typed.
-            return composer if prompted else herdr.ComposerInput("")
-
-        with (mock.patch.object(world, "run", side_effect=run),
-              mock.patch.object(world, "composer", side_effect=read_composer)):
-            return send.deliver_worker_text(self.row, staff.snapshot(), "Detached run: stalled-run\nResult: PASS",
-                                            sender="detached-runs", timeout=60, receipt=send.WorkerResultSubmission())
-
-    def test_a_stalled_result_left_in_the_input_box_is_submitted_once(self) -> None:
-        from scripts.herdr import herdr
-
-        draft = herdr.ComposerInput(script_prompt("Detached run: stalled-run\nResult: PASS"))
-        result = self.stalled_result(draft, "")
-        self.assertIsInstance(result, send.WorkerResultUnconfirmed)
-        assert isinstance(result, send.WorkerResultUnconfirmed)
-        self.assertIn("the result stayed in the input box and was submitted once", result.detail)
-        keys = [command for command in self.fixture.world.commands if command[:2] == ("pane", "send-keys")]
-        self.assertEqual(keys, [("pane", "send-keys", "w1:p1", "Enter")])
-
-    def test_a_stalled_result_reports_the_visible_screen(self) -> None:
-        from scripts.herdr import herdr
-
-        # A long screen is cut from the top, so the dialog at the bottom stays (List 2840).
-        result = self.stalled_result(herdr.NoComposer(), "z" * 400 + "\nUpdate available\n\n  Press enter to continue\n")
-        self.assertIsInstance(result, send.WorkerResultUnconfirmed)
-        assert isinstance(result, send.WorkerResultUnconfirmed)
-        self.assertTrue(result.detail.endswith("; screen: " + ("z" * 400 + " | Update available | Press enter to continue")[-300:]),
-                        result.detail)
-        self.assertEqual([command for command in self.fixture.world.commands if command[:2] == ("pane", "send-keys")], [])
-
-    def test_a_codex_result_waits_for_an_empty_input_box(self) -> None:
-        worker, pane, _ = self.live_codex_worker()
-        world = self.fixture.world
-        # The screen can show a private draft, so the reason gives no screen text (List 2840).
-        for screen, detail, kind in (
-                ("private draft\n\n  Update available\n", "the Codex input box is not shown", send.WorkerInputBoxNotReady),
-                ("› private draft\n", "the Codex input box holds other text", send.WorkerInputDraft)):
-            with self.subTest(detail=detail[:40]):
-                world.screens[pane] = screen
-                result = send.deliver_worker_text(worker, staff.snapshot(), "Detached run: codex-run\nResult: PASS",
-                                                  sender="detached-runs", timeout=60, receipt=send.WorkerResultSubmission())
-                assert isinstance(result, send.Result)
-                self.assertIs(type(result), kind)
-                self.assertEqual((result.outcome, result.detail), ("retry", detail))
-                self.assertEqual([command for command in world.commands if command[:2] == ("agent", "prompt")], [])
-
-    def test_transcript_read_failure_after_input_keeps_the_worker_result_unconfirmed(self) -> None:
-        marker = "Detached run: fixture"
-        pane = "w1:p1"
-        self.fixture.world.locations[pane]["agent_status"] = "idle"
-        receipt = send.WorkerResultReceipt(marker)
-        with mock.patch.object(send.WorkerResultReceipt, "received", side_effect=OSError("fixture read failure")):
-            result = send.deliver_worker_text(self.row, staff.snapshot(), marker,
-                sender="detached-runs", timeout=send.delivery_timeout(), receipt=receipt)
-        self.assertIsInstance(result, send.WorkerResultUnconfirmed)
-        assert isinstance(result, send.WorkerResultUnconfirmed)
-        self.assertEqual((result.outcome, result.detail),
-                         ("retry", "worker transcript is unavailable: fixture read failure"))
-        prompts = [command[:3] for command in self.fixture.world.commands if command[:2] == ("agent", "prompt")]
-        self.assertEqual(prompts, [("agent", "prompt", pane)])
-        self.assertEqual(send.pending(f"staff:{self.fixture.parent.id}"), "")
-
     def test_unavailable_workers_route_the_original_message_and_one_reason_to_the_holder(self) -> None:
         for state in ("blocked", "stopped", "closed", "unknown", "uncertain", "unknown-status"):
             with self.subTest(state=state):
@@ -3236,15 +3039,6 @@ class PaneWorkerMessageTests(unittest.TestCase):
                 self.assertEqual(self.fixture.world.commands, before)
                 if state == "blocked":
                     self.assertIn("Worker blocked: worker is blocked", retained)
-                    marker = "Detached run: fixture"
-                    result = send.deliver_worker_text(row, staff.snapshot(), marker,
-                        sender="detached-runs", timeout=send.delivery_timeout(),
-                        receipt=send.WorkerResultReceipt(marker))
-                    assert isinstance(result, send.BlockedWorkerResult)
-                    self.assertEqual(result.outcome, "retry", result.detail)
-                    self.assertEqual(result.detail, "worker is blocked")
-                    self.assertEqual(self.fixture.world.commands, before)
-                    self.assertEqual(send.pending(f"staff:{self.fixture.parent.id}"), "")
                 elif state == "unknown":
                     notes = [line for line in errors.getvalue().splitlines() if "process read unavailable" in line]
                     self.assertEqual(len(notes), 1, errors.getvalue())
@@ -3253,25 +3047,16 @@ class PaneWorkerMessageTests(unittest.TestCase):
                     self.assertIn("terminal identity", retained)
                 elif state == "unknown-status":
                     self.assertIn("Worker unknown-status: worker is unknown", retained)
-                with mock.patch.object(send, "_send") as fallback, redirect_stderr(io.StringIO()):
-                    receipt = send.WorkerResultReceipt("Detached run: fixture", worker_only=True)
-                    result = send.deliver_worker_text(row, staff.snapshot(), "Detached run: fixture",
-                        sender="detached-runs", timeout=send.delivery_timeout(), receipt=receipt)
-                assert isinstance(result, send.Result)
-                self.assertEqual(result.outcome, "retry", result.detail)
-                self.assertEqual(send.pending(f"staff:{self.fixture.parent.id}"), "")
-                fallback.assert_not_called()
                 if state == "unknown":
                     del self.fixture.world.unknown[pane]
 
         with self.subTest(state="holder row unavailable"):
             row = self.fixture.worker("no-holder")
-            receipt = send.WorkerResultReceipt("Detached run: fixture", worker_only=True)
             with mock.patch.object(send, "_send") as fallback:
                 result = send.deliver_worker_text(row, staff.StaffSnapshot(()), "Detached run: fixture",
-                    sender="detached-runs", timeout=send.delivery_timeout(), receipt=receipt)
+                    sender="detached-runs", timeout=send.delivery_timeout())
             assert isinstance(result, send.Result)
-            self.assertEqual(result.outcome, "retry")
+            self.assertEqual(result.outcome, "failed")
             self.assertIn("worker holder is unavailable", result.detail)
             fallback.assert_not_called()
 
