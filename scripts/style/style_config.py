@@ -54,6 +54,11 @@ def finding_source() -> ReaderSource:
     return _configured_source("finding", "STYLE_TEST_FINDING_SOURCE", default=ReaderSource.PYTHON)
 
 
+def ticket_source() -> ReaderSource:
+    """Select the writer for ticket operations."""
+    return _configured_source("ticket", "STYLE_TEST_TICKET_SOURCE", default=ReaderSource.PYTHON)
+
+
 def reader_protocol() -> int:
     """Read the required cargo-style protocol number."""
     return conf.read_or_repository("style_reader").whole("protocol")
