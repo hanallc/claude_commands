@@ -58,23 +58,19 @@ raise SystemExit(merge_checkpoint.main())
         self.assert_group_entries(alpha)
 
     def test_carried_ancestor_and_descendant_each_get_their_own_entry(self) -> None:
-        alpha = self.row("alpha", 1)
-        delta = self.row("delta", 2)
+        # Plain halving sends delta back first. The rows left then run as one part, so beta carries alpha.
+        delta = self.row("delta", 1)
+        alpha = self.row("alpha", 2)
         beta = self.row("beta", 3, ancestor=alpha)
 
-        def gate(call: GroupGateCall) -> tuple[int, str]:
-            return self.red(*(name for name, failed in ((GROUP_X, "delta" in call.present),
-                                                          (GROUP_Y, "alpha" in call.present and "beta" not in call.present))
-                               if failed))
-
-        with self.gate(gate):
-            _ = self.batch(alpha, delta, beta)
+        with self.gate(lambda call: self.red(GROUP_X) if "delta" in call.present else self.red()):
+            _ = self.batch(delta, alpha, beta)
         group = self.group()
-        self.assertEqual([member.row.commit for member in group.members], [alpha.commit, delta.commit, beta.commit])
+        self.assertEqual([member.row.commit for member in group.members], [delta.commit, alpha.commit, beta.commit])
         self.outcomes(alpha=merge_bisect.Outcome.MERGED, delta=merge_bisect.Outcome.SENT_BACK,
                       beta=merge_bisect.Outcome.MERGED)
         self.assert_group_entries(alpha, beta)
-        alpha_record, _, beta_record = group.members
+        _, alpha_record, beta_record = group.members
         self.assertEqual(alpha_record.published_tip, beta_record.published_tip)
         self.assertNotEqual(alpha_record.entry_receipts, beta_record.entry_receipts)
         self.assertNotEqual(alpha_record.completion_receipt, beta_record.completion_receipt)
