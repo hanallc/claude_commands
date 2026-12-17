@@ -950,7 +950,7 @@ The native Question identifies the pending Ask if a stop advances the delivery s
 The Review card shows on-time replies above their Asks in newest-first order.
 The card places a late reply below its Ask.
 Review uses the Ask ID to place a reply, including when two Asks have the same words.
-Review saves a reply from an earlier delivery slot even when it cannot identify the Ask in the log.
+The List writer uses the Ask ID for a reply. A read mark does not change that ID.
 For older replies, Review uses the saved exchange and any saved reply position.
 Review can match words to one unused Ask without an ID.
 An older reply with an ID and no position goes after the other replies to its Ask.
@@ -3546,7 +3546,9 @@ A failed save shows its reason in the queue head and reads the queue again.
 #### Question and answer inventory
 
 Review and Studio use the List conversation when they can verify the link to the List item.
-The source Question keeps its registration and original reply address.
+Staff and Studio store each new question and its registration on the List item.
+Review resolves an owner and Q number to the List item through the owner index.
+Older questions keep their original reply address until phase 4 of List 2973.
 A new Ask sends a reply command that names the List item and its question ID.
 The List item holds the new words and the send intent before the server starts delivery.
 To check older records in a private copy, run
@@ -3605,8 +3607,14 @@ A Question report filed by `move-review-waits` keeps its ordinary List workflow.
 
 - `_native_question_exchanges` calls the resolver during both staff and submitted question planning.
 - `_reload_review` uses that path again during apply and live Review filing.
-- `file_saved_question` and `file_list_submission_question` use that path for live saves and recovery.
-- `file_list_submission_question` also calls the resolver before it reserves a number for a New item.
+- New questions use the List writer. A private Q record holds the conversation when the List has no keeper.
+- When the keeper returns, recovery reserves one List number and moves the conversation with its replies.
+- A retry keeps public messages and adds missing private messages before it updates the Q number link.
+- Recovery reports each invalid registration or conflicting message and continues with the next question.
+- A registration without an `asked_by` field stops recovery of the remaining questions.
+- If the private question was withdrawn before publication ends, recovery keeps the open public copy.
+- If a refusal cannot get a Q number, filing fails and the refusal stays pending.
+- Legacy Question notes use the resolver in `file_saved_question` and `file_list_submission_question` until List 2973 phase 5.
 - `move-review-waits` calls the resolver under the question and exchange locks before it files a Question report.
 - `_keyless_question_origin` and the final migration pass call it through `_resolved_question_origin`.
 

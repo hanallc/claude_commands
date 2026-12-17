@@ -21,10 +21,10 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 from scripts.lib import conf, urgency
 from scripts.lib.user_zone import shown_time, user_zone
-from scripts.production import change_review, change_routing, next_item, staff, update_registration
+from scripts.production import change_review, change_routing, list_exchange, next_item, staff, update_registration
 from scripts.production.update_registration import question_relay as question_relay
 from scripts.production.production_doc import Production, Refusal as ProductionRefusal
-from scripts.production.issues import frontmatter, source_paths
+from scripts.production.issues import source_paths
 from scripts.production.change_routing import UnavailableProduction
 from scripts.rebuild import need
 from scripts.review_links import change_page, console, item_links, new_item_dialog, page_frame, page_version, question_record, review_events
@@ -69,7 +69,7 @@ class WaitingQuestion:
 def question_key(record: update_registration.QuestionRecord) -> str:
     if "review_submission" in record.item:
         return update_registration.open_item_key(record)
-    return "question/" + record.owner + "/" + record.path.name
+    return update_registration.staff_question_source_key(record)
 
 
 def question_order(questions: list[WaitingQuestion]) -> list[WaitingQuestion]:
@@ -233,15 +233,30 @@ def prepare(browser: ReviewBrowser, status: change_page.DeliveryStatus, *,
     changes.extend(item for item in by_key.values() if not item.waiting)
     questions: list[WaitingQuestion] = []
     items = review_items.question_items(routing.record, tuple(routing.document_lines), zone=user_zone(), sources=sources,
-                                        states=(review_items.ReviewState.OPEN,), kinds=(review_items.ReviewType.QUESTION,),
+                                        states=(review_items.ReviewState.OPEN, review_items.ReviewState.WAITING),
+                                        kinds=(review_items.ReviewType.QUESTION,),
                                         document_lines=routing.document_lines)
     for item in items:
         source = item.source
         if not isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
             continue
         question = source.record
-        if question.status != "open" or "followup" in question.item:
+        if question.status != "open":
             continue
+        if (pending := question.item.get("followup")) is not None:
+            if update_registration.list_question_path(question.path):
+                continue
+            from scripts.review_links.answer_sources import saved_question_conversation
+            conversation = saved_question_conversation(question, sources)
+            if conversation is None:
+                continue
+            ask = next((message for message in reversed(conversation.messages)
+                        if message.recipient is not None and message.id not in conversation.cancelled
+                        and message.action is list_exchange.ConversationAction.ASK), None)
+            if ask is None or ask.words != pending["text"] or (reply := conversation.replies().get(ask.id)) is None:
+                continue
+            question = replace(question, item=question.item.copy())
+            update_registration.answer_followup(question.item, reply.words)
         owner = routing.record.by_id(question.owner)
         scope: Path | staff.StaffRow | update_registration.QuestionOwnerUnavailable
         if owner is not None and owner.kind == "producer":
@@ -924,7 +939,7 @@ def save_checked_queue_outcome(route: QuestionRoute, question: WaitingQuestion, 
 
         _ = update_registration.write_selected_item(
             question.record, production, "answer", lambda item, moment: item.update(asked_by=asker.id),
-            close=True, history=record_result, closed_by="nate")
+            close=True, history=record_result, closed_by="nate", answer_words=words)
         return None
 
     ask: change_page.SavedNativeAsk | None = None
@@ -961,7 +976,7 @@ def save_question_record(production: update_registration.QuestionScope, question
         records = update_registration.selected_question_records([question.record.path], (), None, owner=question.owner)
         if not records or records[0].owner != question.owner or records[0].status != 'open':
             raise review_items.ReviewRecordChanged('This question is no longer open.')
-        current = records[0]
+        current = replace(records[0], check_owner=question.record.check_owner)
         item = current.item
         pending = item.get('followup')
         if pending != question.record.item.get('followup'):
@@ -977,7 +992,7 @@ def save_question_record(production: update_registration.QuestionScope, question
                 events = review_events.append(events, review_events.ReviewLog(now, 'nate', event))
         if outcome in ('answer', 'feedback'):
             current.item["closed_by"] = "nate"
-            current = replace(current, status='closed')
+            current = replace(current, status="closed", answer_words=words)
         elif outcome in ('followup', 'question'):
             assert isinstance(recipient, str)
             reason = review_events.require_waiting_why(words)
@@ -1119,7 +1134,7 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
     canonical_save = not queue_save or ("permission_refusals" in item and outcome in ("answer", "feedback"))
     # The delivery lock prevents startup recovery from reading an answer during its save.
     with status.locked():
-        if queue_save and frontmatter(question.record.path).get("status") != ["open"]:
+        if queue_save and update_registration.read_question_record(question.record.path, question.owner).status != "open":
             raise change_page.QuestionAnswerRefused("this question is no longer open; refresh the page")
         previous_page = status.metadata_page(page)
         previous_slots = status.slots(page, page.rows[0])
@@ -1139,8 +1154,9 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
                                      before_write=claim_delivery, recipient=recipient)
             else:
                 claim_delivery()
-                if checked_route or outcome == "question":
-                    ask = save_checked_queue_outcome(route, question, outcome, words, recipient)
+                if checked_route or outcome == "question" or update_registration.list_question_path(question.record.path):
+                    tracked = replace(question, record=replace(question.record, delivery_id=page.saved.get("question_id", "")))
+                    ask = save_checked_queue_outcome(route, tracked, outcome, words, recipient)
                 else:
                     saved_relay = save_outcome(production, question, outcome, words, identities)
                     recipient = question_receiver(question.owner, outcome, saved_relay)

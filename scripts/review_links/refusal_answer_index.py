@@ -106,6 +106,10 @@ def _delivery_state(path: Path, attempt: str, revision: str, question: Path, row
     return RefusalAnswerState.SENDING
 
 
+def question_path(path: Path) -> bool:
+    return path.match(SOURCE_PATTERN) or (path.parent.name == "list" and re.fullmatch(r"L[1-9][0-9]*[.]md", path.name) is not None)
+
+
 def _prepare_entry(path: Path) -> ExaminedDelivery:
     try:
         revision = _revision(path)
@@ -117,7 +121,7 @@ def _prepare_entry(path: Path) -> ExaminedDelivery:
             question = Path(source)
         case _:
             return NoIndexEntryRequired(revision)
-    if not question.match(SOURCE_PATTERN) or change_routing.delivery_path(path.parent, question, row) != path:
+    if not question_path(question) or change_routing.delivery_path(path.parent, question, row) != path:
         return NoIndexEntryRequired(revision)
     intent = delivery_state.decode_slot(fields.get("verdict"), "verdict", require_attempt=True)
     if not isinstance(intent, delivery_state.DeliveryIntent):
