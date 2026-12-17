@@ -179,7 +179,9 @@ A parked item with an unread change answer appears under **Needs me**.
 
 Staff, Studio and refusal cards use the List writer when they create a question.
 The item stores the Q number and the first message together.
-The owner index at `list-question-links/<owner>/Q<number>` contains only the keeper and the List filename.
+The owner index at `list-question-links/<owner>/Q<number>` contains the store owner and filename.
+Without a List keeper, Review saves the List item in the recipient’s `unallocated-list` folder under its Q number.
+The same writer records replies there. Review gives no public List receipt for that item.
 Answer and withdraw check pending questions under the List lock.
 The question queue saves the answer words before delivery.
 Studio reads the pending question and replies from the conversation.

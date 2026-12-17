@@ -1210,6 +1210,8 @@ class QuestionRecord:
 
 
 def list_question_path(path: Path) -> bool:
+    if path.parent.name == "unallocated-list":
+        return re.fullmatch(r"Q[1-9][0-9]*[.]md", path.name) is not None
     return path.parent.name == "list" and re.fullmatch(r"L[1-9][0-9]*[.]md", path.name) is not None
 
 
@@ -1224,6 +1226,11 @@ def list_question_paths(owner: staff.StaffId, sources: list[Path] | None = None)
         if sources is not None:
             sources.append(link)
         keeper, _, name = link.read_text(encoding="utf-8").strip().partition("/")
+        if keeper == owner and name == link.name + ".md" and re.fullmatch(r"Q[1-9][0-9]*", link.name):
+            pending = list_records.UnallocatedQuestions(owner).path("L" + link.name[1:])
+            if pending.is_file():
+                yield pending
+            continue
         if not re.fullmatch(r"L[1-9][0-9]*[.]md", name):
             raise OSError(f"Invalid List destination in {link}.")
         path = list_records.folder(staff.StaffId(keeper)) / name
@@ -1239,7 +1246,7 @@ def question_metadata(record: QuestionRecord) -> str:
 
 
 def _list_issue(path: Path, sources: list[Path] | None = None) -> Issue:
-    row = list_records.load(staff.StaffId(path.parent.parent.name), path.stem, sources=sources)
+    row = list_records.load_question_item(path, sources)
     if not row.question_registration or not row.conversation:
         return Issue(path, {})
     owner, status, fields = cast(tuple[str, str, dict[str, object]], json.loads(row.question_registration))
@@ -1278,6 +1285,10 @@ def _list_issue(path: Path, sources: list[Path] | None = None) -> Issue:
 
 
 def _allocate_question(record: QuestionRecord, members: staff.StaffSnapshot) -> QuestionRecord:
+    if ("review_submission" in record.item and
+            record_store.list_keeper(conf.read_or_repository("console"), members) is None):
+        store = list_records.UnallocatedQuestions(record.owner)
+        return replace(record, path=store.path("L" + _numbered_question_id(record)[1:]))
     allocate = cast(Callable[[staff.StaffId, staff.StaffSnapshot], Path], _list_module().allocate_question)
     return replace(record, path=allocate(record.asker, members))
 
@@ -3807,7 +3818,7 @@ def _repeated_native_reply(record: QuestionRecord, text: str, question_id: str) 
     if current.status != "open" or not exchanges:
         return False
     if list_question_path(current.path):
-        conversation = list_records.load(staff.StaffId(current.path.parent.parent.name), current.path.stem).conversation
+        conversation = list_records.load_question_item(current.path).conversation
         if conversation is None or conversation.messages[-1].action is not list_exchange.ConversationAction.REPLY:
             return False
     elif "followup" in current.item:

@@ -1604,6 +1604,8 @@ def resolve_legacy_question_destination(
 ) -> ResolvedQuestionDestination | QuestionRoute:
     """Resolve the original List destination from durable question records."""
     if isinstance(record, update_registration.QuestionRecord) and update_registration.list_question_path(record.path):
+        if record.path.parent.name == "unallocated-list":
+            return QuestionRoute.NEW
         keeper = staff.StaffId(record.path.parent.parent.name)
         item = list_records.load(keeper, record.path.stem)
         if item.native_question != origin:
@@ -2286,15 +2288,13 @@ def conversation_source(
 def save_source_reply(record: update_registration.QuestionRecord, members: staff.StaffSnapshot, *,
                       words: str, question_id: str, prompt: str, allow_import: bool = True) -> bool | None:
     """Accept a reply after its original command verifies the source and target."""
-    source = conversation_source(record, members, create=allow_import and "review_submission" not in record.item, allow_import=allow_import)
+    if update_registration.list_question_path(record.path):
+        return the_list.save_registered_reply(record, _native_question_origin(record), words, prompt)
+    # List 2973 phase 5 removes the old command lookup.
+    create = allow_import and "review_submission" not in record.item and bool(record.item.get("review_id"))
+    source = conversation_source(record, members, create=create, allow_import=allow_import)
     if source is None:
         return None
-    if update_registration.list_question_path(record.path):
-        matches = [entry for entry in source.conversation.messages if entry.recipient is not None and entry.words == prompt
-                   and entry.id not in source.conversation.replies() and entry.id not in source.conversation.cancelled]
-        if len(matches) != 1:
-            return None
-        question_id = matches[0].id
     request = f"source-reply/{question_id}"
     prior = next((message for message in source.conversation.messages if message.request == request), None)
     if prior is not None:
@@ -2307,7 +2307,7 @@ def save_source_reply(record: update_registration.QuestionRecord, members: staff
     slots = {list_exchange.exchange_message_id(exchange): exchange.binding.slot_id
              for exchange in source.exchanges if isinstance(exchange.binding, ExchangeBinding)}
     candidates = tuple(message for message in conversation.messages
-                       if (message.id.startswith(prefix) or update_registration.list_question_path(record.path) and message.id == question_id)
+                       if message.id.startswith(prefix)
                        and message.action is list_exchange.ConversationAction.ASK
                        and message.recipient is not None and message.words == prompt
                        and message.id not in replies and message.id not in conversation.cancelled)
@@ -2326,7 +2326,8 @@ def file_saved_submission(scoped: new_item_dialog.ScopedSubmissionKey, members: 
     with review_items.after_store_write(scoped.item_id):
         with review_submissions.scoped_submission(scoped, members=members) as current:
             saved = current.saved()
-        file_saved_review(review_items.submission_item(saved, members), members)
+        if saved.path.parent.name != "unallocated-list":
+            file_saved_review(review_items.submission_item(saved, members), members)
 
 
 def _confirm_list_submission_question(destination: list_destination.ListDestination,

@@ -643,7 +643,9 @@ class ReviewLinksServerTests(unittest.TestCase):
 
     def assert_no_saved_submission_page(self, path: Path) -> None:
         note = Issue(path, record_store.read_header(path, strict=True))
-        if note.value("record_type") == "question":
+        if update_registration.list_question_path(path):
+            fields = update_registration.read_review_question(path).item.get("review_submission")
+        elif note.value("record_type") == "question":
             registration = cast(dict[str, object], json.loads(note.value("registration")))
             fields = registration["review_submission"]
         elif note.value("kind") in ("bug", "investigation"):
@@ -1065,6 +1067,10 @@ class ReviewLinksServerTests(unittest.TestCase):
         self.assertEqual(set(saved), {"id", "key", "version", "reply_owner"})
         self.assertEqual(saved["reply_owner"], producer.id)
         self.assertEqual(cache.get().records[saved["key"]].owner, producer.id)
+        path = review_items.source_path(cache.get().records[saved["key"]])
+        self.assertEqual(path.name, saved["id"] + ".md")
+        self.assertIsNotNone(list_records.load_question_item(path).conversation)
+        self.assertFalse(list(record_store.default_question_folder(producer.id).glob("*.md")))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_builds_bug_with_none_goes_to_morty_to_assign(self) -> None:
@@ -3654,6 +3660,7 @@ addEventListener('DOMContentLoaded', async () => {
                                                 answered_marker=scenario == "staff unavailable with answered marker")
 
     def test_restart_files_a_studio_question_before_claiming_its_notice(self) -> None:
+        _ = self.enterContext(self.legacy_question_store())
         case = self.review_fixture()
         keeper = self.configure_list_keeper()
         owner = fixture_member("producer", name="layout-owner")
@@ -3695,7 +3702,7 @@ addEventListener('DOMContentLoaded', async () => {
             text = update_registration._question_text(record, new_record=True)  # pyright: ignore[reportPrivateUsage]
             assert text is not None
             record.path.parent.mkdir(parents=True, exist_ok=True)
-            _ = record.path.write_text(text)
+            record_store.create_record_text(record.path, text)
 
         def original_path(record: update_registration.QuestionRecord, _members: staff.StaffSnapshot
                           ) -> update_registration.QuestionRecord:
@@ -4468,6 +4475,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertEqual((receipt["list_number"], receipt["key"]), (row.number, row.report.evidence_key))
 
     def test_list_draft_retries_after_failed_delivery_setup(self) -> None:
+        _ = self.enterContext(self.legacy_question_store())
         from scripts.review_links.test_review_submissions import PNG
 
         image = base64.b64decode(PNG)
@@ -12463,6 +12471,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         return case, key, list_page.ListRecord(keeper.id, item)
 
     def test_studio_card_reads_a_refusal_filed_after_the_snapshot(self) -> None:
+        _ = self.enterContext(self.legacy_question_store())
         case = self.review_fixture()
         with patch.object(answer_sources, "file_saved_question"):
             question = case.file_refusal(case.fixture.unit)
@@ -13929,6 +13938,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         return list_records.load(keeper, f"L{row.number}")
 
     def test_studio_marks_a_second_linked_question_read_without_closing_the_item(self) -> None:
+        _ = self.enterContext(self.legacy_question_store())
         case = self.review_fixture()
         keeper = self.configure_list_keeper()
         item = self.working_studio_question(keeper.id, keeper.id)
@@ -18321,6 +18331,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         self.assertIn(key, {item.key for item in cache.read(case.root, members)})
 
     def test_studio_refreshes_links_after_the_default_question_folder_symlink_changes(self) -> None:
+        _ = self.enterContext(self.legacy_question_store())
         from scripts.review_links.test_review_submissions import request
 
         case = self.review_fixture()

@@ -16,7 +16,7 @@ from functools import cache
 from heapq import merge
 from itertools import chain, dropwhile, islice, takewhile
 from pathlib import Path
-from typing import ClassVar, Literal, NewType, TypedDict, cast
+from typing import ClassVar, Literal, NewType, TypedDict, cast, override
 from unicodedata import category
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from scripts.agents import staff_record
@@ -1208,6 +1208,26 @@ ListEvent = (FieldChange | TagsChanged | QuestionAnswered | ReturnedAnswer | Que
 
 
 LogContent = str | ListEvent
+
+
+class UnallocatedQuestions(record_store.NumberedRecords):
+    """Use the private Q number until a List keeper can allocate a public number."""
+
+    def __init__(self, owner: staff.StaffId) -> None:
+        super().__init__(owner, "unallocated-list", "L", "List question", ListError)
+
+    @override
+    def path(self, identity: str) -> Path:
+        return super().path(identity).with_name(f"Q{identity[1:]}.md")
+
+
+def question_store(path: Path) -> record_store.NumberedRecords:
+    owner = staff.StaffId(path.parent.parent.name)
+    return UnallocatedQuestions(owner) if path.parent.name == "unallocated-list" else item_store(owner)
+
+
+def load_question_item(path: Path, sources: list[Path] | None = None) -> ListItem:
+    return load_from_store(question_store(path), "L" + path.stem[1:], kept_zone(), sources=sources)
 
 
 def item_store(keeper: staff.StaffId) -> record_store.NumberedRecords:
