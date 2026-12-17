@@ -718,8 +718,11 @@ class RegisteredCloneTests(GitNixFixture):
                 self.assert_clone_refused(checkout)
 
     def test_clone_from_untrusted_source_requires_explicit_approval(self) -> None:
-        checkout = self.clone(self.repository(self.root / "outside/repo"))
-        self.assert_clone_refused(checkout)
+        repository = self.repository(self.root / "outside/repo")
+        for parent in (copy_record.root(), session_folder.configured_root() / "worker"):
+            with self.subTest(parent=parent):
+                checkout = self.clone(repository, parent / "task")
+                self.assert_clone_refused(checkout)
 
     def test_clone_under_symlink_scratch_root_is_approved(self) -> None:
         physical = self.root / "physical-scratch"
