@@ -35,7 +35,7 @@ from scripts.aws_target.daily_limit import (COUNTED_IN_DAILY_LIMIT, OUTSIDE_DAIL
 from scripts.build_queue import admission_client, admission_protocol, admission_records, ci_cargo_front, placement
 from scripts.copies import copies
 from scripts.build_queue.admission_test_support import AdmissionFixture, caller_admission
-from scripts.production import delivery_store, land_queue, merge_checkpoint
+from scripts.production import delivery_store, land_queue, merge_bisect, merge_checkpoint
 from scripts.berth import work_name
 from scripts.direct import phase_reservation, recorder_state
 from scripts.worktree import worktrees
@@ -112,6 +112,33 @@ class ParentProductionTests(unittest.TestCase):
             self.assertIsInstance(fixture.server.handle_request(request)[0], admission_protocol.Wait)
             self.assertEqual(fixture.queue_pids(), [rust.owner.pid, older.owner.pid])
             self.assertEqual(request.identity.run_kind, placement.MERGE_TEST_RUN)
+
+    def test_land_group_tip_marks_its_gates_as_merge_test_runs(self) -> None:
+        # A land group (run_to_end) sent its gate without the merge test mark (List 1670, live 12:53 +07 Dec 17).
+        with tempfile.TemporaryDirectory(dir=os.environ["ZONE_STATE"]) as temporary:
+            folder = Path(temporary).resolve()
+            _ = subprocess.run(["git", "init", "-q", str(folder)], check=True)
+            _ = subprocess.run(["git", "-C", str(folder), "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                                "commit", "-q", "--allow-empty", "-m", "fixture"], check=True)
+            tip = subprocess.run(["git", "-C", str(folder), "rev-parse", "HEAD"], check=True, capture_output=True,
+                                 text=True).stdout.strip()
+            production = production_doc.ProductionDocument(folder / "production.md", "fixture", "merge", folder,
+                folder / "production.log", ZoneInfo("UTC"))
+            gate = ["python3", "scripts/production/gate.py", "--tests-only"]
+            marks: list[tuple[str, ...]] = []
+
+            def run_steps(*_: object, **_options: object) -> tuple[mock.Mock]:
+                marks.append(checkpoint_gate.merge_test_options(gate))
+                return (mock.Mock(result=merge_bisect.Passed(), retried=()),)
+
+            with (mock.patch.object(checkpoint_gate, "restore_test_tree"),
+                  mock.patch.object(checkpoint_gate, "test_steps",
+                                    return_value=(checkpoint_gate.CheckpointTestStep("gate", gate, folder),)),
+                  mock.patch.object(checkpoint_gate, "run_test_steps", side_effect=run_steps)):
+                result = merge_checkpoint._test_group_tip(  # pyright: ignore[reportPrivateUsage]
+                    production, (), (), tip, tip, folder / "test.log")
+            self.assertEqual(result.results, {merge_bisect.CommandId(".", tuple(gate)): merge_bisect.Passed()})
+            self.assertEqual(marks, [(copies.MERGE_TEST_FLAG,)])
 
     def test_parent_production_resolves_the_parent_at_the_time_of_use(self) -> None:
         # List 921: a batch row read the parent document at its path from before a folder move.

@@ -3612,8 +3612,10 @@ def _test_group_tip(production: ProductionDocument, paths: tuple[str, ...],
         try:
             item = item_for_step(step) if item_for_step is not None else None
             with copies.export_item(item) if item is not None else nullcontext():
-                (run,) = checkpoint_gate.run_test_steps(production, (step,), frozenset(), frozenset(), log,
-                                                        retry_failed_steps=False, merge_head=tip, run_to_end=True)
+                # A land group tests a merge: mark its gates as merge test runs (List 1670).
+                with checkpoint_gate.merge_test_run():
+                    (run,) = checkpoint_gate.run_test_steps(production, (step,), frozenset(), frozenset(), log,
+                                                            retry_failed_steps=False, merge_head=tip, run_to_end=True)
         except (checkpoint_gate.Stop, OSError, ValueError) as error:
             results[command] = merge_bisect.NoVerdict(str(error))
         else:
