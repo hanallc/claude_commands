@@ -966,7 +966,7 @@ When all diagnostics reach their authors, the gate assigns the result to the uni
 When the result needs manual assignment, the production owner receives the result ID.
 Record the assignment with `gate.py nightly-assigned --result ID --unit UNIT`.
 The command accepts a unit director of any production.
-`UNIT` accepts the staff ID, a `<production>/<unit>` path, or the name of an sdlc unit.
+`UNIT` accepts the staff ID, a `<production>/<unit>` path, or the name of a unit in the caller's production.
 The command confirms receipt if the original notice has no delivery confirmation.
 An assignment prevents any future push for that result.
 At the deadline, `gate.py nightly-check` sends `nightly.unassigned` once for an unassigned result from the scheduled type check on `main`.

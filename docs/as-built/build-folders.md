@@ -569,7 +569,7 @@ and `kept <path>: <reason>` for each other folder and target.
 Session rows stay report rows until the session proof record exists, as the Mac rows wait for the macOS sandbox proof.
 Until then `removal.mode=remove` removes in `/build` and prints `session sweep: report only. The session proof record is missing or invalid.`
 With the record, session rows also wait for nate's approval of `session` ("nate's approval of each kind" below).
-After the tests are on main and the test unit passed three report runs in a row, `scripts/lint/sweep.py prove session <list> <list> <list>`
+After the tests are on main and three report runs in a row passed, `scripts/lint/sweep.py prove session <list> <list> <list>`
 writes `session-removal-proof.json` in the sweep state folder. It names the three removal lists; each must be in the removal list folder and hold a session row.
 `sweep.py prove old-unit <list> <list> <list>` writes the kind 3 record the same way (`scripts/lib/removal_proof.py`).
 A session record that the earlier `session_sweep.py prove` wrote has the same path and form, so it stays valid with no new prove step.

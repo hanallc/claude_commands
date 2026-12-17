@@ -3112,7 +3112,7 @@ For a direct admission request, the service reads the PID from the socket creden
 For a placement request, it uses the verified coordinator process.
 The peer must be the request owner or one of its descendants.
 An ancestor of the peer must match a live land record by PID and process start time.
-The shared check reads the land process's session and checks its staff chain for the fixed staff ID of `natemerge`.
+The shared check reads the land process's session and checks its staff chain for the unit in `lanes.exempt_unit`.
 A unit trial without a matching land record has the ordinary test mark.
 The service checks the land proof on each admission pass.
 A waiting gate returns to ordinary status when its land proof ends.

@@ -33,10 +33,10 @@ from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_
 from scripts.review_links.browser_test_support import Chrome, assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.lib import atomic_file, conf, file_lock, process_start
+from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import review_hold, roster, send_result
-from scripts.message.address import STAFF_PREFIX
 from scripts.notify import review
 from scripts.production import delivery_state, goal, list_exchange, staff, the_list, unrouted_alert
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
@@ -81,6 +81,7 @@ class ImagesFixture(unittest.TestCase):
     root: Path = Path()
     shot: Path = Path()
     owner: staff.StaffRow | None = None
+    mockups_owner: staff.StaffRow | None = None
     sent: list[tuple[str, str, str]] = []
     status: change_page.DeliveryStatus = change_page.DeliveryStatus(Path())
 
@@ -91,9 +92,7 @@ class ImagesFixture(unittest.TestCase):
         configuration.mkdir()
         _ = write_config_fixture(configuration / "models.conf")
         _ = write_config_fixture(configuration / "change_review.conf")
-        _ = write_config_fixture(configuration / "console.conf",
-            "page.images.url=python:scripts.review_links.images:page_url\n"
-            + "page.images.items=python:scripts.review_links.images:waiting_images\n")
+        write_session_retries_fixture(configuration)
         settings = configuration / "review_links.conf"
         _ = write_config_fixture(
             settings, "delivery_pause_seconds=0\ndelivery_tries=3\nserver_port=8765\nmax_chars.image_title=80\n")
@@ -107,12 +106,27 @@ class ImagesFixture(unittest.TestCase):
             "STAFF_FILE": str(self.temporary / "staff.json"), "USER_ZONE": "America/New_York"})))
         runner = fixture_member("showrunner", name="shot-runner")
         self.owner = fixture_member("unit", name="shot-owner", parent=runner.id)
+        self.mockups_owner = fixture_member("unit", name="mockups-owner", parent=runner.id)
+        _ = write_config_fixture(configuration / "console.conf",
+            "page.images.url=python:scripts.review_links.images:page_url\n"
+            + "page.images.items=python:scripts.review_links.images:waiting_images\n"
+            + f"page.images.owner={self.mockups_owner.id}\n")
         self.shot = self.temporary / "before.png"
         _ = self.shot.write_bytes(PNG)
         self.sent = []
         self.enterContext(accepting_console_text())
         _ = self.enterContext(patch.object(change_page, "send_message", side_effect=self.capture))
         _ = self.enterContext(patch.object(change_page, "send_question", side_effect=self.capture_question))
+
+    @property
+    def mockups_owner_id(self) -> staff.StaffId:
+        assert self.mockups_owner is not None
+        return self.mockups_owner.id
+
+    @property
+    def mockups_owner_session(self) -> str:
+        assert self.mockups_owner is not None
+        return self.mockups_owner.current_session
 
     def submit(self, body: str) -> None:
         delivery = images.submit(self.root, body, self.status)
@@ -5427,12 +5441,12 @@ function refreshImages() {
 
         saved = image_store.read_answers(directory, identity)
         self.assertEqual(saved["registered_at"], record["registered_at"])
-        self.assertEqual(saved["attempts"][key]["confirmed"], [images.mockups_owner()])
+        self.assertEqual(saved["attempts"][key]["confirmed"], [self.mockups_owner_id])
         new_delivery, saved_delivery = self.sent
         assert self.owner is not None
         self.assertEqual(new_delivery[0], f"session:{self.owner.current_session}")
         self.assertIn("Use the short title.", new_delivery[2])
-        self.assertEqual(saved_delivery[0], f"{STAFF_PREFIX}{images.mockups_owner()}")
+        self.assertEqual(saved_delivery[0], f"session:{self.mockups_owner_session}")
         self.assertIn("Keep the border.", saved_delivery[2])
 
     def recover_mockups_feedback(self, *, due: bool = False) -> None:
@@ -5780,7 +5794,7 @@ function refreshImages() {
             status, _, payload = self.legacy_answer_post(self.feedback_body(record, words))
         self.assertEqual(status, 503, payload)
         (key, attempt), = image_store.read_answers(directory, identity)["attempts"].items()
-        self.assertEqual(attempt["recipients"], [images.mockups_owner()])
+        self.assertEqual(attempt["recipients"], [self.mockups_owner_id])
         self.assertIn(words, attempt.get("words", ""))
         view = self.http("GET", images.PAGE_PATH)[2]
         self.assertIn(b'data-image-answer-pending', view)
@@ -5790,7 +5804,7 @@ function refreshImages() {
             status, _, payload = self.legacy_answer_post(retry)
             self.assertEqual(status, 200, payload)
         (recipient, _, message), = self.sent
-        self.assertEqual(recipient, f"{STAFF_PREFIX}{images.mockups_owner()}")
+        self.assertEqual(recipient, f"session:{self.mockups_owner_session}")
         self.assertIn(f"Feedback on picture {identity}.", message)
         self.assertIn(words, message)
 

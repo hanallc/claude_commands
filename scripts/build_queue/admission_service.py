@@ -905,8 +905,8 @@ def landing_test(request: wire.AdmitRequest | wire.LaunchRequest, proc: Path,
     job = admitted_gate_job(request, proc)
     if not isinstance(job, StepJob) or job.step not in ("test-all", "test-modules", "pre-merge-test"):
         return OrdinaryTest()
-    land = land_runs.natemerge_land(proc, lineage.processes - {owner})
-    if isinstance(land, land_runs.NoNatemergeLand):
+    land = land_runs.merge_land(proc, lineage.processes - {owner})
+    if isinstance(land, land_runs.NoMergeLand):
         return OrdinaryTest()
     return LandingTest(wire.Owner(land.pid, land.start_time))
 
@@ -5102,7 +5102,7 @@ class AdmissionServer:
                 continue
             land = waiting.landing.land
             identity = process_lineage.ProcessIdentity(land.pid, land.start_time)
-            if not isinstance(land_runs.natemerge_land(self.proc.path, frozenset({identity})), land_runs.NoNatemergeLand):
+            if not isinstance(land_runs.merge_land(self.proc.path, frozenset({identity})), land_runs.NoMergeLand):
                 continue
             waiting.landing = ORDINARY_TEST
             record_ordinary_job(waiting.row, waiting.request, self.proc.path)

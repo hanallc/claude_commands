@@ -42,7 +42,7 @@ from scripts.review_links import question_record
 from scripts.review_links.image_store import AnswerDraft as _AnswerDraft, feedback_round as feedback_round
 from scripts.review_links.image_store import images_root as images_root, records as records
 from scripts.review_links import change_browser, change_page, console, image_store, page_frame, page_question, page_version
-from scripts.review_links import review_link, send_hold
+from scripts.review_links import review_link, review_submissions, send_hold
 
 PAGE_NAME = picture_links.PAGE_NAME
 PAGE_PATH = picture_links.PAGE_PATH
@@ -699,10 +699,6 @@ class ImageAnswerRoute:
     def resolve(cls, members: staff.StaffSnapshot, recipients: tuple[staff.StaffId, ...]) -> ImageAnswerRoute:
         if not recipients:
             return cls(recipients, page_frame.SendWithoutName.SAVE_ONLY)
-        owner = mockups_owner()
-        if recipients == (owner,):
-            row = members.by_id(owner)
-            return cls(recipients, page_frame.SendTo(row.name if row is not None else owner))
         return cls(recipients, change_browser.receiver_names(members, recipients))
 
 
@@ -1399,8 +1395,6 @@ def _legacy_image_delivery_address(members: staff.StaffSnapshot, row: staff.Staf
 
 def _image_delivery_address(members: staff.StaffSnapshot, recipient: staff.StaffId, key: str,
                             *, waiting: bool) -> ImageDeliveryAddress | UnavailableImageRecipient:
-    if recipient == mockups_owner():
-        return ImageDeliveryAddress(f"{STAFF_PREFIX}{recipient}")
     row = members.by_id(recipient)
     if row is None:
         return UnavailableImageRecipient(f"{recipient} has no staff record.")
@@ -1452,13 +1446,16 @@ def _image_delivery_routes(directory: Path, saved: image_store.ImageAnswers, att
             continue
         target = _image_delivery_address(members, fallback, key, waiting=False)
         if isinstance(target, UnavailableImageRecipient):
-            fallback = mockups_owner()
-            target = ImageDeliveryAddress(f"{STAFF_PREFIX}{fallback}")
+            # The Mockups page owner route takes the last answer; a retry sends it when the route has a row again.
+            owner = review_submissions.page_owner("images", conf.read("console"), members)
+            fallback = owner.id if isinstance(owner, staff.StaffRow) else fallback
+            target = ImageDeliveryAddress(f"{STAFF_PREFIX}{fallback}") if isinstance(owner, staff.StaffRow) else target
         if fallback not in attempt["recipients"]:
             attempt["recipients"].append(fallback)
         _ = waits.pop(fallback, None)
         redirected[fallback] = " ".join(filter(None, (redirected.get(fallback), prior_reason, address.reason)))
-        routes[fallback] = target
+        if isinstance(target, ImageDeliveryAddress):
+            routes[fallback] = target
     if changed:
         attempt["confirmed"] = sorted(confirmed)
         attempt["redirected"] = redirected
@@ -2437,7 +2434,7 @@ def main(arguments: list[str]) -> int:
     _ = add.add_argument("--look-for", action="append", default=[], help="one point to check; repeat for each point")
     _ = add.add_argument("--owner", required=True, help="the staff id that owns the image")
     subject = add.add_mutually_exclusive_group(required=True)
-    _ = subject.add_argument("--change", help="the change id, such as sdlc/C12")
+    _ = subject.add_argument("--change", help="the change id, such as <list>/C12")
     _ = subject.add_argument("--phase", help="the phase id")
     _ = add.add_argument("--list-item", help="the List item, such as L324")
     remove = actions.add_parser("delete", help="remove an image from Mockups and keep its files")

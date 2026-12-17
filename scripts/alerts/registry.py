@@ -312,7 +312,7 @@ SECTIONS: tuple[Section, ...] = (
               "—", NONE, "—", "scripts/lib/build_folders.py",
               Missing("A stuck Mac floor sweep is only printed; nobody gets a notice.",
                       "A Mac run waits with no notice when the Mac cleanup does not end.",
-                      "Send the timeout to builds from scripts/lib/build_folders.py."), Switch.LOCKED),
+                      "Send the timeout to the build-folder-sweep-alerts duty holder from scripts/lib/build_folders.py."), Switch.LOCKED),
     )),
     Section("Builds", (
         Alert(15, "Queue service down", "The build queue service does not answer",

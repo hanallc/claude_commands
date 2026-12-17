@@ -1260,7 +1260,7 @@ process.stdout.write(JSON.stringify({
             fixture.configure_cloud_lanes(8)
             path = fixture.root / "build_targets.conf"
             scaler = register_scaler(fixture)
-            _ = write_config_fixture(path, "lanes.natedev.claude_commands=1\nlanes.exempt_unit=00000000-0000-4000-8000-0000000000e1\n")
+            _ = write_config_fixture(path, "lanes.natedev.claude_commands=1\n")
             for _slot in range(8):
                 cloud = replace(fixture.request(step="gate"), place=wire.CloudPlace("aws"))
                 _ = only_admitted(fixture.server.handle_request(cloud))

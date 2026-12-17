@@ -40,7 +40,7 @@ from scripts.lib.atomic_file import atomic_sample
 from scripts.lib.copy_record import COPY_ERROR_STATUS as COPY_ERROR_STATUS, CopyError as CopyError
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.process_stat import PROC_ROOT, process_fields
-from scripts.production import hold_words, staff
+from scripts.production import hold_words, land_runs, staff
 from scripts.production.staff import StaffId
 from scripts.lib.test_phase import (CallRecord as CallRecord, NoCallRecord as NoCallRecord,
                                    TestPhaseChargeUse as TestPhaseChargeUse)
@@ -2276,17 +2276,6 @@ class StepRequestWithoutLocalLanes(_FieldlessTag):
     """A step request uses estimate settings. The service applies local lane policy."""
 
 
-def _staff_name(staff_id: str) -> str:
-    """Give the current name of the staff row with this ID; give "" when no row has it."""
-    if not staff_id:
-        return ""
-    try:
-        row = staff.local_snapshot().by_id(StaffId(staff_id))
-    except staff.StaffUnreadable:
-        return ""
-    return row.name if row is not None else ""
-
-
 def read_memory_config(*, report: bool = True,
                        settings: conf.ConfigRead | None = None,
                        registry: conf.ConfigRead | StepRequestWithoutLocalLanes | None = None) -> MemoryConfig:
@@ -2349,7 +2338,8 @@ def read_memory_config(*, report: bool = True,
                 gpu_lanes = {name: target_config.lane_count(limit) for name, limit in
                              target_config.repository_lanes(registry, "natedev", gpu_tests=True).items()}
                 gpu_tests = GpuTestSlots(0, frozenset(gpu_lanes), by_repository=gpu_lanes)
-                exempt_unit = _staff_name(target_config.lane_exempt_staff(registry))
+                merge = land_runs.merge_unit(registry)
+                exempt_unit = merge.name if merge is not None else ""
                 repository_runs = RepositoryRunLimits(run_limits, exempt_unit, configured=True,
                     enabled=target_config.target_enabled(registry, "natedev"))
             if "cargo" not in first_peaks:

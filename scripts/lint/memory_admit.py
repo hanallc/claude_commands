@@ -3230,7 +3230,10 @@ def landing_wait_report(directory: Path, since: float) -> str:
         members = staff.local_snapshot()
     except staff.StaffUnreadable:
         members = staff.StaffSnapshot(())
-    merge = land_runs.merge_staff_id()
+    try:
+        merge = land_runs.merge_staff_id(members)
+    except target_config.ConfigError as error:
+        return str(error)
     landing: list[float] = []
     before: list[float] = []
     unit: list[float] = []

@@ -1420,7 +1420,7 @@ def rate_with_baseline(value: float | moments.RateUnavailable, row: moments.Rate
             different = abs(value - expected) > abs(expected) * 0.05
             quoted = f"{expected:.1f}"
         if different:
-            return f"{text} (sdlc {quoted})"
+            return f"{text} (baseline {quoted})"
     return text
 
 

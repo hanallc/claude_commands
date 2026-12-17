@@ -94,7 +94,7 @@ MOMENTS: tuple[Moment, ...] = (
                 SdlcBaseline((BaselineFigure("clone_repeats_pct", 52.7),
                               BaselineFigure("clone_repeats_pct", 29.8, "after"),
                               BaselineFigure("clone_rebuilds", 124, "after", "total")),
-                             ("sdlc: clone repeats 52.7% before, 29.8% after; 124 clone rebuilds after.",))),
+                             ("Baseline: clone repeats 52.7% before, 29.8% after; 124 clone rebuilds after.",))),
     BuildMoment(datetime(2026, 10, 31, 10, 50, tzinfo=UTC), "Build rules 1 (Moment 1)", "all",
                 SdlcBaseline((
                     BaselineFigure("run_hours_all", 708, basis="total"),
@@ -110,8 +110,8 @@ MOMENTS: tuple[Moment, ...] = (
                     BaselineFigure("fail_hours", SdlcRange(50, 55), basis="total"),
                     BaselineFigure("clone_rebuilds", 805, basis="total"),
                     BaselineFigure("clone_hours", 231, basis="total"),
-                ), ("sdlc: clone rebuilds 805 runs, 231 of 327 hana nextest hours; 134 phases.",
-                    "Fail then fail differs (ours about 80 h, sdlc 50–55 h); per-phase rows differ because sdlc's 134 phases include the Mac."), "week")),
+                ), ("Baseline: clone rebuilds 805 runs, 231 of 327 hana nextest hours; 134 phases.",
+                    "Fail then fail differs (ours about 80 h, baseline 50–55 h); per-phase rows differ because the baseline's 134 phases include the Mac."), "week")),
     MemoryMoment(datetime(2026, 10, 31, 13, 33, tzinfo=UTC), "Build budget 21 → 24 GiB (e791376e)"),
     BuildMoment(datetime(2026, 10, 31, 20, 36, tzinfo=UTC), "Queue test-phase charge (2a819dfd)", "all"),
 )

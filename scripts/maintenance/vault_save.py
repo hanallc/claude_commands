@@ -458,7 +458,7 @@ def scan_findings(report: bytes) -> list[GitleaksFindingLocation]:
 
 
 def scan_refusal(findings: list[GitleaksFindingLocation]) -> str:
-    lines = ["Gitleaks found a potential secret. Tell the showrunner the redacted finding."]
+    lines = [f"Gitleaks found a potential secret. Tell the {staff.Duty.VAULT_SAVE_ALERTS} duty holder the redacted finding."]
     for finding in findings:
         file = finding.file if finding.file.isprintable() else repr(finding.file)
         rule = finding.rule_id if finding.rule_id.isprintable() else repr(finding.rule_id)

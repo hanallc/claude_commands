@@ -447,7 +447,7 @@ class MomentTests(unittest.TestCase):
         self.assertIn("### Before and after", text)
         self.assertIn("thin", text)
         self.assertRegex(text, r"(?i)7.day.*baseline|baseline.*7.day")
-        self.assertRegex(text, r"\(sdlc 246(?:\.0)?\)")
+        self.assertRegex(text, r"\(baseline 246(?:\.0)?\)")
         self.assertIn("50–55", text)
         self.assertIn("134", text)
         self.assertIn("Mac", text)
@@ -483,7 +483,7 @@ class MomentTests(unittest.TestCase):
         next_moment = next(position for position in range(floor + 1, len(lines)) if lines[position].startswith("#### "))
         clones = next(line for line in lines[floor:next_moment] if line.startswith("| Hana clone rebuilds |"))
         # The quoted 124 rebuilds cover 40 h 24 min until Moment 1.
-        self.assertIn("(sdlc 73.7)", clones)
+        self.assertIn("(baseline 73.7)", clones)
 
     def test_sdlc_annotation_marks_only_relative_differences_above_five_percent(self) -> None:
         baseline = moments.SdlcBaseline((
@@ -495,8 +495,8 @@ class MomentTests(unittest.TestCase):
             lines = self.section(*self.rate_records(), day="2026-10-12")
         nextest = next(line for line in lines if line.startswith("| Hana nextest steps |"))
         clippy = next(line for line in lines if line.startswith("| Hana clippy steps |"))
-        self.assertNotIn("(sdlc", nextest)
-        self.assertIn("(sdlc 1", clippy)
+        self.assertNotIn("(baseline", nextest)
+        self.assertIn("(baseline 1", clippy)
 
     def test_moments_command_prints_the_same_section_from_fixture_index(self) -> None:
         with (

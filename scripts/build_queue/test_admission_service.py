@@ -3293,7 +3293,7 @@ class LandingTestTests(unittest.TestCase):
         assert isinstance(request.profile, records.StepProfile)
         if job == self.LANDING_TEST:
             original = service.landing_test
-            original_land = land_runs.natemerge_land
+            original_land = land_runs.merge_land
             land = build_hold.ProcessIdentity(request.owner.pid, request.owner.start_time)
 
             def verify(submitted: wire.AdmitRequest | wire.LaunchRequest, proc: Path,
@@ -3306,14 +3306,14 @@ class LandingTestTests(unittest.TestCase):
             _ = fixture.enter_context(mock.patch.object(service, "landing_test", side_effect=verify))
 
             def verify_land(proc: Path, lineage: frozenset[build_hold.ProcessIdentity]
-                            ) -> build_hold.ProcessIdentity | land_runs.NoNatemergeLand:
+                            ) -> build_hold.ProcessIdentity | land_runs.NoMergeLand:
                 return land if land in lineage else original_land(proc, lineage)
 
-            _ = fixture.enter_context(mock.patch.object(land_runs, "natemerge_land", side_effect=verify_land))
+            _ = fixture.enter_context(mock.patch.object(land_runs, "merge_land", side_effect=verify_land))
         return replace(request, identity=replace(request.identity, job=job), profile=replace(request.profile, repo=repository))
 
     def test_pre_merge_test_checks_the_land_session_and_the_socket_peer_owner(self) -> None:
-        merge_member = staff.StaffRow(staff.StaffId("00000000-0000-4000-8000-0000000000e1"), "producer", "natemerge", staff.StaffRoot(),
+        merge_member = staff.StaffRow(staff.StaffId("00000000-0000-4000-8000-0000000000e1"), "producer", "merge-unit", staff.StaffRoot(),
                                       current_session=staff.StaffId("merge-session"))
         worker = staff.StaffRow(staff.StaffId("land-worker"), "worker", "land", staff.ReportsTo(merge_member.id),
                                 current_session=staff.StaffId("land-session"))
@@ -3398,7 +3398,7 @@ class LandingTestTests(unittest.TestCase):
                 return None if first.episode in fixture.server.current_assignments else placement.AllowedHost()
 
             with (mock.patch.object(service, "landing_test", return_value=service.LandingTest(owner)),
-                  mock.patch.object(land_runs, "natemerge_land",
+                  mock.patch.object(land_runs, "merge_land",
                                     return_value=build_hold.ProcessIdentity(owner.pid, owner.start_time)),
                   mock.patch.object(fixture.server, "_aws_gate_spending", side_effect=spending)):
                 reply, = fixture.server.handle_request(landing)
@@ -3487,7 +3487,7 @@ class LandingTestTests(unittest.TestCase):
             if expired_cloud is not None:
                 fixture.proc.kill(expired_cloud.owner)
             with (mock.patch.object(service, "landing_test", return_value=service.LandingTest(land)),
-                  mock.patch.object(land_runs, "natemerge_land",
+                  mock.patch.object(land_runs, "merge_land",
                                     return_value=build_hold.ProcessIdentity(land.pid, land.start_time))):
                 reply, = fixture.server.handle_request(request)
             if expired_cloud is not None:
@@ -16128,10 +16128,10 @@ class VerifyRunSlotTests(unittest.TestCase):
 
     def test_zero_lane_and_disabled_target_hold_exempt_admission(self) -> None:
         for setting in ("lanes.natedev.fixture=0", "enabled.natedev=off"):
-            with self.subTest(setting=setting), AdmissionFixture() as fixture:
-                _ = write_config_fixture(fixture.root / "build_targets.conf", setting + "\n")
+            with self.subTest(setting=setting), exempt_staff(), AdmissionFixture() as fixture:
+                _ = write_config_fixture(fixture.root / "build_targets.conf", setting + "\n" + EXEMPT_LINE)
                 request = fixture.request(step="gate")
-                request = replace(request, identity=replace(request.identity, unit="natemerge"))
+                request = replace(request, identity=replace(request.identity, unit=EXEMPT_NAME))
                 reply, = fixture.server.handle_request(request)
                 self.assertIsInstance(reply, wire.Wait)
                 self.assertNotIn(request.episode, fixture.server.reservations)

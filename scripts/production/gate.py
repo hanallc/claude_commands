@@ -5901,7 +5901,7 @@ def run_named_modules(repo: Path, names: Sequence[str], mode: SuiteMode, *,
     """Run the named modules through shared admission, with the hold exemption for the configured unit.
 
     The unit identity is not proof against a session that claims to be that unit.
-    It is the same trust that the run limit exemption uses, and builds accepts it.
+    It is the same trust that the run limit exemption uses.
     """
     from scripts.lint import memory_admit
     if (isinstance(local_grant, NoLocalGateGrant) and not GATE_CHOSE_NATEDEV.get()

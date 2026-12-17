@@ -13,7 +13,7 @@ MERGE_ID = staff.StaffId("00000000-0000-4000-8000-0000000000e1")
 
 
 class GateJobTests(unittest.TestCase):
-    def test_only_a_live_natemerge_land_names_landing_tests(self) -> None:
+    def test_only_a_live_merge_land_names_landing_tests(self) -> None:
         caller_pid = 101
         land_pid = 100
         landing = staff.StaffId("00000000-0000-4000-8000-000000000101")

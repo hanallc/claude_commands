@@ -32,12 +32,8 @@ NO_CHECK = "No check steps were recorded for this old change."
 WHOLE_ITEM = "whole item"
 BEFORE = "2026-12-04"
 KEEPER = staff.StaffId("01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a")
-DEFAULT_LIST = "sdlc"
-# Each repository and the list that takes its merges.
-REPOSITORIES = {Path.home() / ".claude": "sdlc", Path.home() / "rust" / "hana": "hana",
-                Path.home() / "rust" / "cargo-liner": "cargo-liner"}
 _TRAILER = re.compile(r"^Change-Review-Item:\s*L?(\d+)\s*$", re.MULTILINE)
-# A "Join <branch> into <branch>" subject is a merge subject too (sdlc C131 and C303).
+# A "Join <branch> into <branch>" subject is a merge subject too (change rows C131 and C303).
 _MERGE = re.compile(r"^(Merge\b|merge(\([^)]*\))?:|Join\b.*\binto\b)")
 _PREFIX = re.compile(r"^[A-Za-z]+(\([^)]*\))?!?:\s*")
 _REFERENCE = re.compile(r"\s*\((?:List\s+|L)\d+[^)]*\)|\bL\d+(?:/\S+)?\s*[—–-]\s*|\bList\s+\d+:?\s*|\bL\d+(?:/\S+)?\b:?\s*")
@@ -172,6 +168,16 @@ def producer_lists(items: Sequence[list_records.ListItem], rows: Sequence[tuple[
 
 
 @dataclass(frozen=True)
+class ListNames:
+    """The list that takes the merges of each repository, and the list for an item whose producer has none.
+
+    The run gets the names from its options: a list name is a showrunner name, and code stores none.
+    """
+    repositories: Mapping[Path, str]
+    default: str
+
+
+@dataclass(frozen=True)
 class Plan:
     rows: list[OldChange]
     skipped: Counter[str]
@@ -184,7 +190,7 @@ def _merge_row(item: list_records.ListItem, sha: str, text: MergeText, owner: st
     return OldChange(str(item.number), sha, change, NO_CHECK if not check or check == change else check, owner)
 
 
-def planned(paths: Sequence[Path], *, every_item: bool = False) -> Plan:
+def planned(paths: Sequence[Path], names: ListNames, *, every_item: bool = False) -> Plan:
     """The rows to add, and the count of finished items that get none, by reason.
 
     every_item gives a whole-item row also to the items that no_work names (nate decides, List 2929).
@@ -199,7 +205,7 @@ def planned(paths: Sequence[Path], *, every_item: bool = False) -> Plan:
     producers = producer_names.producer_names(staff.snapshot())
     merges: dict[str, dict[str, tuple[MergeText, str]]] = {}
     later: set[str] = set()
-    for repository, owner in REPOSITORIES.items():
+    for repository, owner in names.repositories.items():
         for item, found in merge_items(repository).items():
             merges.setdefault(item, {}).update((sha, (text, owner)) for sha, text in found.items() if text.before)
             later.update(item for text in found.values() if not text.before)
@@ -216,7 +222,7 @@ def planned(paths: Sequence[Path], *, every_item: bool = False) -> Plan:
         elif not every_item and (reason := change_reasons.no_work(item)):
             skipped[f"no change: {reason}"] += 1
         else:
-            rows.append(OldChange(number, "", whole_item_change(item, producers), NO_CHECK, lists.get(str(item.producer), DEFAULT_LIST)))
+            rows.append(OldChange(number, "", whole_item_change(item, producers), NO_CHECK, lists.get(str(item.producer), names.default)))
     return Plan(rows, skipped)
 
 
@@ -268,11 +274,11 @@ def link_rows(owner: str, written: Sequence[Mapping[str, str]]) -> int:
     return linked
 
 
-def run(production: Path, *, write: bool, examples: int, every_item: bool = False) -> list[str]:
+def run(production: Path, names: ListNames, *, write: bool, examples: int, every_item: bool = False) -> list[str]:
     """Plan and write the rows (or rehearse them). Return the report lines."""
     folder = change_review.lists_directory()
     paths = sorted(folder.glob(change_review.PREFIX + "*.md"))
-    plan = planned(paths, every_item=every_item)
+    plan = planned(paths, names, every_item=every_item)
     day = change_review.today()
     by_list: dict[str, list[OldChange]] = {}
     for row in plan.rows:
@@ -300,6 +306,8 @@ class _Options(argparse.Namespace):
     production: Path = Path()
     write: bool = False
     examples: int = 5
+    repository: list[str] = []
+    default_list: str = ""
     every_item: bool = False
 
 
@@ -308,10 +316,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     _ = parser.add_argument("--production", type=Path, required=True, help="the production document")
     _ = parser.add_argument("--write", action="store_true", help="write the lists; without it, rehearse on copies")
     _ = parser.add_argument("--examples", type=int, default=5)
+    _ = parser.add_argument("--repository", action="append", required=True, metavar="PATH=LIST",
+                            help="a repository and the list that takes its merges; repeat it for each repository")
+    _ = parser.add_argument("--default-list", required=True, metavar="LIST",
+                            help="the list for an item whose producer has no list")
     _ = parser.add_argument("--every-item", action="store_true",
                             help="give a whole-item row also to items with no change of their own")
     options = parser.parse_args(argv, namespace=_Options())
-    for line in run(options.production, write=options.write, examples=options.examples,
+    repositories: dict[Path, str] = {}
+    for pair in options.repository:
+        path, separator, name = pair.partition("=")
+        if not separator or not path or not name:
+            parser.error(f"--repository {pair!r}: give PATH=LIST")
+        repositories[Path(path).expanduser()] = name
+    names = ListNames(repositories, options.default_list)
+    for line in run(options.production, names, write=options.write, examples=options.examples,
                     every_item=options.every_item):
         print(line)
     return 0

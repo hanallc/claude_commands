@@ -794,8 +794,9 @@ Each lane is 0 or a positive whole number.
 The native Mac and Mac Linux lanes accept zero or one.
 The Mac Linux lane and native Mac lane use separate claims.
 `lanes.natedev.hana.gpu_tests` limits the local Hana test steps.
-`lanes.exempt_unit` holds the staff ID of one unit that can exceed a positive local run limit.
+`lanes.exempt_unit` holds the staff ID or the unique name of one unit that can exceed a positive local run limit.
 A gate counts as a landing test only when a land of this unit started it.
+A value that matches no staff row, or an unreadable staff file, stops admission and gates with a message that names the key, the value and the command that shows the rows.
 Active claims can report completion after a switch or a lane turns off.
 
 `targets` lists active targets in routing order. The AWS target remains inactive before the user gate.

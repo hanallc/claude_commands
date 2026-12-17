@@ -580,7 +580,7 @@ class BuildLimitsTests(unittest.TestCase):
 
     def configure_hana(self, fixture: AdmissionFixture, *, maximum: int = 2) -> None:
         _ = write_config_fixture(fixture.root / "build_targets.conf",
-            f"lanes.natedev.hana={maximum}\nlanes.natedev.hana.gpu_tests=2\nlanes.exempt_unit=00000000-0000-4000-8000-0000000000e1\n")
+            f"lanes.natedev.hana={maximum}\nlanes.natedev.hana.gpu_tests=2\n")
 
     def hana_request(self, fixture: AdmissionFixture, step: str = "gate") -> wire.AdmitRequest:
         request = fixture.request(need=0, step=step)
