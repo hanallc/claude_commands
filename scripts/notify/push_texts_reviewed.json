@@ -15,7 +15,7 @@
     "typical": {
       "objections": [],
       "reviewer": "user-spec: User approved push_template_drafts.txt with the 2026-11-01 changes",
-      "sha256": "d3e03a4b890d8fea463239329391f5c74cb27071c6f4455df198c1687b6ed98e",
+      "sha256": "ff6b6aa875ee9186defef1e8488042891be017818def76f8d9f6d8c38edeb4a1",
       "time": "2026-11-01T12:00:00-05:00"
     }
   },
@@ -23,7 +23,7 @@
     "typical": {
       "objections": [],
       "reviewer": "user-spec: User approved push_template_drafts.txt with the 2026-11-01 changes",
-      "sha256": "4a780daecea5853ba4002afa0c2262436aec9a53a80837441a2fdd7f3646d5c3",
+      "sha256": "ec9d494b0ef6f5bf64b761cc159addcb74250c38b9db7957dd7f7aad7756fdde",
       "time": "2026-11-01T12:00:00-05:00"
     }
   },
@@ -52,7 +52,7 @@
         }
       ],
       "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 07:37 PST Nov 24; reviewer: claude-opus-5-5",
-      "sha256": "2164e19306982a2a955b8a59521d7c0330fcaec96da59078e00781e360479203",
+      "sha256": "c07b24e4659b8175b6c821238f4322d37409f84fce571386a69782f46a46437e",
       "time": "2026-11-24T10:44:42.577252-05:00"
     },
     "one_with_rule": {
@@ -75,7 +75,7 @@
         }
       ],
       "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 07:37 PST Nov 24; reviewer: claude-opus-5-5",
-      "sha256": "2164e19306982a2a955b8a59521d7c0330fcaec96da59078e00781e360479203",
+      "sha256": "c07b24e4659b8175b6c821238f4322d37409f84fce571386a69782f46a46437e",
       "time": "2026-11-24T10:44:34.809793-05:00"
     },
     "typical": {
@@ -98,7 +98,7 @@
         }
       ],
       "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 07:37 PST Nov 24; reviewer: claude-opus-5-5",
-      "sha256": "2164e19306982a2a955b8a59521d7c0330fcaec96da59078e00781e360479203",
+      "sha256": "c07b24e4659b8175b6c821238f4322d37409f84fce571386a69782f46a46437e",
       "time": "2026-11-24T10:44:26.572994-05:00"
     }
   },
@@ -142,7 +142,7 @@
     "typical": {
       "objections": [],
       "reviewer": "user-spec: User approved push_template_drafts.txt with the 2026-11-01 changes",
-      "sha256": "4188fcea7946f96a281742a220e199083769041c69341162f93af046b4f35f21",
+      "sha256": "7c69e93c0d9a83cc459aebb7c695eac6079e56de5e7898bf6c756f722dd68739",
       "time": "2026-11-01T12:00:00-05:00"
     }
   },
@@ -155,7 +155,7 @@
         }
       ],
       "reviewer": "user-spec: User approved both fixed texts in decision-push-rules investigation section 4; decision-templates job 7b; reviewer: opus",
-      "sha256": "2f643604a96c1ea77d03b249aa096a72487306fce6d81693318ca9644219822d",
+      "sha256": "35a2c1d84021e6efb7a9c3e42123fa5512c27878c8dfcdb414e2e683060e7314",
       "time": "2026-11-03T14:41:09.013027-05:00"
     }
   },
@@ -163,14 +163,14 @@
     "typical": {
       "objections": [],
       "reviewer": "user-spec: User approved push_template_drafts.txt with the 2026-11-01 changes",
-      "sha256": "f8044fe25f39b5647778f07a98609db9352b8c97c87404e559754757f62bde9b",
+      "sha256": "3a16202e180118022e383cc6bef7602afb4cba15300c3db96422e56692851ca1",
       "time": "2026-11-01T12:00:00-05:00"
     }
   },
   "hana_shot.mac_locked": {
     "typical": {
       "reviewer": "claude-opus-5-5",
-      "sha256": "7f0a64a86f58f5230d525d61b92ad87c1c3a7609460b8cc877ec58e7da037605",
+      "sha256": "faed9092c106013ef5a86c992013d813cd872fcbe5c7344d04bc15ae14d7852e",
       "time": "2026-12-07T02:04:52.336427-05:00"
     }
   },
@@ -178,7 +178,7 @@
     "typical": {
       "objections": [],
       "reviewer": "user-spec: User approved push_template_drafts.txt with the 2026-11-01 changes",
-      "sha256": "df8eb63669515b2838b8a43037d38eb35187c7ec7363e57be686b74024087c3a",
+      "sha256": "6922cbc887917f3f1ebe40d26240f49bb8f68912e0788f96d4eb49343ef9504f",
       "time": "2026-11-01T12:00:00-05:00"
     }
   },
@@ -242,7 +242,7 @@
         }
       ],
       "reviewer": "user-spec: User 2026-10-27 via showrunner: every push carries its sender and its template name on its own last line; pushover.py's Template line now names the template, so the body's own 'adhoc' line is removed (it showed the name twice). Earlier: user spec 2026-10-20 /nate templates.; reviewer: opus",
-      "sha256": "34c6056666af87aa9e1690e5954230c489128561e5648a26c115e0db7eb215fb",
+      "sha256": "c41df3f9320184e5eae2475713e26270ce703caa0613d0a7c5545687e8010988",
       "time": "2026-10-27T11:40:43.485823-04:00"
     },
     "typical": {
@@ -253,7 +253,7 @@
         }
       ],
       "reviewer": "user-spec: User 2026-10-27 via showrunner: every push carries its sender and its template name on its own last line; pushover.py's Template line now names the template, so the body's own 'adhoc' line is removed (it showed the name twice). Earlier: user spec 2026-10-20 /nate templates.; reviewer: opus",
-      "sha256": "34c6056666af87aa9e1690e5954230c489128561e5648a26c115e0db7eb215fb",
+      "sha256": "c41df3f9320184e5eae2475713e26270ce703caa0613d0a7c5545687e8010988",
       "time": "2026-10-27T11:40:34.667654-04:00"
     }
   },
@@ -1205,7 +1205,7 @@
         }
       ],
       "reviewer": "user-spec: nate: Approved on the Images page (image b09de2d3d949), 11:23 PST Nov 24: Press Go on List item N; reviewer: claude-opus-5-5",
-      "sha256": "4f924b03c60fc2fa6e41657502a4d0c191673e7b276db337a26e60e3aa5bdf23",
+      "sha256": "d1180bb5fe93a81a739d19e18a900597884f76ab3260e570b36b5b4f65a1c9e7",
       "time": "2026-11-24T14:32:02.802611-05:00"
     },
     "typical": {
@@ -1232,7 +1232,7 @@
         }
       ],
       "reviewer": "user-spec: nate: Approved on the Images page (image b09de2d3d949), 11:23 PST Nov 24: Press Go on List item N; reviewer: claude-opus-5-5",
-      "sha256": "4f924b03c60fc2fa6e41657502a4d0c191673e7b276db337a26e60e3aa5bdf23",
+      "sha256": "d1180bb5fe93a81a739d19e18a900597884f76ab3260e570b36b5b4f65a1c9e7",
       "time": "2026-11-24T14:31:53.337608-05:00"
     }
   },
@@ -1269,7 +1269,7 @@
         }
       ],
       "reviewer": "user-spec: nate, producer adhoc review Nov 24 11:41 PST, \"yes\" to: title \"trunk did not start on claude4\"; action \"In the natedev session, run: /agents resume trunk --to claude4\"; no body; no message for a unit that its watchdog starts again; no-name case \"A session did not start on claude4\"; reviewer: claude-opus-5-5",
-      "sha256": "1cfa7ae480ccee94fe5f20e16b86c32c1e1b58add7362477606b0133f51022d5",
+      "sha256": "4dfa5026c716183bebde25aedaca59c4da50acc519059caa22f44621bb88f57d",
       "time": "2026-11-24T16:23:49.297665-05:00"
     },
     "typical": {
@@ -1292,7 +1292,7 @@
         }
       ],
       "reviewer": "user-spec: nate, producer adhoc review Nov 24 11:41 PST, \"yes\" to: title \"trunk did not start on claude4\"; action \"In the natedev session, run: /agents resume trunk --to claude4\"; no body; no message for a unit that its watchdog starts again; no-name case \"A session did not start on claude4\"; reviewer: claude-opus-5-5",
-      "sha256": "1cfa7ae480ccee94fe5f20e16b86c32c1e1b58add7362477606b0133f51022d5",
+      "sha256": "4dfa5026c716183bebde25aedaca59c4da50acc519059caa22f44621bb88f57d",
       "time": "2026-11-24T16:23:42.738478-05:00"
     },
     "unnamed": {
@@ -1315,7 +1315,7 @@
         }
       ],
       "reviewer": "user-spec: nate, producer adhoc review Nov 24 11:41 PST, \"yes\" to: title \"trunk did not start on claude4\"; action \"In the natedev session, run: /agents resume trunk --to claude4\"; no body; no message for a unit that its watchdog starts again; no-name case \"A session did not start on claude4\"; reviewer: claude-opus-5-5",
-      "sha256": "1cfa7ae480ccee94fe5f20e16b86c32c1e1b58add7362477606b0133f51022d5",
+      "sha256": "4dfa5026c716183bebde25aedaca59c4da50acc519059caa22f44621bb88f57d",
       "time": "2026-11-24T16:23:56.264699-05:00"
     }
   },
@@ -1390,7 +1390,7 @@
     "typical": {
       "objections": [],
       "reviewer": "user-spec: List 2932 design point 5b and the fix 3 instruction to remove the delivery claim.",
-      "sha256": "a325835a8adbf463ade5f014d4335a337b83f91c128a89abc628bca4dd21b767",
+      "sha256": "6e24808c71a89e0b20d02e51172626090b33c1ff83790d03af5c7d5357cb2dc0",
       "time": "2026-12-16T10:57:00+07:00"
     }
   },
@@ -1411,7 +1411,7 @@
         }
       ],
       "reviewer": "user-spec: nate: Approved on the Images page (image f16104bc1ec5), 11:23 PST Nov 24: Title names the permission prompt. The body shows the request.; reviewer: claude-opus-5-5",
-      "sha256": "38485bbb98667dc04b8f8f7d161eca24a6ddb35a9de0c42b655d805ce087c047",
+      "sha256": "317274b3fcd4faa23ca65145eb32502a6787e344d5416fa76d140071fb266081",
       "time": "2026-11-24T14:45:47.959292-05:00"
     },
     "typical": {
@@ -1430,7 +1430,7 @@
         }
       ],
       "reviewer": "user-spec: nate: Approved on the Images page (image f16104bc1ec5), 11:23 PST Nov 24: Title names the permission prompt. The body shows the request.; reviewer: claude-opus-5-5",
-      "sha256": "38485bbb98667dc04b8f8f7d161eca24a6ddb35a9de0c42b655d805ce087c047",
+      "sha256": "317274b3fcd4faa23ca65145eb32502a6787e344d5416fa76d140071fb266081",
       "time": "2026-11-24T14:45:36.778728-05:00"
     }
   },
@@ -1438,7 +1438,7 @@
     "typical": {
       "objections": [],
       "reviewer": "user-spec: List 2919 design section 4. Nate supplied the body at 09:00 +07 on Dec 16. The producer gave GO with the working title.",
-      "sha256": "24670ada6d97eb157892f0f38e2646456ef6c4eb5b1c451d746126969c932b73",
+      "sha256": "4a2e488a487ad6d09b6d031ffdf209cbd24f607cd7821862654e1ded50021195",
       "time": "2026-12-16T09:00:00+07:00"
     }
   },

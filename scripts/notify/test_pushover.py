@@ -29,7 +29,7 @@ from scripts.lib import conf
 from scripts.notify import pushover
 from scripts.notify.phone_footer import MESSAGE_MAX
 from scripts.notify import review
-from scripts.notify import push_texts
+from scripts.notify import push_samples, push_texts
 from scripts.notify import push_reference
 from scripts.notify import question_pushes
 from scripts.message import escalate, send
@@ -1153,7 +1153,7 @@ class PushoverTests(unittest.TestCase):
              + "Action: Press Go on List item 412: archive the logs"),
         ):
             argv = ["--text-id", template.id,
-                    *(arg for key, value in template.examples[0].values.items() if key != "what"
+                    *(arg for key, value in push_samples.fill(template.examples[0].values, session).items() if key != "what"
                       for arg in ("--value", f"{key}={value}"))]
             if extra:
                 _ = self.add_go_ask(item, "archive the logs")
@@ -1520,7 +1520,8 @@ class PushoverTests(unittest.TestCase):
                  + "Why: GitHub credentials are cold.\nNext run: Tue 11-24 00:53 PST.")):
             with self.subTest(text_id=text_id, example=example_name):
                 entry = next(item for item in push_texts.catalog() if item.id == text_id)
-                values = next(example.values for example in entry.examples if example.name == example_name)
+                values = push_samples.fill(
+                    next(example.values for example in entry.examples if example.name == example_name), "hana")
                 argv = ["--text-id", text_id, *(item for key, value in values.items() for item in ("--value", f"{key}={value}"))]
                 code, form = self.run_send(argv)
                 self.assertEqual(code, 0)
@@ -1531,7 +1532,7 @@ class PushoverTests(unittest.TestCase):
     def test_action_only_templates_keep_their_approved_text(self) -> None:
         entries = {entry.id: entry for entry in push_texts.catalog()}
         for template, values, title, message in (
-            ("auto_mode.refused", entries["auto_mode.refused"].examples[0].values,
+            ("auto_mode.refused", push_samples.fill(entries["auto_mode.refused"].examples[0].values, "modules"),
              "modules: 2 commands refused; its build waits",
              "Session: modules\nAction: On natedev, in the modules pane, type: Go: run the refused commands"),
         ):
