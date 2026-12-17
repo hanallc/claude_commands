@@ -127,7 +127,9 @@ An unknown pane outside this parent's tabs does not make its absent workers unce
 An unknown pane in a parent's tab, or an unreadable parent pane, can leave absence unproved.
 Use `worker.py end <name>` only for permanent removal.
 The worker command selects idle workers and resumes a stopped worker in its same pane.
-Use the short name from `worker.py list all` with `--to` when selecting a retained pane worker.
+Assign without `--to`. The selector gives the next task to a free worker and skips a held worker.
+It makes a new worker only when every worker of the role is in work. `worker.py add` without a name selects the same way.
+Use `--to` only to continue a named worker's own work, with its short name from `worker.py list all`.
 Keep every busy or unknown worker unchanged.
 Successful prompt delivery returns the launcher.
 The transcript prevents replay and proves completion with the matching `DONE <dispatch id>` reply.
@@ -136,6 +138,7 @@ The launcher returns at once. End the director turn after the assigned synchrono
 The hook message names the worker, phase, outcome, and reply path.
 Read that reply before the next workflow step.
 A completed pass closes its pane and keeps its staff row and native conversation.
+After a DONE, the hook removes the row when another idle worker of the same role is free.
 A live detached run keeps the pass active. Its completion uses the same receipt rule.
 A finished run with an absent transcript result permits DONE completion and adds one anomaly line.
 Send no recovery prompt while a run result remains pending.

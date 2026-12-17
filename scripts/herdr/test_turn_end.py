@@ -2705,6 +2705,20 @@ class TurnEndTests(unittest.TestCase):
         self.assertIn("The earlier pass ended with state error.", self.case.agent.notices[0])
         self.assertNotIn(pane, self.case.fixture.world.locations)
 
+    def test_done_removes_the_row_only_when_another_worker_of_the_role_is_free(self) -> None:
+        run = self.case.run_dir
+        parent = self.case.fixture.parent.id
+        for name, other_free in (("impl", False), ("impl2", True)):
+            with self.subTest(name=name):
+                self.assertIs(worker.dispatch(parent, staff.WorkerName.parse(name), "impl", self.case.prompt,
+                    session_dir=run, slot=name, phase="8", kind="impl", launcher_command=["assign.sh"],
+                    reply=self.case.reply), worker.DispatchSubmission.SUBMITTED)
+                self.case.agent.complete(self.case.agent.submitted[-1][0])
+                self.assertIs(self.case.finish(name), turn_end.TurnOutcome.DONE)
+                names = [row.name for row in staff.snapshot().children(parent, "worker")]
+                self.assertEqual(name in names, not other_free)
+                self.assertIn("impl", names)
+
     def test_late_done_delivers_a_notice_after_the_hook_records_error(self) -> None:
         run = self.case.run_dir
         name = staff.WorkerName.parse("impl")

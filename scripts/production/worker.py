@@ -2722,16 +2722,8 @@ def select_worker(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot
     candidates = worker_panes.observe_selected(parent, record, names)
     candidates.sort(key=lambda item: _assignment_role_number(item.row, role))
     reusable = [item for item in candidates if worker_panes.worker_state(item) == "idle"]
-    if reusable:
-        runs = (_assignment_runs(record, parent, role, additional=additional_runs)
-                if runs is None else runs)
-        detached = _worker_detached_work(record, runs, (item.row.id for item in reusable))
-        directories = dict.fromkeys(run for paths in detached.launcher_runs.by_worker.values() for run in paths)
-        with progress_history.dispatch_reads(record, directories):
-            for item in reusable:
-                state = _assignment_hold(item.row, record, detached, retry=AssignmentCheckStage.SELECTION)
-                if isinstance(state, worker_panes.CloseAllowed):
-                    return WorkerName.parse(item.row.name)
+    if (chosen := _first_reusable(parent, role, record, reusable, runs=runs, additional_runs=additional_runs)) is not None:
+        return chosen
     for item in candidates:
         if isinstance(item, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
             return item
@@ -2739,6 +2731,37 @@ def select_worker(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot
         unavailable = ", ".join(item.row.name for item in candidates)
         return worker_panes.StartRefused(worker_panes.StartRefusal.BUSY_ROLE_CHANGE, f"workers unavailable: {unavailable}")
     return _free_name(parent, role, record)
+
+
+def _first_reusable(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot,
+                    reusable: list[worker_panes.WorkerPane], *, runs: unit_runs.LauncherRunDirectories | None,
+                    additional_runs: tuple[Path, ...]) -> WorkerName | None:
+    """Return the first idle worker that no open pass, live run or running status holds."""
+    if not reusable:
+        return None
+    runs = _assignment_runs(record, parent, role, additional=additional_runs) if runs is None else runs
+    detached = _worker_detached_work(record, runs, (item.row.id for item in reusable))
+    directories = dict.fromkeys(run for paths in detached.launcher_runs.by_worker.values() for run in paths)
+    with progress_history.dispatch_reads(record, directories):
+        for item in reusable:
+            state = _assignment_hold(item.row, record, detached, retry=AssignmentCheckStage.SELECTION)
+            if isinstance(state, worker_panes.CloseAllowed):
+                return WorkerName.parse(item.row.name)
+    return None
+
+
+def surplus_worker(parent: StaffId, row: staff.StaffRow) -> bool:
+    """Tell if another idle worker of the same role can take the next task (List 2996)."""
+    if not isinstance(row.role, staff.KnownWorkerRole) or row.role.value.startswith("astra-"):
+        return False
+    role = row.role.value
+    record = staff.snapshot()
+    others = replace(record, rows=tuple(item for item in record.rows if item.id != row.id))
+    names = [WorkerName.parse(item.name) for item in others.children(parent, "worker")
+             if _assignment_role_number(item, role)]
+    candidates = worker_panes.observe_selected(parent, others, names)
+    reusable = [item for item in candidates if worker_panes.worker_state(item) == "idle"]
+    return _first_reusable(parent, role, others, reusable, runs=None, additional_runs=()) is not None
 
 
 def _free_name(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot) -> WorkerName:
@@ -2771,8 +2794,10 @@ def add(parent: StaffId, role: WorkerRole, *, name: str = "",
         configuration: models_registry.LaunchModelConfiguration | None = None) -> worker_panes.WorkerStart:
     with staff.row_operation(parent):
         if not name:
+            # An idle worker takes the work first; a new name only when none is free (List 2996).
             record = staff.snapshot()
-            name = _free_name(parent, role, record).value
+            chosen = select_worker(parent, role, record)
+            name = (chosen if isinstance(chosen, WorkerName) else _free_name(parent, role, record)).value
         return worker_panes.start_or_resume(parent, WorkerName.parse(name), role, configuration=configuration)
 
 
