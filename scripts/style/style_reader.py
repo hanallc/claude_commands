@@ -753,10 +753,11 @@ class TicketWriter:
             raise ReaderError(f"{extension} does not support ticket protocol {TICKET_PROTOCOL}")
 
     def write(self, action: str, request: dict[str, object]) -> dict[str, object]:
-        row = self.connection.execute("SELECT style_ticket_write(?, ?)", (action, json.dumps(request))).fetchone()
+        row = cast(tuple[object] | None, self.connection.execute(
+            "SELECT style_ticket_write(?, ?)", (action, json.dumps(request))).fetchone())
         if row is None:
             raise ReaderError(f"cargo style ticket {action} returned no result")
-        return json_object(json.loads(json_text(row[0])))
+        return json_object(cast(object, json.loads(json_text(row[0]))))
 
 
 def reader_version_line() -> str:

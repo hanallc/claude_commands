@@ -9534,7 +9534,7 @@ done
         cleanup = (not self._placement_owner_live(assignment.owner)
                    or isinstance(report, placement.TerminalAttemptReport)
                    and isinstance(report.path, placement.DispatchPathPending))
-        return f"{status_wire.MAC_ASSIGNMENT_HOLD_PREFIX}{holder} {run}" + (" (cleanup)" if cleanup else "")
+        return f"{placement.MAC_ASSIGNMENT_HOLD_PREFIX}{holder} {run}" + (" (cleanup)" if cleanup else "")
 
     def _earlier_hana_gpu_grant_ids(self, request: wire.PlacementRequest,
                                    evidence: placement.HostEvidence | placement.EvidenceNeeded) -> frozenset[str]:
