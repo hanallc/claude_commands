@@ -1200,7 +1200,7 @@ class WorkerCommandTests(unittest.TestCase):
             self.assertEqual(started_panes, {})
             self.assertEqual(received, [])
             return
-        self.assertIs(outcome, worker.ExitCode.OK)
+        self.assertIs(outcome, worker.ExitCode.OK, (report.failures, received, started_panes))
         self.assertEqual(worker_lifecycle.read_json_object(path)["status"], "finished")
         self.assertEqual(received, [started_panes[row.id]])
         self.assertEqual(self.fixture.world.requests[-1][2]["CODEX_HOME"], str(target_home))
@@ -4977,7 +4977,10 @@ class WorkerCommandTests(unittest.TestCase):
             _ = detached_runs.main(["deliver", str(path)])
         self.assertTrue(parked)
         self.assertEqual(worker_panes.worker_pass(row, self.run_dir)["status"], "active")
-        self.assertEqual(worker_lifecycle.read_json_object(path).get("delivery"), "sent: private director")
+        reopened, = (target for target in self.fixture.world.foreground if self.agent.row(target).id == row.id)
+        self.assertNotEqual(reopened, pane)
+        self.assertEqual(self.agent.row(reopened).current_session, row.current_session)
+        self.assertEqual(worker_lifecycle.read_json_object(path).get("delivery"), f"sent: worker {row.name} at {reopened}")
         finish.assert_called_once_with(row.id, park.instance)
 
     def check_stopped_parked_worker(self, *, prior_done: bool, close_pending: bool = False) -> None:

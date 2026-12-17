@@ -3729,6 +3729,7 @@ class ParkedRestoreRequest:
     started_panes: dict[StaffId, str]
     codex: herdr.CodexConversations | herdr.CodexLaunchRead
     held_workers: dict[StaffId, hold_registry.Hold] = field(default_factory=dict)
+    started_passes: dict[StaffId, detached_runs.ResultSubmissionPass] = field(default_factory=dict)
 
 
 class RestoreFromRunEvent(Enum):
@@ -3761,7 +3762,8 @@ def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_pan
         return False
     row = state.row
     run = worker_panes.worker_run(row, record=record)
-    policy = worker_panes.parked_launch_policy(row, worker_panes.worker_pass(row, run, record=record))
+    passed = worker_panes.worker_pass(row, run, record=record)
+    policy = worker_panes.parked_launch_policy(row, passed)
     if isinstance(policy, progress_history.ParkedLaunchUnavailable):
         return False
     if quota_state.no_worker_mode() and policy.settings.kind == "codex":
@@ -3782,6 +3784,9 @@ def restore_parked_worker(row: staff.StaffRow, parent: StaffId, hold: worker_pan
                                       account=account, codex=restore_request.codex)
         if isinstance(result, worker_panes.OpenWorker):
             restore_request.started_panes[row.id] = result.pane
+            stage = detached_runs.result_submission_pass(passed)
+            if isinstance(stage, detached_runs.ResultSubmissionPass):
+                restore_request.started_passes[row.id] = stage
     return startup_result(WorkerName.parse(row.name), result) == ExitCode.OK
 
 
@@ -4110,6 +4115,12 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                                     continue
                     if recovery in pending_completion:
                         failed(state.row, recovery.value, notice=f"{name}: {recovery.value}")
+                        continue
+                    if (isinstance(state, worker_panes.OpenWorker)
+                            and state.pane == reaped_panes.get(state.row.id)
+                            and state.status in (herdr.AgentStatus.WORKING, herdr.AgentStatus.RUNNING)
+                            and request.started_passes.get(state.row.id) == detached_runs.result_submission_pass(passed)):
+                        report_restored(state.row)
                         continue
                     if recover_first:
                         plan = _resume_needed(state, (run, *held_runs), current_record)

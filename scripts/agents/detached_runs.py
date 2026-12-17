@@ -4001,7 +4001,7 @@ def deliver(record: RunRecord, result: CommandResult, *, holder_reason: str = ""
                 reason, instruction = _worker_result_route(record, member, membership)
                 if reason in (COVERED_BY_DONE, OTHER_PASS_DELIVERY, DEFERRED_WORKER_RESULT + ResultPassOwnership.UNKNOWN.value):
                     return _save_delivery(path, reason, if_current=saved)
-                if not reason and record.get("pane_dispatch_id") and not _cancels_pass(record):
+                if not reason and record.get("pane_dispatch_id"):
                     reason = _restore_result_pane(record, member, membership, locks)
             if pane_wait == CompletionPaneWait.READY_NOW and (reason or base_kind(member.kind) != "worker"):
                 return _save_delivery(path, RESULT_RELAY_PENDING, if_current=saved)
