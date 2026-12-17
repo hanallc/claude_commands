@@ -1585,7 +1585,7 @@ def execute_document_job(args: Arguments, role: staff.DocumentJobRole) -> int:
                     return 0
             elif not document_job_admits(parent.kind):
                 refuse("Fresh document jobs require an admitted producer, showrunner or unit. "
-                       + f"This host uses held design roles. {staff.HELD_DESIGN_HELP}")
+                       + f"This host uses held design roles. {staff.HELD_DESIGN_HELP} {staff.ASTRA_REVIEW_HELP}")
             revisions = dict(inputs)
             for path in allowed:
                 revisions[path] = astra_work.job_revision(checkout, path)
