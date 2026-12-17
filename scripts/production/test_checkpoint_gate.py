@@ -537,6 +537,25 @@ class CheckpointPackageTests(unittest.TestCase):
                               check=False, pass_fds=()),
                 ])
 
+    def test_nested_workspace_selects_the_enclosing_package(self) -> None:
+        fixture = PackageStepFixture(self)
+        _ = fixture.write_package("crates/cargo-style")
+        path = fixture.write_package("crates/cargo-style/src/ticket/extension")
+        folder = fixture.production.checkout / "crates/cargo-style/src/ticket/extension"
+        _ = (folder / "Cargo.toml").write_text('[package]\nname = "cargo-style-ticket"\nversion = "0.1.0"\n[workspace]\n')
+
+        steps = fixture.select_steps(path)
+        self.assertEqual([step.label for step in steps], [
+            "package alpha", "package beta", "package cargo-style", "package gamma"])
+
+    def test_nested_workspace_without_an_enclosing_package_keeps_its_step(self) -> None:
+        fixture = PackageStepFixture(self)
+        path = fixture.write_package("crates/solo")
+        with (fixture.production.checkout / "crates/solo/Cargo.toml").open("a") as manifest:
+            _ = manifest.write("[workspace]\n")
+        self.assertEqual(fixture.select_steps(path), [*fixture.steps, checkpoint_gate.CheckpointTestStep(
+            "package solo", ["bash", fixture.verify, "test", "solo"], fixture.production.checkout / "crates/solo")])
+
     def test_vendored_workspace_uses_its_own_verify_call(self) -> None:
         fixture = PackageStepFixture(self)
         root = fixture.production.checkout
