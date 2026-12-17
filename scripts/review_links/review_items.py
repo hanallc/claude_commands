@@ -89,6 +89,7 @@ class ReviewSourceStamps(record_store.DerivedSources):
         self.failure_reporter: SourceFailureReporter | None = failure_reporter
         self.recover_failures: bool = recover_failures
         self.before_read: dict[Path, record_store.FileStamp] = {}
+        self.failed_reads: set[str] = set()
         self.notices: dict[tuple[Path, str], str] = {}
         self.folder_entries: dict[Path, tuple[Path, ...]] = {}
 
@@ -151,6 +152,7 @@ class ReviewSourceStamps(record_store.DerivedSources):
             return
         try:
             label = stage_label(guard_path or path, entry, stage)
+            self.failed_reads.add(label)
             self.failure_reporter(label, reason, error, guard_path or path)
             if self.recover_failures:
                 self.pending_loads.add(label)
@@ -179,6 +181,7 @@ class ReviewSourceStamps(record_store.DerivedSources):
             _ = self.entries.setdefault(path, entries)
         self.derived.extend(read.derived)
         self.notices.update(read.notices)
+        self.failed_reads.update(read.failed_reads)
 
     def include_stamps(self, stamps: Mapping[Path, record_store.FileStamp]) -> None:
         """Carry verified inputs into the current read."""

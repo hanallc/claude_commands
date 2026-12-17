@@ -131,6 +131,7 @@ class RegistryTests(unittest.TestCase):
         alert, = (row for row in registry.alerts() if row.number == 79)
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "accounts.conf", "fault_bug.repeat_minutes=45\n")
         self.assertEqual((alert.name, alert.goes_to), ("Save failed", "save-faults duty"))
+        self.assertEqual(alert.clears, "A save succeeds on that page or all failed sources load, disappear or leave Review")
         self.assertEqual(registry.parts_text(alert.threshold, registry.Configs()), "—")
         self.assertEqual(registry.parts_text(alert.repeats, registry.Configs()), "Every 45 min while failures continue")
         self.assertIs(alert.switch, registry.Switch.ON)

@@ -459,7 +459,7 @@ SECTIONS: tuple[Section, ...] = (
         Alert(79, "Save failed", "Review or Studio cannot save, or Review cannot load a source",
               NONE, "save-faults duty",
               (Setting("accounts", "fault_bug.repeat_minutes", Unit.MINUTES, before="Every ", after=" while failures continue"),),
-              "Next successful save on the same page or load of the failed source", "scripts/review_links/review_save_bug.py"),
+              "A save succeeds on that page or all failed sources load, disappear or leave Review", "scripts/review_links/review_save_bug.py"),
         Alert(43, "Production backup", "The production backup fails", NONE,
               DutyRoute("production_backup", "failure_alert_recipient"), _fixed("Every 24 h"),
               "Next backup", "scripts/production/log_backup.py"),

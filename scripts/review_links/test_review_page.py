@@ -5104,6 +5104,42 @@ function installCardTransport(view){
         self.assertIn('page-owner/C2', snapshot.records)
         self.assertEqual(snapshot.page.count(str(path).encode()), 1)
 
+    def test_full_snapshot_keeps_a_failed_studio_read(self) -> None:
+        _ = self.completed_list_investigation()
+        path = self.root / 'studio.md'
+        path.touch()
+
+        def fail_read(*_args: object, sources: review_items.LinkedReviewSourceStamps,
+                      **_kwargs: object) -> list[review_items.ReviewItem]:
+            sources.skipped(path, '', PermissionError('unreadable'))
+            return []
+
+        with (patch.object(review_save_bug, '_send', return_value="sent to morty") as send,
+              patch.object(list_page, 'read_linked_reviews', side_effect=fail_read)):
+            _ = list_page.render_review_updates(self.root, staff.snapshot(), list_page.LinkedReviewRead.FROM_DISK)
+            self.assertEqual(review_save_bug.failed_sources(), {str(path)})
+            _ = review_page.build_snapshot(self.root)
+            self.assertEqual(review_save_bug.failed_sources(), {str(path)})
+            send.assert_called_once()
+
+    def test_full_snapshot_removes_a_failed_row_but_keeps_live_card_details(self) -> None:
+        path = self.fixture.review_list
+        listing = path.read_text()
+        row = next(line for line in listing.splitlines(keepends=True) if line.startswith('| C1 |'))
+        label = review_items.stage_label(path, 'C1', 'details')
+        with patch.object(review_save_bug, '_send', return_value="sent to morty") as send:
+            initial = review_page.build_snapshot(self.root)
+            initial.body_sources.skipped(path, 'C1', PermissionError('unreadable'), stage='details')
+            _ = review_page.build_snapshot(self.root)
+            self.assertEqual(review_save_bug.failed_sources(), {label})
+            _ = path.write_text(listing.replace(row, ''))
+            snapshot = review_page.build_snapshot(self.root)
+        self.assertIn('page-owner/C2', snapshot.records)
+        self.assertNotIn('page-owner/C1', snapshot.records)
+        self.assertEqual(review_save_bug.failed_sources(), set())
+        self.assertEqual(send.call_count, 2)
+        self.assertIn('Review loads work again', cast(str, send.call_args.args[0]))
+
     def test_each_body_read_has_its_own_source_collector(self) -> None:
         snapshot = review_page.build_snapshot(self.root)
         self.assertIsNot(snapshot.body_sources, snapshot.body_sources)

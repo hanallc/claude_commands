@@ -15,7 +15,7 @@ import time
 from datetime import datetime
 from enum import Enum
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from functools import cache, cached_property
+from functools import cache, cached_property, partial
 from importlib import import_module
 from itertools import chain
 from pathlib import Path
@@ -902,7 +902,7 @@ class ReviewSnapshot:
 
     @property
     def body_sources(self) -> ReviewSourceStamps:
-        return ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
+        return ReviewSourceStamps(partial(review_save_bug.file_source_failure, snapshot=True), recover_failures=True)
 
     def render_body(self, item: ReviewItem, assets: Mapping[str, str], *,
                     view: ReviewBodyView = ReviewBodyView.TABLE,
@@ -1549,7 +1549,7 @@ def prepare_review_questions(root: Path, *,
     """Read the Question history and prepare indexes before assembly."""
     started, read_at = time.perf_counter(), time.time()
     folder = root / change_page.CONSOLE_FOLDER
-    sources = ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
+    sources = ReviewSourceStamps(partial(review_save_bug.file_source_failure, snapshot=True), recover_failures=True)
     sources.extend((folder/change_browser.MANIFEST, staff.record_path(), state_root(),
                     change_review.lists_directory(), urgency.state_dir(), conf.path('review_links'), conf.path('production'), conf.path('statusline'),
                     conf.path('user_zone'), conf.path('change_review'), conf.path('console'), conf.path('machines'),
@@ -1684,7 +1684,16 @@ def assemble_snapshot(root: Path, prepared: PreparedReviewQuestions) -> ReviewSn
         numbered_reviews=numbered_reviews,
         list_detail_records=list_records.details, list_detail_sources=list_records.sources,
         item_targets=list_records.item_targets)
-    return pack_complete_snapshot(snapshot, prepared.started)
+    complete = pack_complete_snapshot(snapshot, prepared.started)
+    if sources.pending_loads and not actions.unavailable:
+        # Review reads card details only when the user opens the card.
+        retained = sources.failed_reads | {
+            review_items.stage_label(review_items.source_path(item), item.id, "details") for item in items}
+        try:
+            review_save_bug.finish_snapshot(retained, read_at)
+        except (OSError, ValueError, RuntimeError):
+            logging.getLogger(__name__).warning("Could not clear unused Review sources.")
+    return complete
 
 
 def list_handoff_path(path: Path, root: Path, index: Path) -> bool:

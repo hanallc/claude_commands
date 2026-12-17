@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import ANY, Mock, patch
+from zoneinfo import ZoneInfo
 
 from scripts.alerts import switch
 from scripts.lib import conf, file_lock
@@ -35,7 +36,7 @@ class SaveFaultTests(unittest.TestCase):
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(root), "USER_ZONE": "America/New_York"})))
         _ = write_config_fixture(conf.path("accounts"), "fault_bug.repeat_minutes=10\n")
         _ = self.enterContext(patch.object(record_store, "state_root", return_value=root))
-        _ = write_config_fixture(conf.path("review_links"))
+        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_retry_seconds=60\n")
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((self.holder,))))
         _ = self.enterContext(patch.object(unrouted_alert, "send_message", self.sender))
 
@@ -145,7 +146,42 @@ class SaveFaultTests(unittest.TestCase):
             faults.save_succeeded(faults.SavePage.REVIEW, now=NOW)
         self.assertIsInstance(allowed, Mock)
         allowed.assert_called_with(faults.SAVE_FAULT_ALERT)
+        faults.recover_pending_alerts(now=NOW + timedelta(days=1))
         self.sender.assert_called_once()
+
+    def test_disabled_alert_does_not_return_when_the_switch_opens(self) -> None:
+        with patch.object(switch, "allowed", return_value=False):
+            result = self.report_failure("offline", "a")
+        self.assertEqual(result, {"save_fault": "Save failed at Jun 03, 2026, 08:00 EDT. " + faults.DISABLED,
+                                  "alert_pending": False})
+        faults.recover_pending_alerts(now=NOW + timedelta(minutes=1))
+        self.assertEqual(self.report_failure("offline", "a", 1), result)
+        self.sender.assert_not_called()
+        _ = self.report_failure("offline", "b", 2)
+        self.sender.assert_called_once()
+
+    def test_retry_delay_doubles_until_the_repeat_limit(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "unrouted_alert_retry_seconds=45\n")
+        self.sender.side_effect = OSError("offline")
+        with self.assertLogs(faults.__name__):
+            _ = self.report_failure("offline", "a")
+            for count, seconds in enumerate((45, 135, 315, 675, 1275, 1875), 1):
+                faults.recover_pending_alerts(now=NOW + timedelta(seconds=seconds - 1))
+                self.assertEqual(self.sender.call_count, count)
+                faults.recover_pending_alerts(now=NOW + timedelta(seconds=seconds))
+                self.assertEqual(self.sender.call_count, count + 1)
+
+    def test_success_cancels_the_pending_return_of_a_fault(self) -> None:
+        _ = self.report_failure("offline", "a")
+        faults.save_succeeded(faults.SavePage.REVIEW, now=NOW)
+        self.sender.side_effect = OSError("offline")
+        with self.assertLogs(faults.__name__):
+            _ = self.report_failure("offline", "b", 1)
+        self.assertIn("fails again", self.alert(2))
+        self.sender.side_effect = None
+        faults.save_succeeded(faults.SavePage.REVIEW, now=NOW + timedelta(seconds=90))
+        faults.recover_pending_alerts(now=NOW + timedelta(minutes=3))
+        self.assertEqual(self.sender.call_count, 3)
 
     def test_failed_send_retries_outside_the_lock_and_delivery_starts_the_interval(self) -> None:
         def unavailable(*_args: object, **_kwargs: object) -> None:
@@ -161,13 +197,14 @@ class SaveFaultTests(unittest.TestCase):
                                  "alert_pending": True})
         self.sender.side_effect = None
         faults.recover_pending_alerts(now=NOW + timedelta(minutes=2))
+        self.assertEqual(self.sender.call_count, 2)
         faults.recover_pending_alerts(now=NOW + timedelta(minutes=3))
         self.assertEqual(self.sender.call_count, 3)
         self.assertEqual(self.alert(0), self.alert(2))
         _ = self.report_failure("offline", "b", 10)
         self.assertEqual(self.sender.call_count, 3)
-        _ = self.report_failure("offline", "c", 12)
-        self.assertIn("2 more since Jun 03, 2026, 08:02 EDT", self.alert(3))
+        _ = self.report_failure("offline", "c", 13)
+        self.assertIn("2 more since Jun 03, 2026, 08:03 EDT", self.alert(3))
 
     def test_failed_clear_retries_once_after_delivery_returns(self) -> None:
         _ = self.report_failure("offline", "a")
@@ -240,13 +277,36 @@ class SaveFaultTests(unittest.TestCase):
         self.assertEqual(notice, {"save_fault": "Save failed at Jun 03, 2026, 08:10 EDT. " + faults.MISSING_SENT,
                                   "alert_pending": False})
 
+    def test_absent_source_clears_once_per_interval(self) -> None:
+        source = record_store.state_root() / "missing.md"
+        source.touch()
+        prepared = ((source, self.holder.id),)
+        source.unlink()
+        def report(label: str, reason: str, error: Exception, path: Path) -> None:
+            faults.file_source_failure(label, reason, error, path, now=NOW)
+
+        sources = review_items.ReviewSourceStamps(report)
+        with patch.object(review_items, "state_root", return_value=record_store.state_root()):
+            _ = review_items.efficiency_items(staff.snapshot(), (), zone=ZoneInfo("UTC"), sources=sources,
+                                              prepared_ledgers=prepared)
+        self.assertIn("FileNotFoundError", self.alert(0))
+        faults.recover_pending_alerts(now=NOW + timedelta(minutes=1))
+        self.assertIn("Review loads work again", self.alert(1))
+        faults.file_source_failure(f"details: {source}", "missing", path=source, now=NOW + timedelta(minutes=2))
+        faults.recover_pending_alerts(now=NOW + timedelta(minutes=3))
+        self.assertEqual(faults.failed_sources(), set())
+        self.assertEqual(self.sender.call_count, 2)
+        faults.file_source_failure(str(source), "missing", path=source, now=NOW + timedelta(minutes=10))
+        self.assertEqual(faults.failed_sources(), {str(source)})
+        self.assertIn("First look for an open List item", self.alert(2))
+
     def test_old_sources_clear_only_after_a_read_or_removal(self) -> None:
         source = record_store.state_root() / "broken.md"
         source.touch()
         label = f"details: {source}"
-        faults.file_source_failure(label, "unreadable", now=NOW)
+        faults.file_source_failure(label, "unreadable", path=source, now=NOW)
         with patch.object(file_lock, "exclusive", side_effect=AssertionError("duplicate read")):
-            faults.file_source_failure(label, "unreadable", now=NOW)
+            faults.file_source_failure(label, "unreadable", path=source, now=NOW)
         faults.file_source_failure("other", "unreadable", now=NOW)
         later = NOW + timedelta(days=30)
         faults.source_loaded("other", now=later)
