@@ -3975,6 +3975,23 @@ class WorkerCommandTests(unittest.TestCase):
                             self.assertEqual(self.agent.notices, notices)
                             self.assertEqual(self.fixture.world.closed, closes)
 
+    def test_done_completes_the_pass_after_a_failed_result_turn_and_compaction(self) -> None:
+        self.agent.finish_after = 1
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane = self.agent.submitted[-1][0]
+        row = self.agent.row(pane)
+        instance = worker_panes.worker_pass(row, self.run_dir)["instance_id"]
+        self.agent.append(pane, "user", "Detached run: check\nResult: PASS")
+        self.agent.append_codex_record(pane, {"timestamp": datetime.now(timezone.utc).isoformat(),
+            "type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": None,
+                                             "error": {"message": "Turn failed."}}})
+        self.assertIsInstance(self.receipt(), worker.DispatchAwaitingReply)
+        self.agent.append_codex_record(pane, {"type": "compacted"})
+        final = f"The check passed.\nDONE {instance}"
+        self.agent.append(pane, "assistant", final)
+        self.assertEqual(self.receipt(), worker.DispatchComplete(final))
+        self.assertEqual(self.finish(), turn_end.TurnOutcome.DONE)
+
     def test_cancel_preserves_the_second_stage_reply_for_end(self) -> None:
         parent = self.fixture.parent.id
         name = staff.WorkerName.parse("review")

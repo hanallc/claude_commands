@@ -394,7 +394,7 @@ class _TranscriptReceiptState:
         self.result_message = NoTranscriptTurn.UNRECORDED
 
     def compacted(self) -> None:
-        if self.submitted and self.responding and isinstance(self.reply, (DispatchSubmitted, DispatchAwaitingReply)):
+        if self.submitted and self.responding and isinstance(self.reply, DispatchSubmitted):
             self.reply = replace(self.reply, compacted_after_prompt=True)
 
     def finish(self, failure: str, *, extends_saved: bool = False,
