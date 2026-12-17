@@ -6241,7 +6241,7 @@ overflow-wrap:anywhere}
 .list-state.state-new{color:light-dark(#4f4f4f,#d2d2d2);background:light-dark(#f0f0f0,rgb(255 255 255/.06))}
 .list-state.state-working{color:light-dark(#1f5fae,#5aa8ff);background:light-dark(#e8f1fd,rgb(90 168 255/.13))}
 .list-state.state-needs-me{color:light-dark(#835600,#edc46d);background:light-dark(#fdf3dc,rgb(237 196 109/.15))}
-.list-row small[data-late-reason]{display:block;margin-top:4px;font-size:12px;line-height:16px}
+.list-table small[data-late-reason]{color:var(--warning)}
 .list-state-note{display:block;font-weight:600}
 .list-state-note[hidden]{display:none}
 .list-state-note.state-blocked{color:light-dark(#b42323,#ff7070)}
