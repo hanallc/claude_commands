@@ -4095,11 +4095,10 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                                 failed(state.row, "The worker pane is unavailable after recovery")
                                 continue
                             state = fresh
-                            if isinstance(state, worker_panes.OpenWorker) and not state.status.idle:
-                                changed = True
-                                if isinstance(report, RestoreReport):
-                                    report.restored.add(state.row.id)
-                                continue
+                        if (isinstance(state, worker_panes.OpenWorker) and not state.status.idle
+                                and passed.get("status") != "canceled"):
+                            report_restored(state.row)
+                            continue
                         if passed.get("status") == "canceled":
                             if isinstance(state, worker_panes.ClosedWorker):
                                 continue

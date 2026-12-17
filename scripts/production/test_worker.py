@@ -1144,10 +1144,8 @@ class WorkerCommandTests(unittest.TestCase):
         parked_before = worker_panes.worker_pass(row, self.run_dir)
         resumed: list[worker.WorkerResume] = []
 
-        def capture_resume(_opened: worker_panes.OpenWorker, plan: worker.WorkerResume, *,
-                           on_submission: Callable[[], object]) -> worker.ExitCode:
+        def capture_resume(_opened: worker_panes.OpenWorker, plan: worker.WorkerResume) -> worker.ExitCode:
             self.assertEqual(plan.step, worker.UnsubmittedAssignment(replacement, ("assign.sh",)))
-            _ = on_submission()
             resumed.append(plan)
             return worker.ExitCode.OK
 
@@ -1189,7 +1187,6 @@ class WorkerCommandTests(unittest.TestCase):
             return
         if cause == "result with unknown ownership":
             self.assertEqual(resumed, [])
-        if cause == "result with unknown ownership":
             self.assertIs(outcome, worker.ExitCode.UNCERTAIN)
             self.assertIn("result delivery is uncertain", report.failures[row.id][1])
             self.assertEqual(len(self.fixture.world.launches), launches)

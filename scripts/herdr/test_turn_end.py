@@ -3753,7 +3753,7 @@ class TurnEndTests(unittest.TestCase):
                             self.case.fixture.world.locations[pane]["terminal_id"] = "replacement-terminal"
                     with patch.object(detached_runs, "_result_received", side_effect=AssertionError("receipt read")):
                         status = waiter_fixture.run_and_finish(path, retry=False)
-                    self.assertEqual(status, detached_runs.FINISH_RETRY if order == "during turn" else 0)
+                    self.assertEqual(status, 0)
                     result, = submitted
                     self.assertIn(f"Detached run: {name}", result)
                     self.assertIn(log, result)
@@ -3768,8 +3768,6 @@ class TurnEndTests(unittest.TestCase):
                     self.assertTrue(saved.get("completion_pending"))
                     self.case.agent.complete(pane)
                     self.assertEqual(self.case.finish(name), turn_end.TurnOutcome.DONE)
-                    if status == detached_runs.FINISH_RETRY:
-                        self.assertEqual(waiter_fixture.finish(path, 143 if self_stop else 0), 0)
                     self.assertEqual(detached_runs.reap_orphans(str(self.case.run_dir)), [])
                     self.assertIs(worker_lifecycle.read_json_object(path).get("completion_pending"), False)
                 self.assertEqual(self.case.reply.read_text(), self.case.agent.replies[-1] + "\n")
