@@ -797,7 +797,9 @@ After the waiter starts, `start` saves its identity and prints the start line.
 When old runs need cleanup, `start` launches `reap` in a separate process session and exits.
 The cleanup process delivers old results and prunes finished runs.
 The run log records cleanup errors (List 433).
-`send.py` uses the saved staff ID to deliver the result to the current session or queue it during a move.
+During an account move, `send.py` uses the saved staff ID to send an ordinary message to the current worker pane.
+The holder receives the result if the worker cannot accept it.
+The director receives each unconfirmed result from an older worker record once, with the run ID and record path.
 `detached_wait.sh` waits for the command. The waiter starts no Python process.
 `start` runs the waiter and the command's admission shell with `LC_ALL=C`, so neither loads a locale.
 The admission shell and the finish launcher give the caller's `LC_ALL` back before their exec, or unset it when the caller had none.

@@ -4881,29 +4881,52 @@ class PaneRunDeliveryTests(unittest.TestCase):
             pass_recorder.DispatchDelivery(str(prompt), dispatch, str(reply)))
         return dispatch, reply
 
-    def test_old_worker_waits_deliver_once_and_uncertain_input_stays_unchanged(self) -> None:
+    def test_old_worker_results_go_only_to_the_director_once(self) -> None:
         row = self.fixture.worker("impl-held", family="codex")
         self.fixture.world.add(row, "w1:p1", family="codex")
         waits = (detached_runs.PARKED_RESULT_HELD, detached_runs.DRAFT_WORKER_RESULT,
                  detached_runs.BUSY_WORKER_RESULT, detached_runs.WORKER_READINESS_PENDING,
-                 detached_runs.LEGACY_WORKER_READINESS_FAILURE)
+                 detached_runs.LEGACY_WORKER_READINESS_FAILURE, detached_runs.WORKER_INPUT_CHECKPOINT,
+                 detached_runs.FAILED_WORKER_SUBMISSION + "missing transcript", detached_runs.WORKER_BLOCKED_RESULT)
         for index, outcome in enumerate(waits):
             with self.subTest(outcome=outcome):
                 record = self.record(row, f"old-wait-{index}")
                 record.update(status="finished", pid=DEAD_PID, exit_code=0, delivery=outcome, completion_pending=True)
+                if outcome == detached_runs.WORKER_BLOCKED_RESULT:
+                    record["blocked_notice_accepted"] = True
                 path = Path(record["log"]).with_suffix(".json")
                 write_text_atomic(path, json.dumps(record))
                 _ = detached_runs.reap_orphans(str(self.run_dir))
                 _ = detached_runs.reap_orphans(str(self.run_dir))
-                self.assertEqual(len(self.inputs), index + 1)
-                self.assertIn(record["run_id"], self.inputs[-1][1])
-        record = self.record(row, "uncertain")
-        record.update(status="finished", pid=DEAD_PID, exit_code=0, delivery=detached_runs.WORKER_INPUT_CHECKPOINT)
+                self.assertEqual(self.inputs, [])
+                self.assertEqual(len(self.notices), index + 1)
+                target, message = self.notices[-1]
+                self.assertEqual(target, self.fixture.parent.id)
+                self.assertIn(f"Detached run: {record['run_id']}", message)
+                self.assertIn(str(path), message)
+                self.assertIn("Result: PASS", message)
+                self.assertIn("delivered_at", worker_lifecycle.read_json_object(path))
+
+    def test_missing_worker_and_unreadable_director_keep_the_finisher_job(self) -> None:
+        row = self.fixture.worker("gone")
+        record = self.record(row, "orphan-without-status")
+        record.update(status="finished", pid=DEAD_PID, completion_pending=True)
         path = Path(record["log"]).with_suffix(".json")
         write_text_atomic(path, json.dumps(record))
-        _ = detached_runs.reap_orphans(str(self.run_dir))
-        self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], detached_runs.WORKER_INPUT_CHECKPOINT)
-        self.assertEqual(len(self.inputs), len(waits))
+        self.assertIsNotNone(staff.retire(row.id))
+        state = self.run_dir / unit_runs.STATE_FILE
+        original = state.read_text()
+        write_text_atomic(state, "{")
+        detached_runs._queue_delivery(path)  # pyright: ignore[reportPrivateUsage]
+        command = ["deliver-finished", str(path), "--automatic"]
+        self.assertEqual(detached_runs.main(command), detached_runs.FINISH_RETRY)
+        self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], detached_runs.DIRECTOR_UNAVAILABLE)
+        self.assertEqual(self.notices, [])
+        write_text_atomic(state, original)
+        self.assertEqual(detached_runs.main(command), 0)
+        self.assertEqual(len(self.notices), 1)
+        self.assertIn("no exit status", self.notices[0][1])
+        self.assertIn("delivered_at", worker_lifecycle.read_json_object(path))
 
     def test_failed_delivery_process_relays_first_result_and_releases_second(self) -> None:
         row = self.fixture.worker("impl-failure", family="codex")
@@ -5122,7 +5145,8 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
                 with (patch.object(send, "deliver_worker_text") as resend,
                       patch.object(send, "send", return_value=send.Result("sent", "alert received")) as alert):
-                    self.assertEqual(detached_runs.deliver(record, detached_runs.CompletedCommand(7)), pending)
+                    expected = pending if name == "push" else "sent: alert received"
+                    self.assertEqual(detached_runs.deliver(record, detached_runs.CompletedCommand(7)), expected)
                     self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [])
                     self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [])
 
@@ -5130,10 +5154,14 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 alert.assert_called_once()
                 options = cast(send.Options, alert.call_args.args[0])
                 self.assertEqual(options.to, self.fixture.parent.id)
-                self.assertIn("Result delivery is unconfirmed.", options.text or "")
                 self.assertIn(record["run_id"], options.text or "")
                 saved = worker_lifecycle.read_json_object(path)
-                self.assertEqual(saved["delivery"], pending)
+                self.assertEqual(saved["delivery"], expected)
+                if name == "worker":
+                    self.assertIn(str(path), options.text or "")
+                    self.assertIn("delivered_at", saved)
+                    continue
+                self.assertIn("Result delivery is unconfirmed.", options.text or "")
                 self.assertIs(saved["push_alert_attempted"], True)
                 self.assertNotIn("delivered_at", saved)
 
@@ -5288,15 +5316,13 @@ class PaneRunDeliveryTests(unittest.TestCase):
             with self.subTest(order=order):
                 self.check_stop_after_unlinked_result(agent, repeat_reply=order == "same_reply_with_later_time")
 
-        for name, uncertainty in (("pane", detached_runs.WORKER_INPUT_CHECKPOINT),
-                                  ("holder", detached_runs.UNCONFIRMED_RESULT_PUSH + "no receipt")):
-            with self.subTest(alert_before_done=name):
-                self.check_reap_after_unconfirmed_alert(agent, name, uncertainty)
-            for family in ("claude", "codex"):
-                for order in ("unconfirmed_done_before_alert", "unconfirmed_alert_before_done",
-                              "unconfirmed_done_older_reply", "unconfirmed_done_torn_transcript"):
-                    with self.subTest(order=order, family=family, transport=name):
-                        self.check_native_done_with_unconfirmed_result(order, family, uncertainty)
+        uncertainty = detached_runs.UNCONFIRMED_RESULT_PUSH + "no receipt"
+        self.check_reap_after_unconfirmed_alert(agent, "holder", uncertainty)
+        for family in ("claude", "codex"):
+            for order in ("unconfirmed_done_before_alert", "unconfirmed_alert_before_done",
+                          "unconfirmed_done_older_reply", "unconfirmed_done_torn_transcript"):
+                with self.subTest(order=order, family=family):
+                    self.check_native_done_with_unconfirmed_result(order, family, uncertainty)
 
         for case in ("acknowledge_mixed_results_once", "acknowledge_prompt_fallback_once",
                      "acknowledge_releases_unrelated_records"):
@@ -5780,7 +5806,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
             later = self.record(row, later_id)
             later.update(status="finished", pid=DEAD_PID, exit_code=0, pane_dispatch_id=dispatch,
                          finished_at=datetime.now(timezone.utc).isoformat(timespec="microseconds"),
-                         delivery="deferred: worker is working", completion_pending=True)
+                         completion_pending=True)
             with detached_runs.record_lock(later_path):
                 write_text_atomic(later_path, json.dumps(later))
             continued = "I am waiting for the result."
@@ -5809,18 +5835,23 @@ class PaneRunDeliveryTests(unittest.TestCase):
         if order == "earlier_unconfirmed_then_later_result":
             self.assertIs(worker_lifecycle.read_json_object(later_path).get("completion_pending"), False)
         saved = worker_lifecycle.read_json_object(earlier_path)
-        self.assertEqual(saved["delivery"], uncertainty)
-        self.assertNotIn("delivered_at", saved)
+        if family == "claude":
+            self.assertIn("delivered_at", saved)
+            self.assertIn(str(earlier_path), next(text for _, text in self.notices[notices:] if earlier_path.stem in text))
+        else:
+            self.assertEqual(saved["delivery"], uncertainty)
+            self.assertNotIn("delivered_at", saved)
         if pending is None:
             self.assertNotIn("completion_pending", saved)
         else:
-            self.assertIs(saved["completion_pending"], pending)
+            self.assertIs(saved["completion_pending"], pending and family != "claude")
         self.assertEqual(len(self.inputs), inputs + int(order == "earlier_unconfirmed_then_later_result"))
         waiting = int(order == "earlier_unconfirmed_then_later_result")
         self.assertEqual(len(self.notices[notices:]), 2 + waiting)
         self.assertEqual(sum("waiting on run reply" in text for _, text in self.notices[notices:]), waiting)
         self.assertEqual(sum("phase 40: done" in text for _, text in self.notices[notices:]), 1)
-        self.assertEqual(sum("Result delivery is unconfirmed." in text for _, text in self.notices[notices:]), 1)
+        self.assertEqual(sum("Result delivery is unconfirmed." in text for _, text in self.notices[notices:]),
+                         int(family == "codex"))
 
     def test_a_worker_stop_delivers_the_result_and_keeps_its_pass(self) -> None:
         reason = "The newer check replaces this run."

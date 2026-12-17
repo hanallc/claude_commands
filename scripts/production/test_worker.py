@@ -1075,7 +1075,7 @@ class WorkerCommandTests(unittest.TestCase):
             if assignment == "real after metadata":
                 self.agent.append(pane, "user", line)
         path, record = self.detached_record(row, "never-accepted")
-        record.update(pane_dispatch_id=instance, exit_code=0, delivery="deferred: the worker was busy",
+        record.update(pane_dispatch_id=instance, exit_code=0,
                       finished_at=datetime.now(timezone.utc).isoformat())
         atomic_file.write_text_atomic(path, json.dumps(record))
         send_input = self.fixture.world.run
@@ -8052,26 +8052,6 @@ class WorkerCommandTests(unittest.TestCase):
             close.assert_not_called()
             self.assertIsInstance(self.fixture.observation(row), worker_panes.StoppedWorker)
         self.assertEqual(code, worker.ExitCode.UNCERTAIN)
-        self.assertIn("only review and astra-reviewer can run here", report.failures[row.id][1])
-
-    def test_restore_checks_a_closed_showrunner_worker_after_reap(self) -> None:
-        owner, paths = self.enrolled_showrunner()
-        row = self.fixture.worker("impl")
-        row = staff.set_worker_role(row.id, staff.KnownWorkerRole("impl"))
-        self.assertIsInstance(self.fixture.observation(row), worker_panes.ClosedWorker)
-        self.assertEqual(worker_panes.worker_pass(row, self.run_dir), {})
-
-        def reap(_directory: str) -> list[str]:
-            request = worker.current_parked_restore_request()
-            assert isinstance(request, worker.ParkedRestoreRequest)
-            request.started_panes[row.id] = "w2:p1"
-            return ["orphan"]
-
-        report = worker.RestoreReport()
-        runs = {str(owner.current_session): [str(self.run_dir)]}
-        with (patch.object(worker_panes, "resolve_production_paths", return_value=paths),
-              patch.object(detached_runs, "reap_orphans", side_effect=reap)):
-            self.assertEqual(worker.restore(owner.id, runs=runs, report=report), worker.ExitCode.UNCERTAIN)
         self.assertIn("only review and astra-reviewer can run here", report.failures[row.id][1])
 
     def test_enrolled_showrunner_receives_both_design_verdicts(self) -> None:

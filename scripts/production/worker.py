@@ -12,7 +12,6 @@ from scripts.direct import pass_record as pass_recorder
 import argparse
 from collections.abc import Callable, Generator, Iterable
 from contextlib import ExitStack, contextmanager, redirect_stderr, suppress
-from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum, IntEnum
@@ -50,7 +49,7 @@ from scripts.lib.transcripts import open_transcript
 from scripts.lib.resume_message import BusyPass, IdleWorker, NoOwnPass, NO_OWN_PASS, PaneWorkerResume, ResumeWorkers, Unavailable, launcher_prompt, resume_message
 from scripts.lib.resume_message import UnsubmittedAssignment as UnsubmittedAssignment
 from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START, script_prompt
-from scripts.production import development_roles, display_cells, hold_registry, session_staff, staff, worker_admission
+from scripts.production import development_roles, display_cells, session_staff, staff, worker_admission
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError
 from scripts.whoami import quota_state
@@ -3738,29 +3737,6 @@ def _restore_worker_pane(parent: StaffId, row: staff.StaffRow, hold: worker_pane
                                         selection=selection)
 
 
-@dataclass(frozen=True)
-class ParkedRestoreRequest:
-    """Apply the restore account and report the reap's worker start results."""
-
-    workers: frozenset[StaffId]
-    account: worker_panes.ConfiguredWorkerAccount | worker_panes.DestinationWorkerAccount | accounts.AccountSelection
-    started_panes: dict[StaffId, str]
-    codex: herdr.CodexConversations | herdr.CodexLaunchRead
-    held_workers: dict[StaffId, hold_registry.Hold] = field(default_factory=dict)
-
-
-class RestoreFromRunEvent(Enum):
-    CURRENT = "use the configured restore account"
-
-
-_parked_restore_request: ContextVar[ParkedRestoreRequest | RestoreFromRunEvent] = ContextVar(
-    "parked_restore_request", default=RestoreFromRunEvent.CURRENT)
-
-
-def current_parked_restore_request() -> ParkedRestoreRequest | RestoreFromRunEvent:
-    return _parked_restore_request.get()
-
-
 def park_waiting_worker(row: staff.StaffRow, hold: worker_panes.WorkerLockHold, park: worker_panes.ParkWaitingPass,
                         delivery: pass_recorder.DispatchDelivery, receipt: DispatchWaitingForRuns
                         ) -> worker_panes.Closed | worker_panes.Kept | worker_panes.UncertainWorker:
@@ -3863,31 +3839,20 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
     selected_workers = tuple(dict.fromkeys(state.row.name for state in states
         if state.row.id in only and isinstance(state, (worker_panes.OpenWorker,
             worker_panes.StoppedWorker, worker_panes.ClosedWorker)))) if only != "all" else ()
-    reaped_panes: dict[StaffId, str] = {}
-    request = ParkedRestoreRequest(
-        frozenset(state.row.id for state in states), launch_account, reaped_panes, codex)
-    token = _parked_restore_request.set(request)
-    try:
-        for run in held_runs:
-            for name in selected_workers if only != "all" else ("",):
-                try:
-                    with detached_runs.restore_parked_results(request.workers):
-                        reaped = (detached_runs.reap_orphans(str(run), name) if name else
-                                  detached_runs.reap_orphans(str(run)))
-                    if report is None:
-                        for run_id in reaped:
-                            print(f"{holder.name}: reaped detached run {run_id}")
-                except OSError as error:
-                    if report is None:
-                        print(f"anomaly: {run}: {error}", file=sys.stderr)
-                    else:
-                        report.run_failures[run] = str(error)
-                    outcome = ExitCode.UNCERTAIN
-    finally:
-        _parked_restore_request.reset(token)
-    if isinstance(started_panes, dict):
-        started_panes.update(reaped_panes)
-    changed = bool(reaped_panes)
+    for run in held_runs:
+        for name in selected_workers if only != "all" else ("",):
+            try:
+                reaped = (detached_runs.reap_orphans(str(run), name) if name else
+                          detached_runs.reap_orphans(str(run)))
+                if report is None:
+                    for run_id in reaped:
+                        print(f"{holder.name}: reaped detached run {run_id}")
+            except OSError as error:
+                if report is None:
+                    print(f"anomaly: {run}: {error}", file=sys.stderr)
+                else:
+                    report.run_failures[run] = str(error)
+                outcome = ExitCode.UNCERTAIN
     runs = runs if runs is not None else {str(holder.current_session): [str(path) for path in observed.runs]}
     pending_completion = (CompletionRecovery.PENDING_CLOSE, CompletionRecovery.WAITING_ON_RUNS,
                           CompletionRecovery.WAITING_ON_REPLY)
@@ -3953,10 +3918,6 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
             began = time.monotonic()
             state = previous
             name = previous.row.name
-            if (held := request.held_workers.get(state.row.id)) is not None and state.row.id not in reaped_panes:
-                reason = held.refusal()
-                failed(state.row, reason, ExitCode.REFUSED, notice=f"{name}: {reason}")
-                continue
             if isinstance(previous, (worker_panes.ProcessUnknownWorker, worker_panes.UncertainWorker)):
                 failed(previous.row, previous.reason)
                 continue
@@ -3999,7 +3960,6 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                     plan = None
                     if isinstance(worker_panes.enrolled_worker_owner(current_holder), EnrolledPaths):
                         if (isinstance(state, worker_panes.ClosedWorker) and not passed
-                                and state.row.id not in reaped_panes
                                 and evidence is detached_runs.NoCurrentResultDelivery.NONE
                                 and (plan := _resume_needed(state, (run, *held_runs), current_record)) is None):
                             if restore_idle(state, hold, selected_row):
@@ -4020,8 +3980,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                         failed(state.row, "The result receipt does not prove assignment acceptance",
                                notice=f"anomaly: {name}: the result receipt does not prove assignment acceptance")
                         continue
-                    # A result delivery can reopen the pane before restore checks the transcript.
-                    recover_first = (parked or passed.get("status") == "canceled" or state.row.id in reaped_panes
+                    recover_first = (parked or passed.get("status") == "canceled"
                                      or isinstance(evidence, detached_runs.WorkerResultReceipt))
                     if plan is None and not recover_first:
                         plan = _resume_needed(state, (run, *held_runs), current_record)
@@ -4045,7 +4004,7 @@ def restore(parent: StaffId, *, record: staff.StaffSnapshot | None = None,
                             report.restored.add(state.row.id)
                             report.waiting_for_result.add(state.row.id)
                         continue
-                    if parked or state.row.id in reaped_panes or isinstance(evidence, detached_runs.WorkerResultReceipt):
+                    if parked or isinstance(evidence, detached_runs.WorkerResultReceipt):
                         fresh = read_locked_pane(current, current_holder, current_record, observed_rows)
                         if not isinstance(fresh, (worker_panes.OpenWorker, worker_panes.StoppedWorker,
                                                   worker_panes.ClosedWorker)):

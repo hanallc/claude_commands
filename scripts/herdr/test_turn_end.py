@@ -592,7 +592,7 @@ class TurnEndTests(unittest.TestCase):
         results = [notice for notice in self.case.agent.notices[notices:]
                    if f"Detached run: {record['run_id']}\n" in notice]
         self.assertEqual(len(results), 1, self.case.agent.notices[notices:])
-        self.assertTrue(results[0].startswith(f"Worker {row.name}: worker pane is closed\n"), results[0])
+        self.assertIn(str(path), results[0])
         self.assertNotIn(pane, self.case.fixture.world.locations)
         self.assertEqual(len(self.case.fixture.world.launches), launches)
 
@@ -3331,8 +3331,7 @@ class TurnEndTests(unittest.TestCase):
         run_id = f"{name}-check"
         path, record = self.case.detached_record(row, run_id)
         # The result can reach the worker without holding completion for this pass.
-        record.update(pane_dispatch_id="", exit_code=0, completion_pending=False,
-                      delivery="deferred: the worker was busy")
+        record.update(pane_dispatch_id="", exit_code=0, completion_pending=False)
         atomic_file.write_text_atomic(path, json.dumps(record))
         self.assertEqual(self.case.receipt(name), worker.DispatchSubmitted())
         world = self.case.fixture.world
@@ -3895,12 +3894,13 @@ class TurnEndTests(unittest.TestCase):
         instance = str(passed["instance_id"])
         path, record = self.case.detached_record(row, name)
         record.update(pane_dispatch_id=instance, exit_code=0, completion_pending=True,
-                      finished_at=datetime.now().astimezone().isoformat(timespec="microseconds"),
-                      delivery="deferred: worker is working")
+                      finished_at=datetime.now().astimezone().isoformat(timespec="microseconds"))
+        deferred = order.startswith("result still deferred") or order == "legacy record"
+        if deferred:
+            record["delivery"] = detached_runs.BUSY_WORKER_RESULT
         self.case.fixture.world.locations[pane]["agent_status"] = "working"
         with detached_runs.record_lock(path):
             atomic_file.write_text_atomic(path, json.dumps(record))
-        deferred = order.startswith("result still deferred") or order == "legacy record"
         if deferred:
             self.case.agent.complete(pane)
         else:
@@ -4447,7 +4447,7 @@ class TurnEndTests(unittest.TestCase):
             "run_id": log.stem, "worker": row.name, "staff_id": row.id, "status": "finished",
             "started_at": 0, "pid": 0, "command": ["true"], "label": "private verification",
             "log": str(log), "session_dir": str(run), "director_dir": str(run), "done_message_file": "",
-            "pane_dispatch_id": "earlier-pass", "delivery": "deferred: worker is working",
+            "pane_dispatch_id": "earlier-pass",
             "exit_code": 0, "finished_at": datetime.now(timezone.utc).isoformat(),
         }
         atomic_file.write_text_atomic(log.with_suffix(".json"), json.dumps(record))
