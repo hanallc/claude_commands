@@ -1653,7 +1653,7 @@ Temporary checkouts use their own fetches and refs.
     The registry paths are `CONFIG`, `NOTIFIER_STATE_DIR`, `SHOWRUNNER_STATE_DIR`, `SESSIONS`, and `SEND`.
 - `ImmutableGitSeed.create(root, branch, author, email, files)` builds one checkout plus a bare origin per test class, with `GIT_CONFIG_GLOBAL=/dev/null`. `copy_to(checkout, origin)` copies both trees and repoints the remote, so each case has private refs, config, index and origin without re-running git setup.
 - Converted modules retain a `subprocess_cli=True` case for parsing, exit status, and executable behavior.
-  `scripts.mac_test.test_offload` imports `scripts.production.cli_fixture` by package name.
+  `scripts.mac_test.test_offload_claims` and `scripts.mac_test.test_offload_commands` import `scripts.production.cli_fixture` by package name.
 
 **Session host fakes.** Production, message, and shutdown tests use `scripts/herdr/fake_herdr.py` through `HERDR_BIN`.
 They also use `scripts/production/fake_unit_host.py`.
