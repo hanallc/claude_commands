@@ -11445,11 +11445,11 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                                    delivery_id=options.delivery_id if isinstance(owner, staff.StaffOwner) else "")
             if (isinstance(result, (UncertainRelayDelivery, RelayTransportFailure))
                     and _can_keep_transport(options, message, pause_delivery)):
-                address = (staff_queue_key(owner.staff_id) if isinstance(owner, staff.StaffOwner)
-                           else f"codex:{route.thread_id}")
+                address = f"codex:{route.thread_id}"
+                queue_owner = staff_queue_key(owner.staff_id) if isinstance(owner, staff.StaffOwner) else address
                 message.acceptance.start()
                 enqueue(replace(message, to=address, review_queue_recipient=stable.value), result.detail, started,
-                        recipient=StableRecipient(address), order=order, membership=membership)
+                        recipient=StableRecipient(queue_owner), order=order, membership=membership)
                 # The local queue has the message. Release the delivery ID for a retry on the current owner.
                 _save_transport_proof(message.acceptance, "rejected")
                 result = QueuedHandoff("kept", result.detail)

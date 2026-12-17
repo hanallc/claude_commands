@@ -1657,9 +1657,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     else:
                         self.assertEqual(result.outcome, "kept", result.detail)
                         self.assertFalse(staff.delivery_recorded(identity, key))
-                        self.assertEqual(send.send(options).outcome, "skipped")
-                        self.assertEqual(len(send.read_queue(send.queue_for(address))), 1)
-                        self.assertIn("Staff notice.", send.pending(address))
+                        queued, = send.read_queue(send.queue_for(address))
+                        self.assertEqual((queued["key"], queued["text"]), (key, "Staff notice."))
+                        retry = send.send(options)
+                        self.assertEqual(retry.outcome, "kept", retry.detail)
+                        self.assertFalse(staff.delivery_recorded(identity, key))
+                        saved, = send.read_queue(send.queue_for(address))
+                        self.assertEqual((saved["key"], saved["text"]), (key, "Staff notice."))
+                        self.assertEqual(send.pending(address).count("Staff notice."), 1)
                         self.assertEqual(send.pending(address), "")
 
     def test_staff_once_key_retries_expired_receipts_and_keeps_the_legacy_skip(self) -> None:

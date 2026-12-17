@@ -514,7 +514,7 @@ class QualifiedRecoveryTests(StaffTestCase):
                                          text="Fixture notice unconfirmed on the first host")
             self.assertEqual(send.send(ambiguous).outcome, "kept")
             self.assertFalse(staff.delivery_recorded(director.id, ambiguous.delivery_id))
-            queued, = send.read_queue(send.queue_path(send.staff_queue_key(director.id)))
+            queued, = send.read_queue(send.queue_for(f"codex:{first.current_session}"))
             self.assertEqual((queued["key"], queued["text"]), (ambiguous.delivery_id, ambiguous.text))
             busy = options._replace(delivery_id=f"{prefix}-busy-pane", text=pane_notice)
             lock_target = send.Message(f"codex:{first.current_session}", prefix, "", pane_notice, busy.delivery_id)
