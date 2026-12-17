@@ -2624,10 +2624,40 @@ def codex_pane_unconfirmed(pending: dict[str, PendingDelivery], addresses: tuple
     return False
 
 
-def pending_deliveries(state: KeyState) -> dict[str, PendingDelivery]:
-    """Read legacy pending timestamps with the default delivery limit."""
-    return {recipient: PendingDelivery(started=mark, limit_seconds=delivery_timeout()) if isinstance(mark, str) else mark
-            for recipient, mark in state.get("pending", {}).items()}
+def pending_deliveries(state: KeyState, *, include_failed: bool = True) -> dict[str, PendingDelivery]:
+    """Key checks need failed markers to distinguish a claim timestamp from acceptance."""
+    attempts: dict[str, PendingDelivery] = {}
+    for recipient, mark in state.get("pending", {}).items():
+        if isinstance(mark, str):
+            mark = PendingDelivery(started=mark, limit_seconds=delivery_timeout())
+        claim = mark.get("postmaster")
+        if not include_failed and claim and claim["stage"] == "resolved" and claim["outcome"] == "failed":
+            continue
+        attempts[recipient] = mark
+    return attempts
+
+
+class KeptReceipt(Enum):
+    UNUSED = "unused"
+    PENDING = "pending"
+    FAILED = "failed"
+    ACCEPTED = "accepted"
+
+
+def kept_receipt_status(state: KeyState | None) -> KeptReceipt:
+    """Replace a receipt only when all its attempts failed."""
+    if state is None:
+        return KeptReceipt.UNUSED
+    if state.get("once_accepted") or state.get("once_confirmed"):
+        return KeptReceipt.ACCEPTED
+    attempts = pending_deliveries(state, include_failed=False)
+    for attempt in attempts.values():
+        claim = attempt.get("postmaster")
+        if claim and claim["stage"] == "resolved" and claim["outcome"] in ("delivered", "queued"):
+            return KeptReceipt.ACCEPTED
+    if attempts:
+        return KeptReceipt.PENDING
+    return KeptReceipt.FAILED if state.get("pending") else KeptReceipt.UNUSED
 
 
 def release_postmaster_claim(state: KeyState, recipient: str, pending: PendingDelivery) -> None:
@@ -4478,13 +4508,14 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                     elif kept_states is None:
                         kept_states = read_key_states(require_readable=True)
                 prior = kept_states.get(kept_receipt) if kept_receipt and kept_states is not None else None
-                if matches and kept_receipt and prior and (prior.get("once_accepted") or prior.get("once_confirmed")):
+                receipt_status = kept_receipt_status(prior)
+                if matches and kept_receipt and receipt_status is KeptReceipt.ACCEPTED:
                     # deliver-kept sent it and stopped before it removed the entry: drop it, do not show it twice.
                     identified.append(row)
                     sent_kept_receipts.append(kept_receipt)
                     sent_kept.append(entry)
                     continue
-                if matches and prior and pending_deliveries(prior):
+                if matches and receipt_status is KeptReceipt.PENDING:
                     matches = False
                 if matches and entry.get("kept_after_busy") and (key := entry["key"]) is not None:
                     if kept_states is None:
@@ -9995,6 +10026,7 @@ def claim_kept(member: staff.StaffRow) -> tuple[list[Path], list[QueuedMessage],
         queues = {path: _read_queue_rows(path) for path in sorted(folder.glob("*.jsonl"))}
         sent: list[QueuedMessage] = []
         saved = kept_claim(owner)
+        pending_receipts: set[str] = set()
         for path, rows in queues.items():
             for row in rows:
                 if not isinstance(row, ReadableQueueRow):
@@ -10003,14 +10035,19 @@ def claim_kept(member: staff.StaffRow) -> tuple[list[Path], list[QueuedMessage],
                 if not entry.get("kept_after_busy") or _saved_mailbox_key(entry) != owner:
                     continue
                 old = entry.get("kept_receipt", "")
-                prior = states.get(old, {"last": {}})
-                if old and (prior.get("once_accepted") or prior.get("once_confirmed")):
+                status = kept_receipt_status(states.get(old)) if old else KeptReceipt.UNUSED
+                if status is KeptReceipt.ACCEPTED:
                     sent.append(entry)
                     continue
+                if status is KeptReceipt.FAILED:
+                    # The claim file assigns the replacement. Preserve the failed key record.
+                    del entry["kept_receipt"]
+                elif status is KeptReceipt.PENDING:
+                    pending_receipts.add(old)
                 key = entry["key"]
                 if key:
-                    status = kept_key_status(entry, states.get(key, {"last": {}}), addresses)
-                    if isinstance(status, RepeatAccepted):
+                    key_status = kept_key_status(entry, states.get(key, {"last": {}}), addresses)
+                    if isinstance(key_status, RepeatAccepted):
                         sent.append(entry)
                         continue
                 if path not in paths:
@@ -10023,7 +10060,7 @@ def claim_kept(member: staff.StaffRow) -> tuple[list[Path], list[QueuedMessage],
         # Keep an uncertain attempt intact until its receipt resolves.
         for entry in entries:
             old = entry.get("kept_receipt", "")
-            if old and pending_deliveries(states.get(old, {"last": {}})):
+            if old in pending_receipts:
                 receipt = old
                 subset = [item for item in entries if item.get("kept_receipt") == old]
                 if len(subset) != len(entries):

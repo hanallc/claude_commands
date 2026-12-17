@@ -14380,6 +14380,86 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         self.assertLess(message.text.index("First report."), message.text.index("Second report."))
         self.assertEqual(self.kept_entries(member), [])
 
+    def failed_kept_receipt(self, member: staff.StaffRow) -> str:
+        owner = send.staff_queue_key(member.id)
+        at = send.now()
+        message = send.Message(member.name, "fixture", "", "Saved report.", None)
+        send.enqueue(message, "busy", at, recipient=send.StableRecipient(owner), kept_after_busy=True)
+        _, entries, receipt = send.claim_kept(member)
+        self.assertEqual(len(entries), 1)
+        failed = send.ResolvedPostmaster(stage="resolved", outcome="failed", entry_id="old",
+                                         owner_pid=1, owner_start="1")
+        attempt = send.PendingDelivery(started=at.isoformat(), limit_seconds=40, once_per_key=True,
+                                       relay_failed=True, relay_tries=4, postmaster=failed)
+        with send.key_states() as states:
+            states[receipt] = {"last": {owner: at.isoformat()}, "pending": {owner: attempt}}
+        return receipt
+
+    def test_failed_kept_receipt_gets_a_new_receipt_and_drains_once(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        failed = self.failed_kept_receipt(member)
+        original = send.read_key_states()[failed]
+        with mock.patch.object(review_hold, "start_kept_delivery"):
+            self.assertEqual(send.deliver_kept(member.id), 0)
+            self.assertEqual(send.deliver_kept(member.id), 0)
+        delivered, = self.relayed
+        self.assertEqual(delivered.text, "Saved report.")
+        self.assertTrue(delivered.key and delivered.key.startswith("kept:"))
+        self.assertNotEqual(delivered.key, failed)
+        self.assertEqual(self.kept_entries(member), [])
+        self.assertEqual(send.read_key_states()[failed], original)
+
+    def test_failed_kept_receipt_does_not_exclude_newer_mail(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        failed = self.failed_kept_receipt(member)
+        message = send.Message(member.name, "fixture", "", "Newer report.", None)
+        send.enqueue(message, "busy", send.now() + timedelta(minutes=1),
+                     recipient=send.StableRecipient(send.staff_queue_key(member.id)), kept_after_busy=True)
+        with mock.patch.object(review_hold, "start_kept_delivery"):
+            self.assertEqual(send.deliver_kept(member.id), 0)
+        delivered, = self.relayed
+        self.assertNotEqual(delivered.key, failed)
+        self.assertLess(delivered.text.index("Saved report."), delivered.text.index("Newer report."))
+        self.assertEqual(self.kept_entries(member), [])
+        self.assertIn(failed, send.read_key_states())
+
+    def test_accepted_kept_receipt_overrides_a_failed_attempt(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        for confirmed in (False, True):
+            with self.subTest(confirmed=confirmed):
+                receipt = self.failed_kept_receipt(member)
+                with send.key_states() as states:
+                    if confirmed:
+                        states[receipt]["once_confirmed"] = True
+                    else:
+                        states[receipt]["once_accepted"] = True
+                self.assertEqual(send.deliver_kept(member.id), 0)
+                self.assertEqual(self.kept_entries(member), [])
+                self.assertEqual(self.relayed, [])
+
+    def test_pending_releases_a_failed_receipt_but_preserves_an_uncertain_attempt(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session(str(member.current_session), "recipient")
+        receipt = self.failed_kept_receipt(member)
+        claim = send.RelayAcceptanceUnconfirmed(stage="relay-unconfirmed", entry_id="new",
+                                                owner_pid=1, owner_start="1")
+        with send.key_states() as states:
+            states[receipt].setdefault("pending", {})["other"] = send.PendingDelivery(
+                started=send.now().isoformat(), limit_seconds=40, postmaster=claim)
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": str(member.current_session)}):
+            self.assertEqual(send.pending(None), "")
+            _, entries, selected = send.claim_kept(member)
+            self.assertEqual(selected, receipt)
+            self.assertEqual(len(entries), 1)
+            with send.key_states() as states:
+                del states[receipt].setdefault("pending", {})["other"]
+            self.assertIn("Saved report.", send.pending(None))
+            self.assertEqual(send.pending(None), "")
+        self.assertIn(receipt, send.read_key_states())
+
     def test_failed_kept_group_remains_in_pending_without_a_second_copy(self) -> None:
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")
