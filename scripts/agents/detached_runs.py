@@ -6237,6 +6237,17 @@ def command_finish_folder(args: argparse.Namespace) -> int:
     with local_release_waiter(runs, queue) as changes:
         while True:
             changes.arm()
+            with cancellation.deferred_stops():
+                for slot, (path, child) in list(deliveries.items()):
+                    cancellation.check()
+                    status = child.poll()
+                    if status is None:
+                        continue
+                    del deliveries[slot]
+                    if status == os.EX_CONFIG:
+                        delivery_blocked = True
+                    elif status not in (0, FINISH_RETRY_NOW):
+                        delivery_due[path] = time.monotonic() + delay
             now = time.monotonic()
             next_attempt = now + delay
             active = False
@@ -6299,21 +6310,6 @@ def command_finish_folder(args: argparse.Namespace) -> int:
                 except (OSError, ValueError, SystemExit) as error:
                     print(f"detached_runs: {path.stem}: result completion failed: {error}", file=sys.stderr)
                     active = True
-            completed = False
-            with cancellation.deferred_stops():
-                for slot, (path, child) in list(deliveries.items()):
-                    cancellation.check()
-                    status = child.poll()
-                    if status is None:
-                        continue
-                    del deliveries[slot]
-                    completed = True
-                    if status == os.EX_CONFIG:
-                        delivery_blocked = True
-                    elif status not in (0, FINISH_RETRY_NOW):
-                        delivery_due[path] = time.monotonic() + delay
-            if completed:
-                continue
             # The oldest result keeps its place while it waits for a worker event.
             ready = {slot: item for slot, item in ready.items() if _delivery_job(item[1]).is_symlink()}
             if not delivery_blocked:

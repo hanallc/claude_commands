@@ -1890,7 +1890,13 @@ class DetachedRunsTests(unittest.TestCase):
             job.symlink_to(target)
             return 0
 
-        def status() -> int:
+        running = True
+
+        def status() -> int | None:
+            nonlocal running
+            if running:
+                running = False
+                return None
             job.unlink()
             return 0
 
