@@ -2743,10 +2743,16 @@ class TurnEndTests(unittest.TestCase):
         self.case.agent.complete(pane)
         _, live = self.case.detached_record(row, "unrelated")
         live.update(status="running", pane_dispatch_id="other-pass")
+        _, own = self.case.detached_record(row, "own")
+        own.update(status="running", pane_dispatch_id=instance)
         parent = self.case.fixture.parent
-        with (patch.object(detached_runs, "live_runs", return_value=[live]),
+        with (patch.object(detached_runs, "live_runs", return_value=[live, own]) as runs,
               worker_panes.worker_lock(parent.id, staff.WorkerName.parse(row.name)) as hold):
             assert isinstance(hold, worker_panes.WorkerLockHold)
+            recovery = turn_end.recover_completion(row, parent, run, hold, record=staff.snapshot(),
+                                                   pane=worker_panes.KeepCompletedPane.KEEP)
+            self.assertIs(recovery, worker.CompletionRecovery.WAITING_ON_RUNS)
+            runs.return_value = [live]
             recovery = turn_end.recover_completion(row, parent, run, hold, record=staff.snapshot(),
                                                    pane=worker_panes.KeepCompletedPane.KEEP)
             self.assertIs(recovery, worker.CompletionRecovery.NO_PENDING_NOTICE)

@@ -658,14 +658,18 @@ def dispatch_receipt(row: staff.StaffRow, line: str, dispatch_id: str, *,
         reply = verified.reply
     else:
         reply = transcript.receipt
-    if (not stopped and isinstance(reply, (DispatchSubmitted, DispatchComplete))
+    if (isinstance(reply, (DispatchSubmitted, DispatchComplete))
             and not (isinstance(pane_pass, worker_panes.PassDetachedResults) and pane_pass.live_runs_checked)):
         live = detached_runs.live_runs(run / detached_runs.DETACHED_RUNS_DIR, row.name, identity=row.id)
         if live:
-            instance = (passed or worker_panes.worker_pass(row, run)).get("instance_id")
-            if (instance and all(item.get("pane_dispatch_id") == instance and not item.get("stop_pass_requested")
-                                 and not item.get("self_stop") for item in live)):
-                return DispatchWaitingForRuns(tuple(sorted(item["run_id"] for item in live)), True, reply, can_park=True)
+            instance = (pane_pass.instance_id if not isinstance(pane_pass, CurrentPanePass)
+                        else (passed or worker_panes.worker_pass(row, run)).get("instance_id"))
+            # Older runs can delay completion. Only an explicit pass ID permits parking.
+            own = [item for item in live if item.get("pane_dispatch_id", instance) == instance]
+            if instance and own:
+                can_park = not stopped and all(item.get("pane_dispatch_id") == instance
+                    and not item.get("stop_pass_requested") and not item.get("self_stop") for item in live)
+                return DispatchWaitingForRuns(tuple(sorted(item["run_id"] for item in own)), True, reply, can_park=can_park)
     return reply
 
 
