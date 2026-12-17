@@ -1289,7 +1289,7 @@ class ReviewPageTests(unittest.TestCase):
                          [review_items.ReviewType.RESPONSE, *[case[2] for case in cases[1:]]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
-    @patch.object(record_store, "list_keeper", new=lambda *_args, **_kwargs: None)
+    @patch.object(record_store, "list_keeper", new=Mock(return_value=None))
     def test_old_review_tab_refreshes_a_response_as_a_question(self) -> None:
         owner = self.ready_submission_recipient()
         request = self.submission_request(new_item_dialog.SubmissionKind.QUESTION, owner.id)
@@ -12919,7 +12919,7 @@ window.fetch=async(url,options={})=>{
                 markup = page.replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>', 1)
                 self.assertEqual(self.firefox_probe_results(markup.encode()), [[]])
 
-    @patch.object(record_store, "list_keeper", new=lambda *_args, **_kwargs: None)
+    @patch.object(record_store, "list_keeper", new=Mock(return_value=None))
     def new_item_filter_page(self, kind: new_item_dialog.SubmissionKind | Literal['enhancement'], *,
                              matches_filters: bool = False, hold_review_only: bool = False,
                              clears_hidden_notice: bool = False) -> bytes:

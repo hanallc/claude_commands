@@ -972,8 +972,8 @@ class RefusedActionTests(RefusedActionFixture):
         self.file("move")
         question, = self.questions()
         text = question.path.read_text()
-        fields = json.loads(next(line.removeprefix("registration: ") for line in text.splitlines()
-                                 if line.startswith("registration: ")))
+        fields = cast(dict[str, object], json.loads(next(line.removeprefix("registration: ") for line in text.splitlines()
+                                 if line.startswith("registration: "))))
         del fields["review_id"]
         _ = question.path.write_text("\n".join("registration: " + json.dumps(fields) if line.startswith("registration: ")
                                               else line for line in text.splitlines()) + "\n")
