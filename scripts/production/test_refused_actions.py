@@ -999,15 +999,17 @@ class RefusedActionTests(RefusedActionFixture):
         del fields["review_id"]
         _ = question.path.write_text("\n".join("registration: " + json.dumps(fields) if line.startswith("registration: ")
                                               else line for line in text.splitlines()) + "\n")
-        with redirect_stderr(io.StringIO()):
-            question, = self.questions()
-            self.assertNotIn("review_id", question.item)
-            now = datetime.fromtimestamp(NOW, timezone.utc)
-            withdrawal = update_registration.ListQuestionWithdrawal(
-                list_destination.ListDestination(PRODUCER.id, 1), PRODUCER.id, "List", "The request is obsolete.",
-                now, update_registration.WithdrawalListState.CHECK_LOG)
-            with update_registration.wrap_question_locks(question.owner):
-                saved = update_registration.save_list_question_withdrawal(question, withdrawal)
+        question, = self.questions()
+        self.assertNotIn("review_id", question.item)
+        now = datetime.fromtimestamp(NOW, timezone.utc)
+        withdrawal = update_registration.ListQuestionWithdrawal(
+            list_destination.ListDestination(PRODUCER.id, 1), PRODUCER.id, "List", "The request is obsolete.",
+            now, update_registration.WithdrawalListState.CHECK_LOG)
+        # Only the withdrawal of this old note lacks a number. New filings must fail.
+        with (update_registration.wrap_question_locks(question.owner),
+              patch.object(record_store.LockedRecordNumbers, "next_id", side_effect=OSError("No number.")),
+              redirect_stderr(io.StringIO())):
+            saved = update_registration.save_list_question_withdrawal(question, withdrawal)
         self.assertEqual(saved.status, "closed")
         self.assertNotIn("review_id", saved.item)
         self.assertEqual(self.questions(), [saved])
