@@ -64,6 +64,7 @@ class AssignmentOperation(StrEnum):
 @final
 class Arguments(argparse.Namespace):
     role: str = ""
+    resume: bool = False
     request_id: str = ""
     profile_name: str = ""
     document: list[str] = []
@@ -161,6 +162,7 @@ def parse_arguments(arguments: list[str] | None = None) -> Arguments:
     parser = argparse.ArgumentParser(prog="assign.sh", allow_abbrev=False)
     _ = parser.add_argument("--role", required=True,
                             choices=("implement", "test", "fix", "review", "research", "propose", "designer", "reviewer"))
+    _ = parser.add_argument("--resume", action="store_true")
     for option in ("request-id", "profile-name"):
         _ = parser.add_argument("--" + option, default="")
     for option in ("document", "prior-finding", "ruling", "nate-decision"):
@@ -191,10 +193,16 @@ def parse_arguments(arguments: list[str] | None = None) -> Arguments:
     _ = parser.add_argument("--image", action="append", default=[])
     args = parser.parse_args(argv, namespace=Arguments())
     if args.role in ("designer", "reviewer"):
-        if not args.request_id.strip() or not args.prompt or args.new_worker or args.to or args.parent or args.policy:
-            parser.error("a document job requires --request-id and --prompt and chooses its own worker address")
+        if args.resume and (len(args.document) != 1 or not args.document[0].strip()):
+            parser.error("--resume requires exactly one --document")
+        if not args.resume and not args.request_id.strip():
+            parser.error("a fresh document job requires --request-id")
+        if not args.prompt or args.new_worker or args.to or args.parent or args.policy:
+            parser.error("a document job requires --prompt and chooses its own worker address")
         if args.target != "staff-worker" or args.operation is not AssignmentOperation.DISPATCH or args.model or args.effort:
             parser.error("a document job uses its configured profile and the staff dispatch route")
+    elif args.resume:
+        parser.error("--resume requires --role designer or --role reviewer")
     elif args.request_id or args.profile_name or args.document or args.prior_finding or args.ruling or args.nate_decision:
         parser.error("document job options require --role designer or --role reviewer")
     if args.role in ("research", "propose"):
@@ -1544,18 +1552,27 @@ def execute_document_job(args: Arguments, role: staff.DocumentJobRole) -> int:
     from scripts.astra import astra_work
     from scripts.herdr import herdr_types
     from scripts.production import document_job, staff, worker_admission
-    from scripts.production.development_roles import document_job_admits
 
     try:
         record = staff.snapshot()
         parent = document_job.verified_document_job_caller(record, staff.runtime_id())
-        identity = astra_work.document_job_id(parent.id, args.request_id)
-        folder = astra_work.job_folder(identity)
         checkout = Path(args.cwd).expanduser().resolve()
         prompt_path = Path(args.prompt).expanduser().resolve()
         paths_file = os.path.abspath(Path(args.paths).expanduser()) if args.paths else ""
         if not checkout.is_dir():
             raise ValueError("--cwd must be a directory")
+        if args.resume:
+            from scripts.astra import astra_review, design_roles
+
+            document = astra_work.job_path(checkout, args.document[0])
+            design = design_roles.require_held_role(document, role)
+            if role == "reviewer":
+                return astra_review.held_review(design, prompt_path.read_text(encoding="utf-8"), astra_work.StandaloneWork())
+            submitted = design_roles.resume(design.placement.design_id + "/designer", prompt_path)
+            design_roles.submitted_review(submitted.reply, submitted.run)
+            return 0
+        identity = astra_work.document_job_id(parent.id, args.request_id)
+        folder = astra_work.job_folder(identity)
         prompt_bytes = prompt_path.read_bytes()
         paths_bytes = Path(paths_file).read_bytes() if paths_file else b""
         prompt = prompt_bytes.decode("utf-8")
@@ -1583,9 +1600,6 @@ def execute_document_job(args: Arguments, role: staff.DocumentJobRole) -> int:
                 if not staff.same_worktree_host(saved_host.host, remote.local_machine()):
                     print(f"Document job {identity} is recorded on {saved_host.host} at {folder}.")
                     return 0
-            elif not document_job_admits(parent.kind):
-                refuse("Fresh document jobs require an admitted producer, showrunner or unit. "
-                       + f"This host uses held design roles. {staff.HELD_DESIGN_HELP}")
             revisions = dict(inputs)
             for path in allowed:
                 revisions[path] = astra_work.job_revision(checkout, path)

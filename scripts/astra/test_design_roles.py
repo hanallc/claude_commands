@@ -1,7 +1,7 @@
 """Exercise durable design identity with local stores and private pane fixtures."""
 from __future__ import annotations
 
-from scripts.production import development_roles, staff, worker_admission
+from scripts.production import staff, worker_admission
 from scripts.production.staff_test_support import (
     fixture_member, fixture_runtime_id, fixture_unit_location, fixture_session, fixture_worker,
     showrunner_relationship, unit_membership,
@@ -38,7 +38,7 @@ from scripts.lib import unit_runs
 from scripts.whoami import agent_accounts  # noqa: E402
 from scripts.lib import conf
 from scripts.lib.stop_injection_test_support import InjectedStop, stop_once
-from scripts.lint.memory_test_support import commit_config_fixture, write_config_fixture
+from scripts.lint.memory_test_support import write_config_fixture
 
 Role = Literal["designer", "reviewer"]
 
@@ -85,39 +85,32 @@ class DesignRoleConfigTests(unittest.TestCase):
             local.assert_called_once_with("register", payload)
             remote.assert_not_called()
 
-    def test_legacy_or_missing_new_open_refuses_without_a_committed_value(self) -> None:
-        for row in ("new_open=yes\n", ""):
-            with self.subTest(row=row):
-                _ = self.config.write_text("host=natedev\n" + row, encoding="utf-8")
-                with conf.diagnostics(report=False), \
-                        self.assertRaisesRegex(design_roles.RoleRefused, "new_open.*no usable committed value") as caught:
-                    _ = design_roles.open_role("fixture", "design.md", "designer", "design")
-                self.assertIsInstance(caught.exception.__cause__, conf.Unusable)
-                with conf.diagnostics(report=False):
-                    self.assertFalse(development_roles.live_document_jobs_enabled())
-
-    def test_legacy_or_missing_new_open_recovers_a_committed_refusal(self) -> None:
-        _ = write_config_fixture(self.config, "new_open=false\n")
-        commit_config_fixture(self.config)
-        for row in ("new_open=yes\n", ""):
-            with self.subTest(row=row):
-                _ = self.config.write_text("host=natedev\n" + row, encoding="utf-8")
-                with conf.diagnostics(report=False) as warnings, \
-                        self.assertRaisesRegex(design_roles.RoleRefused, "new role opens and adoptions are disabled"):
-                    _ = design_roles.open_role("fixture", "design.md", "designer", "design")
-                self.assertTrue(any("new_open" in warning for warning in warnings), warnings)
-
-    def test_live_document_jobs_follow_a_recovered_committed_false(self) -> None:
-        _ = write_config_fixture(self.config, "new_open=false\n")
-        commit_config_fixture(self.config)
-        _ = self.config.write_text("host=natedev\nnew_open=yes\n", encoding="utf-8")
-        with conf.diagnostics(report=False) as warnings:
-            self.assertTrue(development_roles.live_document_jobs_enabled())
-        self.assertTrue(any("new_open" in warning for warning in warnings), warnings)
-
 
 @final
 class HeldRolePaneTests(HeldRolePaneCase):
+
+    def test_assign_resume_dispatches_only_to_the_requested_held_role(self) -> None:
+        from scripts.production import document_job
+
+        parent = self.panes.command_case.fixture.parent
+        prompt = self.panes.command_case.prompt
+        _ = prompt.write_text("Check the design assumptions.")
+        environment = {**os.environ, "CODEX_THREAD_ID": parent.current_session, "CLAUDE_CODE_SESSION_ID": ""}
+        for role in ("designer", "reviewer"):
+            with self.subTest(role=role), patch.object(document_job, "open_document_job") as fresh:
+                args = ["--role", role, "--resume", "--document", "design.md", "--prompt", str(prompt)]
+                missing = self.panes.assign(args, env=environment)
+                self.assertEqual((missing.returncode, len(missing.stderr.splitlines())), (2, 1), missing.stderr)
+                self.assertIn(f"no held {role}", missing.stderr)
+                design = self.panes.open(role)
+                with patch.object(design_roles, "dispatch_turn", wraps=design_roles.dispatch_turn) as dispatch:
+                    result = self.panes.assign(args, env=environment)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                dispatch.assert_called_once()
+                self.assertEqual(dispatch.call_args.args[1], role)
+                self.assertIn("Check the design assumptions.", cast(Path, dispatch.call_args.args[2]).read_text())
+                fresh.assert_not_called()
+                self.panes.finish(design, role)
 
     def test_configured_checkout_at_a_unit_path_keeps_independent_ownership(self) -> None:
         parent = self.panes.command_case.fixture.parent

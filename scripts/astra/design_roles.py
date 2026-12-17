@@ -41,7 +41,7 @@ from scripts.direct import plan_history, recorder_state
 from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import staff
-from scripts.production.development_roles import base_kind, new_roles_open
+from scripts.production.development_roles import base_kind
 
 ROOT = Path(__file__).resolve().parents[2]
 Role = Literal['designer', 'reviewer']
@@ -1086,20 +1086,9 @@ def refresh_census(design_id: str) -> None:
         _project_hold(design, instance.role, record)
 
 
-def _allow_new_roles() -> None:
-    try:
-        open_now = new_roles_open()
-    except conf.Unusable as error:
-        raise RoleRefused(str(error)) from error
-    if not open_now:
-        raise RoleRefused("new role opens and adoptions are disabled; keep existing identities and evidence. "
-                          + staff.HELD_DESIGN_HELP)
-
-
 def open_role(repository: str, document: str, role: Role, area: str, *,
               host: str = '', binding: Binding = UNBOUND, request_id: str = '') -> HeldDesign:
     """Reserve identity before creation; retries never make a replacement thread."""
-    _allow_new_roles()
     if _private_start(state_root()):
         _ = _private_start(Path.home())
         _ = _private_start(ownership_root())
@@ -1617,6 +1606,16 @@ def held_document(document: Path) -> HeldDesign | NotHeldDocument:
     if len(found) > 1:
         raise RoleRefused('document has more than one held identity; recovery required')
     return found[0] if found else NotHeldDocument()
+
+
+def require_held_role(document: Path, role: Role) -> HeldDesign:
+    design = held_document(document)
+    if isinstance(design, HeldDesign) and any(
+        item.role == role and isinstance(item.lifecycle, HeldWorker) and not isinstance(item.lifecycle, RoleEnded)
+        for item in design.roles
+    ):
+        return design
+    raise RoleRefused(f"The document has no held {role}. {staff.HELD_DESIGN_HELP}")
 
 
 def unbind_run(run_directory: str) -> None:

@@ -32,10 +32,10 @@ Keep conversations, pending messages and evidence until explicit end.
 Account moves and holder restarts resume the same conversations through the role lifecycle.
 Never replace a lost conversation silently. Adoption uses its recorded transfer and destination.
 Keep the existing checkpoint, visual check and gate order.
-In `config/design_roles.conf`, `new_open=true` permits new held roles and adoptions.
-Set `new_open=false` on both hosts to block new held roles and adoptions.
-This setting also starts a fresh document job for each live caller on either host.
-A `new_open.<host>` value overrides the setting on that host.
+Use `design_roles.py open` to open a held role.
+A fresh request leaves existing held roles intact.
+Use `/astra_review --resume <document>` to continue a held review.
+For `assign.sh`, use `--resume --role designer` or `--resume --role reviewer` with one `--document` and a `--prompt` file.
 Finish active turns through the holder lifecycle.
 Keep placements, fences, pending input, prompts, replies and unfinished reservations.
 Keep adopted ownership at its destination unless a reverse transfer proves no destination writer.

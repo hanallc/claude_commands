@@ -619,8 +619,6 @@ class WorkerPaneTests(StaffTestCase):
         self.assertEqual(world.binary, MISSING_HERDR_BIN)
 
     def test_ordinary_worker_start_refuses_a_live_document_job(self) -> None:
-        configuration = Path(os.environ["CONF_DIR"]) / "design_roles.conf"
-        _ = write_config_fixture(configuration, "new_open=false\n")
         job_id = "a" * 64
         _ = staff.reserve_document_job_host(self.parent, job_id, "b" * 64, "natedev")
         name = staff.WorkerName.parse("document-review")
@@ -630,7 +628,7 @@ class WorkerPaneTests(StaffTestCase):
         with patch.object(herdr, "launch_prepared_agent", side_effect=AssertionError("ordinary client started")):
             result = worker_panes.start_or_resume(self.parent.id, name, "review")
         self.assertEqual(result, worker_panes.AdmissionRefused("A document job cannot resume as an ordinary worker.\n" +
-            "Run `/astra_review --retry <run folder>` or repeat the original `assign.sh` command with the same request ID."))
+            "Use `--resume` only for held roles. Run `/astra_review --retry <run folder>` or repeat the original `assign.sh` request."))
 
     @property
     def parent(self) -> staff.StaffRow:
