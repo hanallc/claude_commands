@@ -2721,6 +2721,15 @@ def _mac_busy_refusal(destination: placement.PlacementDestination,
     return NoMacBusyRefusal()
 
 
+def _permission_holder(request: wire.PlacementRequest) -> wire.RunIdentity:
+    """The run that holds a machine permission: the step's run, or the one runner process of a step outside a run (L2602).
+
+    A busy-Mac retry of that process keeps the pin. A new process of the same session is another holder.
+    """
+    run = request.run
+    return run if isinstance(run, wire.RunIdentity) else wire.RunIdentity(request.owner.pid, request.owner.start_time)
+
+
 def _final_mac_busy(destination: placement.PlacementDestination, outcome: placement.AttemptOutcome) -> bool:
     return destination.provider == "mac" and outcome == placement.AttemptCancelled("busy")
 
@@ -10935,7 +10944,7 @@ done
         """
         if not member_id:
             return None
-        run, now, changed = request.run, self.clock.now(), False
+        run, now, changed = _permission_holder(request), self.clock.now(), False
         unused: tuple[str, wire.MachinePermission] | None = None
         for key, permission in list(self.machine_permissions.items()):
             if permission.member_id != member_id:
@@ -10967,15 +10976,14 @@ done
                 for request in self.placement_requests.values() if isinstance(request.run, wire.RunIdentity)}
         return tuple(sorted({*self.placement_requests, *runs, *self.run_steps}))
 
-    def _take_permission(self, key: str, run: wire.RunIdentity | wire.NoRun,
-                         permission: wire.MachinePermission) -> None:
-        """The run takes an unused permission; later steps of the same run keep it until the run ends."""
+    def _take_permission(self, key: str, holder: wire.RunIdentity, permission: wire.MachinePermission) -> None:
+        """The run takes an unused permission; later steps of the same run keep it until the run ends.
+
+        A step outside a run binds it to its one runner process, so a retry of that command keeps the pin (L2602).
+        """
         if isinstance(permission.run, wire.RunIdentity):
             return
-        del self.machine_permissions[key]
-        if isinstance(run, wire.RunIdentity):
-            # Later steps of the same run keep the pin; a step outside a run uses the permission one time.
-            self.machine_permissions[key] = replace(permission, run=run)
+        self.machine_permissions[key] = replace(permission, run=holder)
         print(f"memory admission: producer {permission.producer} pinned this run of {permission.member} "
               + f"to {permission.machine}: {permission.words}", file=sys.stderr, flush=True)
         self.persist()
@@ -10991,7 +10999,7 @@ done
         # An older state names the unit alone; its unit holds one permission.
         held = self._held_permission(key.split("\t", 1)[0], request)
         if held is not None and (held[0] == key or "\t" not in key):
-            self._take_permission(held[0], request.run, held[1])
+            self._take_permission(held[0], _permission_holder(request), held[1])
         self.persist()
 
     def _end_failed_pin(self, assignment: placement.PlacementAssignment, reason: str) -> None:
