@@ -583,12 +583,11 @@ def retire(unit: str) -> None:
     _ = build_folders.unit_folder("validation", unit)
     if not root.is_dir():
         return
+    excluded = build_folders.copy_exclusions()
     for repo in sorted(root.iterdir()):
-        if (repo.name in build_folders.BUILD_ROOT_EXCEPTIONS
-                or repo.name in ("cargo", "paths", "hana-ci")
-                or repo.name.startswith("old-") or repo.is_symlink() or not repo.is_dir()):
+        if excluded(repo.name) or repo.is_symlink() or not repo.is_dir():
             continue
-        folder = build_folders.unit_folder(repo.name, unit)
+        folder = build_folders.unit_folder(repo.name, unit, root=root)
         if folder.is_dir() and not folder.is_symlink():
             report_retained_folder(folder, "the unit retired")
 

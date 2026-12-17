@@ -303,6 +303,11 @@ class Roots:
         unreadable_copies: Callable[[Path, OSError], None] = report_unreadable_copy_folder,
     ) -> Iterator[os.DirEntry[str]]:
         """The entries of root the sweep judges, without retaining the directory."""
+        build = copy_record.build_root()
+        resolved = Path(root).resolve()
+        archive = build_folders.archive_root()
+        if build_folders.archive_path(resolved, build, archive):
+            return
         if root in self.copies:
             for pair in scratch.legacy_copy_pairs(Path(root), unreadable=unreadable_copies):
                 for entry in listing(str(pair), unreadable=unreadable_copies):
@@ -313,12 +318,12 @@ class Roots:
                         if isinstance(removal, (copy_record.Registered, scratch.StaleRemoval)) or (
                                 isinstance(removal, copy_record.NotRegistered) and not os.path.lexists(entry.path)):
                             continue
-                    if not scratch.protected_build_path(path):
+                    if not scratch.protected_build_path(path, archive):
                         yield entry
             return
-        in_build_root = Path(root).resolve().is_relative_to(copy_record.build_root())
+        in_build_root = resolved.is_relative_to(build)
         for entry in listing(root):
-            if in_build_root and scratch.protected_build_path(Path(entry.path)):
+            if in_build_root and scratch.protected_build_path(Path(entry.path), archive):
                 continue
             if root in self.memory and not judged_memory(entry):
                 continue
@@ -1941,6 +1946,8 @@ def sweep(dry_run: bool, roots: Roots, now: float, proc: str = PROC_DIR, *,
 def prune_dataclass_code(root: str, now: float, days: int, result: Sweep, *,
                          plan: removal_guard.RemovalList | removal_guard.ListMode = removal_guard.ListMode.PRINT_ONLY) -> int:
     """List expired dataclass code entries."""
+    if build_folders.archive_path(Path(root).resolve(), copy_record.build_root()):
+        return 0
     if not dataclass_code_usable(root, os.getuid()):
         return 0
     count = 0

@@ -3919,9 +3919,10 @@ def mac_build_outputs(mirror: Path) -> list[MacBuildOutput]:
     build = Path.home().resolve() / "build"
     if build.is_symlink():
         return outputs
+    excluded = build_folders.BUILD_ROOT_EXCEPTIONS.for_scan()
     for repo in mac_child_directories(build):
         check_mac_floor_reader()
-        if repo.name in build_folders.BUILD_ROOT_EXCEPTIONS:
+        if excluded(repo.name):
             continue
         outputs.extend(mac_repository_build_outputs(repo, build))
     return outputs

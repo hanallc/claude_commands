@@ -3702,16 +3702,21 @@ def mirror_blocks(tree: build_folders.AuthorizedRemovalParent) -> int:
 
 def unit_copy_folders(unit: str, repo: Path | None) -> list[Path]:
     """Return the unit's numbered copy folders in one repository, or in every repository."""
+    excluded = build_folders.copy_exclusions()
     if repo is not None:
-        return [build_folders.unit_folder(build_folders.repo_word(repo), unit)]
+        name = build_folders.repo_word(repo)
+        if excluded(name):
+            return []
+        folder = build_folders.unit_folder(name, unit)
+        return [] if folder.parent.is_symlink() or folder.is_symlink() else [folder]
     root = build_folders.build_root()
     try:
         repositories = sorted(root.iterdir())
     except FileNotFoundError:
         return []
     return [folder for repository in repositories
-            if not build_folders.excluded_build_root_child(repository.name) and repository.is_dir()
-            and (folder := build_folders.unit_folder(repository.name, unit, root=root)).is_dir()]
+            if not excluded(repository.name) and repository.is_dir(follow_symlinks=False)
+            and (folder := build_folders.unit_folder(repository.name, unit, root=root)).is_dir(follow_symlinks=False)]
 
 
 def release_unit_copies(unit: str, repo: Path | None, *, on_selected: Callable[[str], None] | None = None) -> None:
