@@ -18,8 +18,9 @@ import sys
 import tempfile
 import threading
 import time
-from typing import TYPE_CHECKING, Protocol
+from typing import Protocol
 
+from scripts.mac_test import command_capture
 from scripts.build_queue.admission_state import SourceAlert
 from scripts.accounts import outage_alerts
 from scripts.alerts import switch
@@ -28,15 +29,13 @@ from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 from scripts.production import duty_alert, staff
 
-if TYPE_CHECKING:
-    from scripts.mac_test.offload import CaptureLaunchGate
 
 
 class AdmissionSenderContext(Protocol):
     """The launch gate and lock that apply while the service sends an alert."""
 
     @property
-    def launch_gate(self) -> CaptureLaunchGate: ...
+    def launch_gate(self) -> command_capture.CaptureLaunchGate: ...
 
     @property
     def active(self) -> threading.Lock: ...
@@ -47,22 +46,20 @@ ALERT_SEND: ContextVar[AdmissionSenderContext | None] = ContextVar("admission_al
 
 def run_admission_sender(command: list[str], *, message: str, timeout: float) -> subprocess.CompletedProcess[str]:
     """Run the sender and its transport in one process group."""
-    from scripts.mac_test import offload
-
     sender = ALERT_SEND.get()
-    controller = offload.ProcessController(launch_gate=sender.launch_gate if sender is not None else None)
+    controller = command_capture.CommandCapture(launch_gate=sender.launch_gate if sender is not None else None)
     with tempfile.TemporaryFile() as source, controller.own_captures():
         _ = source.write(message.encode())
         _ = source.seek(0)
         with sender.active if sender is not None else nullcontext():
             try:
-                result = controller.capture(command, offload.CommandTimeLimit(timeout), stdin=source.fileno(),
+                result = controller.capture(command, command_capture.CommandTimeLimit(timeout), stdin=source.fileno(),
                                             environment={**os.environ, "SEND_REPEAT_NOTICE_JOB": "1"})
-            except offload.CaptureStopped as error:
+            except command_capture.CaptureStopped as error:
                 raise OSError("The service is closing.") from error
-    if isinstance(result, offload.CommandTimedOut):
+    if isinstance(result, command_capture.CommandTimedOut):
         raise subprocess.TimeoutExpired(command, timeout)
-    if isinstance(result, offload.CommandCouldNotStart):
+    if isinstance(result, command_capture.CommandCouldNotStart):
         raise OSError("The alert sender could not start.")
     return subprocess.CompletedProcess(command, result.status, result.stdout, result.stderr)
 

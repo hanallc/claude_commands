@@ -17,6 +17,7 @@ from typing import ClassVar, cast
 import unittest
 from unittest import mock
 
+from scripts.mac_test import command_capture
 from scripts.build_queue import admission_protocol as wire, admission_service as service, execution_identity, placement
 from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls
 from scripts.build_queue.placement_test_support import local_candidate, placement_request
@@ -157,6 +158,25 @@ fi
         self.fixture["run_ssh_status"] = 255
         self.sync_fixture()
 
+    def test_berth_install_with_the_live_socket_does_not_name_it(self) -> None:
+        # The installed scripts refuse ADMISSION_SOCKET, so the live service sends no socket (bob 04:01 +07 Dec 17).
+        from scripts.build_hold import shared_state_defaults
+
+        seen: list[Mapping[str, str]] = []
+
+        def capture(arguments: Sequence[str], *, stdin: int, environment: Mapping[str, str]) -> offload.CommandOutput:
+            self.assertEqual(Path(arguments[1]).name, "mac_queue_run.py")
+            self.assertEqual(stdin, subprocess.DEVNULL)
+            seen.append(dict(environment))
+            return offload.CommandOutput(0, "", "")
+
+        with (mock.patch.object(offload.ProcessController, "capture", side_effect=capture),
+              mock.patch.dict(os.environ, {"ADMISSION_SOCKET": "/elsewhere.sock"})):
+            self.assertEqual(offload.refresh_cargo_berth(offload.ProcessController(),
+                                                         shared_state_defaults.DEFAULT_ADMISSION_SOCKET), "")
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn("ADMISSION_SOCKET", seen[0])
+
     def test_native_lost_run_saves_its_fence_until_the_next_claim_writer(self) -> None:
         self.set_transport_outage()
         result = self.process_command(separate_stderr=True)
@@ -200,7 +220,7 @@ fi
 
         def disconnect(controller: offload.ProcessController, arguments: Sequence[str],
                        cleanup_limit: offload.CleanupAfterVerdict | offload.CleanupOnly
-                       | offload.NoCommandTimeLimit = offload.NO_COMMAND_TIME_LIMIT) -> offload.RemoteRunStatus:
+                       | command_capture.NoCommandTimeLimit = command_capture.NO_COMMAND_TIME_LIMIT) -> offload.RemoteRunStatus:
             result = stream(controller, arguments, cleanup_limit)
             paths = claim_state.state_paths("mac")
             with claim_state.locked(paths.lock):
@@ -690,9 +710,9 @@ fi
         restarted = False
 
         def fixture_copy(active: offload.ProcessController, arguments: Sequence[str],
-                         deadline: offload.CommandDeadline = offload.NO_COMMAND_TIME_LIMIT, *,
+                         deadline: command_capture.CommandDeadline = command_capture.NO_COMMAND_TIME_LIMIT, *,
                          stdin: int | None = None, environment: Mapping[str, str] | None = None, errors: str = "strict"
-                         ) -> offload.CapturedCommandResult:
+                         ) -> command_capture.CapturedCommandResult:
             if arguments[0] != "rsync":
                 return capture(active, arguments, deadline, stdin=stdin, environment=environment, errors=errors)
             destinations.append(arguments[-1])

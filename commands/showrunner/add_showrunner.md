@@ -27,7 +27,7 @@ Run, with the sandbox off:
 Pass `--doc <path>` only when the showrunner has no staff row yet.
 A resume or a rerun reads the doc from the existing row.
 
-Omit both flags to use `showrunner` in `[production.claude]` in `config/models.conf`.
+Omit both flags to use the showrunner profile in `[roles]` in `config/models.conf`.
 Pass both flags to override the default.
 Show the command output.
 Stop if the command exits with a nonzero status.

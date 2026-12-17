@@ -76,7 +76,7 @@ from scripts.agents import worker_lifecycle
 from scripts.build_queue import admission_records
 from scripts.copies import copies
 from scripts.direct import progress_history, recorder_state
-from scripts.herdr import herdr, pane_launch, worker_panes
+from scripts.herdr import pane_reader, herdr, pane_launch, worker_panes
 from scripts.lib import (
     process_group, process_start, conf, berth_board, git_exclude, git_files, git_merge_tree, unit_runs, build_folders,
     waiting_rows, models_registry, registry_rows,
@@ -358,36 +358,36 @@ def save_producer_cleanup(path: Path, cleanup: PendingProducerCleanup) -> None:
 
 def read_producer_cleanup(path: Path, name: str, identity: str) -> PendingProducerCleanup:
     """Read cleanup evidence without observing its former process or pane."""
-    saved = herdr.json_object(cast(object, json.loads(path.read_text())), "producer cleanup")
+    saved = pane_reader.json_object(cast(object, json.loads(path.read_text())), "producer cleanup")
     if saved.get("name") != name or saved.get("session") != identity:
         raise ValueError("producer cleanup targets another name or session")
     processes: list[ProvedStrayProcess] = []
-    for value in herdr.json_items(saved.get("processes"), "cleanup processes"):
-        process = herdr.json_object(value, "cleanup process")
+    for value in pane_reader.json_items(saved.get("processes"), "cleanup processes"):
+        process = pane_reader.json_object(value, "cleanup process")
         pid = process.get("pid")
         if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
             raise ValueError("producer cleanup has an invalid pid")
-        kind = herdr.json_text(process.get("kind"), "cleanup process kind")
+        kind = pane_reader.json_text(process.get("kind"), "cleanup process kind")
         if kind not in ("claude", "codex"):
             raise ValueError("producer cleanup has an invalid agent kind")
-        processes.append(ProvedStrayProcess(pid, herdr.json_text(process.get("started"), "cleanup process start"), kind))
+        processes.append(ProvedStrayProcess(pid, pane_reader.json_text(process.get("started"), "cleanup process start"), kind))
     panes: list[ProvedStrayTerminal] = []
-    for value in herdr.json_items(saved.get("panes"), "cleanup panes"):
-        pane = herdr.json_object(value, "cleanup pane")
-        panes.append(ProvedStrayTerminal(herdr.json_text(pane.get("pane"), "cleanup pane id"),
-            herdr.json_text(pane.get("tab"), "cleanup tab id"),
-            herdr.json_text(pane.get("terminal"), "cleanup terminal id")))
+    for value in pane_reader.json_items(saved.get("panes"), "cleanup panes"):
+        pane = pane_reader.json_object(value, "cleanup pane")
+        panes.append(ProvedStrayTerminal(pane_reader.json_text(pane.get("pane"), "cleanup pane id"),
+            pane_reader.json_text(pane.get("tab"), "cleanup tab id"),
+            pane_reader.json_text(pane.get("terminal"), "cleanup terminal id")))
     matches = saved.get("admission_matches")
     if not isinstance(matches, bool):
         raise ValueError("producer cleanup has no admission match result")
-    transcripts = tuple(Path(herdr.json_text(value, "cleanup transcript"))
-                        for value in herdr.json_items(saved.get("transcripts"), "cleanup transcripts"))
+    transcripts = tuple(Path(pane_reader.json_text(value, "cleanup transcript"))
+                        for value in pane_reader.json_items(saved.get("transcripts"), "cleanup transcripts"))
     if any(not transcript.is_absolute() or transcript.name != identity + ".jsonl" for transcript in transcripts):
         raise ValueError("producer cleanup has an invalid transcript target")
     return PendingProducerCleanup(name, identity,
-        herdr.json_text(saved.get("herdr_session"), "cleanup herdr session"), tuple(processes), tuple(panes), matches,
-        herdr.json_object(saved.get("admission"), "cleanup admission"), transcripts,
-        ProducerCleanupStep(herdr.json_text(saved.get("step"), "cleanup step")))
+        pane_reader.json_text(saved.get("herdr_session"), "cleanup herdr session"), tuple(processes), tuple(panes), matches,
+        pane_reader.json_object(saved.get("admission"), "cleanup admission"), transcripts,
+        ProducerCleanupStep(pane_reader.json_text(saved.get("step"), "cleanup step")))
 
 
 def finish_producer_cleanup(path: Path, cleanup: PendingProducerCleanup, admission: Path) -> int:
@@ -411,7 +411,7 @@ def finish_producer_cleanup(path: Path, cleanup: PendingProducerCleanup, admissi
     save_producer_cleanup(path, cleanup)
     admission_identity = cleanup.admission.get("session_id", "")
     if cleanup.admission_matches and admission_identity in ("", cleanup.session) and admission.exists():
-        saved = herdr.json_object(cast(object, json.loads(admission.read_text())), "producer admission")
+        saved = pane_reader.json_object(cast(object, json.loads(admission.read_text())), "producer admission")
         if saved == cleanup.admission:
             admission.unlink()
             sync_folder(admission.parent)
@@ -419,12 +419,12 @@ def finish_producer_cleanup(path: Path, cleanup: PendingProducerCleanup, admissi
     save_producer_cleanup(path, cleanup)
     for pane in cleanup.panes:
         current = client.pane_row(pane.pane)
-        if isinstance(current, herdr.NoPane):
+        if isinstance(current, pane_reader.NoPane):
             continue
         if current.get("tab_id") != pane.tab:
             raise ValueError(f"{pane.pane}: stray tab identity changed")
         _ = client.close_retained_pane(pane.pane, terminal=pane.terminal, target=cleanup.session)
-        if not isinstance(client.pane_row(pane.pane), herdr.NoPane):
+        if not isinstance(client.pane_row(pane.pane), pane_reader.NoPane):
             raise ValueError(f"{pane.pane}: stray pane closure is incomplete")
     cleanup = replace(cleanup, step=ProducerCleanupStep.TRANSCRIPTS)
     save_producer_cleanup(path, cleanup)
@@ -459,20 +459,20 @@ def stray_producer_panes(client: herdr.Herdr, identity: str) -> list[StrayProduc
             retained_identity = owner.current_session if owner is not None else pane_launch.reference_id(entry)
         if isinstance(observed, herdr.StoppedConversation) and retained_identity != identity:
             continue
-        info = herdr.json_object(client.result("pane", "process-info", "--pane", pane["pane_id"]).get("process_info"),
+        info = pane_reader.json_object(client.result("pane", "process-info", "--pane", pane["pane_id"]).get("process_info"),
                                  "stray pane process info")
-        foreground = herdr.foreground_pane_owner(info)
-        if isinstance(foreground, herdr.UnprovedForegroundOwner):
+        foreground = pane_reader.foreground_pane_owner(info)
+        if isinstance(foreground, pane_reader.UnprovedForegroundOwner):
             continue
-        if isinstance(foreground, herdr.NoForegroundAgent):
+        if isinstance(foreground, pane_reader.NoForegroundAgent):
             matches = (retained_identity == identity
                        and isinstance(client.pane_activity(pane["pane_id"]), herdr.PaneAtShell))
         else:
             matches = (isinstance(observed, herdr.LiveConversation)
                        and foreground.pid in observed.pids and foreground.kind == observed.kind
-                       and herdr.read_foreground_pane_owner(foreground, pane).current_identity == identity)
+                       and pane_reader.read_foreground_pane_owner(foreground, pane).current_identity == identity)
         if matches:
-            selected.append(StrayProducerPane(pane["pane_id"], herdr.json_text(pane.get("terminal_id"), "stray terminal")))
+            selected.append(StrayProducerPane(pane["pane_id"], pane_reader.json_text(pane.get("terminal_id"), "stray terminal")))
     return selected
 
 
@@ -494,7 +494,7 @@ def remove_stray_producer(name: str, session: str) -> int:
         panes = stray_producer_panes(client, identity)
         saved: dict[str, object] = {}
         if admission.exists():
-            saved = herdr.json_object(cast(object, json.loads(admission.read_text())), "producer admission")
+            saved = pane_reader.json_object(cast(object, json.loads(admission.read_text())), "producer admission")
         retained = pane_record.read_strict(client.session)
         admission_identity = saved.get("session_id", "")
         admission_matches = admission_identity == identity
@@ -522,16 +522,16 @@ def remove_stray_producer(name: str, session: str) -> int:
                     found == identity or any(place == pane.pane for pane in panes) for found, place in conflicts):
                 raise ValueError(f"{identity}: session has no producer name or pane proof for {name}")
             for pid in observed.pids:
-                native = herdr.native_process(pid, observed.kind)
+                native = pane_reader.native_process(pid, observed.kind)
                 if native.current_identity != identity:
                     raise ValueError(f"{pid}: stray native identity changed")
                 processes.append(ProvedStrayProcess(pid, native.started, observed.kind))
         terminals: list[ProvedStrayTerminal] = []
         for pane in panes:
             current = client.pane_row(pane.pane)
-            if isinstance(current, herdr.NoPane) or current.get("terminal_id") != pane.terminal:
+            if isinstance(current, pane_reader.NoPane) or current.get("terminal_id") != pane.terminal:
                 raise ValueError(f"{pane.pane}: stray terminal identity changed")
-            terminals.append(ProvedStrayTerminal(pane.pane, herdr.json_text(current.get("tab_id"), "stray tab"), pane.terminal))
+            terminals.append(ProvedStrayTerminal(pane.pane, pane_reader.json_text(current.get("tab_id"), "stray tab"), pane.terminal))
         transcripts = tuple(sessions.transcript_locations(identity))
         if not processes and not panes and not transcripts and not admission_matches:
             print(f"{identity}: unchanged")
@@ -1659,7 +1659,7 @@ def retirement_process_description(pid: int, *, settings: conf.ConfigRead) -> st
 
 def retirement_process_session(pid: int) -> str:
     if sys.platform == "darwin":
-        return herdr.darwin_process_environment(pid).get("CLAUDE_CODE_SESSION_ID", "")
+        return pane_reader.darwin_process_environment(pid).get("CLAUDE_CODE_SESSION_ID", "")
     raw = Path(f"/proc/{pid}/environ").read_bytes()
     for field in raw.split(b"\0"):
         key, _, value = field.partition(b"=")
@@ -1773,7 +1773,7 @@ def retirement_session_owns_process(pid: int, roots: set[int]) -> bool:
 
 
 def check_retirement_processes(unit: RetiringUnit, record: staff.StaffSnapshot,
-                               pane: RetiringPane | herdr.NoPane, *, settings: conf.ConfigRead) -> None:
+                               pane: RetiringPane | pane_reader.NoPane, *, settings: conf.ConfigRead) -> None:
     inside = unit_move.processes_inside(unit.worktree) if unit.worktree.exists() else []
     if not inside:
         return
@@ -2855,7 +2855,7 @@ class RetirementPaneCleanup(Enum):
     OLD_RECORD = "old record"
 
 
-def retirement_pane(row: staff.StaffRow, record: staff.StaffSnapshot) -> RetiringPane | herdr.NoPane:
+def retirement_pane(row: staff.StaffRow, record: staff.StaffSnapshot) -> RetiringPane | pane_reader.NoPane:
     try:
         publication = pane_record.publication_for_session(row.current_session, record=record)
         session = publication.path.stem if publication is not None else herdr.shared_session()
@@ -2881,10 +2881,10 @@ def retirement_pane(row: staff.StaffRow, record: staff.StaffSnapshot) -> Retirin
             return RetiringPane(session, identity, terminal, shell)
     except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
         print(f"anomaly: {row.name}: cannot read its pane: {error}")
-    return herdr.NoPane(row.name)
+    return pane_reader.NoPane(row.name)
 
 
-def retirement_pane_facts(pane: RetiringPane | herdr.NoPane) -> dict[str, object]:
+def retirement_pane_facts(pane: RetiringPane | pane_reader.NoPane) -> dict[str, object]:
     return {
         "pane_session": pane.session if isinstance(pane, RetiringPane) else "",
         "pane_id": pane.pane if isinstance(pane, RetiringPane) else "",
@@ -2895,7 +2895,7 @@ def retirement_pane_facts(pane: RetiringPane | herdr.NoPane) -> dict[str, object
 
 
 def showrunner_pane_info(client: herdr.Herdr, pane: str) -> dict[str, object]:
-    return herdr.json_object(client.result("pane", "process-info", "--pane", pane).get("process_info"),
+    return pane_reader.json_object(client.result("pane", "process-info", "--pane", pane).get("process_info"),
                              "showrunner pane process info")
 
 
@@ -2909,7 +2909,7 @@ def showrunner_shell(info: dict[str, object]) -> RetirementShell:
     return RetirementShell(pid, started.start)
 
 
-def showrunner_pane_inventory(client: herdr.Herdr) -> dict[str, herdr.PaneIdentity]:
+def showrunner_pane_inventory(client: herdr.Herdr) -> dict[str, pane_reader.PaneIdentity]:
     panes = client.panes()
     addresses = {pane["pane_id"]: pane for pane in panes}
     terminals = {pane.get("terminal_id", "") for pane in panes}
@@ -2918,7 +2918,7 @@ def showrunner_pane_inventory(client: herdr.Herdr) -> dict[str, herdr.PaneIdenti
     return addresses
 
 
-def prove_showrunner_terminal(client: herdr.Herdr, pane: herdr.PaneIdentity, member: staff.StaffRow,
+def prove_showrunner_terminal(client: herdr.Herdr, pane: pane_reader.PaneIdentity, member: staff.StaffRow,
                              publication: pane_launch.PaneLaunch | NoRetirementPublication
                              ) -> ShowrunnerTerminalCleanup:
     identity, terminal = pane["pane_id"], pane.get("terminal_id", "")
@@ -2936,7 +2936,7 @@ def prove_showrunner_terminal(client: herdr.Herdr, pane: herdr.PaneIdentity, mem
             raise ValueError("the publication does not identify the live worker process start")
     current_shell = showrunner_shell(showrunner_pane_info(client, identity))
     current = client.pane_row(identity)
-    if not terminal or isinstance(current, herdr.NoPane) or current.get("terminal_id") != terminal or current_shell != shell:
+    if not terminal or isinstance(current, pane_reader.NoPane) or current.get("terminal_id") != terminal or current_shell != shell:
         raise ValueError("the pane terminal or shell changed during ownership proof")
     agent = (RetirementAgentProcess(foreground.pid, started.start) if isinstance(started, process_start.Started)
              else UnprovedRetirementAgent())
@@ -2987,9 +2987,9 @@ def retiring_showrunner_terminals(row: staff.StaffRow, workers: Sequence[staff.S
     return tuple(targets)
 
 
-def retirement_pane_from_journal(row: staff.StaffRow, saved: dict[str, object]) -> RetiringPane | herdr.NoPane:
+def retirement_pane_from_journal(row: staff.StaffRow, saved: dict[str, object]) -> RetiringPane | pane_reader.NoPane:
     if not saved.get("pane_id"):
-        return herdr.NoPane(row.name)
+        return pane_reader.NoPane(row.name)
     if not saved.get("pane_terminal"):
         raise ValueError("the journal has no saved terminal identity")
     pid, start = saved.get("shell_pid"), saved.get("shell_start")
@@ -2998,8 +2998,8 @@ def retirement_pane_from_journal(row: staff.StaffRow, saved: dict[str, object]) 
     return RetiringPane(str(saved["pane_session"]), str(saved["pane_id"]), str(saved["pane_terminal"]), shell)
 
 
-def retirement_idle_shell(place: RetiringPane | herdr.NoPane, pid: int) -> bool:
-    if isinstance(place, herdr.NoPane):
+def retirement_idle_shell(place: RetiringPane | pane_reader.NoPane, pid: int) -> bool:
+    if isinstance(place, pane_reader.NoPane):
         return False
     try:
         return (pane_record.pane_shell_pid(herdr.HerdrPlace(place.session, place.pane)) == pid
@@ -3008,7 +3008,7 @@ def retirement_idle_shell(place: RetiringPane | herdr.NoPane, pid: int) -> bool:
         return False
 
 
-def retirement_close_idle_shell(place: RetiringPane | herdr.NoPane,
+def retirement_close_idle_shell(place: RetiringPane | pane_reader.NoPane,
                                 owner: staff.StaffRow, record: staff.StaffSnapshot, *,
                                 mode: RetirementPaneCleanup) -> bool:
     owners = {owner.id, *(member.id for member in record.children(owner.id, "worker"))}
@@ -3305,7 +3305,7 @@ def check_peer_retired_branch(location: staff.RemovedWorktree, saved: NoRetireme
     raise RetirementRefused(f"unmerged commits on {branch} ({location.machine})")
 
 def retirement_clear_worktree(unit: RetiringUnit, *, settings: conf.ConfigRead, record: staff.StaffSnapshot,
-                             pane_workers: list[worker_panes.WorkerPane], pane: RetiringPane | herdr.NoPane,
+                             pane_workers: list[worker_panes.WorkerPane], pane: RetiringPane | pane_reader.NoPane,
                              cleanup_token: str) -> RetirementResult:
     row = unit.staff_member
     owned = retirement_members(unit, record)
@@ -4063,10 +4063,10 @@ def showrunner_terminal_from_journal(raw: object, members: set[staff.StaffId]) -
     if not isinstance(raw, dict):
         raise ValueError("invalid showrunner terminal cleanup facts")
     facts = cast(dict[str, object], raw)
-    member = staff.StaffId(herdr.json_text(facts.get("staff_id"), "cleanup staff ID"))
-    session = herdr.json_text(facts.get("pane_session"), "cleanup pane session")
-    pane = herdr.json_text(facts.get("pane_id"), "cleanup pane ID")
-    terminal = herdr.json_text(facts.get("pane_terminal"), "cleanup terminal ID")
+    member = staff.StaffId(pane_reader.json_text(facts.get("staff_id"), "cleanup staff ID"))
+    session = pane_reader.json_text(facts.get("pane_session"), "cleanup pane session")
+    pane = pane_reader.json_text(facts.get("pane_id"), "cleanup pane ID")
+    terminal = pane_reader.json_text(facts.get("pane_terminal"), "cleanup terminal ID")
     pid, start = facts.get("shell_pid"), facts.get("shell_start")
     if member not in members or not session or not pane or not terminal:
         raise ValueError("invalid showrunner terminal identity in the cleanup journal")
@@ -4211,7 +4211,7 @@ def prove_showrunner_stop_publication(target: ShowrunnerTerminalCleanup, member:
         client = herdr.Herdr(target.place.session)
         address = target.place.pane
         pane = client.pane_row(address)
-        if isinstance(pane, herdr.NoPane) or pane.get("terminal_id") != target.terminal:
+        if isinstance(pane, pane_reader.NoPane) or pane.get("terminal_id") != target.terminal:
             return False
         info = showrunner_pane_info(client, address)
         if showrunner_shell(info) != target.shell:
@@ -4224,7 +4224,7 @@ def prove_showrunner_stop_publication(target: ShowrunnerTerminalCleanup, member:
                     or not isinstance(started, process_start.Started) or started.start != agent.start):
                 return False
         current = client.pane_row(address)
-        return not isinstance(current, herdr.NoPane) and current.get("terminal_id") == target.terminal
+        return not isinstance(current, pane_reader.NoPane) and current.get("terminal_id") == target.terminal
     except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError):
         return False
 
@@ -5070,7 +5070,7 @@ def rename_repair_displays(row: staff.StaffRow) -> bool:
         native_sessions: set[str] = set()
         for kind in ("claude", "codex"):
             try:
-                native_sessions.add(client.native_session(pane["pane_id"], kind, herdr.PROGRAM_TIMEOUT_SECONDS))
+                native_sessions.add(client.native_session(pane["pane_id"], kind, pane_reader.PROGRAM_TIMEOUT_SECONDS))
             except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError):
                 continue
         if native_sessions != {row.current_session}:

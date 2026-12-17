@@ -103,6 +103,7 @@
     "role.worker": 12
   },
   "style_reader": {
+    "finding": 140,
     "membership": 68,
     "selection": 132
   },

@@ -428,6 +428,15 @@ class UnownedQuestionSource:
 
 
 @dataclass(frozen=True)
+class ColdQuestionSource:
+    """Identify a completed Question whose body is read only when needed."""
+
+    path: Path
+    revision: record_store.FileStamp
+    unowned: bool
+
+
+@dataclass(frozen=True)
 class ProposalLedgerSource:
     path: Path
 
@@ -450,7 +459,7 @@ class ForYouSource:
 
 
 type ReviewSource = (ChangeSource | QuestionSource | UnownedQuestionSource | InvestigationSource
-                     | ProposalSource | ProposalLedgerSource | EfficiencySource | ForYouSource)
+                     | ProposalSource | ProposalLedgerSource | EfficiencySource | ForYouSource | ColdQuestionSource)
 
 
 class AnswerTimeFromLog(StrEnum):
@@ -1297,6 +1306,36 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
     return found
 
 
+def question_moved(item: ReviewItem) -> bool:
+    source = item.source
+    return isinstance(source, (QuestionSource, UnownedQuestionSource)) and any(
+        list_move_event(event) for event in review_events.decode(source.record.item.get('review_log', '')))
+
+
+def _cold_question(item: ReviewItem, stamps: Mapping[Path, record_store.FileStamp]) -> ReviewItem:
+    source = item.source
+    if (item.state is ReviewState.DONE and isinstance(source, (QuestionSource, UnownedQuestionSource))
+            and not question_moved(item) and (revision := stamps.get(source.record.path)) is not None
+            and revision != record_store.MISSING_STAMP):
+        return replace(item, title='', text='', log=(), response=None, followup_log_copies=(),
+                       body_answer_events=frozenset(),
+                       source=ColdQuestionSource(source.record.path, revision, isinstance(source, UnownedQuestionSource)))
+    return item
+
+
+def read_cold_question(item: ReviewItem, members: staff.StaffSnapshot, zone: ZoneInfo) -> ReviewItem:
+    """Read the body from the same source revision as the queue row."""
+    source = item.source
+    if not isinstance(source, ColdQuestionSource):
+        return item
+    if record_store.file_stamp(source.path) != source.revision:
+        raise record_store.ReviewSourceRevisionChanged(str(source.path))
+    record = update_registration.read_question_record(source.path, item.owner, index_only=True)
+    if record_store.file_stamp(source.path) != source.revision or question_record_key(record) != item.key:
+        raise record_store.ReviewSourceRevisionChanged(str(source.path))
+    return replace(question_item(record, members, unowned=source.unowned, zone=zone), times=item.times)
+
+
 class QuestionQueueRead(Enum):
     FROM_DISK = 'Read the Question stores from disk.'
 
@@ -1345,8 +1384,12 @@ class QuestionQueueCache:
         inputs = QuestionQueueSources(sources.failure_filer)
         records = question_items(members, documents, zone=zone, sources=inputs)
         sources.include_read(inputs)
-        self._projection = QuestionQueueProjection(members, zone, tuple(records), inputs)
-        return records
+        # Capture uses these lists only while reading the Question stores.
+        inputs.folder_entries.clear()
+        inputs.clear()
+        compact = tuple(_cold_question(item, inputs.before_read) for item in records)
+        self._projection = QuestionQueueProjection(members, zone, compact, inputs)
+        return list(compact)
 
     @staticmethod
     def refresh_legacy_route(item: ReviewItem, members: staff.StaffSnapshot) -> ReviewItem:
@@ -1382,8 +1425,12 @@ class QuestionQueueCache:
             sources.include_read(saved.sources)
             completed.update(closed)
             duplicates.update(closed[key][0].owner for key in completed if len(closed[key]) > 1)
-        return CompletedQuestionLinks(frozenset(completed), tuple(
-            item for item in saved.records if item.key in completed or item.owner in duplicates))
+        try:
+            candidates = tuple(read_cold_question(item, members, zone) if item.key in completed else item
+                               for item in saved.records if item.key in completed or item.owner in duplicates)
+        except (OSError, ValueError):
+            return CompletedQuestionLinks()
+        return CompletedQuestionLinks(frozenset(completed), candidates)
 
 
 class AllInvestigationHistory(Enum):
@@ -2395,7 +2442,7 @@ def with_later(items: list[ReviewItem], sources: list[Path] | None = None, *,
     with guard_source(review_later.path(), sources):
         times = review_later.times(sources, zone=zone, skipped=skip_time if sources is not None else None)
     return [replace(item, times=replace(item.times, later=times.get(item.key, item.times.later)))
-            if item.state != ReviewState.VALIDATING else item
+            if item.state != ReviewState.VALIDATING and item.key in times else item
             for item in items if item.key not in invalid or item.state == ReviewState.VALIDATING]
 
 

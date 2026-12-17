@@ -50,7 +50,7 @@ from scripts.production.staff_test_support import fixture_member, isolated_staff
 from scripts.production.fake_showrunner import write_timer
 from scripts.production import waiting
 from scripts.production.cli_fixture import invoke_cli, production_paths
-from scripts.herdr import fake_herdr, herdr
+from scripts.herdr import pane_reader, fake_herdr
 from scripts.herdr.fake_herdr import CommandResponse
 from scripts.production import fake_unit_host
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -127,10 +127,10 @@ class LiteralScratchCommandTests(unittest.TestCase):
                 self.assertFalse(waiting.command_words_need_no_shell_processing(command))
 
 
-REAL_HERDR_RUN_PROGRAM = herdr.run_program
+REAL_HERDR_RUN_PROGRAM = pane_reader.run_program
 
 
-def in_process_fake_herdr(argv: list[str], timeout: float = herdr.PROGRAM_TIMEOUT_SECONDS, *,
+def in_process_fake_herdr(argv: list[str], timeout: float = pane_reader.PROGRAM_TIMEOUT_SECONDS, *,
                           environment: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     """Run the fake Herdr in this process; keep herdr's real environment filter and reply handling."""
     if Path(argv[0]) != Path(os.environ["HERDR_BIN"]):
@@ -271,7 +271,7 @@ class WaitingTests(unittest.TestCase):
                            check=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS)
         self.bind_fixture(self.fixture_root)
         _ = self.enterContext(self.installed_fixture())
-        _ = self.enterContext(mock.patch.object(herdr, "run_program", in_process_fake_herdr))
+        _ = self.enterContext(mock.patch.object(pane_reader, "run_program", in_process_fake_herdr))
         self.host_pids = {}
         for index, unit in enumerate((ALPHA, BETA), start=1):
             self.claude(unit, f"w{index}:p1")
@@ -852,7 +852,7 @@ os.execv(os.environ["WAITING_TEST_REAL_GIT"], [os.environ["WAITING_TEST_REAL_GIT
                     def request() -> int:
                         with (mock.patch.object(fcntl, "flock", new=observed_lock),
                               mock.patch.object(pane_record, "RECORD_DIR", records),
-                              mock.patch.object(herdr, "run_program", new=REAL_HERDR_RUN_PROGRAM)):
+                              mock.patch.object(pane_reader, "run_program", new=REAL_HERDR_RUN_PROGRAM)):
                             result = self.run_waiting("eta-request", ALPHA, "--phase", PHASE,
                                                       "--state-dir", str(self.state))
                         print(result.stdout, end="")

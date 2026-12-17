@@ -1,6 +1,7 @@
 """In-process service decisions, persistence and owner events."""
 from __future__ import annotations
 
+from scripts.mac_test import command_capture
 from scripts.build_queue import admission_state
 from scripts.build_queue import admission_alerts
 from scripts.build_queue import execution_identity
@@ -3204,13 +3205,13 @@ class MacProbe:
     """Answer the Mac probe command in the test and count the calls."""
 
     def __init__(self) -> None:
-        self.answer: Callable[[Sequence[str]], offload.CapturedCommandResult] | None = None
+        self.answer: Callable[[Sequence[str]], command_capture.CapturedCommandResult] | None = None
         self.call_count: int = 0
 
-    def reply(self, output: offload.CapturedCommandResult) -> None:
+    def reply(self, output: command_capture.CapturedCommandResult) -> None:
         self.answer = lambda _arguments: output
 
-    def capture(self, arguments: Sequence[str], _deadline: object = None) -> offload.CapturedCommandResult:
+    def capture(self, arguments: Sequence[str], _deadline: object = None) -> command_capture.CapturedCommandResult:
         self.call_count += 1
         assert self.answer is not None, "the Mac probe has no answer"
         return self.answer(arguments)
@@ -3267,7 +3268,7 @@ class ProbeBeforeRegistrationWorker(service.HostEvidenceWorker):
     def __init__(self, key: placement.HostEvidenceKey,
                  probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence],
                  clock: service.Clock, wake: int, interval: float, *, timeout: float,
-                 launch_gate: offload.CaptureLaunchGate | None = None) -> None:
+                 launch_gate: command_capture.CaptureLaunchGate | None = None) -> None:
         self.first_probe_finished: threading.Event = threading.Event()
         super().__init__(key, probe, clock, wake, interval, timeout=timeout, launch_gate=launch_gate)
         if not self.first_probe_finished.wait(test_hang_guard.TEST_HANG_GUARD_SECS):

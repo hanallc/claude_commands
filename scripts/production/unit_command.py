@@ -18,7 +18,7 @@ sys.dont_write_bytecode = True
 from scripts.production import staff, unit_config
 from scripts.herdr import herdr_types
 from scripts.agents import remote
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.production.development_roles import base_kind
 
 
@@ -43,7 +43,7 @@ def read_branch(worktree: Path) -> str:
     """Read the branch from git without refreshing the index."""
     result = subprocess.run(
         ["git", "--no-optional-locks", "-C", str(worktree), "rev-parse", "--abbrev-ref", "HEAD"],
-        capture_output=True, text=True, check=False, timeout=herdr.PROGRAM_TIMEOUT_SECONDS,
+        capture_output=True, text=True, check=False, timeout=pane_reader.PROGRAM_TIMEOUT_SECONDS,
     )
     if result.returncode or not result.stdout.strip():
         return unavailable(result.stderr.strip() or "git did not return a branch")
@@ -76,7 +76,7 @@ def read_tab(row: staff.StaffRow) -> str:
                 if isinstance(client.pane_activity(pane_id), herdr.PaneAtShell):
                     continue
                 raise herdr_types.HerdrFailure("the foreground process identity is unknown")
-            identity = client.native_session(pane_id, kind, herdr.PROGRAM_TIMEOUT_SECONDS)
+            identity = client.native_session(pane_id, kind, pane_reader.PROGRAM_TIMEOUT_SECONDS)
         except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError):
             unknown.append(" ".join(name.split()))
             continue
@@ -154,7 +154,7 @@ def read_details(row: staff.StaffRow, holder: staff.StaffRow, machine: str) -> M
     try:
         result = subprocess.run(command, input=json.dumps([row.to_json(), holder.to_json()]),
                                 capture_output=True, text=True, check=False,
-                                timeout=herdr.PROGRAM_TIMEOUT_SECONDS)
+                                timeout=pane_reader.PROGRAM_TIMEOUT_SECONDS)
         if result.stderr.strip():
             print(result.stderr.strip(), file=sys.stderr)
         if result.returncode:

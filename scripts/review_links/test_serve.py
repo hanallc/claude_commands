@@ -20995,7 +20995,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
     def assert_accounts_publication_recovery(self, *, family_switch: bool) -> None:
         from scripts.accounts import accounts, role_map
         from scripts.agents import restart, set_model, stop_resume
-        from scripts.herdr import herdr
+        from scripts.herdr import pane_reader, herdr
         from scripts.herdr.test_worker_panes import PaneWorld
         from scripts.lib import output_sweep_request
         from scripts.lib.fixture_test_support import set_up_fixture
@@ -21086,7 +21086,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             _ = switch_fixture.enter_context(patch.object(accounts, "read_authoritative_role_map", return_value=routes))
             _ = switch_fixture.enter_context(patch.object(accounts, "claude_config_label", return_value="claude1"))
             _ = switch_fixture.enter_context(patch.object(herdr, "Herdr", return_value=world))
-            _ = switch_fixture.enter_context(patch.object(herdr, "native_process", side_effect=world.native_process))
+            _ = switch_fixture.enter_context(patch.object(pane_reader, "native_process", side_effect=world.native_process))
             _ = switch_fixture.enter_context(patch.object(codex_daemon, "read_daemons", return_value=[]))
             _ = switch_fixture.enter_context(patch.object(unit_lookup, "observed_session_labels",
                 return_value=session_staff.SessionLabelObservations(())))
@@ -23105,7 +23105,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                  "opus", (200, {"state": "saved"})),
                 ("[roles]\nproducer=claude:opus:high\nproducer.active-producer=claude:fable:high\n",
                  "fable", (400, fable_refusal)),
-                ("[producer_defaults]\nmodel=claude:fable:high\n",
+                ("[roles]\nproducer=claude:fable:high\n",
                  "fable", (400, fable_refusal)),
             ):
                 with self.subTest(group="producers", model_rows=model_rows):

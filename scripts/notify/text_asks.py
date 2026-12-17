@@ -111,10 +111,10 @@ def approval_for(text_id: str, fingerprint: str) -> Approved | NoUsableApproval:
 
 
 def read_pane(pane: str) -> dict[str, object]:
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader, herdr
 
     client = herdr.Herdr(os.environ.get("HERDR_SESSION") or "default")
-    return herdr.json_object(client.result("pane", "get", pane).get("pane"), "herdr pane")
+    return pane_reader.json_object(client.result("pane", "get", pane).get("pane"), "herdr pane")
 
 
 def answer(session_id: str, pane: str, prompt: str, source_typed: bool, now: datetime) -> AnswerOutcome:

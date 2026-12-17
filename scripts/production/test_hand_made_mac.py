@@ -20,6 +20,7 @@ from typing import TextIO, cast, final, override
 import unittest
 from unittest import mock
 
+from scripts.mac_test import command_capture
 from scripts.copies import remote_copy_records
 from scripts.build_queue.placement import PlacementAssignment
 from scripts.build_targets.target_config import SshTarget
@@ -627,7 +628,7 @@ class CopiedCheckoutTests(unittest.TestCase):
         assignment = self.fixture_holder(repo, mirror)
         capture_copy = offload.ProcessController.capture_copy
 
-        def capture(controller: offload.ProcessController, argv: list[str]) -> offload.CapturedCommandResult:
+        def capture(controller: offload.ProcessController, argv: list[str]) -> command_capture.CapturedCommandResult:
             if argv[0] != "rsync":
                 return capture_copy(controller, argv)
             result = rsync(argv)
@@ -651,7 +652,7 @@ class CopiedCheckoutTests(unittest.TestCase):
         copied: list[tuple[list[str], str]] = []
         capture_copy = offload.ProcessController.capture_copy
 
-        def capture(controller: offload.ProcessController, argv: list[str]) -> offload.CapturedCommandResult:
+        def capture(controller: offload.ProcessController, argv: list[str]) -> command_capture.CapturedCommandResult:
             if argv[0] != "rsync":
                 return capture_copy(controller, argv)
             self.assertEqual(offload.offload_fixed_folder.get(), offload.HeldOffloadFolder(checkout))

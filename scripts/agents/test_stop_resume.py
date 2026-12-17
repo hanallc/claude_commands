@@ -67,7 +67,7 @@ from scripts.production.staff_test_support import (
 )
 from scripts.message.codex_test_support import write_codex_account
 from scripts.usage import agents_log
-from scripts.herdr import foreground_test_support, herdr, pane_launch
+from scripts.herdr import pane_reader, foreground_test_support, herdr, pane_launch
 from scripts.worktree import worktree_links
 from scripts.herdr.test_herdr import codex_foreground_cases
 from scripts.agents import pane_record, shutdown
@@ -402,7 +402,7 @@ class ProducerAdmissionWorld:
 
 def set_producer_profile(profile: str) -> None:
     """Write the one producer profile of the test configuration."""
-    _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {"producer_defaults": {"model": profile}}, update=True)
+    _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {'roles': {'producer': profile}}, update=True)
 
 
 def resume_dwight() -> stop_resume.ResumeResult:
@@ -426,10 +426,12 @@ def producer_first_fixture(kind: Literal["claude", "codex"], *,
         staff_configuration = case.root / "configuration/staff.conf"
         _ = write_config_fixture(staff_configuration, f"producer_folder_root={world.folder.parent}\n")
         registry = case.root / "configuration/models.conf"
-        _ = write_registry(registry, {"producer_defaults": {"model": kind + (":opus:high" if kind == "claude" else ":gpt-test:high")}}, update=True)
+        _ = write_registry(registry, {
+            'roles': {'producer': kind + (':opus:high' if kind == 'claude' else ':gpt-test:high')},
+        }, update=True)
         result = case.client.result
         command = case.client.run
-        program = herdr.run_program
+        program = pane_reader.run_program
 
         def pane_result(*arguments: str, deadline: float = math.inf) -> dict[str, object]:
             if arguments == ("pane", "process-info", "--pane", world.pane) and world.active:
@@ -441,7 +443,7 @@ def producer_first_fixture(kind: Literal["claude", "codex"], *,
             foreground_test_support.write_reply_argv(Path(os.environ["HERDR_PROC"]), reply)
             return reply
 
-        def run(argv: list[str], timeout: float = herdr.PROGRAM_TIMEOUT_SECONDS, *,
+        def run(argv: list[str], timeout: float = pane_reader.PROGRAM_TIMEOUT_SECONDS, *,
                 environment: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
             if argv == case.client.argv("pane", "process-info", "--pane", world.pane) and world.active:
                 return subprocess.CompletedProcess(argv, 0, json.dumps({"result": process_fixture()}), "")
@@ -452,11 +454,11 @@ def producer_first_fixture(kind: Literal["claude", "codex"], *,
                 return "────────\n❯ \n────────"
             return command(*arguments)
 
-        def native(pid: int, family: str, reported: str | herdr.PaneNotRead = herdr.PANE_NOT_READ) -> herdr.NativeAgentProcess:
+        def native(pid: int, family: str, reported: str | pane_reader.PaneNotRead = pane_reader.PANE_NOT_READ) -> pane_reader.NativeAgentProcess:
             del reported
             if pid != 456 or family != world.kind or not world.active:
                 raise ValueError("unexpected native producer process")
-            return herdr.NativeAgentProcess(herdr.EnvironmentThread(world.identity), "generation-1", world.environment)
+            return pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(world.identity), "generation-1", world.environment)
 
         def open_tab(space: str, title: str, cwd: str, environment: dict[str, str]) -> str:
             return world.open_tab(case.client.session, space, title, cwd, environment)
@@ -506,8 +508,8 @@ def producer_first_fixture(kind: Literal["claude", "codex"], *,
                     patch.object(case.client, "pane_activity", side_effect=activity),
                     patch.object(case.client, "result", side_effect=pane_result),
                     patch.object(case.client, "run", side_effect=pane_command),
-                    patch.object(herdr, "run_program", side_effect=run),
-                    patch.object(herdr, "native_process", side_effect=native),
+                    patch.object(pane_reader, "run_program", side_effect=run),
+                    patch.object(pane_reader, "native_process", side_effect=native),
                     patch.object(accounts, "role_account", side_effect=role_account),
                     patch.object(herdr, "read_conversation", side_effect=conversation),
                     patch.object(sessions, "session_liveness", side_effect=claude_liveness),
@@ -584,8 +586,8 @@ worker.stop_attempts=2
 worker.stop_parallel=4
 """)
     _ = write_registry(configuration / "models.conf", {
-        "producer_defaults": {"model": "claude:opus:max"},
-        "codex.agents": {"gpt-test": "low,medium,high,xhigh,max,ultra"},
+        'codex.agents': {'gpt-test': 'low,medium,high,xhigh,max,ultra'},
+        'roles': {'producer': 'claude:opus:max'},
     },
                        base_text=TEST_CONFIG_DEFAULTS["models.conf"])
 
@@ -605,7 +607,7 @@ def write_stop_resume_configuration(configuration: Path) -> None:
     write_machine_config(configuration)
     _ = write_config_fixture(configuration / "staff.conf", "producer_workspace=producers\n")
     _ = write_config_fixture(configuration / "shutdown.conf", "start_seconds=20\nstop_grace_seconds=2\n")
-    _ = write_registry(configuration / "models.conf", {"producer_defaults": {"model": "claude:opus:max"}})
+    _ = write_registry(configuration / "models.conf", {'roles': {'producer': 'claude:opus:max'}})
 
 
 @cache
@@ -624,7 +626,9 @@ class WorkerResumeTests(unittest.TestCase):
         case = test_worker.WorkerCommandTests("runTest")
         case.setUp()
         self.addCleanup(case.doCleanups)
-        _ = write_registry(case.fixture.root / "conf/models.conf", {"assignments": {"direct": "claude"}})
+        _ = write_registry(case.fixture.root / "conf/models.conf", {
+            'roles': {'worker.implement': 'claude:opus:high, codex:gpt-test:high', 'worker.test': 'claude:opus:high, codex:gpt-test:high', 'worker.fix': 'claude:opus:high, codex:gpt-test:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high'},
+        })
         _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/shutdown.conf",
                                      case.fixture.root / "conf/shutdown.conf")
         opened = case.opened()
@@ -877,7 +881,7 @@ class StopResumeTests(unittest.TestCase):
                     registry = root / "configuration/models.conf"
                     if previous != configured:
                         setting = "claude:opus:high" if configured == "claude" else "codex:gpt-test:high"
-                        _ = write_registry(registry, {"producer_defaults": {"model": setting}}, update=True)
+                        _ = write_registry(registry, {'roles': {'producer': setting}}, update=True)
                     if previous == configured:
                         repeated = resume_dwight()
                         self.assertIsInstance(repeated, stop_resume.ClaudeUp, repeated)
@@ -926,12 +930,15 @@ class StopResumeTests(unittest.TestCase):
                         _ = write_registry(registry, {"compact_windows": {"producer": "300000"}}, update=True)
                         launch_settings = models_registry.producer_launch_settings
 
-                        def change_registry(*, configuration: models_registry.LaunchModelConfiguration
+                        def change_registry(*, name: str = "", staff_id: str = "", kind: staff.Kind | None = None,
+                                            configuration: models_registry.LaunchModelConfiguration
                                             | models_registry.FreshLaunchConfiguration = models_registry.FRESH_LAUNCH_CONFIGURATION
                                             ) -> models_registry.LaunchSettings:
-                            selected = launch_settings(configuration=configuration)
-                            _ = write_registry(registry, {"producer_defaults": {"model": "codex:gpt-test:high"},
-                                                         "compact_windows": {"producer": "100000"}}, update=True)
+                            selected = launch_settings(name=name, staff_id=staff_id, kind=kind, configuration=configuration)
+                            _ = write_registry(registry, {
+                                'compact_windows': {'producer': '100000'},
+                                'roles': {'producer': 'codex:gpt-test:high'},
+                            }, update=True)
                             return selected
 
                         with (patch.object(models_registry, "producer_launch_settings", side_effect=change_registry),
@@ -1058,7 +1065,7 @@ class StopResumeTests(unittest.TestCase):
             row = staff.rename(row.id, name)
             self.assertEqual(row.kind, "producer")
             registry = world.case.root / "configuration/models.conf"
-            _ = write_registry(registry, {"roles": {f"producer.{name}.model": "claude:sonnet:high"}}, update=True)
+            _ = write_registry(registry, {"roles": {f"producer.{name}": "claude:sonnet:high"}}, update=True)
             with patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched(
                     world.pane, herdr.PromptSubmissionNotRequired())) as launch:
                 pane = restart.start_row(row, staff.initial_snapshot(), world.case.client,
@@ -1066,7 +1073,7 @@ class StopResumeTests(unittest.TestCase):
             self.assertEqual(pane, world.pane)
             launch.assert_called_once()
             arguments = cast(list[str], launch.call_args.args[4])
-            self.assertEqual(arguments[arguments.index("--model") + 1], "opus")
+            self.assertEqual(arguments[arguments.index("--model") + 1], "sonnet")
             child = cast(herdr.PreparedAgentEnvironment, launch.call_args.args[2])
             request = cast(dict[str, str], json.loads(child.env[pane_launch.producer_launch_request_key(row.id)]))
             self.assertEqual(request, {
@@ -1086,7 +1093,7 @@ class StopResumeTests(unittest.TestCase):
                        ) -> herdr.PromptSubmissionNotRequired:
                 outcome = world.start_agent(name, pane, kind, agent_arguments, opening, timeout_ms,
                                             claude_pane=claude_pane, restart_pane=restart_pane)
-                _ = write_registry(registry, {"producer_defaults": {"model": "codex:gpt-test:high"},
+                _ = write_registry(registry, {"roles": {"producer": "codex:gpt-test:high"},
                                              "compact_windows": {"producer": "100000"}}, update=True)
                 return outcome
 
@@ -1218,12 +1225,12 @@ class StopResumeTests(unittest.TestCase):
                     entry = pane_launch.launch("w1:p4", second, str(world.folder), world.environment,
                         ["claude", "-n", "dwight"], kind="claude")
                     pane_record.write("agents", entry)
-                    native_process = herdr.native_process
-                    def second_native(pid: int, family: str, reported: str | herdr.PaneNotRead = herdr.PANE_NOT_READ) -> herdr.NativeAgentProcess:
+                    native_process = pane_reader.native_process
+                    def second_native(pid: int, family: str, reported: str | pane_reader.PaneNotRead = pane_reader.PANE_NOT_READ) -> pane_reader.NativeAgentProcess:
                         if pid == 457:
-                            return herdr.NativeAgentProcess(herdr.EnvironmentThread(second), "generation-1", world.environment)
+                            return pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(second), "generation-1", world.environment)
                         return native_process(pid, family, reported)
-                    _ = case.enterContext(patch.object(herdr, "native_process", side_effect=second_native))
+                    _ = case.enterContext(patch.object(pane_reader, "native_process", side_effect=second_native))
                 result = resume_dwight()
                 if location == "two-live":
                     self.assertIsInstance(result, stop_resume.ResumeFailed, result)
@@ -1270,7 +1277,7 @@ class StopResumeTests(unittest.TestCase):
                 _ = (world.home / "session_index.jsonl").write_text(json.dumps({
                     "id": world.identity, "thread_name": "old-producer"}) + "\n")
                 with patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((member,))), \
-                     patch.object(herdr, "process_environment", return_value={}), \
+                     patch.object(pane_reader, "process_environment", return_value={}), \
                      patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations(
                          {world.identity: (456,)} if kind == "codex" else {}, ())):
                     self.assertEqual(stop_resume.producer_conflicts(member.name, world.case.client),
@@ -1675,8 +1682,8 @@ class StopResumeTests(unittest.TestCase):
                 self.advance(10)
                 _ = joined.wait(timeout=5)
                 return herdr.LiveConversation("claude",  (100 + int(identity.rsplit("-", 1)[1]),))
-            def native(pid: int, _kind: str) -> herdr.NativeAgentProcess:
-                return herdr.NativeAgentProcess(herdr.EnvironmentThread(str(rows[pid - 100].current_session)), "started", {})
+            def native(pid: int, _kind: str) -> pane_reader.NativeAgentProcess:
+                return pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(str(rows[pid - 100].current_session)), "started", {})
             def send(pid: int, number: int) -> None:
                 operation_deadline.check()
                 self.kill(pid, number)
@@ -1696,7 +1703,7 @@ class StopResumeTests(unittest.TestCase):
                   patch.object(stop_resume, "_same_process", return_value=True),
                   patch.object(stop_resume, "_signal_process", side_effect=send),
                   patch.object(herdr, "read_conversation", side_effect=read),
-                  patch.object(herdr, "native_process", side_effect=native),
+                  patch.object(pane_reader, "native_process", side_effect=native),
                   patch.object(herdr, "check_native_target", return_value=True)):
                 self.assertEqual(len(stop_resume.stop_unit_workers(parent, staff.StaffSnapshot(rows))), 3)
             self.assertEqual(self.kill.call_count, 6)
@@ -1977,7 +1984,9 @@ class StopResumeTests(unittest.TestCase):
                            outcome: herdr.PromptSubmissionNotRequired | herdr.PromptNotSubmitted = NO_PROMPT_SUBMISSION,
                            ) -> tuple[stop_resume.ResumeResult, Mock, Mock, Mock, str]:
         identity = self.entry["session_id"]
-        _ = write_registry(self.root / "configuration/models.conf", {"producer_defaults": {"model": "codex:gpt-test:high"}}, update=True)
+        _ = write_registry(self.root / "configuration/models.conf", {
+            'roles': {'producer': 'codex:gpt-test:high'},
+        }, update=True)
         row = staff.StaffRow(staff.StaffId("codex-holder"), "producer", "alpha", staff.STAFF_ROOT,
                              current_session=staff.StaffId(identity), home=staff.SessionHome(self.root / ".codex2"))
         self.entry["kind"] = "codex"
@@ -2132,15 +2141,15 @@ class StopResumeTests(unittest.TestCase):
 
     def test_unknown_codex_resume_requires_the_proved_pane_conversation(self) -> None:
         identity = self.saved_codex_name()
-        pane: herdr.PaneIdentity = {"pane_id": "w1:p2", "workspace_id": "w1", "session_id": identity}
+        pane: pane_reader.PaneIdentity = {"pane_id": "w1:p2", "workspace_id": "w1", "session_id": identity}
         unknown = herdr.UnknownConversation("fixture conversation is unknown")
         with (codex_foreground_cases(self.root) as cases,
               patch.object(herdr, "read_conversation", return_value=unknown),
               patch.object(self.client, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
               patch.object(self.client, "panes", return_value=[pane]),
               patch.object(self.client, "result") as report,
-              patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
-                  herdr.PaneSessionReport(identity), "1", {})),
+              patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(
+                  pane_reader.PaneSessionReport(identity), "1", {})),
               patch.object(account, "process_codex_home", return_value=account.ProcessCodexHome(self.root / ".codex2")),
               patch.object(accounts, "codex_home_label", return_value="codex2"),
               redirect_stderr(io.StringIO())):
@@ -2619,7 +2628,7 @@ class StopResumeTests(unittest.TestCase):
             result = stop_resume.resume("alpha")
         self.assertEqual(result, stop_resume.ResumeFailed(
             self.entry["session_id"], "would send keys to a pane with other live work instead of the selected shell"))
-        self.assertEqual(self.clock.elapsed, herdr.PROGRAM_TIMEOUT_SECONDS)
+        self.assertEqual(self.clock.elapsed, pane_reader.PROGRAM_TIMEOUT_SECONDS)
         self.start.assert_not_called()
         self.assertEqual(self.client.prompts, [])
 
@@ -2676,7 +2685,9 @@ class StopResumeTests(unittest.TestCase):
         self.start.assert_called_once()
 
     def test_codex_record_uses_workers_home_without_claude_trust(self) -> None:
-        _ = write_registry(self.root / "configuration/models.conf", {"producer_defaults": {"model": "codex:gpt-test:high"}}, update=True)
+        _ = write_registry(self.root / "configuration/models.conf", {
+            'roles': {'producer': 'codex:gpt-test:high'},
+        }, update=True)
         identity = self.entry["session_id"]
         row = staff.StaffRow(staff.StaffId("saved-codex-owner"), "producer", "alpha", staff.STAFF_ROOT,
                              current_session=staff.StaffId(identity))
@@ -2718,7 +2729,9 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(current.home, staff.SessionHome(target))
 
     def test_codex_own_pane_exec_has_no_prompt_and_uses_workers_home(self) -> None:
-        _ = write_registry(self.root / "configuration/models.conf", {"producer_defaults": {"model": "codex:gpt-test:high"}}, update=True)
+        _ = write_registry(self.root / "configuration/models.conf", {
+            'roles': {'producer': 'codex:gpt-test:high'},
+        }, update=True)
         identity = self.entry["session_id"]
         row = staff.StaffRow(staff.StaffId("saved-codex-owner"), "producer", "alpha", staff.STAFF_ROOT,
                              current_session=staff.StaffId(identity))
@@ -2789,15 +2802,14 @@ class StopResumeTests(unittest.TestCase):
         pane_record.write("agents", self.entry)
         registry = self.root / "configuration/models.conf"
         cases = (
-            ("alpha", "codex:gpt-test:high", "claude:opus:high", False),
+            ("alpha", "codex:gpt-test:high", None, False),
             ("i1716-resume-5-producer", "claude:opus:high", "codex:gpt-test:medium", True),
         )
         for name, default, named, bound in cases:
             with self.subTest(producer=name):
                 if bound:
                     self.set_test_accounts()
-                _ = write_registry(registry, {"producer_defaults": {"model": default},
-                    "roles": {f"producer.{name}.model": named}}, update=True)
+                _ = write_registry(registry, {"roles": {"producer": default, f"producer.{name}": named}}, update=True)
                 row = staff.StaffRow(staff.StaffId(f"{name}-owner"), staff.admission_kind("producer", name), name, staff.STAFF_ROOT,
                                      current_session=staff.StaffId(identity))
                 self.tab_titles["w1:t9"] = name
@@ -2855,7 +2867,9 @@ class StopResumeTests(unittest.TestCase):
         for family in families:
             with self.subTest(family=family, stale_contract=True):
                 row = fixture_member("producer", name="row-name", runtime_id=self.entry["session_id"])
-                _ = write_registry(self.root / "configuration/models.conf", {"producer_defaults": {"model": "codex:gpt-test:high" if family == "codex" else "claude:opus:max"}}, update=True)
+                _ = write_registry(self.root / "configuration/models.conf", {
+                    'roles': {'producer': 'codex:gpt-test:high' if family == 'codex' else 'claude:opus:max'},
+                }, update=True)
                 variable = "CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"
                 source = self.root / (".codex1" if family == "codex" else ".claude3")
                 target = self.root / (".codex2" if family == "codex" else ".claude4")
@@ -2906,8 +2920,8 @@ class StopResumeTests(unittest.TestCase):
                       patch.object(pane_launch, "producer_launch_request", side_effect=observe_request),
                       claude_registry,
                       patch.object(herdr, "read_conversation", side_effect=conversation),
-                      patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
-                          herdr.EnvironmentThread(row.current_session), "generation-1",
+                      patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(
+                          pane_reader.EnvironmentThread(row.current_session), "generation-1",
                           {"HERDR_PANE_ID": "w1:p2", "HERDR_SESSION": "agents", variable: str(target)})),
                       patch.object(account, "process_config_dir", return_value=account.ConfiguredClaudeFolder(target)),
                       patch.object(account, "process_codex_home", return_value=account.ProcessCodexHome(target))):
@@ -3013,10 +3027,10 @@ class StopResumeTests(unittest.TestCase):
         for unknown in (False, True):
             with self.subTest(unknown_account=unknown):
                 _ = staff.set_home(row.id, staff.SessionHome(source))
-                native = herdr.NativeAgentProcess(herdr.EnvironmentThread(identity), "generation-1",
+                native = pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(identity), "generation-1",
                     {"HERDR_PANE_ID": "w1:p2", "HERDR_SESSION": "agents", "CLAUDE_CONFIG_DIR": str(target)})
                 with (patch.object(staff, "set_home", side_effect=staff.StaffUnreadable("fixture home write failed")),
-                      patch.object(herdr, "native_process", return_value=native)):
+                      patch.object(pane_reader, "native_process", return_value=native)):
                     observed = pane_record.launch("w1:p2", identity, str(self.root),
                         {"CLAUDE_CONFIG_DIR": str(target)}, ["claude", "--resume", identity])
                     observed.update(pid=456, proc_start="generation-1")
@@ -3026,7 +3040,7 @@ class StopResumeTests(unittest.TestCase):
                 self.assertEqual(saved.home, staff.SessionHome(source))
                 setting = (account.ProcessEnvironmentUnread("fixture account is unreadable") if unknown else
                            account.ConfiguredClaudeFolder(target))
-                with (patch.object(herdr, "native_process", return_value=native),
+                with (patch.object(pane_reader, "native_process", return_value=native),
                       patch.object(account, "process_config_dir", return_value=setting)):
                     resumed = stop_resume.resume("alpha")
                 self.assertIsInstance(resumed, stop_resume.ClaudeUp)
@@ -3097,8 +3111,10 @@ class StopResumeTests(unittest.TestCase):
         ):
             with self.subTest(family=family, saved_model=saved_model, turn_model=turn_model, turn_effort=turn_effort):
                 _ = write_registry(self.root / "configuration/models.conf", {
-                    "assignments": {"direct": family},
-                    "direct.claude": {"impl": "sonnet:high" if family == "claude" else None},
+                    "roles": {
+                        "worker.implement": "claude:sonnet:high, codex:gpt-test:high"
+                        if family == "claude" else "codex:gpt-test:high",
+                    },
                 }, update=True)
                 turn: dict[str, object] = {"type": "assistant", "message": {"model": turn_model}}
                 if turn_effort:
@@ -3178,7 +3194,9 @@ class StopResumeTests(unittest.TestCase):
             exiting = case == len(cases) - 1
             with self.subTest(workspace=workspace, shared=shared, commands=commands, refuse_close=refuse_close,
                               family=family, stale=stale, caller=caller):
-                _ = write_registry(self.root / "configuration/models.conf", {"producer_defaults": {"model": "codex:gpt-test:high" if family == "codex" else "claude:opus:max"}}, update=True)
+                _ = write_registry(self.root / "configuration/models.conf", {
+                    'roles': {'producer': 'codex:gpt-test:high' if family == 'codex' else 'claude:opus:max'},
+                }, update=True)
                 foreign_source = workspace == "morty" and shell and not cross
                 foreign_live = foreign_source
                 operation_record = staff.StaffSnapshot((row, foreign)) if foreign_live else staff.StaffSnapshot((row,))
@@ -3270,16 +3288,16 @@ class StopResumeTests(unittest.TestCase):
                     self.assertEqual(arguments[:2], ("pane", "run"))
                     return ""
                 self.start.side_effect = start
-                def native(pid: int, kind: str) -> herdr.NativeAgentProcess:
+                def native(pid: int, kind: str) -> pane_reader.NativeAgentProcess:
                     self.assertEqual((pid, kind), (456, family))
-                    return herdr.NativeAgentProcess(herdr.EnvironmentThread(current), "generation-1",
+                    return pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(current), "generation-1",
                         {"HERDR_PANE_ID": "w2:p1", "HERDR_SESSION": "agents", variable: str(target_home)})
-                def observe_native(pid: int, kind: str, reported: str = "") -> herdr.NativeAgentProcess:
+                def observe_native(pid: int, kind: str, reported: str = "") -> pane_reader.NativeAgentProcess:
                     del reported
                     if pid == 458:
-                        raise herdr.NativeRegistryUnavailable("pid 458: native registry identity is unavailable")
+                        raise pane_reader.NativeRegistryUnavailable("pid 458: native registry identity is unavailable")
                     if pid == 457:
-                        return herdr.NativeAgentProcess(herdr.EnvironmentThread(str(foreign.current_session)), "generation-1", {})
+                        return pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(str(foreign.current_session)), "generation-1", {})
                     return native(pid, kind)
                 def launch(session: str, destination: herdr.NewTab | herdr.SplitPane | herdr.ExistingPane,
                            prepared: herdr.PreparedAgentEnvironment, kind: Literal["claude", "codex"], arguments: list[str],
@@ -3315,7 +3333,7 @@ class StopResumeTests(unittest.TestCase):
                       patch.object(staff, "initial_snapshot", return_value=operation_record),
                       patch.object(herdr, "Herdr", side_effect=client_for),
                       patch.object(source, "close_tab_confirmed", side_effect=close_source),
-                      patch.object(herdr, "native_process", side_effect=observe_native), close, claude_registry,
+                      patch.object(pane_reader, "native_process", side_effect=observe_native), close, claude_registry,
                       patch.object(herdr, "read_conversation", side_effect=conversation),
                       patch.object(account, "process_codex_home", return_value=account.ProcessCodexHome(target_home)),
                       patch.object(herdr, "prepare_session_environment", return_value=herdr.PreparedAgentEnvironment(
@@ -3527,8 +3545,8 @@ class StopResumeTests(unittest.TestCase):
         _ = self.enterContext(patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations({}, ())))
         _ = self.enterContext(patch.object(sessions, "process_start", return_value="generation-1"))
         _ = self.enterContext(patch.object(session_records, "process_start", return_value="generation-1"))
-        _ = self.enterContext(patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
-            herdr.PaneSessionReport("019b3a40-4250-7000-8000-000000000102"), "generation-1", {})))
+        _ = self.enterContext(patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(
+            pane_reader.PaneSessionReport("019b3a40-4250-7000-8000-000000000102"), "generation-1", {})))
         _ = self.enterContext(patch.object(sessions, "process_liveness", self.process))
         _ = self.enterContext(patch.object(os, "kill", self.kill))
         # Stop tests supply signals; guard tests restore the shared function.
@@ -4294,7 +4312,7 @@ class StopResumeTests(unittest.TestCase):
         self.add_beta()
         _ = stop_resume.stop("alpha")
         self.seed.assert_called_once()
-        select = cast(Callable[[herdr.PaneIdentity], bool], self.seed.call_args.kwargs["select"])
+        select = cast(Callable[[pane_reader.PaneIdentity], bool], self.seed.call_args.kwargs["select"])
         self.assertEqual([pane["pane_id"] for pane in self.client.panes() if select(pane)], ["w1:p2"])
 
     def test_move_resume_failure_is_pending_and_rerun_finishes_without_restopping(self) -> None:
@@ -4474,7 +4492,7 @@ class StopResumeTests(unittest.TestCase):
 
                 case.launched.add(replacement)
                 with (patch.object(herdr, "read_conversation", side_effect=conversation),
-                      patch.object(herdr, "herdr_place_of", return_value=herdr.HerdrPlace("agents", "w1:p9")),
+                      patch.object(pane_reader, "herdr_place_of", return_value=herdr.HerdrPlace("agents", "w1:p9")),
                       patch.object(case.client, "composer", return_value=herdr.ComposerInput("")),
                       patch.object(account, "process_config_dir", return_value=account.ConfiguredClaudeFolder(home)),
                       patch.object(herdr, "launch_prepared_agent", side_effect=AssertionError("another conversation would start")) as launch,
@@ -4611,7 +4629,7 @@ class StopResumeTests(unittest.TestCase):
         _ = staff.set_home(member.id, staff.SessionHome(self.root / ".claude3"))
         self.client.process_info = {"shell_pid": 998042, "foreground_process_group_id": 123,
             "foreground_processes": [{"pid": 123, "argv": ["claude"]}]}
-        def seed(_session: str, *, select: Callable[[herdr.PaneIdentity], bool]) -> int:
+        def seed(_session: str, *, select: Callable[[pane_reader.PaneIdentity], bool]) -> int:
             self.assertEqual({pane["pane_id"] for pane in self.client.panes() if select(pane)}, {"w1:p2"})
             pane_record.write("agents", self.entry)
             self.client.process_info = {"shell_pid": 998042, "foreground_process_group_id": 998042,
@@ -4630,7 +4648,7 @@ class StopResumeTests(unittest.TestCase):
 
     def test_launches_are_read_while_claude_runs_before_any_stop(self) -> None:
         order: list[str] = []
-        def seed(_session: str, *, select: Callable[[herdr.PaneIdentity], bool]) -> int:
+        def seed(_session: str, *, select: Callable[[pane_reader.PaneIdentity], bool]) -> int:
             self.assertEqual({pane["pane_id"] for pane in self.client.panes() if select(pane)}, {"w1:p2"})
             order.append("seed")
             return 0
@@ -4839,8 +4857,8 @@ class StopResumeTests(unittest.TestCase):
     def test_stop_refuses_launch_evidence_even_when_a_caller_says_live(self) -> None:
         identity = self.entry["session_id"]
         with (patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (123,))),
-              patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
-                  herdr.LaunchArgument(identity), "generation-1", {}))):
+              patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(
+                  pane_reader.LaunchArgument(identity), "generation-1", {}))):
             result = stop_resume.stop(identity)
         self.assertIsInstance(result, stop_resume.StopFailed)
         assert isinstance(result, stop_resume.StopFailed)
@@ -4928,7 +4946,7 @@ class StopResumeTests(unittest.TestCase):
         pass_record.write_state(run, {"run_id": str(uuid4()), unit_runs.OWNER_FIELD: unit.id, "open_phases": []})
         unit = staff.set_run(unit.id, staff.OpenRun(run))
         registry = models_registry.registry_path()
-        _ = write_registry(registry, {"roles": {"unit.model": "claude:opus:high"}},
+        _ = write_registry(registry, {'roles': {'unit': 'claude:opus:high'}},
                            base_text=registry.read_text() + APPROVED_MODEL_PROFILES)
         self.select_launch_account("workers", "codex2")
         account = accounts.CodexWorkersAccount("codex1", self.root / ".codex1")
@@ -5051,7 +5069,7 @@ class StopResumeTests(unittest.TestCase):
                                                        pane=pane, destination=identity, account_applied=True)
             save_main_switch_journal(path, journal)
             atomic_file.write_text_atomic(path.with_suffix(".work.json"), json.dumps(work))
-            native = herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "fixture", {})
+            native = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), "fixture", {})
             foreground = herdr.ForegroundLaunch(native, 123, str(self.root), ["codex"])
 
             with (patch.object(state_backup_peer, "preflight_for_switch") as preflight,
@@ -5219,7 +5237,7 @@ class StopResumeTests(unittest.TestCase):
         journal = stop_resume.ProfileSwitchJournal(source, at, stop_resume.ProfileSwitchStep.ROLLBACK_RESERVED,
             pane=pane, destination=destination, herdr_session=self.client.session, terminal_id="fixture-terminal")
         journal.save(path)
-        native = herdr.NativeAgentProcess(herdr.PaneSessionReport(unrelated), "fixture", {})
+        native = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(unrelated), "fixture", {})
         foreground = herdr.ForegroundLaunch(native, 124, str(self.root), ["codex"])
         self.assertIsNone(staff.authority_snapshot().by_current_session(unrelated))
         with (patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (123,))),
@@ -5302,7 +5320,7 @@ class StopResumeTests(unittest.TestCase):
             pane="w1:p6", destination=destination, rollback_owner=current, herdr_session=self.client.session,
             terminal_id="fixture-terminal")
         journal.save(path)
-        native = herdr.NativeAgentProcess(herdr.PaneSessionReport(unrelated), "fixture", {})
+        native = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(unrelated), "fixture", {})
         foreground = herdr.ForegroundLaunch(native, 124, str(self.root), ["codex"])
 
         with (patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (123,))),
@@ -5322,7 +5340,7 @@ class StopResumeTests(unittest.TestCase):
 
     def test_profile_switch_rollback_checks_terminal_and_foreground_before_each_signal(self) -> None:
         identity = staff.native_id(fixture_runtime_id("destination"))
-        native = herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "fixture", {})
+        native = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), "fixture", {})
         pane = restart.ProfileSwitchPane(self.client.session, "w1:p6", "fixture-terminal")
         foreground = herdr.ForegroundLaunch(native, 124, str(self.root), ["codex"])
         for signal_to_block in (signal.SIGTERM, signal.SIGKILL):
@@ -5337,7 +5355,7 @@ class StopResumeTests(unittest.TestCase):
 
                 signalled = stack.enter_context(patch.object(stop_resume, "_signal_process", side_effect=change_terminal))
                 _ = stack.enter_context(patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (124,))))
-                _ = stack.enter_context(patch.object(herdr, "native_process", return_value=native))
+                _ = stack.enter_context(patch.object(pane_reader, "native_process", return_value=native))
                 _ = stack.enter_context(patch.object(herdr, "check_native_target", return_value=True))
                 _ = stack.enter_context(patch.object(stop_resume, "_same_process", return_value=True))
                 _ = stack.enter_context(patch.object(stop_resume, "stop_grace_seconds", return_value=0.0))
@@ -5646,7 +5664,7 @@ class StopResumeTests(unittest.TestCase):
                 "effort-mismatch": ["-c", 'model_reasoning_effort="low"'],
                 "permissions-mismatch": ["--sandbox", "danger-full-access"],
             }
-            native = herdr.NativeAgentProcess(herdr.PaneSessionReport(failed_destination), "fixture", environment)
+            native = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(failed_destination), "fixture", environment)
             current_foreground = herdr.ForegroundLaunch(native, 124, str(prepared.directory),
                                                         [kind, *arguments, *unexpected.get(failure, ())])
             if closes_pane:
@@ -5659,7 +5677,7 @@ class StopResumeTests(unittest.TestCase):
             assert destination_running and current_foreground is not None
             return current_foreground
 
-        def native_process(*_args: object) -> herdr.NativeAgentProcess:
+        def native_process(*_args: object) -> pane_reader.NativeAgentProcess:
             return foreground().process
 
         def verify_binding(settings: models_registry.LaunchSettings, arguments: Sequence[str],
@@ -5784,9 +5802,9 @@ class StopResumeTests(unittest.TestCase):
         from scripts.agents import set_model
 
         registry = models_registry.registry_path()
-        key = f"producer.{member.name}.model"
-        profiles = {"producer.other.model": "claude:sonnet:medium"}
-        profiles["producer.model" if failure == "checkpoint-inherited" else key] = "claude:opus:high"
+        key = f"producer.{member.name}"
+        profiles = {"producer.other": "claude:sonnet:medium"}
+        profiles["producer" if failure == "checkpoint-inherited" else key] = "claude:opus:high"
         _ = write_registry(registry, {"roles": profiles},
                            base_text=registry.read_text() + approved_profiles)
         before = models_registry.parse_registry(registry.read_text())["roles"]
@@ -5800,7 +5818,8 @@ class StopResumeTests(unittest.TestCase):
         if failure.startswith("checkpoint-"):
             with self.assertRaisesRegex(SystemExit, "Fixture checkpoint after profile publication"):
                 _ = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target)
-            self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"][key], "codex:gpt-test:high")
+            self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"][key],
+                             "codex:gpt-test:high, claude:opus:high")
             request_key = sha256(request.encode()).hexdigest()
             submission = moves.store_file().parent / "profile-move-requests" / f"{request_key}.json"
             fields = cast(dict[str, object], json.loads(submission.read_text()))
@@ -5829,7 +5848,7 @@ class StopResumeTests(unittest.TestCase):
         for member in (producer, showrunner, unit):
             with self.subTest(role=member.kind):
                 identity = staff.native_id(fixture_runtime_id(member.name + "-destination"))
-                native = herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "fixture", environment)
+                native = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), "fixture", environment)
                 arguments = ("--model", "gpt-test", "-c", 'model_reasoning_effort="high"')
                 pane = "w1:p2"
                 launch = restart.ProfileSwitchLaunch(member, settings, account, self.root, "w1", member.name,
@@ -5928,13 +5947,13 @@ class StopResumeTests(unittest.TestCase):
         self.client.process_info = {"foreground_processes": [
             {"pid": 123, "argv": ["codex", "resume", identity], "cwd": str(self.root)}]}
         def native_process(pid: int, kind: str,
-                           reported: str | herdr.PaneNotRead = herdr.PANE_NOT_READ) -> herdr.NativeAgentProcess:
+                           reported: str | pane_reader.PaneNotRead = pane_reader.PANE_NOT_READ) -> pane_reader.NativeAgentProcess:
             del reported
             self.assertEqual((pid, kind), (123, "codex"))
-            processes = herdr.json_items(self.client.process_info["foreground_processes"], "fixture foreground processes")
-            if herdr.json_object(processes[0], "fixture Codex process")["argv"] != ["codex", "resume", identity]:
+            processes = pane_reader.json_items(self.client.process_info["foreground_processes"], "fixture foreground processes")
+            if pane_reader.json_object(processes[0], "fixture Codex process")["argv"] != ["codex", "resume", identity]:
                 raise ValueError(f"pid {pid}: Codex launch identity is unavailable")
-            return herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "generation-1", {})
+            return pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), "generation-1", {})
         def pane_activity(pane: str) -> herdr.PaneRunning:
             self.assertEqual(pane, "w1:p2")
             return herdr.PaneRunning(("codex",))
@@ -5942,7 +5961,7 @@ class StopResumeTests(unittest.TestCase):
               patch.object(self.client, "pane_activity", side_effect=pane_activity),
               patch.object(self.client, "result", side_effect=self.client_result),
               patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations({identity: (123,)}, ())),
-              patch.object(herdr, "native_process", side_effect=native_process) as native):
+              patch.object(pane_reader, "native_process", side_effect=native_process) as native):
             self.assertEqual(stop_resume.stop("stable-row"), stop_resume.Stopped(identity, 123))
         self.assertEqual(self.kill.call_args_list, [call(123, signal.SIGTERM), call(123, signal.SIGKILL)])
         self.assertEqual(native.call_args_list, [
@@ -6216,9 +6235,9 @@ class StopResumeTests(unittest.TestCase):
         parent = fixture_member("showrunner", name="move-parent", doc=staff.LiveDoc(remote.local_machine(), self.root / "production.md"))
         row = fixture_member("unit", name="alpha", parent=parent.id, runtime_id=identity, worktree=staff.PresentWorktree(remote.local_machine(), self.root))
         _ = staff.set_home(row.id, staff.SessionHome(self.root / ".claude3"))
-        for exits, error in ((True, herdr.NativeRegistryUnavailable("pid 123: native registry identity is unavailable")),
+        for exits, error in ((True, pane_reader.NativeRegistryUnavailable("pid 123: native registry identity is unavailable")),
                              (True, PermissionError("process read denied during exit")),
-                             (False, herdr.NativeRegistryUnavailable("pid 123: native registry identity is unavailable"))):
+                             (False, pane_reader.NativeRegistryUnavailable("pid 123: native registry identity is unavailable"))):
             with self.subTest(exits=exits, error=error):
                 self.clock.elapsed = 0
                 self.launched.clear()
@@ -6232,10 +6251,10 @@ class StopResumeTests(unittest.TestCase):
                 def process(_pid: int, _started: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
                     return sessions.SessionNotLive() if exits and self.clock.elapsed >= 3 else sessions.LiveSessionProcess(123)
 
-                def native(_pid: int, _kind: str) -> herdr.NativeAgentProcess:
+                def native(_pid: int, _kind: str) -> pane_reader.NativeAgentProcess:
                     if self.kill.called:
                         raise error
-                    return herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "generation-1", {})
+                    return pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), "generation-1", {})
 
                 def start(*_command: str) -> str:
                     self.assertGreaterEqual(self.clock.elapsed, 3)
@@ -6243,10 +6262,10 @@ class StopResumeTests(unittest.TestCase):
 
                 self.process.side_effect = process
                 self.start.side_effect = start
-                with patch.object(herdr, "native_process", side_effect=native), redirect_stderr(io.StringIO()) as output:
+                with patch.object(pane_reader, "native_process", side_effect=native), redirect_stderr(io.StringIO()) as output:
                     result = stop_resume.move("alpha", "claude4", why="limit")
                 self.kill.assert_called_once_with(123, signal.SIGTERM)
-                if isinstance(error, herdr.NativeRegistryUnavailable):
+                if isinstance(error, pane_reader.NativeRegistryUnavailable):
                     self.assertEqual(output.getvalue(), "")
                 else:
                     self.assertIn("stop identity anomaly after SIGTERM:", output.getvalue())
@@ -7038,7 +7057,7 @@ class StopResumeTests(unittest.TestCase):
                         competed.append(stop_resume.move(identity, "claude4", why="move"))
                     raise Refusal("fixture reached attachment account selection")
 
-                def prove_signal_target(pid: int, kind: str, process: herdr.NativeAgentProcess) -> bool:
+                def prove_signal_target(pid: int, kind: str, process: pane_reader.NativeAgentProcess) -> bool:
                     self.assertEqual((pid, kind, process.current_identity), (123, "claude", identity))
                     self.assertEqual(add_unit.main(arguments), 2)
                     return True
@@ -8241,8 +8260,8 @@ class StopResumeTests(unittest.TestCase):
         self.client.process_info = {"shell_pid": 998042, "foreground_process_group_id": 789,
             "foreground_processes": [{"pid": 789, "argv": ["claude"]}]}
         foreground_test_support.write_argv(self.root / "proc", 789, ["claude"])
-        _ = self.enterContext(patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
-            herdr.EnvironmentThread("another-live-session"), "generation-1", {})))
+        _ = self.enterContext(patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(
+            pane_reader.EnvironmentThread("another-live-session"), "generation-1", {})))
         _ = self.enterContext(patch.object(self.client, "result", side_effect=self.client_result))
         self.assertEqual(stop_resume.resume("019b3a40-4250-7000-8000-000000000102", why="maintenance"), stop_resume.ResumeFailed("019b3a40-4250-7000-8000-000000000102", "unknown name"))
         self.assertEqual(stop_resume.stop("019b3a40-4250-7000-8000-000000000102"), stop_resume.SessionNotFound("019b3a40-4250-7000-8000-000000000102"))
@@ -8362,7 +8381,7 @@ class StopResumeTests(unittest.TestCase):
         assert isinstance(pending, code_mode.PendingDirectorOpening)
         pane = self.entry["pane_id"]
         live = herdr.LiveConversation("claude", (456,))
-        with (patch.object(herdr, "herdr_place_of", return_value=herdr.HerdrPlace("agents", pane)),
+        with (patch.object(pane_reader, "herdr_place_of", return_value=herdr.HerdrPlace("agents", pane)),
               patch.object(self.client, "composer", return_value=herdr.ComposerInput(""))):
             if state in ("source current", "successor current"):
                 self.assertEqual(stop_resume.confirm_director_opening(current, pending, live, self.client), pane)
@@ -8401,7 +8420,7 @@ class StopResumeTests(unittest.TestCase):
                 self.assertEqual(admitted.current_session, successor)
                 pending = stop_resume.pending_director_opening(admitted)
                 assert isinstance(pending, code_mode.PendingDirectorOpening)
-                with (patch.object(herdr, "herdr_place_of", return_value=herdr.HerdrPlace("agents", pane)),
+                with (patch.object(pane_reader, "herdr_place_of", return_value=herdr.HerdrPlace("agents", pane)),
                       patch.object(self.client, "composer", return_value=herdr.ComposerInput("")),
                       patch.object(staff, "update_current_session", wraps=staff.update_current_session) as update):
                     live = herdr.LiveConversation("claude", (456,))
@@ -8501,7 +8520,7 @@ class StopResumeTests(unittest.TestCase):
                                 side_effect=restart.WorkerRestoreIncomplete("worker did not restore"))
                    if restore_fails else nullcontext())
         with (patch.object(herdr, "read_conversation", side_effect=conversation),
-              patch.object(herdr, "herdr_place_of", return_value=herdr.HerdrPlace("agents", pane)),
+              patch.object(pane_reader, "herdr_place_of", return_value=herdr.HerdrPlace("agents", pane)),
               patch.object(self.client, "composer", return_value=herdr.ComposerInput("")),
               patch.object(self.client, "remember_row_tab"),
               patch.object(herdr, "launch_prepared_agent") as launch,
@@ -8634,7 +8653,7 @@ class StopResumeTests(unittest.TestCase):
             write_codex_account(home, self.root / "notes", source)
             fixture_session(row.current_session, staff.CodexBackend(home))
             _ = write_registry(self.root / "configuration/models.conf",
-                {"production.codex": {"showrunner" if row.kind == "showrunner" else "director": "gpt-test:high"}}, update=True)
+                {"roles": {"showrunner" if row.kind == "showrunner" else "unit": "codex:gpt-test:high"}}, update=True)
             self.entry.update(kind="codex", environment={"CODEX_HOME": str(home)})
             pane_record.write("agents", self.entry)
             if route == "transcript":
@@ -9404,7 +9423,7 @@ class StopResumeTests(unittest.TestCase):
                 if family == "codex":
                     set_producer_profile("codex:gpt-test:high")
                     registry = self.root / "configuration/models.conf"
-                    _ = write_registry(registry, {"roles": {"producer.own-codex.model": "claude:opus:high"}}, update=True)
+                    _ = write_registry(registry, {'roles': {'producer.own-codex': 'claude:opus:high'}}, update=True)
                     _ = fixture_member("producer", name="own-codex", runtime_id=identity,
                                        backend=staff.CodexBackend(self.root / f".{source}"))
                     entry = self.entry.copy()
@@ -9462,10 +9481,9 @@ class StopResumeTests(unittest.TestCase):
 
     def test_producer_move_source_uses_the_default_for_live_roles(self) -> None:
         registry = self.root / "configuration/models.conf"
-        _ = write_registry(registry, {"producer_defaults": {"model": "claude:opus:high"}, "roles": {
-            "producer.fixture-move-producer.model": "codex:gpt-test:high",
-            "producer.i1716-move-5-producer.model": "codex:gpt-test:high",
-        }}, update=True)
+        _ = write_registry(registry, {
+            'roles': {'producer': 'claude:opus:high', 'producer.fixture-move-producer': 'codex:gpt-test:high', 'producer.i1716-move-5-producer': 'codex:gpt-test:high'},
+        }, update=True)
         for name, kind, probes in (("fixture-move-producer", "claude", 0), ("i1716-move-5-producer", "codex", 1)):
             with self.subTest(producer=name):
                 identity = staff.StaffId(fixture_runtime_id(name))
@@ -9560,8 +9578,8 @@ class StopResumeTests(unittest.TestCase):
                       patch.object(stop_resume, "_tab_of", side_effect=stop_resume.SessionNotFound),
                       patch.object(stop_resume, "_record_launches"),
                       patch.object(herdr, "read_conversation", side_effect=replaced),
-                      patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
-                          herdr.PaneSessionReport(identity), "replacement-generation",
+                      patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(
+                          pane_reader.PaneSessionReport(identity), "replacement-generation",
                           {"CLAUDE_CONFIG_DIR": str(self.root / ".claude2")})),
                       patch.object(herdr, "check_native_target", return_value=True),
                       patch.object(stop_resume, "_resume_move", return_value=stop_resume.ClaudeUp(identity, "w1:p2", "claude4")) as resume):
@@ -9832,7 +9850,9 @@ class StopResumeTests(unittest.TestCase):
                 home = self.root / f".{target}"
                 if member_kind == "producer":
                     row = staff.by_id(staff.StaffId(self.entry["session_id"])) or row
-                    _ = write_registry(self.root / "configuration/models.conf", {"producer_defaults": {"model": "codex:gpt-test:high" if family == "codex" else "claude:opus:max"}}, update=True)
+                    _ = write_registry(self.root / "configuration/models.conf", {
+                        'roles': {'producer': 'codex:gpt-test:high' if family == 'codex' else 'claude:opus:max'},
+                    }, update=True)
                     identity = row.current_session
                 else:
                     row = fixture_member(member_kind, name=f"{member_kind}-{family}",
@@ -9850,8 +9870,8 @@ class StopResumeTests(unittest.TestCase):
                                    if unreadable else account.ConfiguredClaudeFolder(home)),
                       patch.object(account, "process_codex_home", return_value=account.ProcessEnvironmentUnread("fixture account is unreadable")
                                    if unreadable else account.ProcessCodexHome(home)),
-                      patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
-                          herdr.PaneSessionReport(identity), "generation-1", {"CODEX_HOME": str(home)})),
+                      patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(
+                          pane_reader.PaneSessionReport(identity), "generation-1", {"CODEX_HOME": str(home)})),
                       patch.object(stop_resume, "_stop") as stopped,
                       patch.object(stop_resume, "resume") as started):
                     if detached:
@@ -10005,8 +10025,8 @@ class StopResumeTests(unittest.TestCase):
                       patch.object(worker_names, "migrate_locked_journal", read_requests),
                       patch.object(stop_resume, "running_on_account", running),
                       patch.object(herdr, "read_conversation", return_value=sibling_conversation),
-                      patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
-                          herdr.PaneSessionReport(sibling.current_session), sibling_source.started, {})),
+                      patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(
+                          pane_reader.PaneSessionReport(sibling.current_session), sibling_source.started, {})),
                       patch.object(herdr, "check_native_target", return_value=True),
                       patch.object(stop_resume, "_stop", wraps=stop_resume._stop) as stop,  # pyright: ignore[reportPrivateUsage]
                       patch.object(stop_resume, "resume", return_value=up) as resume):
@@ -10784,11 +10804,11 @@ class FreshJobStopTests(StaffTestCase):
                                        keep_workers=False, client=herdr.LaunchClientSource.NEW)
         self.assertEqual(resumed, stop_resume.ResumeFailed(row.id, "a fresh document job cannot resume as a continuing worker\n" +
             "A continuing worker does not use the saved job brief and access rules."))
-        pane: herdr.PaneIdentity = {"pane_id": launch.pane, "terminal_id": launch.terminal, "workspace_id": "w1",
+        pane: pane_reader.PaneIdentity = {"pane_id": launch.pane, "terminal_id": launch.terminal, "workspace_id": "w1",
                                    "session_id": native}
         with (patch.dict(os.environ, {"USAGE_STATE_DIR": str(self.root / "usage")}),
-              patch.object(herdr, "herdr_binary", return_value="fixture-herdr"),
-              patch.object(herdr.Herdr, "pane_row", return_value=pane),
+              patch.object(pane_reader, "herdr_binary", return_value="fixture-herdr"),
+              patch.object(pane_reader.HerdrReader, "pane_row", return_value=pane),
               patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneRunning(("fixture",))),
               patch.object(herdr.Herdr, "quit_agent") as quit_agent,
               patch.object(herdr.Herdr, "close_terminal_pane", return_value=True) as close_pane,
@@ -10935,7 +10955,7 @@ class MoveNowTests(unittest.TestCase):
             staff.StaffRow(staff.StaffId(str(uuid4())), "session", name, staff.STAFF_ROOT,
                            current_session=staff.StaffId(identity))
             for name, identity in (("alpha", alpha), ("beta", beta))))
-        reported: list[herdr.PaneIdentity] = [
+        reported: list[pane_reader.PaneIdentity] = [
             {"pane_id": f"pane-{identity}", "workspace_id": "workspace", "session_id": identity}
             for identity in (alpha, beta)]
         identities = {20: alpha, 21: beta}
@@ -10974,10 +10994,10 @@ class MoveNowTests(unittest.TestCase):
                 "HERDR_BIN": "", "NOTIFIER_SESSIONS_DIR": str(registry),
             })))
             _ = scope.enter_context(patch.object(herdr, "shared_session", return_value=shared.stem))
-            _ = scope.enter_context(patch.object(herdr, "herdr_binary", return_value=MISSING_HERDR_BIN))
-            panes = scope.enter_context(patch.object(herdr.Herdr, "panes", return_value=reported))
-            socket_request = scope.enter_context(patch.object(herdr.Herdr, "socket_request", side_effect=socket_reply))
-            _ = scope.enter_context(patch.object(herdr.Herdr, "run",
+            _ = scope.enter_context(patch.object(pane_reader, "herdr_binary", return_value=MISSING_HERDR_BIN))
+            panes = scope.enter_context(patch.object(pane_reader.HerdrReader, "panes", return_value=reported))
+            socket_request = scope.enter_context(patch.object(pane_reader.HerdrReader, "socket_request", side_effect=socket_reply))
+            _ = scope.enter_context(patch.object(pane_reader.HerdrReader, "run",
                 side_effect=AssertionError("Herdr CLI used for source preparation")))
             scan = scope.enter_context(patch.object(herdr.Herdr, "scan_row_panes", autospec=True,
                 side_effect=herdr.Herdr.scan_row_panes))
@@ -10985,7 +11005,7 @@ class MoveNowTests(unittest.TestCase):
             _ = scope.enter_context(patch.object(os, "kill", side_effect=probe))
             _ = scope.enter_context(patch.object(sessions, "process_start", return_value=generation))
             _ = scope.enter_context(patch.object(session_records, "process_start", return_value=generation))
-            _ = scope.enter_context(patch.object(herdr, "process_environment", return_value={}))
+            _ = scope.enter_context(patch.object(pane_reader, "process_environment", return_value={}))
             _ = scope.enter_context(patch.object(account, "process_config_dir",
                 return_value=account.ConfiguredClaudeFolder(self.root / ".claude1")))
             _ = scope.enter_context(patch.object(staff, "session_operation", return_value=nullcontext(rows)))
@@ -11015,7 +11035,7 @@ class MoveNowTests(unittest.TestCase):
             call(beta, f"pane-{beta}", kind="claude", capture_generation=True)])
 
     @contextmanager
-    def move_pane_fixture(self, row: staff.StaffRow, reports: list[herdr.PaneIdentity]) -> Generator[Mock]:
+    def move_pane_fixture(self, row: staff.StaffRow, reports: list[pane_reader.PaneIdentity]) -> Generator[Mock]:
         record = staff.StaffSnapshot((row,))
         identity = str(row.current_session)
 
@@ -11031,11 +11051,11 @@ class MoveNowTests(unittest.TestCase):
             _ = scope.enter_context(patch.object(staff, "initial_snapshot", return_value=record))
             _ = scope.enter_context(patch.object(staff, "session_operation", return_value=nullcontext(record)))
             _ = scope.enter_context(patch.object(staff, "mark_row_move", return_value=nullcontext()))
-            _ = scope.enter_context(patch.object(herdr, "herdr_binary", return_value=MISSING_HERDR_BIN))
-            panes = scope.enter_context(patch.object(herdr.Herdr, "panes", side_effect=lambda: list(reports)))
-            _ = scope.enter_context(patch.object(herdr.Herdr, "socket_request", side_effect=reply))
-            _ = scope.enter_context(patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
-                herdr.EnvironmentThread(identity), "fixture-start", {})))
+            _ = scope.enter_context(patch.object(pane_reader, "herdr_binary", return_value=MISSING_HERDR_BIN))
+            panes = scope.enter_context(patch.object(pane_reader.HerdrReader, "panes", side_effect=lambda: list(reports)))
+            _ = scope.enter_context(patch.object(pane_reader.HerdrReader, "socket_request", side_effect=reply))
+            _ = scope.enter_context(patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(
+                pane_reader.EnvironmentThread(identity), "fixture-start", {})))
             _ = scope.enter_context(patch.object(staff, "runtime_id", return_value=identity))
             _ = scope.enter_context(patch.object(pane_launch, "current_kind", wraps=REAL_CURRENT_KIND))
             _ = scope.enter_context(patch.object(stop_resume, "_tab_of", wraps=REAL_TAB_OF))
@@ -11044,7 +11064,7 @@ class MoveNowTests(unittest.TestCase):
     def test_move_refuses_two_proved_panes_when_only_one_reports_the_session(self) -> None:
         row = staff.StaffRow(staff.StaffId(str(uuid4())), "session", "fixture", staff.STAFF_ROOT,
                              current_session=staff.StaffId(str(uuid4())))
-        reports: list[herdr.PaneIdentity] = [
+        reports: list[pane_reader.PaneIdentity] = [
             {"pane_id": "p1", "workspace_id": "workspace", "session_id": row.current_session},
             {"pane_id": "p2", "workspace_id": "workspace", "session_id": None},
         ]
@@ -11056,7 +11076,7 @@ class MoveNowTests(unittest.TestCase):
     def test_move_reads_the_replacement_pane_after_the_warning(self) -> None:
         row = staff.StaffRow(staff.StaffId(str(uuid4())), "session", "fixture", staff.STAFF_ROOT,
                              current_session=staff.StaffId(str(uuid4())))
-        reports: list[herdr.PaneIdentity] = [
+        reports: list[pane_reader.PaneIdentity] = [
             {"pane_id": "before", "workspace_id": "workspace", "session_id": row.current_session},
         ]
 
@@ -11327,7 +11347,7 @@ class MoveNowTests(unittest.TestCase):
     def test_move_progress_saves_member_step_times_before_resume(self) -> None:
         identity = str(uuid4())
         source = stop_resume.LiveMoveSource(self.up(identity, "claude1"), 123, "fixture")
-        proved = herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), source.started, {})
+        proved = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), source.started, {})
         stopped = False
 
         def signal_process(pid: int, number: int) -> None:
@@ -11359,7 +11379,7 @@ class MoveNowTests(unittest.TestCase):
             _ = stack.enter_context(patch.object(stop_resume, "_record_launches"))
             _ = stack.enter_context(patch.object(herdr, "read_conversation",
                 return_value=herdr.LiveConversation("claude", (source.pid,))))
-            _ = stack.enter_context(patch.object(herdr, "native_process", return_value=proved))
+            _ = stack.enter_context(patch.object(pane_reader, "native_process", return_value=proved))
             _ = stack.enter_context(patch.object(herdr, "check_native_target", return_value=True))
             _ = stack.enter_context(patch.object(stop_resume, "_same_process", new=same_process))
             _ = stack.enter_context(patch.object(stop_resume, "_signal_process", new=signal_process))
@@ -11389,9 +11409,9 @@ class MoveNowTests(unittest.TestCase):
         def conversation(identity: str, *_args: object, **_options: object) -> herdr.LiveConversation:
             return herdr.LiveConversation("claude", (sources[identity].pid,))
 
-        def native(pid: int, _kind: str) -> herdr.NativeAgentProcess:
+        def native(pid: int, _kind: str) -> pane_reader.NativeAgentProcess:
             identity = first if pid == 123 else second
-            return herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), sources[identity].started, {})
+            return pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), sources[identity].started, {})
 
         def stop_target(identity: str, *, strict: bool = False) -> str:
             self.assertTrue(strict)
@@ -11424,7 +11444,7 @@ class MoveNowTests(unittest.TestCase):
             _ = stack.enter_context(patch.object(stop_resume, "_stop_backend", return_value="claude"))
             _ = stack.enter_context(patch.object(stop_resume, "_record_launches"))
             _ = stack.enter_context(patch.object(herdr, "read_conversation", new=conversation))
-            _ = stack.enter_context(patch.object(herdr, "native_process", new=native))
+            _ = stack.enter_context(patch.object(pane_reader, "native_process", new=native))
             _ = stack.enter_context(patch.object(herdr, "check_native_target", return_value=True))
             _ = stack.enter_context(patch.object(stop_resume, "_same_process", new=same_process))
             _ = stack.enter_context(patch.object(stop_resume, "_signal_process", new=signal_process))
@@ -11458,9 +11478,9 @@ class MoveNowTests(unittest.TestCase):
         sources = {identity: stop_resume.LiveMoveSource(self.up(identity, "claude1"), pid, "fixture")
                    for pid, identity in enumerate(identities, start=123)}
 
-        def native(pid: int, _kind: str) -> herdr.NativeAgentProcess:
+        def native(pid: int, _kind: str) -> pane_reader.NativeAgentProcess:
             identity = identities[pid - 123]
-            return herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), sources[identity].started, {})
+            return pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), sources[identity].started, {})
 
         def send_signal(pid: int, number: int) -> None:
             self.assertEqual(number, signal.SIGTERM)
@@ -11487,7 +11507,7 @@ class MoveNowTests(unittest.TestCase):
         _ = stack.enter_context(patch.object(stop_resume, "_same_process", new=same_process))
         _ = stack.enter_context(patch.object(stop_resume, "_signal_process", new=send_signal))
         _ = stack.enter_context(patch.object(herdr, "read_conversation", new=conversation))
-        _ = stack.enter_context(patch.object(herdr, "native_process", new=native))
+        _ = stack.enter_context(patch.object(pane_reader, "native_process", new=native))
         _ = stack.enter_context(patch.object(herdr, "check_native_target", return_value=True))
         return sources
 
@@ -11622,7 +11642,7 @@ class MoveNowTests(unittest.TestCase):
     def test_failed_stop_keeps_elapsed_steps_without_confirming_exit(self) -> None:
         identity = str(uuid4())
         source = stop_resume.LiveMoveSource(self.up(identity, "claude1"), 123, "fixture")
-        proved = herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), source.started, {})
+        proved = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), source.started, {})
         elapsed = 0.0
 
         def clock() -> float:
@@ -11644,7 +11664,7 @@ class MoveNowTests(unittest.TestCase):
             _ = stack.enter_context(patch.object(stop_resume, "_record_launches"))
             _ = stack.enter_context(patch.object(herdr, "read_conversation",
                 return_value=herdr.LiveConversation("claude", (source.pid,))))
-            _ = stack.enter_context(patch.object(herdr, "native_process", return_value=proved))
+            _ = stack.enter_context(patch.object(pane_reader, "native_process", return_value=proved))
             _ = stack.enter_context(patch.object(herdr, "check_native_target", side_effect=[True, False]))
             _ = stack.enter_context(patch.object(stop_resume, "stop_grace_seconds", return_value=-1))
             _ = stack.enter_context(patch.object(limit_stops, "record"))
