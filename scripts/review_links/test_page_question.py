@@ -270,6 +270,8 @@ class PageQuestionTests(unittest.TestCase):
                 with self.status.locked():
                     change_page.advance_question_attempt(path, attempt,
                                                          replace(attempt, state=delivery_state.QuestionSendState.SENDING))
+                started = self.attempt(first)
+                self.assertEqual(started.state, delivery_state.QuestionSendState.SENDING)
                 _ = self.job(first).release()
                 self.status = change_page.DeliveryStatus(self.status.root)
                 self.assertEqual(self.effective(first), delivery_state.QuestionSendState.UNKNOWN)
@@ -278,7 +280,7 @@ class PageQuestionTests(unittest.TestCase):
                     change_page.recover_review_messages(self.status)
                     change_page.recover_review_messages(self.status)
                 send.assert_not_called()
-                self.assertEqual(self.attempt(first), replace(attempt, state=delivery_state.QuestionSendState.SENDING))
+                self.assertEqual(self.attempt(first), started)
                 self.assertEqual(self.effective(first), delivery_state.QuestionSendState.UNKNOWN)
                 self.assertEqual([question.question_id for question in store.questions(item)], ["Q1"])
 
