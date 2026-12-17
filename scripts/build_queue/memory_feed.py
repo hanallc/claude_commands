@@ -6226,7 +6226,13 @@ def main(argv: Sequence[str]) -> int:
         refresh_report = now >= next_report_at or requested != last_refresh_request
         if refresh_report:
             report_sections = report_reading(configuration.history_days)
-            report_costs = aws_costs.read_saved_costs(int(time.time()))
+            instant = int(time.time())
+            try:
+                report_costs = aws_costs.read_saved_costs(instant)
+            except aws_costs.SPEND_READ_ERRORS as error:
+                print(f"Builds: cannot read AWS costs: {error}", file=sys.stderr)
+                if report_costs is None:
+                    report_costs = aws_costs.empty_costs(instant)
             last_refresh_request = requested
             next_report_at = now + configuration.report_refresh_seconds
         # Keep the refresh due while the previous read is pending.
