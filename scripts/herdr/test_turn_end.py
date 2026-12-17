@@ -834,12 +834,20 @@ class TurnEndTests(unittest.TestCase):
 
         message = "This content was flagged for possible cybersecurity risk."
         with patch.object(send, "send", side_effect=capture):
-            self.assertEqual(turn_end.report_ended_turns(), [])
+            with patch.object(worker, "dispatch_receipt", wraps=worker.dispatch_receipt) as receipt:
+                self.assertEqual(turn_end.report_ended_turns(), [])
+                receipt.assert_not_called()
             self.assertEqual(sent, [])
             self.case.agent.append_codex_record(pane, {"timestamp": datetime.now(timezone.utc).isoformat(),
                 "type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": None,
                                                  "error": {"message": message, "codex_error_info": "cyber_policy"}}})
             self.assertEqual(turn_end.report_ended_turns(), [])
+            self.case.agent.append_codex_record(pane, {"type": "response_item", "payload": {
+                "type": "function_call_output", "output": "x" * 200_000}})
+            self.case.agent.append(pane, "assistant", "The worker replied.")
+            with patch.object(worker, "dispatch_receipt", wraps=worker.dispatch_receipt) as receipt:
+                self.assertEqual(turn_end.report_ended_turns(), [])
+                receipt.assert_not_called()
         notice, = sent
         self.assertEqual((notice.key, notice.text), (f"worker-turn-ended:{row.id}:{instance}",
             f"{row.name}: the last turn of pass {instance} ended with no DONE. {worker.TURN_ERROR_LINE}{message}\n"
