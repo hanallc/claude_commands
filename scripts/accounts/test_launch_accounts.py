@@ -232,6 +232,9 @@ class ExecLaunchShellTests(unittest.TestCase):
         groups = checked_groups_file(role_map.groups_file())
         groups.parent.mkdir(parents=True, exist_ok=True)
         configuration = models_registry.LaunchModelConfiguration(self.root / "models.conf", "", ())
+        settings = models_registry.LaunchSettings("claude", "opus", "high", "")
+        profile = models_registry.ResolvedProfile(models_registry.role_profile("claude", "opus", "high"),
+                                                  "worker.implement.model", "opus", configuration.revision, settings)
         cases: tuple[tuple[member_launch.WorkerStaffKind, str, str, str], ...] = (
             ("worker", "i1716-fixture-live-worker", "", "claude2"),
             ("test_worker", "fixture-test-worker", ',"test":{"claude":"claude3"}', "claude3"),
@@ -245,8 +248,7 @@ class ExecLaunchShellTests(unittest.TestCase):
                   patch.object(staff, "local_snapshot", side_effect=staff.StaffUnreadable("fixture staff is unreadable")) as read,
                   patch.object(role_map, "is_role_map_host", return_value=True),
                   patch.object(models_registry, "current_launch_snapshot", return_value=configuration),
-                  patch.object(models_registry, "worker_launch_settings",
-                               return_value=models_registry.LaunchSettings("claude", "opus", "high", "")),
+                  patch.object(models_registry, "resolve_profile", return_value=profile),
                   patch.object(models_registry, "claude_model", return_value="fixture-opus"),
                   patch.object(accounts, "_launch_program", return_value="claude"),
                   patch.object(accounts, "prepare_claude_launch",

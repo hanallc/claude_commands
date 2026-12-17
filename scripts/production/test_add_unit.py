@@ -41,7 +41,7 @@ from scripts.production import unit_lookup
 from scripts.direct import phase_reservation, recorder_state
 from scripts.message import sessions
 from scripts.herdr.herdr import HerdrPlace
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.herdr.fake_herdr import CommandResponse
 from scripts.worktree import worktree_records, worktrees
 
@@ -58,7 +58,7 @@ def setUpModule() -> None:
     def start_command(client: herdr.Herdr, argv: list[str], kind: str, pane: str,
                       timeout: float) -> subprocess.CompletedProcess[str]:
         del client, kind, pane
-        return herdr.run_program(argv, timeout)
+        return pane_reader.run_program(argv, timeout)
 
     # Use the existing fake transport. Herdr tests cover the waiting CLI process.
     _ = unittest.enterModuleContext(patch.object(herdr.Herdr, "start_command", start_command))
@@ -101,8 +101,8 @@ class NativeClaudeUnitTests(StaffTestCase):
         saved = pending.read_bytes()
         with (patch.dict(os.environ, {"HERDR_BIN": MISSING_HERDR_BIN}),
               patch.object(add_unit, "ensure_staff_unit"),
-              patch.object(herdr.Herdr, "panes", return_value=[]),
-              patch.object(herdr.Herdr, "run", return_value="────────\n❯ \n────────"),
+              patch.object(pane_reader.HerdrReader, "panes", return_value=[]),
+              patch.object(pane_reader.HerdrReader, "run", return_value="────────\n❯ \n────────"),
               patch.object(herdr.Herdr, "_wait_for_submit", return_value=None),
               patch.object(herdr.Herdr, "_prompt") as typed,
               patch.object(herdr.Herdr, "_send_keys") as keys):
@@ -236,7 +236,7 @@ class NativeClaudeUnitTests(StaffTestCase):
         selected = Path.home() / ".claude2"
         _ = claude_catalog_environment(selected, {"fable": "claude-fable-selected-fixture"})
         _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf",
-                           {"production.claude": {"director": "fable:high"}}, update=True)
+                           {'roles': {'unit': 'claude:fable:high'}}, update=True)
         for director_model, saved_model in (
             ("fixture", ""),
             ("fable", ""),
@@ -369,7 +369,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         occupied = pilot.name + "-occupied"
         member = fixture_member("unit", name=occupied, parent=pilot.parent.id)
         override = pilot.name + "-override"
-        _ = write_registry(pilot.registry, {"roles": {f"unit.{override}.model": "claude:opus:high"}}, update=True)
+        _ = write_registry(pilot.registry, {'roles': {f'unit.{override}': 'claude:opus:high'}}, update=True)
         _ = self.git("commit", "-qam", "Set a private unit override", cwd=pilot.registry.parent.parent)
         _ = self.git("push", "origin", "main", cwd=pilot.registry.parent.parent)
         before = self.repository_state(), self.staff.staff_file.read_bytes(), pilot.registry.read_bytes()
@@ -1292,8 +1292,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
                     self.use_test_production()
                     self.set_test_accounts()
                     _ = write_registry(self.agent_config, {
-                        "production.claude": {"director": "opus:xhigh"},
-                        "roles": {"unit.i1716-00e4a339-5-sibling.model": "codex:gpt-test:high"},
+                        "roles": {"unit": "claude:opus:xhigh", "unit.i1716-00e4a339-5-sibling": "codex:gpt-test:high"},
                     })
                     (self.state / "claude-arguments.jsonl").unlink()
                 _ = self.successful(name, "--plan", "docs/plans/given.md")
@@ -1440,7 +1439,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         name = "i1716-00e4a339-5-bridge"
         self.use_test_production()
         self.set_test_accounts()
-        _ = write_registry(self.agent_config, {"roles": {f"unit.{name}.model": "claude:opus:high"}})
+        _ = write_registry(self.agent_config, {"roles": {f"unit.{name}": "claude:opus:high"}})
         (self.state / "ready").unlink()
         before = self.staff.staff_file.read_bytes()
         with patch.object(add_unit, "time", RemoteControlDeadlineClock()):

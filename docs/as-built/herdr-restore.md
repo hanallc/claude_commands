@@ -61,7 +61,7 @@ The [launch-name policy](shutdown-and-restart.md#launch-names) supplies current 
   A saved pane without a staff row uses its saved identity, account, and folder.
   Both routes send no opening prompt.
   They preserve the saved Remote Control setting and `disableAgentView`.
-  Producers use the current `producer_defaults.model` profile.
+  Producers use the current producer profile.
   Other Claude resumes use the model and effort from the latest real assistant turn.
   A saved-pane resume or worker account move uses the saved model when there is no usable turn.
   A worker account move uses the role model if the saved model is empty.
@@ -161,7 +161,7 @@ Each upkeep run uses this order:
 1. Restore or adopt the shared herdr server.
 2. Save the shared layout.
 3. Refresh the detection rules.
-4. Check and resume each selected producer through `stop_resume.resume_for_upkeep(row.id)`.
+4. Check each selected producer. Call `stop_resume.resume_for_upkeep(row.id)` for recovery.
 5. Check unassigned nightly and main red results.
 
 If a Herdr step raises an exception, upkeep still checks those results and the job fails.
@@ -173,8 +173,11 @@ One `accounts.settings_report_scope()` covers the operation.
 Invalid producer settings exclude each producer and produce one warning per operation.
 
 Each producer has its own tab in the configured `producer_workspace`, normally `producers`.
-Resume uses its current conversation, the current `producer_defaults.model` profile, and family account.
-A live producer starts nothing.
+Resume uses its current conversation, the current producer profile, and family account.
+Upkeep checks the current conversation and its account folder before it takes a row lock.
+It skips the lock and the pane scans when one live process matches the configured family and the recorded folder.
+Pending starts, admission records, and unconfirmed opening prompts still require the shared resume path.
+The same path checks missing or uncertain processes and repairs account records.
 A paused producer stays stopped.
 The resume path checks exit and pause holds under the producer's row lock.
 Upkeep does not admit a configured name that has no staff row.

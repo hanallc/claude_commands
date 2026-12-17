@@ -20,7 +20,7 @@ from unittest.mock import patch
 from scripts.agents import remote
 from scripts.agents import remote_control
 from scripts.agents import restart
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader
 from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.agents import restart_support
 from scripts.message import sessions
@@ -78,7 +78,7 @@ def empty_session_registry(test: unittest.TestCase, directory: Path) -> None:
 def linux_process_fixture(test: unittest.TestCase) -> None:
     """Select the platform modeled by proc trees and systemd stand-ins."""
     _ = cast(object, test.enterContext(patch.object(sys, "platform", "linux")))
-    _ = cast(object, test.enterContext(patch.object(herdr, "_PLATFORM", "linux")))
+    _ = cast(object, test.enterContext(patch.object(pane_reader, "_PLATFORM", "linux")))
 
 
 # One test past this prints every thread's stack and ends the run. A conductor loop that never

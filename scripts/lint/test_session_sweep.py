@@ -5,16 +5,19 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from typing import final, override
 from unittest import mock
 
-from scripts.lib import cargo_output, removal_guard
+from scripts.lib import cargo_output, finished_output, removal_guard, scratch
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
-from scripts.lint import session_sweep, sweep
+from scripts.lint import session_sweep, sweep, tmp_sweep
 from scripts.lint.test_removal_bwrap import CANARY
 from scripts.lint.test_sweep_finished import HOLD, set_removal_mode
 
@@ -49,7 +52,7 @@ scandir = os.scandir
 
 
 def read(path=".", *arguments):
-    if os.fspath(path) == denied:
+    if not isinstance(path, int) and os.fspath(path) == denied:
         raise PermissionError(errno.EACCES, "the fixture denies access to the fd folder")
     return scandir(path, *arguments)
 
@@ -237,6 +240,214 @@ class SessionSweepProofTests(unittest.TestCase):
             self.assertIn(f"removed session clone target {str(target(folder))!r}", printed)
             self.assertFalse(sandbox.host_path(target(folder)).exists())
         self.assertEqual(printed.count("removed "), 1 + len(LISTED_TARGETS), printed)
+
+
+@final
+class EndedFolderTests(unittest.TestCase):
+    root: Path = Path()
+    folder: Path = Path()
+    cutoff: float = 0.0
+    owners: session_sweep.SessionOwners = session_sweep.SessionOwners(frozenset(), None)
+    uses: tmp_sweep.ProcessUsesKnown = tmp_sweep.ProcessUsesKnown([])
+
+    @override
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="session-rules-"))).resolve()
+        self.folder = self.root / "ended"
+        self.folder.mkdir()
+        self.cutoff = time.time()
+        _ = self.enterContext(mock.patch.object(session_sweep.SessionOwners, "keep", return_value=None))
+
+    def write(self, name: str, text: str = CANARY) -> Path:
+        path = self.folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(text)
+        return path
+
+    def git(self, *arguments: str) -> None:
+        _ = subprocess.run(["git", "-C", str(self.folder), "-c", "user.name=test", "-c", "user.email=test@test",
+                            *arguments], check=True, capture_output=True,
+                           env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull})
+
+    def saved_repo(self) -> None:
+        self.git("init", "-q", "--initial-branch=main")
+        _ = self.write("tracked")
+        _ = self.write(".gitignore", "ignored\ncache/\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "saved")
+        self.git("remote", "add", "origin", "https://example.invalid/repo.git")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+
+    def ended(self) -> str | int:
+        return session_sweep.ended_folder(self.folder, self.owners, self.uses, self.cutoff)
+
+    def assert_kept(self, reason: session_sweep.SessionKeepReason, path: Path) -> None:
+        self.assertEqual(self.ended(), f"{reason.value} ({path})")
+
+    def remove(self) -> session_sweep.Removed | str:
+        guard = removal_guard.read_session_root(self.root, mount_reader=lambda: (Path("/"),))
+        with (mock.patch.object(session_sweep, "removal_guard_for", return_value=guard),
+              mock.patch.object(session_sweep.SessionOwners, "read", return_value=self.owners),
+              mock.patch.object(finished_output, "live_use", return_value="")):
+            return session_sweep.remove_ended_folder(self.folder, self.cutoff)
+
+    def test_loose_file_at_depth_three_keeps_the_folder(self) -> None:
+        path = self.write("one/two/three/file")
+        self.assert_kept(REASON.LOOSE_FILE, path)
+
+    def test_ignored_file_keeps_a_saved_repository(self) -> None:
+        self.saved_repo()
+        path = self.write("ignored")
+        self.assert_kept(REASON.LOOSE_FILE, path)
+
+    def test_removal_keeps_the_target_of_a_link_outside_the_folder(self) -> None:
+        outside = self.root / "keep.txt"
+        _ = outside.write_text(CANARY)
+        (self.folder / "link").symlink_to(outside)
+        self.assertIsInstance(self.ended(), int)
+        self.assertIsInstance(self.remove(), session_sweep.Removed)
+        self.assertFalse(self.folder.exists())
+        self.assertEqual(outside.read_text(), CANARY)
+
+    def test_link_to_an_inaccessible_directory_does_not_keep_the_folder(self) -> None:
+        outside = self.root / "outside"
+        destination = outside / "directory"
+        destination.mkdir(parents=True)
+        (self.folder / "link").symlink_to(destination, target_is_directory=True)
+        self.addCleanup(outside.chmod, 0o700)
+        outside.chmod(0)
+        self.assertIsInstance(self.ended(), int)
+        self.assertIsInstance(self.remove(), session_sweep.Removed)
+        outside.chmod(0o700)
+        self.assertTrue(destination.is_dir())
+
+    def test_unsigned_cache_tag_keeps_the_folder(self) -> None:
+        path = self.write("cache/CACHEDIR.TAG", "A tag without a signature\n")
+        self.assert_kept(REASON.LOOSE_FILE, path)
+
+    def test_dirty_tracked_file_keeps_the_folder(self) -> None:
+        self.saved_repo()
+        _ = self.write("tracked", "local edit\n")
+        self.assert_kept(REASON.GIT_WORK, self.folder)
+
+    def test_git_link_keeps_the_folder(self) -> None:
+        (self.folder / ".git").symlink_to(self.root / "missing")
+        self.assert_kept(REASON.GIT_WORK, self.folder)
+
+    def test_bare_repository_in_a_signed_cache_keeps_the_folder(self) -> None:
+        _ = self.write("cache/CACHEDIR.TAG", scratch.CACHE_TAG_SIGNATURE)
+        repo = self.folder / "cache/store.git"
+        self.git("init", "--bare", "-q", str(repo))
+        self.assertEqual(self.ended(), f"{REASON.GIT_WORK.value} (a bare repository at {repo})")
+        (repo / ".git").symlink_to(self.root / "missing")
+        self.assert_kept(REASON.GIT_WORK, repo)
+
+    def test_signed_git_directory_keeps_notes(self) -> None:
+        self.saved_repo()
+        tag = self.write(".git/CACHEDIR.TAG", scratch.CACHE_TAG_SIGNATURE)
+        notes = self.write(".git/notes.txt")
+        self.assertIn(self.ended(), [f"{REASON.LOOSE_FILE.value} ({path})" for path in (tag, notes)])
+
+    def test_signed_cache_does_not_exempt_repository_files(self) -> None:
+        self.saved_repo()
+        cache = self.root / "cache"
+        cache.mkdir()
+        repo = self.folder.rename(cache / "repo")
+        self.folder = cache
+        _ = self.write("CACHEDIR.TAG", scratch.CACHE_TAG_SIGNATURE)
+        notes = self.write("repo/.git/notes.txt")
+        self.assert_kept(REASON.LOOSE_FILE, notes)
+        notes.unlink()
+        self.assert_kept(REASON.LOOSE_FILE, self.write("repo/ignored"))
+        self.git("-C", str(repo), "checkout", "-qb", "work")
+        self.git("-C", str(repo), "commit", "-qm", "local work", "--allow-empty")
+        self.git("-C", str(repo), "checkout", "-q", "main")
+        self.assert_kept(REASON.GIT_WORK, repo)
+
+    def test_git_notes_keep_a_saved_repository(self) -> None:
+        self.saved_repo()
+        self.assert_kept(REASON.LOOSE_FILE, self.write(".git/notes.txt"))
+
+    def test_custom_hook_keeps_a_saved_repository(self) -> None:
+        self.saved_repo()
+        self.assert_kept(REASON.LOOSE_FILE, self.write(".git/hooks/pre-commit"))
+
+    def test_git_file_uses_the_same_metadata_list_in_its_git_directory(self) -> None:
+        work = self.folder / "work"
+        work.mkdir()
+        git_dir = self.folder / "git-store"
+        self.git("-C", str(work), "init", "-q", "--separate-git-dir", str(git_dir))
+        self.assertIsInstance(self.ended(), int)
+        self.assert_kept(REASON.LOOSE_FILE, self.write("git-store/notes.txt"))
+
+    def unreferenced_commit(self) -> str:
+        return tmp_sweep.checked_git(self.folder, "-c", "user.name=test", "-c", "user.email=test@test",
+                                     "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "work").strip()
+
+    def test_stash_keeps_the_folder(self) -> None:
+        self.saved_repo()
+        self.git("update-ref", "refs/stash", self.unreferenced_commit())
+        self.assert_kept(REASON.GIT_WORK, self.folder)
+
+    def test_detached_head_keeps_the_folder(self) -> None:
+        self.saved_repo()
+        self.git("-c", "core.logAllRefUpdates=false", "checkout", "-q", "--detach", self.unreferenced_commit())
+        self.assert_kept(REASON.GIT_WORK, self.folder)
+
+    def test_commit_only_on_another_remote_branch_keeps_the_folder(self) -> None:
+        self.saved_repo()
+        self.git("checkout", "-q", "--detach")
+        self.git("commit", "-qm", "other branch", "--allow-empty")
+        self.git("update-ref", "refs/remotes/origin/work", "HEAD")
+        self.git("update-ref", "refs/remotes/origin/master", "HEAD")
+        self.assert_kept(REASON.GIT_WORK, self.folder)
+
+    def test_commit_only_on_a_tag_keeps_the_folder(self) -> None:
+        self.saved_repo()
+        self.git("checkout", "-q", "--detach")
+        self.git("commit", "-qm", "tagged work", "--allow-empty")
+        self.git("tag", "-am", "own tag", "release")
+        self.git("checkout", "-q", "main")
+        self.assert_kept(REASON.GIT_WORK, self.folder)
+
+    def test_commit_only_on_a_local_branch_keeps_the_folder(self) -> None:
+        self.saved_repo()
+        self.git("checkout", "-qb", "work")
+        self.git("commit", "-qm", "local work", "--allow-empty")
+        self.git("checkout", "-q", "main")
+        self.assert_kept(REASON.GIT_WORK, self.folder)
+
+    def test_unreadable_folder_stays(self) -> None:
+        (self.folder / "unreadable").mkdir()
+        real_open = os.open
+
+        def open_directory(path: str | Path, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+            if path == "unreadable":
+                raise PermissionError("unreadable")
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+
+        with mock.patch.object(os, "open", side_effect=open_directory):
+            self.assertEqual(self.ended(), tmp_sweep.UNREADABLE)
+
+    def test_a_folder_of_empty_folders_can_go(self) -> None:
+        (self.folder / "one/two/three").mkdir(parents=True)
+        self.assertEqual(self.ended(), 0)
+
+    def test_a_signed_cache_and_its_ignored_files_can_go(self) -> None:
+        self.saved_repo()
+        _ = self.write("cache/CACHEDIR.TAG", scratch.CACHE_TAG_SIGNATURE + "\nThe cache tag\n")
+        _ = self.write("cache/objects/output")
+        self.assertIsInstance(self.ended(), int)
+
+    def test_a_clean_repo_with_all_commits_on_origin_main_can_go(self) -> None:
+        self.saved_repo()
+        self.assertIsInstance(self.ended(), int)
+
+    def test_removal_checks_for_a_loose_file_under_the_folder_lock(self) -> None:
+        self.assertEqual(self.ended(), 0)
+        path = self.write("new-file")
+        self.assertEqual(self.remove(), f"{REASON.LOOSE_FILE.value} ({path})")
+        self.assertEqual(path.read_text(), CANARY)
 
 
 class SessionGuardTests(unittest.TestCase):

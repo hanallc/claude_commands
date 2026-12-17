@@ -15,7 +15,7 @@ The [worker design](long-lived-workers.md#staff-membership-and-dispatch) defines
 
 ### Fresh document jobs
 
-The test designer and reviewer jobs save a numeric receipt under the job ID.
+Live and test designer and reviewer jobs save a numeric receipt under the job ID.
 `scripts/usage/collect.py` writes the receipt through `write_job_usage`.
 The receipt identifies the host, role, family, native session, and job outcome.
 It records measured turns and distinguishes complete capture from an unmeasured interval.
@@ -25,8 +25,10 @@ The collector imports measurements from the receipt.
 2. Close the job pane.
 3. Check the native process ID and start time.
 4. Save the final numeric usage receipt.
-5. Publish cleanup completion.
+5. Retire the staff row.
+6. Publish cleanup completion.
 
+The native transcript stays in the account home.
 Recovery uses the same job ID and preserves the usage totals.
 
 ### Role log: `scripts/usage/agents_log.py`

@@ -19,6 +19,7 @@ import tempfile
 import time
 from typing import cast, override
 
+from scripts.mac_test import command_capture
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.lib import free_space
 from scripts.lib import process_start as process_identity
@@ -105,14 +106,14 @@ class SshEligibilityTests(unittest.TestCase):
         return True
 
     def capture(self, arguments: Sequence[str],
-                _deadline: offload.CommandDeadline = offload.NO_COMMAND_TIME_LIMIT) -> offload.CommandOutput:
+                _deadline: command_capture.CommandDeadline = command_capture.NO_COMMAND_TIME_LIMIT) -> offload.CommandOutput:
         argv = list(arguments)
         self.commands.append(argv)
         self.assertEqual(argv[0], "ssh")
         self.assertEqual(argv[-1], "true", "Routing must not evaluate a shell")
         return offload.CommandOutput(0 if self.reachable else 255, "", "")
 
-    def capture_mac_probe(self, arguments: Sequence[str], _deadline: offload.CommandDeadline) -> offload.CommandOutput:
+    def capture_mac_probe(self, arguments: Sequence[str], _deadline: command_capture.CommandDeadline) -> offload.CommandOutput:
         self.commands.append(list(arguments))
         self.assertEqual(arguments[0], "ssh")
         script = arguments[-1]

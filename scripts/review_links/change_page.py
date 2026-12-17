@@ -511,7 +511,7 @@ def studio_review_delivery(page: ReviewPage) -> bool:
 
 def _is_studio_refusal_answer(page: UserQuestionPage, row: str) -> bool:
     return (page.saved.get("kind") == "answer" and page.saved.get("studio_delivery_row") == row
-            and page.review_list.match(refusal_answer_index.SOURCE_PATTERN))
+            and refusal_answer_index.question_path(page.review_list))
 
 
 @dataclass(frozen=True)
@@ -1591,7 +1591,7 @@ class DeliveryStatus:
         question = Path(fields["review_list"])
         row = fields["row"]
         track = (refusal_answer_index.track(refusal_answer_index.delivery_path(path), question)
-                 if question.match(refusal_answer_index.SOURCE_PATTERN) and "/Studio/" in row else nullcontext())
+                 if refusal_answer_index.question_path(question) and "/Studio/" in row else nullcontext())
         with track:
             atomic_file.write_bytes_atomic(path, (json.dumps(fields) + "\n").encode("utf-8"), mode=0o600)
 
@@ -4805,11 +4805,14 @@ def answer_native_question(record: update_registration.QuestionRecord, page: Rev
         if changed:
             if question.text != selected.text:
                 raise update_registration.RegistrationFailure("reply", "The selected Question changed.")
-            # Only the first tracked Ask can start an import. All tracked replies use an existing conversation.
-            allow_import = latest_slot and not slots.earlier_questions and not current.item.get("followups")
+            # A legacy delivery needs its answer in the original slot until List 2973 phase 5.
+            first = latest_slot and not slots.earlier_questions and not current.item.get("followups")
             saved_reply = save_source_reply(current, members, words=saved_words, question_id=question_id,
-                                            prompt=question.text, allow_import=allow_import)
+                                            prompt=question.text, allow_import=first, allow_create=False)
             if saved_reply is not None:
+                if latest_slot:
+                    answered = AnsweredQuestion(question_id, question.text, saved_words)
+                    status.write_slots(status.metadata_page(page), row, replace(slots, question=answered))
                 console_text.clear_refusal(review_key)
                 return saved_reply
             events = review_events.decode(current.item.get("review_log", ""))

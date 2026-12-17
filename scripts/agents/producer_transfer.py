@@ -48,7 +48,7 @@ def _take(name: str, caller: str, client: herdr.Herdr, expected: staff.StaffRow,
     kind = pane_launch.saved_kind(entry)
     account = member_account.resume_account(kind, row)
     configuration = models_registry.launch_snapshot() if is_test_kind(row.kind) else None
-    bound_profile = configuration is not None and models_registry.producer_profile_is_bound(row.name, configuration, kind=row.kind)
+    bound_profile = configuration is not None and models_registry.producer_profile_is_bound(row.name, configuration)
     selected_home = account.dir if isinstance(account, accounts.NamedAccount) else account.home
     if ((isinstance(account, accounts.NamedAccount) or bound_profile)
             and selected_home.resolve() != home.path.resolve()):

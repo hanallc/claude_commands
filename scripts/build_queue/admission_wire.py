@@ -225,6 +225,7 @@ class Identity:
     # The waiting runs of the unit that this new run replaces; it takes the earliest of their places (List 590).
     replaces: tuple[RunIdentity, ...] = field(default=(), kw_only=True)
     item: ItemRecord | None = field(default=None, kw_only=True)
+    run_kind: placement.RunKind = field(default_factory=lambda: placement.STANDARD_RUN, kw_only=True)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -471,6 +472,7 @@ class MachinePermission:
     """A producer pins one run of a staff member to one machine (List 2602).
 
     The next run of the member takes the permission before `until`. Later steps of that run keep the pin until the run ends.
+    A run or step that was in line at the grant never takes it: `older` names their run keys and episodes (L2602 part b).
     """
     member_id: str
     member: str
@@ -479,6 +481,7 @@ class MachinePermission:
     words: str
     until: float
     run: RunIdentity | NoRun = NO_RUN
+    older: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -517,6 +520,7 @@ class QueueMoved:
     line: records.QueueMoveLine
     old_place: int
     new_place: int
+    notice: str = ""
 
 
 @dataclass(frozen=True)
@@ -1006,6 +1010,10 @@ def _write_wire_record(value: object) -> object:
         del record["gate_targets"]
     if "item" in record and record["item"] is None:
         del record["item"]
+    if record.get("kind") == "Identity" and record.get("run_kind") == {"kind": "StandardRun"}:
+        del record["run_kind"]
+    if record.get("kind") == "QueueMoved" and record.get("notice") == "":
+        del record["notice"]
     if record.get("kind") not in _WIRE_SHAPED_KINDS:
         return record
     if record.get("plan") == {"kind": "NoStepPlan"}:

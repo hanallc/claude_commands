@@ -6373,6 +6373,39 @@ def mac_sweep_proved() -> bool:
     return re.fullmatch(rb"[0-9a-f]{40}\n", commit) is not None
 
 
+def take_unused_folder_lock(lock: io.TextIOWrapper, scope: finished_output.SweepScope,
+                            lint_settings: conf.ConfigRead) -> bool:
+    """Take the unused-folder sweep lock, and say whether this sweep holds it.
+
+    A land to main starts a sweep of one repository. That sweep can hold the lock when the timer
+    starts the whole-disk sweep. The whole-disk sweep waits for the lock, so that the other
+    repositories keep their slot. The wait must leave the timer run inside its 20-minute limit.
+    A sweep of one repository does not wait: a running whole-disk sweep covers its folders.
+    """
+    def try_lock() -> bool:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+
+    if try_lock():
+        return True
+    if not isinstance(scope, finished_output.AllSweepFolders):
+        return False
+    wait = lint_settings.whole("disk_cleanup.lock_wait_seconds")
+    retry = lint_settings.whole("disk_cleanup.lock_retry_seconds")
+    if not wait:
+        return False
+    deadline = time.monotonic() + wait
+    print("lint sweep: another unused-folder sweep runs; this sweep waits for it")
+    while (remaining := deadline - time.monotonic()) > 0:
+        time.sleep(min(retry, remaining))
+        if try_lock():
+            return True
+    return False
+
+
 def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.ConfigRead,
                          scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS) -> int:
     """List expired build folders, finished worktree output and finished worktrees for review.
@@ -6382,7 +6415,6 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
     """
     from scripts.lint import tmp_sweep
 
-    _ = lint_settings
     if sys.platform == "darwin" and not dry_run and not mac_sweep_proved():
         print("lint sweep: report only. The macOS sandbox-exec proof is missing or invalid.")
         dry_run = True
@@ -6395,10 +6427,8 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
             lock_path = tmp_sweep.state_dir() / UNUSED_FOLDER_SWEEP_LOCK
             lock_path.parent.mkdir(parents=True, exist_ok=True)
             lock = held.enter_context(lock_path.open("a"))
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                # Two sweeps judge the same folders at one time; the second stops before its first check.
+            if not take_unused_folder_lock(lock, scope, lint_settings):
+                # Two sweeps never judge the same folders at one time; the second stops before its first check.
                 print("lint sweep: another unused-folder sweep runs; this sweep stops")
                 return 0
         notices = SweepNotices()

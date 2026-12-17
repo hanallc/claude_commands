@@ -32,7 +32,7 @@ from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryFile
 from time import monotonic
-from typing import BinaryIO, IO, TYPE_CHECKING, Literal, Never, NewType, Protocol, TypedDict, cast
+from typing import BinaryIO, IO, TYPE_CHECKING, Literal, Never, NewType, NotRequired, Protocol, TypedDict, cast
 from urllib.parse import parse_qs, quote_plus, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
@@ -48,7 +48,7 @@ from scripts.production.list_records import (
     EtaMoveRequest, EtaRange, EtaStatus, EvidenceCopyRemoved, FeedbackRecipient, FieldChange, GoClosedInTab,
     GoClosedNo, GoDone, GoGiven, GoNotDelivered, GoRefused, GoRequestDetails, GoResult, GoRunning, GoState,
     GoStateChanged, ImageAnswerChange, IncompleteListScan, ItemChange, ItemDelivered, ItemDependency,
-    ItemFieldChanges, ItemMark, ItemOwner, ItemState, ItemType, KeylessQuestionItem, LegacyEtaWord,
+    ItemFieldChanges, ItemMark, ItemOwner, ItemState as ItemState, ItemType, KeylessQuestionItem, LegacyEtaWord,
     LegacyFeedbackRecipient, LegacyFieldChange, LegacyWaitState, LinkedChangeDelivered, ListError, ListEvent,
     ListItem, ListReport, ListRequester, ListSummary, LogContent, LogFields, MARKABLE_STATES, MarkedRead,
     MarkedReadKeepingUpdates, NO_ITEM_MARKS, NativeQuestionItem, NextCheck, NoAdditionalRecipient,
@@ -65,14 +65,14 @@ from scripts.production.list_records import (
     EMPTY_TAG_LIST_TEXT, GO_NEXT_STEP, IMAGE_ANSWER_SOURCE, LEGACY_STATES, NEXT_STEP_SECTION,
     START_NOTICES, TAG_CHANGE_NOTE, TOP_PRIORITY_SOURCE, WORKING_CHANGE, ask_or_park_change, decode_item,
     read_dependencies, eta_value_kind, field_text, is_question_type, is_tell_move, item_sections, json_fields,
-    kept_zone, validate_one_line, load_from_store, encode_log_fields, validate_log_line, own_page_entry, read_question_id, read_eta, read_item,
+    kept_zone, validate_one_line, encode_log_fields, validate_log_line, own_page_entry, read_question_id, read_eta, read_item,
     read_item_type, read_keyless_question, read_marks, read_native_question, read_report,
     read_run_delivery, decode_schedule, read_tags, read_through, recorded_item_type, read_related_items,
     request_parking, read_requester, required_time, read_review_keys, schedule_fields, schedule_time_text,
     scheduled_run_fields, scheduled_time, staff_field_update, item_store, read_stored_state, time_text,
     unread_changes, validate_item, validate_closing_words, validate_item_text, validate_log_source,
     validate_review_keys, validate_schedule, validate_schedule_time, validate_time, with_marks, eta_text,
-    folder, is_page_source, item_type, later_value, list_folder_identity, native_question_kind,
+    folder as folder, is_page_source, item_type, later_value, list_folder_identity, native_question_kind,
     next_check_text, next_check_value, next_step_go_id, ordered_marks, parking_value, request_id,
     schedule_revision, series_run_limit, staff_id, time_value, title_type, unread_answer_ids,
     unread_reply_times, work_type,
@@ -424,6 +424,11 @@ class SavedMessage:
     repeated: bool = False
 
 
+def _append_message(item: ListItem, conversation: list_exchange.Conversation,
+                    message: list_exchange.Message, moment: datetime) -> ListItem:
+    return list_records.project_conversation_questions(replace(item, updated=moment, conversation=conversation.append(message)))
+
+
 def save_message(
     keeper: staff.StaffId, identity: str, *, sender: staff.StaffId | list_exchange.Nate,
     action: list_exchange.ConversationAction, words: str, reply_to: str = "", request: str,
@@ -432,13 +437,13 @@ def save_message(
     source: tuple[list_exchange.FiledExchange, ...] | None = None,
     unavailable_producer: staff.StaffId | None = None,
     outbound_words: str = "", log_source: str = "", answered_at: datetime | None = None,
-    supersede: frozenset[str] | None = None, reserved_questions: tuple[str, ...] = (),
-    locked_store: _LockedListStore | None = None,
+    locked_store: _LockedListStore | None = None, source_slot: str = "", review_unavailable: str = "",
+    supersedes: frozenset[str] = frozenset(), reserved_questions: tuple[str, ...] = (),
 ) -> SavedMessage | None:
     """Save the conversation before a caller claims delivery."""
     with (_LockedListStore.hold(keeper) if locked_store is None else nullcontext(locked_store)) as locked:
         store = locked.records()
-        item = list_records.load(keeper, identity)
+        item = list_records.load_from_store(store, identity, list_records.kept_zone())
         conversation = message_conversation(item, keeper, source=source)
         if conversation is None:
             print(f"List conversation {keeper}/{identity}: no verified legacy message binding.", file=sys.stderr)
@@ -456,6 +461,12 @@ def save_message(
         opened = action is list_exchange.ConversationAction.ASK
         replies = conversation.replies()
         if opened:
+            if supersedes:
+                open_ids = {ask.id for ask in conversation.messages if ask.recipient is not None
+                            and ask.id not in replies and ask.id not in conversation.cancelled}
+                if not supersedes <= open_ids:
+                    raise ListError("The previous question changed.")
+                conversation = replace(conversation, cancelled=conversation.cancelled | supersedes)
             if recipient is None:
                 raise ListError("A question needs a recipient.")
             if reply_to and not any(message.id == reply_to for message in conversation.messages):
@@ -474,12 +485,12 @@ def save_message(
         moment = now()
         intent = list_exchange.SendIntent(recipient, secrets.token_hex(32)) if notify and recipient is not None else None
         message = list_exchange.Message(key, sender, words, answered_at or moment, reply_to, request, action,
-                                        intent, local_id, recipient if opened else None, unavailable_producer)
-        if supersede:
-            conversation = replace(conversation, cancelled=conversation.cancelled | supersede)
-        remaining = tuple(q for q in item.questions if q.question_id not in supersede) if supersede else item.questions
-        changed = list_records.project_conversation_questions(
-            replace(item, updated=moment, questions=remaining, conversation=conversation.append(message)))
+                                        intent, local_id, recipient if opened else None, unavailable_producer, source_slot,
+                                        review_unavailable)
+        current = item
+        if opened and supersedes:
+            current = replace(item, questions=tuple(q for q in item.questions if q.question_id not in supersedes))
+        changed = _append_message(current, conversation, message, moment)
         if outbound_words and intent is not None:
             notice = PageFeedback(intent.key, outbound_words, action="action-words", recipient=intent.recipient,
                                   origin=PageNoticeOrigin.CLI, carries_action_words=True)
@@ -1097,6 +1108,8 @@ def _item_text(item: ListItem) -> record_store.RecordText:
     questions = _legacy_list_questions(item)
     if questions:
         fields["questions"] = json.dumps([question_record.stored(question) for question in questions], ensure_ascii=False)
+    if item.question_registration:
+        fields["question_registration"] = item.question_registration
     if item.conversation is not None:
         fields["conversation"] = list_exchange.encode_conversation(item.conversation)
     if item.filed_exchanges:
@@ -1195,6 +1208,10 @@ def rollback_published_changes() -> Generator[None]:
 
 
 def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_producer: staff.StaffId | None = None) -> None:
+    if isinstance(store, list_records.UnallocatedQuestions):
+        text = _item_record(item)
+        store.write(item.id, text.fields, text.body)
+        return
     before = _folder_stamp(store.folder())
     _publish_item(store, item, _item_record(item), previous_producer=previous_producer)
     _record_handoffs(store.owner, item, before)
@@ -1221,16 +1238,19 @@ def _publish_item(store: record_store.NumberedRecords, item: ListItem, text: rec
                     writes.append(_PublishedListWrite(store, path, original, _list_record_bytes(path), added_reviews))
 
 
+_load = list_records.load_from_store
+
+
 def records(keeper: staff.StaffId, *, include_closed: bool = False,
             sources: list[Path] | None = None,
             on_read_error: Callable[[Path, Exception], None] | None = None,
             only_items: frozenset[str] | AllItems = AllItems.INCLUDED,
-            tolerate_read_errors: bool = False) -> list[ListItem]:
+            tolerate_read_errors: bool = False, zone: ZoneInfo | None = None) -> list[ListItem]:
     """Read the selected List rows. Use the tolerant mode for display."""
     if only_items is not AllItems.INCLUDED and not only_items:
         return []
     store = item_store(keeper)
-    zone = kept_zone()
+    zone = zone if zone is not None else kept_zone()
 
     items: list[ListItem] = []
     for path in issues.source_paths(store.folder(), "L*.md", sources=sources if sources is not None else []):
@@ -1240,7 +1260,7 @@ def records(keeper: staff.StaffId, *, include_closed: bool = False,
         if not store.valid_id(identity) or (only_items is not AllItems.INCLUDED and identity not in only_items):
             continue
         try:
-            item = load_from_store(store, identity, zone)
+            item = _load(store, identity, zone, retain=False)
         except (OSError, ListError, RecursionError) as error:
             if not tolerate_read_errors:
                 if isinstance(error, RecursionError):
@@ -1281,6 +1301,8 @@ class ListReviewRow(ScannedListRow):
 def display_list_records(*, include_closed: bool, sources: list[Path] | None = None,
                          aliases: dict[Path, list[staff.StaffId]] | None = None,
                          on_read_error: Callable[[Path, Exception], None] | None = None,
+                         on_folder_read: Callable[[Path], None] | None = None,
+                         zone: ZoneInfo | None = None,
                          only_items: frozenset[str] | AllItems = AllItems.INCLUDED) -> list[ScannedListRow]:
     """Read each available List folder once for display."""
     if only_items is not AllItems.INCLUDED and not only_items:
@@ -1289,14 +1311,16 @@ def display_list_records(*, include_closed: bool, sources: list[Path] | None = N
     def read_rows(keeper: staff.StaffId) -> list[ScannedListRow]:
         return [ScannedListRow(keeper, item) for item in records(
             keeper, include_closed=include_closed, sources=sources, on_read_error=on_read_error,
-            only_items=only_items, tolerate_read_errors=True)]
+            only_items=only_items, tolerate_read_errors=True, zone=zone)]
 
-    return _display_list_folders(read_rows, sources=sources, aliases=aliases, on_read_error=on_read_error)
+    return _display_list_folders(read_rows, sources=sources, aliases=aliases, on_read_error=on_read_error,
+                                 on_folder_read=on_folder_read)
 
 
 def _display_list_folders[T](read: Callable[[staff.StaffId], list[T]], *, sources: list[Path] | None = None,
                              aliases: dict[Path, list[staff.StaffId]] | None = None,
-                             on_read_error: Callable[[Path, Exception], None] | None = None) -> list[T]:
+                             on_read_error: Callable[[Path, Exception], None] | None = None,
+                             on_folder_read: Callable[[Path], None] | None = None) -> list[T]:
     found: list[T] = []
     seen: set[Path] = set()
     root = record_store.state_root()
@@ -1313,6 +1337,8 @@ def _display_list_folders[T](read: Callable[[staff.StaffId], list[T]], *, source
         if isinstance(sources, record_store.RecordReadFailures):
             sources.unavailable.add(root)
         return found
+    if on_folder_read is not None:
+        on_folder_read(root)
     for owner in owners:
         keeper = staff.StaffId(owner.name)
         path = folder(keeper)
@@ -1330,6 +1356,7 @@ def _display_list_folders[T](read: Callable[[staff.StaffId], list[T]], *, source
             if physical in seen:
                 continue
             items = read(keeper)
+            folder_read = on_folder_read is not None and path.is_dir()
         except (OSError, ValueError) as error:
             print(f"List folder {path}: {error}", file=sys.stderr)
             if on_read_error is not None:
@@ -1339,6 +1366,8 @@ def _display_list_folders[T](read: Callable[[staff.StaffId], list[T]], *, source
             continue
         seen.add(physical)
         found.extend(items)
+        if folder_read and on_folder_read is not None:
+            on_folder_read(path)
     return found
 
 
@@ -1381,6 +1410,8 @@ class StudioRowFacts(TypedDict):
     question_updates: tuple[tuple[str, str], ...]
     question_read_updates: list[str]
     replies: list[tuple[str, str, str, str]]
+    search_words: NotRequired[tuple[str, str]]
+    feedback_recovery: NotRequired[bool]
 
 
 @dataclass(frozen=True)
@@ -1454,7 +1485,8 @@ def _projection_path(folder: Path, identity: str) -> Path:
 
 
 def _read_list_projection(store: record_store.NumberedRecords, path: Path, allowance_stamp: record_store.FileStamp,
-                          zone: str, source_stamps: dict[Path, record_store.FileStamp] | None
+                          zone: str, limit: int, source_stamps: dict[Path, record_store.FileStamp] | None, *,
+                          repair: bool = False
                           ) -> tuple[ListProjection | InvalidListRevision | UnindexedListRevision, bool]:
     stamp = record_store.file_stamp(path)
     if source_stamps is not None:
@@ -1468,7 +1500,10 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
         # Record the index read even when the decoded row is in memory.
         with entry.open("rb") as stream:
             index_stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
-            data = _load_list_projection(store, path, index_stamp, stream)
+            revision = (stamp, allowance_stamp, zone) if repair else None
+            data = _load_list_projection(store, path, index_stamp, stream, limit, repair_revision=revision)
+        if data is UnindexedListRevision.MISSING:
+            return data, True
         pending = (tuple(data.stamp) != stamp
                    or tuple(data.allowance_stamp) not in (record_store.MISSING_STAMP, allowance_stamp))
         if data.zone != zone:
@@ -1489,17 +1524,37 @@ class ValidatedListProjection:
     zone: str
 
 
+_list_cache_lock = threading.Lock()
 _decoded_projections: dict[Path, tuple[record_store.FileStamp, ValidatedListProjection]] = {}
 
 
+def _projection_cache_limit() -> int:
+    return conf.read_or_repository("the_list").value("projection_cache_rows", conf.positive_whole)
+
+
+def _trim_projections(limit: int) -> None:
+    while len(_decoded_projections) > limit:
+        del _decoded_projections[next(iter(_decoded_projections))]
+
+
 def _load_list_projection(store: record_store.NumberedRecords, path: Path,
-                          index_stamp: record_store.FileStamp, stream: BinaryIO) -> ValidatedListProjection:
+                          index_stamp: record_store.FileStamp, stream: BinaryIO, limit: int, *,
+                          repair_revision: tuple[record_store.FileStamp, record_store.FileStamp, str] | None
+                          ) -> ValidatedListProjection | UnindexedListRevision:
     kept = _decoded_projections.get(path)
     if kept is not None and kept[0] == index_stamp and kept[1].row.summary.keeper == store.owner:
+        if len(_decoded_projections) > limit:
+            with _list_cache_lock:
+                _trim_projections(limit)
         return kept[1]
     data = cast(_SavedListProjection, json.loads(zlib.decompress(stream.read())))
     if data["version"] != _LIST_PROJECTION_VERSION:
         raise ValueError("List projection version changed")
+    if repair_revision is not None:
+        stamp, allowance_stamp, zone = repair_revision
+        if (tuple(data["stamp"]) != stamp or data["zone"] != zone
+                or tuple(data["allowance_stamp"]) not in (record_store.MISSING_STAMP, allowance_stamp)):
+            return UnindexedListRevision.MISSING
     keeper = store.owner
     fields = data["fields"]
     owner = fields["owner"]
@@ -1526,9 +1581,10 @@ def _load_list_projection(store: record_store.NumberedRecords, path: Path,
     row = ListProjection(summary, related, sources, tags, closed if closed is not None else NoClosedRow.OPEN,
                          StudioRow(projected, data["studio_facts"]))
     saved = ValidatedListProjection(row, data["stamp"], data["allowance_stamp"], data["zone"])
-    if len(_decoded_projections) >= 8192:
-        _ = _decoded_projections.pop(next(iter(_decoded_projections)), None)
-    _decoded_projections[path] = index_stamp, saved
+    with _list_cache_lock:
+        _ = _decoded_projections.pop(path, None)
+        _decoded_projections[path] = index_stamp, saved
+        _trim_projections(limit)
     return saved
 
 
@@ -1696,10 +1752,11 @@ def _write_projected_list_item(store: record_store.NumberedRecords, identity: st
         _publish_list_projection(store, store.path(identity))
 
 
-def _projected_list_folder(keeper: staff.StaffId, *, repair: bool = False,
+def _projected_list_folder(keeper: staff.StaffId, limit: int, *, repair: bool = False,
                            sources: record_store.RecordReadFailures | None = None,
                            source_stamps: dict[Path, record_store.FileStamp] | None = None,
-                           stopping: Callable[[], bool] = lambda: False) -> ListProjectionScan:
+                           stopping: Callable[[], bool] = lambda: False,
+                           seen: set[Path] | None = None) -> ListProjectionScan:
     if stopping():
         return ListProjectionScan((), True, False)
     store = item_store(keeper)
@@ -1713,11 +1770,13 @@ def _projected_list_folder(keeper: staff.StaffId, *, repair: bool = False,
             return ListProjectionScan(tuple(rows), True, unreadable)
         if not store.valid_id(path.stem):
             continue
+        if seen is not None:
+            seen.add(path)
         try:
-            row, pending = _read_list_projection(store, path, allowance, zone, source_stamps)
+            row, pending = _read_list_projection(store, path, allowance, zone, limit, source_stamps, repair=repair)
             if repair and pending:
                 _project_list_revision(store, path, allowance, zone)
-                row, pending = _read_list_projection(store, path, allowance, zone, source_stamps)
+                row, pending = _read_list_projection(store, path, allowance, zone, limit, source_stamps)
             if pending and source_stamps is not None:
                 # Check the row again after the validator accepts or rejects this revision.
                 source_stamps[path] = record_store.MISSING_STAMP
@@ -1748,10 +1807,21 @@ def _scan_projections(*, repair: bool = False, sources: record_store.RecordReadF
                       source_stamps: dict[Path, record_store.FileStamp] | None = None,
                       stopping: Callable[[], bool] = lambda: False) -> ListProjectionScan:
     failures = record_store.RecordReadFailures() if sources is None else sources
+    seen: set[Path] = set()
+    limit = _projection_cache_limit()
     folders = _display_list_folders(lambda keeper: [_projected_list_folder(
-                                        keeper, repair=repair, sources=failures, source_stamps=source_stamps,
-                                        stopping=stopping)],
+                                        keeper, limit, repair=repair, sources=failures, source_stamps=source_stamps,
+                                        stopping=stopping, seen=seen)],
                                     sources=failures, aliases=aliases)
+    if not stopping():
+        with _list_cache_lock:
+            for path in _decoded_projections.keys() - seen:
+                if not path.is_file():
+                    del _decoded_projections[path]
+        list_records.forget_deleted_items(seen)
+        for path in _projection_rejections.keys() - seen:
+            if not path.is_file():
+                _ = _projection_rejections.pop(path, None)
     return ListProjectionScan(tuple(row for folder in folders for row in folder.rows),
                               any(folder.unindexed for folder in folders),
                               bool(failures.unavailable) or any(folder.unreadable for folder in folders))
@@ -1769,29 +1839,53 @@ def list_projections(*, require_root: bool = False, sources: record_store.Record
 def display_list_review_rows(*, sources: list[Path], aliases: dict[Path, list[staff.StaffId]],
                              on_read_error: Callable[[Path, Exception], None]) -> list[ListReviewRow]:
     """Read Review links from the current List projections."""
+    rows = display_projected_list_records(
+        lambda row: ListReviewRow(row.summary.keeper, row.studio.display, row.studio.facts["question_review_key"]),
+        lambda keeper, item, _: ListReviewRow(keeper, item, original_question_link(item)),
+        sources=sources, aliases=aliases, on_read_error=on_read_error)
+    return sorted(rows, key=lambda row: (row.keeper, row.item.number))
+
+
+def display_projected_list_records[T](projected: Callable[[ListProjection], T | None],
+                                      full: Callable[[staff.StaffId, ListItem, ListProjection | None], T], *,
+                                      sources: list[Path] | None = None,
+                                      aliases: dict[Path, list[staff.StaffId]] | None = None,
+                                      on_read_error: Callable[[Path, Exception], None] | None = None) -> list[T]:
+    """Use current projections and decode only rows that need a full read."""
     zone = kept_zone()
     allowance = _projection_allowance_stamp()
-    sources.append(conf.path("the_list"))
+    limit = _projection_cache_limit()
+    if sources is not None:
+        sources.append(conf.path("the_list"))
 
-    def read_folder(keeper: staff.StaffId) -> list[ListReviewRow]:
+    def read_folder(keeper: staff.StaffId) -> list[T]:
         store = item_store(keeper)
         physical = record_store.folder_identity(store.folder())
 
-        def read(identity: str) -> ListReviewRow | None:
+        def read(identity: str) -> T | None:
+            if not store.valid_id(identity):
+                return None
             path = physical / f"{identity}.md"
+            current: ListProjection | None = None
             try:
                 if zone is not None:
-                    row, pending = _read_list_projection(store, path, allowance, zone.key, None)
+                    row, pending = _read_list_projection(store, path, allowance, zone.key, limit, None)
                     if isinstance(row, ListProjection) and not pending:
-                        return ListReviewRow(keeper, row.studio.display, row.studio.facts["question_review_key"])
-                item = load_from_store(store, identity, zone)
+                        if (value := projected(row)) is not None:
+                            return value
+                        current = row
+                item = _load(store, identity, zone, retain=False)
+                if current is not None:
+                    kept = _decoded_projections.get(path)
+                    if (kept is None or kept[1].row is not current
+                            or tuple(kept[1].stamp) != record_store.file_stamp(path)):
+                        current = None
             except (OSError, ListError, RecursionError) as error:
                 _report_display_read_error(store.folder() / path.name, error, sources, on_read_error)
                 return None
-            return ListReviewRow(keeper, item, original_question_link(item))
+            return full(keeper, item, current)
 
-        return sorted((row for row in store.records(read, sources=sources) if row is not None),
-                      key=lambda row: row.item.number)
+        return [row for row in store.records(read, sources=sources) if row is not None]
 
     return _display_list_folders(read_folder, sources=sources, aliases=aliases, on_read_error=on_read_error)
 
@@ -1804,7 +1898,8 @@ class ReviewHandoffRow(ScannedListRow):
 
 
 def read_review_handoff(keeper: staff.StaffId, identity: str, zone: ZoneInfo, *,
-                        exchange_keys: Collection[str] = (), sources: list[Path] | None = None) -> ReviewHandoffRow:
+                        exchange_keys: Collection[str] = (), sources: list[Path] | None = None,
+                        projection_limit: int | None = None) -> ReviewHandoffRow:
     """Read exact exchange words only when a Review key needs them."""
     store = item_store(keeper)
     saved = store.path(identity)
@@ -1813,7 +1908,8 @@ def read_review_handoff(keeper: staff.StaffId, identity: str, zone: ZoneInfo, *,
         sources.append(conf.path("the_list"))
     path = record_store.folder_identity(saved.parent) / saved.name
     stamps: dict[Path, record_store.FileStamp] = {}
-    projection, pending = _read_list_projection(store, path, _projection_allowance_stamp(), zone.key, stamps)
+    limit = _projection_cache_limit() if projection_limit is None else projection_limit
+    projection, pending = _read_list_projection(store, path, _projection_allowance_stamp(), zone.key, limit, stamps)
     # A display projection has the turn but omits the question that explains the wait.
     if (not pending and isinstance(projection, ListProjection)
             and (projection.studio.display.conversation is None
@@ -1831,7 +1927,7 @@ def read_review_handoff(keeper: staff.StaffId, identity: str, zone: ZoneInfo, *,
         if (exchanges := _read_current_exchanges(path, revision, exchange_keys)) is not None:
             return ReviewHandoffRow(keeper, replace(item, filed_exchanges=exchanges), revision)
     revision = record_store.file_stamp(saved)
-    item = load_from_store(store, identity, zone, sources=sources)
+    item = _load(store, identity, zone, sources=sources, retain=False)
     if record_store.file_stamp(saved) != revision:
         raise record_store.ReviewSourceRevisionChanged(str(saved))
     report = item.report
@@ -2020,10 +2116,15 @@ def _read_handoff_index() -> HandoffIndex | None:
     return _decoded_handoff_index(text)
 
 
-def _scanned_handoff_index(*, on_read_error: Callable[[Path, Exception], None]) -> HandoffIndex:
+def _scanned_handoff_index(*, on_read_error: Callable[[Path, Exception], None],
+                           on_read_success: Callable[[Path], None] | None = None,
+                           zone: ZoneInfo | None = None) -> HandoffIndex:
     rows: dict[str, HandoffIndexRow] = {}
     # A source collector makes the folder reader report errors that Path.glob skips.
-    for entry in display_list_records(include_closed=True, sources=[], on_read_error=on_read_error):
+    for entry in display_list_records(include_closed=True, sources=[], on_read_error=on_read_error,
+                                      on_folder_read=on_read_success, zone=zone):
+        if on_read_success is not None:
+            on_read_success(folder(entry.keeper) / f"{entry.item.id}.md")
         if (row := _handoff_row(entry.keeper, entry.item)) is not None:
             rows[_handoff_key(entry.keeper, entry.item.id)] = row
     return {"version": HANDOFF_INDEX_VERSION, "rows": rows}
@@ -2040,34 +2141,44 @@ def _write_handoff_index(index: HandoffIndex) -> None:
     write_bytes_atomic(path, text.encode())
 
 
-def _rebuilt_handoff_index(failures: list[tuple[Path, Exception]]) -> HandoffIndex:
+def _rebuilt_handoff_index(failures: list[tuple[Path, Exception]],
+                           on_read_success: Callable[[Path], None] | None = None, *,
+                           zone: ZoneInfo | None = None) -> HandoffIndex:
     # Stamp before the scan: a write during the scan then shows as a changed stamp at the next read.
     stamps = _list_folder_stamps()
-    index = _scanned_handoff_index(on_read_error=lambda path, error: failures.append((path, error)))
+    index = _scanned_handoff_index(on_read_error=lambda path, error: failures.append((path, error)),
+                                   on_read_success=on_read_success, zone=zone)
     if not failures:
         _write_handoff_index(index)
         _write_handoff_stamps(stamps)
     return index
 
 
-def _current_handoff_index(on_read_error: HandoffReadErrorHandler) -> HandoffIndex:
+def _current_handoff_index(on_read_error: HandoffReadErrorHandler,
+                           on_read_success: Callable[[Path], None] | None = None, *,
+                           zone: ZoneInfo | None = None) -> HandoffIndex:
     index = _read_handoff_index()
     if index is None:
         # The first List save writes the index. A render that made the file would change the watched state
         # folder and expire its own cache.
         return _scanned_handoff_index(
-            on_read_error=lambda path, error: on_read_error(path, error, SavedHandoffMatch.UNKNOWN))
+            on_read_error=lambda path, error: on_read_error(path, error, SavedHandoffMatch.UNKNOWN),
+            on_read_success=on_read_success, zone=zone)
     if _read_handoff_stamps() == _list_folder_stamps():
         return index
     failures: list[tuple[Path, Exception]] = []
+    successes: list[Path] = []
     with exclusive(_handoff_index_lock()):
         saved = _read_handoff_index()
         if saved is not None and _read_handoff_stamps() == _list_folder_stamps():
             return saved
-        index = _rebuilt_handoff_index(failures)
-    # A callback can file a List bug that needs the same lock.
+        index = _rebuilt_handoff_index(failures, None if on_read_success is None else successes.append, zone=zone)
+    # Send alerts after releasing the index lock.
     if failures:
         _report_handoff_failures(failures, saved, on_read_error)
+    if on_read_success is not None:
+        for path in successes:
+            on_read_success(path)
     return index
 
 
@@ -2130,28 +2241,57 @@ def handoff_list_records(keys: Collection[str], *, sources: list[Path] | None = 
 
 
 class ReviewHandoffIndex:
-    """Give all Review lookups in one snapshot the same handoff index."""
+    """Share the handoff index and projection limit for one Review snapshot."""
 
     @cached_property
-    def _current(self) -> tuple[HandoffIndex, tuple[tuple[Path, Exception, SavedHandoffMatch], ...]]:
-        failures: list[tuple[Path, Exception, SavedHandoffMatch]] = []
-        index = _current_handoff_index(lambda path, error, match: failures.append((path, error, match)))
-        return index, tuple(failures)
+    def projection_limit(self) -> int:
+        return _projection_cache_limit()
 
-    def read(self, on_read_error: HandoffReadErrorHandler) -> HandoffIndex:
-        index, failures = self._current
+    def __init__(self, zone: ZoneInfo | None = None) -> None:
+        self.zone: ZoneInfo | None = zone
+        self._current: tuple[HandoffIndex, list[tuple[Path, Exception, SavedHandoffMatch]], list[Path]] | None = None
+
+    def _scan(self, recover: bool) -> tuple[HandoffIndex, list[tuple[Path, Exception, SavedHandoffMatch]], list[Path]]:
+        failures: list[tuple[Path, Exception, SavedHandoffMatch]] = []
+        successes: list[Path] = []
+        index = _current_handoff_index(lambda path, error, match: failures.append((path, error, match)),
+                                       successes.append if recover else None, zone=self.zone)
+        return index, failures, successes
+
+    def read(self, on_read_error: HandoffReadErrorHandler,
+             on_read_success: Callable[[Path], None] | None = None) -> HandoffIndex:
+        if self._current is None:
+            self._current = self._scan(on_read_success is not None)
+        index, failures, successes = self._current
         for path, error, match in failures:
             on_read_error(path, error, match)
+        if on_read_success is not None:
+            for path in successes:
+                on_read_success(path)
         return index
 
 
 def review_handoff_list_records(keys: Collection[str], exchange_keys: Collection[str], zone: ZoneInfo, *,
                                 sources: list[Path] | None,
                                 on_read_error: HandoffReadErrorHandler,
+                                on_read_success: Callable[[Path], None] | None = None,
                                 index: ReviewHandoffIndex) -> list[ReviewHandoffRow]:
-    return _handoff_list_records(keys, lambda keeper, identity: read_review_handoff(
-        keeper, identity, zone, exchange_keys=exchange_keys, sources=sources),
-        sources=sources, on_read_error=on_read_error, read_index=index.read)
+    scanned: list[Path] = []
+    failed: set[Path] = set()
+
+    def report_error(path: Path, error: Exception, match: SavedHandoffMatch) -> None:
+        failed.add(path)
+        on_read_error(path, error, match)
+
+    rows = _handoff_list_records(keys, lambda keeper, identity: read_review_handoff(
+        keeper, identity, zone, exchange_keys=exchange_keys, sources=sources, projection_limit=index.projection_limit),
+        sources=sources, on_read_error=report_error,
+        read_index=lambda report: index.read(report, None if on_read_success is None else scanned.append))
+    if on_read_success is not None:
+        for path in scanned:
+            if path not in failed:
+                on_read_success(path)
+    return rows
 
 
 def _handoff_list_records[T: ScannedListRow](keys: Collection[str], read_row: Callable[[staff.StaffId, str], T], *,
@@ -2567,6 +2707,10 @@ def _numeric_review_reservation(path: Path, number: int,
     raise ListError(f"{path}: cannot verify the keeper for a numeric List reservation")
 
 
+def confirm_question_destination(path: Path, destination: list_destination.ListDestination) -> None:
+    _ = _save_review_reservation(path, destination)
+
+
 def _save_review_reservation(path: Path, destination: list_destination.ListDestination) -> list_destination.ListDestination:
     payload = destination.encode() + "\n"
     if not record_store.saved_path_exists(path) or path.read_text(encoding="utf-8") != payload:
@@ -2815,7 +2959,11 @@ def _refusal_prompt(item: ListItem) -> tuple[str, str] | None:
     if item.question_kind is not QuestionItemKind.TO_NATE or not native:
         return None
     prompt = _native_prompt(native)
-    if not update_registration.is_refusal_question_file(prompt.source_key.rsplit("/", 1)[-1]):
+    if item.question_registration:
+        _, _, fields = cast(tuple[str, str, dict[str, object]], json.loads(item.question_registration))
+        if "permission_refusals" not in fields:
+            return None
+    elif not update_registration.is_refusal_question_file(prompt.source_key.rsplit("/", 1)[-1]):
         return None
     return prompt.source_key, prompt.exchange_id
 
@@ -2914,6 +3062,10 @@ def _studio_refusal(keeper: staff.StaffId, identity: str, enabled: bool, *,
         at_item = (linked is not None and same_destination(linked[0], list_destination.ListDestination(keeper, linked[1].number))
                    and linked[1].id == identity and _refusal_prompt(linked[1]) == prompt)
         if not at_item and not close_moved:
+            yield None
+            return
+        if at_item and update_registration.list_question_path(record.path):
+            # The List close already changes the conversation on this record.
             yield None
             return
         yield record
@@ -3056,6 +3208,10 @@ def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledEx
                          or filing is QuestionFiling.LIVE and answer.read in (
                              list_exchange.AnswerRead.UNREAD, list_exchange.AnswerRead.UNKNOWN))):
                 received_native_reply = True
+            if (item.question_registration and item.conversation is not None
+                    and any(reply.words == answer.text and reply.time == answer.time
+                            for reply in item.conversation.replies().values())):
+                continue
             if answer.read is list_exchange.AnswerRead.UNREAD and isinstance(answer.time, datetime):
                 author = current.answerer
                 source = author.name if isinstance(author, list_exchange.RecordedAnswerer) else author
@@ -3523,6 +3679,7 @@ def file_exchanges(source: LockedExchangeSource, exchanges: tuple[list_exchange.
         new_row = reserved.reserved_new_item and not record_store.saved_path_exists(store.path(identity))
         filing_row = ReservedNewExchangeRow.CREATE if new_row else ExistingExchangeRow(list_records.load(destination.keeper, identity))
         if (isinstance(filing_row, ExistingExchangeRow) and filing_row.item.conversation is not None
+                and not (filing_row.item.question_registration and key.startswith("submission/question/"))
                 and isinstance(origin := filing_row.item.native_question, NativeQuestionItem) and origin.source_key == key):
             return destination
         if (isinstance(filing_row, ExistingExchangeRow) and reserved.reserved_new_item
@@ -3654,21 +3811,238 @@ def _save_linked_exchanges(store: record_store.NumberedRecords, item: ListItem, 
     return changed
 
 
+def allocate_question(asker: staff.StaffId, members: staff.StaffSnapshot) -> Path:
+    store = item_store(report_route(asker, members).keeper)
+    with _list_allocation(store):
+        number = store.next_number()
+        store.reserve_number(number)
+    return store.path(f"L{number}")
+
+
+def save_registered_reply(record: update_registration.QuestionRecord, origin: NativeQuestionItem,
+                          words: str, prompt: str, question_id: str) -> bool | None:
+    store = list_records.question_store(record.path)
+    with _LockedListStore.hold(store.owner, store=store) as locked:
+        item = list_records.load_question_item(record.path)
+        conversation = item.conversation
+        if item.native_question != origin or not item.question_registration or conversation is None:
+            return None
+        replies = conversation.replies()
+        asks = [ask for ask in conversation.messages
+                if ask.action is list_exchange.ConversationAction.ASK and ask.recipient is not None
+                and ask.id not in conversation.cancelled]
+        if "review_submission" in record.item and origin.source_key == f"submission/question/{question_id}":
+            question_id = record.pending_id
+        if question_id:
+            target = next((ask for ask in asks if question_id in (ask.id, ask.source_slot)), None)
+        else:
+            target = next((ask for ask in reversed(asks) if ask.id not in replies), None)
+        if target is None or target.words != prompt:
+            return None
+        if target.id in replies:
+            if replies[target.id].words != words:
+                raise ListError("This question already has a different reply.")
+            return False
+        saved = save_message(store.owner, item.id, sender=record.owner, action=list_exchange.ConversationAction.REPLY,
+                             words=words, reply_to=target.id, request=f"source-reply/{target.id}",
+                             locked_store=locked, review_unavailable=record.reply_unavailable)
+        return None if saved is None else not saved.repeated
+
+
+def save_question_registration(record: update_registration.QuestionRecord) -> None:
+    keeper = staff.StaffId(record.path.parent.parent.name)
+    with _LockedListStore.hold(keeper, store=list_records.question_store(record.path)) as locked:
+        store = locked.records()
+        item = list_records.load_question_item(record.path)
+        if not item.question_registration or item.conversation is None:
+            raise ListError(f"{item.id} has no question registration.")
+        if record.check_owner is not None:
+            record.check_owner(item.owner)
+        if record.guard_action is not None and (reason := _staff_question_followup_refusal(item, keeper, record)):
+            raise update_registration.RegistrationFailure(record.guard_action, reason)
+        pending = record.item.get("followup")
+        if record.answer_words:
+            saved = save_message(keeper, item.id, sender=list_exchange.Nate.USER,
+                                 action=list_exchange.ConversationAction.ANSWER, words=record.answer_words,
+                                 reply_to=item.conversation.first, request=f"answer/{item.id}",
+                                 locked_store=locked)
+            if saved is None:
+                raise ListError("Cannot save the answer.")
+            item = saved.item
+        if record.status == "closed" and item.state is not ItemState.CLOSED:
+            item = _move_question(_close_conversation(item), QuestionMove.FILE, ItemState.CLOSED, now(), PAGE_SOURCE)
+        elif pending is not None and item.conversation is not None and (record.supersedes or not any(
+                message.recipient is not None and message.words == pending["text"]
+                and message.id not in item.conversation.replies() and message.id not in item.conversation.cancelled
+                for message in item.conversation.messages)):
+            saved = save_message(keeper, item.id, sender=list_exchange.Nate.USER,
+                                 action=list_exchange.ConversationAction.ASK, words=pending["text"],
+                                 request=secrets.token_hex(24), recipient=pending.get("recipient", record.asker),
+                                 source_slot=record.delivery_id,
+                                 supersedes=frozenset({record.supersedes}) if record.supersedes else frozenset(),
+                                 locked_store=locked)
+            if saved is None:
+                raise ListError("Cannot save the follow-up.")
+            item = saved.item
+        _save(store, replace(item, question_registration=update_registration.question_metadata(record)))
+
+
+def create_question(record: update_registration.QuestionRecord, members: staff.StaffSnapshot,
+                    exchange: list_exchange.FiledExchange, *, assigned: staff.StaffId | None = None,
+                    planned: ReportRoute | None = None, evidence: str = "", source_name: str = PAGE_SOURCE) -> None:
+    store = list_records.question_store(record.path)
+    if isinstance(store, list_records.UnallocatedQuestions):
+        link = update_registration.question_link(record)
+        with store.locked(), record_store.keep_file_on_error(link):
+            if record_store.saved_path_exists(record.path):
+                raise ListError("This question already exists.")
+            write_text_atomic(link, f"{record.owner}/{record.path.name}\n", new_file_mode=0o600)
+            _ = _save_new_exchanges(store, int(record.path.stem[1:]), record.item["text"], record.owner,
+                                    ReportRoute(record.owner, record.owner, ""), (exchange,), QuestionFiling.LIVE,
+                                    members, closing_source="Review", registration=update_registration.question_metadata(record))
+        return
+    route = planned or report_route(record.asker, members)
+    store = item_store(route.keeper)
+    number = int(record.path.stem[1:])
+    destination = list_destination.ListDestination(route.keeper, number)
+    if record.path != store.path(record.path.stem):
+        raise ListError("The List keeper changed.")
+    with lock_exchange_source(exchange.source_key) as source, store.locked():
+        if record.path.exists() or isinstance(_exchange_reservation(source.reservation), ExchangeDestination):
+            raise ListError("The question already has a List item.")
+        link = update_registration.question_link(record)
+        receipt = source.reservation.with_suffix(".saved")
+        with (record_store.keep_file_on_error(link), record_store.keep_file_on_error(source.reservation),
+              record_store.keep_file_on_error(receipt)):
+            _save_exchange_reservation(source.reservation, destination, "new")
+            write_text_atomic(link, f"{route.keeper}/{record.path.name}\n", new_file_mode=0o600)
+            _ = _save_new_exchanges(store, number, record.item["text"], assigned or record.asker, route,
+                                    (exchange,), QuestionFiling.LIVE, members, closing_source="the List",
+                                    registration=update_registration.question_metadata(record), evidence=evidence,
+                                    source_name=source_name,
+                                    reviews=(update_registration.staff_question_source_key(record),)
+                                    if planned is not None else ())
+        write_text_atomic(receipt, _exchange_receipt_line(destination, exchange) + "\n", new_file_mode=0o600)
+
+
+def _merge_private_question(public: ListItem, private: ListItem) -> ListItem:
+    """Retain public edits after an interrupted link write."""
+    current, pending = public.conversation, private.conversation
+    if current is None or pending is None or current.first != pending.first or current.origin != pending.origin:
+        raise ListError("The saved conversations have different origins.")
+    messages = {message.id: message for message in current.messages}
+    for message in pending.messages:
+        if message.id in messages:
+            previous = messages[message.id]
+            if replace(message, intent=previous.intent) != previous:
+                raise ListError(f"The two copies disagree on message {message.id}.")
+            continue
+        if message.action in (list_exchange.ConversationAction.REPLY, list_exchange.ConversationAction.ANSWER):
+            if message.reply_to in current.replies() or message.reply_to in current.cancelled:
+                raise ListError(f"The public question {message.reply_to} already has a different result.")
+        if current.turn is list_exchange.ConversationTurn.CLOSED:
+            raise ListError("The public question closed before the private messages arrived.")
+        current = current.append(message)
+    if current is public.conversation and pending.cancelled <= current.cancelled:
+        return public
+    if pending.cancelled.intersection(current.replies()):
+        raise ListError("A private cancellation conflicts with a public reply.")
+    current = replace(current, cancelled=current.cancelled | pending.cancelled)
+    current = replace(current, turn=current.next_turn(end=pending.turn is list_exchange.ConversationTurn.CLOSED))
+    log = (*public.log, *(entry for entry in private.log if entry not in public.log))
+    merged = list_records.project_conversation_questions(replace(public, conversation=current, log=log,
+        updated=now(), unread_since=private.unread_since if isinstance(private.unread_since, datetime) else public.unread_since))
+    if current.turn is list_exchange.ConversationTurn.CLOSED:
+        return _move_question(merged, QuestionMove.FILE, ItemState.CLOSED, now(), PAGE_SOURCE)
+    if current.turn is list_exchange.ConversationTurn.NATE and merged.state is ItemState.WORKING:
+        return _move_question(merged, QuestionMove.REPLY, ItemState.ANSWERED, now(), PAGE_SOURCE)
+    if current.turn is not list_exchange.ConversationTurn.NATE and merged.state in (
+            ItemState.NEW, ItemState.ANSWERED):
+        return _move_question(merged, QuestionMove.FOLLOW_UP, ItemState.WORKING, now(), PAGE_SOURCE)
+    return merged
+
+
+def allocate_saved_question(record: update_registration.QuestionRecord, members: staff.StaffSnapshot) -> None:
+    """Publish a private conversation once. Keep its Q number and its original message IDs."""
+    private = list_records.question_store(record.path)
+    if not isinstance(private, list_records.UnallocatedQuestions):
+        return
+    with update_registration.wrap_question_locks(record.owner), private.locked():
+        if not record.path.exists():
+            return
+        item = list_records.load_question_item(record.path)
+        origin = item.native_question
+        if not isinstance(origin, NativeQuestionItem) or not item.question_registration:
+            raise ListError(f"Cannot verify the question at {record.path}.")
+        route = report_route(record.asker, members)
+        store = item_store(route.keeper)
+        with lock_exchange_source(origin.source_key) as source:
+            reserved = _reserve_exchange_number(store, source.reservation)
+            destination = reserved.destination
+            if destination.keeper != route.keeper or not reserved.reserved_new_item:
+                raise ListError("The reserved question destination changed.")
+            identity = f"L{destination.number}"
+            path = store.path(identity)
+            link = update_registration.question_link(record)
+            with store.locked():
+                existing = list_records.load(store.owner, identity) if path.exists() else None
+                if existing is not None and existing.native_question != origin:
+                    raise ListError("Another question owns the reserved List number.")
+                target = link.read_text().strip()
+                if target == f"{record.owner}/{record.path.name}":
+                    public = (_merge_private_question(existing, item) if existing is not None else
+                              replace(item, number=destination.number, producer=route.producer, unit=route.unit))
+                    _require_active_producers((public.producer,), staff.authority_snapshot())
+                    receipt = source.reservation.with_suffix(".saved")
+                    with _keep_list_projection_on_error(store, path), record_store.keep_file_on_error(receipt):
+                        if public is not existing:
+                            _save(store, public)
+                        lines = [_exchange_receipt_line(destination, entry) for entry in public.filed_exchanges]
+                        write_text_atomic(receipt, "\n".join(lines) + "\n", new_file_mode=0o600)
+                        write_text_atomic(link, f"{store.owner}/{path.name}\n", new_file_mode=0o600)
+                elif existing is None or target != f"{store.owner}/{path.name}":
+                    raise ListError("The saved question link changed.")
+                record.path.unlink()
+                sync_folder(record.path.parent)
+
+
+def repair_question_receipt(record: update_registration.QuestionRecord) -> None:
+    key = update_registration.staff_question_source_key(record)
+    with lock_exchange_source(key) as source:
+        linked = refusal_studio_item(record, require_receipt=False)
+        if linked is None:
+            raise ListError("Cannot verify the saved refusal.")
+        destination, item = linked
+        receipt = source.reservation.with_suffix(".saved")
+        lines = [_exchange_receipt_line(destination, entry) for entry in item.filed_exchanges if entry.source_key == key]
+        write_text_atomic(receipt, "\n".join(lines) + "\n", new_file_mode=0o600)
+
+
 def _save_new_exchanges(store: record_store.NumberedRecords, number: int, title: str, owner: staff.StaffId,
                         route: ReportRoute, exchanges: tuple[list_exchange.FiledExchange, ...], filing: QuestionFiling,
                         members: staff.StaffSnapshot, *,
-                        closing_source: str) -> ListItem:
+                        closing_source: str, registration: str = "", reviews: tuple[str, ...] = (),
+                        evidence: str = "", source_name: str = PAGE_SOURCE) -> ListItem:
     first = exchanges[0]
     kind = native_question_kind(first)
     requested_by: ListRequester = RequestedBy.NATE
     if kind is QuestionItemKind.TO_NATE and (asker := _native_prompt(exchanges).asker) is not list_exchange.Nate.USER:
         requested_by = filing_requester(asker, members)
-    item = _new_item(number, title, owner, store.owner, PAGE_SOURCE,
-                     {"producer": route.producer, "unit": route.unit}, requested_by=requested_by)
-    _require_active_producers((item.producer,), staff.authority_snapshot())
+    changes: ItemChanges = {"producer": route.producer, "unit": route.unit}
+    if evidence:
+        changes.update(evidence=evidence, latest_status=first.question, item_type=ItemType.QUESTION)
+    item = _new_item(number, title, owner, store.owner, source_name, changes, requested_by=requested_by, reviews=reviews)
+    if not isinstance(store, list_records.UnallocatedQuestions):
+        _require_active_producers((item.producer,), staff.authority_snapshot())
     origin = NativeQuestionItem(kind, first.source_key) if isinstance(kind, QuestionItemKind) else kind
     item = _with_filed_exchanges(replace(item, unread_since=NoTimestamp.UNSET), exchanges, filing, origin,
                                  closing_source=closing_source)
+    if registration:
+        opening = message_conversation(item, store.owner, source=exchanges)
+        if opening is None or len(opening.messages) != 1:
+            raise ListError("The question needs one opening message.")
+        empty = replace(opening, first="", messages=())
+        item = _append_message(replace(item, question_registration=registration), empty, opening.messages[0], now())
     with _keep_list_projection_on_error(store, store.path(item.id)):
         _save(store, item)
     return item
@@ -4141,8 +4515,8 @@ class _LockedListStore:
 
     @staticmethod
     @contextmanager
-    def hold(keeper: staff.StaffId) -> Generator[_LockedListStore]:
-        store = item_store(keeper)
+    def hold(keeper: staff.StaffId, *, store: record_store.NumberedRecords | None = None) -> Generator[_LockedListStore]:
+        store = store or item_store(keeper)
         with store.locked():
             locked = object.__new__(_LockedListStore)
             locked.item_store = store
@@ -5889,6 +6263,10 @@ def _folder_rows(keeper: staff.StaffId) -> Iterable[_FolderRow]:
     """Index the links of each item. A call reads again only the rows that changed."""
     store = item_store(keeper)
     folder = store.folder()
+    physical = record_store.folder_identity(folder)
+    zone = kept_zone()
+    allowance = _projection_allowance_stamp()
+    limit = _projection_cache_limit()
     with _after_index_lock:
         known = _after_indexes.get(folder, {})
         rows: dict[Path, _FolderRow] = {}
@@ -5897,11 +6275,17 @@ def _folder_rows(keeper: staff.StaffId) -> Iterable[_FolderRow]:
             row = known.get(path)
             if row is None or row.stamp != stamp:
                 try:
-                    item = list_records.load(keeper, path.stem)
+                    projected, pending = (_read_list_projection(store, physical / path.name, allowance, zone.key, limit, None)
+                                          if zone is not None else (UnindexedListRevision.MISSING, True))
+                    if isinstance(projected, ListProjection) and not pending:
+                        row = _FolderRow(stamp, projected.number, projected.befores, projected.related,
+                                         projected.sources, projected.tags)
+                    else:
+                        item = _load(store, path.stem, zone, retain=False)
+                        row = _FolderRow(stamp, item.number, after_numbers(item), item.related_to,
+                                         tuple(new_item_sources(keeper, item)), tuple(tag.text for tag in item.tags))
                 except (OSError, ListError, UnicodeError):
                     continue
-                row = _FolderRow(stamp, item.number, after_numbers(item), item.related_to,
-                                 tuple(new_item_sources(keeper, item)), tuple(tag.text for tag in item.tags))
             rows[path] = row
         _after_indexes[folder] = rows
     return rows.values()
@@ -5958,7 +6342,7 @@ def projection_links(rows: tuple[ListProjection, ...]) -> ListProjectionLinks:
 
 def list_folder_projections(keeper: staff.StaffId) -> ListProjectionScan:
     """Read the projections for one List folder."""
-    return _projected_list_folder(keeper)
+    return _projected_list_folder(keeper, _projection_cache_limit())
 
 
 def sequence_steps(befores: Mapping[int, Sequence[int]], number: int) -> tuple[tuple[int, ...], ...]:
@@ -7842,6 +8226,8 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
                     words, moment, list_state, closer_name=closer_name,
                     from_legacy_withdrawal=legacy_withdrawn and caller.member.id == initial.asker)
                 record = update_registration.save_list_question_withdrawal(record, filing_close, replaces=previous)
+                if update_registration.list_question_path(record.path):
+                    item = _close_conversation(replace(item, question_registration=update_registration.question_metadata(record)))
                 if unanswered:
                     accepted = verifier(record, user_zone(), members, history).resolve(key, ())
             else:
@@ -7857,6 +8243,9 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
                                               question_filing=QuestionFiling.LIVE,
                                               unresolved_reply_ids=accepted.conflicting_ids, withdrawal=filing_close)
                 changed = list_records.load(keeper, identity)
+                if unanswered and isinstance(filing_close, update_registration.ListQuestionWithdrawal) and update_registration.list_question_path(record.path):
+                    update_registration.record_question_history(update_registration.outstanding_path_for_owner(record.owner),
+                                                                [record.item], filing_close.closed_at, withdrawn=True)
         if skip_run:
             return save_close(SkipScheduledQuestionRun(key))
         if isinstance(answer, list_exchange.ExchangeAnswer):
@@ -7868,6 +8257,9 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
         notice_pending = isinstance(filing_close, update_registration.ListQuestionWithdrawal) and (
             _question_close_notice_pending(changed, reservation, filing_close, record.asker, members))
     if isinstance(filing_close, update_registration.ListQuestionWithdrawal):
+        if update_registration.list_question_path(record.path):
+            from scripts.notify import question_pushes
+            question_pushes.answer_saved(record.path)
         _notify_question_asker(changed, reservation, filing_close, record.asker, members)
     if requested_words != words and receipt_complete and not notice_pending:
         if ordinary_close or (isinstance(filing_close, update_registration.ListQuestionWithdrawal)
@@ -10434,7 +10826,7 @@ def _find_saved_top_priority(identity: str, producer: staff.StaffId) -> ListItem
             if physical in seen:
                 continue
             seen.add(physical)
-            item = load_from_store(item_store(keeper), identity, zone)
+            item = _load(item_store(keeper), identity, zone)
         except (OSError, ValueError, RecursionError):
             continue
         if item.producer == producer:

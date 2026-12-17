@@ -52,7 +52,7 @@ from scripts.review_links import (console, go_ledger, image_store, list_draft, l
                                   picture_links, serve, settings_page, staff_names, studio_page)
 from scripts.review_links import answer_sources, change_browser, change_page, images, new_item_dialog, page_question, page_version, question_record
 from scripts.review_links import studio_cache
-from scripts.review_links import review_actions, review_events, review_items, review_link, review_page, review_submissions
+from scripts.review_links import review_actions, review_events, review_items, review_link, review_page, review_save_bug, review_submissions
 from scripts.review_links.browser_test_support import Chrome, assert_status_states, firefox_probe_results
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.setting_controls_test_support import assert_shared_switches
@@ -4710,7 +4710,7 @@ window.fetch=()=>new Promise(resolve=>{
  words.setSelectionRange(5,15);
  words.dispatchEvent(new Event('input',{bubbles:true}));
 """)
-            self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
+            self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS), 'The validation request did not finish delivery.')
             validation = status.slots(page, 'C1').validation
             assert isinstance(validation, change_page.ValidationRequested)
             result = change_review.save_verdict(page.review_list, 'C1', 'works: The window stays open.', page.production,
@@ -6072,7 +6072,7 @@ window.fetch=()=>new Promise(resolve=>{
  check(status(inDialog).textContent===reviewSaveUnknown,'Keep the newer report when it moves to the dialog.');
  missing(reports[0].reply);
  await paint();
- check(status(inDialog).querySelector('a')?.textContent==='Bug 42','Show the newer Bug in the dialog.');
+ check(status(inDialog).textContent==='Save failed at 7:30 AM; sent to save-holder','Show the newer alert in the dialog.');
  check(inDialog.elements.words.value==='Table words.','Keep the newer draft in the dialog.');
  const oldFailure=await send(inDialog,'Another dialog attempt.');
  close();
@@ -6084,14 +6084,17 @@ window.fetch=()=>new Promise(resolve=>{
  await checkReports(2);
  missing(reports[1].reply);
  await paint();
- check(status(final).hidden && final.elements.words.value==='','The older failure can file a Bug without replacing the saved result.');
+ check(status(final).hidden && final.elements.words.value==='','Keep the saved result when the older failure reports.');
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_mark_read_with_an_unconfirmed_reply_files_one_bug(self) -> None:
+    def test_browser_mark_read_with_an_unconfirmed_reply_shows_one_alert(self) -> None:
         self.file_answered_studio_question()
+        _ = staff.move_duty(staff.Duty.SAVE_FAULTS, MORTY.id)
+        _ = write_config_fixture(conf.path('accounts'))
         with (self.studio_review_server() as origin,
-              patch.object(change_page, "send_to_staff", return_value="sent")):
+              patch.object(change_page, "send_to_staff", return_value="sent"),
+              patch.object(review_save_bug, "_send", return_value="sent to morty") as send_alert):
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  const item=row(1);
@@ -6109,25 +6112,26 @@ window.fetch=()=>new Promise(resolve=>{
  };
  words.value='I will use that width.';words.dispatchEvent(new Event('input',{bubbles:true}));
  form.querySelector('[value="read"]').click();
- const bug=()=>status.querySelector('[data-review-bug-link]');
- await until(bug);
- check(status.textContent==='Not saved. '+bug().textContent+' is filed.','Use the 495 line and Bug link.');
+ await until(()=>status.textContent.startsWith('Save failed at '));
+ check(status.textContent.endsWith('; sent to morty'),'Name the duty holder.');
+ check(!status.querySelector('a'),'Show the alert text.');
  check(words.value==='I will use that width.','Keep the draft when the save is absent.');
  check(item.dataset.state==='Answered','Keep the question Answered.');
  const repeated=await realFetch(reviewSaveFailurePath,{method:'POST',body:report});
- check((await repeated.json()).bug?.href===bug().getAttribute('href'),'The same report returns the same Bug.');
+ check((await repeated.json()).save_fault===status.textContent,'The same report returns the same alert text.');
  sendToServer=true;
  form.querySelector('[value="read"]').click();
  // Item 941: All keeps the closed row, and the refresh marks it as a Closed row.
  await until(()=>!row(1) || row(1).dataset.state==='Closed' || row(1).hasAttribute('data-closed-row'));
  check(words.value==='','The saved receipt clears the submitted words.');
 """)
-        question, bug = sorted(the_list.records(MORTY.id, include_closed=True), key=lambda item: item.number)
+        question, = the_list.records(MORTY.id, include_closed=True)
         self.assertEqual(question.state, list_records.ItemState.CLOSED)
-        self.assertEqual(bug.title, review_submissions.REVIEW_SAVE_BUG_TITLE)
-        record, = investigation.records(MORTY.id, include_read=True)
-        self.assertIn("Page: " + studio_page.PAGE_PATH, record.question)
-        self.assertIn("I will use that width.", record.question)
+        self.assertEqual(investigation.records(MORTY.id, include_read=True), [])
+        first, clear = (cast(str, call.args[0]) for call in send_alert.call_args_list)
+        self.assertIn("Page: Studio.", first)
+        self.assertNotIn("I will use that width.", first)
+        self.assertIn("Studio saves work again since", clear)
 
     def test_question_read_form_takes_priority_over_a_second_waiting_question(self) -> None:
         key = "submission/question/waiting-and-answered"
@@ -6373,7 +6377,7 @@ window.fetch=()=>new Promise(resolve=>{
         identity = f"L{row.number}"
         path = list_records.folder(row.keeper) / f"{identity}.md"
         working = re.sub(r'^eta: .+$', 'eta: "Waiting for nate"', path.read_text(), count=1, flags=re.MULTILINE)
-        _ = conf.path("the_list").write_text("# whole: 1..\nmax_chars.latest_status=200\n")
+        _ = write_config_fixture(conf.path("the_list"), "max_chars.latest_status=200\n")
         status = change_page.DeliveryStatus(self.root / "reviews")
         news = console.NewsRequest(status.root)
         updates = (
@@ -9012,6 +9016,15 @@ document.body.append(result);
         self.assertEqual(cell(row(closed_rows, 4), "Next step"), "—")
         self.assertEqual(cell(row(closed_rows, 4), "ETA").count(">—<"), 2)
 
+    def test_studio_cache_query_preserves_first_values_and_sorts_keys(self) -> None:
+        self.assertEqual(
+            list_page.studio_cache_query("show=parked&key=b&key=a&key=b&show=open&delivery=one"),
+            list_page.studio_cache_query("key=a&show=parked&key=b&delivery=two"),
+        )
+        self.assertNotEqual(list_page.studio_cache_query("show=open&show=parked"),
+                            list_page.studio_cache_query("show=parked&show=open"))
+        self.assertEqual(list_page.studio_cache_query("q=&q=old"), "q=&q=old")
+
     def test_text_search_skips_pasted_file_paths(self) -> None:
         request = ('Enhancement: "/Users/n/Library/Application Support/CleanShot/media/media_0H5d749vtV/Shot 23.59.png"'
                    " and ~/scratch/run749/log.txt - show the region in the tooltip; use /new_item for each\n"
@@ -9734,6 +9747,12 @@ document.body.append(result);
             _ = seen.write_text("{")
             self.assertEqual(list_page.delivered_seen(root), frozenset())
             self.assertEqual(seen.read_text(), "{")
+
+    def test_delivered_seen_skips_unrelated_files_on_the_first_scan(self) -> None:
+        delivery = self.add("Current delivery", the_list.ItemState.DELIVERED)
+        _ = (the_list.folder(MORTY.id) / "Lnotes.md").write_text("Notes")
+        key = list_page.ListRecord(MORTY.id, delivery).delivery_key
+        self.assertEqual(list_page.delivered_seen(self.root / "reviews"), frozenset({key}))
 
     def test_delivered_seen_defers_the_baseline_until_all_deliveries_are_readable(self) -> None:
         root = self.root / "reviews"
@@ -10766,8 +10785,13 @@ window.fetch=(url,options)=>{
         self.assertEqual(moved.producer, MORTY.id)
         log = self.render_card_fixture(root, include_counts=False).decode().split('<ol class="list-log">', 1)[1]
         self.assertIn("Feedback for dwight", without_role_colors(log.split("</ol>", 1)[0]))
-        with patch.object(change_page, "send_to_staff") as send:
+        quiet = self.add("No pending feedback")
+        with (patch.object(change_page, "send_to_staff") as send,
+              patch.object(the_list, "_load", wraps=the_list._load) as read):  # pyright: ignore[reportPrivateUsage]
             list_page.recover_pending(self.root / "reviews")
+        read_ids = {call.args[1] for call in read.call_args_list}
+        self.assertIn(item.id, read_ids)
+        self.assertNotIn(quiet.id, read_ids)
         self.assertEqual(send.call_count, 1)
         self.assertEqual(send.call_args.args[0], DWIGHT.id)
 
@@ -13741,7 +13765,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
                                           owner=OWNER.id, members=staff.snapshot())
         question = list_records.load(row.keeper, f"L{row.number}")
         with patch.object(staff, "caller_identity", return_value=OWNER.current_session):
-            _ = conf.path("the_list").write_text("# whole: 1..\nmax_chars.latest_status=200\n")
+            _ = write_config_fixture(conf.path("the_list"), "max_chars.latest_status=200\n")
             self.assertEqual(the_list.main(["update", "--id", question.id, "--latest-status", "The layout fits."]), 0)
             stale_status = self.rendered_list_read(question, status)
             self.assertEqual(the_list.main(["update", "--id", question.id, "--latest-status", "The labels fit."]), 0)

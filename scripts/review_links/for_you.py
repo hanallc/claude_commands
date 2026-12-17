@@ -352,7 +352,7 @@ def action_clear_parts(card_id: str) -> tuple[str, str | ActionClearCheck]:
 
 def refusal_close_parts(card_id: str) -> tuple[staff.StaffId, str, str]:
     match = re.fullmatch(r"close-refusal/([A-Za-z0-9][A-Za-z0-9_.-]*)/([^/]+)/(initial|refusal:[a-f0-9]{64})", card_id)
-    if match is None or not update_registration.is_refusal_question_file(match[2]):
+    if match is None or not (update_registration.is_refusal_question_file(match[2]) or re.fullmatch(r"L[1-9][0-9]*[.]md", match[2])):
         raise ValueError("Choose a refusal question to close.")
     return staff.StaffId(match[1]), match[2], match[3]
 
@@ -421,6 +421,13 @@ def _refusal_question_paths(sources: list[Path], unavailable: list[UnavailableSo
         try:
             if not stat.S_ISDIR(owner.stat().st_mode):
                 continue
+            if owner.name == "list-question-links":
+                sources.append(owner)
+                for links in owner.iterdir():
+                    if links.is_dir():
+                        paths.extend(update_registration.list_question_paths(staff.StaffId(links.name), sources))
+                continue
+            # List 2973 phase 5 removes the old refusal folders.
             folder = owner / "questions"
             sources.append(folder)
             paths.extend(sorted(path for path in folder.iterdir() if path.match(refusal_answer_index.SOURCE_PATTERN)))
@@ -479,7 +486,7 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
     now = the_list.now()
     for path in _refusal_question_paths(sources, unavailable):
         try:
-            owner = path.parent.parent.name
+            owner = "" if update_registration.list_question_path(path) else path.parent.parent.name
             # TEMPORARY: removed in List 2973 phase 4
             question = (update_registration.read_question_record(path, owner, index_only=True)
                         # TEMPORARY: removed in List 2973 phase 4

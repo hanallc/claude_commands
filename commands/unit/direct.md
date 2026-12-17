@@ -127,7 +127,9 @@ An unknown pane outside this parent's tabs does not make its absent workers unce
 An unknown pane in a parent's tab, or an unreadable parent pane, can leave absence unproved.
 Use `worker.py end <name>` only for permanent removal.
 The worker command selects idle workers and resumes a stopped worker in its same pane.
-Use the short name from `worker.py list all` with `--to` when selecting a retained pane worker.
+Assign without `--to`. The selector gives the next task to a free worker and skips a held worker.
+It makes a new worker only when every worker of the role is in work. `worker.py add` without a name selects the same way.
+Use `--to` only to continue a named worker's own work, with its short name from `worker.py list all`.
 Keep every busy or unknown worker unchanged.
 Successful prompt delivery returns the launcher.
 The transcript prevents replay and proves completion with the matching `DONE <dispatch id>` reply.

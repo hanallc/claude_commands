@@ -36,6 +36,7 @@ import uuid
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast, override
 
+from scripts.mac_test import command_capture
 from scripts.build_queue import admission_alerts
 from scripts.build_queue import admission_state
 from scripts.build_queue.admission_alerts import (
@@ -504,8 +505,8 @@ class SourceAlertJob:
 class AdmissionAlertSend:
     """Track the bounded sender without waiting for the ledger update."""
 
-    def __init__(self, launch_gate: offload.CaptureLaunchGate, *, urgent: bool = False) -> None:
-        self.launch_gate: offload.CaptureLaunchGate = launch_gate
+    def __init__(self, launch_gate: command_capture.CaptureLaunchGate, *, urgent: bool = False) -> None:
+        self.launch_gate: command_capture.CaptureLaunchGate = launch_gate
         self.active: threading.Lock = threading.Lock()
         self.urgent: bool = urgent
 
@@ -844,7 +845,7 @@ def waiter_place(row: records.Waiter, episode: str, *, run: wire.RunIdentity | w
         row.get("priority_since", OrderNotStarted()), row.get("token_left_at", TokenNotLeft()),
         queue_identity=gate.queue_life_identity(row), move_id=row.get("move_id", ""),
         ci_runner=row.get("ci_runner", ""), run=run, ci_job_start=records.waiter_job_start(row),
-        item=row.get("item"))
+        item=row.get("item"), run_kind=row.get("run_kind", placement.STANDARD_RUN))
 
 
 
@@ -1096,14 +1097,19 @@ def pinned_order(order: list[str], pins: QueuePins) -> list[str]:
                  and (isinstance(pin.anchor, QueueHeadAnchor) or pin.anchor.row_id in members)}
     pinned = set(followers.values())
     ordered: list[str] = []
+    seen: set[str] = set()
     roots = (QueueHeadAnchor(), *(QueueRowAnchor(row_id) for row_id in order if row_id not in pinned))
-    for anchor in roots:
-        if isinstance(anchor, QueueRowAnchor):
-            ordered.append(anchor.row_id)
-        while anchor in followers:
-            row_id = followers.pop(anchor)
-            ordered.append(row_id)
-            anchor = QueueRowAnchor(row_id)
+    # Visit rows left in a cycle in their original order.
+    for anchor in (*roots, *(QueueRowAnchor(row_id) for row_id in order)):
+        while True:
+            if isinstance(anchor, QueueRowAnchor):
+                if anchor.row_id in seen:
+                    break
+                seen.add(anchor.row_id)
+                ordered.append(anchor.row_id)
+            if anchor not in followers:
+                break
+            anchor = QueueRowAnchor(followers.pop(anchor))
     return ordered
 
 
@@ -1111,7 +1117,10 @@ def move_queue_pin(full_order: tuple[str, ...], queue_pins: QueuePins, row_id: s
                    destination: wire.QueueDrop | QueueAnchor, first_place: int = 0
                    ) -> tuple[tuple[str, ...], QueuePins]:
     order = list(full_order)
-    pins = {pin.row_id: pin.anchor for pin in queue_pins}
+    members = set(order)
+    other_pins = tuple(pin for pin in queue_pins if pin.row_id not in members)
+    pins = {pin.row_id: pin.anchor for pin in queue_pins if pin.row_id in members
+            and (isinstance(pin.anchor, QueueHeadAnchor) or pin.anchor.row_id in members)}
     old_index = order.index(row_id)
     old_anchor = queue_anchor_at(order, old_index)
     moved = QueueRowAnchor(row_id)
@@ -1125,13 +1134,13 @@ def move_queue_pin(full_order: tuple[str, ...], queue_pins: QueuePins, row_id: s
         index = order.index(destination.row_id) + 1
     else:
         index = order.index(destination.neighbor) + int(destination.side == "after")
-    index = max(index, first_place)
+    index = min(max(index, first_place), len(order))
     anchor = queue_anchor_at(order, index)
     if index < len(order) and pins.get(order[index]) == anchor:
         pins[order[index]] = moved
     pins[row_id] = anchor
     order.insert(index, row_id)
-    return tuple(order), tuple(QueuePin(member, pins[member]) for member in order if member in pins)
+    return tuple(order), (*other_pins, *(QueuePin(member, pins[member]) for member in order if member in pins))
 
 
 def preview_queue_move(revision: QueueMoveRevision, row_id: str,
@@ -1141,7 +1150,8 @@ def preview_queue_move(revision: QueueMoveRevision, row_id: str,
     if moving is None or not moving.movable:
         return None
     if isinstance(destination, wire.QueueDrop):
-        visible_order = list(members)
+        group = set(revision.full_order)
+        visible_order = [member for member in members if member in group]
         old_index = visible_order.index(row_id)
         del visible_order[old_index]
         if destination.neighbor not in visible_order:
@@ -1934,7 +1944,7 @@ class HostEvidenceWorker:
     def __init__(self, key: placement.HostEvidenceKey,
                  probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence],
                  clock: Clock, wake: int, interval: float, *, timeout: float,
-                 launch_gate: offload.CaptureLaunchGate | None = None) -> None:
+                 launch_gate: command_capture.CaptureLaunchGate | None = None) -> None:
         self.key: placement.HostEvidenceKey = key
         self.probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence] = probe
         self.clock: Clock = clock
@@ -2721,6 +2731,15 @@ def _mac_busy_refusal(destination: placement.PlacementDestination,
     return NoMacBusyRefusal()
 
 
+def _permission_holder(request: wire.PlacementRequest) -> wire.RunIdentity:
+    """The run that holds a machine permission: the step's run, or the one runner process of a step outside a run (L2602).
+
+    A busy-Mac retry of that process keeps the pin. A new process of the same session is another holder.
+    """
+    run = request.run
+    return run if isinstance(run, wire.RunIdentity) else wire.RunIdentity(request.owner.pid, request.owner.start_time)
+
+
 def _final_mac_busy(destination: placement.PlacementDestination, outcome: placement.AttemptOutcome) -> bool:
     return destination.provider == "mac" and outcome == placement.AttemptCancelled("busy")
 
@@ -3204,6 +3223,11 @@ def peer_uid(connection: Connection | NoConnection) -> int:
     return connection.credentials.uid
 
 
+def permission_key(member_id: str, machine: str) -> str:
+    """The key of a machine permission: one unit holds one permission for each machine (L2602 part b)."""
+    return f"{member_id}\t{machine}"
+
+
 def _step_name(constraints: placement.PlacementConstraints) -> str:
     """The step name that a later step fact reads: the command words decide a lint step, not the caller's kind (bob 15:01, point 5)."""
     if target_config.command_is_lint(constraints.command):
@@ -3252,8 +3276,6 @@ class AdmissionServer:
                  member_row: Callable[[str], staff.StaffRow | None] | None = None,
                  member_producer: Callable[[str], staff.StaffRow | None] | None = None,
                  step_candidates: StepCandidates | None = None, gate_request: GateRequestMaker | None = None) -> None:
-        from scripts.mac_test import offload
-
         state_dir = state_dir.resolve()
         self.writes: ServiceStateWrites = ServiceStateWrites(state_dir)
         self.writes.require()
@@ -3367,7 +3389,7 @@ class AdmissionServer:
         self.source_alert_jobs: list[SourceAlertJob] = []
         self.reading_hold: UnreadableReadingHold | NoReadingHold = NoReadingHold()
         self.reading_alert_delivery: ReadingAlertDelivery | NoReadingAlertDelivery = NoReadingAlertDelivery()
-        self.capture_launch_gate: offload.CaptureLaunchGate = offload.CaptureLaunchGate()
+        self.capture_launch_gate: command_capture.CaptureLaunchGate = command_capture.CaptureLaunchGate()
         self.closing: threading.Event = self.capture_launch_gate.closed
         self.reading_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
         self.settlement_alert_send: AdmissionAlertSend = AdmissionAlertSend(self.capture_launch_gate)
@@ -3536,7 +3558,9 @@ class AdmissionServer:
             self.run_places = state.run_places
             self.slots.update((key, slot) for key, slot in state.planned_slots.items() if self._run_alive(slot.run))
             self.ended_step_plans = {key: run for key, run in state.ended_step_plans.items() if self._run_alive(run)}
-            self.machine_permissions = {key: permission for key, permission in state.machine_permissions.items()
+            # A unit holds one permission for each machine (L2602 part b); an older state keyed it by the unit alone.
+            self.machine_permissions = {permission_key(permission.member_id, permission.machine): permission
+                                        for permission in state.machine_permissions.values()
                                         if not isinstance(permission.run, wire.RunIdentity) or self._run_alive(permission.run)}
             self.pinned_episodes = {episode: member for episode, member in state.pinned_episodes.items()
                                     if episode in state.placement_requests}
@@ -4010,6 +4034,8 @@ class AdmissionServer:
                     {**place.queue_identity, "need": 0, "ci_runner": place.ci_runner})
                 if grant is None and place.item is not None:
                     row["item"] = place.item
+                if isinstance(place.run_kind, placement.MergeTestRun):
+                    row = {**row, "run_kind": place.run_kind}
                 if isinstance(place.ci_job_start, records.JobStart):
                     row = {**row, "ci_job_start": place.ci_job_start}
                 ranked = gate.rank_waiter({**row, "move_id": place.move_id,
@@ -4026,7 +4052,10 @@ class AdmissionServer:
             return self.run_places.get(records.run_owner(place.run.pid, place.run.start_time))
         return None
 
-    def _waiter_order(self, row: records.RankedWaiter) -> tuple[int, float, tuple[int, str], float, int, float, int]:
+    def _waiter_order(self, row: records.RankedWaiter
+                      ) -> tuple[bool, int, float, tuple[int, str], float, int, float, int]:
+        # Merge test runs go before standard runs and priority entries in each line (List 1670).
+        standard = not isinstance(row.get("run_kind"), placement.MergeTestRun)
         priority, order_since, since, pid = gate.waiter_order(row)
         row_id = row.get("move_id", "")
         group_order = (1, "")
@@ -4037,8 +4066,8 @@ class AdmissionServer:
         place = self._waiter_run_place(row)
         if place is not None and order_since == place.since:
             # Keep the run rank. Sort its steps by arrival time.
-            return priority, order_since, group_order, place.since, place.first_owner.pid, since, pid
-        return priority, order_since, group_order, since, pid, since, pid
+            return standard, priority, order_since, group_order, place.since, place.first_owner.pid, since, pid
+        return standard, priority, order_since, group_order, since, pid, since, pid
 
     def _full_queue_order(self, ranked: list[tuple[Path, records.RankedWaiter]]
                           ) -> list[tuple[Path, records.RankedWaiter]]:
@@ -4058,17 +4087,28 @@ class AdmissionServer:
 
     def _queue_ids(self, rows: Mapping[str, tuple[Path, records.RankedWaiter]]) -> list[str]:
         """Order the waiting ids and the kept place ids by rank, then apply the move pins (List 835)."""
-        kept, counts = records.kept_place_order(self.held_places, (row for _, row in rows.values()),
+        merge_tests = {row_id for row_id, (_, row) in rows.items()
+                       if isinstance(row.get("run_kind"), placement.MergeTestRun)}
+        standard = [row_id for row_id in rows if row_id not in merge_tests]
+        kept, counts = records.kept_place_order(self.held_places, (rows[row_id][1] for row_id in standard),
                                                 gate.waiter_order, self.priority)
         kept_ids = [records.kept_id(place) for place in kept]
+        merge_order = [row_id for row_id in rows if row_id in merge_tests]
         order: list[str] = []
         placed = 0
-        for row_id, count in zip(rows, counts, strict=True):
+        for row_id, count in zip(standard, counts, strict=True):
             order.extend(kept_ids[placed:max(placed, count)])
             placed = max(placed, count)
             order.append(row_id)
         order.extend(kept_ids[placed:])
-        return pinned_order(order, self.queue_pins)
+        return pinned_order(merge_order, self.queue_pins) + pinned_order(order, self.queue_pins)
+
+    def _move_group(self, order: Sequence[str], row_id: str) -> tuple[str, ...]:
+        """Read the current order of rows in the moved row's group."""
+        merge_tests = {place.move_id for place in self.places.values()
+                       if isinstance(place.run_kind, placement.MergeTestRun)}
+        merge = row_id in merge_tests
+        return tuple(member for member in order if (member in merge_tests) == merge)
 
     def _visible_queue_order(self, ordered: list[tuple[Path, records.RankedWaiter]]
                              ) -> list[tuple[Path, records.RankedWaiter]]:
@@ -4879,6 +4919,8 @@ class AdmissionServer:
             record_ordinary_job(row, request, self.proc.path)
         if identity.gate_targets is not None:
             row["gate_targets"] = identity.gate_targets
+        if isinstance(identity.run_kind, placement.MergeTestRun):
+            row["run_kind"] = identity.run_kind
         if isinstance(request, ServiceEstimatedAdmission):
             row["ci_runner"] = request.runner
             if isinstance(request.job_start, records.JobStart):
@@ -6295,11 +6337,11 @@ class AdmissionServer:
             first_launch = float(consumed_at)
         self.places[key] = replace(place, lost_launch_at=first_launch)
         self.lost_move_ids.add(place.move_id)
-        order = tuple(self._full_queue_ids())
+        order = self._move_group(self._full_queue_ids(), place.move_id)
         rank = (first_launch, place.since, place.owner.pid)
         earlier = {item.move_id for item in self.places.values() if item.move_id and isinstance(item.lost_launch_at, float)
                    and (item.lost_launch_at, item.since, item.owner.pid) < rank}
-        destination = queue_anchor_at(order, len(earlier))
+        destination = queue_anchor_at(order, sum(member in earlier for member in order))
         _, self.queue_pins = move_queue_pin(order, self.queue_pins, place.move_id, destination)
 
     def _hand_queue_id(self, kept_id: str, wait_id: str) -> None:
@@ -6323,7 +6365,7 @@ class AdmissionServer:
         if anchor is None:
             if departed not in pins.values():
                 return
-            order = self._full_queue_ids()
+            order = self._move_group(self._full_queue_ids(), row_id)
             index = order.index(row_id)
             anchor = queue_anchor_at(order, index)
         self.queue_pins = tuple(QueuePin(member, anchor if previous == departed else previous)
@@ -7070,7 +7112,7 @@ class AdmissionServer:
         try:
             with controller.own_captures():
                 probe = offload.probe_mac_host(controller, settings, "mac", (), record_result=False)
-        except offload.CaptureStopped:
+        except command_capture.CaptureStopped:
             result.set_result(None)
         except Exception as error:
             print(f"memory admission: cannot probe the Mac: {error}", file=sys.stderr)
@@ -7151,7 +7193,7 @@ class AdmissionServer:
         try:
             with controller.own_captures():
                 failure = offload.refresh_cargo_berth(controller, self.socket_path)
-        except offload.CaptureStopped:
+        except command_capture.CaptureStopped:
             failure = "the install stopped"
         except Exception as error:
             failure = str(error) or type(error).__name__
@@ -7183,7 +7225,7 @@ class AdmissionServer:
             try:
                 with controller.own_captures():
                     sweep()
-            except offload.CaptureStopped:
+            except command_capture.CaptureStopped:
                 pass
             except (OSError, ValueError) as error:
                 print(f"memory admission: Mac disk recovery failed: {error}", file=sys.stderr)
@@ -7211,7 +7253,7 @@ class AdmissionServer:
             if self.closed or self.clock.monotonic() < self.mac_disk_retry_at.get(host, 0):
                 return MacDiskRecoveryInactive()
             self.mac_disk_shortages[host] = MacDiskShortage(request.disk, time.monotonic_ns())
-            controller = offload.ProcessController(floor_lock_mode=offload.FloorLockMode.RETURN_SHORT,
+            controller = offload.ProcessController(floor_lock_mode=command_capture.FloorLockMode.RETURN_SHORT,
                                                    launch_gate=self.capture_launch_gate)
             thread = threading.Thread(target=recover, args=(request.run, request.disk, controller),
                                       name="mac-disk-recovery", daemon=True)
@@ -7312,7 +7354,7 @@ class AdmissionServer:
         recover = self._begin_mac_backoff_probe(name)
         try:
             if self.closing.is_set():
-                raise offload.CaptureStopped
+                raise command_capture.CaptureStopped
             if not recover and isinstance(eligibility.read_backoff(time.time(), name), eligibility.ActiveBackoff):
                 if name == "mac" and enabled:
                     self._mark_mac_berth_return("backoff")
@@ -7658,7 +7700,7 @@ class AdmissionServer:
         route = GuestProbeRoute(settings.ssh_hops, settings.guest_user)
         try:
             if self.closing.is_set():
-                raise offload.CaptureStopped
+                raise command_capture.CaptureStopped
             _ = mac_linux.read_guest_main(settings, wait_limit_seconds=mac_linux.GUEST_REF_TIMEOUT_SECONDS,
                                          runner=partial(offload.run_probe_ssh, errors="replace"), placement_probe=True)
         except mac_linux.GuestProbeBackoff:
@@ -7689,7 +7731,7 @@ class AdmissionServer:
         from scripts.mac_test import eligibility, offload, claim_state
 
         if self.closing.is_set():
-            raise offload.CaptureStopped
+            raise command_capture.CaptureStopped
         if isinstance(eligibility.read_backoff(time.time(), destination.target), eligibility.ActiveBackoff):
             return execution_identity.ExecutionEvidenceUnavailable("provider retry backoff is active", self.clock.now())
         if platform == "macos":
@@ -7716,7 +7758,7 @@ done
             probe = eligibility.probe_settings(config, _provider_configuration().read("build_targets"))
             options = offload.ssh_options(probe)
             if self.closing.is_set():
-                raise offload.CaptureStopped
+                raise command_capture.CaptureStopped
             result = offload.run_probe_ssh(["ssh", *options, host, "sh -c " + shlex.quote(script)],
                                            probe.probe_timeout_s)
             if result.returncode == 0:
@@ -10504,6 +10546,8 @@ done
             if previous is not None and (previous.owner != request.owner or previous.since != request.since
                     or previous.run != request.run or previous.purpose != request.purpose):
                 return [wire.Refused("placement episode changed its owner, start, run or purpose")]
+            if previous is not None and previous.identity.run_kind != request.identity.run_kind:
+                return [wire.Refused("placement episode changed its run kind")]
             identity = self._source_identity(replace(request, identity=self._placement_identity(request)))
             if isinstance(identity, wire.Refused):
                 self.persist()
@@ -10753,7 +10797,8 @@ done
         role = self.caller_role(peer)
         if not isinstance(role, named_machines.NotProducer):
             return placing
-        permission = self._held_permission(role.member_id, placing.run)
+        held = self._held_permission(role.member_id, placing)
+        permission = held[1] if held is not None else None
         if unreadable and permission is None:
             return wire.Refused(named_machines.unreadable_refusal(unreadable, role))
         if fact == target_config.StepFact.MACOS and (permission is None or permission.machine != target_config.MAC_TARGET):
@@ -10768,8 +10813,8 @@ done
         if isinstance(pinned, wire.Refused) and fact is not None:
             # The step's fact keeps it off the permitted machine, so the step goes where its fact sends it.
             return placing
-        if not isinstance(pinned, wire.Refused):
-            self.pinned_episodes[pinned.episode] = role.member_id
+        if not isinstance(pinned, wire.Refused) and held is not None:
+            self.pinned_episodes[pinned.episode] = held[0]
             self.persist()
         return pinned
 
@@ -10918,33 +10963,55 @@ done
         saved = self.run_steps.get(key, wire.RunSteps(request.run))
         self.run_steps[key] = replace(saved, steps=(*saved.steps, step))
 
-    def _held_permission(self, member_id: str, run: wire.RunIdentity | wire.NoRun) -> wire.MachinePermission | None:
-        """The permission this run holds, or the unused one it can take before its end time; nothing is taken here."""
-        permission = self.machine_permissions.get(member_id) if member_id else None
-        if permission is None:
-            return None
-        if isinstance(permission.run, wire.RunIdentity):
-            if run == permission.run:
-                return permission
-            if not self._run_alive(permission.run):
-                del self.machine_permissions[member_id]
-                self.persist()
-            return None
-        if self.clock.now() >= permission.until:
-            del self.machine_permissions[member_id]
-            self.persist()
-            return None
-        return permission
+    def _held_permission(self, member_id: str, request: wire.PlacementRequest
+                         ) -> tuple[str, wire.MachinePermission] | None:
+        """The permission this run holds, or the unused one it can take before its end time; nothing is taken here.
 
-    def _take_permission(self, member_id: str, run: wire.RunIdentity | wire.NoRun,
-                         permission: wire.MachinePermission) -> None:
-        """The run takes an unused permission; later steps of the same run keep it until the run ends."""
+        A run holds at most one permission. An unused permission goes only to a run that was not in line at the grant,
+        in grant order (L2602 part b).
+        """
+        if not member_id:
+            return None
+        run, now, changed = _permission_holder(request), self.clock.now(), False
+        unused: tuple[str, wire.MachinePermission] | None = None
+        for key, permission in list(self.machine_permissions.items()):
+            if permission.member_id != member_id:
+                continue
+            if isinstance(permission.run, wire.RunIdentity):
+                if run == permission.run:
+                    return key, permission
+                if not self._run_alive(permission.run):
+                    del self.machine_permissions[key]
+                    changed = True
+            elif now >= permission.until:
+                del self.machine_permissions[key]
+                changed = True
+            elif unused is None and not self._in_line_at_grant(request, permission):
+                unused = key, permission
+        if changed:
+            self.persist()
+        return unused
+
+    def _in_line_at_grant(self, request: wire.PlacementRequest, permission: wire.MachinePermission) -> bool:
+        """True when the request's run or step was in line when the producer gave the permission (L2602 part b)."""
+        run = request.run
+        return request.episode in permission.older or (
+            isinstance(run, wire.RunIdentity) and records.run_owner(run.pid, run.start_time) in permission.older)
+
+    def _in_line(self) -> tuple[str, ...]:
+        """The run keys and the episodes of the steps the queue holds now: a permission given now skips them."""
+        runs = {records.run_owner(request.run.pid, request.run.start_time)
+                for request in self.placement_requests.values() if isinstance(request.run, wire.RunIdentity)}
+        return tuple(sorted({*self.placement_requests, *runs, *self.run_steps}))
+
+    def _take_permission(self, key: str, holder: wire.RunIdentity, permission: wire.MachinePermission) -> None:
+        """The run takes an unused permission; later steps of the same run keep it until the run ends.
+
+        A step outside a run binds it to its one runner process, so a retry of that command keeps the pin (L2602).
+        """
         if isinstance(permission.run, wire.RunIdentity):
             return
-        del self.machine_permissions[member_id]
-        if isinstance(run, wire.RunIdentity):
-            # Later steps of the same run keep the pin; a step outside a run uses the permission one time.
-            self.machine_permissions[member_id] = replace(permission, run=run)
+        self.machine_permissions[key] = replace(permission, run=holder)
         print(f"memory admission: producer {permission.producer} pinned this run of {permission.member} "
               + f"to {permission.machine}: {permission.words}", file=sys.stderr, flush=True)
         self.persist()
@@ -10954,12 +11021,13 @@ done
 
         The rule only checks the permission, so a send again before the assignment still finds it.
         """
-        member_id = self.pinned_episodes.pop(request.episode, None)
-        if member_id is None:
+        key = self.pinned_episodes.pop(request.episode, None)
+        if key is None:
             return
-        permission = self._held_permission(member_id, request.run)
-        if permission is not None:
-            self._take_permission(member_id, request.run, permission)
+        # An older state names the unit alone; its unit holds one permission.
+        held = self._held_permission(key.split("\t", 1)[0], request)
+        if held is not None and (held[0] == key or "\t" not in key):
+            self._take_permission(held[0], _permission_holder(request), held[1])
         self.persist()
 
     def _end_failed_pin(self, assignment: placement.PlacementAssignment, reason: str) -> None:
@@ -10998,12 +11066,16 @@ done
         if isinstance(connection, NoConnection) or not self.machine_permissions:
             return wire.MachinePin("")
         role = self.caller_role(_peer_pid(connection))
-        permission = (self.machine_permissions.get(role.member_id)
-                      if isinstance(role, named_machines.NotProducer) and role.member_id else None)
-        if (permission is None or isinstance(permission.run, wire.RunIdentity)
-                or self.clock.now() >= permission.until):
+        if not isinstance(role, named_machines.NotProducer) or not role.member_id:
             return wire.MachinePin("")
-        return wire.MachinePin(permission.machine, permission.producer, permission.words)
+        now = self.clock.now()
+        waiting = [permission for permission in self.machine_permissions.values()
+                   if permission.member_id == role.member_id and not isinstance(permission.run, wire.RunIdentity)
+                   and now < permission.until]
+        if not waiting:
+            return wire.MachinePin("")
+        # A run that asks this starts now, after every grant, so the first waiting permission is its pin.
+        return wire.MachinePin(waiting[0].machine, waiting[0].producer, waiting[0].words)
 
     def _grant_machine_permission(self, request: wire.MachinePermissionRequest,
                                   connection: Connection | NoConnection) -> wire.MachinePermissionGranted | wire.Refused:
@@ -11037,11 +11109,13 @@ done
         if row.kind == "producer":
             return wire.Refused(f"{row.name} is a producer and needs no permission")
         holder = named_machines.permission_holder(row)
-        held = self.machine_permissions.get(holder)
+        key = permission_key(holder, machine)
+        held = self.machine_permissions.get(key)
         if held is not None and isinstance(held.run, wire.RunIdentity) and self._run_alive(held.run):
             return wire.Refused(f"a live run of {held.member} holds a permission for {held.machine} until the run ends")
-        self.machine_permissions[holder] = wire.MachinePermission(
-            holder, row.name, role.name, machine, words, request.until)
+        # The next run goes there: a run or step already in line does not take it (L2602 part b, nate's model).
+        self.machine_permissions[key] = wire.MachinePermission(
+            holder, row.name, role.name, machine, words, request.until, older=self._in_line())
         print(f"memory admission: producer {role.name} pins the next run of {row.name} to {machine}: {words}",
               file=sys.stderr, flush=True)
         self.persist()
@@ -11523,12 +11597,13 @@ done
             reason = self.configuration.reason
             self._log_queue_move_refusal(request, reason, self.move_line.revision)
             return [wire.Refused(reason)]
-        full_order = self._full_queue_order(self._ranked_waiters())
+        ranked = self._ranked_waiters()
+        full_order = self._full_queue_order(ranked)
         hidden = self._hidden_speculative_waits()
         rows = self._published_queue_order(self._visible_queue_order(full_order), hidden)
         positions = self.published.wait_positions if isinstance(self.published, PublishedReplies) else {}
         line = self._current_move_line(rows, self._movable_wait_ids(check_owners=True) - hidden, positions)
-        result = self._move_destination(request, self.move_revision)
+        result = self._move_destination(request, self.move_revision, ranked)
         if isinstance(result, wire.QueueMoveConflict):
             self._log_queue_move_refusal(request, result.reason, line.revision)
             return self._mutation_reply(key, result)
@@ -11568,7 +11643,8 @@ done
         self._publish_replies(replace(published, view=view, wait_positions=positions, placement_waits={},
                                       view_bytes=wire.encode_reply(view).encode(), mine_bytes=b""))
 
-    def _move_destination(self, request: wire.QueueMoveRequest | wire.QueueUndoRequest, revision: QueueMoveRevision
+    def _move_destination(self, request: wire.QueueMoveRequest | wire.QueueUndoRequest, revision: QueueMoveRevision,
+                          ranked: list[tuple[Path, records.RankedWaiter]]
                           ) -> tuple[wire.QueueMoved, QueueAnchor] | wire.QueueMoveConflict:
         line, full_order = revision.line, revision.full_order
         # A move applies in any queue state; only a row that left the queue refuses it (List 944).
@@ -11594,15 +11670,33 @@ done
         else:
             destination = self._drop_beside_remaining_row(request.destination, request.revision, revision, row_id)
 
-        preview = preview_queue_move(revision, row_id, destination)
+        group = self._move_group(full_order, row_id)
+        notice = ""
+        if group != full_order:
+            group_head = group[0] == full_order[0]
+            neighbor = (destination.neighbor if isinstance(destination, wire.QueueDrop) else
+                        destination.row_id if isinstance(destination, QueueRowAnchor) else "")
+            if neighbor and neighbor not in group:
+                remaining = tuple(member for member in group if member != row_id)
+                destination = queue_anchor_at(remaining, len(remaining) if group_head else 0)
+                notice = ("The move stops at the end of the merge test group." if group_head else
+                          "The move stops at the start of the standard group.")
+            elif isinstance(destination, QueueHeadAnchor) and not group_head and not undo:
+                notice = "The move stops at the start of the standard group."
+        protected = sum(member in self.lost_move_ids for member in group)
+        group_revision = replace(revision, full_order=group, first_place=protected)
+        preview = preview_queue_move(group_revision, row_id, destination)
         if preview is None:
             return unavailable if undo else left
-        previous_anchor = queue_anchor_at(full_order, full_order.index(row_id))
+        previous_anchor = queue_anchor_at(group, group.index(row_id))
         self.queue_pins = preview.pins
-        updated = self._revise_move_line(preview.line.members, preview.line.kept_runs, preview.line.kept,
-                                         preview.full_order)
+        order, moved_line = preview.full_order, preview.line
+        if group != full_order:
+            order = tuple(self._queue_ids(self._saved_rows(ranked)))
+            moved_line = reordered_move_line(line, order)
+        updated = self._revise_move_line(moved_line.members, moved_line.kept_runs, moved_line.kept, order)
         new_index = next(index for index, member in enumerate(updated.order()) if member.row_id == row_id)
-        return wire.QueueMoved(row_id, updated, old_index + 1, new_index + 1), previous_anchor
+        return wire.QueueMoved(row_id, updated, old_index + 1, new_index + 1, notice), previous_anchor
 
     def _drop_beside_remaining_row(self, drop: wire.QueueDrop, seen_revision: str, current: QueueMoveRevision,
                                    row_id: str) -> wire.QueueDrop | QueueAnchor:
@@ -11794,12 +11888,14 @@ done
                 if not refusal:
                     full_index = full_order.index(action.step_key)
                     # The same pin move as a page move (List 944).
-                    _, self.queue_pins = move_queue_pin(tuple(full_order), self.queue_pins, action.step_key,
-                                                        QueueHeadAnchor(), len(self.lost_move_ids))
+                    group = self._move_group(full_order, action.step_key)
+                    protected = sum(member in self.lost_move_ids for member in group)
+                    _, self.queue_pins = move_queue_pin(group, self.queue_pins, action.step_key, QueueHeadAnchor(), protected)
                     self.pass_stale = True
                     if isinstance(place, WaiterPlace):
+                        position = self._full_queue_ids().index(action.step_key) + 1
                         moves = {**moves, place.episode: person_actions.AppliedBump(place.move_id, place.owner,
-                            place.since, bump.actor, action.from_place or full_index + 1, 1, bump.written_at)}
+                            place.since, bump.actor, action.from_place or full_index + 1, position, bump.written_at)}
             elif not refusal:
                 previous = self.priority
                 from_place = action.from_place if isinstance(action, person_actions.SetBump) else 0

@@ -19,6 +19,7 @@ import unittest
 from typing import TextIO, cast, override
 from unittest import mock
 
+from scripts.mac_test import command_capture
 from scripts.agents import worker_lifecycle
 from scripts.mac_test import claim_state, eligibility, offload
 from scripts.lib import conf, free_space, test_hang_guard
@@ -88,7 +89,7 @@ class FloorSweepTests(unittest.TestCase):
             + """ps() { printf 'fixture-start-%s\\n' "$2"; }""" + "\n"
         )
 
-        def capture(arguments: list[str], _deadline: offload.CommandDeadline) -> offload.CommandOutput:
+        def capture(arguments: list[str], _deadline: command_capture.CommandDeadline) -> offload.CommandOutput:
             self.assertEqual((arguments[0], arguments[-2]), ("ssh", "fixture-mac"))
             result = subprocess.run(["/bin/sh", "-c", commands + arguments[-1]],
                                     capture_output=True, text=True, timeout=5, check=False)
@@ -128,7 +129,7 @@ class FloorSweepTests(unittest.TestCase):
             + "ps() { printf 'fixture-start-41\\n'; }\n"
         )
 
-        def capture(arguments: list[str], _deadline: offload.CommandDeadline) -> offload.CommandOutput:
+        def capture(arguments: list[str], _deadline: command_capture.CommandDeadline) -> offload.CommandOutput:
             result = subprocess.run(["/bin/sh", "-c", commands + arguments[-1]],
                                     capture_output=True, text=True, timeout=5, check=False)
             return offload.CommandOutput(result.returncode, result.stdout, result.stderr)
@@ -154,7 +155,7 @@ class FloorSweepTests(unittest.TestCase):
             + "ps() { printf 'fixture-start-41\\n'; }\n"
         )
 
-        def capture(arguments: list[str], _deadline: offload.CommandDeadline) -> offload.CommandOutput:
+        def capture(arguments: list[str], _deadline: command_capture.CommandDeadline) -> offload.CommandOutput:
             result = subprocess.run(["/bin/sh", "-c", commands + failure + arguments[-1]],
                                     capture_output=True, text=True, timeout=5, check=False)
             return offload.CommandOutput(result.returncode, result.stdout, result.stderr)
@@ -188,7 +189,7 @@ class FloorSweepTests(unittest.TestCase):
                 waiting.set()
                 raise
 
-        def capture(arguments: list[str], deadline: offload.CommandDeadline) -> offload.CommandOutput:
+        def capture(arguments: list[str], deadline: command_capture.CommandDeadline) -> offload.CommandOutput:
             _ = arguments, deadline
             entered.set()
             if not release.wait(10):
@@ -218,8 +219,8 @@ class FloorSweepTests(unittest.TestCase):
         state = self.root / "state"
         state.mkdir()
 
-        def capture(arguments: list[str], deadline: offload.CommandDeadline) -> offload.CommandOutput:
-            self.assertEqual(deadline, offload.CommandTimeLimit(3))
+        def capture(arguments: list[str], deadline: command_capture.CommandDeadline) -> offload.CommandOutput:
+            self.assertEqual(deadline, command_capture.CommandTimeLimit(3))
             self.assertEqual(arguments[-2], "mac")
             self.assertEqual(shlex.split(arguments[-1].splitlines()[1]), [
                 "~/.claude/scripts/lib/py", "~/.claude/scripts/lint/sweep.py",
@@ -248,8 +249,8 @@ class FloorSweepTests(unittest.TestCase):
              "floor sweep timed out on the Mac"),
             (offload.CommandOutput(0, "rc=124\n", "floor sweep timed out"),
              "floor sweep timed out on the Mac. Mac floor cleanup is unconfirmed"),
-            (offload.COMMAND_TIMED_OUT, "floor sweep timed out after 9 s. Mac floor cleanup is unconfirmed"),
-            (offload.COMMAND_COULD_NOT_START, "floor sweep could not start"),
+            (command_capture.COMMAND_TIMED_OUT, "floor sweep timed out after 9 s. Mac floor cleanup is unconfirmed"),
+            (command_capture.COMMAND_COULD_NOT_START, "floor sweep could not start"),
             (offload.CommandOutput(0, "", ""), "floor sweep returned no valid status. Mac floor cleanup is unconfirmed"),
         ):
             errors = io.StringIO()

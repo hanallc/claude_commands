@@ -445,6 +445,14 @@ def studio_question_action(item: review_items.ReviewItem, record: update_registr
     page = change_page.UserQuestionPage(record.path, document, (record.path.stem,), '', saved)
 
     def save() -> None:
+        if update_registration.list_question_path(record.path):
+            def check_owner(owner: list_records.ItemOwner) -> None:
+                if owner != target.owner:
+                    raise review_items.ReviewRecordChanged('This item changed. Check it again before saving.')
+            change_browser.save_question_record(route.production, replace(question, record=replace(record, check_owner=check_owner)),
+                                                action, words, change_browser.ExactQuestionSave(verify_revision),
+                                                before_write=lambda: None, recipient=target.owner)
+            return
         with the_list.locked_item(target.keeper, f'L{target.number}') as current:
             if current.owner != target.owner:
                 raise review_items.ReviewRecordChanged('This item changed. Check it again before saving.')
@@ -463,6 +471,8 @@ def list_question_action(
 ) -> tuple[change_page.MessageDelivery | ListFeedbackDelivery | change_page.NoMessageDelivery, str] | None:
     from scripts.review_links.answer_sources import conversation_source
 
+    if not request and update_registration.list_question_path(record.path):
+        request = secrets.token_hex(24)
     if not request or "permission_refusals" in record.item or "refusal_card" in record.item:
         return None
     if destination is None:
@@ -1016,6 +1026,11 @@ def _ensure_studio_question_filing(saved: review_submissions.SavedSubmission,
                                    record: update_registration.QuestionRecord) -> None:
     from scripts.review_links import answer_sources
 
+    if record.path.parent.name == "unallocated-list":
+        members = staff.snapshot()
+        if record_store.list_keeper(conf.read_or_repository("console"), members) is not None:
+            the_list.allocate_saved_question(record, members)
+            return
     with update_registration.wrap_question_locks(record.owner):
         reservation = review_submissions.list_filing_reservation(saved)
         path = reservation.with_name("list-filing.json")
@@ -1314,6 +1329,17 @@ def recover_interrupted_list_reports(*, stopping: Callable[[], bool] = lambda: F
 def recover_submission_deliveries(status: change_page.DeliveryStatus, review_path: str, *,
                                   stopping: Callable[[], bool] = lambda: False) -> None:
     """Claim the first messages that were interrupted before the claim saved."""
+    for path in record_store.state_root().glob("*/unallocated-list/Q*.md"):
+        if stopping():
+            return
+        try:
+            members = staff.snapshot()
+            if record_store.list_keeper(conf.read_or_repository("console"), members) is None:
+                break
+            record = update_registration.read_question_record(path, path.parent.parent.name)
+            the_list.allocate_saved_question(record, members)
+        except (OSError, ValueError, RuntimeError, staff.StaffRefused, update_registration.RegistrationFailure) as error:
+            print(f"List question recovery {path}: {error}", file=sys.stderr)
     for pending in review_submissions.pending_initial_deliveries(status.root, stopping=stopping):
         if stopping():
             return

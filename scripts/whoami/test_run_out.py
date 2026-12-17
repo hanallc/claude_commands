@@ -252,6 +252,31 @@ class RunOutTests(unittest.TestCase):
         self.assertEqual(run_out.hourly_usage_rate(readings, stale_at, account_config=settings), run_out.NoUsageRate())
 
 
+    def test_departure_requires_two_distinct_later_checks(self) -> None:
+        before, departure, first, second = climb([1, 3, 7, 8])
+        stored = [before, departure, first, first]
+        for current in (first, second):
+            rate = run_out.page_usage_rate("claude1", current, current.at, lookback=timedelta(hours=1),
+                last_rise_reach=REACH, histories={"claude1": stored}, current_reset=NoResetKnown(),
+                arrivals=(), departure=departure.at)
+            if current == first:
+                self.assertEqual(rate, run_out.NoUsageRate())
+            else:
+                assert isinstance(rate, run_out.PartialWindowRate)
+                self.assertEqual(rate.points_per_hour, 6)
+                self.assertEqual(rate.usage.first_reading_at, first.at)
+
+    def test_later_arrival_keeps_the_prior_rate(self) -> None:
+        history = climb([1, 3, 5, 7, 9, 11, 13])
+        now = history[-1].at
+        move = run_out.RoleArrival("units", NumberedAccountLabel("claude", 1),
+                                   NumberedAccountLabel("claude", 2), now)
+        rate = run_out.page_usage_rate("claude2", Reading(now, 0), now, lookback=timedelta(hours=1),
+            last_rise_reach=REACH, histories={"claude1": history}, current_reset=NoResetKnown(),
+            arrivals=(move,), departure=history[-2].at)
+        assert isinstance(rate, run_out.LastKnownRate)
+        self.assertEqual(rate.points_per_hour, 12)
+
     def test_page_rate_uses_the_whole_window_at_the_lookback_boundary(self) -> None:
         lookback = timedelta(minutes=40)
         readings = climb([10, 14, 18, 22, 26])

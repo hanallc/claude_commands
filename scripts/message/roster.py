@@ -63,7 +63,8 @@ from scripts.agents import remote as remote  # noqa: E402
 from scripts.message.sessions import RegistryRead, SessionRecord, messaging_socket_exists  # noqa: E402
 
 Kind = Literal["claude", "codex"]
-Role = Literal["showrunner", "unit director", "worker", "freestanding", "astra-designer", "astra-reviewer"] | TestKind
+Role = Literal["showrunner", "unit director", "worker", "producer", "session", "freestanding",
+               "astra-designer", "astra-reviewer"] | TestKind
 WorkerRole = staff.WorkerRole
 KNOWN_SLOT_ROLES = frozenset(staff.WORKER_ROLES)
 MESSAGEABLE_WORKER_STATUSES = frozenset(("running", "waiting_capacity"))
@@ -381,6 +382,12 @@ class ShownName:
 
 
 def shown_name(entry: RosterEntry) -> ShownName:
+    if entry.role in ("producer", "session"):
+        address = _address(entry) or native_session_address(entry) or entry.name
+        label = entry.registry_name if entry.kind == "claude" else NoRegistryName()
+        if isinstance(label, NoRegistryName) and entry.name:
+            label = RegistryName(entry.name)
+        return ShownName(NoProduction(), NoUnit(), JobUnassigned(entry.role), address, label)
     if entry.role in TEST_KINDS:
         address = _address(entry) or native_session_address(entry) or entry.name
         return ShownName(NoProduction(), NoUnit(), JobUnassigned("test staff member"), address,
@@ -614,7 +621,8 @@ def _decode_entry(value: object) -> RosterEntry:
     if isinstance(attributed, AccountLabel):
         attributed = AccountLabel(note_file.canonical_label(attributed.label))
     role = _snapshot_string(values, "role")
-    if (role not in ("showrunner", "unit director", "worker", "freestanding", "astra-designer", "astra-reviewer")
+    if (role not in ("showrunner", "unit director", "worker", "producer", "session", "freestanding",
+                         "astra-designer", "astra-reviewer")
             and role not in TEST_KINDS):
         raise ValueError(f"unknown snapshot organizational role {role}")
     test_role = values.get("test_role", False)
@@ -1452,7 +1460,7 @@ def _herdr_codex_panes(machine: str, productions: Iterable[str] = (), *,
                        worker_threads: Iterable[str] = (), membership: staff.StaffSnapshot | None = None,
                        participants: AllRosterSessions | MessageParticipants = ALL_ROSTER_SESSIONS) -> Roster:
     """Use the proved foreground Codex process for pane roster entries."""
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader, herdr
 
     membership = staff.initial_snapshot() if membership is None else membership
     entries: list[RosterEntry] = []
@@ -1487,17 +1495,17 @@ def _herdr_codex_panes(machine: str, productions: Iterable[str] = (), *,
             attribution: AccountLabel | AccountUnread = AccountUnread("foreground Codex owner is unknown")
             status, cwd = "unknown", ""
             try:
-                info = herdr.json_object(client.result("pane", "process-info", "--pane", pane).get("process_info"),
+                info = pane_reader.json_object(client.result("pane", "process-info", "--pane", pane).get("process_info"),
                                          "roster pane process info")
-                owner = herdr.foreground_pane_owner(info)
-                if isinstance(owner, herdr.ProvedCodexForeground):
+                owner = pane_reader.foreground_pane_owner(info)
+                if isinstance(owner, pane_reader.ProvedCodexForeground):
                     status = str(agent["agent_status"])
                     cwd = owner.cwd if isinstance(owner.cwd, str) else ""
                     report = agent["agent_session"]
                     try:
                         row = ({"pane_id": pane, "session_id": report.session_id}
                                if isinstance(report, herdr.ReportedAgentSession) else client.pane_row(pane))
-                        native = herdr.read_foreground_pane_owner(owner, {} if isinstance(row, herdr.NoPane) else row)
+                        native = pane_reader.read_foreground_pane_owner(owner, {} if isinstance(row, pane_reader.NoPane) else row)
                     except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
                         attribution = _process_account(owner.pid, "codex")
                     else:
@@ -1534,9 +1542,9 @@ def machine_name() -> str:
 def _local_roster(environment: Mapping[str, str], *, membership: staff.StaffSnapshot,
                   registry: RegistryRead,
                   participants: AllRosterSessions | MessageParticipants = ALL_ROSTER_SESSIONS) -> Roster:
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader, herdr
 
-    with herdr.observation_snapshot(), herdr.pane_snapshot():
+    with herdr.observation_snapshot(), pane_reader.pane_snapshot():
         return _read_local_roster(environment, membership=membership, registry=registry, participants=participants)
 
 
@@ -1641,7 +1649,7 @@ def _current_owner_entries(entries: list[RosterEntry], membership: staff.StaffSn
         if row is None:
             current.append(entry)
             continue
-        if row.kind in TEST_KINDS:
+        if row.kind in TEST_KINDS or (entry.role == "freestanding" and row.kind in ("producer", "session")):
             entry = replace(entry, role=row.kind, name=row.name, showrunner=NoShowrunner(), director=NoDirector())
         match staff.resolve_owner(membership, row.id):
             case staff.LegacyOwner():
@@ -1820,7 +1828,7 @@ def _entry_line(entry: RosterEntry, *, you: bool, context: bool) -> str:
         name += " (context)"
     status = "background" if entry.kind == "claude" and entry.status == "shell" else entry.status
     details = [entry.kind, status]
-    if isinstance(shown.job, JobUnassigned) and entry.role not in TEST_KINDS:
+    if isinstance(shown.job, JobUnassigned) and entry.role not in (*TEST_KINDS, "producer", "session"):
         details.append(shown.job.reason)
     unit = _unit(entry)
     if unit:
@@ -1939,12 +1947,12 @@ def _print_text(
             for worker in sorted(workers, key=lambda entry: (_slot_role_for(entry), entry.name)):
                 emit(worker, 2)
         for entry in sorted(
-            (entry for entry in rows if entry.kind == "claude" and entry.role == "freestanding"),
+            (entry for entry in rows if entry.kind == "claude" and entry.role in ("producer", "session", "freestanding")),
             key=lambda entry: entry.name,
         ):
             emit(entry, 1)
         codex = sorted(
-            (entry for entry in rows if entry.kind == "codex" and entry.role == "freestanding"),
+            (entry for entry in rows if entry.kind == "codex" and entry.role in ("producer", "session", "freestanding")),
             key=lambda entry: entry.name,
         )
         if codex:

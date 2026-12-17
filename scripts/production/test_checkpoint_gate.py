@@ -270,7 +270,7 @@ class CheckpointGateTests(unittest.TestCase):
                 argv = cast(list[str], result.args)
                 self.assertEqual(argv[:3], ["gate-step", "--repo", str(folder)])
                 self.assertEqual(argv[argv.index("--") + 1:], list(GATE))
-                place.assert_called_once_with(list(GATE), folder, targets=targets)
+                place.assert_called_once_with(list(GATE), folder, targets=targets, run_kind=placement.STANDARD_RUN)
                 handoff.assert_called_once_with(folder)
 
             process = folder / "42"
@@ -1047,6 +1047,7 @@ class BatchProbeTests(GateSuitesFixture):
                             for request in requests:
                                 # The probe places like a checkpoint gate step: it asks for the caller's targets.
                                 self.assertEqual(request.route, target_config.ANY_ELIGIBLE_TARGET)
+                                self.assertEqual(request.identity.run_kind, placement.MERGE_TEST_RUN)
                                 gate_targets = request.identity.gate_targets
                                 assert gate_targets is not None
                                 self.assertEqual(gate_targets.names, ("natedev", "mac-linux"))

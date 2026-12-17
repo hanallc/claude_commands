@@ -221,7 +221,7 @@ def ask_work(keeper: staff.StaffId, identity: str, key: str, recipient: staff.St
                 saved = the_list.save_message(
                     keeper, identity, sender=list_exchange.Nate.USER, action=list_exchange.ConversationAction.ASK,
                     words=words, request=request, recipient=recipient,
-                    supersede=frozenset(q.question_id for q in questions if replace_wait and q.answer is None),
+                    supersedes=frozenset(q.question_id for q in questions if replace_wait and q.answer is None),
                     notify=True, reserved_questions=reserved_questions, locked_store=locked)
                 if saved is None:
                     raise question_record.AnswerRefused("The List cannot verify the earlier conversation.")
