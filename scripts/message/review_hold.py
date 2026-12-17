@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Callable, Collection, Generator
+from collections.abc import Callable, Collection, Generator, Iterator, MutableMapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from copy import deepcopy
@@ -208,16 +208,42 @@ def write_message_keys(directory: Path, keys: object) -> None:
     write_text_atomic(directory / "keys.json", json.dumps(keys, separators=(",", ":")) + "\n")
 
 
-@contextmanager
-def message_keys(directory: Path, lock: AbstractContextManager[None], *,
-                 require_readable: bool = False) -> Generator[object]:
-    """Save changes to the message keys under the message state lock."""
-    with lock:
-        keys = read_message_keys(directory, require_readable=require_readable)
-        before = deepcopy(keys)
-        yield keys
-        if keys != before:
-            write_message_keys(directory, keys)
+class KeyChanges[T](MutableMapping[str, T]):
+    """Copy each record on first access so nested edits also count as changes."""
+
+    def __init__(self, records: dict[str, T]) -> None:
+        self.records: dict[str, T] = records
+        self.before: dict[str, T | None] = {}
+
+    def remember(self, key: str) -> None:
+        if key not in self.before:
+            self.before[key] = deepcopy(self.records.get(key))
+
+    def changed(self) -> bool:
+        return any(self.records.get(key) != original for key, original in self.before.items())
+
+    @override
+    def __getitem__(self, key: str) -> T:
+        self.remember(key)
+        return self.records[key]
+
+    @override
+    def __setitem__(self, key: str, value: T) -> None:
+        self.remember(key)
+        self.records[key] = value
+
+    @override
+    def __delitem__(self, key: str) -> None:
+        self.remember(key)
+        del self.records[key]
+
+    @override
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.records)
+
+    @override
+    def __len__(self) -> int:
+        return len(self.records)
 
 
 class _ReleaseKeyState(TypedDict):
@@ -232,8 +258,9 @@ def record_released_acceptances(held: tuple[ReviewMessage, ...], fallback_recipi
     if not keyed:
         return
     accepted_at = datetime.fromtimestamp(at, timezone.utc)
-    with message_keys(directory, lock_message_state(directory), require_readable=require_readable) as records:
-        states = cast(dict[str, _ReleaseKeyState], records)
+    with lock_message_state(directory):
+        records = read_message_keys(directory, require_readable=require_readable)
+        states = KeyChanges(cast(dict[str, _ReleaseKeyState], records))
         for key, address in keyed:
             state = states.setdefault(key, {"last": {}})
             last = state["last"].get(address)
@@ -242,6 +269,8 @@ def record_released_acceptances(held: tuple[ReviewMessage, ...], fallback_recipi
         for item in held:
             if item.key and item.once_per_key:
                 states[item.key]["once_accepted"] = True
+        if states.changed():
+            write_message_keys(directory, records)
 
 
 class NoTypedPrompt(Enum):

@@ -35,6 +35,7 @@ import unittest
 from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, redirect_stderr, redirect_stdout
+from copy import deepcopy
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -3100,6 +3101,77 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                 if grouped:
                     self.assertIn("Saved report.", self.batch_text(delivered))
                 self.relayed.clear()
+
+    def test_key_states_copies_only_accessed_records_and_saves_only_changes(self) -> None:
+        untouched: send.KeyState = {"last": {"other": "unchanged"}, "once_accepted": True}
+        send.write_key_states({"old": untouched, "edit": {"last": {"recipient": "first"}}})
+        with (mock.patch.object(review_hold, "deepcopy", wraps=deepcopy) as copy_record,
+              mock.patch.object(send, "write_key_states", wraps=send.write_key_states) as save):
+            with send.key_states() as states:
+                states["edit"]["last"]["recipient"] = "first"
+            save.assert_not_called()
+            copy_record.assert_called_once_with({"last": {"recipient": "first"}})
+            with send.key_states() as states:
+                states["edit"]["last"]["recipient"] = "second"
+                states.setdefault("new", {"last": {}})["once_accepted"] = True
+            save.assert_called_once()
+        self.assertEqual(send.read_key_states(), {
+            "old": untouched, "edit": {"last": {"recipient": "second"}},
+            "new": {"last": {}, "once_accepted": True}})
+
+    def test_urgent_producer_keeps_a_new_group_when_queue_order_times_out(self) -> None:
+        at = self.producer_batch()
+        with file_lock.exclusive(send.STATE / ".lock"), self.expire_lock_waits():
+            result = self.send_producer("Urgent report.", "--urgent")
+            self.assertEqual(result.outcome, "kept", result.detail)
+            self.assertEqual(self.relayed, [])
+        self.release_producer_batch(at + timedelta(minutes=2))
+        delivered, = self.relayed
+        self.assertIn("Urgent report.", self.batch_text(delivered))
+
+    def test_urgent_producer_keeps_the_message_after_the_key_wait_expires(self) -> None:
+        at = self.producer_batch()
+        self.assertEqual(self.send_producer("Saved report.").outcome, "kept")
+        identity = self.staff_rows["recipient"].id
+        shared = send.STATE / ".lock"
+        acquire = file_lock.exclusive_within
+        expired = False
+
+        @contextmanager
+        def expire_key_wait(path: Path, seconds: float) -> Generator[file_lock.LockResult]:
+            nonlocal expired
+            if path == shared and not expired:
+                with review_hold.try_pause_lock(identity) as available:
+                    self.assertTrue(available)
+                expired = True
+                yield file_lock.LockResult.BUSY
+            else:
+                with acquire(path, seconds) as result:
+                    yield result
+
+        with mock.patch.object(file_lock, "exclusive_within", side_effect=expire_key_wait):
+            result = self.send_producer("URGENT: report.", "--key", "urgent-report", "--repeat-minutes", "30")
+        self.assertTrue(expired)
+        self.assertEqual(result.outcome, "kept", result.detail)
+        self.assertEqual(self.relayed, [])
+        self.release_producer_batch(at + timedelta(minutes=2))
+        delivered, = self.relayed
+        self.assertIn("Saved report.", self.batch_text(delivered))
+        self.assertIn("URGENT: report.", self.batch_text(delivered))
+
+    def test_urgent_producer_keeps_the_message_when_the_claim_wait_expires(self) -> None:
+        at = self.producer_batch()
+        busy = review_hold.DirectorReleaseLockBusy("the lock .lock is busy")
+        with (mock.patch.object(send, "reserve_postmaster_claim", side_effect=busy) as claim,
+              mock.patch.object(send, "new_queue_order", return_value=send.QueueOrder(1)),
+              file_lock.exclusive(send.STATE / ".lock"), self.expire_lock_waits()):
+            result = self.send_producer("Urgent report.", "--urgent")
+        claim.assert_called_once()
+        self.assertEqual(result.outcome, "kept", result.detail)
+        self.assertEqual(self.relayed, [])
+        self.release_producer_batch(at + timedelta(minutes=2))
+        delivered, = self.relayed
+        self.assertIn("Urgent report.", self.batch_text(delivered))
 
     def test_urgent_producer_keeps_the_group_when_the_shared_lock_wait_expires(self) -> None:
         at = self.producer_batch()
@@ -11328,7 +11400,7 @@ class SendTests(RecipientStaffFixture, ShutdownTestCase):
                                                 owner_start="fixture", transcript_receipt=receipt)
         started = start.replace(microsecond=0).isoformat()
         attempt = send.PendingDelivery(started=started, limit_seconds=send.delivery_timeout(), postmaster=claim)
-        with send.key_states(changed_keys=(key,)) as states:
+        with send.key_states() as states:
             states[key] = {"last": {address: started}, "pending": {address: attempt}}
         recover = partial(send.recover_relay_body, third, send.StableRecipient(address), (address,), send.delivery_timeout())
         with mock.patch.object(sessions, "transcript_locations", return_value=[transcript]):
@@ -11802,7 +11874,7 @@ with open(sys.argv[1], "a") as lock:
             self.assertIn(detail, first.detail)
             if worker_notice:
                 self.assertIsInstance(first, send.UncertainRelayDelivery)
-                with send.key_states(changed_keys=(notice_key,)) as states:
+                with send.key_states() as states:
                     marker, = send.pending_deliveries(states[notice_key]).values()
                     claim = marker.get("postmaster")
                     assert claim is not None and claim["stage"] == "relay-unconfirmed"

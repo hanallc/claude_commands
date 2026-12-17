@@ -129,7 +129,12 @@ The director release waits for the shared message lock before it takes the conve
 Director and producer releases try the shared lock without a wait while they hold a conversation lock.
 An urgent producer send checks the key and assigns the queue order without waiting under the conversation lock.
 If shared state is busy, Send releases the conversation lock before it waits.
-It uses the remaining delivery timeout and checks the group again before delivery.
+Send checks the group again if the shared lock becomes available within the remaining delivery timeout.
+If the wait expires before acceptance, Send checks the key again and saves the urgent message in the normal producer group.
+Send reports `KEPT` after the save. The group timer controls delivery.
+Send never repeats a relay that can already have accepted the message.
+Send copies each key record on first access to detect changes, including changes to nested fields.
+If a record changes, Send replaces the key file atomically and preserves all other records.
 After Send saves an urgent producer message, it releases the conversation lock.
 It waits up to `delivery_timeout` for the shared lock before it takes the conversation lock again.
 If the wait expires, the producer keeps the group for retry.
@@ -232,8 +237,9 @@ A failed read or a deadline during the read keeps the group pending for the next
 A complete read with no copy lets the release send the group again at once with the same ID.
 When no daemon listens on the saved socket, the release reads the thread transcript instead.
 A submission whose owner process is still alive stays pending.
-An urgent message joins a saved group only when the group can go at once.
-Otherwise the urgent message goes alone at once, and the group stays for its next release.
+For immediate delivery, an urgent message joins a saved group only when the group can go at once.
+Otherwise Send tries to deliver the urgent message alone.
+If the shared lock wait expires before acceptance, Send saves the message for the next group release.
 Send checks the key for earlier delivery before it waits for the conversation lock.
 If the relay reaches its attempt limit without a receipt, Send reports failure and blocks further sends for that key.
 Send matches the exact relay body inside the Claude peer notice in the recipient transcript.
@@ -311,7 +317,7 @@ That command prints the same two lines.
 A timer start failure reports an error and keeps the saved groups.
 A normal send checks for a due group before it saves the new message.
 
-An active producer receives a message marked `--urgent` or prefixed with `URGENT:` at once.
+Send tries immediate delivery to an active producer for messages with `--urgent` or the prefix `URGENT:`.
 The delivery includes any saved group that can go at once.
 A paused producer receives the messages with the pause continuation.
 The pause lock protects the transfer.
