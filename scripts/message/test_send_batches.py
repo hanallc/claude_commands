@@ -2915,12 +2915,10 @@ class SendTests(SendFixture):
               redirect_stderr(io.StringIO()) as errors):
             result = send.release_director_batch("recipient", force=True)
         scan.assert_not_called()
-        self.assertEqual(result.outcome, "failed", result.detail)
-        archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
-        self.assertTrue(send.read_director_group_archive(archive, batch.id).relay_limit_reached)
-        self.assertEqual(errors.getvalue().splitlines(), [result.detail])
-        notice, = self.relayed
-        self.assertEqual(notice.key, f"{batch.receipt}:undeliverable:staff:fixture")
+        self.assertEqual(result.outcome, "kept", result.detail)
+        self.assertEqual(review_hold.reserved_batch(key), batch)
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(self.relayed, [])
 
     def test_director_group_expires_when_only_the_younger_transcript_has_the_receipt(self) -> None:
         at = self.director_batch()
