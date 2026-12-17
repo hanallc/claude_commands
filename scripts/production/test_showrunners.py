@@ -726,6 +726,41 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
                     self.assertEqual((result.returncode, result.stdout), (1, ""))
                     self.assertIn(f"the showrunner of {production_name} is not running", result.stderr)
 
+    def running_test_showrunner(self) -> staff.StaffRow:
+        row = fixture_member("test_showrunner", name="i1716-pilot-showrunner")
+        self.instance(f"showrunner-{row.id}", target=f"session:{row.id}")
+        _ = self.record(row.name, row.current_session, pid=os.getpid())
+        return row
+
+    def test_address_finds_the_running_test_showrunner(self) -> None:
+        row = self.running_test_showrunner()
+        self.assertEqual(self.successful("address", row.name), f"uds:{self.root / (row.current_session + '.sock')}\n")
+
+    def test_name_finds_the_running_test_showrunner(self) -> None:
+        row = self.running_test_showrunner()
+        self.assertEqual(self.successful("name", row.name), row.name + "\n")
+
+    def assert_live_read_unchanged(self, *command: str) -> None:
+        self.showrunner("live")
+        before = self.successful(*command)
+        self.assertIn("live", before)
+        test = self.running_test_showrunner()
+        after = self.successful(*command)
+        self.assertEqual(after, before)
+        self.assertNotIn(test.name, after)
+
+    def test_address_keeps_the_live_result_with_a_test_showrunner(self) -> None:
+        self.assert_live_read_unchanged("address", "live")
+
+    def test_name_keeps_the_live_result_with_a_test_showrunner(self) -> None:
+        self.assert_live_read_unchanged("name", "live")
+
+    def test_list_shows_only_live_showrunners(self) -> None:
+        self.assert_live_read_unchanged("list")
+
+    def test_tree_shows_only_live_showrunners(self) -> None:
+        self.assert_live_read_unchanged("tree")
+
     def test_current_address_keeps_the_live_showrunner_when_a_test_name_matches(self) -> None:
         self.showrunner("live")
         before = self.staff_file.read_bytes()
