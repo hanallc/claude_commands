@@ -218,13 +218,14 @@ class AddUnitResumeTests(AddUnitTestCase):
         self.assertNotIn("STAFF_ID", self.pane_environment())
         arguments = self.agent_arguments()
         self.assertEqual(arguments[arguments.index("--resume") + 1], row.current_session)
+        # No remit and no unit record: the attached unit waits on standby (List 672).
         self.assertEqual(unit_config.read(self.unit_tree("alpha")),
-                         unit_config.UnitConfig(unit_config.PermanentPlan(), unit_config.NoAppPort(), ()))
+                         unit_config.UnitConfig(unit_config.StandbyPlan(), unit_config.NoAppPort(), ()))
 
     def test_attach_requires_cwd_supported_mode_and_exclusive_session_flag(self) -> None:
         document, head = self.doc.read_text(), self.git("rev-parse", "HEAD")
         cases = ((["--attach", "62ccbd64-f22e-5647-b20e-7899aa39d766"], "--attach and --cwd"),
-                 (["repair", "--attach", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(self.root)], "--attach requires"),
+                 (["repair", "--attach", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(self.root)], "--attach cannot take a brief"),
                  (["--attach", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--resume", "other", "--cwd", str(self.root)], "not allowed"))
         for arguments, message in cases:
             with self.subTest(arguments=arguments):

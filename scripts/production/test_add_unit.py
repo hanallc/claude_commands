@@ -595,13 +595,12 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertGreaterEqual(saved.port.number, settings.whole("unit_port_first"))
         self.assertLessEqual(saved.port.number, settings.whole("unit_port_last"))
 
-    def test_name_only_without_a_plan_reports_one_refusal_line(self) -> None:
+    def test_name_only_without_a_unit_record_launches_on_standby(self) -> None:
         result = self.cli("alpha")
-        self.assertEqual(result.returncode, 2)
-        self.assertEqual(len(result.stderr.splitlines()), 1)
-        self.assertIn("plan", result.stderr)
-        self.assertIn(str(self.unit_tree("alpha") / ".unit.toml"), result.stderr)
-        self.assertEqual(self.servers_started(), [])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        saved = unit_config.read(self.unit_tree("alpha"))
+        assert isinstance(saved, unit_config.UnitConfig)
+        self.assertEqual(saved.plan, unit_config.StandbyPlan())
 
     def test_adopting_an_existing_config_without_a_port_flag_keeps_its_recorded_port(self) -> None:
         worktree = self.unit_tree("alpha")
@@ -1452,8 +1451,6 @@ class AddUnitLaunchTests(AddUnitTestCase):
 
     def test_refusals_change_no_repository_or_registry_state(self) -> None:
         cases: tuple[tuple[str, tuple[str, ...]], ...] = (
-            ("no mode", ("alpha",)),
-            ("two modes", ("alpha", "docs/plans/given.md", "words")),
             ("missing plan", ("alpha", "docs/plans/missing.md")),
         )
         initial = self.doc.read_text()
