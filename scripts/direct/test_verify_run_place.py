@@ -221,7 +221,7 @@ fi
     def limit_runs_to_one(self, fixture: AdmissionFixture) -> None:
         """Write a run limit of one with the exempt unit the reader requires."""
         config = fixture.root / "build_targets.conf"
-        _ = config.write_text(config.read_text() + "\nlanes.natedev.fixture=1\nlanes.exempt_unit=natemerge\n")
+        _ = config.write_text(config.read_text() + "\nlanes.natedev.fixture=1\nlanes.exempt_unit=00000000-0000-4000-8000-0000000000e1\n")
 
     def finish_verify_step(self, fixture: AdmissionFixture, probe: RunProbe, run: wire.RunIdentity, *,
                            step: records.VerifyVerb = "check") -> wire.Owner:

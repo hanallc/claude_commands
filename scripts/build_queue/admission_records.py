@@ -2276,6 +2276,17 @@ class StepRequestWithoutLocalLanes(_FieldlessTag):
     """A step request uses estimate settings. The service applies local lane policy."""
 
 
+def _staff_name(staff_id: str) -> str:
+    """Give the current name of the staff row with this ID; give "" when no row has it."""
+    if not staff_id:
+        return ""
+    try:
+        row = staff.local_snapshot().by_id(StaffId(staff_id))
+    except staff.StaffUnreadable:
+        return ""
+    return row.name if row is not None else ""
+
+
 def read_memory_config(*, report: bool = True,
                        settings: conf.ConfigRead | None = None,
                        registry: conf.ConfigRead | StepRequestWithoutLocalLanes | None = None) -> MemoryConfig:
@@ -2338,7 +2349,7 @@ def read_memory_config(*, report: bool = True,
                 gpu_lanes = {name: target_config.lane_count(limit) for name, limit in
                              target_config.repository_lanes(registry, "natedev", gpu_tests=True).items()}
                 gpu_tests = GpuTestSlots(0, frozenset(gpu_lanes), by_repository=gpu_lanes)
-                exempt_unit = registry.value(target_config.LANE_EXEMPT_UNIT_KEY, str, default="")
+                exempt_unit = _staff_name(target_config.lane_exempt_staff(registry))
                 repository_runs = RepositoryRunLimits(run_limits, exempt_unit, configured=True,
                     enabled=target_config.target_enabled(registry, "natedev"))
             if "cargo" not in first_peaks:

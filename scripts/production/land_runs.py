@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
 from scripts.build_queue.scope_activity import environment_values
+from scripts.build_targets import target_config
 from scripts.lib import file_lock, process_lineage
 from scripts.lib.process_stat import PROC_ROOT
 from scripts.lib.atomic_file import write_text_atomic
@@ -26,7 +27,6 @@ from scripts.production import staff
 # The results file keeps only this many newest rows.
 KEPT_RESULTS = 300
 DEFAULT_STATE_DIR = "~/.local/state/gate"
-NATEMERGE_STAFF_ID = staff.StaffId("506b6872-03cb-4a1a-9465-fbd9cf88975e")
 
 
 class LandRecord(TypedDict):
@@ -110,6 +110,15 @@ def _read_land(path: Path) -> LandRecord | None:
     return None
 
 
+def merge_staff_id() -> staff.StaffId | None:
+    """Read the merge unit whose lands mark landing tests: the staff ID in lanes.exempt_unit."""
+    try:
+        value = target_config.lane_exempt_staff()
+    except target_config.ConfigError:
+        return None
+    return staff.StaffId(value) if value else None
+
+
 @dataclass(frozen=True)
 class NoNatemergeLand:
     """The lineage has no verified natemerge land."""
@@ -143,7 +152,8 @@ def natemerge_land(proc: Path, lineage: frozenset[process_lineage.ProcessIdentit
             members = staff.local_snapshot()
         except staff.StaffUnreadable:
             return NoNatemergeLand()
-        if any(member.id == NATEMERGE_STAFF_ID for member in session_staff_chain(members, session)):
+        merge = merge_staff_id()
+        if merge is not None and any(member.id == merge for member in session_staff_chain(members, session)):
             return ancestor
         return NoNatemergeLand()
     return NoNatemergeLand()

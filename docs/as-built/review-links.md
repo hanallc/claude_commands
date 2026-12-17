@@ -4119,7 +4119,7 @@ A reload restores the drafts, including drafts for removed pictures.
 A complete snapshot restores an editable draft for a removed picture.
 The signed card reference supplies the picture owner and List item when the picture record disappears.
 When the picture or List record is missing, feedback goes to the owner without a List write.
-Feedback goes to the admin-console unit if the card has no known owner.
+Feedback goes to the Mockups page owner (`page.images.owner` in `config/console.conf`) if the card has no known owner.
 The tab saves a failed draft's error with its words and shows both after a reload.
 If draft storage fails, the page keeps the drafts in memory and blocks automatic reloads.
 While one request is active for a picture, its submit buttons are disabled.

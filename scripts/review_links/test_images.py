@@ -36,6 +36,7 @@ from scripts.lib import atomic_file, conf, file_lock, process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import review_hold, roster, send_result
+from scripts.message.address import STAFF_PREFIX
 from scripts.notify import review
 from scripts.production import delivery_state, goal, staff, the_list, unrouted_alert
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
@@ -5359,12 +5360,12 @@ function refreshImages() {
 
         saved = image_store.read_answers(directory, identity)
         self.assertEqual(saved["registered_at"], record["registered_at"])
-        self.assertEqual(saved["attempts"][key]["confirmed"], [images.MOCKUPS_UNIT])
+        self.assertEqual(saved["attempts"][key]["confirmed"], [images.mockups_owner()])
         new_delivery, saved_delivery = self.sent
         assert self.owner is not None
         self.assertEqual(new_delivery[0], f"session:{self.owner.current_session}")
         self.assertIn("Use the short title.", new_delivery[2])
-        self.assertEqual(saved_delivery[0], images.MOCKUPS_UNIT)
+        self.assertEqual(saved_delivery[0], f"{STAFF_PREFIX}{images.mockups_owner()}")
         self.assertIn("Keep the border.", saved_delivery[2])
 
     def recover_mockups_feedback(self, *, due: bool = False) -> None:
@@ -5712,7 +5713,7 @@ function refreshImages() {
             status, _, payload = self.legacy_answer_post(self.feedback_body(record, words))
         self.assertEqual(status, 503, payload)
         (key, attempt), = image_store.read_answers(directory, identity)["attempts"].items()
-        self.assertEqual(attempt["recipients"], ["admin-console"])
+        self.assertEqual(attempt["recipients"], [images.mockups_owner()])
         self.assertIn(words, attempt.get("words", ""))
         view = self.http("GET", images.PAGE_PATH)[2]
         self.assertIn(b'data-image-answer-pending', view)
@@ -5722,7 +5723,7 @@ function refreshImages() {
             status, _, payload = self.legacy_answer_post(retry)
             self.assertEqual(status, 200, payload)
         (recipient, _, message), = self.sent
-        self.assertEqual(recipient, "admin-console")
+        self.assertEqual(recipient, f"{STAFF_PREFIX}{images.mockups_owner()}")
         self.assertIn(f"Feedback on picture {identity}.", message)
         self.assertIn(words, message)
 

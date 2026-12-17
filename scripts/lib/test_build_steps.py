@@ -7,8 +7,9 @@ import unittest
 from unittest.mock import patch
 
 from scripts.lib import build_steps
-from scripts.production.land_runs import NATEMERGE_STAFF_ID
-from scripts.production import staff
+from scripts.production import land_runs, staff
+
+MERGE_ID = staff.StaffId("00000000-0000-4000-8000-0000000000e1")
 
 
 class GateJobTests(unittest.TestCase):
@@ -17,7 +18,7 @@ class GateJobTests(unittest.TestCase):
         land_pid = 100
         landing = staff.StaffId("00000000-0000-4000-8000-000000000101")
         ordinary = staff.StaffId("00000000-0000-4000-8000-000000000102")
-        natemerge = staff.StaffRow(NATEMERGE_STAFF_ID, "producer", "natemerge", staff.StaffRoot(),
+        natemerge = staff.StaffRow(MERGE_ID, "producer", "natemerge", staff.StaffRoot(),
                                  current_session=landing)
         unit = staff.StaffRow(staff.StaffId("00000000-0000-4000-8000-000000000103"),
                               "producer", "ordinary", staff.StaffRoot(), current_session=ordinary)
@@ -43,6 +44,7 @@ class GateJobTests(unittest.TestCase):
                 _ = (process / "stat").write_text(f"{pid} (fixture) " + " ".join(fields))
             caller = proc / str(caller_pid)
             with (patch.dict(os.environ, {"GATE_STATE_DIR": str(state)}),
+                  patch.object(land_runs, "merge_staff_id", return_value=MERGE_ID),
                   patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((natemerge, unit)))):
                 for name, args, recorded_start, session, expected in cases:
                     with self.subTest(name=name):

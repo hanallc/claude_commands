@@ -3311,13 +3311,14 @@ class LandingTestTests(unittest.TestCase):
         return replace(request, identity=replace(request.identity, job=job), profile=replace(request.profile, repo=repository))
 
     def test_pre_merge_test_checks_the_land_session_and_the_socket_peer_owner(self) -> None:
-        merge_member = staff.StaffRow(land_runs.NATEMERGE_STAFF_ID, "producer", "natemerge", staff.StaffRoot(),
+        merge_member = staff.StaffRow(staff.StaffId("00000000-0000-4000-8000-0000000000e1"), "producer", "natemerge", staff.StaffRoot(),
                                       current_session=staff.StaffId("merge-session"))
         worker = staff.StaffRow(staff.StaffId("land-worker"), "worker", "land", staff.ReportsTo(merge_member.id),
                                 current_session=staff.StaffId("land-session"))
         with AdmissionFixture() as fixture, mock.patch.object(staff, "local_snapshot",
                 return_value=staff.StaffSnapshot((merge_member, worker))), mock.patch.dict(os.environ, {
-                "GATE_STATE_DIR": str(fixture.root / "merge-state")}):
+                "GATE_STATE_DIR": str(fixture.root / "merge-state")}), mock.patch.object(
+                land_runs, "merge_staff_id", return_value=merge_member.id):
             proc = fixture.proc.path
             land = wire.Owner(10, "10")
             owner = wire.Owner(101, "20")

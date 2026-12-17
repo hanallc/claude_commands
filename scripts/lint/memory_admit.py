@@ -3230,6 +3230,7 @@ def landing_wait_report(directory: Path, since: float) -> str:
         members = staff.local_snapshot()
     except staff.StaffUnreadable:
         members = staff.StaffSnapshot(())
+    merge = land_runs.merge_staff_id()
     landing: list[float] = []
     before: list[float] = []
     unit: list[float] = []
@@ -3242,7 +3243,7 @@ def landing_wait_report(directory: Path, since: float) -> str:
             continue
         staff_chain = tuple(land_runs.session_staff_chain(members, step.session_id))
         if (step.landing_merge == "unmarked" and step.step == "gate"
-                and any(member.id == land_runs.NATEMERGE_STAFF_ID for member in staff_chain)):
+                and merge is not None and any(member.id == merge for member in staff_chain)):
             before.append(wait)
         elif step.unit or any(member.kind == "unit" for member in staff_chain):
             unit.append(wait)

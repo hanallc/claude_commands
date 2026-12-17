@@ -192,6 +192,12 @@ LANE_EXEMPT_UNIT_KEY = "lanes.exempt_unit"
 CLOUD_GATE_OFF_REASON = "cloud gates are off (check the switch and lane in build_targets.conf)"
 
 
+def lane_exempt_staff(registry: conf.ConfigRead | None = None) -> str:
+    """Read the staff ID of the unit that can exceed a local run limit; give "" when none is set."""
+    registry = conf.read("build_targets") if registry is None else registry
+    return registry.value(LANE_EXEMPT_UNIT_KEY, str, default="")
+
+
 class MacSwitchCheck(Enum):
     """Select when to check the switch for new Mac work."""
 
