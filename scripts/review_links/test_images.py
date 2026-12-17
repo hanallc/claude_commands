@@ -2592,6 +2592,20 @@ class ImageQuestionTests(ImagesFixture):
         self.assertEqual(len(self.sent), 1)
         self.assertFalse(status.has_deferred_questions())
 
+    def test_startup_retries_a_temporary_image_source_error(self) -> None:
+        record = self.register()
+        delivery = images.ask_question(self.root, record["id"], "Which check passed?", self.status)
+        assert isinstance(delivery, change_page.PageQuestionSend)
+        assert isinstance(delivery.job, change_page.QuestionJob)
+        delivery.job.release()
+        status = change_page.DeliveryStatus(self.root)
+        with patch.object(image_store, "read_record", side_effect=OSError("Temporary read error")):
+            change_page.recover_review_messages(status)
+        self.assertTrue(status.has_deferred_questions())
+        change_page.recover_deferred_questions(status)
+        self.assertEqual(len(self.sent), 1)
+        self.assertFalse(status.has_deferred_questions())
+
     def test_ready_write_failure_keeps_the_saved_question_and_shows_a_notice(self) -> None:
         record = self.register()
         publish = change_page.publish_question_attempt

@@ -5357,6 +5357,95 @@ class ChangePageTests(unittest.TestCase):
         alert.assert_called_once()
         self.assertEqual(transport.call_count, 3 * count)
 
+    def test_sync_before_transport_cannot_create_a_pending_send(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.submit(self.page, urlencode(self.answer(outcome="question", feedback="Which groups?")), status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        write = status.write_closeout
+
+        def fail_sync(path: Path, fields: change_page.StoredDeliveryCloseout) -> None:
+            write(path, fields)
+            dispatch = fields.get("question_dispatch")
+            if dispatch and dispatch.get("pending"):
+                raise atomic_file.AtomicDurabilityUnconfirmed("Cannot sync pending.")
+
+        with (patch.object(status, "write_closeout", side_effect=fail_sync),
+              patch.object(change_page, "send_to_staff") as send):
+            change_page.deliver(delivery, status)
+        send.assert_not_called()
+        self.assertTrue(status.has_deferred_questions())
+        with (patch.object(change_page, "send_to_staff", side_effect=RuntimeError("No route.")),
+              patch.object(change_page, "alert_delivery_failures", return_value=True) as alert):
+            change_page.recover_deferred_questions(status)
+        self.assertFalse(status.has_deferred_questions())
+        alert.assert_called_once()
+
+    def test_deferred_question_read_stops_at_the_limit(self) -> None:
+        self.write_delivery_config(tries=2)
+        status = change_page.DeliveryStatus(self.root)
+        path = status.path(self.page, "C1")
+        status.defer_question(path)
+        with (patch.object(delivery_state, "read_fields", side_effect=PermissionError("Access denied.")) as read,
+              redirect_stderr(StringIO()) as errors):
+            for _ in range(4):
+                change_page.recover_deferred_questions(status)
+        self.assertEqual(read.call_count, 2)
+        self.assertFalse(status.has_deferred_questions())
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertIn("Access denied.", errors.getvalue())
+
+    def test_failed_cleanup_read_does_not_block_another_question(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        _ = status.ask(self.page, "C2", "Which groups?", recipients=(self.showrunner_id,))
+        cleanup = replace(change_review.PendingVerdictCleanup.for_row(self.root, self.review_list, "C1"),
+                          verdict="works", require_git_commit=False)
+        cleanup.save()
+        restarted = change_page.DeliveryStatus(self.root)
+        snapshot = change_review.review_snapshot
+        first = True
+
+        def read(path: Path) -> change_review.ReviewListSnapshot:
+            nonlocal first
+            if first:
+                first = False
+                raise PermissionError("Cannot read the cleanup.")
+            return snapshot(path)
+
+        with patch.object(change_review, "review_snapshot", side_effect=read):
+            change_page.recover_pending(restarted)
+        self.assertEqual(len(self.messages), 1)
+        self.assertTrue(restarted.has_deferred_questions())
+        change_page.recover_deferred_questions(restarted)
+        self.assertFalse(cleanup.intent.exists())
+        self.assertFalse(restarted.has_deferred_questions())
+        self.assertEqual(len(self.messages), 1)
+
+    def test_pending_write_stops_at_the_limit(self) -> None:
+        self.write_delivery_config(tries=2)
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.submit(self.page, urlencode(self.answer(outcome="question", feedback="Which groups?")), status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        write = status.write_closeout
+        failures: list[Path] = []
+
+        def fail_write(path: Path, fields: change_page.StoredDeliveryCloseout) -> None:
+            dispatch = fields.get("question_dispatch")
+            if dispatch and dispatch.get("pending"):
+                failures.append(path)
+                raise PermissionError("Cannot write pending.")
+            write(path, fields)
+
+        with (patch.object(status, "write_closeout", side_effect=fail_write),
+              patch.object(change_page, "send_to_staff") as send, redirect_stderr(StringIO()) as errors):
+            change_page.deliver(delivery, status)
+            for _ in range(3):
+                change_page.recover_deferred_questions(status)
+        send.assert_not_called()
+        self.assertEqual(len(failures), 2)
+        self.assertFalse(status.has_deferred_questions())
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertIn("Cannot write pending.", errors.getvalue())
+
     def test_pending_survives_an_unwritable_closeout(self) -> None:
         status = change_page.DeliveryStatus(self.root)
         delivery = change_page.submit(self.page, urlencode(self.answer(outcome="question", feedback="Which groups?")), status)
