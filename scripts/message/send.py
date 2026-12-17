@@ -10137,7 +10137,7 @@ def keep_after_busy_lock(message: Message, options: Options, director: staff.Sta
     enqueue(message, reason, started, recipient=StableRecipient(staff_queue_key(director.id)),
             order=new_queue_order() if options.to != USER else LEGACY_QUEUE_ORDER, membership=membership,
             kept_after_busy=True)
-    _save_transport_proof(message.acceptance, "accepted")
+    _save_transport_proof(message.acceptance, "rejected")
     review_hold.request_kept_delivery(director.id)
     return Result("queued", reason)
 
@@ -11116,12 +11116,12 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                 target = StaffClaudeRecipient(director.id, conversation_recipient(target))
         elif isinstance(director, staff.StaffRow) and key and key.startswith("worker-completion:"):
             saved = keep_failed_worker_notice(director.id, sender, text, message.stamp, key)
-            _save_transport_proof(message.acceptance, "accepted")
+            _save_transport_proof(message.acceptance, "rejected")
             return saved
         enqueue(replace(message, review_queue_recipient=stable.value), reason, started,
                 order=new_queue_order(), membership=membership, mailbox=target,
                 kept_after_busy=isinstance(target, StaffClaudeRecipient) and not message.once_per_key)
-        _save_transport_proof(message.acceptance, "accepted")
+        _save_transport_proof(message.acceptance, "rejected")
         if isinstance(target, StaffClaudeRecipient) and not message.once_per_key:
             review_hold.request_kept_delivery(target.staff_id)
         elif key is not None:
@@ -11445,11 +11445,13 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                                    delivery_id=options.delivery_id if isinstance(owner, staff.StaffOwner) else "")
             if (isinstance(result, (UncertainRelayDelivery, RelayTransportFailure))
                     and _can_keep_transport(options, message, pause_delivery)):
-                address = f"codex:{route.thread_id}"
+                address = (staff_queue_key(owner.staff_id) if isinstance(owner, staff.StaffOwner)
+                           else f"codex:{route.thread_id}")
                 message.acceptance.start()
                 enqueue(replace(message, to=address, review_queue_recipient=stable.value), result.detail, started,
                         recipient=StableRecipient(address), order=order, membership=membership)
-                _save_transport_proof(message.acceptance, "accepted")
+                # The local queue has the message. Release the delivery ID for a retry on the current owner.
+                _save_transport_proof(message.acceptance, "rejected")
                 result = QueuedHandoff("kept", result.detail)
             elif result.outcome == "failed" and not isinstance(result, UncertainRelayDelivery):
                 _save_transport_proof(message.acceptance, "rejected")
@@ -11466,7 +11468,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             enqueue(replace(message, key=None if message.review_batch and not message.once_per_key else message.key,
                             review_queue_recipient=stable.value), result.detail, started,
                     recipient=attempt_recipient, order=order, membership=membership, mailbox=plan.recipient)
-            _save_transport_proof(message.acceptance, "accepted")
+            _save_transport_proof(message.acceptance, "rejected")
         elif isinstance(route, PaneWorkerRecipient):
             batch_prompt = (LegacyWorkerBatchPrompt(key) if legacy_delivery and key is not None
                             else OrdinaryWorkerPrompt.SEND)
@@ -11516,7 +11518,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                     relay_message.acceptance.start()
                 enqueue(queued_message, relayed_result.detail, started, order=order,
                         membership=membership, mailbox=queue_recipient)
-                _save_transport_proof(relay_message.acceptance, "accepted")
+                _save_transport_proof(relay_message.acceptance, "rejected")
                 return delivery_message, relayed_result
 
             def relay_with_claim(attempt: Message, timeout: float, entry_id: str) -> Result:
@@ -11557,7 +11559,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                 enqueue(replace(message, review_queue_recipient=stable.value), result.detail, started,
                         recipient=attempt_recipient, order=order, membership=membership, mailbox=plan.recipient,
                         generation=plan.generation)
-                _save_transport_proof(message.acceptance, "accepted")
+                _save_transport_proof(message.acceptance, "rejected")
                 if isinstance(plan.generation, session_staff.ProvedProcessGeneration):
                     log_route = ClaudeRoute("queue", "unresolved", time.monotonic() - claude_started)
             else:
