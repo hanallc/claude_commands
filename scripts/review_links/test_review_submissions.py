@@ -1910,6 +1910,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertIn(sent.key, str(refused.exception))
         self.assertEqual(self.question_files(), before)
 
+    @legacy_question_store()
     def test_f021_title_search_includes_open_sent_questions_after_a_folder_change(self) -> None:
         title = 'Check the earlier folder'
         sent = submissions.submit(replace(request(submissions.SubmissionKind.QUESTION), words=title))
