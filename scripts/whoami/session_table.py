@@ -130,16 +130,19 @@ def live_sessions(environment: Mapping[str, str]) -> ReadSessions | SessionsUnre
             machines_read.add(roster.remote.other_machine())
         entries += peer.entries
     rows: dict[str, list[SessionRow]] = {}
+    roles: dict[str, SessionRole] = {"producer": "producer", "session": "session",
+                                    "showrunner": "showrunner", "unit director": "unit",
+                                    "worker": "worker", "freestanding": "freestanding"}
     unattributed = 0
     for entry in entries:
         if isinstance(entry.account, roster.AccountUnread):
             unattributed += 1
-        if not isinstance(entry.account, roster.AccountLabel) or entry.role not in ROLE_ORDER:
+        if not isinstance(entry.account, roster.AccountLabel) or entry.role not in roles:
             continue
         session_id = (entry.session.session_id if isinstance(entry.session, roster.ClaudeSession)
                       else entry.thread.thread_id if isinstance(entry.thread, roster.CodexThread) else "—")
         rows.setdefault(canonical_label(entry.account.label), []).append(
-            SessionRow(entry.name, entry.role, entry.machine, _short_folder(entry.cwd), session_id))
+            SessionRow(entry.name, roles[entry.role], entry.machine, _short_folder(entry.cwd), session_id))
     return ReadSessions({label: tuple(items) for label, items in rows.items()}, frozenset(),
                         unattributed, frozenset(machines_read))
 

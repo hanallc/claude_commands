@@ -57,7 +57,6 @@ from scripts.message.codex_test_support import FakeDaemon, receive_frame, reply,
 from scripts.message import process_table
 from scripts.message import roster
 from scripts.accounts import role_map
-from scripts.agents.staff_record import STAFF_KINDS
 from scripts.production.development_roles import TEST_KINDS
 from scripts.message import send
 from scripts.production import unit_lookup
@@ -669,7 +668,7 @@ class RosterTests(unittest.TestCase):
                 assert isinstance(addressed, send.RecipientMatches)
                 self.assertEqual(addressed.entries, [unnamed])
 
-    def test_codex_unit_without_a_parent_keeps_its_staff_kind(self) -> None:
+    def test_codex_unit_row_without_a_parent_claim_is_freestanding_and_lists_successfully(self) -> None:
         record = staff.snapshot()
         row = staff.StaffRow(
             staff.StaffId("eaa2b2bc-f66c-5ac8-98a1-ed9d5a1eb539"), "unit", "Staff owner", staff.StaffRoot(),
@@ -681,7 +680,7 @@ class RosterTests(unittest.TestCase):
         self.assertEqual((result, errors), (0, []))
         self.assertEqual(
             (entry.role, entry.assignment, entry.showrunner, entry.director),
-            ("unit", roster.NotAWorker(), roster.NoShowrunner(), roster.NoDirector()),
+            ("freestanding", roster.NotAWorker(), roster.NoShowrunner(), roster.NoDirector()),
         )
         self.assertEqual(entry.reach, roster.Messageable("codex:eaa2b2bc-f66c-5ac8-98a1-ed9d5a1eb539"))
         self.assertEqual(entry.name, "Staff owner")
@@ -766,7 +765,7 @@ class RosterTests(unittest.TestCase):
         self._write_session(str(os.getppid()), "receiving-runner", "522e6367-86e1-5829-ada8-2c71b5c28c97", self.home / "receiving",
                             pid=os.getppid())
         director = self._entries()["unit-one"]
-        self.assertEqual(director.role, "unit")
+        self.assertEqual(director.role, "unit director")
         self.assertEqual(director.director, roster.DirectsUnit("unit-one"))
         self.assertEqual(director.showrunner,
                          roster.UnderShowrunner("receiving", "receiving", "session:522e6367-86e1-5829-ada8-2c71b5c28c97"))
@@ -871,7 +870,7 @@ class RosterTests(unittest.TestCase):
             roster.UnderDirector(unit, director, director_address)
             if director else roster.NoDirector()
         )
-        if role == "unit" and unit:
+        if role == "unit director" and unit:
             director_link = roster.DirectsUnit(unit)
         assignment: roster.Assignment = (
             roster.WorkerAssignment("impl", session_dir)
@@ -987,7 +986,7 @@ class RosterTests(unittest.TestCase):
             account=roster.AccountUnread("process account could not be read"),
         ))
         self.assertEqual(entries["unit-one"], roster.RosterEntry(
-            machine=machine, kind="claude", role="unit", name="unit-one",
+            machine=machine, kind="claude", role="unit director", name="unit-one",
             status="working", reach=roster.Messageable("session:17e44ec4-3e24-5ae1-b10d-5cf30de9455b"),
             cwd=str(self.home / "projects" / "unit-one"),
             showrunner=roster.UnderShowrunner(
@@ -1006,7 +1005,7 @@ class RosterTests(unittest.TestCase):
         self.assertEqual(entries["alpha-test"].assignment, roster.WorkerAssignment(
             "test", str(self.director_run), roster.AssignmentUnrecorded(), "test",
         ))
-        self.assertEqual(entries["solo-director"].role, "unit")
+        self.assertEqual(entries["solo-director"].role, "unit director")
         self.assertEqual(entries["solo-director"].showrunner, roster.NoShowrunner())
         self.assertEqual(entries["session:abd1a227-f410-5c76-bc96-a0c77c0f3ef0"].role, "freestanding")
         self.assertNotIn("old-free-name", entries)
@@ -1492,7 +1491,7 @@ class RosterTests(unittest.TestCase):
                 self.assertNotIn("key", job)
 
     def test_invalid_name_configuration_renders_the_address_and_reports_once(self) -> None:
-        entry = replace(self._entry("identity", "unit", "session:identity"),
+        entry = replace(self._entry("identity", "unit director", "session:identity"),
                         showrunner=roster.ProductionWithoutRunningShowrunner("sdlc"),
                         director=roster.DirectsUnit("roles"))
         error = names.InvalidNames("/fixture/names.toml", "invalid fixture table")
@@ -1518,7 +1517,7 @@ class RosterTests(unittest.TestCase):
                 self.assertEqual(roster.shown_name(entry).render(), f"sdlc · roles · {expected}")
                 self.assertEqual(entry.role, "worker")
                 self.assertEqual(entry.reach, roster.Messageable("worker:run/arbitrary"))
-        director = replace(base, role="unit", director=roster.DirectsUnit("roles"),
+        director = replace(base, role="unit director", director=roster.DirectsUnit("roles"),
                            assignment=roster.NotAWorker())
         self.assertEqual(roster.shown_name(director).render(), "sdlc · roles · unit director")
         runner = replace(director, role="showrunner", showrunner=roster.RunsProduction("sdlc"))
@@ -1922,11 +1921,11 @@ class RosterTests(unittest.TestCase):
             "same-runner", "showrunner", "session:runner-b", cwd="/runner-b"
         )
         director_a = self._entry(
-            "same-director", "unit", "session:director-a",
+            "same-director", "unit director", "session:director-a",
             showrunner="same-runner", showrunner_address="session:runner-a", unit="unit-a",
         )
         director_b = self._entry(
-            "same-director", "unit", "session:director-b",
+            "same-director", "unit director", "session:director-b",
             showrunner="same-runner", showrunner_address="session:runner-b", unit="unit-b",
         )
         worker_a = self._entry(
@@ -2213,7 +2212,7 @@ class RosterTests(unittest.TestCase):
         entries = self._entries()
         director = entries["unit-one"]
         self.assertEqual(director.reach, roster.CannotReceiveMessages("no messaging socket"))
-        self.assertEqual(director.role, "unit")
+        self.assertEqual(director.role, "unit director")
         self.assertEqual(director.director, roster.DirectsUnit("unit-one"))
         self.assertEqual(director.showrunner, roster.UnderShowrunner(
             "alpha", "alpha", "session:acd50bad-5afa-5d3d-b155-3766b7d113e0",
@@ -2265,7 +2264,7 @@ class RosterTests(unittest.TestCase):
         with mock.patch.object(herdr, "herdr_binary", return_value=binary), \
                 mock.patch.object(session_records, "running_session", side_effect=running):
             director = self._entries()["unit-one"]
-        self.assertEqual(director.role, "unit")
+        self.assertEqual(director.role, "unit director")
         self.assertEqual(director.director, roster.DirectsUnit("unit-one"))
         self.assertEqual(director.showrunner, roster.UnderShowrunner("alpha", "alpha", "session:acd50bad-5afa-5d3d-b155-3766b7d113e0"))
         self.assertEqual(director.reach, roster.CannotReceiveMessages("no messaging socket"))
@@ -2474,7 +2473,7 @@ class RosterTests(unittest.TestCase):
         self.assertEqual(
             (director.role, director.showrunner),
             (
-                "unit",
+                "unit director",
                 roster.UnderShowrunner("alpha", "alpha", "session:acd50bad-5afa-5d3d-b155-3766b7d113e0"),
             ),
         )
@@ -2783,7 +2782,7 @@ class RosterTests(unittest.TestCase):
         self.assertIn("access denied", entries["review:adversary"].account.reason)
 
     def test_snapshot_without_account_decodes_as_peer_attribution_unavailable(self) -> None:
-        row = replace(self._entry("Mac director", "unit", "session:mac-id"),
+        row = replace(self._entry("Mac director", "unit director", "session:mac-id"),
                       machine="mac", account=roster.AccountLabel("claude3"), registry_name=roster.RegistryName("mac"))
         encoded = roster.RosterSnapshot(roster.Roster([row], [])).encode()
         self.assertEqual(roster.RosterSnapshot.decode(encoded).result.entries[0].account,
@@ -2799,15 +2798,23 @@ class RosterTests(unittest.TestCase):
         self.assertIsInstance(decoded.account, roster.AccountAttributionUnavailable)
         self.assertEqual(decoded.registry_name, roster.NoRegistryName())
 
-    def test_roster_roles_match_all_staff_kinds_after_snapshot_exchange(self) -> None:
+    def test_roster_roles_match_staff_kinds_after_snapshot_exchange(self) -> None:
         members: list[staff.StaffRow] = []
-        for kind in STAFF_KINDS:
+        for kind in ("producer", "session", *TEST_KINDS):
             identity = staff.StaffId(fixture_runtime_id(kind))
             members.append(staff.StaffRow(identity, kind, kind, staff.STAFF_ROOT, current_session=identity))
         entries = [self._entry(row.name, "freestanding", f"session:{row.current_session}") for row in members]
         rows = roster._current_owner_entries(entries, staff.StaffSnapshot(tuple(members)))  # pyright: ignore[reportPrivateUsage]
+        expected = {row.name: row.kind for row in members}
+        live = self._entries()
+        for name in ("alpha", "unit-one", "alpha-test"):
+            member = staff.snapshot().by_current_session(roster.native_session_address(live[name]).partition(":")[2])
+            assert member is not None
+            rows.append(live[name])
+            expected[name] = member.kind
         restored = roster.RosterSnapshot.decode(roster.RosterSnapshot(roster.Roster(rows, [])).encode()).result
-        self.assertEqual({row.name: row.role for row in restored.entries}, {row.name: row.kind for row in members})
+        self.assertEqual({row.name: "unit" if row.role == "unit director" else row.role for row in restored.entries},
+                         expected)
 
     def test_roster_prints_test_members_under_their_recorded_kinds(self) -> None:
         members: list[staff.StaffRow] = []
@@ -3041,7 +3048,7 @@ class RosterTests(unittest.TestCase):
         self.assertEqual(len(self.ssh_calls()), 1)
 
     def test_peer_legacy_label_decodes_to_the_numbered_account_note(self) -> None:
-        row = replace(self._entry("Mac director", "unit", "session:mac-id"),
+        row = replace(self._entry("Mac director", "unit director", "session:mac-id"),
                       machine="mac", account=roster.AccountLabel("claude 1"))
         decoded = roster.RosterSnapshot.decode(roster.RosterSnapshot(roster.Roster([row], [])).encode())
         self.assertEqual(decoded.result.entries[0].account, roster.AccountLabel("claude1"))
@@ -3073,7 +3080,7 @@ class RosterTests(unittest.TestCase):
               mock.patch.object(codex_daemon, "loaded_sessions", return_value=[])):
             result = roster.roster(os.environ, roster.ThisMachine())
         director = next(row for row in result.entries if row.name == "unit-one")
-        self.assertEqual(director.role, "unit")
+        self.assertEqual(director.role, "unit director")
         self.assertTrue(any("unit hosts for alpha were not read" in problem for problem in result.problems))
         self.assertEqual(self.ssh_calls(), [])
 

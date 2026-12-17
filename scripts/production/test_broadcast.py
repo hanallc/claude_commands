@@ -197,7 +197,7 @@ class BroadcastTests(unittest.TestCase):
                   showrunner=roster.RunsProduction("show")),
             entry("natedev", "session:id-natedev", role="showrunner",
                   showrunner=roster.RunsProduction("other")),
-            entry("trunk", "session:id-trunk", role="unit",
+            entry("trunk", "session:id-trunk", role="unit director",
                   showrunner=roster.UnderShowrunner("show", "hana", "session:id-hana"),
                   director=roster.DirectsUnit("trunk")),
             entry("ups", "session:id-ups"),
@@ -417,7 +417,7 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual((result, errors), (0, ""), output)
         self.assertIn("show · trunk · coordinator [session:id-trunk] - sent", output)
         self.assertEqual(set(self.sent_texts()), {"session:id-trunk"})
-        self.assertEqual(self.rows[2].role, "unit")
+        self.assertEqual(self.rows[2].role, "unit director")
 
     def test_audience_display_rename_changes_empty_report_without_changing_selection(self) -> None:
         self.rows = []
@@ -447,7 +447,7 @@ class BroadcastTests(unittest.TestCase):
         base = self.rows[0]
         rows = [
             replace(base, name="misleading-impl", role="showrunner"),
-            replace(base, name="code6", role="unit",
+            replace(base, name="code6", role="unit director",
                     showrunner=roster.UnderShowrunner("show", "runner", "session:runner")),
             replace(base, name="showrunner", role="worker", assignment=roster.WorkerAssignment(
                 "review", "/run", "review", "code6"),
@@ -469,7 +469,7 @@ class BroadcastTests(unittest.TestCase):
                 self.assertEqual({row.name for row in rows if broadcast.selects(group, row)}, expected)
 
     def test_staff_test_kind_excludes_a_stale_roster_role_from_broadcast(self) -> None:
-        stale_roles: tuple[roster.Role, ...] = ("freestanding", "showrunner", "unit", "worker")
+        stale_roles: tuple[roster.Role, ...] = ("freestanding", "showrunner", "unit director", "worker")
         for kind, stale in zip(TEST_KINDS, stale_roles, strict=True):
             with self.subTest(kind=kind):
                 identity = staff.StaffId(str(uuid4()))
@@ -769,15 +769,15 @@ class BroadcastTests(unittest.TestCase):
 
     def test_same_named_workers_are_selected_by_their_director_address(self) -> None:
         self.rows = [
-            entry("director", "session:director-a", role="unit", director=roster.DirectsUnit("unit-a")),
-            entry("director", "session:director-b", role="unit", director=roster.DirectsUnit("unit-b")),
+            entry("director", "session:director-a", role="unit director", director=roster.DirectsUnit("unit-a")),
+            entry("director", "session:director-b", role="unit director", director=roster.DirectsUnit("unit-b")),
             entry("impl", "worker:run-a/impl", role="worker", kind="codex",
                   director=roster.UnderDirector("unit-a", "director", "session:director-a")),
             entry("impl", "worker:run-b/impl", role="worker", kind="codex",
                   director=roster.UnderDirector("unit-b", "director", "session:director-b")),
             entry("orphan", "worker:orphan/impl", role="worker", kind="codex"),
             entry("runner", "session:runner", role="showrunner", showrunner=roster.RunsProduction("production")),
-            entry("unhosted director", "session:unhosted", role="unit",
+            entry("unhosted director", "session:unhosted", role="unit director",
                   showrunner=roster.ProductionWithoutRunningShowrunner("gone"),
                   director=roster.DirectsUnit("unhosted")),
         ]
@@ -1085,7 +1085,7 @@ class BroadcastTests(unittest.TestCase):
 
     def test_socketless_directors_workers_are_selected_by_session_identity(self) -> None:
         self.rows = [replace(row, reach=roster.CannotReceiveMessages("no messaging socket"))
-                     if row.role == "unit" else row for row in self.rows]
+                     if row.role == "unit director" else row for row in self.rows]
         result, output, errors = self.run_main("--of", "session:id-trunk", "--workers", "finish")
         self.assertEqual((result, errors), (0, ""), output)
         self.assertEqual(set(self.sent_texts()), {"worker:run-a/fps-impl"})
@@ -1094,7 +1094,7 @@ class BroadcastTests(unittest.TestCase):
 
     def test_socketless_directors_workers_are_selected_by_name_and_unit(self) -> None:
         self.rows = [replace(row, reach=roster.CannotReceiveMessages("no messaging socket"))
-                     if row.role == "unit" else row for row in self.rows]
+                     if row.role == "unit director" else row for row in self.rows]
         for target in ("trunk", "session:id-trunk"):
             with self.subTest(target=target):
                 result, output, errors = self.run_main("--of", target, "--workers", target)
@@ -1107,8 +1107,8 @@ class BroadcastTests(unittest.TestCase):
 
     def test_socketless_directors_keep_their_session_addresses_in_usage_errors(self) -> None:
         self.rows = [replace(row, reach=roster.CannotReceiveMessages("no messaging socket")) for row in (
-            entry("director", "session:director-a", role="unit", director=roster.DirectsUnit("unit")),
-            entry("director", "session:director-b", role="unit", director=roster.DirectsUnit("unit")),
+            entry("director", "session:director-a", role="unit director", director=roster.DirectsUnit("unit")),
+            entry("director", "session:director-b", role="unit director", director=roster.DirectsUnit("unit")),
         )]
         for target in ("director", "unit", "missing"):
             with self.subTest(target=target):
@@ -1121,7 +1121,7 @@ class BroadcastTests(unittest.TestCase):
 
     def test_of_matching_two_directors_is_a_usage_error_with_both_addresses(self) -> None:
         self.rows.extend([
-            entry("trunk", "session:second-trunk", role="unit",
+            entry("trunk", "session:second-trunk", role="unit director",
                   director=roster.DirectsUnit("trunk"),
                   showrunner=roster.UnderShowrunner("other", "natedev", "session:id-natedev")),
         ])
@@ -1178,8 +1178,8 @@ class BroadcastTests(unittest.TestCase):
 
     def test_top_level_includes_independent_directors_but_excludes_workers_and_codex(self) -> None:
         self.rows.extend([
-            entry("solo", "session:solo", role="unit", director=roster.DirectsUnit("solo")),
-            entry("unhosted", "session:unhosted", role="unit", director=roster.DirectsUnit("unhosted"),
+            entry("solo", "session:solo", role="unit director", director=roster.DirectsUnit("solo")),
+            entry("unhosted", "session:unhosted", role="unit director", director=roster.DirectsUnit("unhosted"),
                   showrunner=roster.ProductionWithoutRunningShowrunner("gone")),
             entry("claude worker", "session:worker", role="worker"),
         ])
@@ -1210,9 +1210,9 @@ class BroadcastTests(unittest.TestCase):
 
     def peer_worker_groups(self) -> tuple[broadcast.WorkersOfUnit, broadcast.WorkersOfUnit]:
         self.peer_rows = [
-            replace(entry("director A", "session:director-a", role="unit",
+            replace(entry("director A", "session:director-a", role="unit director",
                           director=roster.DirectsUnit("unit-a")), machine="mac"),
-            replace(entry("director B", "session:director-b", role="unit",
+            replace(entry("director B", "session:director-b", role="unit director",
                           director=roster.DirectsUnit("unit-b")), machine="mac"),
             replace(entry("impl", "worker:run-a/impl", role="worker", kind="codex",
                           director=roster.UnderDirector("unit-a", "director A", "session:director-a")), machine="mac"),
@@ -1271,7 +1271,7 @@ class BroadcastTests(unittest.TestCase):
     def test_broadcast_replays_showrunner_and_director_texts_in_one_ssh_call(self) -> None:
         self.peer_rows = [
             replace(entry("peer runner", "session:peer-runner", role="showrunner"), machine="mac"),
-            replace(entry("peer director", "session:peer-director", role="unit"), machine="mac"),
+            replace(entry("peer director", "session:peer-director", role="unit director"), machine="mac"),
         ]
         os.environ["SSH_SNAPSHOT"] = roster.RosterSnapshot(roster.Roster(self.peer_rows, [])).encode()
         with (patch.object(staff, "runtime_id", return_value="id-natedev"),
@@ -1330,14 +1330,14 @@ class BroadcastTests(unittest.TestCase):
                 case.setUp()
                 try:
                     runner = case.rows[0]
-                    case.rows.append(entry("foreign unit", "session:foreign-unit", role="unit",
+                    case.rows.append(entry("foreign unit", "session:foreign-unit", role="unit director",
                         showrunner=roster.UnderShowrunner("show", "other", "session:id-natedev"),
                         director=roster.DirectsUnit("foreign")))
                     case.peer_rows = [
-                        replace(entry("fps", "session:peer-fps", role="unit",
+                        replace(entry("fps", "session:peer-fps", role="unit director",
                             showrunner=roster.UnderShowrunner("show", "hana", "session:id-hana"),
                             director=roster.DirectsUnit("fps")), machine="mac"),
-                        replace(entry("foreign unit", "session:peer-foreign", role="unit",
+                        replace(entry("foreign unit", "session:peer-foreign", role="unit director",
                             showrunner=roster.UnderShowrunner("show", "other", "session:id-natedev"),
                             director=roster.DirectsUnit("foreign")), machine="mac"),
                         replace(case.rows[4], machine="mac"),
@@ -1454,7 +1454,7 @@ class BroadcastTests(unittest.TestCase):
         self.assertTrue(all("roster.py" in call[-1] for call in self.ssh_calls()))
 
     def test_of_a_peer_director_uses_its_resolved_identity_and_only_its_machine(self) -> None:
-        director = replace(entry("peer director", "session:peer-director", role="unit",
+        director = replace(entry("peer director", "session:peer-director", role="unit director",
                                  director=roster.DirectsUnit("peer")), machine="mac",
                            reach=roster.CannotReceiveMessages("no messaging socket"))
         worker = replace(entry("impl", "worker:peer/impl", kind="codex", role="worker",
@@ -1469,7 +1469,7 @@ class BroadcastTests(unittest.TestCase):
         self.assertIn("--here", forwarded)
 
     def test_of_a_name_shared_across_machines_refuses_before_any_delivery(self) -> None:
-        self.peer_rows = [replace(entry("trunk", "session:peer-trunk", role="unit",
+        self.peer_rows = [replace(entry("trunk", "session:peer-trunk", role="unit director",
                                        director=roster.DirectsUnit("peer")), machine="mac")]
         result, output, errors = self.run_main("--all", "all", "--of", "trunk", "--workers", "finish", here=False)
         self.assertEqual(result, 2, output + errors)
@@ -1517,7 +1517,7 @@ class BroadcastTests(unittest.TestCase):
         self.peer_rows = [replace(self.rows[2], machine="mac", name="fps",
                                   session=roster.ClaudeSession("peer-fps"),
                                   reach=roster.Messageable("session:peer-fps"))]
-        recovered = entry("recovered", "session:recovered", role="unit",
+        recovered = entry("recovered", "session:recovered", role="unit director",
                           showrunner=self.rows[2].showrunner, director=roster.DirectsUnit("recovered"))
         retry_policy = replace(sessions.retry_policy(), registry_delay_seconds=0.37)
 
@@ -1890,7 +1890,7 @@ class BroadcastTests(unittest.TestCase):
         producer_session = str(uuid4())
         named_roles = [replace(row, reach=roster.CannotReceiveMessages("no messaging socket")) for row in (
             entry("runner", "session:runner", role="showrunner"),
-            entry("director", "session:director", role="unit"),
+            entry("director", "session:director", role="unit director"),
             entry("producer", f"session:{producer_session}"),
         )]
         self.rows = [*panes, entry("", "codex:unnamed", kind="codex"), *owners, *named_roles,
@@ -1931,7 +1931,7 @@ class BroadcastTests(unittest.TestCase):
 
     def test_announcement_showrunners_and_units_keep_delivery_when_staff_cannot_be_read(self) -> None:
         self.peer_rows = [replace(entry("peer-runner", "session:peer-runner", role="showrunner"), machine="mac"),
-                          replace(entry("peer-director", "session:peer-director", role="unit"), machine="mac")]
+                          replace(entry("peer-director", "session:peer-director", role="unit director"), machine="mac")]
         retained = staff.StaffSnapshot(())
         for flag in ("--showrunners", "--units"):
             with (self.subTest(flag=flag),
@@ -1982,7 +1982,7 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual([command[1] for command in self.sends()], ["session:local"])
 
     def test_announcement_reports_staff_failure_during_a_successful_send(self) -> None:
-        self.rows = [entry("director", "session:director", role="unit")]
+        self.rows = [entry("director", "session:director", role="unit director")]
         reason = "cannot read staff record: file missing during send"
         code, output, errors = self.run_main("--announcement", "--units", "Update", SEND_STAFF_ERROR=reason)
         self.assertEqual(code, 1, output + errors)

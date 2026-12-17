@@ -124,7 +124,7 @@ class SessionTableTests(unittest.TestCase):
         return note
 
     def entry(self, *, machine: str = "mac", label: roster.AccountAttribution = LEGACY_ACCOUNT) -> roster.RosterEntry:
-        return roster.RosterEntry(machine, "claude", "unit", "director", "working",
+        return roster.RosterEntry(machine, "claude", "unit director", "director", "working",
             roster.Messageable("session:peer-id"), "/home/nate/project", roster.NoShowrunner(),
             roster.NoDirector(), roster.NotAWorker(), session=roster.ClaudeSession("peer-id"), account=label)
 
@@ -239,7 +239,7 @@ class SessionTableTests(unittest.TestCase):
                 self.assertEqual(again.text[again.end:], stale.text[stale.end:])
 
     def test_collection_ignores_activity_status_and_preserves_unattributable_peer_machines(self) -> None:
-        local = roster.RosterEntry("natedev", "claude", "unit", "director", "working",
+        local = roster.RosterEntry("natedev", "claude", "unit director", "director", "working",
             roster.Messageable("session:sid"), "/home/nate/project", roster.NoShowrunner(),
             roster.NoDirector(), roster.NotAWorker(), session=roster.ClaudeSession("sid"),
             account=roster.AccountLabel("claude1"))
@@ -277,7 +277,7 @@ class SessionTableTests(unittest.TestCase):
 
     def test_unreached_ssh_alias_keeps_the_hostname_in_saved_peer_rows(self) -> None:
         remote = session_table.SessionRow("remote", "unit", "nates-macbook", "~/remote", "mac-id")
-        local = roster.RosterEntry("natedev", "claude", "unit", "local", "working",
+        local = roster.RosterEntry("natedev", "claude", "unit director", "local", "working",
             roster.Messageable("session:local-id"), "/home/nate/project", roster.NoShowrunner(),
             roster.NoDirector(), roster.NotAWorker(), session=roster.ClaudeSession("local-id"),
             account=roster.AccountLabel("claude1"))

@@ -205,10 +205,10 @@ class TopLevelTests(unittest.TestCase):
     def test_unit_directors_under_showrunners_and_all_workers_are_left_out(self) -> None:
         address = self.add("showrunner", role="showrunner", showrunner=roster.RunsProduction("production"))
         other = self.add("ordinary")
-        solo = self.add("solo", role="unit", director=roster.DirectsUnit("solo"))
-        orphaned = self.add("orphaned unit", role="unit", director=roster.DirectsUnit("orphan"),
+        solo = self.add("solo", role="unit director", director=roster.DirectsUnit("solo"))
+        orphaned = self.add("orphaned unit", role="unit director", director=roster.DirectsUnit("orphan"),
                             showrunner=roster.ProductionWithoutRunningShowrunner("gone"))
-        _ = self.add("trunk", role="unit", director=roster.DirectsUnit("trunk"),
+        _ = self.add("trunk", role="unit director", director=roster.DirectsUnit("trunk"),
                      showrunner=roster.UnderShowrunner("production", "showrunner", "session:showrunner"))
         _ = self.add("worker", role="worker", director=roster.UnderDirector("trunk", "trunk", "session:trunk"))
         _ = self.add("orphan worker", role="worker")
@@ -219,7 +219,7 @@ class TopLevelTests(unittest.TestCase):
         self.assertEqual({session_id for _, session_id in recorded}, {"showrunner", "ordinary", "solo", "orphaned unit"})
 
     def test_roster_unit_identity_overrides_tmux_labels(self) -> None:
-        _ = self.add("renamed unit", tmux="old-name:@3.%7", role="unit",
+        _ = self.add("renamed unit", tmux="old-name:@3.%7", role="unit director",
                      showrunner=roster.UnderShowrunner("production", "runner", "session:runner"))
         ordinary = self.add("ordinary", tmux="unit-looking-name:@1.%1")
         result, lines, errors, recorded = self.run_main()
@@ -248,7 +248,7 @@ class TopLevelTests(unittest.TestCase):
 
     def test_a_name_prefix_cannot_make_a_freestanding_session_a_unit(self) -> None:
         address = self.add("unit")
-        _ = self.add("unit-trunk", role="unit",
+        _ = self.add("unit-trunk", role="unit director",
                      showrunner=roster.UnderShowrunner("production", "runner", "session:runner"))
         result, lines, errors, recorded = self.run_main()
         self.assertEqual((result, errors), (0, []))
