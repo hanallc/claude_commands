@@ -40,7 +40,7 @@ from zoneinfo import ZoneInfo
 from scripts.notify import pushover
 from scripts.notify import review
 from scripts.notify import reply_asks
-from scripts.notify import push_texts
+from scripts.notify import push_samples, push_texts
 from scripts.notify import push_reference, text_asks
 from scripts.notify.push_test_support import registered_send
 from scripts.notify.user_action import ActionRequired, NoActionRequired, NO_SESSION_LINE, SessionLine, notification_header
@@ -2660,6 +2660,7 @@ class LocalReviewTests(unittest.TestCase):
         texts.assert_called_once_with(["shutdown.restart_failed"], True, authority=review.UserSpecifiedText("User words"))
 
     def test_list_and_show_cli_print_the_catalog(self) -> None:
+        _ = cast(object, self.enterContext(mock.patch.object(push_samples, "sample_name", return_value="trunk")))
         listing = push_texts.listing(push_texts.catalog())
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(review.main(["list"]), 0)
