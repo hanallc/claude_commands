@@ -445,11 +445,12 @@ def current_rename(row: staff.StaffRow, pending: PendingRename) -> PendingRename
     return pending._replace(source=folder, destination=folder)
 
 
-def rename_unstarted(record: staff.StaffSnapshot, row: staff.StaffRow, pending: PendingRename) -> bool:
-    """Confirm that the recorded folder and branch move has not started."""
+def rename_unstarted(record: staff.StaffSnapshot, row: staff.StaffRow, pending: PendingRename,
+                     *, relocated: bool = False) -> bool:
+    """Check the original request or its remaining branch change after a folder move."""
     if (isinstance(row.worktree, staff.WorktreeUnfilled)
             or row.worktree.path.expanduser().resolve() != pending.source
-            or pending.source != pending.destination and exists(pending.destination)):
+            or not relocated and exists(pending.destination)):
         return False
     checkout = move_checkout(record, row)
     return (checkout == pending.source and checkout.exists()
@@ -1471,6 +1472,8 @@ def _move_folder(unit: staff.StaffId, destination: Path, *, branch: str | KeepBr
         if pending is not None:
             pending = current_rename(row, pending)
             if isinstance(branch, str) and branch not in (pending.source_branch, pending.branch):
+                raise RenameRefused(f"{row.name}: finish the pending rename to {pending.name}")
+            if pending.source != pending.destination and not rename_unstarted(record, row, pending):
                 raise RenameRefused(f"{row.name}: finish the pending rename to {pending.name}")
             if not source.exists() and destination.exists():
                 # require_move_destination verified the staff lock at the new path.

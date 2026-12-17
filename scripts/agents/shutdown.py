@@ -4732,12 +4732,12 @@ def rename_plan(old: str, new: str, *, to_doc: str = "", to_branch: str = "") ->
                 and row.worktree.machine != remote.local_machine()):
             raise ValueError(f"{old}: run rename on {row.worktree.machine}")
         pending = unit_move.pending_rename(row.id)
-        if pending is not None:
-            pending = unit_move.current_rename(row, pending)
-        if (pending is not None and (pending.name != name or to_branch and pending.branch != to_branch)
-                and not unit_move.rename_unstarted(record, row, pending)
-                and not (pending.source == pending.destination and unit_move.rename_complete(record, row, pending))):
-            raise RenameRefused(f"{row.name}: finish the pending rename to {pending.name}")
+        if pending is not None and (pending.name != name or to_branch and pending.branch != to_branch):
+            current = unit_move.current_rename(row, pending)
+            relocated = current != pending
+            if not unit_move.rename_unstarted(record, row, current, relocated=relocated) and (
+                    not relocated or not unit_move.rename_complete(record, row, current)):
+                raise RenameRefused(f"{row.name}: finish the pending rename to {pending.name}")
         if to_branch:
             if isinstance(row.worktree, staff.WorktreeUnfilled):
                 raise RenameRefused(f"{old}: no unit worktree")
@@ -5301,9 +5301,9 @@ def rename_apply_unit(request: RenamePlan) -> RenamePlan:
             pending = unit_move.current_rename(row, pending)
         if pending is not None and (pending.name != request.name or isinstance(request.move, UnitBranchMove)
                                     and request.move.branch != pending.branch):
-            if unit_move.rename_unstarted(record, row, pending):
+            if unit_move.rename_unstarted(record, row, pending, relocated=pending != saved):
                 unit_move.rename_move_path(row.id).unlink()
-            elif pending.source != pending.destination or not unit_move.finish_rename(row, pending):
+            elif pending == saved or not unit_move.finish_rename(row, pending):
                 raise RenameRefused(f"{row.name}: finish the pending rename to {pending.name}")
             pending = None
             replaced_pending = True
