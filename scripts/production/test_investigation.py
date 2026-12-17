@@ -91,7 +91,7 @@ class InvestigationTests(unittest.TestCase):
 
     def test_requester_repair_removes_the_false_mockup_from_both_records(self) -> None:
         bob = replace(LIST_KEEPER, name="fixture-producer")
-        builds = replace(RUNNER, name="builds")
+        builds = replace(RUNNER, name="fixture-showrunner")
         members = staff.StaffSnapshot((bob, builds, OWNER))
         words = "Check the build result."
         wrong_words = f"{words}\n\n{new_item_dialog.MOCKUP_FIRST}"
@@ -103,8 +103,9 @@ class InvestigationTests(unittest.TestCase):
             bob.id, report, native.title, owner=OWNER.id, producer=bob.id, unit=OWNER.name, source="nate via /new_item"))
         assert isinstance(saved.list_destination, list_destination.ListDestination)
         identity = f"L{saved.list_destination.number}"
-        with (patch.object(repair_l2633_requesters, "RECORDS", {identity: ("builds", native.id)}),
+        with (patch.object(repair_l2633_requesters, "RECORDS", {identity: (builds.id, native.id)}),
               patch.object(repair_l2633_requesters, "PRODUCER", bob.id),
+              patch.object(repair_l2633_requesters, "SHOWRUNNER", builds.id),
               patch.object(staff, "snapshot", return_value=members),
               patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": bob.current_session}),
               redirect_stdout(io.StringIO())):

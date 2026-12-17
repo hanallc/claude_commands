@@ -1,11 +1,11 @@
-"""Test the producer name search over code and config (List 3016)."""
+"""Test the producer, showrunner and unit name search over code and config (Lists 3016 and 3019)."""
 from __future__ import annotations
 
 import tempfile
 import unittest
 from pathlib import Path, PurePosixPath
 
-from scripts.production import producer_names
+from scripts.production import producer_names, staff
 
 # The current and former producer names on Dec 17, 2026. This test makes its own data and reads no staff file. A
 # producer rename or a new producer adds the new name here in its own commit.
@@ -34,6 +34,17 @@ class ProducerNameTests(unittest.TestCase):
             self.assertFalse(producer_names.is_code_path(PurePosixPath(path)), path)
         self.assertTrue(producer_names.is_code_path(PurePosixPath("scripts/production/the_list.py")))
         self.assertTrue(producer_names.is_config_path(PurePosixPath("config/console.conf")))
+
+    def test_session_names_leave_out_the_names_with_other_meanings(self) -> None:
+        parent = staff.ReportsTo(staff.StaffId("00000000-0000-4000-8000-0000000000f0"))
+        rows = (staff.StaffRow(staff.StaffId("00000000-0000-4000-8000-0000000000f1"), "showrunner", "sdlc", parent,
+                               current_session=staff.StaffId("00000000-0000-4000-8000-0000000000f2")),
+                staff.StaffRow(staff.StaffId("00000000-0000-4000-8000-0000000000f3"), "unit", "natemerge", parent,
+                               current_session=staff.StaffId("00000000-0000-4000-8000-0000000000f4"),
+                               former_names=("linus", "report")),
+                staff.StaffRow(staff.StaffId("00000000-0000-4000-8000-0000000000f5"), "producer", "morty", parent,
+                               current_session=staff.StaffId("00000000-0000-4000-8000-0000000000f6")))
+        self.assertEqual(producer_names.session_names(staff.StaffSnapshot(rows)), frozenset({"natemerge", "linus"}))
 
     def test_hits_name_the_file_and_line(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

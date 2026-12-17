@@ -878,7 +878,7 @@ def record_ordinary_job(row: records.Waiter, request: wire.AdmitRequest | wire.L
 
 @dataclass(frozen=True)
 class LandingTest:
-    """The gate descends from a live natemerge land."""
+    """The gate descends from a live land of the merge unit."""
 
     land: wire.Owner
 

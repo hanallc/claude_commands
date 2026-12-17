@@ -121,7 +121,7 @@ def merge_staff_id() -> staff.StaffId | None:
 
 @dataclass(frozen=True)
 class NoNatemergeLand:
-    """The lineage has no verified natemerge land."""
+    """The lineage has no verified land of the merge unit."""
 
 
 def session_staff_chain(members: staff.StaffSnapshot, session: str) -> Iterator[staff.StaffRow]:
@@ -160,7 +160,7 @@ def natemerge_land(proc: Path, lineage: frozenset[process_lineage.ProcessIdentit
 
 
 def current_natemerge_land() -> process_lineage.ProcessIdentity | NoNatemergeLand:
-    """Find a live natemerge land in this process's lineage."""
+    """Find a live land of the merge unit in this process's lineage."""
     proc = PROC_ROOT
     pid = os.getpid()
     lineage = process_lineage.read_caller_lineage(proc, pid, process_lineage.process_start_time(pid, proc))

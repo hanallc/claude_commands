@@ -759,7 +759,7 @@ def time_html(moment: datetime, today: datetime) -> str:
 
 def log_row(index: str, moment: datetime, body: str, today: datetime, *,
             question: Literal["Question", "Answer"] | None = None, answerer: str = "") -> str:
-    """List 2495: an answer row names who answered: "Answer from linus"."""
+    """List 2495: an answer row names who answered: "Answer from <name>"."""
     color_class = ''
     if question is not None:
         color_class = ' class="question"'

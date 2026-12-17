@@ -12,11 +12,13 @@ from scripts.production import investigation, record_store, staff, the_list
 from scripts.review_links import new_item_dialog
 
 
-# The producer of the builds unit, by its fixed staff id; the requester of L2631 and L2633.
+# The producer above the showrunner, by its fixed staff id; the requester of L2631 and L2633.
 PRODUCER = staff.StaffId("a898cb38-dbac-4751-b72b-d0b14ab9c38d")
+# The showrunner that filed L2617 to L2622, by its fixed staff id.
+SHOWRUNNER = staff.StaffId("51505394-82db-43d3-a528-136f4ee38d7a")
 RECORDS = {
-    "L2617": ("builds", "I479"), "L2618": ("builds", "I480"), "L2620": ("builds", "I481"),
-    "L2621": ("builds", "I482"), "L2622": ("builds", "I483"), "L2631": (PRODUCER, ""), "L2633": (PRODUCER, ""),
+    "L2617": (SHOWRUNNER, "I479"), "L2618": (SHOWRUNNER, "I480"), "L2620": (SHOWRUNNER, "I481"),
+    "L2621": (SHOWRUNNER, "I482"), "L2622": (SHOWRUNNER, "I483"), "L2631": (PRODUCER, ""), "L2633": (PRODUCER, ""),
 }
 
 
@@ -24,10 +26,11 @@ def repair(keeper: staff.StaffId, members: staff.StaffSnapshot, *, write: bool) 
     """Correct the seven List 2633 records and their native copies."""
     store = list_records.item_store(keeper)
     producer = members.by_id(PRODUCER)
-    builds = members.resolve_member_reference("builds")
-    if producer is None or not isinstance(builds, staff.StaffRow):
-        raise list_records.ListError("The repair needs one staff row each for the builds producer and builds.")
-    requesters = {producer.id: producer, builds.name: builds}
+    showrunner = members.by_id(SHOWRUNNER)
+    if producer is None or showrunner is None:
+        raise list_records.ListError("The repair needs one staff row each for the producer and the showrunner.")
+    requesters = {producer.id: producer, showrunner.id: showrunner}
+    filed = {"nate via /new_item", *(f"{name} via /new_item" for name in showrunner.current_and_former_names)}
     suffix = "\n\n" + new_item_dialog.MOCKUP_FIRST
     with investigation.recipient_locks(producer.id), store.locked():
         planned: list[tuple[list_records.ListItem, list_records.ListItem, str]] = []
@@ -37,8 +40,7 @@ def repair(keeper: staff.StaffId, members: staff.StaffSnapshot, *, write: bool) 
             if not item.log:
                 raise list_records.ListError(f"{identity}: the Add log is missing")
             added = item.log[0]
-            expected_source = ({"nate via /new_item", "builds via /new_item"} if native
-                               else set(producer.current_and_former_names))
+            expected_source = filed if native else set(producer.current_and_former_names)
             if (item.requested_by not in (list_records.RequestedBy.NATE, requester) or added.source not in expected_source
                     or not isinstance(added.what, list_records.FieldChange) or added.what.action != "Added"):
                 raise list_records.ListError(f"{identity}: the recorded filer changed")
@@ -52,7 +54,7 @@ def repair(keeper: staff.StaffId, members: staff.StaffSnapshot, *, write: bool) 
             elif isinstance(report, list_records.ListReport):
                 raise list_records.ListError(f"{identity}: the report changed")
             fields = {**added.what.fields, "requested_by": requester}
-            added = replace(added, source=f"{name} via /new_item" if native else requesters[name].name,
+            added = replace(added, source=f"{requesters[name].name} via /new_item" if native else requesters[name].name,
                             what=replace(added.what, fields=fields))
             changed = replace(item, requested_by=requester, report=report,
                               latest_status=item.latest_status.removesuffix(suffix), log=(added, *item.log[1:]))

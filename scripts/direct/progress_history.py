@@ -59,7 +59,7 @@ MIN_CALIBRATION_SAMPLES = 5
 # How long a stretch with no pass or activity open still counts as phase work: the unit
 # director reviews, gates and writes the next prompt between dispatches. Past it the phase
 # waited, and an overnight wait counted in full turned a phase with an hour left into one
-# finishing the next evening (herdr-trial, 2026-10-15).
+# finishing the next evening (a trial unit, 2026-10-15).
 IDLE_GRACE_SECONDS = 30 * 60
 # A worker finished this long ago drops out of the report's worker lines.
 FINISHED_WORKER_SECONDS = 10 * 60

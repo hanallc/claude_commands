@@ -327,7 +327,7 @@ _PAGE_SECTIONS = (
 
 
 def _page_action_button(action: str, icon: str, label: str, dialog_id: str) -> str:
-    # Stand-in until newalways (admin-console) is on main: replace with page_frame.page_action_button
+    # Stand-in until the newalways branch is on main: replace with page_frame.page_action_button
     # and the owner control's actions argument.
     escaped_label = html.escape(label, quote=True)
     return (f'<button type="button" class="page-action" data-page-action="{action}" aria-label="{escaped_label}" '

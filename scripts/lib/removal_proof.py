@@ -1,6 +1,6 @@
 """The proof record that lets a new sweep rule remove (List 2828).
 
-A new rule lists its rows in report mode first. After its bubblewrap tests are on main and testcut passed three
+A new rule lists its rows in report mode first. After its bubblewrap tests are on main and the test unit passed three
 report runs in a row, run `sweep.py prove <rule> <list> <list> <list>`. The record of the rule names those
 three removal lists. Without the record, the rule removes nothing in remove mode, as the Mac rows wait for the
 macOS sandbox proof.

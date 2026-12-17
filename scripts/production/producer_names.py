@@ -1,4 +1,7 @@
-"""Find producer names in code and config, so a producer rename needs no code change (List 3016)."""
+"""Find producer, showrunner and unit names in code and config, so a rename needs no code change.
+
+List 3016 removed the producer names. List 3019 removed the showrunner and unit names; `--sessions` finds those.
+"""
 from __future__ import annotations
 
 import argparse
@@ -8,7 +11,7 @@ import sys
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import override
+from typing import cast, override
 
 from scripts.production import staff
 from scripts.production.development_roles import base_kind
@@ -73,6 +76,48 @@ def name_hits(root: Path, paths: Iterable[PurePosixPath], names: Iterable[str]) 
     return hits
 
 
+# Showrunner and unit names that also mean a machine, a repository, a branch or a common word.
+# The scan does not look for them. Each value says what the name means outside staff.
+SESSION_LEFT_OUT: dict[str, str] = {
+    "natedev": "a machine",
+    "aws": "a build target and its machines",
+    "hana": "a repository and its app",
+    "hanadocs": "a repository",
+    "cargo-liner": "a repository",
+    "cargo-liner-style": "a repository folder in config/rust_roots.txt",
+    "cargo-liner-style-modules": "a repository folder in config/rust_roots.txt",
+    "cargo-liner-style-names": "a repository folder in config/rust_roots.txt",
+    "cargo-liner-style-types": "a repository folder in config/rust_roots.txt",
+    "cargo-liner-style-values": "a repository folder in config/rust_roots.txt",
+    "berth": "a tool and its Python package",
+    "typesafe": "a web service",
+    "postmaster": "the message service and its plugin",
+    "unit-board": "a plugin",
+    "sdlc": "a merge branch in config/gate.conf and a change list key",
+    "builds": "a merge branch in config/gate.conf and a common word",
+    "trunk": "a common word for the merge branch",
+    "builds-report": "a live settings reader key",
+    "admin-console": "a browser storage key",
+    "bevy-upgrade": "the sender name and state folder of the Bevy upgrade tool",
+    "aws-unit": "a stored requester key of the For you actions",
+    "test-threads": "a cargo test option",
+    **dict.fromkeys(("report", "review", "accounts", "queue", "style", "verify", "errors", "agents", "phases",
+                     "panes", "roles", "studio", "port", "startup", "screenshot", "models", "efficiency",
+                     "resources", "followups", "research", "messaging", "demo", "ups", "assembly", "security",
+                     "widget", "benchmark", "wednesday", "experiments", "fastest", "fps", "devtools"),
+                    "a common word"),
+}
+# Data files copied from live records; their names are record data, not rules.
+RECORD_COPIES = frozenset({"builds_page_real_rows.json", "memory_page_proof.mjs", "queue_fixture.py",
+                           "fake_unit_host.py", "push_catalog.py", "push_texts_reviewed.json"})
+
+
+def session_names(record: staff.StaffSnapshot) -> frozenset[str]:
+    """The current and former names of every showrunner and unit row, less the names in SESSION_LEFT_OUT."""
+    return frozenset(name for row in record.all_rows if base_kind(row.kind) in ("showrunner", "unit")
+                     for name in row.current_and_former_names if name.casefold() not in SESSION_LEFT_OUT)
+
+
 def producer_names(record: staff.StaffSnapshot) -> frozenset[str]:
     """The current and former names of every producer row, retired rows included."""
     return frozenset(name for row in record.all_rows if base_kind(row.kind) == "producer"
@@ -81,13 +126,16 @@ def producer_names(record: staff.StaffSnapshot) -> frozenset[str]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    _ = parser.parse_args(argv)
-    names = producer_names(staff.snapshot())
-    paths = tracked_files(ROOT)
+    _ = parser.add_argument("--sessions", action="store_true", help="find showrunner and unit names")
+    sessions = cast(bool, parser.parse_args(argv).sessions)
+    record = staff.snapshot()
+    names = session_names(record) if sessions else producer_names(record)
+    kind = "a showrunner or unit" if sessions else "a producer"
+    paths = [path for path in tracked_files(ROOT) if not sessions or path.name not in RECORD_COPIES]
     code = name_hits(ROOT, filter(is_code_path, paths), names)
     config = name_hits(ROOT, filter(is_config_path, paths), names)
     for heading, hits in (("code", code), ("config", config)):
-        print(f"{heading}: {len(hits)} lines name a producer")
+        print(f"{heading}: {len(hits)} lines name {kind}")
         for hit in hits:
             print(f"  {hit}")
     return 1 if code or config else 0
