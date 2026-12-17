@@ -8425,8 +8425,9 @@ done
 
         command = request.constraints.command
         targets = request.identity.gate_targets
-        if "no-handoff" in request.identity.facts or isinstance(request.constraints.selection, placement.PinnedHost):
-            # A producer pinned this run: it goes to the permitted machine (L2602 part a).
+        if ("no-handoff" in request.identity.facts or isinstance(request.constraints.selection, placement.PinnedHost)
+                or isinstance(request.route, target_config.LocalRequired)):
+            # A producer pinned this run, or its route keeps it on this machine: AWS cannot take it (L2602 part a).
             return candidates
         automatic = uses_automatic_gate_targets(request)
         if (not automatic and command_program(command) not in GATE_SCRIPTS) or local_only_flag(command) is not None:

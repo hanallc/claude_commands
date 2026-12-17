@@ -778,6 +778,20 @@ class AwsGatePlacementTests(unittest.TestCase):
             assert isinstance(reply, wire.LocalPlacementGranted), reply
             self.assertEqual(reply.assignment.destination, local.destination)
 
+    def test_aws_first_never_holds_a_gate_whose_route_keeps_it_local(self) -> None:
+        """Dec 17 13:10 +07: a gate with a local route and no AWS candidate waited 77 minutes for AWS to turn off."""
+        with (PlacementFixture() as fixture,
+              mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
+            request = aws_gate_request(fixture)
+            local = local_candidate(fixture)
+            request = replace(request, route=target_config.LocalRequired("full gate runs on natedev"),
+                profile=replace(request.profile, repo="claude_commands"),
+                identity=replace(request.identity, gate_targets=None),
+                constraints=replace(request.constraints, candidates=(local,)))
+            reply, = fixture.server.handle_request(request)
+            assert isinstance(reply, wire.LocalPlacementGranted), reply
+            self.assertEqual(reply.assignment.destination, local.destination)
+
     def test_an_aws_grant_records_aws_first_when_natedev_is_low_on_memory(self) -> None:
         with (PlacementFixture() as fixture,
               mock.patch.dict(os.environ, {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})):
