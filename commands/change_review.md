@@ -156,7 +156,7 @@ Use `--repo` to supply a checkout for the commit search.
 4. A row with no match and no closed verdict gets a new open item.
 A closed verdict starts with works, fine or withdrawn, or names the change as superseded, obsolete, closed, retired, removed or a duplicate.
 A verdict that starts with `not works` or `returned` is not closed.
-The row's routed owner owns a new item. `--owner hanadocs=<showrunner>` gives the owner for a list with no routed owner.
+The row's routed owner owns a new item. `--owner <list>=<showrunner>` gives the owner for a list with no routed owner.
 The command prints one line for each new item, then the count of each result.
 A second run changes nothing, because each row then names its item or `before the List`.
 
