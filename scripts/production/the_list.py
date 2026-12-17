@@ -902,6 +902,35 @@ def require_title_limit(title: str) -> None:
                         + "An Enhancement title states the new ability. Put results and details in the status.")
 
 
+# List 2761 (nate, 12-12): a title says what the work does, so its first word is an action verb.
+ACTION_VERBS = frozenset({
+    "accept", "add", "align", "allow", "answer", "ask", "assign", "block", "build", "bump", "cache", "change",
+    "check", "choose", "clean", "clear", "close", "collect", "combine", "confirm", "convert", "copy", "count",
+    "create", "cut", "decide", "delete", "demote", "deploy", "design", "detect", "document", "drop", "enable",
+    "explain", "fetch", "file", "filter", "find", "finish", "fix", "format", "give", "group", "hide", "hold",
+    "investigate", "isolate", "keep", "label", "let", "limit", "link", "list", "load", "log", "lower", "make",
+    "mark", "measure", "merge", "migrate", "move", "name", "notify", "open", "pause", "pin", "plan", "prevent",
+    "promote", "protect", "prove", "publish", "pull", "push", "put", "queue", "raise", "rank", "read", "record",
+    "reduce", "refuse", "release", "remove", "rename", "reorder", "repair", "replace", "report", "require",
+    "rerun", "reset", "resize", "restart", "restore", "resume", "retire", "retry", "return", "review", "rewrite",
+    "route", "run", "save", "schedule", "search", "select", "send", "separate", "set", "ship", "shorten", "show",
+    "simplify", "sort", "speed", "split", "start", "stop", "store", "support", "sync", "teach", "tell", "test",
+    "track", "trace", "transfer", "tune", "turn", "unify", "update", "upgrade", "use", "verify", "wait", "warn",
+    "watch", "write",
+})
+"""The first words that a work title can have. A Question keeps its own words."""
+
+
+def require_action_title(title: str, *, question: bool) -> None:
+    """Refuse a work title that does not start with an action verb (List 2761)."""
+    if question:
+        return
+    first = next(iter(title.split()), "")
+    if first.strip(".,:;!\"'").casefold() not in ACTION_VERBS:
+        raise ListError(f'A title starts with an action verb, such as Fix, Make, Stop, Remove or Add. "{first}" is not one. '
+                        + "Say what the work does, not how things are.")
+
+
 # Item 753 (nate, 12-01): each item with no type gets its most likely type from its own words.
 # A lead word before a colon that is not a type word, and what it means.
 _LEAD_TYPES = {"unstable test": ItemType.BUG, "flaky test": ItemType.BUG, "goal": ItemType.ENHANCEMENT,
@@ -4193,12 +4222,17 @@ def report_route(owner: staff.StaffId, members: staff.StaffSnapshot, *,
     return ReportRoute(keeper_id, producer, unit)
 
 
+def _require_investigation_title(title: str) -> None:
+    require_title_limit(title)
+    require_action_title(title, question=False)
+
+
 @contextmanager
 def file_cli_investigation(owner: staff.StaffId, title: str, words: str, reason: str,
                            members: staff.StaffSnapshot) -> Generator[str]:
     """File the List report and retain its native ID until the CLI prints it."""
     _ = report_route(owner, members)
-    with investigation.cli_filing(owner, title, words, reason, check_title=require_title_limit) as (path, report):
+    with investigation.cli_filing(owner, title, words, reason, check_title=_require_investigation_title) as (path, report):
         finish_cli_investigation(path, members)
         yield report.id
 
@@ -7069,6 +7103,8 @@ def _update(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, sourc
             raise ListError("Nate saved this description in Studio. Only Nate can change it there.")
         if "title" in changes and changes["title"] != item.title:
             require_title_limit(changes["title"])
+            require_action_title(changes["title"],
+                                 question=changes.get("item_type", item.item_type) is ItemType.QUESTION)
         state = changes.get("state", item.state)
         if state is ItemState.CLOSED and not type_only:
             raise ListError("use close to record closing words and a time")
@@ -10977,6 +11013,7 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
     changes = _resolve_unit_change(_cli_changes(args, record, add_evidence), record)
     title = cast(str, args.title)
     require_title_limit(title)
+    require_action_title(title, question=changes.get("item_type", likely_type(title)) is ItemType.QUESTION)
     if changes.get("state") is ItemState.DELIVERED:
         raise ListError(DELIVER_COMMAND)
     number = cast(int | None, args.number)
@@ -11213,8 +11250,9 @@ def main(argv: list[str] | None = None) -> int:
             if ItemMark.PAUSED in mark_edit.clear_marks:
                 source = caller.name
             changes = _cli_changes(args, record, add_evidence)
-            if (title := changes.get("title")) is not None and title != list_records.load(keeper, identity).title:
+            if (title := changes.get("title")) is not None and title != (saved := list_records.load(keeper, identity)).title:
                 require_title_limit(title)
+                require_action_title(title, question=changes.get("item_type", saved.item_type) is ItemType.QUESTION)
             if "description" in changes:
                 _check_cli_description_size(keeper, identity, changes["description"])
             review_keys = _review_cli_fields((keeper, identity), changes, add_evidence or "")

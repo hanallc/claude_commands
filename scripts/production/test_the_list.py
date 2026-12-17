@@ -3020,6 +3020,32 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 identity = output.strip() if action == "add" else command[-1]
                 self.assertEqual(list_records.load(MORTY.id, identity).title, title)
 
+    def test_cli_add_and_update_refuse_a_title_without_an_action_verb(self) -> None:
+        for action in ("add", "update"):
+            with self.subTest(action=action):
+                command = (("add", "--source", "nate", "--owner", RUNNER.id, "--item-type", "Task") if action == "add"
+                           else ("update", "--source", "nate", "--id", self.add().id))
+                before = the_list.records(MORTY.id)
+                code, output, error = self.command(*command, "--title", "The queue guesses the machine")
+                self.assertEqual((code, output), (1, ""))
+                self.assertIn('A title starts with an action verb, such as Fix, Make, Stop, Remove or Add. "The" is not one.',
+                              error)
+                self.assertEqual(the_list.records(MORTY.id), before)
+                code, output, error = self.command(*command, "--title", "Stop the queue guess of the machine")
+                self.assertEqual((code, error), (0, ""))
+
+    def test_a_question_title_keeps_its_own_first_word(self) -> None:
+        the_list.require_action_title("Why is the queue slow?", question=True)
+        with self.assertRaisesRegex(list_records.ListError, '"Why" is not one'):
+            the_list.require_action_title("Why is the queue slow?", question=False)
+        the_list.require_action_title("fix: the queue guess", question=False)
+
+    def test_studio_refuses_a_changed_title_without_an_action_verb(self) -> None:
+        item = self.add()
+        with self.assertRaisesRegex(list_records.ListError, "action verb"):
+            _ = the_list.save_title(MORTY.id, item.id, uuid4().hex, item.title, "The queue is slow")
+        self.assertEqual(list_records.load(MORTY.id, item.id), item)
+
     def test_studio_checks_changed_title_length_before_saving(self) -> None:
         item = self.add()
         title = "Review the source ".ljust(200, "x")
