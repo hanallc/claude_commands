@@ -2706,6 +2706,25 @@ class ChangePageTests(unittest.TestCase):
         self.assertIsInstance(review_actions.prepare_submission_delivery(
             review_submissions.submit(request), request.words, restarted), change_page.NoMessageDelivery)
 
+    def test_a_draft_sent_two_times_gives_its_owner_one_notice_while_the_sender_keeps_it(self) -> None:
+        # List 3052 (I508): the sender kept the notice for a busy owner; each try, repost and restart sent a copy.
+        recipient = fixture_member('producer', name='producer')
+        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=3\ndelivery_pause_seconds=0\n")
+        kind = new_item_dialog.SubmissionKind.BUG
+        request = new_item_dialog.NewItemRequest(f'r1-{uuid4().hex}-{kind}-{recipient.id}', kind,
+                                                recipient.id, 'Check the build.', new_item_dialog.NoEvidence())
+        status = change_page.DeliveryStatus(self.root)
+        held = change_page.DeliveryUnconfirmed(needs_staff_receipt=True, held=True)
+        with (patch.object(change_page, 'send_to_staff', return_value=held) as send,
+              patch.object(staff, 'delivery_recorded', return_value=False)):
+            for _ in range(2):
+                delivery = review_actions.prepare_submission_delivery(review_submissions.submit(request),
+                                                                      request.words, status)
+                change_page.deliver(delivery, status)
+            change_page.recover_review_messages(change_page.DeliveryStatus(self.root))
+        owner_notices = [call for call in send.call_args_list if call.args[0] == recipient.id]
+        self.assertEqual(len(owner_notices), 1)
+
     def test_delivery_failure_survives_restart_until_the_same_row_succeeds(self) -> None:
         status = change_page.DeliveryStatus(self.root)
         recipient = staff.StaffId('fixture-recipient')
