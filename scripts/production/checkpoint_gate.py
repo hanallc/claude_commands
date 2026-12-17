@@ -146,6 +146,7 @@ class CargoPackage(NamedTuple):
     folder: Path
     name: str
     has_declared_examples: bool
+    has_workspace: bool
 
 
 class CargoWorkspace(NamedTuple):
@@ -182,7 +183,7 @@ def read_cargo_package(folder: Path) -> CargoPackage | CargoWorkspace:
     name = cast(dict[str, object], package).get("name") if isinstance(package, dict) else None
     if not isinstance(name, str) or not name:
         raise SelectionTreeFault(f"{path} has no valid Cargo package name", path)
-    return CargoPackage(folder, name, "example" in manifest)
+    return CargoPackage(folder, name, "example" in manifest, isinstance(manifest.get("workspace"), dict))
 
 
 # Cargo prints the cause after the workspace or dependency that referred to it.
@@ -219,9 +220,11 @@ def test_steps(production: ProductionDocument, paths: tuple[str, ...],
                merge_tests: tuple[tuple[str, ...], ...]) -> list[CheckpointTestStep]:
     checkout = production.checkout
     manifests: dict[Path, CargoPackage | CargoWorkspace] = {}
+    packages: set[CargoPackage] = set()
     example_paths: dict[CargoPackage, set[Path]] = {}
     for raw in paths:
         path = checkout / raw
+        selected_package: CargoPackage | None = None
         for parent in path.parents:
             if not parent.is_relative_to(checkout):
                 break
@@ -231,14 +234,22 @@ def test_steps(production: ProductionDocument, paths: tuple[str, ...],
                 if not (manifest.exists() or manifest.is_symlink()):
                     continue
                 package = manifests[manifest] = read_cargo_package(parent)
-            parts = path.relative_to(parent).parts
-            if isinstance(package, CargoPackage) and (package.has_declared_examples or parts[:1] == ("examples",)):
-                example_paths.setdefault(package, set()).add(path)
-            break
+            if isinstance(package, CargoWorkspace):
+                break
+            if parent == checkout or not package.has_workspace:
+                selected_package = package
+                break
+            # Keep the nearest standalone package if no enclosing package tests it.
+            if selected_package is None:
+                selected_package = package
+        if selected_package is not None:
+            packages.add(selected_package)
+            if selected_package.has_declared_examples or path.is_relative_to(selected_package.folder / "examples"):
+                example_paths.setdefault(selected_package, set()).add(path)
     verify = tool("verify.sh", Path.home() / ".claude/scripts/direct/verify.sh", "MERGE_CHECKPOINT_VERIFY")
     verify_command = [verify] if os.access(verify, os.X_OK) else ["bash", verify]
     steps = [CheckpointTestStep(f"package {package.name}", [*verify_command, "test", package.name], package.folder)
-             for package in sorted(value for value in manifests.values() if isinstance(value, CargoPackage))]
+             for package in sorted(packages)]
     targets: dict[Path, tuple[tuple[str, Path], ...]] = {}
     for package, changed in sorted(example_paths.items()):
         manifest = (package.folder / "Cargo.toml").resolve()
