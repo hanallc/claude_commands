@@ -267,12 +267,12 @@ class PublicYesTests(TestCase):
         self.assertEqual(self.run_record(NAME, source=str(path))[0], 0)
         self.assertEqual(public_yes.approved_names({NAME}), {NAME})
 
-    def test_a_name_written_into_the_item_after_a_tell_is_not_approved_by_it(self) -> None:
+    def test_a_name_written_into_the_item_after_nate_types_a_tell_is_not_approved_by_it(self) -> None:
         self.pages()
         item = self.item("Approve the cable work")
         _ = the_list.save_feedback(KEEPER.id, item.id, list_records.PageFeedback("clear-yes", "approved"))
-        the_list.deliver_feedback(KEEPER.id, item.id, "clear-yes", lambda _item, sent: replace(sent, state="sent"))
         _ = the_list.update(KEEPER.id, item.id, {"next_step": f"Add {NAME}."}, source="test")
+        the_list.deliver_feedback(KEEPER.id, item.id, "clear-yes", lambda _item, sent: replace(sent, state="sent"))
         code, text = self.run_record(NAME, source=item.id)
         self.assertEqual(code, 1, text)
         self.assertIn(f"does not show {NAME}", text)

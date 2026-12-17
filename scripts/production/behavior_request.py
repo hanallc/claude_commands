@@ -42,7 +42,7 @@ def list_answers(path: Path, keeper: staff.StaffId) -> Iterator[tuple[NateWords,
 
 
 def _told_text(item: list_records.ListItem, told: int) -> str:
-    """Give the item text that the Tell at log index told answers: a field changed after the Tell gives no text.
+    """Give the item text that the Tell typed at log index told answers: a field changed after it gives no text.
 
     A producer changes the next step each day, so the present text can hold words that nate did not see.
     """
@@ -53,13 +53,24 @@ def _told_text(item: list_records.ListItem, told: int) -> str:
     return _joined(text for field, text in shown.items() if field not in changed)
 
 
-def _list_answers(item: list_records.ListItem, picture_text: Callable[[str], str]) -> Iterator[tuple[NateWords, str]]:
+def _typed_entry(item: list_records.ListItem, sent: list_records.PageFeedback) -> tuple[int, datetime] | None:
+    """Give the index and time of the first log entry of this Tell request: the entry saved when nate typed."""
     for index, event in enumerate(item.log):
+        if (list_records.is_page_source(event.source) and isinstance(event.what, list_records.PageFeedback)
+                and event.what.key() == sent.key()):
+            return index, event.time
+    return None
+
+
+def _list_answers(item: list_records.ListItem, picture_text: Callable[[str], str]) -> Iterator[tuple[NateWords, str]]:
+    for event in item.log:
         if isinstance(event, list_records.ImageAnswerChange):
             yield NateWords(event.what, event.time), picture_text(event.key)
         elif (list_records.is_page_source(event.source) and isinstance(event.what, list_records.PageFeedback)
-                and event.what.action == "tell" and event.what.state == "sent"):
-            yield NateWords(event.what.words, event.time), _told_text(item, index)
+                and event.what.action == "tell" and event.what.state == "sent"
+                and (typed := _typed_entry(item, event.what)) is not None):
+            index, typed_at = typed
+            yield NateWords(event.what.words, typed_at), _told_text(item, index)
     for question in item.questions:
         answer = question.answer
         if answer is None:
