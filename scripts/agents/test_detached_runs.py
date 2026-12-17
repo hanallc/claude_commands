@@ -4661,11 +4661,12 @@ class PaneRunDeliveryTests(unittest.TestCase):
     def reap_showrunner_result_at_start(self, path: Path) -> None:
         with (patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": self.fixture.parent.current_session}),
               patch.object(detached_runs, "_launch_supervisor", return_value=SimpleNamespace(pid=0)),
-              patch.object(detached_runs, "_resume_orphan_result") as resume):
+              patch.object(detached_runs, "_wake_finisher") as wake):
             self.assertEqual(detached_runs.main(["start", "--session-dir", str(self.run_dir), "--", "next-check"]), 0)
         self.assertEqual(self.inputs, [])
-        resume.assert_called_once_with(path, replay_completion=True)
-        self.assertEqual(detached_runs.main(["deliver-deferred", str(path), "--complete"]), 0)
+        self.assertEqual(self.notices, [])
+        self.assertEqual([item.kwargs for item in wake.call_args_list if "record" in item.kwargs], [{"record": path}])
+        self.assertEqual(detached_runs.main(["deliver-finished", str(path), "--automatic"]), 0)
 
     def test_restore_relays_an_orphan_result_for_a_showrunner_impl(self) -> None:
         path = self.showrunner_result("impl")
