@@ -300,9 +300,12 @@ class AstraReviewTests(StaffTestCase):
         self.environment["CODEX_THREAD_ID"] = caller.current_session
         with patch.dict(os.environ, self.environment):
             held = self.held_reviewer()
-        cases = ((None, "missing file"), (b"host=natedev\n", "missing value"),
-                 (b"new_open=False\n", "invalid value"), (b"\xff", "unreadable file"))
-        for contents, case in cases:
+        cases = ((None, "missing file", f"'<missing>': [Errno 2] No such file or directory: '{configuration}'"),
+                 (b"host=natedev\n", "missing value", "'<missing>': key is missing"),
+                 (b"new_open=False\n", "invalid value", "'False': expected true or false"),
+                 (b"\xff", "unreadable file",
+                  "'<missing>': 'utf-8' codec can't decode byte 0xff in position 0: invalid start byte"))
+        for contents, case, reason in cases:
             with self.subTest(case=case):
                 if contents is None:
                     configuration.unlink()
@@ -311,7 +314,7 @@ class AstraReviewTests(StaffTestCase):
                 with (patch.object(astra_review, "fresh_review", side_effect=AssertionError("fresh job started")),
                       patch.object(astra_review, "held_review", return_value=0) as continuing):
                     result = self.run_script(str(self.document))
-                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((result.returncode, result.stderr), (0, f"warning: {configuration}: new_open={reason}\n"))
                 continuing.assert_called_once_with(held, "", astra_work.StandaloneWork())
 
         with patch.object(conf, "read", side_effect=AssertionError("read config for a test role or a worker")):
