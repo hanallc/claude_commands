@@ -1738,6 +1738,41 @@ class AnswerSourceTests(unittest.TestCase):
                 "asked_by": OWNER.id, "parts": parts, "followup": {"text": "Which plan?", "sent": FILED},
                 "review_submission": new_item_dialog.stored_submission(submission)}, "open"))
 
+    def test_review_answer_during_list_close_keeps_both_writes(self) -> None:
+        record = self.registered_staff_question()
+        path = update_registration.outstanding_path_for_owner(record.owner)
+        status = change_page.DeliveryStatus(self.review)
+        attempted = Event()
+        closer = current_thread()
+        lock = update_registration.outstanding_lock
+
+        @contextmanager
+        def observe(target: Path, *, existing_only: bool = False, wait: bool = True) -> Generator[None]:
+            if target == path and current_thread() is not closer:
+                attempted.set()
+            with lock(target, existing_only=existing_only, wait=wait):
+                yield
+
+        def answer() -> None:
+            try:
+                saved = review_actions.list_question_action(record, "answer", "Plan A.", status, OWNER.id,
+                                                            request="answer", verify_revision=lambda: None)
+                self.assertIsNotNone(saved)
+            finally:
+                attempted.set()
+
+        with patch.object(update_registration, "outstanding_lock", observe), ThreadPoolExecutor(1) as pool:
+            with lock(path):
+                pending = pool.submit(answer)
+                self.assertTrue(attempted.wait(TEST_HANG_GUARD_SECS))
+                _ = the_list.close(KEEPER.id, record.path.stem, "Resolved.", source=OWNER.name,
+                                   assigned_to=the_list.ListCloseCaller(OWNER, False))
+            pending.result(timeout=TEST_HANG_GUARD_SECS)
+        row = list_records.load_question_item(record.path)
+        self.assertEqual((row.state, row.closing_words), (list_records.ItemState.CLOSED, "Resolved."))
+        assert row.conversation is not None
+        self.assertEqual(row.conversation.replies()[row.conversation.first].words, "Plan A.")
+
     def test_registered_close(self) -> None:
         from scripts.lib.file_lock import wait_limit
         saved = self.registered_staff_question()
