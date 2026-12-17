@@ -428,7 +428,7 @@ ENTRIES = (
         NoActionNeeded(),
         "{producer} tried to type your words to {agent} while you were away. The prompt was refused. "
         + "{producer} is not stuck at the permission prompt. It continues to work.",
-        (PushExample("typical", {"producer": "avery", "agent": "builds"}),),
+        (PushExample("typical", {"producer": "avery", "agent": "kestrel"}),),
         purpose="An unattended permission prompt refused a delegate call."),
     PushText(RESTART_FAILED_TEXT_ID, "shutdown", "decision", "{session}" + _RESTART_FAILED_SUFFIX + "{account}",
         ActionTemplate("In the natedev session, run: /agents resume {resume_arguments}"),
