@@ -33,7 +33,7 @@ from scripts.shot_report.episodes import (GAP_CATEGORIES, Episode, EpisodeTimeli
 from scripts.shot_report.transcripts import (AttemptCountInferredFromImages, ExactAttemptCountFromOrderedCaptures,
                           AvailableTimingSource,
                           CODEX_PREFILTER, PREFILTER, RELATED_WRITE, PersistentScanCache,
-                          UnavailableTimingSource, scan_calls, survey_counts)
+                          ToolCall, UnavailableTimingSource, scan_lock, scan_calls, survey_counts)
 
 from scripts.lib.user_zone import user_zone, user_zone_name  # noqa: E402
 from scripts.mac_test import mac_transport
@@ -850,13 +850,20 @@ def survey(state_dir: Path) -> str:
 def scan(state_dir: Path, claude_root: Path, codex_root: Path,
          timing_source: AvailableTimingSource | UnavailableTimingSource = NO_TIMING_SOURCE,
          include_mac: bool = False) -> str:
+    with scan_lock(state_dir):
+        return _scan_locked(state_dir, claude_root, codex_root, timing_source, include_mac)
+
+
+def _scan_locked(state_dir: Path, claude_root: Path, codex_root: Path,
+         timing_source: AvailableTimingSource | UnavailableTimingSource = NO_TIMING_SOURCE,
+         include_mac: bool = False) -> str:
     started = time.monotonic()
     local_read_started = _utc_now()
     previous_status = _read_object(state_dir / "scan_status.json")
     local = scan_calls(claude_root, codex_root, timing_source,
-                       PersistentScanCache(state_dir / "scan-cache.pickle"), source_host="natedev")
+                       PersistentScanCache(state_dir / "scan-cache.pickle"), source_host="natedev", defer_events=True)
     calls = list(local)
-    tool_events = list(local.tool_events)
+    event_records = local.event_records
     invocations = list(local.invocations)
     candidate_count = local.candidate_file_count
     bytes_read = local.bytes_read
@@ -875,22 +882,31 @@ def scan(state_dir: Path, claude_root: Path, codex_root: Path,
                 else UnavailableTimingSource()
             )
             remote = scan_calls(mac_claude_root, mac_codex_root, remote_source,
-                                PersistentScanCache(state_dir / "scan-cache-mac.pickle"), source_host="mac")
+                                PersistentScanCache(state_dir / "scan-cache-mac.pickle"), source_host="mac", defer_events=True)
             calls.extend(remote)
-            tool_events.extend(remote.tool_events)
+            event_records.update(remote.event_records)
             invocations.extend(remote.invocations)
             candidate_count += remote.candidate_file_count
             bytes_read += remote.bytes_read
     counts = survey_counts(calls)
     counted = {"mcp_brp", "bash_brp", "hana_shot"}
     counted.update(source for source in SURVEY_SOURCES if counts.get(source, (0, 0, 0))[0] > 10)
-    episodes = [*split_episodes(calls, 300, counted, tool_events),
-                *split_episodes(calls, 900, counted, tool_events)]
-    seed_calls = [
-        call for call in calls
-        if call.agent == "Claude" and call.source in {"mcp_brp", "hana_shot", "brp"}
-    ]
-    seed_episodes = split_episodes(seed_calls, 300, {"mcp_brp", "hana_shot"}, tool_events)
+    groups: dict[str, list[ToolCall]] = defaultdict(list)
+    for call in calls:
+        groups[call.transcript_path].append(call)
+    episodes: list[Episode] = []
+    seed_episodes: list[Episode] = []
+    for path, group in groups.items():
+        if not any(call.kind == "shot" and call.source in counted for call in group):
+            continue
+        events = event_records[path]
+        for gap in (300, 900):
+            episodes.extend(split_episodes(group, gap, counted, events))
+        seed = [call for call in group
+                if call.agent == "Claude" and call.source in {"mcp_brp", "hana_shot", "brp"}]
+        seed_episodes.extend(split_episodes(seed, 300, {"mcp_brp", "hana_shot"}, events))
+        del events
+    episodes.sort(key=lambda episode: (episode.split, episode.start, episode.transcript_path))
     window_start = datetime.fromisoformat("2026-09-09T07:00:00+00:00")
     rollout = datetime.fromisoformat("2026-10-06T16:35:00+00:00")
     baseline = [episode for episode in seed_episodes if episode.method == "by hand" and window_start <= episode.start < rollout]
