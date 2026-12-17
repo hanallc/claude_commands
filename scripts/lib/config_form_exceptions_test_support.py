@@ -143,10 +143,6 @@ VARIABLE_EXCEPTIONS: tuple[VariableException, ...] = (
 
 LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...] = (
     InternalLiteral(
-        "scripts/agents/detached_runs.py", "LIVE_RUN_LIMIT_REACHED",
-        "The detached runner returns this status when it reaches the live run limit.",
-    ),
-    InternalLiteral(
         "scripts/agents/pane_record.py", "ANCESTOR_LIMIT",
         "Bound the process walk that identifies a pane.",
     ),

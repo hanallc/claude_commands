@@ -445,19 +445,19 @@ The shared pane launch builder uses `set_home`.
 | `scripts/message/unit_labels.py` | read | active, snapshot, local_snapshot, OpenRun |
 | `scripts/nightly_review/candidates.py` | read | snapshot, caller_identity, by_current_session |
 | `scripts/notify/push_samples.py` | read | duty_holder gives the sample-alert-message-agent holder name for push text examples |
-| `scripts/notify/pushover.py` | read | snapshot finds the List keeper and the open Go asks for a session.needs_go push |
+| `scripts/notify/pushover.py` | read | snapshot finds the List producer and the open Go asks for a session.needs_go push |
 | `scripts/production/add_showrunner.py` | write | by_id, cli_result, initial_snapshot, native_id, operation, update_current_session, set_home |
 | `scripts/production/add_showrunner_test_support.py` | read | staff.json path |
 | `scripts/production/add_unit.py` | write | cli_result, ensure, initial_snapshot, native_id, operation, row_operation, set_worktree |
 | `scripts/production/add_unit_test_support.py` | write | find, native_id, record_production, set_worktree, update_current_session |
-| `scripts/production/behavior_request.py` | read | StaffId identifies the List keeper from the saved item path. |
+| `scripts/production/behavior_request.py` | read | StaffId identifies the List producer from the saved item path. |
 | `scripts/production/behavior_review.py` | read | caller_identity identifies the requester. StaffId identifies the owner of the saved question. StaffRefused reports a staff refusal. |
 | `scripts/production/bind_staff_test_support.py` | write | operation; LiveDoc and PresentWorktree; fixture_member calls ensure |
 | `scripts/production/broadcast.py` | read | initial_snapshot supplies producer membership. StaffUnreadable reports a failure to read it. |
 | `scripts/production/census.py` | read | StaffId |
 | `scripts/production/change_record_alert.py` | read | snapshot gives the name of the duty holder for the Studio line. |
 | `scripts/production/change_review.py` | read | snapshot |
-| `scripts/production/change_review_test_support.py` | write | fixture_member calls ensure for the List keeper |
+| `scripts/production/change_review_test_support.py` | write | fixture_member calls ensure for the List producer |
 | `scripts/production/change_routing.py` | read | duty_holder and resolve_member_reference select the document fallback. authority_snapshot checks if an alert is necessary. |
 | `scripts/production/codex_hard_stop.py` | read | runtime_id identifies a Mac Claude process's session to protect it during a move. |
 | `scripts/production/completion_receipt.py` | read | native_id |
@@ -476,7 +476,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/land_queue.py` | read | StaffId identifies the keeper in a List item reference. |
 | `scripts/production/list_destination.py` | read | `StaffId` identifies the keeper in a List destination. |
 | `scripts/production/list_exchange.py` | read | StaffId and StaffSnapshot identify the participants in a List exchange. |
-| `scripts/production/list_records.py` | read | `StaffId` identifies List keepers, owners, producers, and recipients. `PriorityRequestKey` and `PriorityRequestOutcome` describe the saved priority request. |
+| `scripts/production/list_records.py` | read | `StaffId` identifies List producers, owners, producers, and recipients. `PriorityRequestKey` and `PriorityRequestOutcome` describe the saved priority request. |
 | `scripts/production/waiting_why.py` | read | snapshot supplies the filer name for missing Waiting reasons |
 | `scripts/production/live_units.py` | read | snapshot |
 | `scripts/production/producer_map.py` | read | snapshot, active, by_id, by_path and qualified_name resolve members, find the producer that each showrunner or unit reports to, and name the member to map |
@@ -498,9 +498,9 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/land_runs.py` | read | local_snapshot, by_current_session, parent_of; `resolve_member_reference` resolves `lanes.exempt_unit` (a staff ID or a unique name) for `merge_unit` |
 | `scripts/production/gate_test_support.py` | write | LiveDoc; fixture_member calls ensure |
 | `scripts/production/goal.py` | read | StaffId type for the producer and List owner |
-| `scripts/production/new_item_answer.py` | read | StaffId type for the List keeper that the new item check passes on |
+| `scripts/production/new_item_answer.py` | read | StaffId type for the List producer that the new item check passes on |
 | `scripts/production/next_item.py` | read | snapshot |
-| `scripts/production/old_changes.py` | read | StaffId type for the List keeper whose finished items get old changes; `snapshot` for `producer_names.producer_names`, whose names mark a close note |
+| `scripts/production/old_changes.py` | read | StaffId type for the List producer whose finished items get old changes; `snapshot` for `producer_names.producer_names`, whose names mark a close note |
 | `scripts/production/production_admission.py` | write | record_path, snapshot, authority_snapshot, set_doc; checks and records a change to the document binding |
 | `scripts/production/production_doc.py` | read | StaffRow, StaffSnapshot, LiveDoc, WrappedDoc |
 | `scripts/production/production_lifecycle.py` | write | defer_retire, operation, retire_pending, retire_unit, set_doc, snapshot |
@@ -566,11 +566,11 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/decision_items.py` | read | snapshot routes each moved record to its List owner and names the new owner in an Approve record |
 | `scripts/review_links/for_you.py` | read | snapshot names each For you action owner and finds the open run of a waiting worker's unit |
 | `scripts/review_links/for_you_rows.py` | types | StaffId and Kind describe the requester shown on a For you card |
-| `scripts/review_links/for_you_page.py` | read | StaffSnapshot and StaffRow identify the requester and the List keeper for the action card. |
+| `scripts/review_links/for_you_page.py` | read | StaffSnapshot and StaffRow identify the requester and the List producer for the action card. |
 | `scripts/review_links/go_check.py` | read | snapshot, by_current_session and caller_identity find the caller's staff id, which the Go check sends to the server |
-| `scripts/review_links/go_ledger.py` | read | StaffId (type) names the List keeper and each Go recipient in the ledger record |
+| `scripts/review_links/go_ledger.py` | read | StaffId (type) names the List producer and each Go recipient in the ledger record |
 | `scripts/review_links/images.py` | read | snapshot().by_id checks each image owner at register and names the owner on the Mockups page; `review_submissions.page_owner` gives the last route for an answer |
-| `scripts/review_links/item_links.py` | read | StaffSnapshot and StaffId identify the main List keeper and its folder aliases. |
+| `scripts/review_links/item_links.py` | read | StaffSnapshot and StaffId identify the main List producer and its folder aliases. |
 | `scripts/review_links/new_item_dialog.py` | read | StaffId (type) identifies the selected recipient and the recipient in the scoped reply key. |
 | `scripts/review_links/page_frame.py` | read | StaffRow and StaffSnapshot (types) carry the page owner and the staff rows that name it in the owner control. |
 | `scripts/review_links/page_question.py` | read | StaffId (type) identifies the question recipient. |
@@ -586,7 +586,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/serve.py` | read | snapshot supplies the recipients for the New item dialog. |
 | `scripts/review_links/staff_names.py` | read | snapshot gives the staff rows; StaffRow kind and name pick each staff name's role color for the console pages |
 | `scripts/review_links/investigations_page.py` | read | snapshot and by_id resolve legacy investigation submissions |
-| `scripts/review_links/list_draft.py` | read | StaffId identifies the List keeper and the notice recipients. |
+| `scripts/review_links/list_draft.py` | read | StaffId identifies the List producer and the notice recipients. |
 | `scripts/review_links/org_chart.py` | read | active gives the producers, showrunners and units of the Studio org chart; StaffRow retirement drops a retired producer. |
 | `scripts/review_links/list_page.py` | read | The staff snapshot supplies owners, the alert showrunner, and the identities for count queries. `record_store.configured_list_producer` marks the List producer in the Go box. StaffRow top_item marks the top priority item. |
 | `scripts/review_links/list_question_delivery.py` | read | snapshot gives ListQuestionRouting the staff that route a List question; StaffId names the keeper and the recipient. |

@@ -176,10 +176,8 @@ A tool that only waits for another process to end replaces itself with `scripts/
 
 `host` selects the authority for design identities and checkout mappings.
 Both the request router and the local authority check ignore host overrides for this key.
-In `config/design_roles.conf`, `new_open=true` permits new held roles and adoptions.
-Set `new_open=false` on both hosts to block new held roles and adoptions.
-This setting also starts a fresh document job for each live caller on either host.
-A `new_open.<host>` value overrides the setting on that host.
+Designer and reviewer requests start fresh jobs by default.
+Use `--resume` with `assign.sh` or `/astra_review` to continue a held role.
 
 ## machines.conf
 

@@ -136,6 +136,33 @@ A successful push with failed local reconciliation reports both facts.
 Catalog publication adds models and efforts and advances family targets.
 It never deletes catalog rows or moves family targets backwards.
 
+### Pilot profile rows
+
+A test unit can start with its own profile: `add_unit.py --production <test parent> <unit> --profile <family:model:effort> --account <number>`.
+Only a test unit under a test parent can publish a pilot row (`models_registry.publish_pilot_profile`). A live unit or parent is refused.
+A unique unit name uses the bare key `unit.<name>` (`models_registry.py:872-879`).
+The start saves a launch intent with the rows it expects. Publication replays the row only when those rows still match, then commits only `config/models.conf` to main.
+The start fills `profile_commit` in the launch intent from the publication receipt (`add_unit.read_pilot_approval`). While a merge holds main, publication is pending, and the same start command is run again.
+`add_unit.py --pilot-assignment reserve|worker-result|acknowledge` ties one parent task to one worker dispatch. The parent accepts the result only when the parent assignment ID and the dispatch ID match. The receipts stay inside the test unit checkout.
+Retire of the test unit removes its row from main (`config(models): remove retired test model rows`).
+
+Live proof, 2026-12-17 (List item L2399, item 1716 Phase 7):
+
+| Fact | Value |
+| --- | --- |
+| Pilot unit | `i1716-p7-codex`, staff `01a2837f-421d-7b62-8708-d61f273ce60c`, Codex `gpt-6.3-astra` xhigh, account codex1 |
+| Control unit | `i1716-p7-claude`, staff `ec7ba396-f182-45ae-b6ff-9ed8743b61e9`, no profile (Claude `unit` default) |
+| Merge unit | `i1716-p7-merge`, staff `2a3b6baa-9106-4fd7-b15c-16c12a6c02c8`, idle |
+| Worker | `i1716-p7-codex-review`, staff `01a28386-f9ea-79b1-b36b-bf49c30125c6` |
+| Test showrunner and producer | `i1716-pilot-showrunner` (`082c4575-3e0e-441a-bfe8-c216af1bca46`), `i1716-pilot-producer` (`1ef4167e-9eb8-4dbe-b758-e6bf8c2060ef`) |
+| Publication commit | `71976ecec6d2fc6b5937705f5fe4a0605d71131e`: adds only `unit.i1716-p7-codex=codex:astra:xhigh` |
+| Removal commit | `507803d4e5db29edeb9c3978cb3ea34a483b29a0`: deletes only that row, made by the pilot retire |
+| Assignment | `i1716-p7-a1`, dispatch `c33dbc7e-db98-4800-b01e-1644effbb7a6`, correct result, parent acknowledge exit 0 |
+| Settings lists | The resolved settings of every role were equal before the publication and after it, except the pilot key (1930 rows each) |
+| Retire | All test rows retired; staff has no test row; main has no `i1716` row |
+
+The List Go (L2399 A2) was closed in the tab, a final state, so `the_list.py go-result` does not apply. The result is recorded on L2399.
+
 ### Configuration lifetimes
 
 `registry_rows.py` owns the path resolver and the registry parser. `models_registry.py` re-exports both.

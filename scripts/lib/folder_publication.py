@@ -67,6 +67,27 @@ def gate_root_for(path: Path) -> Path | None:
     return root
 
 
+ARCHIVE_ROOT_KEY = "roots.archive"
+
+
+def archive_root() -> Path:
+    """Read the archive for this host without opening the folder."""
+    settings = conf.read_or_repository("build_folders", missing_keys_from_repository=True)
+    return Path(settings.text(ARCHIVE_ROOT_KEY)).expanduser()
+
+
+def archive_path(path: Path, build: Path, archive: Path | UseConfiguredValue = UseConfiguredValue.CURRENT) -> bool:
+    """Protect the archive under the selected build root and its configured path."""
+    if isinstance(archive, UseConfiguredValue):
+        archive = archive_root()
+    if path.is_relative_to(archive):
+        return True
+    if not path.is_relative_to(build):
+        return False
+    parts = path.relative_to(build).parts
+    return bool(parts) and parts[0].casefold() == archive.name.casefold()
+
+
 def folder_settings() -> ConfigRead:
     return conf.read_or_repository("build_folders")
 
@@ -545,6 +566,13 @@ def account_publication_state(host: str, roots: Collection[Path] = (), *, test_r
     if Path(home).resolve() != account_home:
         raise LiveBuildRootInTest("publication requires private state when HOME differs from the process account home")
     return account_home / ".local/state/build-publication" / host
+
+
+def receive_activation() -> bytes:
+    """Bind the drain confirmation to the installed mover and the legacy group namespace."""
+    digest = sha256(Path(__file__).read_bytes())
+    digest.update(Path(__file__).with_name("build_folders.py").read_bytes())
+    return f"active legacy-mac drained {digest.hexdigest()}\n".encode("ascii")
 
 
 def publication_digest(parts: Sequence[str]) -> str:

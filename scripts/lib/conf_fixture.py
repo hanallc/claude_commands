@@ -190,6 +190,8 @@ TEST_CONFIG_DEFAULTS = {
         "roots.session=~/session\n"
         "prefixes.verify-hold=verify-hold.{owner}.\n"
         "roots.scratch=/tmp/claude/scratch\n"
+        "roots.archive=~/build/archive\n"
+        "roots.archive.natedev=/build/archive\n"
         "roots.temporary=${TMPDIR}/builds\n"
         "patterns.editable={repository}-{owner}/{purpose}\n"
         "prefixes.verify-copy=verify-copy.{owner}.\n"
@@ -498,7 +500,6 @@ TEST_CONFIG_DEFAULTS = {
     ),
     "design_roles.conf": (
         "host=natedev\n"
-        "new_open=true\n"
         "# Interrupt a document job after this many minutes without transcript activity.\n"
         "# whole: 1..\n"
         "document_job_idle_limit_minutes=30\n"

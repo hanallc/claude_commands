@@ -2,6 +2,8 @@
 
 Editable source lives under `~/worktrees`. Cargo output lives under the configured build root. Fixed-commit tests use numbered copies with their own Cargo output. The same folder lock protects each numbered copy during use and removal.
 
+All cleanup tools keep `roots.archive` and its contents, even when a repository has the same name.
+
 Verify checks Cargo output placement before it runs Cargo metadata or starts a build.
 Verify keeps an existing target under the configured build root, including worktree output links and numbered copy targets.
 For other checkouts, Verify allocates `<build root>/<repo>/.verify/w-<checkout-path hash>` through `build_folders.py`.
@@ -880,6 +882,36 @@ The command checks those refs in the origin. It keeps the clone if any save, pus
 The clone check reads Git object alternates under `~/rust`, `~/worktrees`, and the configured build root.
 It skips absent rows before it resolves repository paths.
 The check reads the immediate children of `~/rust`. It scans the other two roots to seven levels.
+
+## Mirror receive
+
+The receiver checks the executable and destination before it takes a lease or recovers a stage.
+The host publication directory must contain an account-owned `mirror-receive` record.
+The record confirms the drain of old movers and the legacy Mac group namespace.
+It includes the SHA-256 digest of `folder_publication.py` followed by `build_folders.py` in one hash.
+Only private fixtures create this record during tests.
+A missing or mismatched record blocks the transfer.
+It opens existing path components without following symbolic links.
+The configured Mac mirror root can be a symbolic link.
+The receiver checks the identity of the directory that the configured root selects.
+A fixed offload receive checks the holder receipt, the held dispatch fence, and the checkout identity.
+
+The receiver takes the Mac repository group hold before the publication and mirror leases.
+The destination must have a publication name.
+The receiver checks that the move lease covers that name before it creates parents or changes metadata.
+Recovery closes the shared descriptor that the launcher transferred.
+The launcher repeats the checks and takes the exclusive group lease.
+Another shared holder blocks recovery and keeps the pending authority intact.
+The receiver starts the command in the pinned checkout.
+An rsync receiver uses a relative destination in that checkout.
+The receiver checks that it can inspect process groups before it starts the transfer.
+It holds the leases while it checks for active children after the leader exits.
+Before transfer, a separate process takes copies of the lease descriptors.
+If a scan fails or cleanup exceeds its time limit, the receiver sends a stop signal and reports failure.
+The separate process then holds the leases until the kernel reports that the group no longer exists.
+A disconnect interrupts the transfer only if the group still has active members.
+If the leader returned success and the group ended, the order of the two pipe closures does not affect success.
+It retires recovered removal authority after the transfer succeeds.
 
 ## Publication root record
 

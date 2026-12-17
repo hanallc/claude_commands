@@ -361,9 +361,7 @@ To limit memory for the detached command, use this scope form.
 systemd-run --user --scope --collect -q -p MemoryMax=<cap> -- <command>
 ```
 
-`start` checks for a live twin before it applies `config/detached_runs.conf` `live_run_limit` to that worker.
-At the limit, exit 4 starts nothing and names the live runs on stderr.
-Wait for a run's result as the next message, or put more files in one run.
+Each successful `start` creates a separate run, even for the same command and files.
 Exit 3 means the caller has no registered worker route; only that exit permits attached execution.
 
 For `herdr`, keep the pane and native session during detached work.

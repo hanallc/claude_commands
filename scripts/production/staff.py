@@ -51,7 +51,7 @@ from scripts.agents.staff_record import (
 )
 from scripts.lib import conf, git_files, ssh_text
 from scripts.production.development_roles import (
-    BaseKind, base_kind, document_job_admits, document_job_caller_kind, is_test_kind, is_test_role, staff_kind,
+    BaseKind, base_kind, document_job_caller_kind, is_test_kind, is_test_role, staff_kind,
 )
 
 # The status line imports this module on each refresh. Defer imports for other paths.
@@ -273,12 +273,9 @@ class StaffSlotBusy(StaffRefused):
     """Another operation holds the member slot."""
 
 
-class DocumentJobsClosed(StaffRefused):
-    """The live setting does not admit new document jobs."""
-
-
 DOCUMENT_JOB_STAFF_HELP = "Run `~/.claude/scripts/lib/py ~/.claude/scripts/production/staff.py show --live` to check the current staff rows."
-HELD_DESIGN_HELP = "Run `~/.claude/scripts/lib/py ~/.claude/scripts/astra/design_roles.py list` to find a held role."
+HELD_DESIGN_HELP = ("Use --resume only for an existing held role. Omit --resume to start a fresh job. "
+                    + "Run `~/.claude/scripts/lib/py ~/.claude/scripts/astra/design_roles.py list` to list held roles.")
 ASTRA_REVIEW_HELP = ("A producer starts an Astra designer with astra_review.py: write a brief file, then run "
                      "`~/.claude/scripts/lib/py ~/.claude/scripts/astra/astra_review.py <brief file> <focus words>` in the background.")
 
@@ -2888,8 +2885,6 @@ def _remote(arguments: list[str], *, input_text: str | None = None, machine: str
     if done.returncode == 2:
         if reason.startswith("StaffSlotBusy: "):
             raise StaffSlotBusy(reason.removeprefix("StaffSlotBusy: "))
-        if reason.startswith("DocumentJobsClosed: "):
-            raise DocumentJobsClosed(reason.removeprefix("DocumentJobsClosed: "))
         if reason.startswith("StaffRefused: "):
             raise StaffRefused(reason.removeprefix("StaffRefused: "))
         if reason.startswith("StaffAbsent: "):
@@ -4284,8 +4279,6 @@ def reserve_document_job_host(caller: StaffRow, job_id: str, digest: str, host: 
     plan_paths = _document_job_plan_paths(plan_paths)
     with file_lock.exclusive(path.parent.parent / "reserve.lock"):
         if not path.exists():
-            if not document_job_admits(current.kind):
-                raise DocumentJobsClosed(f"The staff authority uses held design roles. {HELD_DESIGN_HELP}")
             if plan_paths:
                 _require_unclaimed_document_paths(path, plan_paths)
             fields = {"digest": digest, "host": host, "request_digest": request_digest, "plan_paths": list(plan_paths)}

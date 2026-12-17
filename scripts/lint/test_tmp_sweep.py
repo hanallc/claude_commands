@@ -1540,6 +1540,32 @@ thread.join()
 
 
 class ScratchRootTests(TmpSweepCase):
+    def test_dataclass_cache_inside_the_archive_stays_out_of_the_removal_list(self) -> None:
+        archive = copy_record.build_root() / "saved"
+        cache = archive / "x"
+        cache.mkdir(mode=0o700, parents=True)
+        expired = write(cache / "cpython-313" / "code")
+        os.utime(expired, (1, 1))
+        key = build_folders.ARCHIVE_ROOT_KEY
+        _ = write_config_fixture(conf.path("build_folders"), f"{key}={archive}\n{key}.natedev={archive}\n")
+        self.assertEqual(cache.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(cache.stat().st_uid, os.getuid())
+        with mock.patch.object(tmp_sweep, "listing", side_effect=AssertionError("entered the archive")):
+            self.assertEqual(tmp_sweep.prune_dataclass_code(str(cache), 3 * DAY, 1, tmp_sweep.Sweep(), plan=self.plan), 0)
+
+    def test_archive_stays_even_when_selected_as_the_scratch_root(self) -> None:
+        build = copy_record.build_root()
+        archive = build / "archive"
+        (archive / "x").mkdir(parents=True)
+        key = build_folders.ARCHIVE_ROOT_KEY
+        _ = write_config_fixture(conf.path("build_folders"),
+                                 f"{key}={archive}\n{key}.natedev={archive}\n")
+        with mock.patch.dict(os.environ, {copy_record.ROOT_ENV: str(archive)}):
+            self.assertTrue(scratch.protected_build_path(archive / "x"))
+            roots = tmp_sweep.Roots((), (), (), scratch=(str(archive),))
+            with mock.patch.object(tmp_sweep, "listing", side_effect=AssertionError("entered the archive")):
+                self.assertEqual(list(roots.entries(str(archive))), [])
+
     def test_open_tasks_use_the_configured_idle_limit(self) -> None:
         self.now = float(int(self.now))
         idle_seconds = DAY

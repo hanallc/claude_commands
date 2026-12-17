@@ -6144,7 +6144,7 @@ class ActionTest(unittest.TestCase):
         allocated = the_list.add(other.id, "New keeper's item", owner=staff.StaffId(DEMO_ID), source="test", changes={})
         self.assertEqual(allocated.id, "L1")
         self.assertEqual(run(*args, "--write", *backup),
-                         (1, "", "The List keeper changed after backup. Create a new backup.\n"))
+                         (1, "", "The List producer changed after backup. Create a new backup.\n"))
         self.assertEqual(self.path.read_text(), LIST)
         self.assertEqual(the_list.change_item_records(), {"L1": list_records.ScannedListRow(other.id, allocated)})
 

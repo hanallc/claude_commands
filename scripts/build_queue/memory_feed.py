@@ -7,6 +7,8 @@ except FileNotFoundError:
     pass
 
 import argparse
+import ctypes
+import gc
 import hashlib
 import html
 import importlib
@@ -68,7 +70,7 @@ from scripts.build_targets.execution_transport import MAC_LINUX_TRANSFER_ALLOWAN
 from scripts.build_queue.queue_evidence import service_activity_text, step_labels
 from scripts.build_queue import admission_alerts
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_state, head_facts, kill_action, queue_view
-from scripts.build_queue.admission_wire import MAC_ASSIGNMENT_HOLD_PREFIX, ReservedCloudSlot
+from scripts.build_queue.admission_wire import ReservedCloudSlot
 from scripts.build_queue.queue_lines import plain, step_owner_name, step_text
 from scripts.build_queue.snapshot_codec import owner_name, row_what
 from scripts.build_queue.queue_view import reason_phrase
@@ -2528,17 +2530,41 @@ class ReportFile:
     version: str
 
 
-def report_file(report: ReportSections | charts.IndexUnavailable,
-                costs: aws_costs.AwsCosts | None = None,
-                schedule: scheduled_runs.Timeline | scheduled_runs.TimelineUnavailable | None = None) -> ReportFile:
+def report_body(report: ReportSections | charts.IndexUnavailable, costs: aws_costs.AwsCosts | None) -> str:
+    """Keep the encoded charts and costs until the next cost refresh."""
     payload = codec.snapshot_value(report)
     assert isinstance(payload, dict)
     if costs is not None:
         payload["aws_costs"] = costs
-    if schedule is not None:
-        payload["scheduled_runs"] = schedule
-    text = json.dumps(payload, separators=(",", ":"))
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def schedule_field(schedule: scheduled_runs.Timeline | scheduled_runs.TimelineUnavailable) -> str:
+    return ',"scheduled_runs":' + json.dumps(schedule, separators=(",", ":"))
+
+
+def published_report(body: str, schedule: str) -> ReportFile:
+    """A late schedule can replace its own field without a new cost read."""
+    text = body[:-1] + schedule + "}" if schedule else body
     return ReportFile(text, hashlib.sha256(text.encode()).hexdigest()[:REPORT_VERSION_LENGTH])
+
+
+def report_file(report: ReportSections | charts.IndexUnavailable,
+                costs: aws_costs.AwsCosts | None = None,
+                schedule: scheduled_runs.Timeline | scheduled_runs.TimelineUnavailable | None = None) -> ReportFile:
+    return published_report(report_body(report, costs), schedule_field(schedule) if schedule is not None else "")
+
+
+def release_refresh_memory() -> None:
+    """Release cycles and return free heap pages when the allocator supports it."""
+    _ = gc.collect()
+    try:
+        trim = ctypes.CDLL(None).malloc_trim
+    except (AttributeError, OSError):
+        return
+    trim.argtypes = [ctypes.c_size_t]
+    trim.restype = ctypes.c_int
+    _ = cast(int, trim(0))
 
 
 class SwapTotals(TypedDict):
@@ -3300,7 +3326,7 @@ def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
             reason = wait_why(local_cause) if destination.provider == "local" else "eligible"
         else:
             reason = placement.candidate_reason_words(state.reason)
-            if destination.provider == "mac" and reason.startswith(MAC_ASSIGNMENT_HOLD_PREFIX):
+            if destination.provider == "mac" and reason.startswith(placement.MAC_ASSIGNMENT_HOLD_PREFIX):
                 mac_assignment_wait = True
             if reason == placement.PLACEMENT_REASON_TEXT["busy"]:
                 reason = "busy"
@@ -5156,8 +5182,9 @@ def bump_notices(directory: Path, zone: tzinfo, progress: person_actions.BumpPro
 
 
 def move_progress(directory: Path) -> person_actions.BumpProgress:
+    """Keep only the offset and refusals after the ledger reader validates all moves."""
     try:
-        return person_actions.bump_progress(directory)
+        return replace(person_actions.bump_progress(directory), moves={})
     except (OSError, ValueError, TypeError) as error:
         print(f"builds: cannot read applied bumps: {error}", file=sys.stderr)
         return person_actions.BumpProgress()
@@ -5167,6 +5194,7 @@ def move_progress(directory: Path) -> person_actions.BumpProgress:
 def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
             report_version: str = "", holders: TokenHolders | TokenHoldersUnknown = NO_TOKEN_DUMP_YET,
             *, program_memory: program_memory_feed.ProgramMemoryFeed | None = None,
+            staff_source: Callable[[], staff_names.StaffNames] = staff_names.read,
             ci_history: CIRunnerHistory | None = None,
             outside_cpu: OutsideCpuReadings | None = None,
             outside_sampled_at: float | None = None,
@@ -5178,7 +5206,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     if isinstance(configuration, conf.UseConfiguredValue):
         configuration = read_configuration()
     names = read_step_names()
-    staff_display = staff_names.read()
+    staff_display = staff_source()
     admission = root() / "admission"
     with codec.snapshot_staff(staff_display.members):
         published = queue_snapshot.read_view_snapshot(admission)
@@ -6193,11 +6221,12 @@ def main(argv: Sequence[str]) -> int:
     last_refresh_request = ""
     next_report_at = 0.0
     schedule = scheduled_runs.ScheduledRuns()
-    timeline: scheduled_runs.Timeline | scheduled_runs.TimelineUnavailable | None = None
+    timeline = ""
     timeline_refresh = None
     timeline_due = False
-    report_sections: ReportSections | charts.IndexUnavailable = charts.IndexUnavailable("Report is not ready.")
+    body = ""
     report_costs: aws_costs.AwsCosts | None = None
+    feed_names = staff_names.FeedStaffNames()
     limit_refresh = limits_view.LimitsRefresh(configuration.report_refresh_seconds, configuration.token_dump_seconds)
     mac_refresh = limits_view.MacRefresh(configuration.interval_seconds)
 
@@ -6233,6 +6262,8 @@ def main(argv: Sequence[str]) -> int:
                 print(f"Builds: cannot read AWS costs: {error}", file=sys.stderr)
                 if report_costs is None:
                     report_costs = aws_costs.empty_costs(instant)
+            body = report_body(report_sections, report_costs)
+            del report_sections
             last_refresh_request = requested
             next_report_at = now + configuration.report_refresh_seconds
         # Keep the refresh due while the previous read is pending.
@@ -6244,24 +6275,26 @@ def main(argv: Sequence[str]) -> int:
             if timeline_due and timeline_refresh is None:
                 timeline_due = False
                 if args.once:
-                    timeline = schedule.refresh(datetime.now(UTC))
+                    timeline = schedule_field(schedule.refresh(datetime.now(UTC)))
                 else:
                     timeline_refresh = scheduled_runs.start_refresh(schedule, datetime.now(UTC))
             if completed is None and timeline_refresh is not None and timeline_refresh.done():
                 completed, timeline_refresh = timeline_refresh, None
             if completed is not None:
-                timeline = completed.result()
+                timeline = schedule_field(completed.result())
                 refresh_report = True
         except Exception as error:
             print(f"Scheduled runs: {error}", file=sys.stderr)
-            timeline = {"error": "Scheduled runs are unavailable."}
+            timeline = schedule_field({"error": "Scheduled runs are unavailable."})
             refresh_report = True
         if refresh_report:
-            report = report_file(report_sections, report_costs, timeline)
+            completed = None
+            report = published_report(body, timeline)
             if report.version != report_version:
                 # The report goes first, so memory.json never names a report that is not written.
                 write_text_atomic(configuration.output_folder / REPORT_NAME, report.text, new_file_mode=0o644)
                 report_version = report.version
+            del report
         try:
             if now >= next_mac_at:
                 queue_view.refresh_mac_builds()
@@ -6269,6 +6302,7 @@ def main(argv: Sequence[str]) -> int:
                     mac_reading = queue_view.read_mac_builds()
                     notify_unplaced_mac_runs(mac_reading, notified_mac_runs)
                     notify_mac_script_sources(mac_reading)
+                    del mac_reading
                 next_mac_at = now + queue_view.mac_activity_refresh_seconds()
             if now >= next_tokens_at:
                 # Read the dump that the previous request wrote, then ask for the next one.
@@ -6279,7 +6313,8 @@ def main(argv: Sequence[str]) -> int:
                 # Count from after the request, so slow reads before it never shorten the interval.
                 next_tokens_at = time.monotonic() + configuration.token_dump_seconds
             payload: MemoryPage | RetainedReading | PageUnavailable = reading(configuration, report_version, holders,
-                program_memory=program_memory, ci_history=ci_history, outside_cpu=outside_cpu, outside_sampled_at=now,
+                staff_source=feed_names.read, program_memory=program_memory, ci_history=ci_history,
+                outside_cpu=outside_cpu, outside_sampled_at=now,
                 step_cpu=step_cpu, merge_archive=merge_archive,
                 limit_source=limit_source, mac_source=mac_source)
             last_good = payload
@@ -6298,6 +6333,9 @@ def main(argv: Sequence[str]) -> int:
                         _ = expired.pop("cpu_share", None)
                         payload["walk"][index] = expired
         write_text_atomic(target, page_json(payload), new_file_mode=0o644)
+        del payload
+        if refresh_report:
+            release_refresh_memory()
         if args.once:
             return 0
         time.sleep(configuration.interval_seconds)

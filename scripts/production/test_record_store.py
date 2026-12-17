@@ -49,7 +49,7 @@ class NumberedRecordsTests(unittest.TestCase):
                 self.assertIsNone(record_store.list_keeper(settings, members))
                 with self.assertRaises(ValueError) as raised:
                     _ = record_store.list_keeper_row(settings, members)
-                self.assertEqual(str(raised.exception), f"The List keeper is unavailable: page.list.owner is {keeper}, and {cause}. "
+                self.assertEqual(str(raised.exception), f"The List producer is unavailable: page.list.owner is {keeper}, and {cause}. "
                                  + f"Check the row with: {staff.row_check(keeper)}")
         self.assertEqual(record_store.list_keeper_row(settings, staff.StaffSnapshot((producer,))), producer)
 
@@ -65,7 +65,7 @@ class NumberedRecordsTests(unittest.TestCase):
             text = str(raised.exception)
             self.assertTrue(text.startswith("page.list.owner in config/console.conf gives no List producer staff ID: "), text)
             self.assertTrue(text.endswith(f"{cause}. {check}"), text)
-            with self.assertRaisesRegex(ValueError, "^The List keeper is unavailable: page.list.owner in config/console.conf"):
+            with self.assertRaisesRegex(ValueError, "^The List producer is unavailable: page.list.owner in config/console.conf"):
                 _ = record_store.list_keeper_row(conf.read("console"), staff.StaffSnapshot(()))
 
     def test_the_list_producer_row_counts_a_row_with_an_exit_record(self) -> None:

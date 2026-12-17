@@ -852,9 +852,6 @@ class PlacementResourceWait:
     aws_gate_refusal: records.AwsGateRefusal = field(default_factory=lambda: records.NoAwsGateRefusal(), kw_only=True)
 
 
-MAC_ASSIGNMENT_HOLD_PREFIX = "held by "
-
-
 @dataclass(frozen=True)
 class PlacementWait:
     """The wait holds candidate eligibility, queue position, and provider diagnostics."""

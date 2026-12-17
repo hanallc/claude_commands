@@ -1661,6 +1661,22 @@ class FixedFolderRouteTests(unittest.TestCase):
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, self.environment, clear=True)))
         self.checkout = home / "build/hana/mac"
 
+    def test_mac_coordinator_uses_configured_mirror_root(self) -> None:
+        settings = self.root / "mac_test.conf"
+        config = eligibility.read_config(settings)
+        request = offload.OffloadRequest(self.root, "hana", "call", offload.NO_RESULT_FILE, (),
+                                         owner="verify", holder_session="fixture")
+        token = offload.offload_fixed_folder.set(offload.HeldOffloadFolder(self.checkout))
+        self.addCleanup(offload.offload_fixed_folder.reset, token)
+
+        for root in ("coordinator-mirrors", "state/other-mirrors"):
+            with self.subTest(root=root):
+                _ = write_config_fixture(settings, f"mirror_root=~/{root}\n")
+                coordinator = offload.request_mirror(config, request, HANA)
+                transfer = offload.request_remote_folder(config, request, HANA)
+                self.assertEqual(coordinator.path, f"{root}/hana")
+                self.assertEqual(transfer.path, str(self.checkout))
+
     def test_fixed_holder_reserves_the_checkout_before_the_legacy_lease(self) -> None:
         names = build_folders.path_change_names((self.checkout,))
         self.assertEqual(len(names), 1)

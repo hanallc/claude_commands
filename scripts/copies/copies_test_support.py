@@ -11,7 +11,7 @@ import unittest
 from scripts.copies import remote_copy_records
 from scripts.build_targets.target_config import lane_key
 from scripts.copies import copies
-from scripts.lib import build_folders, conf
+from scripts.lib import build_folders, conf, folder_publication
 from scripts.lib.build_copies_test_support import private_copy_config
 from scripts.lint import memory_test_support
 
@@ -96,6 +96,17 @@ def fake_remote_removal(mirrors: Sequence[remote_copy_records.RemoteMirror]) -> 
 
     with mock.patch.object(copies, "remove_remote_mirror", side_effect=remove_record) as remove:
         yield remove
+
+
+def activate_fixture_receive(root: Path) -> Path:
+    """Install the drain confirmation only in private publication state."""
+    state = folder_publication.publication_state((root,))
+    if folder_publication.FIXTURE_PUBLICATION_DIR not in state.parts or not state.is_relative_to(root):
+        raise ValueError(f"{state}: expected private fixture state under {root}")
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    record = state / "mirror-receive"
+    _ = record.write_bytes(folder_publication.receive_activation())
+    return record
 
 
 def mirror_arguments(mirror: remote_copy_records.RemoteMirror, action: str) -> copies.CopyArguments:

@@ -52,7 +52,6 @@ from scripts.agents.detached_run_record import (
     is_detached_run_record, read_detached_record_if_present,
     read_detached_stop_fields as _read_stop_fields, with_confirmed_detached_stop,
 )
-from scripts.buildlog import treekey
 from scripts.lib import (atomic_file, cancellation, conf, process_group, process_start, process_stop, unit_runs,
                          verify_script_pin)
 from scripts.lib.atomic_file import write_text_atomic
@@ -172,8 +171,6 @@ DELIVER_MODULES: Final = _ENTRY_MODULES | {"scripts.lib.process_stat", "scripts.
 
 # Exit status of `start` when no worker or director owns the run: run the command attached.
 NOT_A_DETACHED_WORKER = 3
-# A worker at its live-run limit must keep its command pending, never run it attached.
-LIVE_RUN_LIMIT_REACHED = 4
 # The attached Verify owner removes its copy after this refusal.
 PINNED_SUPERVISOR_START_FAILED = 125
 PINNED_SUPERVISOR_PID_WRITE_FAILED = 126
@@ -2427,40 +2424,13 @@ def _run_candidates(runs: Path, *, scan_records: bool, slice_units: Collection[s
     return paths
 
 
-def live_twin(runs: Path, identity: staff.StaffId, command: list[str], tree_key: str, *,
-              item: ItemRecord | None = None) -> RunRecord | None:
-    """A pending run for the same worker, command, folder and tree key.
-    After an interrupt on 2026-10-21, hana_catalyst-inspectors started its lint run three times
-    on one tree; each run took memory, the cargo token and build time."""
-    if not identity or not tree_key:
-        return None
-    for path in _run_record_paths(runs):
-        raw = worker_lifecycle.read_json_object(path)
-        if (raw.get("staff_id") == identity and raw.get("command") == command and raw.get("tree_key") == tree_key
-                and (item is None or raw.get("item") in (None, item.payload()))
-                and _command_can_still_run(path, raw)):
-            return cast(RunRecord, cast(object, raw))
-    return None
-
-
 def _command_can_still_run(path: Path, raw: dict[str, object]) -> bool:
-    """Protect a duplicate start while the command can still run."""
+    """Check whether the supervisor or its command can still run."""
     if raw.get("status") != "running":
         return False
     pid = _integer(raw.get("pid"))
     return (_run_is_pending(path, raw, lambda owner: detached_run_process.supervises(owner, path))
             or (pid > 0 and not _command_has_ended(raw, pid)))
-
-
-def _ambiguous_legacy_twin(runs: Path, name: str, command: list[str], tree_key: str) -> Path | None:
-    if not tree_key:
-        return None
-    for path in _run_record_paths(runs):
-        raw = worker_lifecycle.read_json_object(path)
-        if (not raw.get("staff_id") and raw.get("worker") == name and raw.get("command") == command
-                and raw.get("tree_key") == tree_key and _command_can_still_run(path, raw)):
-            return path
-    return None
 
 
 def worker_runs(runs: Path, worker: str, *, since: float = 0) -> list[RunRecord]:
@@ -3865,7 +3835,6 @@ def command_start(args: argparse.Namespace) -> int:
         return 2
     runs.mkdir(parents=True, exist_ok=True)
     cwd = os.getcwd()
-    tree_key = treekey.tree_key(cwd) or ""
     reaped = OrphanReapResult()
     cleanup_log: Path | None = None
     finish_source = _main_checkout(Path(__file__).resolve().parents[2])
@@ -3899,30 +3868,8 @@ def command_start(args: argparse.Namespace) -> int:
                 print(f"detached_runs: {session_dir}: {refusal}", file=sys.stderr)
                 return 2
             reaped = _reap_orphans_locked(runs)
-            if twin := live_twin(runs, identity, command, tree_key, item=item):
-                started = time.strftime("%H:%M:%S", time.localtime(twin["started_at"]))
-                print(f"run {twin['run_id']} is already running for {name} on these files (started {started}, "
-                      + f"log {twin['log']}); started nothing; its result arrives as your next message")
-                return 0
-            if legacy := _ambiguous_legacy_twin(runs, name, command, tree_key):
-                print(f"detached_runs: {legacy}: a matching run has no owner staff ID; started nothing", file=sys.stderr)
-                return 2
             try:
-                settings = conf.read("detached_runs")
-                limit = settings.whole("live_run_limit")
-            except conf.Unusable as error:
-                print(f"detached_runs: {error}", file=sys.stderr)
-                return 2
-            active = live_runs(runs, name, identity=identity)
-            if len(active) >= limit:
-                details = "\n".join(f"  {run['run_id']}: {run['label']}" for run in active)
-                print(f"detached_runs: live-run limit {limit} reached for {name}; started nothing.\n"
-                      + f"Live runs:\n{details}\n"
-                      + "Wait for a run's result; it arrives as your next message. "
-                      + "Or put more files in one run.", file=sys.stderr)
-                return LIVE_RUN_LIMIT_REACHED
-            try:
-                retry_delay = settings.number("result_push_retry_seconds")
+                retry_delay = conf.read("detached_runs").number("result_push_retry_seconds")
             except conf.Unusable as error:
                 print(f"detached_runs: {error}", file=sys.stderr)
                 return 2
@@ -3939,7 +3886,7 @@ def command_start(args: argparse.Namespace) -> int:
                 "staff_id": identity, "label": label, "command": command,
                 "kind": kind.value,
                 "log": str(log_path), "started_at": time.time(), "pid": 0,
-                "director_dir": director_dir, "done_message_file": done_file, "tree_key": tree_key,
+                "director_dir": director_dir, "done_message_file": done_file,
                 "shell_waiter": True, "machine_finisher": True, "finish_source_root": str(finish_source),
             }
             if item is not None:
@@ -5063,9 +5010,22 @@ def _result_retry_pending(record: RunRecord) -> bool:
     return _needs_pane_input_retry(record) and not (_failed_pane_attempt(record) and record.get("push_alert_attempted"))
 
 
+def _missing_result_attempt(record: RunRecord) -> PaneResultAttempt | None:
+    """Only a missing result with a saved submission can use the timed retry."""
+    if (record.get("delivery") != UNCONFIRMED_WORKER_RESULT + "the worker transcript has no result receipt"
+            or record.get("self_stop") or record.get("stop_reason") or record.get("push_alert_attempted")
+            or "worker_result_receipt" in record):
+        return None
+    attempt = record.get("worker_result_attempt")
+    submitted: object = attempt.get("submitted_at") if attempt else None
+    if isinstance(submitted, (int, float)) and not isinstance(submitted, bool) and 0 < submitted < math.inf:
+        return attempt
+    return None
+
+
 def _waits_for_worker(record: RunRecord) -> bool:
-    """Only a worker event can change readiness or confirm pane input."""
-    if record.get("push_alert_delivery") or _needs_stopped_result_completion(record):
+    """Leave readiness checks to worker events. Keep a timer for missing result input."""
+    if record.get("push_alert_delivery") or _needs_stopped_result_completion(record) or _missing_result_attempt(record):
         return False
     delivery = record.get("delivery", "")
     return (_awaits_pane_receipt(record) or delivery == LEGACY_WORKER_READINESS_FAILURE
@@ -5352,7 +5312,23 @@ def _check_pane_attempt(path: Path, record: RunRecord, membership: staff.StaffSn
         return next_attempt
     if not state.status.idle:
         return PaneAttemptFollowUp.CHECK_AGAIN
-    limit = conf.read("detached_runs").whole("result_push_retries")
+    limits = conf.read("detached_runs")
+    limit = limits.whole("result_push_retries")
+    if (may_have_sent_input and isinstance(member, staff.StaffRow) and record.get("push_retries", 0) < limit
+            and (attempt := _missing_result_attempt(record))):
+        from scripts.lib import file_lock
+        from scripts.production import worker_admission
+
+        backend = membership.backends.get(member.id)
+        if (isinstance(backend, staff.CodexBackend) and member.current_session == attempt.get("session")
+                and time.time() - attempt["submitted_at"] >= limits.number("result_push_retry_seconds")):
+            source = worker_admission.transcript_source(member, backend).resolve(strict=True)
+            if str(source) == attempt.get("transcript_path") and file_lock.device_key(source) == attempt.get("transcript_identity"):
+                # The next attempt checks the transcript and the current pass again before it sends input.
+                retry = FAILED_WORKER_SUBMISSION + "the idle worker did not record the result"
+                if _save_delivery(path, retry, if_current=record.get("delivery", "")) == retry:
+                    return PaneAttemptFollowUp.RETRY_INPUT
+                return PaneAttemptFollowUp.CHECK_AGAIN
     with _delivery_lock(path), record_lock(path):
         current = _read_record(path)
         if current.get("delivery") != record.get("delivery"):
@@ -5421,6 +5397,8 @@ def _retry_result_delivery_once(path: Path) -> RunRecord | SupervisedResultPrune
                         follow_up = _check_pane_attempt(path, record, staff.snapshot())
                 except BlockingIOError:
                     return RetryResultDelivery.AGAIN
+            if follow_up is PaneAttemptFollowUp.RETRY_INPUT:
+                _ = deliver(_read_record(path), command_result(record))
             _send_staged_push_alert(path, check_receipt=True)
             if follow_up is PaneAttemptFollowUp.WORKER_GONE:
                 current = _read_record(path)
@@ -6448,7 +6426,7 @@ def command_reap(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     verbs = parser.add_subparsers(dest="verb", required=True)
-    start = verbs.add_parser("start", help="run a command detached unless the caller already has the same run live")
+    start = verbs.add_parser("start", help="run a command detached and deliver its result when it finishes")
     _ = start.add_argument("--session-dir", default="")
     _ = start.add_argument("--to", default="")
     _ = start.add_argument("--director-dir", default="", help="the run folder whose director hears results")
