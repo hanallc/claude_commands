@@ -457,3 +457,9 @@ linus 21:12 EST Dec 2, an exception to nate's pause. nate 21:09: "it should not 
 3. Cut 3 (tip 030f01ae00): a Mac that ssh does not reach is named in the closing line.
 
 Open: morty's live test after main; the Mac cause it reports decides any cut 4.
+
+## Phase rcpt — delayed Codex result receipt (List 2978)  · status: done (on main 51a24cfce1)
+builds 18:05 +07 Dec 17: 20 detached records said "no result receipt" although the result arrived.
+
+1. Cause: send.py read the Codex transcript too early after the prompt returned (send.py:8830, detached_runs.py:4613).
+2. Fix (tip postmaster-rcpt-r1 223eb57955): watch the transcript after the prompt returns and read the submission boundary again when Codex appends the result. A missing result is retried on the same idle worker after the configured delay.
