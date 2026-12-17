@@ -5382,9 +5382,9 @@ class ChangePageTests(unittest.TestCase):
               patch.object(unrouted_alert, "message_outcome", side_effect=outcomes) as transport,
               patch.object(change_page, "alert_delivery_failures", return_value=False) as alert):
             change_page.deliver(delivery, status)
-            self.assertFalse(status.has_deferred_questions())
+            self.assertFalse(status.has_deferred_studio_notices())
             self.assertIsInstance(status.failed_delivery(delivery.page, delivery.row), change_page.FailedDelivery)
-            change_page.recover_deferred_questions(status)
+            change_page.recover_deferred_studio_notices(status)
             change_page.recover_pending(change_page.DeliveryStatus(self.root))
         alert.assert_called_once()
         self.assertEqual(transport.call_count, count)
@@ -5398,10 +5398,10 @@ class ChangePageTests(unittest.TestCase):
               patch.object(unrouted_alert, "message_outcome", return_value=(pending, pending.header.detail)) as transport):
             change_page.deliver(delivery, status)
             change_page.recover_pending(change_page.DeliveryStatus(self.root))
-            change_page.recover_deferred_questions(status)
+            change_page.recover_deferred_studio_notices(status)
         self.assertEqual(transport.call_count, len(delivery.recipients))
         self.assertTrue(all("--urgent" in call.args for call in transport.call_args_list))
-        self.assertFalse(status.has_deferred_questions())
+        self.assertFalse(status.has_deferred_studio_notices())
         question = status.slots(delivery.page, delivery.row).question
         assert isinstance(question, change_page.OpenQuestion)
         self.assertIsInstance(question.delivery, change_page.NoDelivery)
@@ -5417,7 +5417,7 @@ class ChangePageTests(unittest.TestCase):
             change_page.deliver(delivery, status)
         failures = cast(list[change_page.DeliveryFailure], alert.call_args.args[0])
         self.assertEqual({failure.error for failure in failures}, {"send.py: the roster entry cannot receive messages"})
-        self.assertFalse(status.has_deferred_questions())
+        self.assertFalse(status.has_deferred_studio_notices())
 
     def test_review_question_does_not_read_retry_settings(self) -> None:
         status = change_page.DeliveryStatus(self.root)

@@ -4025,8 +4025,6 @@ def _replay_ask(keeper: staff.StaffId, item: list_records.ListItem, receipt: lis
             return change_page.NoMessageDelivery()
         if isinstance(view, change_page.QuestionSendPermitted) and view.state is not delivery_state.QuestionSendState.FAILED:
             return change_page.ready_and_claim_question(status, path, attempt, saved)
-        if isinstance(view, change_page.ResendBlocked):
-            status.defer_question(path)
         return change_page.question_envelope(page, attempt)
 
 
@@ -4538,9 +4536,8 @@ def _submit_action(root: Path, keeper: staff.StaffId, identity: str, request: st
             if picture_links.same_request_words((receipt.form_words, legacy_words)):
                 saved_words = legacy_words
         notice = the_list.PageItemNotice(request, message, "remove", saved_words, recipient=recipient)
-        with list_question_delivery.lock_questions(keeper, identity, item.questions):
-            changed = the_list.close(keeper, identity, words or "Closed by nate on the Studio.", source=list_records.PAGE_SOURCE,
-                                     notice=notice, schedule_scope=submitted.scope, expected_schedule=expected)
+        changed = the_list.close(keeper, identity, words or "Closed by nate on the Studio.", source=list_records.PAGE_SOURCE,
+                                 notice=notice, schedule_scope=submitted.scope, expected_schedule=expected)
     elif action == "park":
         if until != list_records.ParkUntilDelivered.DELIVERED and list_records.ISO_TIME.fullmatch(until) is None:
             raise question_record.AnswerRefused("choose Until delivered, a parking date, or a time with a UTC offset")

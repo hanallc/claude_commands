@@ -144,7 +144,7 @@ class PageQuestionTests(unittest.TestCase):
         assert isinstance(delivery.job, change_page.QuestionJob)
         return delivery.job
 
-    def test_failed_delivery_keeps_the_question_for_a_retry(self) -> None:
+    def test_user_can_ask_again_after_a_final_refusal(self) -> None:
         with (patch.object(change_page, "send_question", return_value=question_outcome("refused", "owner offline")) as sender,
               patch.object(change_page, "alert_delivery_failures")):
             delivery = self.ask()
@@ -157,6 +157,10 @@ class PageQuestionTests(unittest.TestCase):
         failed = self.attempt(delivery)
         self.assertEqual((failed.state, failed.attempt_id, failed.error),
                          (delivery_state.QuestionSendState.FAILED, delivery.attempt, "owner offline"))
+        with patch.object(change_page, "send_question") as automatic:
+            change_page.recover_review_messages(self.status)
+            change_page.recover_deferred_studio_notices(self.status)
+        automatic.assert_not_called()
         retry = self.ask()
         self.assertNotEqual(retry.attempt, delivery.attempt)
         self.assertEqual(self.attempt(retry).message_id, failed.message_id)
@@ -359,7 +363,7 @@ class PageQuestionTests(unittest.TestCase):
                 self.assertEqual(send.call_args_list, [call(result.recipient_id, result.message, result.message_id)])
                 path = self.status.path(delivery.page, delivery.row)
                 self.assertNotIn('"resend_requests"', path.read_text())
-                self.assertFalse(self.status.has_deferred_questions())
+                self.assertFalse(self.status.has_deferred_studio_notices())
                 if outcome == "skipped":
                     self.assertEqual(result.receipt, delivery_state.QuestionSendReceipt("sent", "fixture receipt"))
 
@@ -379,7 +383,7 @@ class PageQuestionTests(unittest.TestCase):
                 result = self.attempt(delivery)
                 self.assertEqual(result.state, expected)
                 self.assertEqual(result.error, "send.py: the roster entry cannot receive messages")
-                self.assertFalse(self.status.has_deferred_questions())
+                self.assertFalse(self.status.has_deferred_studio_notices())
 
     def test_an_empty_question_does_not_write_or_claim(self) -> None:
         with self.assertRaisesRegex(question_record.AnswerRefused, 'Enter a question first'):

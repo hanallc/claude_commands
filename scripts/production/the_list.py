@@ -460,6 +460,21 @@ def save_question_history(keeper: staff.StaffId, before: ListItem, history: str,
         _write_projected_list_item(store, before.id, fields, body)
 
 
+def open_question_ids(item: ListItem) -> frozenset[str]:
+    return frozenset(question.question_id for question in item.questions if question.answer is None)
+
+
+@contextmanager
+def _question_locks(source: Path, ids: frozenset[str], *, wait: bool = True) -> Generator[None]:
+    """Take locks in order. Never wait for a question while holding the List lock."""
+    with ExitStack() as locks:
+        for identity in sorted(ids):
+            lock = locks.enter_context(exclusive(question_record.lock_path(source, identity), wait=wait))
+            if lock is LockResult.BUSY:
+                raise ListError("The question is in use. Try again.")
+        yield
+
+
 def save_message(
     keeper: staff.StaffId, identity: str, *, sender: staff.StaffId | list_exchange.Nate,
     action: list_exchange.ConversationAction, words: str, reply_to: str = "", request: str,
@@ -472,7 +487,15 @@ def save_message(
     supersedes: frozenset[str] | None = None, reserved_questions: tuple[str, ...] = (),
 ) -> SavedMessage | None:
     """Save the conversation before a caller claims delivery."""
-    with (_LockedListStore.hold(keeper) if locked_store is None else nullcontext(locked_store)) as locked:
+    targets = supersedes or frozenset()
+    if locked_store is None:
+        source_path = item_store(keeper).path(identity)
+    else:
+        source_path = locked_store.records().path(identity)
+        if source_path == locked_store.guarded_source:
+            targets -= locked_store.guarded_questions
+    with (_question_locks(source_path, targets, wait=locked_store is None),
+          (_LockedListStore.hold(keeper) if locked_store is None else nullcontext(locked_store)) as locked):
         store = locked.records()
         item = list_records.load_from_store(store, identity, list_records.kept_zone())
         conversation = message_conversation(item, keeper, source=source)
@@ -3913,7 +3936,10 @@ def save_question_registration(record: update_registration.QuestionRecord) -> No
                 raise ListError("Cannot save the answer.")
             item = saved.item
         if record.status == "closed" and item.state is not ItemState.CLOSED:
-            item = _move_question(_close_conversation(item), QuestionMove.FILE, ItemState.CLOSED, now(), PAGE_SOURCE)
+            with _question_locks(record.path, open_question_ids(item), wait=False):
+                item = _move_question(_close_conversation(item), QuestionMove.FILE, ItemState.CLOSED, now(), PAGE_SOURCE)
+                _save(store, replace(item, question_registration=update_registration.question_metadata(record)))
+            return
         elif pending is not None and item.conversation is not None and (record.supersedes or not any(
                 message.recipient is not None and message.words == pending["text"]
                 and message.id not in item.conversation.replies() and message.id not in item.conversation.cancelled
@@ -4552,6 +4578,8 @@ class _LockedListStore:
     """Give access to the store only while its write lock is held."""
 
     item_store: record_store.NumberedRecords | None = None
+    guarded_source: Path | None = None
+    guarded_questions: frozenset[str] = frozenset()
 
     def __new__(cls) -> _LockedListStore:
         raise TypeError("Acquire the List write lock to make a locked store.")
@@ -4572,6 +4600,15 @@ class _LockedListStore:
         if self.item_store is None:
             raise RuntimeError("The List write lock is not held.")
         return self.item_store
+
+
+@contextmanager
+def lock_work_questions(keeper: staff.StaffId, identity: str, ids: frozenset[str]) -> Generator[_LockedListStore]:
+    path = item_store(keeper).path(identity)
+    with _question_locks(path, ids), _LockedListStore.hold(keeper) as locked:
+        locked.guarded_source = path
+        locked.guarded_questions = ids
+        yield locked
 
 
 def locked_store(keeper: staff.StaffId) -> AbstractContextManager[_LockedListStore]:
@@ -8205,7 +8242,8 @@ class _StaffQuestionExchangeReader(Protocol):
 def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words: str, source: str,
                           caller: ListCloseCaller, schedule_scope: ScheduleScope,
                           expected_schedule: ScheduleExpectation | UseCurrentSchedule,
-                          save_close: Callable[[CloseWithoutRunSkip | SkipScheduledQuestionRun], ListItem]) -> ListItem:
+                          save_close: Callable[[CloseWithoutRunSkip | SkipScheduledQuestionRun], ListItem],
+                          guarded: frozenset[str]) -> ListItem:
     requested_words = words
     verifier = cast(Callable[[update_registration.QuestionRecord, ZoneInfo, staff.StaffSnapshot,
                              tuple[list_exchange.FiledExchange, ...]], _StaffQuestionExchangeReader],
@@ -8221,6 +8259,8 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
                 raise ListError("The current session no longer has the same staff row.")
             caller = replace(caller, member=member)
             item = list_records.load(keeper, identity)
+            if not open_question_ids(item) <= guarded:
+                raise ListError("The open question changed. Try the close again.")
             native = question_item_exchanges(item)
             if item.question_kind is not QuestionItemKind.TO_NATE or not native or _native_prompt(native).source_key != key:
                 raise ListError("The source question changed. Try the close again.")
@@ -8365,11 +8405,15 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
         if source in PAGE_SOURCES or list_records.load(keeper, identity).question_kind is QuestionItemKind.TO_NATE:
             source = assigned_to.member.name
 
+    guarded = open_question_ids(list_records.load(keeper, identity))
+
     def save_close(action: CloseWithoutRunSkip | SkipScheduledQuestionRun = CloseWithoutRunSkip.ORDINARY) -> ListItem:
         refusal_prompt = _refusal_prompt(list_records.load(keeper, identity)) if source == PAGE_SOURCE else None
         studio_refusal = refusal_prompt is not None
 
         def edit(item: ListItem, moment: datetime) -> ListItem:
+            if not open_question_ids(item) <= guarded:
+                raise ListError("The open question changed. Try the close again.")
             skips_run = isinstance(action, SkipScheduledQuestionRun)
             if studio_refusal and _refusal_prompt(item) != refusal_prompt:
                 raise ListError("The refusal question changed. Open the item again.")
@@ -8431,18 +8475,19 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
                                  else QuestionMove.CLOSE), refusal=refusal)
         return _record_decision(result).item
 
-    if isinstance(assigned_to, ListCloseCaller) and not studio_remove:
-        current = list_records.load(keeper, identity)
-        native = question_item_exchanges(current)
-        if current.question_kind is QuestionItemKind.TO_NATE and native:
-            prompt = _native_prompt(native)
-            if isinstance(prompt.answer, list_exchange.QuestionWithoutAnswer):
-                try:
-                    return _close_staff_question(keeper, identity, prompt.source_key, words, source, assigned_to,
-                                                 schedule_scope, expected_schedule, save_close)
-                except update_registration.RegistrationFailure as error:
-                    raise ListError(str(error)) from error
-    return save_close()
+    with _question_locks(item_store(keeper).path(identity), guarded):
+        if isinstance(assigned_to, ListCloseCaller) and not studio_remove:
+            current = list_records.load(keeper, identity)
+            native = question_item_exchanges(current)
+            if current.question_kind is QuestionItemKind.TO_NATE and native:
+                prompt = _native_prompt(native)
+                if isinstance(prompt.answer, list_exchange.QuestionWithoutAnswer):
+                    try:
+                        return _close_staff_question(keeper, identity, prompt.source_key, words, source, assigned_to,
+                                                     schedule_scope, expected_schedule, save_close, guarded)
+                    except update_registration.RegistrationFailure as error:
+                        raise ListError(str(error)) from error
+        return save_close()
 
 
 def _record_decision(edit: ListEdit) -> ListEdit:

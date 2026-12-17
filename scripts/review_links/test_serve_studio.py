@@ -4117,14 +4117,14 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             self.assertEqual(status, 200, reply)
             self.assertNotIn(b"send_failure", reply)
             self.assertEqual(case.status.request_attempts, {})
-            self.assertTrue(case.status.has_deferred_questions())
-            change_page.recover_deferred_questions(case.status)
-            change_page.recover_deferred_questions(case.status)
+            self.assertTrue(case.status.has_deferred_studio_notices())
+            change_page.recover_deferred_studio_notices(case.status)
+            change_page.recover_deferred_studio_notices(case.status)
         first, retry = send.call_args_list
         self.assertEqual(first, retry)
         self.assertEqual(retry.args[0], row.item.owner)
         self.assertIn(words, cast(str, retry.args[2]))
-        self.assertFalse(case.status.has_deferred_questions())
+        self.assertFalse(case.status.has_deferred_studio_notices())
 
 
 if __name__ == "__main__":

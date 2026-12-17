@@ -5051,7 +5051,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         with patch.object(change_page, "send_question", side_effect=send_while_locked) as send:
             change_page.recover_review_messages(reopened)
         send.assert_called_once_with(MORTY.id, claimed.message, claimed.message_id)
-        self.assertFalse(reopened.has_deferred_questions())
+        self.assertFalse(reopened.has_deferred_studio_notices())
         saved = change_page.read_question_attempt(path)
         self.assertIs(saved.state, delivery_state.QuestionSendState.SENT)
         self.assertEqual(saved.attempt_id, claimed.attempt_id)
@@ -5077,8 +5077,8 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertEqual(change_page.read_question_attempt(path), failed)
         self.assertEqual(list_records.load(MORTY.id, item.id), current)
         with patch.object(change_page, "send_question", return_value=question_outcome()) as send:
-            change_page.recover_deferred_questions(status)
-            change_page.recover_deferred_questions(status)
+            change_page.recover_deferred_studio_notices(status)
+            change_page.recover_deferred_studio_notices(status)
         send.assert_not_called()
         self.assertEqual(change_page.read_question_attempt(path), failed)
         self.assertEqual(list_records.load(MORTY.id, item.id).questions, current.questions)

@@ -187,7 +187,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         failure = case.status.failed_delivery(delivery.page, delivery.row)
         assert isinstance(failure, change_page.FailedDelivery)
         self.assertEqual(failure.last_error, "The Question could not be parsed.")
-        self.assertTrue(case.status.has_deferred_questions())
+        self.assertFalse(case.status.has_deferred_studio_notices())
 
     def test_studio_ask_recovers_its_reference_from_the_save_receipt(self) -> None:
         case, key, row = self.filed_studio_team_question()

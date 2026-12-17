@@ -4,14 +4,12 @@ from __future__ import annotations
 import hashlib
 import json
 import secrets
-from collections.abc import Generator
-from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from scripts.production import list_records
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.file_lock import exclusive
 from scripts.production import delivery_state, list_destination, list_exchange, the_list, staff, update_registration
 from scripts.review_links import change_page, list_draft, page_question, question_record
 
@@ -107,6 +105,10 @@ def ask_question(
             if question is None:
                 return change_page.NoMessageDelivery()
             recipient = question.recipient_id(keeper)
+            saved = list_question_target(keeper, item, recipient).saved(question)
+            view = change_page.question_delivery_view(status, saved)
+            if view.state is delivery_state.QuestionSendState.FAILED:
+                return change_page.NoMessageDelivery()
             delivery = _claim_question(the_list.ListQuestionStore(keeper, request, ask_recipient=recipient),
                                        item, question.words, recipient, status)
             with suppress(OSError):
@@ -145,8 +147,13 @@ def ask_question(
                 if (isinstance(view, change_page.QuestionSendPermitted)
                         and view.state is delivery_state.QuestionSendState.FAILED
                         and isinstance(attempt, delivery_state.QuestionAttempt)):
+                    questions = the_list.ListQuestionStore(keeper, request, ask_recipient=receiver.identity, followup=followup)
+                    questions.save_request(item, request, pending)
                     return change_page.ready_and_claim_question(status, status.path(prior.page(), prior.source.row),
                                                                 attempt, prior)
+                if isinstance(attempt, delivery_state.QuestionAttempt):
+                    return change_page.question_envelope(prior.page(), attempt)
+                return change_page.NoMessageDelivery()
         source = None
         if legacy_source is not None:
             # TEMPORARY: removed in List 2973 phase 4
@@ -194,18 +201,6 @@ def work_questions(item: list_records.ListItem, key: str) -> tuple[question_reco
     return list_exchange.work_questions(item.questions, item.conversation, key)
 
 
-@contextmanager
-def lock_questions(keeper: staff.StaffId, identity: str,
-                   questions: tuple[question_record.Question, ...]) -> Generator[frozenset[str]]:
-    """Take the question locks in order before the List lock."""
-    ids = frozenset(q.question_id for q in questions if q.answer is None)
-    with ExitStack() as locks:
-        for question_id in sorted(ids):
-            source = list_records.item_store(keeper).path(identity)
-            _ = locks.enter_context(exclusive(question_record.lock_path(source, question_id)))
-        yield ids
-
-
 def ask_work(keeper: staff.StaffId, identity: str, key: str, recipient: staff.StaffId,
              words: str, status: change_page.DeliveryStatus, *,
              attempt: str = "", replace_wait: bool = False, reserved_questions: tuple[str, ...] = ()
@@ -216,7 +211,8 @@ def ask_work(keeper: staff.StaffId, identity: str, key: str, recipient: staff.St
         raise question_record.AnswerRefused("Enter a question and select a recipient.")
     try:
         previous = work_questions(list_records.load(keeper, identity), key) if replace_wait else ()
-        with lock_questions(keeper, identity, previous) as guarded, the_list.locked_store(keeper) as locked:
+        guarded = frozenset(q.question_id for q in previous if q.answer is None)
+        with the_list.lock_work_questions(keeper, identity, guarded) as locked:
             item = list_records.load(keeper, identity)
             if item.state is list_records.ItemState.CLOSED:
                 raise question_record.AnswerRefused("This List item is closed.")
@@ -278,7 +274,6 @@ def claim_saved_question(
                 return change_page.ready_and_claim_question(status, path, previous, saved)
             return change_page.question_envelope(page, previous)
         if path.exists():
-            status.defer_question(path)
             return change_page.NoMessageDelivery()
         attempt = delivery_state.QuestionAttempt(
             saved.source, saved.recipient, saved.message, 1, delivery_state.QuestionSendState.PREPARED, intent.key)

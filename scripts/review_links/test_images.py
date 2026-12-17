@@ -2566,7 +2566,7 @@ class ImageQuestionTests(ImagesFixture):
         path = self.status.path(delivery.page, delivery.row)
         saved = change_page.read_question_attempt(path)
         self.assertEqual(saved.state, delivery_state.QuestionSendState.SENDING)
-        self.assertFalse(self.status.has_deferred_questions())
+        self.assertFalse(self.status.has_deferred_studio_notices())
         self.assertNotIn("Question not delivered.", images.render(self.status).decode())
         self.assertEqual(len(self.sent), 1)
         questions = image_store.ImageQuestionStore(images.images_root(self.root)).questions(record['id'])
@@ -2610,7 +2610,7 @@ class ImageQuestionTests(ImagesFixture):
         attempt = change_page.read_question_attempt(path)
         self.assertEqual(attempt.state, delivery_state.QuestionSendState.UNKNOWN)
         send.assert_called_once_with(self.owner_id(), attempt.message, attempt.message_id)
-        self.assertFalse(self.status.has_deferred_questions())
+        self.assertFalse(self.status.has_deferred_studio_notices())
         with patch.object(change_page, 'send_question') as recover:
             change_page.recover_review_messages(change_page.DeliveryStatus(self.root))
         recover.assert_not_called()
@@ -2684,7 +2684,7 @@ class ImageQuestionTests(ImagesFixture):
               redirect_stderr(StringIO()) as errors):
             change_page.deliver(delivery, self.status)
         send.assert_called_once()
-        self.assertFalse(self.status.has_deferred_questions())
+        self.assertFalse(self.status.has_deferred_studio_notices())
         self.assertEqual(len(errors.getvalue().splitlines()), 1)
         self.assertIn("Cannot write the failure.", errors.getvalue())
         self.status = change_page.DeliveryStatus(self.root)

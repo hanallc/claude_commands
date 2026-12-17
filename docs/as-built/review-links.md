@@ -982,7 +982,7 @@ A pending Studio delivery alert checks whether the Question is closed before it 
 If the alert duty has no holder, the console owner remains eligible even if the user's message to that owner failed.
 For a closed Question, the alert gives the closure notice and omits the reply command.
 If the check cannot read the Question, Studio logs the error and continues with the next alert.
-If Studio cannot read the Question, it records the failure and keeps the Ask for retry.
+If Studio cannot read the Question, it reports the error once. It does not schedule another Ask.
 Review uses sent, queued and kept entries to recover an earlier Ask.
 Review reads these entries from the Ask log `message/review-asks.jsonl`, not from the whole message log.
 `send.py` adds each Review Ask message to the Ask log when it writes `log.jsonl`.
@@ -2769,11 +2769,12 @@ The shared question renderer shows one “Question not delivered.” line for ea
 Mockups and Review use this renderer. Studio keeps delivery errors off saved rows.
 The saved attempt ID names the sender lock.
 List, Mockups, and Review send a question once to each recipient.
-The send and the answer use the same question lock.
+Send, answer, Close and replacement use the same question lock.
 The sender releases the Review and store locks before it calls `send.py`.
-Recovery can start an unsent question. It never repeats a started send.
+Startup can claim an unsent question. A read error gives one failure line and schedules no retry.
+A repeated Ask during or after a successful send starts no new send.
 A kept or queued copy can arrive after the answer.
-If the server cannot record a failure, it logs one line.
+The server sends the refusal alert before it writes the result. It reports the refusal and any write error on one line.
 The question reader checks the saved question words and answer command.
 An attempt saved before the `--keeper` flag also matches the same command without the flag.
 A List title edit preserves the delivery state.
@@ -2821,9 +2822,8 @@ The sender checks that this keeper's item resolves to the saved path.
 For a command without `--keeper`, the sender can use the recipient, the source path, or Morty to locate the keeper.
 Recovery sends the original command.
 A close preserves the delivery result of a send already in progress.
-The sender checks the item again before it sends a failure alert.
 Recovery skips closed or answered questions.
-The server checks deferred questions again after the sender locks become free.
+Startup skips a question when another sender holds its lock.
 A new Ask on a Closed item is refused.
 An Ask with a saved request ID can resume its existing attempt.
 A replay after a confirmed failure returns the saved result without sending again.
@@ -4612,7 +4612,7 @@ An open question stores `question_id`, `text`, and `delivery`.
 The delivery contains its attempt ID and state or `null` after delivery.
 An answered question stores `question_id`, `text`, and `answer`.
 The command replaces the open question with the answered question under the delivery lock.
-Repeated question saves with the same text never write or send again while that question is open.
+Only a new Ask from the user after a final failure can send the same open question again.
 A fresh question after an answer gets a new ID.
 Before the verdict write, the server stores a pending intent with a new attempt ID.
 If this intent write fails, the server refuses the verdict write.
