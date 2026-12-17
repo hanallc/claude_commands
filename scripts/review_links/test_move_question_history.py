@@ -183,7 +183,28 @@ registration: {json.dumps(entry)}
         self.assertEqual([m.words for m in conversation.messages], ["Why?", "Because."])
         self.assertEqual(conversation.messages[1].reply_to, conversation.messages[0].id)
 
+    def test_delivery_requires_conversation_questions(self) -> None:
+        self.check_missing_question({"earlier_questions": {"old": "Earlier?"}})
+
+    def test_sent_attempt_requires_conversation_question(self) -> None:
+        self.check_missing_question({"question_attempt": {"state": "sent", "source": {
+            "path": str(self.item), "item_id": self.item.stem, "question_id": "Q9", "words": "Missing?"}}})
+
+    def check_missing_question(self, data: dict[str, object]) -> None:
+        name = change_routing.delivery_name(self.item, self.item.stem)
+        _ = self.write(str(history.REVIEW / name), json.dumps(data))
+        result = history.move(self.home, self.output)
+        self.assertIn(f"{KEEPER.id}/{self.item.stem}", result.failures)
+        self.assertEqual(result.counts["moved"] + result.counts["merged"], 0)
+        self.assertIsNone(list_records.load(KEEPER.id, self.item.stem).question_history)
+
     def test_superseded_submission_keeps_original_question(self) -> None:
+        self.check_submission("When?")
+
+    def test_repeated_submission_words_keep_both_times(self) -> None:
+        self.check_submission("Which plan?")
+
+    def check_submission(self, followup: str) -> None:
         path = self.note(history.VAULT, "question-old.md")
         entry: dict[str, object] = {"text": "Choose a plan", "question": "Which plan?", "asked_by": OWNER.id,
                  "since": "2026-11-24T13:00+00:00", "review_id": "Q19",
@@ -191,14 +212,16 @@ registration: {json.dumps(entry)}
                                        "images": [], "evidence": {"kind": "none"}},
                  "review_log": json.dumps([{"time": "2026-11-24T14:00+00:00", "who": "nate",
                                             "words": "Superseded followup: Which plan?"}]),
-                 "followup": {"text": "When?", "sent": "2026-11-24T15:00+00:00"}}
+                 "followup": {"text": followup, "sent": "2026-11-24T15:00+00:00"}}
         _ = path.write_text(path.read_text().split("registration:")[0] + "registration: " + json.dumps(entry) + "\n---\n")
         self.link(self.item, "submission/question/abc")
         result = history.move(self.home, self.output)
         self.assertEqual(result.failures, {})
         conversation = list_records.load(KEEPER.id, self.item.stem).conversation
         assert conversation is not None
-        self.assertEqual([m.words for m in conversation.messages], ["Which plan?", "When?"])
+        self.assertEqual([m.words for m in conversation.messages], ["Which plan?", followup])
+        self.assertEqual([str(m.time) for m in conversation.messages],
+                         ["2026-11-24 13:00:00+00:00", "2026-11-24 15:00:00+00:00"])
         self.assertIn(conversation.first, conversation.cancelled)
 
     def test_unlinked_twin_blocks_history_match(self) -> None:

@@ -80,7 +80,7 @@ class Row:
     item: list_records.ListItem
     records: dict[str, str] = field(default_factory=dict)
     exchanges: dict[str, ex.FiledExchange] = field(default_factory=dict)
-    slots: dict[str, tuple[str, str]] = field(default_factory=dict)
+    slots: dict[str, tuple[str, str, str]] = field(default_factory=dict)
     intents: dict[str, tuple[ex.SendIntent, str]] = field(default_factory=dict)
 
     def include(self, value: ex.Exchange) -> None:
@@ -160,8 +160,9 @@ class Row:
                         raise ValueError("Two messages have the same time without a reply link.")
             elif len(ordered) > 1 and not (len(ordered) == 2 and ordered[1].reply_to == ordered[0].id):
                 raise ValueError("Cannot prove the message order.")
-        for name, (words, answer) in self.slots.items():
-            if not any(m.words.split() == words.split() and (not answer or any(
+        for name, (identity, words, answer) in self.slots.items():
+            if not any(m.action is ex.ConversationAction.ASK and (not identity or m.id == identity)
+                    and m.words.split() == words.split() and (not answer or any(
                     reply.reply_to == m.id and reply.words == answer for reply in ordered)) for m in ordered):
                 raise ValueError(f"Missing conversation words for {name}")
         if (old.messages if old else ()) == ordered and before.question_history == encoded:
@@ -259,15 +260,20 @@ class Move:
         accepted = answer_sources.ExchangeVerifier(record, user_zone(), self.members, saved).resolve(key, ())
         for exchange in accepted:
             row.include(exchange)
-        if "review_submission" in record.item and not any(
-                value.source_key == key and value.question == question for value in row.exchanges.values()):
-            superseded = any(e.who == "nate" and e.words == "Superseded followup: " + question for e in events)
-            if not superseded and record.status != "closed":
-                raise ValueError("Cannot verify the original submission status.")
-            row.include(ex.Exchange(ex.Source.SCOPED_REPLY, key, "initial", ex.Direction.ANSWER_TO_NATE,
-                question, review_items.moment(record.item["since"], user_zone()), ex.Nate.USER, record.owner,
-                ex.QuestionWithoutAnswer.CLOSED,
-                binding=ex.ExchangeBinding(ex.QuestionRecord("initial"), ex.ReplyWithoutEvent.NO_ANSWER)))
+        if "review_submission" in record.item:
+            filed = datetime.fromisoformat(record.item["since"])
+            # Legacy submissions omit the zone. Compare their clock time with the saved receipt.
+            if not any(value.source_key == key and value.question == question
+                       and isinstance(value.asked_at, datetime)
+                       and (value.asked_at if filed.tzinfo else value.asked_at.replace(tzinfo=None)) == filed
+                       for value in row.exchanges.values()):
+                superseded = any(e.who == "nate" and e.words == "Superseded followup: " + question for e in events)
+                if not superseded and record.status != "closed":
+                    raise ValueError("Cannot verify the original submission status.")
+                row.include(ex.Exchange(ex.Source.SCOPED_REPLY, key, "initial", ex.Direction.ANSWER_TO_NATE,
+                    question, review_items.aware(filed, user_zone()), ex.Nate.USER, record.owner,
+                    ex.QuestionWithoutAnswer.CLOSED,
+                    binding=ex.ExchangeBinding(ex.QuestionRecord("initial"), ex.ReplyWithoutEvent.NO_ANSWER)))
         row.records[name] = raw
 
     def picture(self, path: Path) -> None:
@@ -392,16 +398,21 @@ class Move:
                     response, binding=ex.ExchangeBinding(ex.QuestionSlot(identity),
                         ex.ReplyWithoutEvent.SLOT if answer else ex.ReplyWithoutEvent.NO_ANSWER)))
         if slot and slot.get("kind") != "feedback":
-            row.slots[name] = str(slot["text"]), str(slot.get("answer") or "")
-        if attempt and attempt.get("state") not in ("sent", "failed"):
+            row.slots[name] = "", str(slot["text"]), str(slot.get("answer") or "")
+        for slot_id, text in fields(data.get("earlier_questions", {})).items():
+            row.slots[f"{name}#earlier/{slot_id}"] = "", str(text), ""
+        if attempt:
             identity = str(source["question_id"])
             if source.get("item_id") != row.item.id:
                 identity = f"image/{source['item_id']}/{identity}"
-            intent = ex.SendIntent(staff.StaffId(str(attempt["recipient_id"])), str(attempt["message_id"]))
-            pending = intent, str(source["words"])
-            if row.intents.setdefault(identity, pending) != pending:
-                raise ValueError("Two deliveries claim the same pending question.")
-            self.counts["pending"] += 1
+            words = str(source["words"])
+            row.slots[name + "#attempt"] = identity, words, ""
+            if attempt.get("state") not in ("sent", "failed"):
+                intent = ex.SendIntent(staff.StaffId(str(attempt["recipient_id"])), str(attempt["message_id"]))
+                pending = intent, words
+                if row.intents.setdefault(identity, pending) != pending:
+                    raise ValueError("Two deliveries claim the same pending question.")
+                self.counts["pending"] += 1
         row.records[name] = raw
 
     def run(self, files: list[Path], output: Path) -> None:
