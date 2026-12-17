@@ -9325,6 +9325,8 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                                                                       wake_on_unlock=not stopped))
             at = now().timestamp()
             hold = review_hold.director_pause(row, directory=STATE) if row is not None else review_hold.NoDirectorPause()
+            can_transfer = not stopped and isinstance(hold, review_hold.DirectorPauseHold)
+            release_all = stopped or isinstance(hold, review_hold.DirectorPauseHold)
             review_hold.record_resumed_producer_batches(key, at, STATE, schedule=schedule)
             pending = row.resume_pending if row is not None else staff.NoPendingResume()
             while True:
@@ -9337,7 +9339,7 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                     return Result("pending", "the group is in a pending pause follow-up")
                 batch = review_hold.reserve_producer_batch(
                     key, now().timestamp(),
-                    force=(force and blocked is None) or stopped or isinstance(hold, review_hold.DirectorPauseHold),
+                    force=(force and blocked is None) or release_all,
                     schedule=schedule, attempted=attempted)
                 if isinstance(batch, review_hold.NoReservedMessageBatch):
                     return blocked or released
@@ -9387,7 +9389,7 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                         if current is None or current.kind != row.kind or current.awaits_legacy_removal:
                             return Result("retry", "the director changed during group release")
                         row = current
-                    if isinstance(hold, review_hold.DirectorPauseHold) and not stopped:
+                    if can_transfer:
                         transferred = not isinstance(owner, review_hold.NoDirectorBatchOwner)
                         if not transferred and isinstance(generation, review_hold.DirectorBatchGeneration):
                             live = sessions.session_liveness(session)
