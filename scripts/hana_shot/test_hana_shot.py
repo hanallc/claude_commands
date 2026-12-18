@@ -441,6 +441,7 @@ class BuildLogIsolatedTest(unittest.TestCase):
         # screenshot that never answers waits for the capture limit, so only it keeps the short limit.
         capture = 1 if self._testMethodName == "test_timed_out_screenshot_is_never_resent" else 60
         settings = f"capture_timeout_seconds={capture}\nhost=127.0.0.1\ndirty_path_limit=10\n"
+        settings += "detached_scope.memory_max_gib=3.5\n"
         if self._testMethodName == "test_screenshot_busy_past_the_resend_limit_fails":
             settings += "resend_seconds=0.05\n"
         _ = write_config_fixture(self.scratch / "config/hana_shot.conf", settings)
@@ -1212,6 +1213,7 @@ class LaunchRecordRecoveryTests(HanaShotTest):
         super().setUp()
         self.fake.stop_on_shutdown = True
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, self.script_environment(), clear=True)))
+        _ = os.environ.pop(process_stop.DETACHED_SLICE_ENV, None)
         self.state_path = hana_shot.launch_state_path(self.port)
         self.state_path.parent.mkdir(parents=True)
         self.root = self.scratch / "worktree"
@@ -1253,7 +1255,9 @@ class LaunchRecordRecoveryTests(HanaShotTest):
             "systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no", "--slice=builds.slice",
         ])
         self.assertRegex(self.launch_command[7], rf"^--unit=hana-shot-{self.port}-[0-9a-f]{{8}}\.scope$")
-        self.assertEqual(self.launch_command[8:13], ["--", "/fake/direnv", "exec", str(self.root.resolve()), "env"])
+        self.assertEqual(self.launch_command[7], f"--unit={state.get('scope_unit')}")
+        self.assertEqual(self.launch_command[8:10], ["-p", f"MemoryMax={int(3.5 * 1024**3)}"])
+        self.assertEqual(self.launch_command[10:15], ["--", "/fake/direnv", "exec", str(self.root.resolve()), "env"])
         self.assertEqual(state["pid"], 424242)
 
     def test_detached_launch_without_a_user_scope_runs_directly(self) -> None:
@@ -1263,6 +1267,7 @@ class LaunchRecordRecoveryTests(HanaShotTest):
             mock.patch.object(process_stop, "user_scope_available", return_value=False),
         ):
             state = self.launch_without_starting_hana(owner="fixture")
+        self.assertNotIn("scope_unit", state)
         self.assertEqual(self.launch_command[0], "env")
         self.assertEqual(state["pid"], 424242)
 
@@ -1278,6 +1283,38 @@ class LaunchRecordRecoveryTests(HanaShotTest):
             state = self.launch_without_starting_hana(owner="fixture")
         self.assertEqual(self.launch_command[:4], ["/fake/direnv", "exec", str(self.root.resolve()), "env"])
         self.assertEqual(state["pid"], 424242)
+
+    def test_shutdown_stops_the_saved_scope_after_hana_exits(self) -> None:
+        self.stop_fake_listener()
+        with (
+            mock.patch.dict(os.environ, {process_stop.DETACHED_SLICE_ENV: "builds-detached-test.slice"}),
+            mock.patch.object(process_stop, "user_scope_available", return_value=True),
+        ):
+            state = self.launch_without_starting_hana(owner="fixture")
+        self.restart_fake_listener()
+        live = process_stop.UserUnitReading(process_stop.UserUnitState.LIVE, "", "")
+        with (
+            mock.patch.object(hana_shot, "process_alive", return_value=False),
+            mock.patch.object(process_stop, "read_user_unit", return_value=live),
+            mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as stop,
+        ):
+            hana_shot.shutdown(self.port)
+        self.assertEqual(stop.call_args.args[0], ["systemctl", "--user", "stop", state.get("scope_unit")])
+        self.assertFalse(self.state_path.exists())
+
+    def test_shutdown_skips_a_scope_that_systemd_collected(self) -> None:
+        gone = process_stop.UserUnitReading(process_stop.UserUnitState.GONE, "", "")
+        with (
+            mock.patch.object(process_stop, "read_user_unit", return_value=gone),
+            mock.patch.object(subprocess, "run") as stop,
+        ):
+            hana_shot.stop_hana_scope(self.port, f"hana-shot-{self.port}-1234abcd.scope", TEST_HANG_GUARD_SECS)
+        stop.assert_not_called()
+
+    def test_shutdown_rejects_a_scope_for_another_port(self) -> None:
+        with mock.patch.object(process_stop, "read_user_unit") as read, self.assertRaises(hana_shot.Failure):
+            hana_shot.stop_hana_scope(self.port, f"hana-shot-{self.port + 1}-1234abcd.scope", TEST_HANG_GUARD_SECS)
+        read.assert_not_called()
 
     def test_explicit_launch_owner_takes_precedence_over_the_callers_unit(self) -> None:
         self.stop_fake_listener()

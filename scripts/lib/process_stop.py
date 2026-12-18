@@ -102,13 +102,15 @@ def user_scope_available(environment: Mapping[str, str] = os.environ) -> bool:
             and Path(runtime, "systemd", "private").is_socket() and shutil.which("systemd-run") is not None)
 
 
-def scope_prefix(*, slice_name: str, unit: str) -> list[str]:
+def scope_prefix(*, slice_name: str, unit: str, properties: tuple[str, ...] = ()) -> list[str]:
     """Build the command prefix for callers that check scope support themselves."""
     args = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no"]
     if slice_name:
         args.append(f"--slice={slice_name}")
     if unit:
         args.append(f"--unit={unit}")
+    for setting in properties:
+        args.extend(("-p", setting))
     return [*args, "--"]
 
 

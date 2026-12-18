@@ -428,6 +428,7 @@ class LaunchState(TypedDict):
     log: str
     binary: str
     started: str
+    scope_unit: NotRequired[str]
     uncommitted_paths: NotRequired[list[str]]
 
 
@@ -2820,9 +2821,12 @@ def launch(port: int, worktree: str | None, binary: str | None, purpose: str = "
         direnv = shutil.which("direnv")
         if direnv is not None and (root / ".envrc").exists():
             command = [direnv, "exec", str(root), *command]
-        if os.environ.get(process_stop.DETACHED_SLICE_ENV):
+        unit = ""
+        if os.environ.get(process_stop.DETACHED_SLICE_ENV) and process_stop.user_scope_available():
             unit = f"hana-shot-{port}-{secrets.token_hex(4)}.scope"
-            command = [*process_stop.own_scope_prefix(slice_name="builds.slice", unit=unit), *command]
+            memory_max = int(hana_shot_settings.number("detached_scope.memory_max_gib") * 1024**3)
+            prefix = process_stop.scope_prefix(slice_name="builds.slice", unit=unit, properties=(f"MemoryMax={memory_max}",))
+            command = [*prefix, *command]
         if sys.platform == "darwin":
             print("hana_shot: macOS ignores XDG_CONFIG_HOME; this Hana reads your real config", file=sys.stderr)
         process: subprocess.Popen[bytes] | None = None
@@ -2841,6 +2845,8 @@ def launch(port: int, worktree: str | None, binary: str | None, purpose: str = "
                 "binary": str(executable),
                 "started": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             }
+            if unit:
+                state["scope_unit"] = unit
             if uncommitted_paths:
                 state["uncommitted_paths"] = uncommitted_paths
             state_path = launch_state_path(port)
@@ -2857,7 +2863,7 @@ def launch(port: int, worktree: str | None, binary: str | None, purpose: str = "
             return state, process
         except BaseException:
             if process is not None:
-                shutdown(port, process, owned_folder=launch_folder, hana_shot_settings=hana_shot_settings)
+                shutdown(port, process, owned_folder=launch_folder, owned_scope=unit, hana_shot_settings=hana_shot_settings)
             raise
 
 
@@ -2949,8 +2955,25 @@ def clean_temporary_launch_records(state_path: Path, launch_record: LaunchRecord
         path.unlink(missing_ok=True)
 
 
+def stop_hana_scope(port: int, unit: object, timeout: float) -> None:
+    """Stop any processes that remain after Hana exits."""
+    if not isinstance(unit, str) or not re.fullmatch(rf"hana-shot-{port}-[0-9a-f]{{8}}\.scope", unit):
+        raise Failure(f"Invalid Hana scope for port {port}")
+    try:
+        if process_stop.read_user_unit(unit, timeout).state is not process_stop.UserUnitState.LIVE:
+            return
+        reply = subprocess.run(["systemctl", "--user", "stop", unit], env=process_stop.user_systemd_environment(),
+                               timeout=timeout, check=False, capture_output=True, text=True)
+        # The manager can collect the scope between the check and the stop.
+        if reply.returncode and process_stop.read_user_unit(unit, timeout).state is process_stop.UserUnitState.LIVE:
+            raise Failure(f"Cannot stop {unit}. {reply.stderr.strip()}")
+    except (OSError, subprocess.SubprocessError) as error:
+        raise Failure(f"Cannot stop {unit}. {error}") from error
+
+
 def shutdown(port: int, process: subprocess.Popen[bytes] | None = None, *,
     owned_folder: Path | Literal["saved_launch"] = "saved_launch",
+    owned_scope: str = "",
     hana_shot_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
 ) -> None:
     """Stop Hana and show any panic lines. Keep folders from saved launch records."""
@@ -2996,6 +3019,8 @@ def shutdown(port: int, process: subprocess.Popen[bytes] | None = None, *,
                 _ = process.wait(timeout=signal_grace_seconds)
             except subprocess.TimeoutExpired:
                 pass
+        if owned_scope:
+            stop_hana_scope(port, owned_scope, shutdown_seconds)
     if isinstance(launch_record, WholeLaunchRecord):
         state = launch_record.state
         pid = process.pid if process is not None else state["pid"]
@@ -3015,6 +3040,10 @@ def shutdown(port: int, process: subprocess.Popen[bytes] | None = None, *,
                     except ProcessLookupError:
                         break
                     time.sleep(signal_grace_seconds)
+        if owned_scope:
+            stop_hana_scope(port, owned_scope, shutdown_seconds)
+        elif "scope_unit" in state and pid == state["pid"]:
+            stop_hana_scope(port, state["scope_unit"], shutdown_seconds)
         lines = panic_lines(Path(state["log"]), hana_shot_settings=hana_shot_settings)
         if lines:
             print(f"hana_shot: Hana on port {port} logged a panic:", file=sys.stderr)

@@ -446,6 +446,7 @@ Mac host and SSH settings remain in `mac_test.conf`.
 | Key | Meaning |
 | --- | --- |
 | `refused_port` | Port reserved for the user Hana. |
+| `detached_scope.memory_max_gib` | Maximum memory in GiB for each Hana scope that a detached run starts. |
 | `host` | Local address for BRP calls. |
 | `call_timeout_seconds` | Maximum time for a BRP call. |
 | `capture_timeout_seconds` | Maximum time for a screenshot capture. |
