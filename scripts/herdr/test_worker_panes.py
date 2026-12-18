@@ -1230,6 +1230,34 @@ class WorkerPaneTests(StaffTestCase):
                             else worker_panes.Kept(f"agent state is {status}"))
                 self.assertEqual(worker_panes.can_close(observed, run=worker_panes.DispatchRun(run)), expected)
 
+    def test_held_pass_ends_only_when_the_worker_process_ended(self) -> None:
+        from scripts.production import worker
+
+        row = self.worker()
+        run = self.run_state()
+        prompt = run / "prompt.md"
+        line = "Continue the task."
+        write_text_atomic(prompt, line + "\n")
+        dispatch = progress_history.begin_dispatch(run, slot="impl", phase="earlier", role="impl",
+            worker_name=row.name, worker_id=row.id, launcher_command=[], prompt=prompt, kind="impl", lens="")
+        progress_history.save_dispatch_delivery(run, dispatch,
+            pass_recorder.DispatchDelivery(line, dispatch, str(run / "reply.md")))
+        working = worker_panes.OpenWorker(row, "w1:p1", "terminal-w1:p1", herdr.AgentStatus.WORKING)
+        stopped = worker_panes.StoppedWorker(row, "w1:p1", "terminal-w1:p1")
+        cases = (("submitted pass awaits completion", worker_panes.ClosedWorker(row), True),
+                 (worker_panes.CompletionRecovery.WAITING_ON_REPLY, stopped, True),
+                 ("completion evidence is unavailable: worker transcript has incomplete records", stopped, True),
+                 ("submitted pass awaits completion", working, False),
+                 (worker_panes.CompletionRecovery.WAITING_ON_RUNS, worker_panes.ClosedWorker(row), False),
+                 ("submitted pass awaits completion", worker_panes.UncertainWorker(row, "unknown pane"), False))
+        for reason, observed, ended in cases:
+            with (self.subTest(reason=reason, observed=type(observed).__name__),
+                  patch.object(worker, "pass_reply_evidence", return_value=worker_panes.Kept(reason)),
+                  patch.object(worker_panes, "observe_worker", return_value=observed)):
+                state = worker_panes.worker_dispatch_state(row, run)
+            self.assertEqual(state, worker_panes.ReleasedWorkerPass.WORKER_ENDED if ended
+                             else worker_panes.DispatchHoldsWorker(reason))
+
     def test_pass_end_and_restore_close_an_interrupted_worker_without_a_reply_and_keep_a_live_turn(self) -> None:
         from scripts.message import send
         from scripts.production import worker

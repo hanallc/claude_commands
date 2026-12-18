@@ -1453,6 +1453,7 @@ class ReleasedWorkerPass(Enum):
     NO_PROMPT_DELIVERED = "no prompt was delivered"
     ENDED = "the pass ended"
     STALE_ACTIVE = "the launcher ended without finishing the pass"
+    WORKER_ENDED = "the worker process ended without finishing the pass"
 
 
 WorkerDispatchState = DispatchHoldsWorker | CompletedWorkerPass | ReleasedWorkerPass
@@ -1522,7 +1523,7 @@ def worker_dispatch_state(row: staff.StaffRow, run: Path,
         passed = worker_pass(row, run, record=record)
         if passed:
             return _pass_dispatch_state(row, run, passed, passed.get("status"), passed.get("instance_id"),
-                                        live_runs_checked=False)
+                                        live_runs_checked=False, record=record)
         passes = []
     else:
         passes = [(directory, item) for directory in dict.fromkeys((run, *related_runs))
@@ -1534,25 +1535,37 @@ def worker_dispatch_state(row: staff.StaffRow, run: Path,
         if (not isinstance(latest, progress_history.RecordedDispatch)
                 or latest.status is progress_history.DispatchDetailNotRecorded.UNRECORDED):
             return ReleasedWorkerPass.NO_PROMPT_DELIVERED
-        return _pass_dispatch_state(row, run, {}, latest.status, latest.instance_id, live_runs_checked=False)
+        return _pass_dispatch_state(row, run, {}, latest.status, latest.instance_id, live_runs_checked=False,
+                                    record=record)
 
     passes.sort(key=lambda item: _pass_started_at(item[1]), reverse=True)
     directory, passed = passes[0]
     newest = _pass_dispatch_state(row, directory, passed, passed.get("status"), passed.get("instance_id"),
-                                  live_runs_checked=True)
+                                  live_runs_checked=True, record=record)
     if isinstance(newest, DispatchHoldsWorker):
         return newest
     for directory, passed in passes[1:]:
         if passed.get("status") == "active":
             state = _pass_dispatch_state(row, directory, passed, "active", passed.get("instance_id"),
-                                         live_runs_checked=True)
+                                         live_runs_checked=True, record=record)
             if isinstance(state, DispatchHoldsWorker):
                 return state
     return newest
 
 
+def _worker_process_ended(row: staff.StaffRow, reason: str | CompletionRecovery, record: staff.StaffSnapshot) -> bool:
+    """Prove from the worker's own pane that its process ended; the launcher is not evidence."""
+    if reason in (CompletionRecovery.WAITING_ON_RUNS, CompletionRecovery.WAITING_ON_REAP):
+        return False
+    parent = record.parent_of(row)
+    if parent is None:
+        return False
+    # A dead worker sends no DONE. A live one, with or without its launcher, keeps the pass.
+    return isinstance(observe_worker(parent.id, row, record), (StoppedWorker, ClosedWorker))
+
+
 def _pass_dispatch_state(row: staff.StaffRow, run: Path, passed: dict[str, object], status: object,
-                         dispatch: object, *, live_runs_checked: bool) -> WorkerDispatchState:
+                         dispatch: object, *, live_runs_checked: bool, record: staff.StaffSnapshot) -> WorkerDispatchState:
     if status == "canceled":
         return ReleasedWorkerPass.ENDED
     delivery = pass_recorder.dispatch_delivery(passed)
@@ -1569,7 +1582,10 @@ def _pass_dispatch_state(row: staff.StaffRow, run: Path, passed: dict[str, objec
             detached_results=PassDetachedResults(dispatch if isinstance(dispatch, str) else "",
                                                0 if started_at == float("-inf") else started_at, live_runs_checked))
         if isinstance(hold, Kept):
-            return DispatchHoldsWorker(hold.reason, parked=progress_history.parked_worker_pass(passed))
+            parked = progress_history.parked_worker_pass(passed)
+            if not parked and _worker_process_ended(row, hold.reason, record):
+                return ReleasedWorkerPass.WORKER_ENDED
+            return DispatchHoldsWorker(hold.reason, parked=parked)
         if active:
             return CompletedWorkerPass(dispatch if isinstance(dispatch, str) else "")
     if status == "completed":
