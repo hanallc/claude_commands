@@ -2770,13 +2770,16 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(status.failed_delivery(self.page, 'C1'), failed)
 
     def test_queued_and_unconfirmed_sends_do_not_confirm_delivery(self) -> None:
+        from scripts.review_links import delivery_stops
+
         runner = staff.snapshot().by_path("page-owner")
         assert runner is not None
         status = change_page.DeliveryStatus(self.root)
-        for code, output in ((1, "QUEUED: recipient absent"), (5, "PENDING: delivery unconfirmed")):
+        for code, output in ((0, "KEPT: sender holds the message"), (1, "QUEUED: recipient absent"), (5, "PENDING: delivery unconfirmed")):
             with self.subTest(output=output):
                 result = subprocess.CompletedProcess([], code, output, "")
                 with (patch.object(change_page, "send_message", new=SEND_MESSAGE),
+                      patch.object(delivery_stops, "record") as stop,
                       patch.object(subprocess, "run", return_value=result) as run):
                     pending: set[staff.StaffId] = set()
                     self.assertEqual(change_page.send_once(
@@ -2786,11 +2789,17 @@ class ChangePageTests(unittest.TestCase):
                     attempt = status.begin(self.page, "C1", "verdict", recipients=(runner.id,))
                     delivery = change_page.MessageDelivery(self.page, "C1", (runner.id,), "Saved answer", attempt,
                                                           (runner.id,))
-                    change_page.deliver(delivery, status)
-                    # One pending send, then the kept alert to the only showrunner.
-                    self.assertEqual(run.call_count, 2)
+                    outcome = change_page.deliver_with_outcome(delivery, status)
+                    if code == 5:
+                        self.assertIsInstance(outcome, change_page.FailedDelivery)
+                        self.assertEqual(run.call_count, 2)
+                        self.assertIsInstance(status.failed_delivery(self.page, "C1"), change_page.FailedDelivery)
+                    else:
+                        self.assertEqual(run.call_count, 1)
+                        self.assertIsInstance(outcome, change_page.DeliveryUnconfirmed)
+                        self.assertIsInstance(status.failed_delivery(self.page, "C1"), change_page.NoFailedDelivery)
+                        stop.assert_not_called()
                 self.assert_record_cleared()
-                self.assertIsInstance(status.failed_delivery(self.page, "C1"), change_page.FailedDelivery)
 
     def test_console_words_pass_a_review_hold_and_a_kept_send_is_not_delivered(self) -> None:
         runner = staff.snapshot().by_path("page-owner")
