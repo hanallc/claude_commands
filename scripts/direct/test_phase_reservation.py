@@ -192,6 +192,48 @@ class WorktreeAttributionTests(unittest.TestCase):
             code = phase_reservation.main(args)
         return code, errors.getvalue()
 
+    def test_a_phase_worktree_keeps_the_work_name_of_its_first_reservation(self) -> None:
+        # List 3085: a second name for the same worktree made a second reservation, and berth refused the release.
+        from scripts.lib import berth_board
+
+        phases = {phase.phase: phase for phase in self.phases({"2": self.second})}
+        directory = phases["2"].directory
+        first = "reservation.2026-12-14.21:40:49"
+        ledger = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY
+        ledger.mkdir(exist_ok=True)
+        _ = (ledger / phase_reservation.SESSION_MAP_FILE).write_text(json.dumps({"identities": {
+            "fixture-session": {"reservation_id": "r1", "coordination_run_id": "c1"},
+            first: {"reservation_id": "r1", "coordination_run_id": "c1"}}}))
+        for holder, kept in ((self.second, True), (self.first, False)):
+            with self.subTest(holder=holder.name):
+                (directory / work_name.WORK_NAME_FILE).unlink(missing_ok=True)
+                shutil.rmtree(directory / phase_reservation.INSTANCE_NAMES_DIR, ignore_errors=True)
+                board = berth_board.Board((berth_board.Reservation("r1", "refs/heads/main", holder, "fixture", (),
+                                                                 "active", "blocking"),))
+                with mock.patch.object(berth_board, "read_board", return_value=board):
+                    name = phase_reservation._start_work_name(phases["2"], session_id="fixture-session")  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(name == first, kept, name)
+                self.assertEqual(work_name.read_work_name(directory), name)
+
+    def test_changed_paths_leave_out_what_the_target_already_has(self) -> None:
+        # List 3085: a baseline kept from an earlier checkout names the target's own history.
+        def git(root: Path, *command: str) -> str:
+            return subprocess.run(["git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                   *command], check=True, capture_output=True, text=True,
+                                  timeout=TEST_HANG_GUARD_SECS).stdout.strip()
+
+        baseline = git(self.second, "rev-parse", "HEAD")
+        _ = (self.main / "target.txt").write_text("target\n")
+        _ = git(self.main, "add", "target.txt")
+        _ = git(self.main, "commit", "-q", "-m", "target work")
+        _ = git(self.second, "merge", "-q", "--ff-only", "main")
+        _ = (self.second / "phase.txt").write_text("phase\n")
+        _ = git(self.second, "add", "phase.txt")
+        _ = git(self.second, "commit", "-q", "-m", "phase work")
+        self.assertEqual(phase_reservation.changed_since_baseline(self.second, baseline), ["phase.txt", "target.txt"])
+        self.assertEqual(phase_reservation.changed_since_baseline(self.second, baseline, target="refs/heads/main"),
+                         ["phase.txt"])
+
     def test_claim_records_the_model_worktree(self) -> None:
         directory = phase_reservation.phase_directory(self.session, "2")
         self.assertEqual(self.claim("2", self.second), (0, ""))

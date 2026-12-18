@@ -2429,23 +2429,75 @@ def _post_repair(session_dir: Path, line: str, *, record_changed: bool = True) -
     return 1
 
 
-def changed_since_baseline(root: Path, baseline: str) -> list[str]:
+def changed_since_baseline(root: Path, baseline: str, *, target: str = "") -> list[str]:
     """Every path the phase changed, deleted or added since its baseline, untracked files included.
 
     Only the branch's own commits count. A merge adds only a path its result changes from every
     parent, as a hand-resolved conflict: the paths it brings from another branch are not the phase's.
+    With a target, a committed path whose HEAD content the target already has is left out (List 3085):
+    a baseline kept from an earlier checkout otherwise names the target's own history.
     """
-    paths: list[str] = []
-    for command in (["log", "--first-parent", "--diff-merges=dense-combined", "--no-renames", "--name-only",
-                     "--format=", f"{baseline}..HEAD"],
-                    ["diff", "--name-only", "--no-renames", "HEAD"],
-                    ["ls-files", "--others", "--exclude-standard"]):
+    def names(*command: str) -> list[str]:
         result = subprocess.run(["git", "-C", str(root), *command], capture_output=True, text=True,
                                 check=False, stdin=subprocess.DEVNULL)
         if result.returncode != 0:
             raise SystemExit(f"git {' '.join(command)} failed: {result.stderr.strip()}")
-        paths.extend(line for line in result.stdout.splitlines() if line and line not in paths)
-    return paths
+        return [line for line in result.stdout.splitlines() if line]
+
+    committed = names("log", "--first-parent", "--diff-merges=dense-combined", "--no-renames", "--name-only",
+                      "--format=", f"{baseline}..HEAD")
+    if target:
+        differ = set(names("diff", "--name-only", "--no-renames", "--end-of-options", target, "HEAD"))
+        committed = [path for path in committed if path in differ]
+    working = [*names("diff", "--name-only", "--no-renames", "HEAD"), *names("ls-files", "--others", "--exclude-standard")]
+    return list(dict.fromkeys([*committed, *working]))
+
+
+def _worktree_reservations(root: Path) -> tuple[berth_board.Reservation, ...]:
+    """The reservations not yet released that this worktree holds; none when the board cannot be read."""
+    board = berth_board.read_board(root)
+    if isinstance(board, berth_board.BoardUnavailable) or not board.configured:
+        return ()
+    here = root.resolve()
+    return tuple(entry for entry in board.reservations()
+                 if entry.holder_worktree_root.resolve() == here and entry.lifecycle != "released")
+
+
+def _worktree_target(root: Path) -> str:
+    """The one integration target of the reservations this worktree holds, or empty."""
+    targets = {entry.target for entry in _worktree_reservations(root)}
+    return targets.pop() if len(targets) == 1 else ""
+
+
+def _worktree_work_name(phase: OpenPhase) -> str:
+    """List 3085: keep the work name of the one reservation the phase's own worktree already holds.
+
+    Only a phase with its own worktree file qualifies: the unit folder can hold the work of other phases.
+    A name that a sibling phase stores is not this phase's.
+    """
+    from scripts.berth import work_name
+
+    if phase_worktree_override(phase.directory) is None:
+        return ""
+    held = {entry.reservation_id for entry in _worktree_reservations(phase.worktree.root)}
+    if len(held) != 1:
+        return ""
+    result = _git_common_directory(phase.worktree.root)
+    if result.returncode != 0:
+        return ""
+    try:
+        identities = _object(_object(cast(object, json.loads(
+            (Path(result.stdout.strip()) / LEDGER_DIRECTORY / SESSION_MAP_FILE).read_text(encoding="utf-8")))).get("identities"))
+    except (OSError, UnicodeError, ValueError):
+        return ""
+    siblings = {work_name.read_work_name(each) for each in phase.directory.parent.iterdir()
+                if each.is_dir() and each != phase.directory}
+    keys = [key for key in identities if key not in siblings
+            and (mapped := _mapped_reservation(identities, key)) is not None and mapped[0] in held]
+    # A work name with a start time comes first; a bare session key names no work.
+    named = ([key for key in keys if work_name.has_start_time(key)]
+             or [key for key in keys if work_name.legacy_session_id(key) != key])
+    return named[0] if len(named) == 1 else ""
 
 
 def _record_active_command(args: argparse.Namespace) -> int:
@@ -2481,7 +2533,7 @@ def _record_active_from_changes_locked(session_dir: Path, directory: Path, reque
     if root is None or not baseline:
         raise SystemExit("phase reservation: no repository or no phase baseline to compare against")
     # Paths a sibling phase owns, or no phase owns, are that phase's or the director's to answer.
-    attribution = attribute(phases, changed_since_baseline(root, baseline), root)
+    attribution = attribute(phases, changed_since_baseline(root, baseline, target=_worktree_target(root)), root)
     if isinstance(attribution, NoOpenPhaseHere):
         print("phase reservation: no open phase in this worktree; nothing to record")
         return 0
@@ -2670,6 +2722,11 @@ def _start_work_name(phase: OpenPhase, *, owner: staff.StaffRow | None = None, s
         _ = phase_berth_session(run, identity, directory.name)
     elif (legacy := read_phase_work_name(directory, identity)) and session_reservation(phase.worktree.root, legacy):
         return legacy
+    elif held := _worktree_work_name(phase):
+        if instance:
+            _save_instance_name(directory, instance, held)
+        write_text_atomic(directory / work_name.WORK_NAME_FILE, held + "\n")
+        return held
     started = next((entry.get("started_at") for entry in recorder_state.read_open_phases(run)
                     if phase_directory_name(_string(entry.get("id"))) == phase.phase), None)
     start = (datetime.fromtimestamp(started, timezone.utc)
