@@ -503,7 +503,7 @@ Closed: the AWS pair gains 0.80 CPU s, under the 3 CPU s bar (before gate-1a5133
 
 **Acceptance gate:** a fixture run of the verb places through the queue and reports type errors per unit. A red and a failed start each send a message. `basedpyright` 0/0/0 on the changed files. The Round flow `--affected` run on the tip is green.
 
-### Phase 18 — List 929 step e: a pass of the same tree on AWS is reused, with no second AWS run  · status: in progress (List 3079, built Dec 18; merge waits for nate's word via bob)
+### Phase 18 — List 929 step e: a pass of the same tree on AWS is reused, with no second AWS run  · status: in progress (List 3079, built Dec 18 for affected AWS runs; full gates on AWS still always run; merge waits for nate's word via bob)
 
 #### Work Order
 

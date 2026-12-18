@@ -4531,8 +4531,6 @@ class NightlyUnitDiagnostic:
 
 
 AWS_GATE_REPO_ROOT = Path("/var/lib/gate-trial/repo")
-# The host of a pass record for a run on AWS. No natedev run reuses it.
-AWS_PASS_HOST = "aws"
 QUEUED_TYPE_RECHECK = ("Commit locally, then run `~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run "
                        "--repo <worktree> --commit <sha> -- ./scripts/lib/py scripts/production/gate.py --types-only`.")
 
@@ -5812,8 +5810,9 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
         """The ledger of AWS passes for an AWS run; None for any other target."""
         if not isinstance(target, AwsGateAssignment):
             return None
+        # The pass names the AWS target, so no natedev run reuses it.
         return PassedTreeLedger(repo, source, tested_tree, sorted({suite for suite, _ in modules}),
-                                pass_host=AWS_PASS_HOST)
+                                pass_host=target.assignment.destination.target)
 
     def run_on_aws(routed: RoutedGateTree, ledger: PassedTreeLedger, modules: Sequence[tuple[str, Path]],
                    selection: AffectedSelection | FullSuite, selected: AllModules | TreeSelection,
@@ -5833,25 +5832,13 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
             # A named run writes no gate_run on any machine, as run_suites does for NamedModules.
             run = run_selected(selection, NoGateRecord())
             return replace(run, selection_certified=False, coverage=ModuleCoverage.SUBSET)
+        if mode is SuiteMode.GATE or full:
+            return run_selected(ALL_MODULES, RecordSelection("full"))
         tested_tree = (UnrecordableTestTree("checkout is dirty", tuple(sorted(dirty))) if dirty
                        else head_test_tree(repo))
         if isinstance(tested_tree, CleanTestTree) and tested_tree.tree != routed.tree:
             raise GateRefused("The checkout changed before test selection")
         modules = discover_test_modules(repo)
-        if mode is SuiteMode.GATE or full:
-            aws = aws_pass_ledger(tested_tree, modules)
-            if aws is None:
-                return run_selected(ALL_MODULES, RecordSelection("full"))
-            if full:
-                # --full asks for a new run, as it does on natedev.
-                routed.pending_pass = PendingTestPass(aws, FullSuite("--full"), modules, NO_FULL_RUN_REQUIRED)
-                return run_selected(ALL_MODULES, RecordSelection("full"))
-            reason = f"{read_step_names().prose(mode.value)} runs all modules"
-            if isinstance(required := full_required(), FullSuite):
-                routed.pending_pass = PendingTestPass(aws, required, modules, NO_FULL_RUN_REQUIRED)
-                return run_selected(ALL_MODULES, RecordSelection("full"))
-            return run_on_aws(routed, aws, modules, FullSuite(reason), ALL_MODULES, RecordSelection("full"))
-
         selection, ledger = select_targeted_modules(repo, tested_tree, modules, source=source)
         if ledger.reuse(report=not type_dirs):
             if type_dirs and isinstance(target, MacLinuxAssignment):
