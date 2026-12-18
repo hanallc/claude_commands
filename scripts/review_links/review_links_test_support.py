@@ -1497,7 +1497,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         _ = write_config_fixture(conf.path('accounts'))
         self.save_alerts.clear()
 
-        def capture_alert(message: str) -> str:
+        def capture_alert(message: str, _key: str) -> str:
             self.save_alerts.append(message)
             return "sent to save-holder"
 
