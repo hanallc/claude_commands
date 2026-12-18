@@ -77,6 +77,7 @@ class KillActionTests(unittest.TestCase):
         _ = self.enterContext(patch.object(process_stop, "CGROUP_ROOT", self.root / "cgroups"))
         # Each test owns its message state and sends nothing, so no test reads the machine's message state.
         _ = self.enterContext(patch.object(send, "STATE", self.root / "message"))
+        _ = self.enterContext(patch.object(send, "delivery_timeout", return_value=1.0))
         _ = self.enterContext(patch.object(send, "send", return_value=send.Result("sent", "fixture delivery")))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")})))
         # The test run source reads the machine's live queue; a test that needs it patches it again.
@@ -129,6 +130,12 @@ class KillActionTests(unittest.TestCase):
                        "supervisor_started": route.supervisor_start, **fields})
         _ = route.record.write_text(json.dumps(record))
 
+    def expire_run(self, target: kill_action.KillTarget) -> None:
+        path = target.route.record
+        record = worker_lifecycle.read_json_object(path)
+        record["finished_at"] = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+        _ = path.write_text(json.dumps(record))
+
     def finish_run(self, target: kill_action.KillTarget, **fields: object) -> None:
         path = target.route.record
         if fields:
@@ -136,18 +143,8 @@ class KillActionTests(unittest.TestCase):
             record.update(fields)
             _ = path.write_text(json.dumps(record))
 
-        def deliver_result(record_path: Path) -> int:
-            current = worker_lifecycle.read_json_object(record_path)
-            if not current.get("stop_pass_requested"):
-                current["delivery"] = "sent: fixture"
-                atomic_file.write_text_atomic(record_path, json.dumps(current))
-            return 0
-
-        with (patch.object(detached_runs, "_finish_without_owner", return_value=False),
-              patch.object(detached_runs, "_finish_command_slice"),
-              patch.object(detached_runs, "deliver_in_fresh_process", new=deliver_result),
-              patch.object(detached_runs, "_complete_stopped_run", return_value="finished: fixture"),
-              patch.object(detached_runs, "_complete_worker_dispatch", return_value=detached_runs.CompletionReplay.HANDLED)):
+        with (patch.object(detached_runs, "_finish_command_slice"),
+              patch.object(detached_runs, "_complete_stopped_run")):
             self.assertEqual(waiter_fixture.finish(path, 143), 0)
         self.assertEqual(worker_lifecycle.read_json_object(path)["status"], "finished")
 
@@ -2102,15 +2099,12 @@ from unittest.mock import patch
 from scripts.agents import detached_runs
 from scripts.lib import process_stop
 
-def deliver_result(path):
-    return detached_runs.main(["deliver", str(path)])
+from scripts.message import send
 
 with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent / "cgroups"),
-      patch.object(detached_runs, "_finish_without_owner", return_value=False),
-      patch.object(detached_runs, "_complete_stopped_run", return_value="finished: fixture"),
-      patch.object(detached_runs, "deliver_in_fresh_process", new=deliver_result),
-      patch.object(detached_runs, "deliver", return_value="sent: fixture"),
-      patch.object(detached_runs, "_complete_worker_dispatch", return_value=detached_runs.CompletionReplay.HANDLED)):
+      patch.object(detached_runs, "_complete_stopped_run"),
+      patch.object(send, "delivery_timeout", return_value=1.0),
+      patch.object(send, "send", return_value=send.Result("sent", "fixture"))):
     status = detached_runs.main(sys.argv[1:])
     sys.exit(detached_runs.FINISH_FAILED if sys.argv[1] == "finish" and status == 1 else status)
 """
@@ -2196,7 +2190,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
             self.assertEqual(supervisor.wait(TEST_HANG_GUARD_SECS), 0, path.with_suffix(".log").read_text())
             record = worker_lifecycle.read_json_object(path)
             self.assertEqual((record["status"], record["exit_code"]), ("finished", 128 + signal.SIGTERM))
-            self.assertIs(record["completion_pending"], False)
+            self.assertEqual(record["delivery"], "sent: fixture")
             result = self.resume(expect_recovery=not finish_during_stop)
             if finish_during_stop:
                 self.assertEqual(result, outcome)
@@ -2361,7 +2355,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
             self.assertEqual(record["hold_stop_requests"], [hold_request])
             self.assertNotIn("pending_hold_stop_requests", record)
             self.assertIn("finished_at", record)
-            self.assertIs(record.get("completion_pending"), False)
+            self.assertEqual(record["delivery"], "sent: fixture delivery")
 
         complete.assert_called_once()
         send.assert_called_once()
@@ -2550,6 +2544,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         self.assertEqual(saved.route, target.route)
         self.assertTrue(saved.message.endswith("\nWait for release."))
         self.finish_run(target)
+        self.expire_run(target)
         with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
               patch.object(process_stop, "slice_has_ended", return_value=True)):
             self.assertEqual(detached_runs.prune_finished(target.route.record.parent), [target.route.record.stem])
@@ -2578,6 +2573,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
                     and os.path.samestat(os.fstat(fd), lock_path.stat())):
                 pruned = True
                 self.finish_run(target)
+                self.expire_run(target)
                 self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
             flock(descriptor, operation)
 
@@ -2621,6 +2617,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         record = cast(dict[str, object], json.loads(path.read_text()))
         self.assertEqual(record["stop_notice_id"], saved.id)
         self.finish_run(target)
+        self.expire_run(target)
         finished = datetime.now(timezone.utc).replace(microsecond=0)
 
         def prune_before_send(action: kill_action.SavedKillAction) -> kill_action.DeliveryState:
@@ -2960,6 +2957,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
             self.assertEqual(action, self.saved_action(target))
             self.finish_run(target, stop_reason=action.message.partition("\n")[0],
                             stop_pass_requested=True, stop_notice_id=action.id)
+            self.expire_run(target)
             return False
 
         def send(argv: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
