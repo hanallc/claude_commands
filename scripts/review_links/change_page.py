@@ -22,7 +22,7 @@ import threading
 import time
 import unicodedata
 from collections.abc import Callable, Generator, Iterable
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -72,7 +72,7 @@ from scripts.review_links.review_keys import REVIEW_DELIVERY_KEY_PREFIX as REVIE
 from scripts.review_links.review_keys import review_delivery_key as review_delivery_key
 from scripts.review_links.review_items import (
     CompletedFeedback as CompletedFeedback, OpenFeedback as OpenFeedback, ReviewItem, NO_SAVED_CHANGE_ANSWERER,
-    change_on_list, decode_change_delivery, read_change_delivery, validation_recipients, validation_request_words,
+    change_on_list, decode_change_delivery, failed_question, read_change_delivery, validation_recipients, validation_request_words,
 )
 
 MANIFEST = ".review-link-changes.json"
@@ -1073,7 +1073,8 @@ def _question_error(row: str, error: Exception) -> None:
 
 
 def _finish_unstarted_question(path: Path, error: Exception,
-                               record: QuestionAttempt, *alternatives: QuestionAttempt) -> None:
+                               record: QuestionAttempt, *alternatives: QuestionAttempt,
+                               startup: tuple[DeliveryStatus, PageQuestionSend] | None = None) -> None:
     """Record one failure without scheduling another attempt."""
     closed = isinstance(error, ClosedQuestionSource)
     try:
@@ -1088,7 +1089,16 @@ def _finish_unstarted_question(path: Path, error: Exception,
     except (FileNotFoundError, StaleQuestionAttempt):
         return
     except (OSError, ValueError) as failure:
-        _question_error(record.source.row, failure)
+        reason = f"{error} (result write failed: {failure})"
+        if startup is not None:
+            status, delivery = startup
+            try:
+                _require_current_question_attempt(path, record)
+                status.record_result_locked(delivery, FailedDelivery(
+                    record.attempt_id, delivery.page.review_list, delivery.row, str(error)))
+            except (OSError, ValueError) as backup:
+                reason += f" (closeout write failed: {backup})"
+        _question_error(record.source.row, ValueError(reason))
         return
     if not closed:
         print(f"review-links question {record.source.row}: " + " ".join(str(error).splitlines()), file=sys.stderr)
@@ -1211,6 +1221,13 @@ def recover_page_question(status: DeliveryStatus, path: Path, record: QuestionAt
                 record = _repair_question_job_id(path, record)
                 if record.state in (QuestionSendState.SENDING, QuestionSendState.UNKNOWN):
                     return
+                # A previous startup can save the failure only in the closeout.
+                failure = delivery_state.decode_delivery_failure(status.closeout_fields(page, source.row))
+                if isinstance(failure, FailedDelivery) and failure.attempt == record.attempt_id:
+                    with suppress(OSError, ValueError):
+                        advance_question_attempt(path, record, replace(record, state=QuestionSendState.FAILED,
+                                                 owner=NoQuestionSendOwner(), error=failure.last_error))
+                    return
             saved = _unsent_question_source(status, record, source_path)
             if saved is None:
                 return
@@ -1226,7 +1243,7 @@ def recover_page_question(status: DeliveryStatus, path: Path, record: QuestionAt
         reason = _alert_question_failure(status, delivery, [DeliveryFailure(record.recipient_id, UNSENT_QUESTION)],
                                          studio=source.row.startswith("List item "), owner=saved.alert_owner)
         with status.locked():
-            _finish_unstarted_question(path, ValueError(reason), record)
+            _finish_unstarted_question(path, ValueError(reason), record, startup=(status, delivery))
 
 
 def _decode_question_for_recovery(fields: dict[str, object]) -> QuestionAttempt:
@@ -2380,21 +2397,7 @@ def review_question_failed(status: DeliveryStatus, page: ReviewPage, row: str,
                            question: NoQuestion | OpenQuestion | AnsweredQuestion) -> bool:
     if not isinstance(question, OpenQuestion) or isinstance(question, OpenFeedback):
         return False
-    fields = status.closeout_fields(page, row)
-    dispatch, failed = fields.get("question_dispatch"), fields.get("failed_delivery")
-    if dispatch is None or dispatch["state"] in ("started", "unknown"):
-        return False
-    if "question_id" in dispatch:
-        return dispatch["question_id"] == question.question_id and "error" in dispatch
-    if failed is None or dispatch["attempt"] != failed["attempt"]:
-        return False
-    current = question.delivery
-    if not isinstance(current, DeliveryIntent):
-        current = status.slots(page, row).verdict
-    if isinstance(current, DeliveryIntent):
-        return current.attempt == failed["attempt"]
-    # Older change records can discard the intent after a failure alert.
-    return re.fullmatch(r"C\d+", row) is not None
+    return failed_question(status.closeout_fields(page, row), row, question, lambda: status.slots(page, row).verdict)
 
 
 def command_filer_html(filer: new_item_dialog.StaffFiler | new_item_dialog.SessionFiler,

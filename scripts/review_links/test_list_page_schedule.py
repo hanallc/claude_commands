@@ -5268,6 +5268,25 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         closed = the_list.close(MORTY.id, item.id, "The check passed.", source="morty")
         self.assertNotIn("data-edit-description", section(closed))
 
+    def test_restart_reports_an_unsent_question_once_when_the_result_write_fails(self) -> None:
+        root = self.root / "reviews"
+        path, attempt, _ = self.save_attempt_before_the_keeper_flag(
+            change_page.DeliveryStatus(root), delivery_state.QuestionSendState.READY,
+            delivery_state.NoQuestionSendReceipt())
+        with (patch.object(change_page, "send_question") as send,
+              patch.object(change_page.DeliveryStatus, "alert_studio_failure") as alert,
+              redirect_stderr(io.StringIO()) as errors):
+            with patch.object(change_page, "publish_question_attempt", side_effect=OSError("Cannot save the result")):
+                change_page.recover_review_messages(change_page.DeliveryStatus(root))
+            change_page.recover_review_messages(change_page.DeliveryStatus(root))
+        lines = errors.getvalue().splitlines()
+        self.assertIn(change_page.UNSENT_QUESTION, lines[0])
+        self.assertIn("Cannot save the result", lines[0])
+        self.assertEqual(len(lines), 1)
+        alert.assert_called_once()
+        send.assert_not_called()
+        self.assertEqual(change_page.read_question_attempt(path).attempt_id, attempt.attempt_id)
+
     def test_restart_reports_a_ready_question_from_before_the_keeper_flag(self) -> None:
         root = self.root / "reviews"
         path, attempt, _ = self.save_attempt_before_the_keeper_flag(

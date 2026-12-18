@@ -4618,7 +4618,9 @@ An open question stores `question_id`, `text`, and `delivery`.
 The delivery contains its attempt ID and state or `null` after delivery.
 An answered question stores `question_id`, `text`, and `answer`.
 The command replaces the open question with the answered question under the delivery lock.
-After a final failure, Change shows the question and the Ask form again. The queue count stays the same.
+After a final failure, Change shows the question and the Ask form again. The legacy queue count stays the same.
+In Review, the Change card moves from Waiting to Open. It shows the failure and only the Ask action.
+A successful new Ask returns the card to Waiting.
 A new Ask with the same words starts one send. A repeat of a saved List request ID starts no send.
 A fresh question after an answer gets a new ID.
 Before the verdict write, the server stores a pending intent with a new attempt ID.
@@ -4698,7 +4700,9 @@ If both copies changed or a digest is missing, recovery reports the refusal and 
 The completed move retains the original delivery path if the filing receipt is missing.
 Recovery preserves attempts that a live request owns.
 Recovery never sends a question. Recovery and live sends use the same function to alert the team before the result write.
-If the write fails, the server includes the write error in the failure line.
+If the result write fails, the server reports the original failure and the write error on one line.
+For an unsent List or Images question, the server saves the failure in the closeout record if the attempt write fails.
+The next startup uses the attempt ID to restore the result without another report or alert.
 Recovery scans each review list once and finds each record through `change_routing.delivery_path`.
 It ignores the `page` field in legacy records.
 The browser and recovery use `StaffRouting.owner_and_production` for the same owner and production document.

@@ -40,7 +40,7 @@ from scripts.production.production_doc import production_field, Refusal
 from scripts.for_you.action import ActionStore
 from scripts.review_links.question_path import NoLaterTime as NoLaterTime
 from scripts.review_links import question_path, efficiency_reviews, new_item_dialog, review_events, review_later, review_submissions
-from scripts.review_links import reply_proofs, review_save_bug
+from scripts.review_links import refusal_answer_index, reply_proofs, review_save_bug
 from scripts.review_links.efficiency_reviews import EFFICIENCY_LINE, split_efficiency_line as split_efficiency_line
 from scripts.review_links.review_keys import split_row_key
 from scripts.review_links.for_you_rows import ForYouRow
@@ -769,6 +769,26 @@ def owner_name(identity: staff.StaffId, members: staff.StaffSnapshot) -> str:
     return members.page_name(identity, OWNER_UNAVAILABLE)
 
 
+def failed_question(fields: Mapping[str, object], row: str, question: delivery_state.OpenQuestion,
+                    verdict: Callable[[], delivery_state.DeliveryIntent | delivery_state.NoDelivery]) -> bool:
+    """Match the failure to the open question, including older records without a question ID."""
+    value = fields.get("question_dispatch")
+    if not isinstance(value, dict):
+        return False
+    dispatch = cast(dict[str, object], value)
+    if dispatch.get("state") not in ("failed", "finished"):
+        return False
+    if "question_id" in dispatch:
+        return dispatch["question_id"] == question.question_id and "error" in dispatch
+    failed = delivery_state.decode_delivery_failure(fields)
+    if not isinstance(failed, delivery_state.FailedDelivery) or dispatch.get("attempt") != failed.attempt:
+        return False
+    current = question.delivery if isinstance(question.delivery, delivery_state.DeliveryIntent) else verdict()
+    if isinstance(current, delivery_state.DeliveryIntent):
+        return current.attempt == failed.attempt
+    return re.fullmatch(r"C\d+", row) is not None
+
+
 def change_state(row: dict[str, str], slots: delivery_state.DeliverySlots) -> ReviewState:
     if row.get('Verdict'):
         return ReviewState.DONE
@@ -811,7 +831,7 @@ def validation_log_label(words: str, validator: str) -> str:
 
 def change_item(path: Path, row: dict[str, str], assignment: change_routing.ChangeAssignment,
                 members: staff.StaffSnapshot, queue: str, current: Path,
-                slots: delivery_state.DeliverySlots, *, zone: ZoneInfo,
+                slots: delivery_state.DeliverySlots, *, zone: ZoneInfo, retry_ask: bool = False,
                 handed_at: datetime | None = None,
                 validators: tuple[staff.StaffId, ...] = (),
                 answered_at: question_path.AnswerTime = question_path.NO_ANSWER_TIME,
@@ -822,7 +842,7 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
     routed = assignment.owner
     owner = next((member for member in members.rows if member.name == routed.tab), None)
     routed_id = owner.id if owner is not None else staff.StaffId(routed.tab)
-    state = change_state(row, slots)
+    state = ReviewState.OPEN if retry_ask else change_state(row, slots)
     identity = (validators[0] if validators else staff.StaffId('')) if state == ReviewState.VALIDATING else routed_id
     source = staff.StaffId(row.get('Producer', '') or routed_id)
     entry = change_review.row_entries([row], sources=sources)[0]
@@ -909,7 +929,7 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
     local = path.absolute() == current.absolute()
     return ReviewItem(prefix+'/'+row['#'], shown, ReviewType.CHANGE, identity, source,
         row['Change'], state, ReviewTimes(filed, max(event.time for event in logs)), tuple(logs),
-        ('works', 'not works', 'validate', 'feedback', 'question') if state == ReviewState.OPEN
+        ('question',) if retry_ask else ('works', 'not works', 'validate', 'feedback', 'question') if state == ReviewState.OPEN
         else ('question',) if state == ReviewState.VALIDATING and identity else (),
         ChangeSource(path, row, assignment, slots, handed_at, validators, answered_by, answered_at),
         entry.urgency, after, queue,
@@ -1037,6 +1057,15 @@ def change_items(root: Path, members: staff.StaffSnapshot, *, zone: ZoneInfo, do
                               if delivery_names is None or delivery_path.name in delivery_names else None)
                     slots = decode_change_delivery(fields)
                     state = change_state(row, slots)
+                    retry_ask = False
+                    question = slots.question
+                    if (state == ReviewState.WAITING and isinstance(question, delivery_state.OpenQuestion)
+                            and not isinstance(question, OpenFeedback) and not change_on_list(row)):
+                        closeout = _read_change_delivery_fields(refusal_answer_index.closeout_path(delivery_path), sources)
+                        if isinstance(closeout, dict) and failed_question(
+                                cast(dict[str, object], closeout), row["#"], question, lambda: slots.verdict):
+                            retry_ask = True
+                            state = ReviewState.OPEN
                     if state not in states:
                         continue
                     with guard_record(path, sources, entry=row['#'], stage='change assignment') as assigned:
@@ -1060,7 +1089,7 @@ def change_items(root: Path, members: staff.StaffSnapshot, *, zone: ZoneInfo, do
                         answer_owner = cast(dict[str, object], fields).get("answered_by") if isinstance(fields, dict) else None
                         answered_by = staff.StaffId(answer_owner) if isinstance(answer_owner, str) else NO_SAVED_CHANGE_ANSWERER
                         list_items.append(change_item(path, row, assignment, members, queue, current, slots,
-                                                      zone=zone, handed_at=handed_at, validators=recipients,
+                                                      zone=zone, retry_ask=retry_ask, handed_at=handed_at, validators=recipients,
                                                       answered_at=answered_at, answered_by=answered_by,
                                                       sources=sources if document is not None else None))
             found.extend(list_items)

@@ -498,6 +498,33 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
         self.assertFalse(any(value.startswith(key+'/') for value in
                              review_page.waiting_items(console.NewsRequest(self.root))))
 
+    def test_review_allows_one_new_change_ask_after_refusal(self) -> None:
+        key = "page-owner/C1"
+        words = "Which check passed?"
+        first, _ = review_page.submit(self.root, self.body(key, "question", words), self.status)
+        assert isinstance(first, change_page.MessageDelivery)
+        with (patch.object(change_page, "send_to_staff", side_effect=[change_page.FinalSendFailure("Offline"), None]),
+              redirect_stderr(io.StringIO())):
+            self.assertIsInstance(change_page.deliver_with_outcome(first, self.status), change_page.FailedDelivery)
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertEqual(snapshot.records[key].state, review_items.ReviewState.OPEN)
+        self.assertEqual(snapshot.records[key].actions, ("question",))
+        card = snapshot.body(key).decode()
+        self.assertIn("Question not delivered.", card)
+        self.assertIn('value="question"', card)
+        self.assertNotIn('value="later"', card)
+        fresh = self.card_body(snapshot, key, "question", words)
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send:
+            second, _ = review_page.submit(self.root, fresh, self.status, snapshot=snapshot)
+            assert isinstance(second, change_page.MessageDelivery)
+            self.assertNotEqual(first.attempt, second.attempt)
+            change_page.deliver(second, self.status)
+            change_page.recover_pending(change_page.DeliveryStatus(self.root))
+        send.assert_called_once()
+        current = review_page.build_snapshot(self.root)
+        self.assertEqual(current.records[key].state, review_items.ReviewState.WAITING)
+        self.assertNotIn('value="question"', current.body(key).decode())
+
     def test_validating_question_keeps_the_handoff_and_returns_the_answer(self) -> None:
         _ = self.enterContext(patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed.")))
         key = 'page-owner/C1'
