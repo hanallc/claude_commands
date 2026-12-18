@@ -2377,7 +2377,7 @@ class PromptSubmissionTests(unittest.TestCase):
         assert isinstance(state, herdr.PromptInputNotReady)
         self.assertEqual(state.reason, "destination composer holds a draft")
 
-    def test_codex_key_guard_retains_an_unsent_draft_only_for_a_test_worker(self) -> None:
+    def test_codex_key_guard_retains_an_unsent_draft_for_regular_and_test_workers(self) -> None:
         pane = "destination:p1"
         self.screen = "› unsent Codex text\n\n  model"
         info = {"shell_pid": 23455, "foreground_process_group_id": 23456,
@@ -2388,7 +2388,10 @@ class PromptSubmissionTests(unittest.TestCase):
         with (patch.object(self.client, "result", return_value={"process_info": info}),
               patch.object(pane_reader, "native_process", return_value=native),
               patch.object(staff, "local_by_current_session", return_value=self.codex_worker_row("worker")) as member):
-            self.assertTrue(herdr.check_target(self.transcript.session_id, action="keys", place=place, client=self.client))
+            with self.assertRaisesRegex(herdr.HerdrFailure, "would overwrite unsaved input") as failure:
+                _ = herdr.check_target(self.transcript.session_id, action="keys", place=place, client=self.client)
+            self.assertIs(type(failure.exception), herdr.HerdrFailure)
+            self.assertEqual(failure.exception.code, "wrong_target")
             member.return_value = self.codex_worker_row("test_worker")
             with self.assertRaisesRegex(herdr.CodexInputOccupied, "would overwrite unsaved input"):
                 _ = herdr.check_target(self.transcript.session_id, action="keys", place=place, client=self.client)

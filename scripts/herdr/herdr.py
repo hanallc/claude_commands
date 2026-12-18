@@ -4324,11 +4324,11 @@ def check_target(target: str | AgentProcessIdentity, *, action: Literal["signal"
             if opening:
                 readiness = client.readiness(place.pane)
                 return readiness["interactive_ready"] and readiness["agent_status"].idle
-            test_codex = isinstance(observed, CodexPaneSession) and _test_session_kind(observed.session_id)
-            composer = client.composer(place.pane, codex=True) if test_codex else client.composer(place.pane)
+            composer = (client.composer(place.pane, codex=True) if isinstance(observed, CodexPaneSession)
+                        else client.composer(place.pane))
             if isinstance(composer, ComposerInput) and composer.text.strip() and not composer.contains(text):
                 detail = f"would overwrite unsaved input in session {target}"
-                if test_codex:
+                if isinstance(observed, CodexPaneSession) and _test_session_kind(observed.session_id):
                     raise CodexInputOccupied(detail, "wrong_target")
                 raise HerdrFailure(detail, "wrong_target")
         return True

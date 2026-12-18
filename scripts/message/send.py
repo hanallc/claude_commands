@@ -8617,11 +8617,6 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                     status = prompt_client.readiness(state.pane)["agent_status"]
                     if status not in ordinary_states:
                         raise herdr_types.HerdrFailure(f"worker is {status.value}")
-                if isinstance(membership.backends.get(worker.id), staff.CodexBackend):
-                    composer = prompt_client.composer(state.pane, codex=True)
-                    if isinstance(composer, herdr.ComposerInput) and composer.text.strip():
-                        raise herdr.CodexInputOccupied(
-                            f"would overwrite unsaved input in session {worker.current_session}", "wrong_target")
                 if isinstance(acceptance, StaffTransportAcceptance):
                     acceptance.start()
 
