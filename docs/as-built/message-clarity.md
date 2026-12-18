@@ -260,13 +260,36 @@ After the window expires or without a window, the latest text replaces the queue
 A producer batch skips changed text for a saved key.
 During a pause, Send skips changed text inside the repeat window and keeps both messages outside the window.
 Send automatically retries each kept Claude message for the staff member or the original conversation, including messages with a once-only key.
-Send keeps the message if a temporary lookup error prevents delivery to a known recipient.
+Send retries a valid native address after a temporary lookup or socket error.
+A known staff member keeps the timer while offline.
+Send requires at least three absence checks over `session_batch_minutes` before it reports a missing recipient.
+Each check requires complete staff data, both machine rosters and no live session.
+An incomplete read or an unreachable peer resets the observation window.
+Send checks the original peer address after SSH recovers. The peer reports socket errors separately from absence.
+An incomplete staff read cannot consume a notice attempt for a missing row.
+When a complete read shows no staff row and an older message has no session ID, Send stops the timer.
+Send queues one notice and keeps the body for the next start.
+When SSH stays unavailable for the observation window, Send also stops retries for a removed staff row.
+It reports the missing staff record without claiming that the session ended.
+Send checks each message in a removed staff mailbox in turn.
+Send queues each notice once and retries it up to `delivery_copy_limit` times.
+A missing socket or EACCES also limits attempts to `delivery_copy_limit`.
+After that limit, the recipient can read the original message from the queue. Send queues one notice about the socket.
+When a staff row disappears, Send forwards the message to the saved director of a worker or unit.
+Otherwise, Send notifies the sender once with the summary or first line.
+Send keeps the body for a native session that resumes with the same ID after the observation window.
+A staff member can also read the saved body after a change of session.
+The retry timer transfers each parked peer message within the delivery timeout.
+Normal remote sends do not wait for these transfers. The peer saves each message for its normal queue reader.
+The sender removes the local copy only after the peer confirms storage.
+The peer removes the counter after acceptance or the last permitted copy. It removes the lock after each attempt.
+The peer retains up to `send_repeat_guard.max_keys` recent results to answer retries after a lost SSH reply.
 Each scan tries all marked mailboxes. A saved deadline sets the next wake time.
 Send retries a kept message when the conversation lock opens or the recipient ends a turn.
 If Send misses the event, a timer retries after 1, 2 and 4 minutes, up to the batch interval.
 An idle Codex thread needs no new turn for the timer to submit the queued message.
 Only submitted copies count toward `delivery_copy_limit` for each message and recipient.
-Send forwards a stopped worker's message to its director.
+Send forwards a stopped or closed worker's message to its director on the first retry.
 At the limit, Send warns the director once or keeps the message as delivered-unconfirmed.
 Send records a director group as possibly delivered at the limit.
 A worker pass notice settles when Send returns `queued`.
