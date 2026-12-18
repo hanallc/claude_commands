@@ -1523,7 +1523,7 @@ def worker_dispatch_state(row: staff.StaffRow, run: Path,
         passed = worker_pass(row, run, record=record)
         if passed:
             return _pass_dispatch_state(row, run, passed, passed.get("status"), passed.get("instance_id"),
-                                        live_runs_checked=False, record=record)
+                                        live_runs_checked=False)
         passes = []
     else:
         passes = [(directory, item) for directory in dict.fromkeys((run, *related_runs))
@@ -1535,47 +1535,92 @@ def worker_dispatch_state(row: staff.StaffRow, run: Path,
         if (not isinstance(latest, progress_history.RecordedDispatch)
                 or latest.status is progress_history.DispatchDetailNotRecorded.UNRECORDED):
             return ReleasedWorkerPass.NO_PROMPT_DELIVERED
-        return _pass_dispatch_state(row, run, {}, latest.status, latest.instance_id, live_runs_checked=False,
-                                    record=record)
+        return _pass_dispatch_state(row, run, {}, latest.status, latest.instance_id, live_runs_checked=False)
 
     passes.sort(key=lambda item: _pass_started_at(item[1]), reverse=True)
     directory, passed = passes[0]
     newest = _pass_dispatch_state(row, directory, passed, passed.get("status"), passed.get("instance_id"),
-                                  live_runs_checked=True, record=record)
+                                  live_runs_checked=True)
     if isinstance(newest, DispatchHoldsWorker):
         return newest
     for directory, passed in passes[1:]:
         if passed.get("status") == "active":
             state = _pass_dispatch_state(row, directory, passed, "active", passed.get("instance_id"),
-                                         live_runs_checked=True, record=record)
+                                         live_runs_checked=True)
             if isinstance(state, DispatchHoldsWorker):
                 return state
     return newest
 
 
-def _worker_turn_ended(row: staff.StaffRow, reason: str | CompletionRecovery, passed: dict[str, object],
-                       record: staff.StaffSnapshot) -> bool:
+# One read from the end of a transcript; a smaller block only means more reads.
+TRANSCRIPT_TAIL_CHUNK = 1 << 16
+
+
+def last_transcript_turn_event(source: Path, identity: str, since: float) -> TranscriptTurnEvent | None:
+    """Read back from the end to the last turn start or end after a time; None when there is none or it is unreadable."""
+    if not source.is_absolute() or not identity or source.suffix != ".jsonl":
+        return None
+    try:
+        with source.open("rb") as stream:
+            if file_lock.device_key(source) != identity:
+                return None
+            end = stream.seek(0, os.SEEK_END)
+            # Only complete lines count; a torn tail is a write in progress.
+            _ = stream.seek(max(end - 1, 0))
+            if not end or stream.read(1) != b"\n":
+                return None
+            position, rest = end, b""
+            while position:
+                size = min(TRANSCRIPT_TAIL_CHUNK, position)
+                position -= size
+                _ = stream.seek(position)
+                block = stream.read(size) + rest
+                lines = block.split(b"\n")
+                rest = lines.pop(0) if position else b""
+                for line in reversed(lines):
+                    if not line.strip():
+                        continue
+                    fields = cast(object, json.loads(line))
+                    if not isinstance(fields, dict):
+                        continue
+                    record = cast(dict[str, object], fields)
+                    at = rollouts.parse_timestamp(record.get("timestamp"))
+                    payload = record.get("payload")
+                    if at is None or record.get("type") != "event_msg" or not isinstance(payload, dict):
+                        continue
+                    if at.timestamp() <= since:
+                        return None
+                    if cast(dict[str, object], payload).get("type") == "task_started":
+                        return TranscriptTurnEvent(at.timestamp(), None)
+                    if transcript_turn_boundary(record):
+                        return TranscriptTurnEvent(at.timestamp(), transcript_turn_error(record))
+        return None
+    except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
+        return None
+
+
+def _worker_turn_ended(row: staff.StaffRow, reason: str | CompletionRecovery, passed: dict[str, object]) -> bool:
     """Prove from the worker itself that its turn ended and its process is gone; the launcher is not evidence."""
     started = _pass_started_at(passed)
     backend = staff.backend(row)
-    parent = record.parent_of(row)
     if (reason in (CompletionRecovery.WAITING_ON_RUNS, CompletionRecovery.WAITING_ON_REAP)
-            or started == float("-inf") or not isinstance(backend, staff.CodexBackend) or parent is None):
+            or started == float("-inf") or not isinstance(backend, staff.CodexBackend)):
         return False
-    # A stopped turn with no turn end, as in an account move, resumes; only a finished turn sends no DONE.
+    # The tail read takes milliseconds and the process read about 0.2 s, so the transcript goes first.
+    # A turn with no turn end, as in an account move, resumes; only a finished turn sends no DONE.
     try:
         source = worker_admission.transcript_source(row, backend)
-        events = transcript_turn_events(source, file_lock.device_key(source), started)
+        last = last_transcript_turn_event(source, file_lock.device_key(source), started)
     except (OSError, ValueError):
         return False
-    if not events or events[-1].error is None:
+    if last is None or last.error is None:
         return False
-    # A live worker, with or without its launcher, keeps the pass.
-    return isinstance(observe_worker(parent.id, row, record), (StoppedWorker, ClosedWorker))
+    # A live worker process or app-server thread, with or without its launcher, keeps the pass.
+    return isinstance(herdr.read_conversation(str(row.current_session), "codex"), herdr.StoppedConversation)
 
 
 def _pass_dispatch_state(row: staff.StaffRow, run: Path, passed: dict[str, object], status: object,
-                         dispatch: object, *, live_runs_checked: bool, record: staff.StaffSnapshot) -> WorkerDispatchState:
+                         dispatch: object, *, live_runs_checked: bool) -> WorkerDispatchState:
     if status == "canceled":
         return ReleasedWorkerPass.ENDED
     delivery = pass_recorder.dispatch_delivery(passed)
@@ -1593,7 +1638,7 @@ def _pass_dispatch_state(row: staff.StaffRow, run: Path, passed: dict[str, objec
                                                0 if started_at == float("-inf") else started_at, live_runs_checked))
         if isinstance(hold, Kept):
             parked = progress_history.parked_worker_pass(passed)
-            if not parked and _worker_turn_ended(row, hold.reason, passed, record):
+            if not parked and _worker_turn_ended(row, hold.reason, passed):
                 return ReleasedWorkerPass.WORKER_ENDED
             return DispatchHoldsWorker(hold.reason, parked=parked)
         if active:
