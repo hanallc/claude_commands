@@ -79,7 +79,13 @@ def read_relay_sender(pid: int, directory: Path) -> SavedRelaySender | NoSavedRe
     return SavedRelaySender(sender) if sender else NoSavedRelaySender()
 
 
-def relay_reply_address(pid: int, directory: Path, *, before_ns: int | None = None) -> str:
+def _matches_lifetime(pid: int, fields: dict[str, object]) -> bool:
+    lifetime = _process_lifetime(pid)
+    return (isinstance(lifetime, ProcessLifetime)
+            and fields.get("started") == lifetime.started and fields.get("boot") == lifetime.boot)
+
+
+def relay_reply_address(pid: int, directory: Path, *, before_ns: int | None = None, live: bool = False) -> str:
     """Read the sender address only from the matching relay record."""
     try:
         raw = cast(object, json.loads((directory / f"{pid}.identity").read_text(encoding="utf-8")))
@@ -92,6 +98,8 @@ def relay_reply_address(pid: int, directory: Path, *, before_ns: int | None = No
     fields = cast(dict[str, object], raw)
     sender = read_relay_sender(pid, directory)
     if not isinstance(sender, SavedRelaySender) or fields.get("sender") != sender.sender:
+        return "unavailable"
+    if live and not _matches_lifetime(pid, fields):
         return "unavailable"
     published = fields.get("published_ns")
     if before_ns is not None and isinstance(published, int) and published > before_ns:
@@ -131,9 +139,7 @@ def live_relay_identity(pid: int, directory: Path) -> RelayIdentity | NoRelayIde
     fields = cast(dict[str, object], raw)
     if fields.get("sender") != sender.sender:
         return NoRelayIdentity()
-    lifetime = _process_lifetime(pid)
-    if (isinstance(lifetime, ProcessLifetime)
-            and fields.get("started") == lifetime.started and fields.get("boot") == lifetime.boot):
+    if _matches_lifetime(pid, fields):
         return RelayIdentity(sender.sender)
     return NoRelayIdentity()
 
