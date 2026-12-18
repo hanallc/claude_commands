@@ -3294,6 +3294,8 @@ class ClaimWatchTests(NotificationGuardedTestCase):
         _ = self.enterContext(mock.patch.object(process_identity, "process_start", return_value=process_identity.Started("owner-start")))
         _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=AssertionError("Unexpected external command")))
         _ = self.enterContext(mock.patch.object(subprocess, "Popen", side_effect=AssertionError("Unexpected external command")))
+        # No Git call: an unread revision keeps the watcher in this process.
+        _ = self.enterContext(mock.patch.object(mac_test, "source_revision", return_value=""))
 
     @staticmethod
     def run_private_shell(command: str, root: Path,
