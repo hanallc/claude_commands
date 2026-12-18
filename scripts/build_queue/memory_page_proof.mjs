@@ -2937,9 +2937,10 @@ try {
                 && limits.nextElementSibling === targets && targets.nextElementSibling === memory,
               followsRunning:section.previousElementSibling?.matches('.running-card'),
               nextCard:section.nextElementSibling?.id,
-              headers:Array.from(section.querySelectorAll('thead th'), cell => cell.textContent),
+              headers:Array.from(section.querySelectorAll('thead th:not(.row-action)'), cell => cell.textContent),
+              actions:section.querySelectorAll('.outside-queue-row > .row-action > .row-add').length,
               rows:Array.from(section.querySelectorAll('.outside-queue-row'), row => ({
-                cells:Array.from(row.children, cell => cell.textContent),
+                cells:Array.from(row.querySelectorAll(':scope > :not(.row-action)'), cell => cell.textContent),
                 color:row.querySelector('[data-color-text]')?.getAttribute('data-color-text'),
               })),
               emptyText:section.querySelector('#outside-queue-rows').textContent,
@@ -2963,6 +2964,7 @@ try {
           assert.equal(result.followsRunning, true, 'Tests outside the queue must follow Running.');
           assert.equal(result.nextCard, 'aws-costs', 'AWS costs must follow Tests outside the queue.');
           assert.deepEqual(result.headers, ['Command', 'Owner', 'Pid', 'Age', 'Current CPU', 'CPU total']);
+          assert.equal(result.actions, result.rows.length, 'List 595: each run outside the queue has a New item button.');
           assert.deepEqual(result.rows, [
             {cells:['verify_cache_test.py', 'builds', '8112', '5m', '25%', '153 s'],
               color:'role.showrunner'},

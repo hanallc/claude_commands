@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from http.client import HTTPConnection
 from io import StringIO
 from pathlib import Path
-from unittest.mock import call, patch
+from unittest.mock import patch
 from typing import IO, cast
 from urllib.parse import urlencode
 from uuid import uuid4
@@ -1232,8 +1232,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     list_records.PageRequest(uuid4().hex, "question", "Did the build finish?"), previous)
                 assert isinstance(pending_question, change_page.PageQuestionSend)
                 assert isinstance(pending_question.job, change_page.QuestionJob)
-                pending_question.job.release()
-                status = change_page.DeliveryStatus(recovery_root)
+                status = previous
                 deliveries.clear()
                 release.set()
                 lock = status.locked
@@ -1258,22 +1257,20 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 path = status.path(pending_question.page, pending_question.row)
                 with patch.object(change_page, "send_question", side_effect=send_with_receipt) as transport:
                     with (patch.object(status, "locked", side_effect=lock_before_send),
-                          redirect_stderr(StringIO()) as errors):
-                        change_page.recover_review_messages(status)
+                          redirect_stderr(StringIO()) as errors,
+                          self.assertRaisesRegex(OSError, "The result lock is unavailable.")):
+                        change_page.deliver(pending_question, status)
                     interrupted = change_page.read_question_attempt(path)
                     self.assertEqual(interrupted.state, delivery_state.QuestionSendState.SENDING)
                     self.assertFalse(status.question_jobs)
                     change_page.recover_review_messages(change_page.DeliveryStatus(recovery_root))
                 self.assertIn("The result lock is unavailable.", errors.getvalue())
-                self.assertEqual(transport.call_args_list, [
-                    call(morty.id, interrupted.message, interrupted.message_id),
-                    call(morty.id, interrupted.message, interrupted.message_id),
-                ])
+                transport.assert_called_once_with(morty.id, interrupted.message, interrupted.message_id)
                 self.assertEqual(len(deliveries), 1)
-                self.assertEqual(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.SENT)
+                self.assertEqual(change_page.read_question_attempt(path), interrupted)
                 self.assertEqual(status.request_attempts, {})
 
-    def test_list_question_claim_failure_and_deferred_recovery(self) -> None:
+    def test_list_question_claim_failure_and_explicit_new_ask(self) -> None:
         keeper = self.configure_list_keeper().id
         item = the_list.add(keeper, "Check the queue", owner=list_records.UnassignedOwner.NATE, source="nate", changes={})
         status = change_page.DeliveryStatus(self.root)
@@ -1300,16 +1297,24 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             try:
                 change_page.recover_review_messages(restarted)
                 send.assert_not_called()
-                self.assertTrue(restarted.has_deferred_questions())
+                self.assertFalse(restarted.has_deferred_studio_notices())
             finally:
                 pending.job.release()
-            change_page.recover_deferred_questions(restarted)
-            change_page.recover_deferred_questions(restarted)
+            change_page.recover_deferred_studio_notices(restarted)
+            send.assert_not_called()
+            with patch.object(restarted, "alert_studio_failure") as alert:
+                change_page.recover_review_messages(restarted)
+                change_page.recover_review_messages(restarted)
+            alert.assert_called_once()
+            send.assert_not_called()
+            self.assertEqual(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.FAILED)
+            fresh = list_records.PageRequest(uuid4().hex, "question", words)
+            change_page.deliver(list_question_delivery.ask_question(keeper, item.id, fresh, restarted), restarted)
         send.assert_called_once()
         self.assertEqual(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.SENT)
-        self.assertFalse(restarted.has_deferred_questions())
+        self.assertFalse(restarted.has_deferred_studio_notices())
 
-    def test_list_question_recovers_when_the_failure_cannot_be_recorded(self) -> None:
+    def test_list_question_reports_one_error_and_alerts_before_the_result_write(self) -> None:
         keeper = self.configure_list_keeper().id
         for fault in ("read", "write"):
             with self.subTest(fault=fault):
@@ -1320,33 +1325,44 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 delivery = list_question_delivery.ask_question(keeper, item.id, request, status)
                 assert isinstance(delivery, change_page.PageQuestionSend)
                 path = status.path(delivery.page, delivery.row)
-                attempt = change_page.read_question_attempt(path)
+                events: list[str] = []
                 failure = OSError("Cannot access the delivery record.")
                 writer = change_page.publish_question_attempt
 
                 def write_attempt(path: Path, record: delivery_state.QuestionAttempt) -> None:
-                    if record.state is delivery_state.QuestionSendState.UNKNOWN:
+                    if record.state is delivery_state.QuestionSendState.FAILED:
+                        events.append("write")
                         raise failure
                     writer(path, record)
 
                 fault_patch = (patch.object(change_page, "read_question_attempt", side_effect=failure)
                                if fault == "read" else patch.object(change_page, "publish_question_attempt",
                                                                     side_effect=write_attempt))
-                with (fault_patch, redirect_stderr(StringIO()) as errors,
+                def alert(*_args: object, **_kwargs: object) -> None:
+                    events.append("alert")
+
+                with (fault_patch, patch.object(status, "alert_studio_failure", side_effect=alert),
+                      redirect_stderr(StringIO()) as errors,
                       patch.object(change_page, "send_question", return_value=question_outcome("refused")) as send):
                     change_page.deliver(delivery, status)
                 self.assertEqual(len(errors.getvalue().splitlines()), 1)
+                self.assertEqual(events, ["alert", "write"] if fault == "write" else [])
                 self.assertIn(str(failure), errors.getvalue())
-                self.assertTrue(status.has_deferred_questions())
+                self.assertFalse(status.has_deferred_studio_notices())
                 self.assertFalse(status.question_jobs)
                 if fault == "read":
                     send.assert_not_called()
 
                 with patch.object(change_page, "send_question", return_value=question_outcome()) as recover:
-                    change_page.recover_deferred_questions(status)
-                    change_page.recover_deferred_questions(status)
-                recover.assert_called_once_with(keeper, attempt.message, attempt.message_id)
-                self.assertEqual(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.SENT)
+                    change_page.recover_deferred_studio_notices(status)
+                    change_page.recover_deferred_studio_notices(status)
+                if fault == "write":
+                    send.assert_called_once()
+                    recover.assert_not_called()
+                    self.assertEqual(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.SENDING)
+                    continue
+                recover.assert_not_called()
+                self.assertEqual(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.CLAIMED)
 
     def test_list_question_shows_a_failed_saved_message_mismatch(self) -> None:
         keeper = self.configure_list_keeper().id
@@ -1406,7 +1422,6 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         finished = threading.Event()
         real_deliver = list_page.deliver
         messages: list[str] = []
-        tries = conf.read("review_links").whole("delivery_tries")
 
         def deliver(submission: list_page.ListActionSubmission) -> None:
             try:
@@ -1421,8 +1436,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
               patch.object(list_page, "counts_strip", return_value=""),
               patch.object(list_page, "deliver", side_effect=deliver),
               patch.object(change_page, "send_to_staff", return_value=None) as alert,
-              patch.object(change_page, "send_question", side_effect=[
-                  *([question_outcome("refused", "Producer offline")] * tries)]) as send):
+              patch.object(change_page, "send_question", return_value=question_outcome("refused", "Producer offline")) as send):
             code, response = self.post(list_page.PAGE_PATH, urlencode(fields))
             self.assertEqual(code, 200)
             self.assertEqual(json.loads(response)["waiting_for_answer"], "true")
@@ -1441,11 +1455,11 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             code, _ = self.post(list_page.PAGE_PATH, urlencode({**fields, "action": "resend-Q1"}))
             self.assertEqual(code, 400)
             self.assertEqual(list_records.load(morty.id, item.id), saved)
-            self.assertEqual(send.call_count, tries)
+            send.assert_called_once()
             self.assertEqual(len(messages), 1)
             self.assertIn(f"\n{words}\n", messages[0])
             self.assertIn(f"answer L1 --keeper {morty.id} --question Q1", messages[0])
-            self.assertTrue(self.server.delivery_status.has_deferred_questions())
+            self.assertFalse(self.server.delivery_status.has_deferred_studio_notices())
             alert.assert_called_once()
             self.assertEqual(alert.call_args.args[:2], (team.id, change_page.SENDER))
             self.assertIn(words, cast(str, alert.call_args.args[2]))

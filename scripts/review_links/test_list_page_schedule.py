@@ -37,7 +37,6 @@ from scripts.lib import conf, file_lock
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.message import send_result
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
 from scripts.production.update_registration import QuestionStaff
 from scripts.review_links.setting_controls_test_support import assert_shared_switches
@@ -5039,24 +5038,24 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         lock_path.unlink()
         with status.locked():
             change_page.publish_question_attempt(path, replace(
-                claimed, state=delivery_state.QuestionSendState.SENDING, owner=replace(claimed.owner, job_id="damaged")))
+                claimed, owner=replace(claimed.owner, job_id="damaged")))
 
-        def send_while_locked(_recipient: staff.StaffId, _message: str, _message_id: str
-                              ) -> tuple[send_result.ConfirmedSendOutcome, str]:
+        def alert_while_locked(*_args: object, **_options: object) -> None:
             with file_lock.exclusive(lock_path, wait=False) as lock:
                 self.assertIs(lock, file_lock.LockResult.BUSY)
-            return question_outcome("skipped")
 
         reopened = change_page.DeliveryStatus(root)
-        with patch.object(change_page, "send_question", side_effect=send_while_locked) as send:
+        with (patch.object(change_page, "send_question") as send,
+              patch.object(reopened, "alert_studio_failure", side_effect=alert_while_locked) as alert):
             change_page.recover_review_messages(reopened)
-        send.assert_called_once_with(MORTY.id, claimed.message, claimed.message_id)
-        self.assertFalse(reopened.has_deferred_questions())
+        send.assert_not_called()
+        alert.assert_called_once()
+        self.assertFalse(reopened.has_deferred_studio_notices())
         saved = change_page.read_question_attempt(path)
-        self.assertIs(saved.state, delivery_state.QuestionSendState.SENT)
+        self.assertIs(saved.state, delivery_state.QuestionSendState.FAILED)
         self.assertEqual(saved.attempt_id, claimed.attempt_id)
 
-    def test_a_failed_ask_retries_the_same_attempt(self) -> None:
+    def test_a_failed_ask_stays_failed_after_recovery(self) -> None:
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
         item = self.add("Ask again after a failure")
@@ -5069,7 +5068,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
               patch.object(change_page, "send_to_staff", return_value=None)):
             list_page.deliver(first)
         failed = change_page.read_question_attempt(path)
-        self.assertIs(failed.state, delivery_state.QuestionSendState.UNKNOWN)
+        self.assertIs(failed.state, delivery_state.QuestionSendState.FAILED)
         current = list_records.load(MORTY.id, item.id)
         with patch.object(change_page, "send_question", return_value=question_outcome()) as send:
             list_page.deliver(list_page.submit(root, urlencode(fields), change_page.DeliveryStatus(root)))
@@ -5077,12 +5076,10 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertEqual(change_page.read_question_attempt(path), failed)
         self.assertEqual(list_records.load(MORTY.id, item.id), current)
         with patch.object(change_page, "send_question", return_value=question_outcome()) as send:
-            change_page.recover_deferred_questions(status)
-            change_page.recover_deferred_questions(status)
-        send.assert_called_once_with(MORTY.id, failed.message, failed.message_id)
-        accepted = change_page.read_question_attempt(path)
-        self.assertIs(accepted.state, delivery_state.QuestionSendState.SENT)
-        self.assertEqual(accepted.attempt_id, failed.attempt_id)
+            change_page.recover_deferred_studio_notices(status)
+            change_page.recover_deferred_studio_notices(status)
+        send.assert_not_called()
+        self.assertEqual(change_page.read_question_attempt(path), failed)
         self.assertEqual(list_records.load(MORTY.id, item.id).questions, current.questions)
 
     def test_recorded_question_failure_takes_priority_when_the_intent_clear_fails(self) -> None:
@@ -5112,7 +5109,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         self.assertNotIn("Question not delivered.", markup)
         self.assertNotIn('value="resend-', markup)
 
-    def test_startup_reuses_the_list_question_key_after_a_result_write_failure(self) -> None:
+    def test_startup_skips_a_list_question_after_a_result_write_failure(self) -> None:
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
         item = self.add("Check the repair")
@@ -5141,11 +5138,10 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
             _ = the_list.update(MORTY.id, item.id, {"producer": MORTY.id}, source="morty")
             for _ in range(2):
                 change_page.recover_review_messages(change_page.DeliveryStatus(root))
-        self.assertEqual(transport.calls, [sending.message_id] * 2)
+        self.assertEqual(transport.calls, [sending.message_id])
         self.assertEqual(len(transport.receipts), 1)
         saved = change_page.read_question_attempt(path)
-        self.assertEqual(saved.state, delivery_state.QuestionSendState.SENT)
-        self.assertEqual(saved.attempt_id, sending.attempt_id)
+        self.assertEqual(saved, sending)
 
     def test_list_render_reuses_producer_availability_until_expiry_or_session_change(self) -> None:
         root = self.root / "reviews"
@@ -5180,7 +5176,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         item = self.add("Keep the failed question")
         submission = list_page.submit(root, urlencode(self.fields(item, "question", words="Which check passed?")), status)
         assert isinstance(submission, list_page.ListQuestionDelivery)
-        with (patch.object(change_page, "_authorize_question_send", side_effect=RuntimeError("Cannot verify\nsource")),
+        with (patch.object(change_page, "_lock_open_question_source", side_effect=RuntimeError("Cannot verify\nsource")),
               patch.object(change_page, "send_question") as send, redirect_stderr(io.StringIO()) as output):
             list_page.deliver(submission)
         send.assert_not_called()
@@ -5200,7 +5196,7 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
               patch.object(change_page, "review_alert_showrunners") as fallback,
               patch.object(time, "sleep")):
             list_page.deliver(asked)
-        self.assertEqual(send.call_count, conf.read("review_links").whole("delivery_tries"))
+        send.assert_called_once()
         self.assertTrue(all(call.args[0] == MORTY.id for call in send.call_args_list))
         alert.assert_called_once()
         self.assertEqual(alert.call_args.args[0], OTHER.id)
@@ -5210,51 +5206,30 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
     def test_question_result_write_failure_keeps_the_saved_question(self) -> None:
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
-        first_jobs: dict[str, list_records.ListItem] = {}
-        locks: dict[str, Path] = {}
-        for number in (1, 2):
-            item = self.add(f"Recovery question {number}", number=number)
-            asked = list_page.submit(root, urlencode(self.fields(item, "question", words=f"Which check {number}?")), status)
-            assert isinstance(asked, list_page.ListQuestionDelivery)
-            delivery = asked.delivery
-            assert isinstance(delivery, change_page.PageQuestionSend)
-            assert isinstance(delivery.job, change_page.QuestionJob)
-            self.assertEqual(item.id, delivery.job.record.source.item_id)
-            first_jobs[delivery.job.record.message_id] = item
-            locks[delivery.job.record.message_id] = Path(cast(str, delivery.job.lock.name))
-            _ = delivery.job.release()
-            _ = the_list.update(MORTY.id, item.id, {"latest_status": "A newer result arrived."}, source="morty")
-        recovering = change_page.DeliveryStatus(root)
+        item = self.add("Keep the question after a result write failure")
+        asked = list_page.submit(root, urlencode(self.fields(item, "question", words="Which check finished?")), status)
+        assert isinstance(asked, list_page.ListQuestionDelivery)
+        delivery = asked.delivery
+        path = status.path(delivery.page, delivery.row)
+        current = the_list.update(MORTY.id, item.id, {"latest_status": "A newer result arrived."}, source="morty")
         transport = FakeQuestionTransport()
         publish = change_page.publish_question_attempt
-        lost: list[str] = []
 
-        def fail_first_result(path: Path, record: delivery_state.QuestionAttempt) -> None:
-            if record.state is delivery_state.QuestionSendState.SENT and not lost:
-                lost.append(record.message_id)
+        def fail_result(target: Path, record: delivery_state.QuestionAttempt) -> None:
+            if record.state is delivery_state.QuestionSendState.SENT:
                 raise OSError("Cannot save the result")
-            publish(path, record)
+            publish(target, record)
 
-        def send(recipient: staff.StaffId, message: str, message_id: str
-                 ) -> tuple[send_result.ConfirmedSendOutcome, str]:
-            if lost:
-                first = first_jobs[lost[0]]
-                self.assertEqual(list_page.saved_action_state(MORTY.id, first.id, status=recovering)["waiting_for_answer"], "false")
-                second = first_jobs[message_id]
-                self.assertEqual(list_page.saved_action_state(MORTY.id, second.id, status=recovering)["waiting_for_answer"], "true")
-                markup = without_scripts(self.render_card_fixture(root, include_counts=False, status=recovering).decode())
-                self.assertIn('<h3>Question — waiting for an answer', markup)
-                self.assertNotIn("Question not delivered.", markup)
-                self.assertEqual(len(list_page.waiting_updates(console.NewsRequest(root))), 2)
-            return transport.send(recipient, message, message_id)
-
-        with (patch.object(change_page, "publish_question_attempt", side_effect=fail_first_result),
-              patch.object(change_page, "send_question", side_effect=send)):
-            change_page.recover_review_messages(recovering)
-            with file_lock.exclusive(locks[lost[0]]):
-                change_page.recover_review_messages(change_page.DeliveryStatus(root))
-        self.assertEqual(len(transport.calls), 2)
-        self.assertEqual(len(transport.receipts), 2)
+        with patch.object(change_page, "send_question", side_effect=transport.send):
+            with (patch.object(change_page, "publish_question_attempt", side_effect=fail_result),
+                  self.assertRaisesRegex(OSError, "Cannot save the result")):
+                change_page.deliver(delivery, status)
+            change_page.recover_review_messages(change_page.DeliveryStatus(root))
+        saved = change_page.read_question_attempt(path)
+        self.assertEqual(transport.calls, [saved.message_id])
+        self.assertEqual(len(transport.receipts), 1)
+        self.assertEqual(list_records.load(MORTY.id, item.id).questions, current.questions)
+        self.assertNotIn("Question not delivered.", without_scripts(self.render_card_fixture(root).decode()))
 
     def test_description_section_shows_the_ask_and_saves_an_edit(self) -> None:
         root = self.root / "reviews"
@@ -5293,15 +5268,40 @@ window.fetch=()=>new Promise(resolve=>replies.push(resolve));
         closed = the_list.close(MORTY.id, item.id, "The check passed.", source="morty")
         self.assertNotIn("data-edit-description", section(closed))
 
-    def test_restart_resends_a_ready_question_from_before_the_keeper_flag(self) -> None:
+    def test_restart_reports_an_unsent_question_once_when_the_result_write_fails(self) -> None:
         root = self.root / "reviews"
         path, attempt, _ = self.save_attempt_before_the_keeper_flag(
             change_page.DeliveryStatus(root), delivery_state.QuestionSendState.READY,
             delivery_state.NoQuestionSendReceipt())
-        with patch.object(change_page, "send_question", return_value=question_outcome()) as send:
+        with (patch.object(change_page, "send_question") as send,
+              patch.object(change_page.DeliveryStatus, "alert_studio_failure") as alert,
+              redirect_stderr(io.StringIO()) as errors):
+            with patch.object(change_page, "publish_question_attempt", side_effect=OSError("Cannot save the result")):
+                change_page.recover_review_messages(change_page.DeliveryStatus(root))
             change_page.recover_review_messages(change_page.DeliveryStatus(root))
-        send.assert_called_once_with(MORTY.id, attempt.message, attempt.message_id)
-        self.assertEqual(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.SENT)
+        lines = errors.getvalue().splitlines()
+        self.assertIn(change_page.UNSENT_QUESTION, lines[0])
+        self.assertIn("Cannot save the result", lines[0])
+        self.assertEqual(len(lines), 1)
+        alert.assert_called_once()
+        send.assert_not_called()
+        self.assertEqual(change_page.read_question_attempt(path).attempt_id, attempt.attempt_id)
+
+    def test_restart_reports_a_ready_question_from_before_the_keeper_flag(self) -> None:
+        root = self.root / "reviews"
+        path, attempt, _ = self.save_attempt_before_the_keeper_flag(
+            change_page.DeliveryStatus(root), delivery_state.QuestionSendState.READY,
+            delivery_state.NoQuestionSendReceipt())
+        with (patch.object(change_page, "send_question") as send,
+              patch.object(change_page.DeliveryStatus, "alert_studio_failure") as alert):
+            change_page.recover_review_messages(change_page.DeliveryStatus(root))
+            change_page.recover_review_messages(change_page.DeliveryStatus(root))
+        send.assert_not_called()
+        alert.assert_called_once()
+        saved = change_page.read_question_attempt(path)
+        self.assertEqual(saved.state, delivery_state.QuestionSendState.FAILED)
+        self.assertEqual(saved.message, attempt.message)
+        self.assertEqual(saved.error, change_page.UNSENT_QUESTION)
 
     def test_mixed_question_results_keep_counts_and_unread_in_agreement(self) -> None:
         self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "xdg-state")}))

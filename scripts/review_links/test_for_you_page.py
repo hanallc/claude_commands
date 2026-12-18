@@ -687,7 +687,7 @@ check();
                 self.assertEqual(reloaded["value"], result["value"])
                 send.side_effect = None
                 send.return_value = "sent"
-                change_page.recover_deferred_questions(cast(change_page.DeliveryStatus, defer.call_args.args[0]))
+                change_page.recover_deferred_studio_notices(cast(change_page.DeliveryStatus, defer.call_args.args[0]))
                 after_retry = r"""
 const done=arguments[0], cards=document.querySelector('[data-for-you-cards]');
 const removed=()=>!cards.querySelector('[data-action^="question/"]');

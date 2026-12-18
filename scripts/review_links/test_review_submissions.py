@@ -210,6 +210,19 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertEqual(row.log[-1].words, 'Answer: '+answer)
         self.assertEqual(row.response, submissions.QuestionResponse(payload.words, answer, row.log[-1].time))
 
+    def test_scoped_question_reply_holds_the_exchange_lock(self) -> None:
+        saved = submissions.submit(request(submissions.SubmissionKind.QUESTION))
+        reference = reply_tokens.exchange_id(reply_tokens.digest(reply_tokens.RawReplyToken(saved.reply_token)))
+        path = question_record.lock_path(saved.path, reference)
+
+        def save() -> bool:
+            with file_lock.exclusive(path, wait=False) as lock:
+                self.assertIs(lock, file_lock.LockResult.BUSY)
+            return False
+
+        with patch.object(update_registration, "prepare_submission_reply", return_value=save):
+            self.assertFalse(submissions.answer(saved.key, "Use the desktop layout.", saved.reply_token))
+
     def test_scoped_review_replies_release_recipient_locks_and_recheck_the_record(self) -> None:
         words = "Use the desktop layout."
         for kind in submissions.SubmissionKind:

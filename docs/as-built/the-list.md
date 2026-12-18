@@ -9,6 +9,8 @@ The List checks the saved owner under the write lock and names the caller in the
 
 Writers take the question owner lock first, then the destination lock, then the List lock.
 A writer that already holds the destination lock tries the owner lock without waiting.
+A List message save takes its question locks before the owner lock.
+A writer that holds an owner lock tries a question lock without waiting.
 A writer with only the List lock takes the owner lock second, also without waiting.
 If the owner lock is busy, the error names the item and owner and asks the caller to retry.
 
