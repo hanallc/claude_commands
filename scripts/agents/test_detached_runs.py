@@ -3257,6 +3257,19 @@ with patch.object(send, "send", side_effect=accept):
         complete.assert_called_once_with(path, worker_lifecycle.read_json_object(path))
         self.assertEqual(self.sent, [])
 
+    def test_finish_ends_the_stopped_pass_when_the_result_send_raises(self) -> None:
+        path = self.record(["true"], run_id="stopped")
+        self.update_record(path, stop_reason="canceled", stop_pass_requested=True)
+        with (patch.object(send, "send", side_effect=OSError("offline")) as sender,
+              patch.object(detached_runs, "_complete_stopped_run") as complete,
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(finish(path, 143), 0)
+        saved = worker_lifecycle.read_json_object(path)
+        self.assertEqual(errors.getvalue(), "detached_runs: stopped: result send raised: offline\n")
+        self.assertNotIn("delivery", saved)
+        sender.assert_called_once()
+        complete.assert_called_once_with(path, saved)
+
     def test_finish_logs_a_send_exception_once_and_reap_does_not_send_again(self) -> None:
         path = self.record(["true"], run_id="interrupted")
         with (patch.object(send, "send", side_effect=OSError("offline\nnow")) as sender,

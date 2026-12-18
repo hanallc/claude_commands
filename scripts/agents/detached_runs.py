@@ -2779,13 +2779,14 @@ def _send_result(path: Path, record: RunRecord, text: str) -> None:
         except (Exception, SystemExit) as error:
             detail = " ".join(str(error).splitlines())
             print(f"detached_runs: {record['run_id']}: result send raised: {detail}", file=sys.stderr)
-            return
-    with record_lock(path):
-        record = _read_record(path)
-        record["delivery"] = f"{sent.outcome}: {sent.detail}"
-        write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
-        if sent.outcome in ("closed", "absent", "refused"):
-            print(f"detached_runs: {path.stem}: {sent.outcome}", file=sys.stderr)
+            sent = None
+    if sent is not None:
+        with record_lock(path):
+            record = _read_record(path)
+            record["delivery"] = f"{sent.outcome}: {sent.detail}"
+            write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
+            if sent.outcome in ("closed", "absent", "refused"):
+                print(f"detached_runs: {path.stem}: {sent.outcome}", file=sys.stderr)
     if _cancels_pass(record):
         _complete_stopped_run(path, record)
 
