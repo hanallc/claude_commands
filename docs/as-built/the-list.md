@@ -36,6 +36,7 @@ Before the first save, Description shows the report words or the words that file
 The model can refuse a List CLI `add` or `update` draft once.
 That call reports feedback for all fields that the model refuses.
 The next call for the same draft skips model review, even if you change other fields.
+An `add` draft is the caller's next `add`, so after a refused `add` that you leave, your next `add` skips model review once.
 The List checks character limits and fixed text rules on every call.
 A successful save clears the refusals for the draft.
 After model feedback, repeat `/new_item`, List `add`, or Change `add` with the same or revised words.
