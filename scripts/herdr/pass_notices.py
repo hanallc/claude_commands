@@ -16,7 +16,7 @@ from typing import cast
 from scripts.agents import worker_lifecycle
 from scripts.direct import pass_record, progress_history
 from scripts.lib import atomic_file, scratch, unit_runs
-from scripts.message import send, send_result, session_send
+from scripts.message import send, session_send
 from scripts.production import staff
 
 REPEAT_MINUTES = 52_596_000
@@ -449,8 +449,7 @@ def _deliver_held(path: Path, keys: Collection[str], *, retry: bool = False) -> 
                         continue
                     outgoing = replace(notice, ended=True)
                 result = _send(path.parent, record.route, key, outgoing)
-                if (not isinstance(result, send.RepeatGuardHeld) and result.outcome not in ("sent", "skipped", "queued", "kept")
-                        and not send_result.copy_waits(result.outcome, result.detail)):
+                if not isinstance(result, send.RepeatGuardHeld) and result.outcome not in ("sent", "skipped", "queued", "kept"):
                     if result.outcome == "held" and notice.kind == NoticeKind.DIAGNOSTIC:
                         continue
                     raise ValueError(result.detail)

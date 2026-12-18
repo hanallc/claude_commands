@@ -559,17 +559,15 @@ class SendTests(SendFixture):
         self.assertIn(second, self.relayed[2].text)
         self.assertFalse(review_hold.has_producer_batch(review_hold.BatchRecipientKey.director("recipient")))
 
-    def test_producer_batch_keeps_one_copy_without_a_repeat_window(self) -> None:
+    def test_producer_batch_skips_a_saved_key_without_a_repeat_window(self) -> None:
         at = self.producer_batch()
         key = ["--key", "producer-update"]
         self.assertEqual(self.send_producer("Original update.", *key).outcome, "kept")
-        self.assertEqual(self.send_producer("Original update.", *key).outcome, "pending")
-        self.assertEqual(self.send_producer("Latest update.", *key).outcome, "kept")
-        self.assertEqual(self.send_producer("Latest update.", *key).outcome, "pending")
+        self.assertEqual(self.send_producer("Duplicate update.", *key).outcome, "skipped")
         self.release_producer_batch(at + timedelta(seconds=60))
         batch = self.batch_text(self.relayed[0])
-        self.assertEqual(batch.count("Latest update."), 1)
-        self.assertNotIn("Original update.", batch)
+        self.assertEqual(batch.count("Original update."), 1)
+        self.assertNotIn("Duplicate update.", batch)
         self.assertEqual(len(self.relayed), 1)
 
     def test_due_producer_batch_reaches_the_current_session_after_clear(self) -> None:
@@ -683,7 +681,7 @@ class SendTests(SendFixture):
         delivered, = self.relayed
         self.assertIn("Report to accept once.", self.batch_text(delivered))
         with mock.patch.object(send, "now", return_value=at + timedelta(seconds=90)):
-            self.assertEqual(self.send_producer("Report to accept once.", *args).outcome, "pending")
+            self.assertEqual(self.send_producer("Report to accept once.", *args).outcome, "skipped")
             self.assertEqual(self.send_producer("Repeat after the write failed.", *args).outcome, "skipped")
             _ = send.release_producer_batch(review_hold.BatchRecipientKey("recipient"))
             self.assertEqual(self.send_producer("Repeat after recovery.", *args).outcome, "skipped")

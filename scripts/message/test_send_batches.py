@@ -191,16 +191,6 @@ class SendTests(SendFixture):
         self.assertEqual(result.header.payload, "QUEUED: quoted earlier result")
         self.assertIsInstance(send_result.send_outcome(1, output), send_result.UnconfirmedSendOutcome)
 
-    def test_only_an_identical_waiting_copy_counts_as_kept(self) -> None:
-        for detail in ("one copy waits", "on mac: one copy waits"):
-            output = f"PENDING: {detail}\n"
-            self.assertTrue(send_result.delivered_or_kept(5, output))
-            self.assertTrue(send_result.waiting_copy_result(5, output))
-        for code, output in ((0, "PENDING: one copy waits"), (5, "PENDING: uncertain"),
-                             (5, "PENDING: uncertain\nPENDING: one copy waits"), (5, "PENDING: one copy waits longer")):
-            self.assertFalse(send_result.delivered_or_kept(code, output))
-            self.assertFalse(send_result.waiting_copy_result(code, output))
-
     def test_send_outcome_requires_a_header_and_matching_exit(self) -> None:
         for code, output in ((0, ""), (1, ""), (0, "sent: lowercase"), (0, "finished"),
                              (0, "QUEUED: offline"), (1, "SENT: delivered"), (3, "SKIPPED: duplicate"),
@@ -240,22 +230,29 @@ class SendTests(SendFixture):
         self.assertEqual(self.continuation_file().read_bytes(), path.read_bytes())
         self.assertIn("URGENT: Read the new review finding.", path.read_text(encoding="utf-8"))
 
-    def test_paused_recipient_gets_only_the_latest_text_inside_the_repeat_window(self) -> None:
+    def test_saved_pause_copy_reports_its_wait_without_a_repeat_window(self) -> None:
         row = self.pause_recipient()
-        args = ["--to", "session:recipient", "--from", "reporter", "--repeat-minutes", "30"]
-        at = send.now()
-        for minute, key, body, expected in ((0, "status", "Old report.", "kept"),
-                                            (0, "other", "Separate report.", "kept"),
-                                            (1, "status", "Latest report.", "kept"),
-                                            (2, "status", "Latest report.", "pending")):
-            with mock.patch.object(send, "now", return_value=at + timedelta(minutes=minute)):
-                result = send.send(local_options([*args, "--key", key, "--text", body]))
-            self.assertEqual(result.outcome, expected, result.detail)
+        args = ["--here", "--to", "session:recipient", "--from", "images", "--key", "picture"]
+        first = [*args, "--text", "First report."]
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(send.main(first), 0)
+        with redirect_stdout(io.StringIO()) as output:
+            code = send.main(first)
+        self.assertEqual(code, 0)
+        self.assertEqual(output.getvalue().splitlines(), ["SKIPPED: one copy waits", "SEND_HANDOFF: resume"])
+        self.assertTrue(send_result.delivered_or_kept(code, output.getvalue()))
+        self.assertFalse(send_result.delivered_or_kept(0, "SKIPPED: one copy waits"))
+        self.assertFalse(send_result.delivered_or_kept(5, "PENDING: transport active"))
+        with redirect_stdout(io.StringIO()) as skipped:
+            self.assertEqual(send.main([*args, "--repeat-minutes", "30", "--text", "Inside window."]), 0)
+        self.assertTrue(skipped.getvalue().startswith("SKIPPED:"))
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(send.main([*args, "--text", "Second report."]), 0)
         self.assertEqual(send.send(self.resume_recipient(row)).outcome, "sent")
         contents = self.continuation_file().read_text()
-        self.assertNotIn("Old report.", contents)
-        self.assertEqual(contents.count("Latest report."), 1)
-        self.assertEqual(contents.count("Separate report."), 1)
+        self.assertEqual(contents.count("First report."), 1)
+        self.assertNotIn("Inside window.", contents)
+        self.assertEqual(contents.count("Second report."), 1)
 
     def test_review_send_reports_a_pause_handoff(self) -> None:
         row = self.pause_recipient()
@@ -284,11 +281,10 @@ class SendTests(SendFixture):
             outcome = send_result.send_outcome(code, output.getvalue())
             assert isinstance(outcome, send_result.ConfirmedSendOutcome)
             self.assertEqual(outcome.header.outcome, expected)
-            self.assertIs(outcome.header.wait, send_result.HandoffWait.RESUME)
+            self.assertIs(send_result.handoff_wait(outcome.header), send_result.HandoffWait.RESUME)
 
         submit("kept")
-        submit("pending")
-        submit("pending")
+        submit("skipped")
         self.assertEqual(self.relayed, [])
         self.assertEqual(send.send(self.resume_recipient(row)).outcome, "sent")
         submit("skipped")
@@ -510,29 +506,6 @@ class SendTests(SendFixture):
         with mock.patch.object(send, "resolve_recipient", side_effect=pause_after_lookup):
             _ = self.paused_message("linus", "The route preceded the pause.")
         self.assertEqual(self.relayed, [])
-
-    def test_changed_text_replaces_the_queue_transfer_in_the_open_pause(self) -> None:
-        address = "session:recipient"
-        args = ["--to", address, "--key", "status", "--repeat-minutes", "30"]
-        result = send.send(local_options([*args, "--text", "Queued report."]))
-        self.assertEqual(result.outcome, "queued")
-        path = send.queue_path("session-recipient")
-        queued = path.read_bytes()
-        row = self.pause_recipient()
-        self.assertEqual(send.pending(address), "")
-        hold = review_hold.director_pause(row, directory=send.STATE)
-        assert isinstance(hold, review_hold.DirectorPauseHold)
-        self.assertIn("Queued report.", hold.path.read_text())
-        update = local_options([*args, "--text", "Updated report."])
-        self.assertEqual(send.send(update).outcome, "kept")
-        self.assertEqual(send.send(update).outcome, "pending")
-        # Replay the transfer after a lost queue acknowledgement.
-        _ = path.write_bytes(queued)
-        self.assertEqual(send.pending(address), "")
-        self.assertEqual(send.send(self.resume_recipient(row)).outcome, "sent")
-        contents = self.continuation_file().read_text()
-        self.assertNotIn("Queued report.", contents)
-        self.assertEqual(contents.count("Updated report."), 1)
 
     def test_queue_drain_moves_messages_to_the_pause_before_the_continuation(self) -> None:
         result = send.send(local_options(["--to", "session:recipient", "--text", "Message queued before pause."]))
@@ -2317,9 +2290,9 @@ class SendTests(SendFixture):
         self.assertEqual(self.log()[-1]["outcome"], "kept")
         with mock.patch.object(send, "now", return_value=at + timedelta(seconds=30)):
             self.assertEqual(self.send_producer("Second update.").outcome, "kept")
-            self.assertEqual(send.send(local_options(args)), send.Result("pending", "one copy waits"))
+            self.assertEqual(send.send(local_options(args)), send.BatchHandoff("skipped", "one copy waits"))
             self.assertEqual(send.send(local_options(args)._replace(repeat_minutes=None)),
-                             send.Result("pending", "one copy waits"))
+                             send.BatchHandoff("skipped", "one copy waits"))
         self.assertEqual(self.relayed, [])
         self.assertEqual(send.pending("session:recipient"), "")
 

@@ -309,9 +309,6 @@ with Path(os.environ["SEND_LOG"]).open("a") as log:
 if os.environ.get("FAIL_SEND") == "1":
     print("delivery failed", file=sys.stderr)
     sys.exit(7)
-if os.environ.get("SEND_RESULT") == "PENDING":
-    print("PENDING: one copy waits")
-    sys.exit(5)
 if os.environ.get("SEND_RESULT") == "QUEUED":
     print("QUEUED: delivery pending")
     sys.exit(1)

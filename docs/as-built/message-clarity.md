@@ -251,12 +251,11 @@ Send checks the transcript outside the message state lock and confirms only the 
 The conversation lock for a staff recipient waits at most the delivery timeout.
 If the wait expires, Send checks the key again before it queues a kept message.
 The kept message names the recipient's staff ID and retains its key.
-While one copy waits, Send returns `pending: one copy waits` only for the same key, recipient and text.
-For a regular key, new text replaces the waiting text in a queue or an open producer batch.
-In an open pause file, the last entry for the key and recipient replaces the earlier entry.
-A late transfer from the queue can replace a newer direct update with older text. Sealed entries stay unchanged.
-Send delivers an urgent producer update immediately when the transport permits it.
-A reserved batch can keep the earlier text after a failed release.
+An identical retry matches the key, recipient and text of a saved copy in a queue, batch or pause.
+Even without a repeat window, Send returns `SKIPPED: one copy waits` with exit 0 and the saved wait.
+The first sender still owns an active send. A retry returns `PENDING` with exit 5.
+For a regular key, the queue keeps the latest text. A producer batch skips changed text for a saved key.
+During a pause, Send skips changed text inside the repeat window and keeps both messages outside the window.
 Send automatically retries each kept Claude message for the staff member or the original conversation, including messages with a once-only key.
 Send keeps the message if a temporary lookup error prevents delivery to a known recipient.
 Each scan tries all marked mailboxes. A saved deadline sets the next wake time.

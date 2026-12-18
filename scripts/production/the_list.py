@@ -5536,7 +5536,7 @@ def _send_scheduled_notice(identity: str, delivery: RunDelivery, notice: RunNoti
         print(f"the_list: {identity}: {notice}: sender group timed out after the sender exited", file=sys.stderr)
     attempt = send_result.send_outcome(status, stdout)
     if (isinstance(attempt, send_result.ConfirmedSendOutcome)
-            and (attempt.header.copy_waits or attempt.header.outcome in {"sent", "queued", "kept", "skipped", "replaced"})):
+            and attempt.header.outcome in {"sent", "queued", "kept", "skipped", "replaced"}):
         return True
     detail = (stderr or stdout).strip() or "message delivery failed"
     raise ListError(detail)

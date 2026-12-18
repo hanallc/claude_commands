@@ -35,7 +35,7 @@ from scripts.lib.script_envelope import script_prompt
 from scripts.lib import atomic_file, conf, scratch, unit_runs
 from scripts.herdr import pane_reader, herdr, pass_notices, worker_panes
 from scripts.herdr.worker_panes import StoppedDiagnosticRecovery
-from scripts.message import review_hold, send, send_result, session_send
+from scripts.message import review_hold, send, session_send
 from scripts.production import staff, worker, worker_admission
 
 
@@ -869,7 +869,7 @@ def _report_missing_worker(event: WorkerEvent, record: staff.StaffSnapshot) -> N
         "--repeat-minutes", str(pass_notices.REPEAT_MINUTES), urgent=False,
     ))
     result = send.send(options)
-    if result.outcome not in ("sent", "queued", "skipped") and not send_result.copy_waits(result.outcome, result.detail):
+    if result.outcome not in ("sent", "queued", "skipped"):
         _log_hook_event(event, f"missing worker notice failed: {result.detail}", "unknown")
 
 
@@ -894,7 +894,7 @@ def _report_hook_failure(event: WorkerEvent, error: Exception) -> None:
             "--repeat-minutes", str(pass_notices.REPEAT_MINUTES), urgent=False,
         ))
         result = send.send(options)
-        if result.outcome not in ("sent", "queued", "skipped") and not send_result.copy_waits(result.outcome, result.detail):
+        if result.outcome not in ("sent", "queued", "skipped"):
             _log_hook_event(event, f"hook failure notice failed: {result.detail}", row.name)
     except Exception as failure:  # A failed report must not hide the hook failure.
         print(f"turn_end: {text}; the report failed: {type(failure).__name__}: {failure}", file=sys.stderr)

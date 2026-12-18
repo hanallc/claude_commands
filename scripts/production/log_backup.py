@@ -30,7 +30,7 @@ from scripts.alerts import switch
 from scripts.lib import conf, git_files
 from scripts.lib.atomic_file import create_text_atomic, prepared_replacement, sync_folder, write_text_atomic
 from scripts.lib.process_group import run_process_group
-from scripts.message import send_result, session_send
+from scripts.message import session_send
 from scripts.production import duty_alert, showrunners, staff
 from scripts.production.production_doc import (
     EnrolledPaths, Refusal, production_backup_checkout, production_backup_root, read_production, resolve_production_paths,
@@ -415,7 +415,7 @@ def alert_failure() -> None:
     except (OSError, ValueError) as error:
         print(f"log_backup: the failure alert did not send: {error}", file=sys.stderr)
         return
-    if result.returncode and not send_result.waiting_copy_result(result.returncode, result.stdout):
+    if result.returncode:
         print(f"log_backup: the failure alert did not send: exit {result.returncode}", file=sys.stderr)
 
 

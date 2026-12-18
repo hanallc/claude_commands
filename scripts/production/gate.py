@@ -5862,7 +5862,7 @@ def time_limit_notice(run: GateRun, output: str) -> str:
 
 def tell_time_limit(owner: str, repo: Path, run: GateRun) -> None:
     """Report a stopped run to its owner."""
-    from scripts.message import send_result, send_budget, session_send
+    from scripts.message import send_budget, session_send
 
     if not switch.allowed(GATE_TIME_ALERT):
         return
@@ -5872,7 +5872,7 @@ def tell_time_limit(owner: str, repo: Path, run: GateRun) -> None:
                               "--key", f"gate-time-limit:{repo}", urgent=False),
                               input=time_limit_notice(run, gate_output_path()), capture_output=True, text=True,
                               check=False, timeout=send_budget.seconds())
-        if sent.returncode and not send_result.waiting_copy_result(sent.returncode, sent.stdout):
+        if sent.returncode:
             raise ValueError(failure_detail(sent))
         print(f"Gate time limit notice: {sent.stdout.strip()}", flush=True)
     except (OSError, ValueError, subprocess.SubprocessError) as error:

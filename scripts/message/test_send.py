@@ -2182,8 +2182,7 @@ class SendTests(SendFixture):
                     self.assertEqual(send.pending("session:recipient"), "")
                 self.assertEqual(outcomes, ["kept"] if transport == "relay-owner-died"
                                  else ["pending", "failed", "skipped"] if transport == "relay-retry-failed"
-                                 else ["pending", "pending"] if transport == "relay-queue"
-                                 else ["pending", "skipped"] if transport in ("relay-completed", "relay-logical", "relay-address") else ["pending"])
+                                 else ["pending", "skipped"] if transport in ("relay-completed", "relay-queue", "relay-logical", "relay-address") else ["pending"])
                 self.assertEqual(len(texts), 0 if transport == "relay-absent" else 2 if transport == "relay-retry-failed" else 1)
                 if transport == "postmaster":
                     self.assertEqual(self.relayed, [])
@@ -2625,7 +2624,7 @@ class SendTests(SendFixture):
         self.assertEqual(send.send(options).outcome, "queued")
         self.postmaster_heartbeat(clock)
         self.postmaster_mod(clock, [])
-        self.assertEqual(send.send(options), send.Result("pending", "one copy waits"))
+        self.assertEqual(send.send(options), send.QueuedHandoff("skipped", "one copy waits"))
         self.assertEqual(send.pending("session:recipient").count("body"), 1)
         self.assertEqual(send.send(options).outcome, "sent")
         self.assertEqual(send.pending("session:recipient"), "")
@@ -4326,7 +4325,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
             try:
                 self.assertTrue(held.wait(TEST_HANG_GUARD_SECS))
                 self.assertEqual(send.send(notice).outcome, "queued")
-                self.assertEqual(send.send(notice).outcome, "pending")
+                self.assertEqual(send.send(notice).outcome, "skipped")
                 entry, = self.kept_entries(member)
                 self.assertEqual(entry["key"], notice.key)
                 self.assertEqual(self.relayed, [])

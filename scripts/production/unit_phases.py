@@ -41,7 +41,7 @@ from scripts.agents import remote
 from scripts.lib import conf, git_files
 from scripts.lib.user_zone import user_zone
 from scripts.production import unit_config
-from scripts.message import send_result, session_send
+from scripts.message import session_send
 from scripts.herdr import herdr
 from scripts.lib.process_failure import failure_detail
 
@@ -1872,7 +1872,7 @@ def send_anomalies(lines: tuple[str, ...]) -> None:
                                "--key", key, "--repeat-minutes", f"{repeat_minutes:g}",
                                send_script=showrunners.SEND, urgent=False),
                               capture_output=True, text=True, check=False)
-        if done.returncode and not send_result.waiting_copy_result(done.returncode, done.stdout):
+        if done.returncode:
             detail = " ".join(failure_detail(done).splitlines())
             print(f"anomaly: could not send unit anomalies to {target.address}: {detail}")
     except (OSError, conf.Unusable) as error:

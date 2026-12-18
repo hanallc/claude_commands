@@ -107,8 +107,6 @@ def _deliver_message(
             if parsed.outcome in ("failed", "refused", "held", "closed", "absent") and detail.startswith(
                     message_send.BEFORE_ACCEPTANCE):
                 return MessageRejected(kind="rejected", reason=detail.removeprefix(message_send.BEFORE_ACCEPTANCE))
-        if parsed.copy_waits and "--once-per-key" not in command:
-            return MessageKept(kind="kept", reason=detail)
         match parsed.outcome:
             case "sent":
                 return MessageSent(kind="sent")

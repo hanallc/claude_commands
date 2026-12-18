@@ -25,7 +25,7 @@ from scripts.lib.atomic_file import write_bytes_atomic
 
 from scripts.lib import conf as tunables
 from scripts.lib.showrunner_state import Showrunner as Showrunner, state_root
-from scripts.message import send_result, session_send
+from scripts.message import session_send
 
 NOTIFIER_STATE_DIR = Path(os.environ.get("NOTIFIER_STATE_DIR") or Path.home() / ".local/state/notifier")
 SESSIONS = Path(os.environ.get("SHOWRUNNERS_SESSIONS") or Path(__file__).resolve().parent.parent / "message/sessions.py")
@@ -538,7 +538,7 @@ def send_to_address(address: str, key: str, text: str, *, recipient: str,
     identity = ("--delivery-id", delivery_id) if delivery_id else ()
     sent = subprocess.run(session_send.send_argv("--to", address, "--from", sender, "--key", key,
                            "--text", text, *identity, send_script=SEND, urgent=False), capture_output=True, text=True, check=False)
-    if sent.returncode != 0 and not send_result.waiting_copy_result(sent.returncode, sent.stdout):
+    if sent.returncode != 0:
         return NoticeDelivery((f"could not tell {recipient}: {sent.stderr.strip() or f'send.py exited {sent.returncode}'}",),
                               failed=(recipient,))
     return NoticeDelivery((f"told {recipient}",))

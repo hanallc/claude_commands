@@ -206,36 +206,6 @@ class SendTests(SendFixture):
         self.assertEqual(self.claims("notice"), {**native_claims,
                                                "staff:fixed": (started + timedelta(minutes=1)).isoformat()})
         self.assertEqual(len(self.relayed), 1)
-    def test_settings_retry_reads_the_saved_queue_handoff_from_send(self) -> None:
-        from scripts.settings import local_key_notices as notices
-
-        self.session("recipient", "recipient")
-        identity = staff.StaffId("recipient")
-        self.staff_rows[identity] = staff.StaffRow(identity, "producer", "recipient", staff.StaffRoot(),
-            current_session=identity, duties=(staff.Duty.SETTINGS_KEY_NOTICES,))
-        _ = (self.root / "config/settings.conf").write_text("local_key_notice_to=settings-key-notices\n")
-        notices.record(self.root, "fixture", ["firstKey"])
-        self.outcome = send.Result("queued", "Relay unavailable.")
-
-        def invoke(arguments: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
-            args = ["--here", *arguments[2:]]
-            with redirect_stdout(io.StringIO()) as first:
-                self.assertEqual(registered_main(args), 1, first.getvalue())
-            # The caller lost the first reply after Send saved the notice.
-            with redirect_stdout(io.StringIO()) as retry:
-                code = registered_main(args)
-            self.assertEqual(code, 5, retry.getvalue())
-            self.assertIn("SEND_HANDOFF: queued", retry.getvalue())
-            return subprocess.CompletedProcess(arguments, code, retry.getvalue(), "")
-
-        with (mock.patch.object(subprocess, "run", side_effect=invoke) as run,
-              mock.patch.object(review_hold, "batch_wait", return_value=review_hold.NoBatchWait.DIRECT)):
-            notices.deliver(self.root, "fixture")
-            notices.deliver(self.root, "fixture")
-        run.assert_called_once()
-        self.assertEqual(notices.read_history(self.root / notices.LEDGER)["fixture"]["firstKey"], "accepted")
-        self.assertEqual(len(self.relayed), 1)
-
     def test_pending_repeat_retains_a_settings_notice_until_a_retry_delivers(self) -> None:
         from scripts.settings import local_key_notices as notices
 
@@ -494,7 +464,7 @@ class SendTests(SendFixture):
         (self.root / "before.sock").unlink()
         self.outcome = send.Result("sent", "delivered")
         with mock.patch.object(send, "now", return_value=started + timedelta(minutes=1)):
-            self.assertEqual(send.send(options).outcome, "pending")
+            self.assertEqual(send.send(options).outcome, "skipped")
         damaged = send.queue_path("session-damaged")
         _ = damaged.write_bytes(b"\xff\xfe\n")
         delivered = send.pending("session:after")
@@ -733,7 +703,7 @@ class SendTests(SendFixture):
         (self.root / "before.sock").unlink()
         self.outcome = send.Result("sent", "delivered")
         with mock.patch.object(send, "now", return_value=started + timedelta(minutes=31)):
-            self.assertEqual(send.send(options).outcome, "pending")
+            self.assertEqual(send.send(options), send.QueuedHandoff("skipped", "one copy waits"))
             self.assertEqual(send.pending("session:after").count("Queued notice"), 1)
             self.assertEqual(send.send(options).outcome, "sent")
         self.assertEqual(self.relayed[-1].to, f"uds:{self.root / 'after.sock'}")
@@ -762,7 +732,7 @@ class SendTests(SendFixture):
         for repeat in (None, timedelta(0)):
             result = send.claim(message, recipient, repeat, retry, delivery_limit=30)
             assert isinstance(result, send.RepeatPending)
-            self.assertEqual(result.reason, "one copy waits")
+            self.assertIn("not yet accepted", result.reason)
         other = send.StableRecipient("session:two")
         self.assertIsInstance(send.claim(message, other, None, retry, delivery_limit=30), send.ClaimGranted)
         retry = started + timedelta(seconds=30)
@@ -795,7 +765,7 @@ class SendTests(SendFixture):
             self.assertEqual(send.send(options).outcome, "queued")
         self.outcome = send.Result("sent", "delivered")
         with mock.patch.object(send, "now", return_value=started + timedelta(seconds=1)):
-            self.assertEqual(send.send(options), send.Result("pending", "one copy waits"))
+            self.assertEqual(send.send(options).outcome, "skipped")
         self.assertEqual(len(self.relayed), 1)
         self.assertEqual(send.pending("session:recipient").count("The unit is back."), 1)
         self.assertEqual(send.pending("session:recipient"), "")
@@ -809,7 +779,7 @@ class SendTests(SendFixture):
         self.assertEqual(send.send(options).outcome, "queued")
         latest = options._replace(text="Latest result.")
         self.assertEqual(send.send(latest).outcome, "queued")
-        self.assertEqual(send.send(latest), send.Result("pending", "one copy waits"))
+        self.assertEqual(send.send(latest), send.QueuedHandoff("skipped", "one copy waits"))
         body = send.pending("session:recipient")
         self.assertNotIn("First result.", body)
         self.assertEqual(body.count("Latest result."), 1)
@@ -820,14 +790,13 @@ class SendTests(SendFixture):
                 "--key", "review:picture", "--recipient-key", "fixture-owner",
                 "--repeat-minutes", "30", "--review-delivery", "--text", "Use a darker border."]
         self.outcome = send.Result("queued", "Relay unavailable.")
-        for expected in ("queued", "pending"):
+        for expected in ("queued", "skipped"):
             with redirect_stdout(io.StringIO()) as output:
                 code = send.main(args)
             reply = send_result.send_outcome(code, output.getvalue())
             assert isinstance(reply, send_result.ConfirmedSendOutcome)
             self.assertEqual(reply.header.outcome, expected)
-            wait = send_result.handoff_wait(reply.header)
-            self.assertIs(wait, send_result.HandoffWait.QUEUED)
+            self.assertIs(send_result.handoff_wait(reply.header), send_result.HandoffWait.QUEUED)
         self.assertEqual(len(self.relayed), 1)
         self.assertIn("Use a darker border.", send.pending("session:recipient"))
         with redirect_stdout(io.StringIO()) as output:
@@ -1032,7 +1001,7 @@ class SendTests(SendFixture):
         self.assertNotIn("still live until", result.detail)
         self.assertIn(result.outcome, ("sent", "pending"))
         if result.outcome == "pending":
-            self.assertEqual(result.detail, "one copy waits")
+            self.assertIn("not yet accepted", result.detail)
         else:
             delivery.assert_called_once()
 
@@ -1059,7 +1028,7 @@ class SendTests(SendFixture):
                       mock.patch.object(send, "run", return_value=(0, "pushover: sent\n", "")) as delivery):
                     result = self.emergency_at(started + timedelta(days=1), "--key", key)
                 self.assertEqual(result.outcome, "pending", result.detail)
-                self.assertEqual(result.detail, "one copy waits")
+                self.assertIn("not yet accepted", result.detail)
                 delivery.assert_not_called()
 
     def test_emergency_rerun_after_acceptance_repairs_its_clearing_record_without_another_push(self) -> None:
@@ -1723,7 +1692,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                         queued, = send.read_queue(send.queue_for(address))
                         self.assertEqual((queued["key"], queued["text"]), (key, "Staff notice."))
                         retry = send.send(options)
-                        self.assertEqual(retry, send.Result("pending", "one copy waits"))
+                        self.assertEqual(retry, send.QueuedHandoff("skipped", "one copy waits"))
                         self.assertFalse(staff.delivery_recorded(identity, key))
                         saved, = send.read_queue(send.queue_for(address))
                         self.assertEqual((saved["key"], saved["text"]), (key, "Staff notice."))
@@ -1900,8 +1869,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             self.assertEqual(written, [])
             for _ in range(2):
                 with redirect_stdout(io.StringIO()) as output:
-                    self.assertEqual(send.main(args), send.EXIT["pending"])
-                self.assertEqual(output.getvalue().splitlines()[0], "PENDING: one copy waits")
+                    self.assertEqual(send.main(args), 0)
+                self.assertEqual(output.getvalue().splitlines(), ["SKIPPED: one copy waits", "SEND_HANDOFF: queued"])
         self.assertEqual(written, [])
         self.assertEqual(send.pending("codex:thread-one").count("hello"), 1)
         self.assertEqual(send.pending("codex:thread-one"), "")
@@ -1941,8 +1910,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             self.assertIn("KEPT: Codex queue acceptance is unconfirmed", first.getvalue())
             for _ in range(2):
                 with redirect_stdout(io.StringIO()) as output:
-                    self.assertEqual(send.main(args), send.EXIT["pending"])
-                self.assertEqual(output.getvalue().splitlines()[0], "PENDING: one copy waits")
+                    self.assertEqual(send.main(args), 0)
+                self.assertEqual(output.getvalue().splitlines(), ["SKIPPED: one copy waits", "SEND_HANDOFF: queued"])
         self.assertEqual(len(requests), 1)
         self.assertEqual(len(accepted), 1)
         self.assertEqual(send.pending("codex:thread-one").count("hello"), 1)

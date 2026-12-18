@@ -1346,7 +1346,7 @@ def send_merge_wake(member: staff.StaffId, text: str, *, key: str = "") -> None:
     import subprocess
 
     from scripts.lib.process_failure import failure_detail
-    from scripts.message import send_result, session_send
+    from scripts.message import session_send
 
     try:
         command = [*session_send.session_send_argv(member, urgent=True, sender="land_queue"),
@@ -1355,7 +1355,7 @@ def send_merge_wake(member: staff.StaffId, text: str, *, key: str = "") -> None:
     except OSError as error:
         print(f"land_queue: merge wake for {member} failed: {error}", file=sys.stderr)
         return
-    if result.returncode and not send_result.waiting_copy_result(result.returncode, result.stdout):
+    if result.returncode:
         print(f"land_queue: merge wake for {member} failed: {failure_detail(result)}", file=sys.stderr)
 
 

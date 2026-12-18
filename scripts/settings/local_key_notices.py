@@ -87,17 +87,14 @@ def deliver(root: Path, machine: str) -> None:
         try:
             if destination is not None:
                 command = session_send.send_argv("--to", destination.address, "--from", "settings",
-                           "--review-delivery", "--key", "settings-local:" + identity, "--repeat-minutes", str(timedelta.max.days * 1440),
+                           "--key", "settings-local:" + identity, "--repeat-minutes", str(timedelta.max.days * 1440),
                            "--text", destination.message(f"Settings key {key} is local on {machine}."),
                            python_interpreter=root / "scripts/lib/py", urgent=False)
                 sent = subprocess.run(command, input="", text=True, capture_output=True,
                                       check=False, timeout=send_budget.seconds())
                 outcome = send_result.send_outcome(sent.returncode, sent.stdout)
-                if isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.copy_waits and not outcome.header.wait:
-                    # The first sender still owns the result. Only that sender can confirm delivery.
-                    continue
                 accepted = (isinstance(outcome, send_result.ConfirmedSendOutcome)
-                            and (outcome.header.copy_waits or outcome.header.outcome in {"sent", "skipped", "queued", "kept"}))
+                            and outcome.header.outcome in {"sent", "skipped", "queued", "kept"})
         except (OSError, subprocess.TimeoutExpired):
             pass
         if accepted:

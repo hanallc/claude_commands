@@ -122,10 +122,6 @@ class ScheduleTests(unittest.TestCase):
                     self.assertFalse(upgrade_schedule.tell_showrunner(self.owner_id, "changes", "body"))
                 self.assertEqual(stderr.getvalue(), f"bevy_upgrade: the showrunner was not told: stdout: {outcome}\n")
 
-    def test_waiting_copy_needs_no_retry(self) -> None:
-        with mock.patch.dict(os.environ, {"SEND_OUTCOME": "PENDING: one copy waits", "SEND_EXIT": "5"}):
-            self.assertTrue(upgrade_schedule.tell_showrunner(self.owner_id, "changes", "body"))
-
     def test_retirement_names_recipient_sender_and_key_and_suppresses_success_output(self) -> None:
         stdout, stderr = io.StringIO(), io.StringIO()
         with contextlib.nullcontext(), \

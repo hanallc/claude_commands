@@ -149,7 +149,6 @@ class PrivateSenderAcceptance:
     def end_owner(self) -> None:
         """Replace the sender lifetime after a simulated process stop."""
         self.owner_start += "-replacement"
-        send.OWN_PROCESS_START.clear()
 
     def count(self) -> int:
         return len(self.accepted.read_text().splitlines()) if self.accepted.exists() else 0
@@ -215,7 +214,6 @@ def private_sender_acceptance(state: Path, *, before_accept: Callable[[], None] 
         return send.Result("sent" if code == 0 else "failed", output or errors)
 
     with mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())), \
-         mock.patch.object(send, "OWN_PROCESS_START", dict[int, process_start.Started]()), \
          mock.patch.object(process_start, "process_start", side_effect=sender_process_start), \
          mock.patch.object(sessions, "read_registry", return_value=registry), \
          mock.patch.object(sessions, "running_records", side_effect=running_records), \

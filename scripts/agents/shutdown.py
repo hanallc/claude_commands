@@ -5472,7 +5472,7 @@ def rename_send_notice(recipient: str, key: str, text: str) -> None:
         input=text, capture_output=True, text=True, check=False, timeout=send_budget.seconds())
     outcome = send_result.send_outcome(result.returncode, result.stdout)
     if (not isinstance(outcome, send_result.ConfirmedSendOutcome)
-            or not outcome.header.copy_waits and outcome.header.outcome not in {"sent", "queued", "skipped", "kept", "replaced"}):
+            or outcome.header.outcome not in {"sent", "queued", "skipped", "kept", "replaced"}):
         lines = (result.stderr or result.stdout).splitlines()
         raise RuntimeError(lines[0] if lines else "rename message has no confirmed send result")
 

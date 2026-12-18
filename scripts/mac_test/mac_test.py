@@ -987,7 +987,7 @@ def send_message(
     repeat_minutes: float,
     text: str,
 ) -> bool:
-    from scripts.message import send_result, session_send
+    from scripts.message import session_send
 
     send_script = Path(os.environ.get("MAC_TEST_SEND", str(session_send.SEND_SCRIPT))).expanduser()
     try:
@@ -1002,7 +1002,7 @@ def send_message(
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
-    return result.returncode in (0, 1) or send_result.waiting_copy_result(result.returncode, result.stdout)
+    return result.returncode in (0, 1)
 
 
 def run_gh(config: MacTestConfig, *arguments: str) -> GhResult:

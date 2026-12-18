@@ -47,7 +47,7 @@ from scripts.copies import shell_syntax
 from scripts.lib import conf as tunables
 from scripts.lib import operation_deadline
 from scripts.message import session_send
-from scripts.message.send_result import ConfirmedSendOutcome, handoff_wait, repeat_guard_held, send_outcome, waiting_copy_result
+from scripts.message.send_result import ConfirmedSendOutcome, handoff_wait, repeat_guard_held, send_outcome
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.process_group import send_process_group
@@ -2187,12 +2187,11 @@ def send_all(pending: list[Delivery], now: float, *, deadline: float = math.inf,
         if isinstance(result, CommandFailure):
             print(f"stall-watch: {item.kind}: send {result.reason}", file=sys.stderr)
             continue
-        waiting = waiting_copy_result(result.returncode, result.stdout)
         if item.kind in ("top-priority-caller", "top-priority-push"):
             outcome = send_outcome(result.returncode, result.stdout)
             handed_off = (item.kind == "top-priority-caller" and isinstance(outcome, ConfirmedSendOutcome)
                           and handoff_wait(outcome.header) is not None)
-            if result.returncode == 0 or handed_off or waiting:
+            if result.returncode == 0 or handed_off:
                 try:
                     attempt = read_top_priority_attempt(item.state_path)
                     if item.kind == "top-priority-caller":
@@ -2203,7 +2202,7 @@ def send_all(pending: list[Delivery], now: float, *, deadline: float = math.inf,
                 except (OSError, ValueError) as error:
                     print(f"stall-watch: {item.kind}: save delivery: {error}", file=sys.stderr)
                 continue
-        if result.returncode != 0 and not waiting and not (item.kind in ("bump", "tell") and notice_handed_off(result)):
+        if result.returncode != 0 and not (item.kind in ("bump", "tell") and notice_handed_off(result)):
             print(f"stall-watch: {item.kind}: {failure_detail(result)}", file=sys.stderr)
             continue
         if item.kind == "permission-refused":

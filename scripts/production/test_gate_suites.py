@@ -333,13 +333,6 @@ class MergeGateSuitesTests(MergeGateSuitesFixture):
         self.assertEqual(tell.call_args.kwargs["input"], notice)
         self.assertTrue(all(len(argument) < 4096 for argument in cast(list[str], tell.call_args.args[0])))
         self.assertIn("Gate time limit notice: SENT: fixture", printed.getvalue())
-        result = subprocess.CompletedProcess(["send"], 5, "PENDING: one copy waits", "")
-        with (mock.patch.object(subprocess, "run", return_value=result) as tell,
-              mock.patch.object(gate, "gate_output_path", return_value="/fixture/gate.log"),
-              contextlib.redirect_stdout(io.StringIO()) as printed):
-            gate.tell_time_limit("fixture", self.checkout, run)
-        tell.assert_called_once()
-        self.assertIn("Gate time limit notice: PENDING: one copy waits", printed.getvalue())
 
     def test_modules_run_the_checkout_runner_and_import_from_the_checkout(self) -> None:
         runner = install_test_runner(self.checkout)

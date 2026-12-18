@@ -138,7 +138,7 @@ def sync_notice(address: str, target: str, branch: str, tip: str) -> None:
     ), capture_output=True, text=True, check=False, timeout=send_budget.seconds(SEND_SECONDS))
     outcome = send_result.send_outcome(sent.returncode, sent.stdout)
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
-        if outcome.header.copy_waits or outcome.header.outcome in {"sent", "skipped", "kept", "replaced"}:
+        if outcome.header.outcome in {"sent", "skipped", "kept", "replaced"}:
             return
         if outcome.header.outcome == "retry":
             raise Refusal(f"send.py: needs a retry: {outcome.header.detail}")

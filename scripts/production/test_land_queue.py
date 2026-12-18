@@ -6,7 +6,6 @@ import io
 import json
 import os
 import shlex
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -41,15 +40,6 @@ TRIAL_REFUSAL = ("--review-trial must read: review trial: ux <N> findings, code 
 
 class _ClaimInterrupted(BaseException):
     """Stop the claim without running error recovery."""
-
-
-class MergeWakeTests(unittest.TestCase):
-    def test_identical_waiting_wake_needs_no_retry(self) -> None:
-        result = subprocess.CompletedProcess(["send"], 5, "PENDING: one copy waits", "")
-        with patch.object(subprocess, "run", return_value=result) as sent, contextlib.redirect_stderr(io.StringIO()) as errors:
-            land_queue.send_merge_wake(staff.StaffId("unit"), "Ready")
-        sent.assert_called_once()
-        self.assertEqual(errors.getvalue(), "")
 
 
 class LandQueueTests(unittest.TestCase):

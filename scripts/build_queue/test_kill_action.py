@@ -2950,24 +2950,6 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         self.assertEqual((result["stop"], result["delivery"]),
                          (kill_action.StopState.STOPPED, kill_action.DeliveryState.SENT))
 
-    def test_waiting_notice_needs_a_saved_handoff(self) -> None:
-        target = self.detached_target()
-        action = kill_action.SavedKillAction("a" * 32, target.candidate,
-            {"reference": target.candidate.reference, "kill_number": 1, "step": "check", "pid": 17,
-             "stop": kill_action.StopState.STOPPED, "delivery": kill_action.DeliveryState.PENDING,
-             "time": "07:40 EST", "recipient_name": "report", "recipient_role": "worker"},
-            target.recipient, "Stopped.", kill_action.StopRequested(), target.route)
-        for detail, handoff, saved in (("one copy waits", "", False), ("one copy waits", "SEND_HANDOFF: queued", True),
-                                       ("unconfirmed", "SEND_HANDOFF: queued", False)):
-            reply = subprocess.CompletedProcess(["send"], 5, f"PENDING: {detail}\n{handoff}\n", "")
-            with patch.object(subprocess, "run", return_value=reply) as send:
-                result = kill_action.deliver(action)
-            send.assert_called_once()
-            if saved:
-                self.assertEqual(result, kill_action.DeliveryState.QUEUED)
-            else:
-                self.assertIsInstance(result, kill_action.RetryNotice)
-
     def test_recovery_retries_an_unconfirmed_send_with_the_same_key(self) -> None:
         target = self.detached_target()
         reference = target.candidate.reference

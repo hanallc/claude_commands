@@ -1996,8 +1996,6 @@ def relay(recipient: str, text: str, key: str | RelayOnceKey | None) -> str | No
         return str(error)
     outcome = send_result.send_outcome(done.returncode, done.stdout)
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
-        if outcome.header.copy_waits:
-            return None
         match outcome.header.outcome:
             case "sent" | "skipped" | "replaced" | "kept":
                 return None

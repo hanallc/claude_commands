@@ -3545,8 +3545,6 @@ def run_send(command: list[str], label: str, *, input: str | None, timeout: floa
         return FloorChannelOutcome.FAILED
     outcome = {send_result.EXIT["sent"]: FloorChannelOutcome.DELIVERED,
                send_result.EXIT["queued"]: FloorChannelOutcome.QUEUED}.get(result.returncode, FloorChannelOutcome.FAILED)
-    if send_result.waiting_copy_result(result.returncode, result.stdout):
-        outcome = FloorChannelOutcome.QUEUED
     if outcome.accepted:
         print(f"lint sweep: {label} {outcome.value}")
     else:
