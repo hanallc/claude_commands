@@ -3354,7 +3354,8 @@ def render_card(snapshot: ReviewSnapshot, entry: ReviewIndexEntry, body: str, *,
                            'typingQuietSeconds': page_frame.typing_quiet_seconds()})
     studio_card = surface is not CardSurface.REVIEW
     overlay = ('<template data-record-overlay><article class="review-box list-table">'
-               + '<table aria-label="Review">' + CARD_COLUMNS + '</table></article>'
+               + '<div class="review-box-scroll" role="region" aria-label="Review details" tabindex="0">'
+               + '<table aria-label="Review">' + CARD_COLUMNS + '</table></div></article>'
                + icon(ReviewType(entry['type'])) + '</template>' + record_table.render_inline_detail()
                + '<style>' + record_table.ITEM_VIEW_STYLE + '</style>')
     action_path = f' data-action-path="{PAGE_PATH}"' if studio_card else ''
@@ -3985,11 +3986,11 @@ CARD_VIEW_STYLE = '''<style>
 .review-box{position:relative;box-sizing:border-box;display:flex;flex-direction:column;max-height:calc(100dvh - var(--send-undo-space,0px));padding:24px;background:var(--card)}
 .review-box-header{flex:none}
 .review-box-header h1{margin:0 0 8px;padding-right:84px;font-size:24px;white-space:pre-line;overflow-wrap:anywhere}
-.review-box.list-table{display:block;padding:0;border:0;border-radius:0;overflow:auto}
+.review-box.list-table{padding:0;border:0;border-radius:0;background:var(--hover)}
+.review-box.list-table .review-box-footer{margin:0;padding:12px 20px 16px;box-shadow:inset 3px 0 0 var(--accent)}
 .review-box.list-table tbody{margin:0}
 .review-box.list-table .review-title{white-space:pre-line}
 .review-box.list-table .review-card-status:has([data-review-card-notice]:empty + [data-show-record-updates][hidden]){display:none}
-.review-box.list-table .later-menu{position:relative}
 .review-box.list-table .review-source{padding-bottom:16px}
 @media(max-width:960px){.review-box.list-table .list-row td:last-child::before{content:'Age: '}}
 .review-box-meta{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;color:var(--ink-3);font-size:13px}
@@ -4616,18 +4617,18 @@ const motion=createCardMotion(()=>card);
 const boxFrame=frame?.closest('[data-list-review-dialog]') ? frame : null;
 function fitReviewBox(){
  const box=card.firstElementChild;
- if(boxFrame){
-  boxFrame.style.setProperty('--review-card-height',Math.ceil(box.querySelector('table').getBoundingClientRect().height)+'px');
-  return;
- }
  const header=box.querySelector('.review-box-header'),footer=box.querySelector('.review-box-footer');
  const menu=footer?.querySelector('[data-later-menu]');
  const style=getComputedStyle(box),oldMin=box.style.getPropertyValue('--review-body-min');
  const minBody=footer ? Math.max(96,menu?.offsetHeight || 0) : 0;
- const fixedHeight=parseFloat(style.paddingTop)+header.getBoundingClientRect().height+parseFloat(style.paddingBottom)
+ const fixedHeight=parseFloat(style.paddingTop)+(header?.getBoundingClientRect().height ?? 0)+parseFloat(style.paddingBottom)
   +(footer ? parseFloat(getComputedStyle(footer).marginTop)+footer.getBoundingClientRect().height : 0);
  const min=minBody+'px';
  box.style.setProperty('--review-body-min',min);
+ if(boxFrame){
+  const height=box.querySelector('table').getBoundingClientRect().height;
+  boxFrame.style.setProperty('--review-card-height',Math.ceil(fixedHeight+Math.max(minBody,height))+'px');
+ }
  const whole=fixedHeight+minBody>parseFloat(style.maxHeight);
  box.toggleAttribute('data-whole-scroll',whole);
  if(whole && min!==oldMin && menu?.contains(document.activeElement))
@@ -4668,7 +4669,7 @@ function mountCard(page,replaceCard=false){
  }
  const form=row.querySelector('[data-review-form]');
  if(!form?.elements.feedback) form?.remove();
- else if(!boxFrame){
+ else{
   const footer=document.createElement('footer');
   footer.className='review-box-footer';footer.append(form);row.append(footer);
  }
@@ -4688,7 +4689,7 @@ function linkedRecord(page,entry){
  const item=reviewCardSummary(entry,entry.title.length,template.querySelector('.review-icon').outerHTML);
  box.querySelector('table').append(item);
  openRecordOverlay(item,()=>boxFrame.closest('dialog').querySelector('[data-close]').click());
- Object.assign(box.dataset,{key:entry.key,type:entry.type});
+ Object.assign(box.dataset,{listItem:'',key:entry.key,type:entry.type,state:entry.state});
  box.openDetails=recordDetails(item);
  return box;
 }

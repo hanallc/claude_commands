@@ -10420,9 +10420,19 @@ const syncReviewOpen=trackDialogRoot(reviewDialog,'data-list-review-open');
 const syncReviewFullscreen=trackDialogRoot(reviewDialog,'data-list-review-fullscreen',
  '[open][data-fullscreen]',['open','data-fullscreen']);
 // One history entry covers all links that replace the contents of this dialog.
-let overlayURL='',returningFromOverlay=false;
+let overlayURL='',returningFromOverlay=false,previousScrollMode;
+function restoreScrollMode(){
+ // The browser restores the saved scroll position after popstate.
+ requestAnimationFrame(()=>{
+  if(overlayURL || returningFromOverlay || !previousScrollMode) return;
+  history.scrollRestoration=previousScrollMode;
+  previousScrollMode=null;
+ });
+}
 function pushOverlay(){
  if(overlayURL || returningFromOverlay || document.documentElement.hasAttribute('data-list-card-only')) return;
+ previousScrollMode ??= history.scrollRestoration;
+ history.scrollRestoration='manual';
  history.pushState(history.state,'');
  overlayURL=location.href;
 }
@@ -10439,7 +10449,7 @@ function closeListReviewDialog(){
   if(reviewDialog.open || !overlayURL) return;
   const samePlace=location.href===overlayURL;
   overlayURL='';
-  if(!samePlace) return;
+  if(!samePlace) return restoreScrollMode();
   returningFromOverlay=true;
   history.back();
  });
@@ -11590,12 +11600,14 @@ addEventListener('popstate',event=>{
  if(returningFromOverlay){
   returningFromOverlay=false;
   if(reviewDialog.open) pushOverlay();
+  else restoreScrollMode();
   return;
  }
  if(overlayURL){
   overlayURL='';
   closeActiveDialogCard();
   if(reviewDialog.open) pushOverlay();
+  else restoreScrollMode();
   return;
  }
  tableView.restorePlace(event);
