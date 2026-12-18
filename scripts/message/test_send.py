@@ -3853,7 +3853,8 @@ class SendTests(SendFixture):
             notice, = self.relayed
             self.relayed.clear()
             self.assertEqual(notice.text, "not delivered: session:recipient has no usable messaging socket"
-                             + "\nMessage: " + (summary or "Report."))
+                             + "\nMessage: " + (summary or "Report.")
+                             + f"\nIf the peer refuses the transfer, recover the message from {send.queue_path(identity)}")
 
     def test_retired_peer_session_sends_one_notice_after_ssh_recovers(self) -> None:
         self.session("origin", "Origin")
@@ -3868,7 +3869,8 @@ class SendTests(SendFixture):
         self.assertEqual(send.read_queue(send.queue_path(identity)), [])
         send.release_kept(staff.StaffId("session:origin"), {})
         notice, = self.relayed
-        self.assertEqual(notice.text, "not delivered: session:retired no longer exists\nMessage: Report")
+        self.assertEqual(notice.text, "not delivered: session:retired no longer exists\nMessage: Report"
+                         + f"\nIf the peer refuses the transfer, recover the message from {send.queue_path(identity)}")
         self.session("retired", "Resumed")
         self.assertEqual(send.pending("session:retired"), "")
         with mock.patch.object(send, "STATE", self.root / "peer-state"):
@@ -3956,13 +3958,25 @@ class SendTests(SendFixture):
 
     def test_refused_parked_transfer_stops_and_preserves_the_body(self) -> None:
         self.session("origin", "Origin")
-        identity = self.peer_after_ssh_failure("session:recipient")
+        identity = self.peer_after_ssh_failure("session:retired")
         path = send.queue_path(identity)
-        item, = send.read_queue(path)
-        del item["kept_after_busy"]
-        item["to"] = "unsupported"
-        send._write_queue(path, [send._new_queue_row(item)])
-        with mock.patch.object(send, "run", side_effect=self.peer_command) as ssh:
+        with (mock.patch.object(send, "run", side_effect=self.peer_command),
+              mock.patch.object(roster, "peer_roster", return_value=roster.Roster([], []))):
+            self.check_absence_window(identity)
+        send.release_kept(staff.StaffId("session:origin"), {})
+        notice, = self.relayed
+        self.assertIn("Message: Report", notice.text)
+        self.assertIn(str(path), notice.text)
+
+        def refuse(command: list[str], body: str, timeout: float) -> tuple[int, str, str]:
+            self.assertTrue(command[-1].endswith(" receive-parked"))
+            with mock.patch.dict(os.environ), redirect_stdout(io.StringIO()) as reply:
+                _ = os.environ.pop("SSH_CONNECTION", None)
+                code = send.receive_parked_message(body)
+            return code, reply.getvalue(), ""
+
+        with (mock.patch.object(send, "run", side_effect=refuse) as ssh,
+              mock.patch.object(send, "now", return_value=send.now() + timedelta(minutes=17))):
             send.release_kept(identity, {})
             send.release_kept(identity, {})
             ssh.assert_called_once()
@@ -3970,9 +3984,7 @@ class SendTests(SendFixture):
         self.assertFalse(send.parked_peer(saved))
         self.assertEqual(saved["text"], "Report.")
         send.release_kept(staff.StaffId("session:origin"), {})
-        notice, = self.relayed
-        self.assertIn("Message: Report", notice.text)
-        self.assertIn(str(path), notice.text)
+        self.assertEqual(self.relayed, [notice])
 
     def test_removed_peer_staff_parks_once_during_an_ssh_outage(self) -> None:
         self.session("origin", "Origin")
@@ -4522,6 +4534,20 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         delivered_rows = [row for row in self.log() if row.get("kept_event") == "delivered"]
         self.assertEqual(len({row["kept_id"] for row in delivered_rows}), 2)
         self.assertEqual([row["text"] for row in delivered_rows], ["Saved report.", "Newer report."])
+
+    def test_enqueue_logs_each_replaced_kept_copy_in_both_queues(self) -> None:
+        stable = send.StableRecipient("staff:recipient")
+        at = send.now()
+        for index, target in enumerate(("session:first", "session:first", "session:second")):
+            send.enqueue(send.Message(target, "fixture", "", f"Report {index}", "report"), "busy",
+                         at + timedelta(seconds=index), recipient=stable, kept_after_busy=True)
+        rows = self.log()
+        self.assertEqual([(row["text"], row["kept_event"]) for row in rows],
+                         [("Report 0", "removed"), ("Report 1", "removed")])
+        self.assertEqual(len({row["kept_id"] for row in rows}), 2)
+        self.assertEqual(send.read_queue(send.queue_path("session-first")), [])
+        current, = send.read_queue(send.queue_path("session-second"))
+        self.assertEqual(current["text"], "Report 2")
 
     def test_removed_kept_copies_log_the_original_keys_once(self) -> None:
         owner = "session:recipient"

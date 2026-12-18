@@ -1850,6 +1850,8 @@ def enqueue(message: Message, reason: str, at: datetime, *,
                 state.setdefault("delivery_copies", {})[_saved_mailbox_key(entry)] = 1
             write_key_states(states)
         _write_queue(path, kept)
+        if len(kept) <= len(queues[0][1]):
+            log_replaced_locked(queues[0][1], kept)
         if message.once_per_key and message.key is not None and not director_group:
             record_once_locked((message.key,))
         elif kept_after_busy and not director_group and message.key is not None and isinstance(recipient, StableRecipient):
@@ -1867,6 +1869,7 @@ def enqueue(message: Message, reason: str, at: datetime, *,
                              or not _matches_queued_key(old.message, message.key, recipient, own_path=False)]
                 if len(remaining) != len(entries):
                     _rewrite_queue(previous, remaining)
+                    log_replaced_locked(entries, remaining)
 
 
 def _write_queue(path: Path, kept: list[QueueRow]) -> None:
@@ -1933,10 +1936,7 @@ def remove_queued_key(to: str, key: str, *,
                             and _queued_not_newer(entry.message, order))]
             if len(kept) != len(entries):
                 _rewrite_queue(path, kept)
-                remaining = {id(row) for row in kept}
-                for row in entries:
-                    if id(row) not in remaining and isinstance(row, ReadableQueueRow):
-                        log_kept_locked(row.message, "removed", "a newer send replaced the queued copy")
+                log_replaced_locked(entries, kept)
             removed += len(entries) - len(kept)
     return removed
 
@@ -2233,6 +2233,13 @@ def append_record(path: Path, entry: LogEntry | SocketRecoveryAttempt | RelayMis
     """Append under the state lock; recovery records must survive a stopped drain."""
     with locked():
         repeat_guard.append_jsonl(path, entry, durable=durable)
+
+
+def log_replaced_locked(original: list[QueueRow], kept: list[QueueRow]) -> None:
+    remaining = {id(row) for row in kept}
+    for row in original:
+        if id(row) not in remaining and isinstance(row, ReadableQueueRow):
+            log_kept_locked(row.message, "removed", "a newer send replaced the queued copy")
 
 
 def log_kept_locked(item: QueuedMessage, event: str, detail: str) -> None:
@@ -4017,7 +4024,7 @@ def _forget_delivery(key: str, to: str, at: datetime | None, *, push: PushIdenti
         if not state["last"] and not any(field in state for field in (
                 "acknowledged", "once_accepted", "once_confirmed", "once_remote", "once_delivery_interrupted",
                 "codex_batch_queue", "codex_batch_pane",
-                "legacy_worker_pane", "batch_submission", "clearing", "clearings")):
+                "legacy_worker_pane", "batch_submission", "producer_receipts", "clearing", "clearings")):
             del states[key]
 
 
@@ -4817,6 +4824,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                 and not current_session):
             return ""
         entries.sort(key=lambda entry: entry["time"])
+        outcomes: dict[str, tuple[str, str]] = {}
         newest: dict[tuple[str, str | PushIdentity], QueuedMessage] = {}
         unkeyed_or_legacy: list[QueuedMessage] = []
         for entry in entries:
@@ -4832,6 +4840,11 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                         or "send_order" not in previous and "send_order" not in entry
                         or "send_order" in entry and _queued_not_newer(previous, QueueOrder(entry["send_order"]))):
                     newest[group] = entry
+                    displaced = previous
+                else:
+                    displaced = entry
+                if displaced is not None and "kept_id" in displaced:
+                    outcomes[displaced["kept_id"]] = ("removed", "a newer queued copy has the same key")
             else:
                 unkeyed_or_legacy.append(entry)
         entries = sorted([*unkeyed_or_legacy, *newest.values()], key=lambda entry: entry["time"])
@@ -4843,8 +4856,12 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                         and entry["text"] == review_hold.PAUSE_NOTICE):
                     if transfer is None:
                         allowed.append(entry)
+                    elif "kept_id" in entry:
+                        outcomes[entry["kept_id"]] = ("removed", "the pause transfer replaced the notice")
                     continue
                 held.append(queued_pause_message(entry, receipts[id(entry)]))
+                if "kept_id" in entry:
+                    outcomes[entry["kept_id"]] = ("paused", "the pause file holds the message")
             hold.keep(tuple(held), now().timestamp())
             settle_queue_waits_locked(entries, queue_owner, wait=HandoffWait.RESUME, resume_key=hold.continuation_key)
             record_once_locked(entry["key"] for entry in entries
@@ -4875,7 +4892,9 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             remaining = {id(row) for row in kept}
             for row in consumed_rows:
                 if id(row) not in remaining and isinstance(row, ReadableQueueRow):
-                    log_kept_locked(row.message, "delivered", "pending queue read or prior receipt")
+                    event, detail = outcomes.get(row.message.get("kept_id", ""),
+                                                 ("delivered", "pending queue read or prior receipt"))
+                    log_kept_locked(row.message, event, detail)
         _forget_kept_receipts_locked(sent_kept_receipts)
         return text
 
@@ -7242,7 +7261,9 @@ def transfer_parked_peer(identity: staff.StaffId) -> bool:
         code, out, _ = peer_reach.run(entry["peer_host"], [REMOTE + " receive-parked"],
                                       lambda command: run(command, body, delivery_timeout()))
         if code == EXIT["refused"] and out.strip() == "REFUSED parked message":
-            membership = staff.authority_snapshot()
+            sender_notice = entry.copy()
+            _ = sender_notice.pop("director_id", None)
+            queue_delivery_notice(sender_notice, staff.authority_snapshot(), "could not receive the transfer")
             entry["reason"] = f"refused by {entry['peer_host']}"
             del entry["peer_host"]
             with locked():
@@ -7252,10 +7273,6 @@ def transfer_parked_peer(identity: staff.StaffId) -> bool:
                         current[index] = _new_queue_row(entry)
                         _rewrite_queue(path, current)
                         break
-                else:
-                    continue
-            _ = entry.pop("director_id", None)
-            queue_delivery_notice(entry, membership, f"could not receive the transfer. Recover the message from {path}")
             continue
         if code != 0 or out.strip() != "PARKED " + entry["kept_id"]:
             return False
@@ -8181,7 +8198,16 @@ def once_relay_status(key: str, *, producer: bool = False, require_readable: boo
     scan_deadline = math.inf
     if director is None:
         snapshot = read_key_states(require_readable=require_readable).get(key, {"last": {}})
-        for address, attempt in pending_deliveries(snapshot).items():
+        pending = pending_deliveries(snapshot)
+        if producer and not pending and "producer_receipts" in snapshot:
+            saved = snapshot["producer_receipts"]
+            results = [relay_transcript_received(old) for old in saved]
+            if True in results:
+                record_once(key)
+                return RepeatAccepted(ONCE_ACCEPTED)
+            if None in results or len(saved) >= delivery_copy_limit():
+                return RepeatPending(POSTMASTER_UNCONFIRMED)
+        for address, attempt in pending.items():
             claim = attempt.get("postmaster")
             if claim is None or claim["stage"] != "relay-unconfirmed":
                 continue
@@ -10407,6 +10433,8 @@ def queue_delivery_notice(entry: QueuedMessage, membership: staff.StaffSnapshot,
         text = f"not delivered: {target} {reason}"
         subject = entry["summary"].strip() or _message_summary(entry["text"])
         text += f"\nMessage: {subject}"
+        if "peer_host" in entry:
+            text += f"\nIf the peer refuses the transfer, recover the message from {queue_path(_saved_mailbox_key(entry))}"
         if address in ("", "send.py", USER, target):
             print(text, file=sys.stderr)
             return
@@ -10417,6 +10445,8 @@ def queue_delivery_notice(entry: QueuedMessage, membership: staff.StaffSnapshot,
                 return
             address = staff_queue_key(sender.id)
     key = "missing-recipient:" + kept_attempt_key(entry)
+    if director is not None and "peer_host" in entry:
+        key += ":director"
     if not once_accepted(key):
         notice = Message(address, "send.py", "Delivery notice", text, key, once_per_key=True)
         enqueue(notice, "delivery notice", now(), recipient=StableRecipient(address),

@@ -534,6 +534,7 @@ class SendTests(SendFixture):
         hold = review_hold.director_pause(row, directory=send.STATE)
         assert isinstance(hold, review_hold.DirectorPauseHold)
         self.assertEqual(hold.path.read_text(encoding="utf-8").count("Message queued before pause."), 1)
+        self.assertEqual([row["kept_event"] for row in self.log() if "kept_event" in row], ["paused"])
         self.assertEqual(self.continuation_file().read_bytes(), hold.path.read_bytes())
 
     def test_native_queue_waits_when_the_staff_record_is_unreadable(self) -> None:
@@ -1942,7 +1943,10 @@ class SendTests(SendFixture):
     def test_producer_batch_retries_only_complete_misses_and_keeps_the_last_copy(self) -> None:
         self.check_producer_receipt(late=True)
 
-    def check_producer_receipt(self, *, late: bool) -> None:
+    def test_producer_receipt_survives_a_definite_retry_failure(self) -> None:
+        self.check_producer_receipt(late=False, failed_retry=True)
+
+    def check_producer_receipt(self, *, late: bool, failed_retry: bool = False) -> None:
         at = self.producer_batch()
         self.assertEqual(self.send_producer("Producer report.").outcome, "kept")
         key = review_hold.BatchRecipientKey("recipient")
@@ -1980,6 +1984,18 @@ class SendTests(SendFixture):
             assert "transcript_receipt" in claim
             self.assertEqual(list(claim["transcript_receipt"].get("offsets", {}).values()), [boundary])
             with mock.patch.object(send, "_owner_released", return_value=True):
+                if failed_retry:
+                    original = transcript.read_bytes()
+                    _ = transcript.write_bytes(original[:boundary])
+                    with mock.patch.object(send, "relay", return_value=send.Result("failed", "relay refused")) as refused:
+                        self.assertEqual(send.release_producer_batch(key).outcome, "failed")
+                        refused.assert_called_once()
+                    state = send.read_key_states()[saved.receipt]
+                    self.assertFalse(send.pending_deliveries(state))
+                    self.assertEqual(state["producer_receipts"], [claim["transcript_receipt"]])
+                    transcript.unlink()
+                    self.assertEqual(send.release_producer_batch(key).outcome, "pending")
+                    _ = transcript.write_bytes(original)
                 if late:
                     original = transcript.read_bytes()
                     transcript.unlink()
@@ -1995,7 +2011,7 @@ class SendTests(SendFixture):
                 recovered = send.release_producer_batch(key)
             self.assertEqual(relayed.call_count, send.delivery_copy_limit() if late else 1)
             outcomes = [row["outcome"] for row in self.log() if row["key"] == saved.receipt]
-            self.assertNotIn("failed", outcomes)
+            self.assertEqual(outcomes.count("failed"), int(failed_retry))
             self.assertEqual(outcomes.count("kept"), relayed.call_count)
             self.assertEqual(send.release_producer_batch(key).outcome, "skipped")
 
