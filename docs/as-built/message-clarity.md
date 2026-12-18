@@ -252,6 +252,7 @@ The conversation lock for a staff recipient waits at most the delivery timeout.
 If the wait expires, Send checks the key again before it queues a kept message.
 The kept message names the recipient's staff ID and retains its key.
 Send automatically retries each kept Claude message for the staff member or the original conversation, including messages with a once-only key.
+After `delivery_attempt_limit` attempts or an offline session, Send forwards the message to the director or keeps it for the next turn.
 A worker pass notice settles when Send returns `queued`.
 The send then writes a mark beside the lock file and starts `send.py deliver-kept STAFF_ID`.
 Each holder checks the mark after it releases the conversation lock.
