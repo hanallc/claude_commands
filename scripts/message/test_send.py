@@ -3586,8 +3586,11 @@ class SendTests(SendFixture):
                 self.assertEqual(self.relayed, [])
             clock.return_value = start + timedelta(minutes=15)
             send.release_kept(identity, retries, ready=True)
-            self.assertEqual(retries, {})
             self.assertFalse(review_hold.kept_marker(identity).exists())
+            if identity.startswith("peer:"):
+                self.assertEqual(retries, {identity: start.timestamp() + 960})
+                return
+            self.assertEqual(retries, {})
             send.release_kept(identity, retries, ready=True)
             self.assertEqual(retries, {})
 
@@ -3821,9 +3824,13 @@ class SendTests(SendFixture):
             with (mock.patch.object(send, "run", side_effect=self.peer_command) as ssh,
                   mock.patch.object(unit_lookup, "checked_conversation", return_value=unit_lookup.UnknownUnit(reason)),
                   mock.patch.object(review_hold, "start_kept_delivery")):
-                for step in range(4):
+                for _ in range(3):
                     send.release_kept(identity, retries, ready=True)
-                    self.assertEqual(identity in retries, step < 2, reason)
+                self.assertEqual(ssh.call_count, 3)
+                self.assertFalse(review_hold.kept_marker(identity).exists())
+                with mock.patch.object(send, "now", return_value=datetime.fromtimestamp(retries[identity], timezone.utc)):
+                    send.release_kept(identity, retries)
+                self.assertEqual(retries, {})
                 self.assertEqual(ssh.call_count, 4)
             send.release_kept(staff.StaffId("session:origin"), {})
             notice, = self.relayed
@@ -3836,6 +3843,9 @@ class SendTests(SendFixture):
         with (mock.patch.object(send, "run", side_effect=self.peer_command) as ssh,
               mock.patch.object(roster, "peer_roster", return_value=roster.Roster([], []))):
             self.check_absence_window(identity)
+            self.assertEqual(ssh.call_count, 5)
+            with mock.patch.object(send, "now", return_value=send.now() + timedelta(minutes=17)):
+                send.release_kept(identity, {})
             self.assertEqual(ssh.call_count, 6)
         self.assertEqual(send.read_queue(send.queue_path(identity)), [])
         send.release_kept(staff.StaffId("session:origin"), {})
@@ -3942,17 +3952,27 @@ class SendTests(SendFixture):
 
         def contact(command: list[str], text: str, timeout: float) -> tuple[int, str, str]:
             if command[-1].endswith(" receive-parked"):
+                self.assertEqual(timeout, send.delivery_timeout())
                 reply = self.peer_command(command, text, timeout)
                 return (255, "", "reply lost") if lose_reply else reply
             return 0, "SENT: accepted", ""
-        with mock.patch.object(send, "run", side_effect=contact):
+        retries: dict[staff.StaffId, float] = {}
+        tick = send.now() + timedelta(minutes=17)
+        with (mock.patch.object(send, "run", side_effect=contact) as ssh,
+              mock.patch.object(send, "now", return_value=tick) as clock):
             message = send.Message("session:origin", "fixture", "", "Next.", None)
             self.assertEqual(send.remote(message, "mac", options).outcome, "sent")
+            self.assertEqual(ssh.call_count, 1)
+            send.release_kept(identity, retries)
+            self.assertEqual(ssh.call_count, 2)
+            self.assertEqual(retries, {identity: tick.timestamp() + 120})
             self.assertEqual(send.read_queue(send.queue_path(identity)), [parked])
             with mock.patch.object(send, "STATE", self.root / "peer-state"):
                 self.assertIn("Report.", send.pending("session:recipient"))
             lose_reply = False
-            self.assertEqual(send.remote(message, "mac", options).outcome, "sent")
+            clock.return_value = tick + timedelta(seconds=120)
+            send.release_kept(identity, retries)
+            self.assertEqual(retries, {})
         self.assertEqual(send.read_queue(send.queue_path(identity)), [])
         with mock.patch.object(send, "STATE", self.root / "peer-state"):
             self.assertEqual(send.pending("session:recipient"), "")

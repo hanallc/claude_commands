@@ -271,7 +271,8 @@ When a staff row disappears, Send forwards the message to the saved director of 
 Otherwise, Send notifies the sender once with the summary or first line.
 Send keeps the body for a native session that resumes with the same ID after the observation window.
 A staff member can also read the saved body after a change of session.
-Send transfers parked peer messages on contact with the peer. The peer saves each message for its normal queue reader.
+The retry timer transfers each parked peer message within the delivery timeout.
+Normal remote sends do not wait for these transfers. The peer saves each message for its normal queue reader.
 The sender removes the local copy only after the peer confirms storage.
 The peer removes the counter after acceptance or the last permitted copy. It removes the lock after each attempt.
 The peer retains up to `send_repeat_guard.max_keys` recent results to answer retries after a lost SSH reply.

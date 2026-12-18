@@ -7161,30 +7161,28 @@ def receive_parked_message(body: str) -> int:
     return 0
 
 
-def forward_parked_messages(host: str) -> None:
-    """Keep the source until the receiving machine confirms the same receipt."""
-    for path in (STATE / "queue").glob("peer_*.jsonl"):
-        try:
-            for row in _read_queue_rows(path):
-                if not isinstance(row, ReadableQueueRow):
-                    continue
-                entry = row.message
-                if entry.get("peer_host") != host or entry.get("kept_after_busy") or "kept_id" not in entry:
-                    continue
-                body = row.raw.decode("utf-8")
-                code, out, _ = peer_reach.run(host, [REMOTE + " receive-parked"],
-                                               lambda command: run(command, body, delivery_timeout()))
-                if code != 0 or out.strip() != "PARKED " + entry["kept_id"]:
-                    return
-                with locked():
-                    current = _read_queue_rows(path)
-                    if row in current:
-                        current.remove(row)
-                        _rewrite_queue(path, current)
-                        sync_folder(path.parent)
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            print(f"Cannot transfer parked messages to {host}: {error}", file=sys.stderr)
-            return
+def transfer_parked_peer(identity: staff.StaffId) -> bool:
+    """Transfer this timer's parked message. Keep the source until the peer confirms storage."""
+    path = queue_path(identity)
+    for row in _read_queue_rows(path):
+        if not isinstance(row, ReadableQueueRow):
+            continue
+        entry = row.message
+        if ("peer_host" not in entry or entry.get("kept_after_busy") or "kept_id" not in entry
+                or _saved_mailbox_key(entry) != identity):
+            continue
+        body = row.raw.decode("utf-8")
+        code, out, _ = peer_reach.run(entry["peer_host"], [REMOTE + " receive-parked"],
+                                      lambda command: run(command, body, delivery_timeout()))
+        if code != 0 or out.strip() != "PARKED " + entry["kept_id"]:
+            return False
+        with locked():
+            current = _read_queue_rows(path)
+            if row in current:
+                current.remove(row)
+                _rewrite_queue(path, current)
+                sync_folder(path.parent)
+    return True
 
 
 def remote(message: Message, host: str, options: Options) -> Result:
@@ -7282,8 +7280,6 @@ def remote(message: Message, host: str, options: Options) -> Result:
     budget = send_budget.remote_seconds(options.timeout)
     code, out, err = peer_reach.run(host, [remote_command], lambda command: run(command, message.text, budget))
     receiver, err = recipient_report(err)
-    if not isinstance(send_outcome(code, out), UnconfirmedSendOutcome):
-        forward_parked_messages(host)
     if options.kept_entry is not None or options.director_release:
         if "KEPT_COPY_LIMIT" in err.splitlines():
             return DeliveryLimitReached("retry", "the peer submitted the last permitted copy")
@@ -11040,8 +11036,6 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         sync_folder(paths[0].parent)
         kept_claim_path(kept_owner(member)).unlink(missing_ok=True)
         _forget_kept_receipts_locked([receipt, *(key for key in keys if key.startswith("kept-attempt:"))])
-    if park and "peer_host" in entry and isinstance(result, (KeptRecipientOffline, KeptLookupMiss)):
-        forward_parked_messages(entry["peer_host"])
     return 0
 
 
@@ -11055,7 +11049,9 @@ def restore_kept_notices(mailboxes: set[staff.StaffId] | None = None) -> dict[st
             print(f"kept notice scan: {path}: {error}", file=sys.stderr)
             continue
         for row in rows:
-            if not isinstance(row, ReadableQueueRow) or not active_kept(row.message):
+            if not isinstance(row, ReadableQueueRow):
+                continue
+            if not active_kept(row.message) and not parked_peer(row.message):
                 continue
             owner = _saved_mailbox_key(row.message)
             if not owner.startswith((STAFF_PREFIX, SESSION_PREFIX, CODEX_PREFIX, "peer:")):
@@ -12520,6 +12516,10 @@ def attempt_repeat_notice(state: repeat_guard.SenderState, notice: repeat_guard.
     return "unknown"
 
 
+def parked_peer(entry: QueuedMessage) -> bool:
+    return bool(entry.get("peer_host") and not entry.get("kept_after_busy") and entry.get("kept_id"))
+
+
 def release_kept(identity: staff.StaffId, retries: dict[staff.StaffId, float] | None, *, ready: bool = False) -> None:
     """An unlock or turn end takes priority over the fallback timer."""
     at = now().timestamp()
@@ -12528,18 +12528,28 @@ def release_kept(identity: staff.StaffId, retries: dict[staff.StaffId, float] | 
     path = review_hold.kept_marker(identity).with_suffix(".retry")
     previous = 0.0
     try:
+        peer = identity.startswith("peer:")
+        parked = peer and any(parked_peer(item) for item in read_queue(queue_path(identity)))
         if path.exists():
             deadline, previous = map(float, path.read_text().split())
-            if not ready and deadline > at:
+            if (parked or not ready) and deadline > at:
                 if retries is not None:
                     retries[identity] = deadline
                 return
-        if not deliver_kept(identity) and not review_hold.kept_marker(identity).exists():
+        if parked:
+            finished = transfer_parked_peer(identity)
+        else:
+            finished = not deliver_kept(identity) and not review_hold.kept_marker(identity).exists()
+            if finished and peer and any(parked_peer(item) for item in read_queue(queue_path(identity))):
+                # The delivery timer ends. Start the transfer timer at its first interval.
+                previous = 0.0
+                finished = False
+        if finished:
             path.unlink(missing_ok=True)
             if retries is not None:
                 _ = retries.pop(identity, None)
             return
-    except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused, SystemExit) as error:
+    except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused, subprocess.SubprocessError, SystemExit) as error:
         print(f"kept release: {identity}: {error}", file=sys.stderr)
     if retries is not None:
         delay = min(previous * 2 if previous else 60.0, 240.0, conf.read("send").number("session_batch_minutes") * 60)
