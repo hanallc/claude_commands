@@ -191,7 +191,7 @@ class SendTests(SendFixture):
                   mock.patch.object(models_registry, "claude_model", return_value="fixture"),
                   mock.patch.object(send, "mark_direct_relay_write", new=clear_before_final),
                   mock.patch.object(send, "run", side_effect=launch)):
-                self.assertEqual(send.release_director_batch("recipient").outcome, "failed")
+                self.assertEqual(send.release_director_batch("recipient").outcome, "kept")
         self.session(current, "Director after clear", listen=True)
         del self.staff_rows[current]
         self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "sent")
@@ -2097,7 +2097,7 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertIn("no staff row or live session for 'shared'", errors)
         self.assertEqual(self.forwarded(), [])
 
-    def test_unreachable_peer_reports_one_problem_and_fails_the_send(self) -> None:
+    def test_unreachable_peer_keeps_known_staff_and_reports_unknown_targets(self) -> None:
         self.staff_member("remote", "only peer")
         holder = duty_holder_fixture(staff.Duty.UNIT_ANOMALIES)
         self.staff_rows[holder.id] = holder
@@ -2105,7 +2105,7 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         self.local = self.recipient_roster([director], [])
         os.environ["SSH_SNAPSHOT"], os.environ["SSH_ROSTER_STATUS"] = "ssh: connection refused", "255"
         for target, expected_status in (
-            ("only peer", 3), ("queue-unit", 0), ("missing-peer", 3), ("session:missing-peer", 3), ("missing-name", 2),
+            ("only peer", 0), ("queue-unit", 0), ("missing-peer", 3), ("session:missing-peer", 3), ("missing-name", 2),
         ):
             if expected_status == 2:
                 self.local = roster.Roster([], [])
@@ -2113,6 +2113,7 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
                 self.peer([])
                 os.environ["SSH_ROSTER_STATUS"] = "0"
             with (self.subTest(target=target),
+                  mock.patch.object(review_hold, "start_kept_delivery") as start,
                   mock.patch.object(failed_lookup, "send_notice") as notice,
                   mock.patch.object(failed_lookup, "report", wraps=failed_lookup.report) as report):
                 status, output, errors = self.run_main(target)
@@ -2126,6 +2127,11 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
                     self.assertEqual(output, f"FAILED: recipient lookup failed for {target!r}\n")
                     report.assert_called_once()
                     self.assertEqual(cast(tuple[str, ...], report.call_args.args)[:2], ("fixture sender", target))
+                elif target == "only peer":
+                    self.assertTrue(output.startswith("KEPT:"), output)
+                    start.assert_called_once()
+                    notice.assert_not_called()
+                    report.assert_not_called()
                 elif expected_status == 2:
                     notice.assert_called_once_with(f"staff:{holder.id}", mock.ANY)
                     reason = f"send.py: no staff row or live session for {target!r}"

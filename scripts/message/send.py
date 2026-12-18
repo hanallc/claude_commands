@@ -1313,6 +1313,7 @@ class RecipientAbsent:
 @dataclass(frozen=True)
 class RecipientLookupFailed:
     reason: str
+    temporary: bool = field(default=False, compare=False)
 
 
 class RecipientResolutionFailed(SystemExit):
@@ -5366,7 +5367,7 @@ def resolve_recipient(
             reason = (f"recipient lookup failed for {to!r}"
                       if any(problem in result.reason for problem in problems if problem not in related)
                       else result.reason)
-            return RecipientLookupFailed(reason)
+            return RecipientLookupFailed(reason, temporary=True)
         if to.startswith("worker:"):
             usage_error(f"no roster session has address {to}")
         if to.startswith("codex:"):
@@ -5374,7 +5375,7 @@ def resolve_recipient(
 
             checked = ", ".join(codex_home_display(daemon.home) for daemon in codex_daemon.daemons(os.environ))
             return RecipientLookupFailed(
-                f"no live Codex daemon has thread {to.removeprefix('codex:')} loaded; checked {checked}")
+                f"no live Codex daemon has thread {to.removeprefix('codex:')} loaded; checked {checked}", temporary=True)
         if isinstance(member, staff.StaffRow):
             address = f"session:{member.current_session}"
             if sessions.addressed(address, records or [], membership=membership) is not None:
@@ -6756,7 +6757,7 @@ def deliver_codex(
             return Result("failed", reason)
         if not queued.submitted:
             return RelayNotStarted("failed", reason)
-        return UncertainRelayDelivery("failed", reason)
+        return UncertainRelayDelivery("failed", f"Codex queue acceptance is unconfirmed after {queued.seconds:g} s")
     if isinstance(queued, codex_daemon.QueueDisconnected):
         return RelayTransportFailure("failed", queued.reason)
     if never_submitted:
@@ -7199,7 +7200,8 @@ def remote(message: Message, host: str, options: Options) -> Result:
     outcome = send_outcome(code, out)
     if isinstance(outcome, UnconfirmedSendOutcome):
         why = one_line(err or out) or ("timed out" if code is None else f"exit {code}")
-        if peer_receipt and not options.review_delivery and not isinstance(message.acceptance, MovePromptAcceptance):
+        if (peer_receipt and not options.review_delivery and not options.skip_closed and once_key is None
+                and not isinstance(message.acceptance, MovePromptAcceptance)):
             owner = "peer:" + peer_receipt
             enqueue(replace(message, to=target), f"ssh {host}: {why}", now(), recipient=StableRecipient(owner),
                     order=new_queue_order(), kept_after_busy=True, peer_host=host)
@@ -9337,7 +9339,7 @@ def _resolve_owner_route(owner: staff.StaffOwner, scope: RecipientResolutionScop
                and isinstance(entry.reach, roster.Messageable)]
     if len(matches) == 1:
         return _messageable_recipient(matches[0])
-    return RecipientLookupFailed(f"{owner.native_address}: current Codex route is unproved")
+    return RecipientLookupFailed(f"{owner.native_address}: current Codex route is unproved", temporary=True)
 
 
 def _receiving_director(route: DeliveryRoute, recipient: ClaudeRecipientIdentity | NoRelayReplyMailbox,
@@ -11384,7 +11386,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
     unproved_claude = (claude_route and isinstance(plan, ClaudeRoutingFailed)
                        or isinstance(route, RecipientLookupFailed) and raw_socket)
     if isinstance(plan, ClaudeRoutingFailed) and claude_route:
-        route = RecipientLookupFailed(plan.failure.reason)
+        route = RecipientLookupFailed(plan.failure.reason, temporary=bool(resolved.registry.unreadable))
     announcement = options.message_kind is review_hold.SessionMessageKind.USER_ANNOUNCEMENT
     announcement_to_open_session = announcement and (
         isinstance(plan, RelayAttempt) or isinstance(route, (CodexPaneRecipient, CodexSessionRecipient)))
@@ -11783,6 +11785,25 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
         if isinstance(route, RecipientLookupFailed):
             from scripts.message import failed_lookup
 
+            if route.temporary and ordinary_delivery and not options.skip_closed and not fixed:
+                if options.kept_entry is not None:
+                    return Result("retry", route.reason)
+                address = options.to
+                if address.startswith((SESSION_PREFIX, CODEX_PREFIX)):
+                    native_id = address.partition(":")[2]
+                    known = membership.by_current_session(native_id) is not None or (
+                        address.startswith(SESSION_PREFIX)
+                        and any(item.record["sessionId"] == native_id for item in resolved.registry.entries))
+                else:
+                    known = isinstance(member, staff.StaffRow)
+                    address = attempt_recipient.value
+                if known and _can_keep_transport(options, message, pause_delivery):
+                    message.acceptance.start()
+                    enqueue(replace(message, to=address, review_queue_recipient=stable.value), route.reason, started,
+                            recipient=StableRecipient(address), order=order, membership=membership, kept_after_busy=True)
+                    _save_transport_proof(message.acceptance, "rejected")
+                    review_hold.request_kept_delivery(staff.StaffId(address.removeprefix(STAFF_PREFIX)))
+                    return QueuedHandoff("kept", route.reason)
             _ = notices.callback(failed_lookup.report, sender, options.to, f"FAILED: {route.reason}")
             result = RecipientNotReached("failed", route.reason)
         elif isinstance(route, RemoteDelivery):
@@ -12146,9 +12167,9 @@ def release_kept(identity: staff.StaffId, retries: dict[staff.StaffId, float] | 
     path = review_hold.kept_marker(identity).with_suffix(".retry")
     previous = 0.0
     try:
-        if not ready and path.exists():
+        if path.exists():
             deadline, previous = map(float, path.read_text().split())
-            if deadline > at:
+            if not ready and deadline > at:
                 if retries is not None:
                     retries[identity] = deadline
                 return
@@ -12171,8 +12192,8 @@ def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None) -
     notices = restore_kept_notices(mailboxes)
     for identity in sorted(mailboxes):
         request, _ = review_hold.release_request(review_hold.kept_command(identity))
-        if not request.exists():
-            release_kept(identity, retries)
+        request.unlink(missing_ok=True)
+        release_kept(identity, retries, ready=True)
     for key in review_hold.batches_without_timers():
         try:
             if review_hold.wait_for_release_turn(key):

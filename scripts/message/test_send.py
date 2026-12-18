@@ -3380,7 +3380,7 @@ class SendTests(SendFixture):
         self.assertTrue(row.get("kept_after_busy"))
         self.assertEqual(send.pending(member.name), "")
 
-    def test_offline_recipient_gets_the_message_on_the_timer_after_a_worker_restart(self) -> None:
+    def test_scan_delivers_to_a_recovered_recipient_before_the_saved_deadline(self) -> None:
         member = self.staff_rows["recipient"]
         owner = send.staff_queue_key(member.id)
         send.enqueue(send.Message(owner, "fixture", "", "Read this.", None), "busy", send.now(),
@@ -3390,11 +3390,8 @@ class SendTests(SendFixture):
             send.release_kept(member.id, retries)
         self.session("recipient", "Recipient")
         restored: dict[staff.StaffId, float] = {}
+        self.assertGreater(retries[member.id], send.now().timestamp())
         _ = send.release_waiting_batches(restored)
-        self.assertEqual(restored, retries)
-        self.assertEqual(self.relayed, [])
-        with mock.patch.object(send, "now", return_value=datetime.fromtimestamp(restored[member.id], timezone.utc)):
-            send.release_kept(member.id, restored)
         self.assertEqual(restored, {})
         self.assertEqual([item.text for item in self.relayed], ["Read this."])
 
@@ -3487,8 +3484,7 @@ class SendTests(SendFixture):
                      recipient=send.StableRecipient(owner), kept_after_busy=True)
         folder = review_hold.release_inbox()
         with ((folder / "owner").open("a") as lock, mock.patch.object(send, "now", return_value=at) as clock,
-              mock.patch.object(selectors, "DefaultSelector") as selector, redirect_stderr(io.StringIO())):
-            selector.return_value.__enter__.return_value.select.return_value = []
+              mock.patch.object(selectors.DefaultSelector, "select", return_value=[]), redirect_stderr(io.StringIO())):
             fcntl.flock(lock, fcntl.LOCK_EX)
             with mock.patch.object(send, "_send_kept", return_value=send.Result("retry", "busy")) as attempt:
                 self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
@@ -3534,7 +3530,7 @@ class SendTests(SendFixture):
                 send.release_kept(member.id, retries)
                 send.release_kept(member.id, retries)
                 self.assertEqual(attempt.call_count, step + 1)
-                self.assertEqual(retries[member.id], at.timestamp() + min(240, 60 * 2**step))
+                self.assertEqual(retries[member.id], at.timestamp() + (60, 120, 240)[min(step, 2)])
                 at = datetime.fromtimestamp(retries[member.id], timezone.utc)
                 clock.return_value = at
         with mock.patch.object(send, "now", return_value=at):
@@ -3558,6 +3554,56 @@ class SendTests(SendFixture):
         self.assertTrue(forwarded.to.endswith("director.sock"))
         self.assertIn("Offline report.", forwarded.text)
         self.assertEqual(self.kept_entries(member), [])
+
+    def test_known_session_waits_for_a_readable_registry(self) -> None:
+        identity = staff.StaffId("session:recipient")
+        registry = sessions.RegistryRead((), (self.root / "sessions",))
+        with (mock.patch.object(sessions, "read_registry", return_value=registry),
+              mock.patch.object(roster, "roster", return_value=roster.Roster([], [])),
+              mock.patch.object(unit_lookup, "checked_conversation", return_value=unit_lookup.ProvedAbsentUnit()),
+              mock.patch.object(review_hold, "start_kept_delivery") as start):
+            result = send.send(local_options(["--to", identity, "--from", "fixture", "--text", "Read this."]))
+            self.assertEqual(result.outcome, "kept", result.detail)
+            start.assert_called_once_with(identity)
+        self.session("recipient", "Recipient")
+        _ = send.release_waiting_batches({})
+        self.assertEqual([item.text for item in self.relayed], ["Read this."])
+
+    def test_session_waits_for_the_peer_roster_before_the_first_copy(self) -> None:
+        peer = replace(self.claude_row("recipient", "Recipient"), machine="mac")
+        (self.root / "sessions/recipient.json").unlink()
+        identity = staff.StaffId("session:recipient")
+        with (mock.patch.object(roster, "roster", return_value=roster.Roster([], [])),
+              mock.patch.object(roster, "peer_roster", return_value=roster.Roster([], ["peer not reached"])) as lookup,
+              mock.patch.object(send, "_peer_has_live_session", return_value=False),
+              mock.patch.object(review_hold, "start_kept_delivery") as start,
+              mock.patch.object(send, "remote", return_value=send.Result("sent", "accepted")) as remote_send):
+            result = send.send(send.parse(["--to", identity, "--from", "fixture", "--text", "Peer report."]))
+            self.assertEqual(result.outcome, "kept", result.detail)
+            start.assert_called_once_with(identity)
+            self.assertEqual(len(send.read_queue(send.queue_for(identity))), 1)
+            remote_send.assert_not_called()
+            lookup.return_value = roster.Roster([peer], [])
+            _ = send.release_waiting_batches({})
+            remote_send.assert_called_once()
+            self.assertEqual(cast(send.Message, remote_send.call_args.args[0]).text, "Peer report.")
+            self.assertEqual(send.read_queue(send.queue_for(identity)), [])
+
+    def test_known_thread_waits_for_the_codex_daemon_to_restart(self) -> None:
+        thread = self.daemon_row("restart")
+        identity = staff.StaffId("codex:restart")
+        with (mock.patch.object(roster, "roster", return_value=roster.Roster([], [])) as lookup,
+              mock.patch.object(review_hold, "start_kept_delivery") as start,
+              mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()) as queue):
+            result = send.send(local_options(["--to", identity, "--from", "fixture", "--text", "Thread report."]))
+            self.assertEqual(result.outcome, "kept", result.detail)
+            start.assert_called_once_with(identity)
+            self.assertEqual(len(send.read_queue(send.queue_for(identity))), 1)
+            queue.assert_not_called()
+            lookup.return_value = self.recipient_roster([thread], [])
+            _ = send.release_waiting_batches({})
+            queue.assert_called_once()
+            self.assertEqual(send.read_queue(send.queue_for(identity)), [])
 
     def test_kept_message_uses_the_peer_when_its_roster_recovers(self) -> None:
         peer = replace(self.claude_row("recipient", "Recipient"), machine="mac")

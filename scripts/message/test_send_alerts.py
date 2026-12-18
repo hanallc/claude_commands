@@ -1954,7 +1954,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             self.assertEqual(budgets[1][0] - budgets[0][0], 60)
             self.assertEqual(budgets[1][1] - budgets[0][1], 60)
 
-    def test_remote_reports_its_outcome_and_ssh_failure_is_failed(self) -> None:
+    def test_remote_reports_its_outcome_and_keeps_the_message_on_ssh_failure(self) -> None:
         commands: list[list[str]] = []
 
         def remote_run(command: list[str], stdin: str, timeout: float) -> tuple[int | None, str, str]:
@@ -1969,8 +1969,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertIn("--key k", commands[0][-1])
         self.assertIn("--here", commands[0][-1])
         self.assertEqual(send.pending("bogus"), "")
-        with mock.patch.object(send, "run", return_value=(255, "", "ssh: connect to host mac: timed out")):
-            self.assertEqual(self.send("--machine", "mac", "--text", "hi").outcome, "failed")
+        with (mock.patch.object(send, "run", return_value=(255, "", "ssh: connect to host mac: timed out")),
+              mock.patch.object(review_hold, "start_kept_delivery")):
+            self.assertEqual(self.send("--machine", "mac", "--text", "hi").outcome, "kept")
 
     def test_user_without_a_template_is_refused_before_any_delivery_work(self) -> None:
         for need, action in (("note", ["--no-action"]), ("decision", ["--action", "Choose retry"]),
