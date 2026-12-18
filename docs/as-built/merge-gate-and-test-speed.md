@@ -532,7 +532,7 @@ Other platforms retain the single-process runner.
 A SIGKILL of the parent prevents this cleanup.
 The module time limit sends SIGTERM first, so the cleanup runs.
 On success, the gate pushes the merge branch.
-With `--promote`, it also advances `~/.claude` main and the Mac.
+With `--promote`, it also advances main in `~/.claude`.
 On failure, it undoes the merge and prints the failed suites' output.
 
 **Managed test processes.** `scripts/lib/process_supervisor.py` gives each managed test process a guardian. It starts cleanup when the owner's pipe closes, including after SIGKILL.
@@ -655,7 +655,7 @@ The build queue client writes one line when its configured `unreachable_limit_se
 
 ### The gate script
 
-**Invocation.** `gate.py --merge-branch B --unit-branch U --checkpoint C --previous-checkpoint P --unit NAME --phase LABEL [--production <showrunner name>] [--change-review LIST] [--repo/--checkout DIR] [--body TEXT] [--promote] [--promote-only] [--main-repo ~/.claude] [--ssh ssh] [--mac-host mac] [--mac-repo ~/.claude] [--full] [--nightly]`.
+**Invocation.** `gate.py --merge-branch B --unit-branch U --checkpoint C --previous-checkpoint P --unit NAME --phase LABEL [--production <showrunner name>] [--change-review LIST] [--repo/--checkout DIR] [--body TEXT] [--promote] [--promote-only] [--main-repo ~/.claude] [--full] [--nightly]`.
 The six merge flags are required for a checkpoint merge.
 Use `--tests-only` for a merge-line test run and `--affected` for a unit test run.
 Use one `--module <suite>/<module>` for each module with `--tests-only` or `--affected`.
@@ -692,7 +692,7 @@ The guest record omits the vCPU count, so the shared time-limit history skips it
 The controller imports a `gate_run` record for a completed prepared named gate on AWS.
 Named runs create no pass certificate or passed-tree entry.
 The merge checkpoint uses this form to verify a failed module on its base. See [showrunner automation](showrunner-automation.md).
-`--promote-only --merge-branch B` promotes the pushed branch to main and the Mac without merging or testing.
+`--promote-only --merge-branch B` promotes the pushed branch to main without merging or testing.
 `--production` defaults to the calling showrunner's production, read from its update timer.
 The gate refuses a merge when it cannot find a production.
 After the last promotion step, it adds rows only for merges on `origin/main`.
@@ -1279,12 +1279,19 @@ The daily rule removes these jobs from default gates.
 5. Check live stored state with the target code through `check_promotion(repo, target)`.
 6. Record the exact source commit and base for push recovery.
 7. Fast-forward local main and push it.
-8. Fast-forward the Mac through SSH and inspect its printed `ff_rc=` result.
+
+The Dec 11 rule requires merges and promotions to do nothing for the Mac.
+The Mac runs its own `claude-sync` job every 15 minutes to pull main from GitHub.
+The rule permits only three commands to request a pull on the Mac.
+
+- `/tune` outside a merge
+- `zone`
+- `new-account`
 
 `promotion_edit_conflict` refuses only edited paths that the promotion also changes.
 A private index exposes edits hidden by `assume-unchanged` or `skip-worktree`.
 The live index and edits stay unchanged; untracked files do not count.
-Local, Mac, and checkpoint promotion use this function.
+Local and checkpoint promotion use this function.
 
 `check_promotion` exports the target tree with `export_tree`.
 An export failure raises `PromotionExportFailed`. The checkpoint then stops with "check that the tip exists in the source repository, then rerun this checkpoint".
@@ -1292,12 +1299,10 @@ An export failure raises `PromotionExportFailed`. The checkpoint then stops with
 It runs each listed module from that tree as `python3 -m <module> state-check`, within `live_state_check_seconds`.
 A listed module that the tree does not have refuses the promotion, so a rename or deletion cannot stop a check without notice. A tree without `config/gate.conf` or without the `live_state_checks` key has no checks.
 A nonzero exit refuses the promotion before main moves, and names the module and its last error line.
-The checks only read live state. Local and checkpoint promotion run them; the Mac promotion does not.
+Local and checkpoint promotion run these checks. The checks only read live state.
 
 A retry can push its recorded local commit when origin/main remains its ancestor and the source still contains it.
 Tree equality alone does not authorize that push.
-The Mac command has a 25-second limit and must print exactly one successful `ff_rc=0` result.
-A failed Mac advance names the published local commit and leaves retry to main synchronization.
 
 - **Main synchronization.** `scripts/lib/main_sync.py` fetches main and fast-forwards an eligible checkout.
   The `claude-sync` job runs every 15 minutes on both machines.
@@ -1325,7 +1330,7 @@ The modules in `scripts/production/` cover these subjects:
 2. `test_gate_ledger.py`: certified passes.
 3. `test_gate_targeted.py`: affected selection.
 4. `test_gate_suites.py` and its parts check discovery, cloud selection, jobs, resources, reruns and types.
-5. `test_gate_promotion.py`: local and Mac promotion.
+5. `test_gate_promotion.py` checks main publication and retries after a failed push.
 6. `test_gate_holds.py`: holds and interruptions.
  `gate_test_support.py` caches one repository seed per class and fixture folder set, then restores a private copy at its original path for each test. Cases declare the folders needed for their contract. The fixture writes test modules in those folders; it does not replace discovery or copy the checkout's suite names. CLI calls run in-process except where signals, child ownership or the executable entry point are under test. The gate discovers all parts through `test_*.py`; the affected-module graph follows their shared-helper imports.
 
@@ -1575,7 +1580,7 @@ Synchronous CLI and formatter fixtures run their actual code in-process; a gate 
 Concurrent refill tests release on observed lock contention and check committed tickets and disjoint files.
 
 The gate's main promotion takes the [shared main push lock](repair-rounds.md#shared-main-push-lock) after its hold and release waits.
-It releases the lock after the local main push and before the Mac pull.
+The gate releases the lock after the local push to main.
 
 #### Blocking List items
 
@@ -1815,7 +1820,6 @@ The status line reads assignments from staff rows instead of these environment n
 | Memory sampling interval | 0.25 s or more; scheduler loop sleeps 0.05 s |
 | Fixture hang guards | The one 600-second hang guard in `scripts/lib/test_hang_guard.py` (`wait_until`, `communicate_launcher`, script launches, follow tests) |
 | Agents quota-handoff start timeout | 30 s, so socket round trips under load never race the five-second task deadline |
-| Mac fast-forward | ssh, 25 s limit |
 
 Representative gate runs on natedev (32 cores):
 
@@ -1871,8 +1875,6 @@ Example verification runs in `test_verify_untested_examples.py` (clean package) 
 
 - **Shell override defaults.** Launcher and token tests remove test overrides when they check configured defaults.
   Claude launch checks use the current `test_assign_claude*.py` fixtures.
-
-- **Mac ssh status.** The Mac ssh command always exits 0; read `ff_rc=`.
 
 - **Red-suite reruns.** The gate retries eligible failed modules once, alone, as described above. A later full-suite rerun is the showrunner's rule.
 
