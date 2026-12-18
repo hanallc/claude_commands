@@ -225,6 +225,7 @@ class NumberedRecordsTests(unittest.TestCase):
         # The extra branch changes the stamps but points to the same commit.
         _ = self.git(doc.parent, "branch", "review")
         timeouts: list[int] = []
+        limit = conf.read_or_repository("production", missing_keys_from_repository=True).whole("record_store.git_timeout_seconds")
 
         def timeout_log(command: list[str], *, capture_output: bool, text: bool,
                         timeout: int) -> subprocess.CompletedProcess[str]:
@@ -238,9 +239,9 @@ class NumberedRecordsTests(unittest.TestCase):
             sources = record_store.DerivedSources()
             self.assertEqual(tuple(record_store.historical_issue_folders(doc, sources=sources)), (folder,))
             self.assertIn(doc.parent / ".git/refs/heads/review", sources)
-            self.assertEqual(timeouts, [5])
+            self.assertEqual(timeouts, [limit])
         self.assertEqual(output.getvalue(), f"kept history used for {doc}: Cannot read folder history for {doc}: "
-                         + "Command 'git log --all' timed out after 5 seconds\n")
+                         + f"Command 'git log --all' timed out after {limit} seconds\n")
         _ = self.commit_folder(doc, doc.parent / "new")
         with patch.object(subprocess, "run", side_effect=timeout_log), redirect_stderr(StringIO()) as output:
             with self.assertRaises(record_store.GitHistoryUnreadable):
