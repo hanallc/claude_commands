@@ -301,7 +301,7 @@ def _answerable_go_asks(item: str) -> tuple[list_records.Ask, ...]:
         record = list_records.load(keeper, f"L{item}")
     except (OSError, ValueError) as error:
         raise GoListReadFailed(f"Cannot read List record {path}: {error}") from error
-    return tuple(ask for ask in the_list.answerable_asks(record, members) if ask.kind == list_records.AskKind.GO)
+    return the_list.go_requests(record, members)
 
 
 def _resolve_go_ask(values: dict[str, str]) -> tuple[GoAskReference, str]:

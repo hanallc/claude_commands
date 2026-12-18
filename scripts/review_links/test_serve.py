@@ -126,7 +126,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     self.assertEqual(reply.status, 200)
                     payload = cast(dict[str, object], json.loads(reply.body))
                     self.assertEqual({key: value for key, value in payload.items() if key != "alerts"}, {
-                        "available": True, "count": 0, "entries": [],
+                        "available": True, "count": 0, "entries": [], "go_count": 0,
                         "accounts_quota": {"level": "none", "name": ""},
                     })
                     form = urlencode({"quota_account": "codex1", "quota_level": "urgent",

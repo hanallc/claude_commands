@@ -373,7 +373,7 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
         self.assertEqual(markup.pages, ["accounts", "aws", "aws_machines", "builds", "disks", "alerts", "images", "studio",
                                         "review", "placement_disk", "settings"])
         self.assertEqual(markup.sources, [])
-        self.assertEqual(source.count('aria-hidden="true" focusable="false"'), 27)
+        self.assertEqual(source.count('aria-hidden="true" focusable="false"'), 28)
         self.assertEqual(source.count('class="lucide lucide-sparkle"'), 11)
         self.assertEqual(source.count('<span class="new-mark" hidden>'), 10)
         self.assertIn('<span class="new-mark" id="menu-new" hidden>', source)
@@ -393,7 +393,7 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
         self.assertIn(f'data-frame-retry-seconds="{retry}"', source)
         self.assertIn("try { loaded = frame.contentWindow.location.origin === location.origin; } catch (_) {}", source)
         self.assertIn('<a class="rebuild-link" id="rebuild-link" href="?page=rebuilds" data-page="rebuilds"', source)
-        self.assertIn("const pages = [...entries, rebuildLink];", source)
+        self.assertIn("const pages = [...entries.filter(entry => !entry.hasAttribute('data-go-entry')), rebuildLink];", source)
         self.assertIn("if (shown) shown.replaceWith(shown.ownerDocument.importNode(parsed, true));", source)
         self.assertIn("const opened = current === rebuildLink || current.dataset.page === 'for-you' || !document.hasFocus()", source)
         self.assertIn("body: new URLSearchParams({open: opened})", source)
@@ -554,6 +554,42 @@ addEventListener('load', async () => {
                 studio_home: b'<textarea name="words" aria-label="Tell draft"></textarea>',
                 "/console/review.html": review_links,
             }, "/console/?" + query, "firefox"), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for this browser test.")
+    def test_go_entry_shows_the_go_count_and_opens_the_studio_box(self) -> None:
+        # List 678: the menu shows the Go count on every console page. A click opens the Studio at its Go box.
+        studio = console.ConsolePage("studio", "Studio", "clapperboard", "The Studio",
+                                    console.AvailablePage(page_frame.STUDIO_PAGE_PATH))
+        review = console.ConsolePage("review", "Review", "inbox", "Review",
+                                     console.AvailablePage("/console/review.html"))
+        setup = b"""<script>
+const nativeFetch=window.fetch.bind(window);
+window.fetch=(url,options)=>String(url).includes('for-you.json')
+ ? Promise.resolve(Response.json({available:true,count:0,entries:[],go_count:2}))
+ : nativeFetch(url,options);
+</script>"""
+        probe = b"""<script>
+addEventListener('load',async()=>{
+ const failures=[];
+ const check=(ok,label)=>{if(!ok) failures.push(label);};
+ const go=document.querySelector('[data-go-entry]');
+ for(let tries=0;tries<100 && go.hidden;tries++) await new Promise(resolve=>setTimeout(resolve,20));
+ check(!go.hidden && go.querySelector('[data-go-count]').textContent==='2' &&
+       go.getAttribute('aria-label')==='Waiting for your Go: 2','The menu shows the Go count.');
+ go.click();
+ const studio=document.querySelector('[data-console-page="studio"]');
+ const place=new URL(location.href).searchParams;
+ check(studio?.hidden===false && place.get('page')==='studio' &&
+       studio.getAttribute('src')==='/console/studio.html#go-requests','The Go entry opens the Studio at its Go box.');
+ await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+},{once:true});
+</script>"""
+        shell = (console.render((studio, review), console.UnavailablePage())
+                 .replace(b"</head>", setup + b"</head>", 1).replace(b"</body>", probe + b"</body>"))
+        self.assertEqual(window_probe_results({
+            "/console/": shell, page_frame.STUDIO_PAGE_PATH: b'<section id="go-requests">Waiting for your Go</section>',
+            "/console/review.html": b"<title>Review fixture</title>",
+        }, "/console/?page=review", "firefox"), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for this browser test.")
     def test_review_item_number_opens_studio_and_keeps_the_question_open(self) -> None:
