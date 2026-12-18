@@ -3573,6 +3573,7 @@ class SendTests(SendFixture):
         self.assertEqual([item.text for item in self.relayed], ["Wait for me."])
 
     def check_absence_window(self, identity: staff.StaffId) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=15\ndelivery_copy_limit=3")
         retries: dict[staff.StaffId, float] = {}
         start = send.now()
         with (mock.patch.object(send, "now", return_value=start) as clock,
@@ -3594,15 +3595,15 @@ class SendTests(SendFixture):
         self.session("director", "Director")
         member = replace(self.staff_rows["recipient"], kind="worker", parent=staff.ReportsTo(staff.StaffId("director")))
         self.staff_rows["recipient"] = member
-        owner = send.staff_queue_key(member.id)
+        owner = "session:recipient"
         send.enqueue(send.Message(owner, "fixture", "", "Offline report.", None), "busy", send.now(),
                      recipient=send.StableRecipient(owner), kept_after_busy=True)
         with mock.patch.object(roster, "peer_roster", return_value=roster.Roster([], [])):
-            self.check_absence_window(member.id)
+            self.check_absence_window(staff.StaffId(owner))
         forwarded, = self.relayed
         self.assertTrue(forwarded.to.endswith("director.sock"))
         self.assertIn("Offline report.", forwarded.text)
-        self.assertEqual(self.kept_entries(member), [])
+        self.assertEqual(send.read_queue(send.queue_for(owner)), [])
 
     def test_removed_worker_and_unit_send_one_copy_to_the_saved_director(self) -> None:
         self.session("director", "Director")
@@ -3657,6 +3658,7 @@ class SendTests(SendFixture):
         self.assertEqual(self.relayed, [])
 
     def test_permanent_socket_faults_stop_after_three_tries_and_keep_the_body(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
         self.session("origin", "Origin")
         self.session("recipient", "Recipient")
         identity = staff.StaffId("session:recipient")

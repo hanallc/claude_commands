@@ -1759,7 +1759,6 @@ def enqueue(message: Message, reason: str, at: datetime, *,
             kept_after_busy: bool = False,
             attempted: bool = False,
             peer_host: str = "",
-            socket_failure: bool = False,
             ) -> None:
     """Keep an undelivered message under its selected mailbox."""
     if peer_host:
@@ -1870,6 +1869,7 @@ def enqueue(message: Message, reason: str, at: datetime, *,
         if insertion == len(kept) and kept and not kept[-1].raw.endswith(b"\n"):
             insertion -= 1
         kept.insert(insertion, _new_queue_row(entry))
+        socket_failure = bounded_socket_fault(reason)
         if (attempted or socket_failure) and kept_after_busy:
             states = read_key_states(require_readable=True)
             state = states.setdefault(kept_attempt_key(entry), {"last": {}})
@@ -11690,8 +11690,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                      *, attempted: bool = False) -> None:
         kept = result.outcome == "kept" or (result.outcome == "queued" and ordinary_delivery)
         enqueue(replace(queued, to=stable_mailbox_key(mailbox), review_queue_recipient=stable.value), result.detail, started,
-                order=order, membership=membership, mailbox=mailbox, kept_after_busy=kept, attempted=attempted,
-                socket_failure=bounded_socket_fault(result.detail))
+                order=order, membership=membership, mailbox=mailbox, kept_after_busy=kept, attempted=attempted)
         _save_transport_proof(queued.acceptance, "rejected")
         if kept:
             review_hold.request_kept_delivery(kept_identity(mailbox))
@@ -12045,7 +12044,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                     message.acceptance.start()
                     enqueue(replace(message, to=address, review_queue_recipient=stable.value), route.reason, started,
                             recipient=StableRecipient(address), order=order, membership=membership,
-                            kept_after_busy=True, socket_failure=bounded_socket_fault(route.reason))
+                            kept_after_busy=True)
                     _save_transport_proof(message.acceptance, "rejected")
                     review_hold.request_kept_delivery(staff.StaffId(address.removeprefix(STAFF_PREFIX)))
                     return QueuedHandoff("kept", route.reason)
