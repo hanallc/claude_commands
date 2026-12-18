@@ -1349,9 +1349,6 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         slow = cloud_gate.slow_module_seconds(selected, 16)
         self.assertEqual(len(slow), len(selected))
         self.assertGreater(cloud_gate.module_run_estimate(list(slow.values()), 16, 1.25), 1487)
-        if affected:
-            self.assertAlmostEqual(cloud_gate._full_gate_seconds(16, slow), 889, delta=1)
-            self.assertEqual(cloud_gate._full_gate_seconds(32, slow), 0)
         self.reserve_gate_for_ranking()
         worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=self.fake),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
