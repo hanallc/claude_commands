@@ -2,6 +2,8 @@
 
 Editable source lives under `~/worktrees`. Cargo output lives under the configured build root. Fixed-commit tests use numbered copies with their own Cargo output. The same folder lock protects each numbered copy during use and removal.
 
+All cleanup tools keep `roots.archive` and its contents, even when a repository has the same name.
+
 Verify checks Cargo output placement before it runs Cargo metadata or starts a build.
 Verify keeps an existing target under the configured build root, including worktree output links and numbered copy targets.
 For other checkouts, Verify allocates `<build root>/<repo>/.verify/w-<checkout-path hash>` through `build_folders.py`.

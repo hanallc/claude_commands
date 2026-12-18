@@ -303,6 +303,11 @@ class Roots:
         unreadable_copies: Callable[[Path, OSError], None] = report_unreadable_copy_folder,
     ) -> Iterator[os.DirEntry[str]]:
         """The entries of root the sweep judges, without retaining the directory."""
+        build = copy_record.build_root()
+        resolved = Path(root).resolve()
+        archive = build_folders.archive_root()
+        if build_folders.archive_path(resolved, build, archive):
+            return
         if root in self.copies:
             for pair in scratch.legacy_copy_pairs(Path(root), unreadable=unreadable_copies):
                 for entry in listing(str(pair), unreadable=unreadable_copies):
@@ -313,12 +318,12 @@ class Roots:
                         if isinstance(removal, (copy_record.Registered, scratch.StaleRemoval)) or (
                                 isinstance(removal, copy_record.NotRegistered) and not os.path.lexists(entry.path)):
                             continue
-                    if not scratch.protected_build_path(path):
+                    if not scratch.protected_build_path(path, archive):
                         yield entry
             return
-        in_build_root = Path(root).resolve().is_relative_to(copy_record.build_root())
+        in_build_root = resolved.is_relative_to(build)
         for entry in listing(root):
-            if in_build_root and scratch.protected_build_path(Path(entry.path)):
+            if in_build_root and scratch.protected_build_path(Path(entry.path), archive):
                 continue
             if root in self.memory and not judged_memory(entry):
                 continue
@@ -1943,6 +1948,15 @@ def prune_dataclass_code(root: str, now: float, days: int, result: Sweep, *,
     """List expired dataclass code entries."""
     if not dataclass_code_usable(root, os.getuid()):
         return 0
+    archive = build_folders.archive_root()
+    cache = Path(root).resolve()
+    if build_folders.archive_path(cache, archive.parent, archive):
+        return 0
+    # Only a matching component can name the archive under a different build root.
+    if any(part.casefold() == archive.name.casefold() for part in cache.parts):
+        settings = conf.read_or_repository("build_folders", missing_keys_from_repository=True)
+        if build_folders.archive_path(cache, build_folders.build_root(settings=settings).resolve(), archive):
+            return 0
     count = 0
     for tag in listing(root):
         if not tag.is_dir(follow_symlinks=False) or not re.fullmatch(r"cpython-[0-9]+[a-z]*", tag.name):

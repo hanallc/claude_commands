@@ -2752,7 +2752,7 @@ def _numeric_review_reservation(path: Path, number: int,
     if record_store.saved_path_exists(route_path):
         match cast(object, json.loads(route_path.read_text(encoding="utf-8"))):
             case {"keeper": str(keeper)}:
-                routed = list_destination.ListDestination(staff_id(keeper, "List keeper"), number)
+                routed = list_destination.ListDestination(staff_id(keeper, "List producer"), number)
             case _:
                 pass
     verified = unique_destinations(source_destinations)
@@ -3382,7 +3382,7 @@ def _exchange_reservation(path: Path) -> ExchangeDestination | NextNumber:
     keeper, list_prefix, number = location.partition("/L")
     if not separator or mode not in ("new", "linked") or not list_prefix or not re.fullmatch(r"[1-9][0-9]*", number):
         raise ListError(f"{path}: invalid exchange reservation")
-    return ExchangeDestination(list_destination.ListDestination(staff_id(keeper, "List keeper"), int(number)), mode == "new")
+    return ExchangeDestination(list_destination.ListDestination(staff_id(keeper, "List producer"), int(number)), mode == "new")
 
 
 def _save_exchange_reservation(path: Path, destination: list_destination.ListDestination, mode: Literal["new", "linked"]) -> None:
@@ -3526,7 +3526,7 @@ def _read_exchange_allocation(journal: Path) -> ExchangeAllocation | NextNumber:
     if saved is None:
         raise ListError(f"{journal}: invalid exchange allocation")
     digest, keeper, number_text = saved.groups()
-    destination = list_destination.ListDestination(staff_id(keeper, "List keeper"), int(number_text))
+    destination = list_destination.ListDestination(staff_id(keeper, "List producer"), int(number_text))
     return ExchangeAllocation(digest, destination)
 
 
@@ -3974,7 +3974,7 @@ def create_question(record: update_registration.QuestionRecord, members: staff.S
     number = int(record.path.stem[1:])
     destination = list_destination.ListDestination(route.keeper, number)
     if record.path != store.path(record.path.stem):
-        raise ListError("The List keeper changed.")
+        raise ListError("The List producer changed.")
     with lock_exchange_source(exchange.source_key) as source, store.locked():
         if record.path.exists() or isinstance(_exchange_reservation(source.reservation), ExchangeDestination):
             raise ListError("The question already has a List item.")
@@ -7475,7 +7475,7 @@ def change_backfill_item_builders(owners: Iterable[staff.StaffId], keeper: staff
     """Check each route before reserving List numbers."""
     routes = {owner: report_route(owner, members) for owner in owners}
     if any(route.keeper != keeper for route in routes.values()):
-        raise ListError("The List keeper changed during backfill.")
+        raise ListError("The List producer changed during backfill.")
     _require_active_producers((route.producer for route in routes.values()), members)
     return {owner: partial(_prepare_change_backfill_item, owner=owner, route=route) for owner, route in routes.items()}
 
@@ -8287,14 +8287,14 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
             if initial is None:
                 if "initial" in accepted.conflicting_ids:
                     raise ListError("The initial answer conflicts with another saved reply. "
-                                    + "Ask the List keeper to resolve which question the reply answers.")
-                raise ListError("The source has no question to Nate. Ask the List keeper to check the source link.")
+                                    + "Ask the List producer to resolve which question the reply answers.")
+                raise ListError("The source has no question to Nate. Ask the List producer to check the source link.")
             if initial.exchange_id != cached.exchange_id:
                 raise ListError("The source exchange ID differs from the List exchange ID. "
-                                + "Ask the List keeper to check the linked exchange.")
+                                + "Ask the List producer to check the linked exchange.")
             if initial.asker != cached.asker:
                 raise ListError("The source asker differs from the List asker. "
-                                + "Ask the List keeper to verify the asker on both records.")
+                                + "Ask the List producer to verify the asker on both records.")
             withdrawal = update_registration.list_question_withdrawal(record)
             previous = None
             if isinstance(withdrawal, update_registration.ListQuestionWithdrawal) and _withdrawal_predates_reopen(item, withdrawal):
