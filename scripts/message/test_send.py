@@ -3016,6 +3016,39 @@ class SendTests(SendFixture):
         self.assertEqual(result.outcome, "sent", result.detail)
         self.assertEqual([m.to for m in self.relayed], [address])
 
+    def test_send_wakes_the_worker_when_a_reply_timer_disappears(self) -> None:
+        address = self.relay_record(42, "verify")
+        with (mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("survey")),
+              mock.patch.object(review_hold, "start_reply_timer_check", side_effect=send.check_reply_timers) as check,
+              mock.patch.object(review_hold, "start_kept_delivery") as start):
+            self.assertEqual(self.send("--to", address, "--text", "Reply").outcome, "kept")
+            check.assert_not_called()
+            held, = (send.STATE / "unresolved-replies").glob("*.jsonl")
+            self.assertEqual(self.send("--text", "First send").outcome, "sent")
+            start.assert_not_called()
+            timer, = self.root.glob("message-kept-*.timer")
+            timer.unlink()
+            self.assertEqual(self.send("--text", "Second send").outcome, "sent")
+            start.assert_called_once_with(send.RELAY_REPLY_PREFIX + held.stem)
+
+    def test_native_reply_without_a_notice_address_fails_on_lookup_or_transport_failure(self) -> None:
+        thread = self.daemon_row("restart")
+        address = self.relay_record(os.getpid(), "verify")
+        publish_relay_identity(os.getpid(), "verify", send.STATE / "relay_senders", sender_native_id="codex:restart")
+        with (mock.patch.object(send, "sender_stamp", return_value=send.UnavailableSender()),
+              mock.patch.object(roster, "roster", return_value=roster.Roster([], [])) as lookup,
+              mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.QueueTimedOut(0.5)) as queue,
+              mock.patch.object(review_hold, "start_kept_delivery") as start):
+            for body in ("Lookup", "Transport"):
+                result = self.send("--to", address, "--from", "unknown", "--text", body)
+                self.assertEqual(result.outcome, "failed", result.detail)
+                self.assertIn("no address for a delivery notice", result.detail)
+                lookup.return_value = self.recipient_roster([thread], [])
+            queue.assert_called_once()
+            start.assert_not_called()
+        archives = (send.STATE / "undelivered-replies").glob("*.jsonl")
+        self.assertCountEqual([send.read_queue(path)[0]["text"] for path in archives], ["Lookup", "Transport"])
+
     def test_worker_start_ends_an_expired_reply_after_a_lost_timer(self) -> None:
         address = self.relay_record(42, "verify")
         at = send.now()
@@ -3086,6 +3119,8 @@ class SendTests(SendFixture):
             self.assertEqual(send.deliver_kept(staff.StaffId("session:original")), 0)
             self.assertFalse(send.once_accepted(key))
             self.assertNotIn(key, send.read_key_states())
+            notice, = send.read_queue(send.queue_for("session:survey"))
+            self.assertIn("15-minute reply limit", notice["text"])
 
     def test_release_start_recovers_a_reply_after_the_request_write_fails(self) -> None:
         _ = self.enterContext(mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("survey")))

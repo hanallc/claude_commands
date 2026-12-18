@@ -395,6 +395,7 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
         fake_ssh.chmod(0o755)
         _ = self.enterContext(use_local_timer())
         FakeProducerTimers(self.root).install(binaries)
+        _ = self.enterContext(mock.patch.object(review_hold, "start_reply_timer_check"))
         _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
             "HOME": str(self.root), "XDG_STATE_HOME": str(self.root / "state"),
             "PATH": f"{binaries}{os.pathsep}{os.environ.get('PATH', '')}",

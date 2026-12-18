@@ -4499,7 +4499,7 @@ def _keep_relay_reply(message: Message, at: datetime, mailbox: ClaudeMailbox | N
     path = STATE / "unresolved-replies" / f"{uuid.uuid4().hex}.jsonl"
     identity = staff.StaffId(RELAY_REPLY_PREFIX + path.stem)
     try:
-        armed = review_hold.arm_kept_timer(identity, now().timestamp() + 60)
+        armed = review_hold.arm_kept_timer(identity, at.timestamp() + 60)
     except BaseException:
         _write_queue(path, [_new_queue_row(entry)])
         _end_relay_reply(path, entry)
@@ -8314,6 +8314,8 @@ def submit_peer_copy(options: Options) -> Result:
 
 def send(options: Options) -> Result:
     review_hold.prepare_message_keys(STATE)
+    if any((STATE / "unresolved-replies").glob("*.jsonl")):
+        review_hold.start_reply_timer_check()
     if options.peer_receipt:
         return submit_peer_copy(options)
     if options.text_id == AUTO_MODE_TEXT:
@@ -10786,7 +10788,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         assert "kept_id" in entry
         archive = STATE / "undelivered-replies" / (entry["kept_id"] + ".jsonl")
         _write_queue(archive, [_new_queue_row(entry)])
-        _reply_notice(entry, "reached the reply delivery limit")
+        _reply_notice(entry, "reached the reply delivery limit" if copies >= limit else "reached the 15-minute reply limit")
         accepted = True
         event = "parked"
     elif notice and not accepted:
@@ -12042,6 +12044,8 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                         _ = staff.native_id(address.partition(":")[2])
                         unresolved = True
                 if (known or unresolved) and _can_keep_transport(options, message, pause_delivery):
+                    if (no_notice := reply_without_notice()) is not None:
+                        return no_notice
                     message.acceptance.start()
                     enqueue(replace(message, to=address, review_queue_recipient=stable.value), route.reason, started,
                             recipient=StableRecipient(address), order=order, membership=membership,
@@ -12079,6 +12083,8 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                                    delivery_id=options.delivery_id if isinstance(owner, staff.StaffOwner) else "")
             if (isinstance(result, (UncertainRelayDelivery, RelayTransportFailure))
                     and _can_keep_transport(options, message, pause_delivery)):
+                if (no_notice := reply_without_notice()) is not None:
+                    return no_notice
                 address = f"codex:{route.thread_id}"
                 queue_owner = staff_queue_key(owner.staff_id) if isinstance(owner, staff.StaffOwner) else address
                 message.acceptance.start()
@@ -12421,6 +12427,7 @@ def release_kept(identity: staff.StaffId, retries: dict[staff.StaffId, float] | 
         return
     path = review_hold.kept_marker(identity).with_suffix(".retry")
     previous = 0.0
+    expiry = math.inf
     try:
         peer = identity.startswith("peer:")
         parked = peer and any(parked_peer(item) for item in read_queue(queue_path(identity)))
@@ -12434,6 +12441,10 @@ def release_kept(identity: staff.StaffId, retries: dict[staff.StaffId, float] | 
             reply = STATE / "unresolved-replies" / (identity.removeprefix(RELAY_REPLY_PREFIX) + ".jsonl")
             _recover_relay_reply(reply, now(), sessions.read_registry())
             finished = not reply.exists()
+            if not finished:
+                rows = _read_queue_rows(reply)
+                if len(rows) == 1 and isinstance(rows[0], ReadableQueueRow):
+                    expiry = datetime.fromisoformat(rows[0].message["time"]).timestamp() + 15 * 60
         elif parked:
             finished = transfer_parked_peer(identity)
         else:
@@ -12451,7 +12462,7 @@ def release_kept(identity: staff.StaffId, retries: dict[staff.StaffId, float] | 
         print(f"kept release: {identity}: {error}", file=sys.stderr)
     if retries is not None:
         delay = min(previous * 2 if previous else 60.0, 240.0, conf.read("send").number("session_batch_minutes") * 60)
-        retries[identity] = now().timestamp() + delay
+        retries[identity] = min(now().timestamp() + delay, max(at + 1, expiry))
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_atomic(path, f"{retries[identity]} {delay}")
 
@@ -12576,7 +12587,30 @@ def run_release_worker(folder: Path, descriptor: int, owner_unit: str = "") -> i
                 return 0
 
 
+def check_reply_timers() -> None:
+    """Check timers outside the send process. One worker scans all replies."""
+    at = now()
+    for path in (STATE / "unresolved-replies").glob("*.jsonl"):
+        identity = staff.StaffId(RELAY_REPLY_PREFIX + path.stem)
+        try:
+            rows = _read_queue_rows(path)
+            if len(rows) != 1 or not isinstance(rows[0], ReadableQueueRow):
+                continue
+            start = datetime.fromisoformat(rows[0].message["time"])
+            retry = review_hold.kept_marker(identity).with_suffix(".retry")
+            deadline = float(retry.read_text().split()[0]) if retry.exists() else start.timestamp() + 60
+            if at < start + timedelta(minutes=15) and deadline > at.timestamp() and review_hold.kept_timer_active(identity, deadline):
+                continue
+        except (OSError, ValueError, IndexError):
+            pass
+        review_hold.start_kept_delivery(identity)
+        return
+
+
 def release_entry(argv: list[str]) -> int:
+    if argv == ["check-reply-timers"]:
+        check_reply_timers()
+        return 0
     if argv[:1] in (["deliver-kept"], ["release-producer-batch"]):
         folder = review_hold.release_inbox()
         lock = folder / "owner"
