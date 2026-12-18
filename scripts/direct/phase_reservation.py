@@ -107,6 +107,8 @@ HELD_FOR_TICKET = "held_for_ticket"
 WORKTREE = "worktree"
 # Berth keeps an outstanding reservation open even when it has a protected tip.
 CHECKPOINT_RELEASED = frozenset({"released_after_checkpoint"})
+# A normal release records the checkpoint before Berth confirms integration.
+CHECKPOINT_RECORDED = CHECKPOINT_RELEASED | {"outstanding"}
 RELEASED_WITHOUT_CHECKPOINT = "released_without_checkpoint"
 HOLDS_RESERVATION = frozenset({ACTIVE, PENDING})
 # A checkpoint's display form.
@@ -653,7 +655,7 @@ def _read_handoff_phase(directory: Path, home: Path, base_key: str, *, only_phas
         board = _handoff_lifecycle(root, reservation)
         status = _string(board.get("status"))
         tip = _string(board.get("protected_tip"))
-        released = (kind == PENDING and status in CHECKPOINT_RELEASED and bool(tip)
+        released = (kind == PENDING and status in CHECKPOINT_RECORDED and bool(tip)
                     and _is_ancestor(root, commit_id(root, checkpoint), tip))
         if mapped is None and bare == (reservation, run):
             key, mapped = base_key, bare
@@ -1595,14 +1597,12 @@ def _is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
                           capture_output=True, check=False).returncode == 0
 
 
-def _released_at(repo: Path, found: dict[str, object], checkpoint: str, merged: str) -> bool:
-    """Whether a lifecycle from berth's board shows the reservation released at this checkpoint commit, or at a
-    later commit of the unit's branch that the merged commit contains.
-
-    A unit that merges style/main after its checkpoint releases at that later merge, so berth's
-    `protected_tip` is the merge, not the checkpoint (cargo-liner ticket 90)."""
+def _checkpoint_matches(repo: Path, found: dict[str, object], checkpoint: str, merged: str) -> bool:
+    """Berth can protect a later tip when the unit merges style/main after the checkpoint.
+    The merged commit must contain that tip (cargo-liner ticket 90).
+    """
     tip = _string(found.get("protected_tip"))
-    return _string(found.get("status")) in CHECKPOINT_RELEASED and (
+    return _string(found.get("status")) in CHECKPOINT_RECORDED and (
         tip == checkpoint or bool(tip) and _is_ancestor(repo, checkpoint, tip) and _is_ancestor(repo, tip, merged))
 
 
@@ -1615,7 +1615,7 @@ def _released_active_recovery(directory: Path, root: Path, reservation: str) -> 
     tip = _string(found.get("protected_tip"))
     if status == RELEASED_WITHOUT_CHECKPOINT:
         command = _phase_state_command(directory, root, "clear")
-    elif status in CHECKPOINT_RELEASED and tip:
+    elif status in CHECKPOINT_RECORDED and tip:
         command = _phase_state_command(directory, root, "committed", "--commit", tip)
     else:
         return ""
@@ -1698,7 +1698,7 @@ def _active_release_checkpoint(directory: Path, repo: Path, state: dict[str, obj
                 checkpoint = _string(receipt.get("source_checkpoint"))
                 merged = _string(receipt.get("merge_commit"))
                 if (checkpoint in checkpoints and merged and _is_ancestor(repo, checkpoint, merged)
-                        and _released_at(repo, found, checkpoint, merged)):
+                        and _checkpoint_matches(repo, found, checkpoint, merged)):
                     return checkpoint
     except FileNotFoundError:
         pass
@@ -2006,7 +2006,7 @@ def release_held(phase_dir: Path, ticket: str, merged: str) -> str:
     checkpoint = _held_commit(worktree, "checkpoint", commit, reservation)
     merged_commit = _held_commit(worktree, "merged commit", merged, reservation)
     found = _lifecycle(worktree, reservation)
-    if not _released_at(worktree, found, checkpoint, merged_commit):
+    if not _checkpoint_matches(worktree, found, checkpoint, merged_commit):
         if _string(found.get("status")) != ACTIVE:
             raise StateRefused(f"berth shows reservation {reservation} {_string(found.get('status')) or 'unreadable'}, "
                                + f"not active or released at checkpoint {checkpoint[:SHORT_COMMIT]} or at a later commit "
@@ -2018,7 +2018,7 @@ def release_held(phase_dir: Path, ticket: str, merged: str) -> str:
                                + f"{checkpoint[:SHORT_COMMIT]}; reservation {reservation} stays held")
         key = _require_work_name(phase_dir.parent.parent, staff.caller_identity(), phase_dir.name)
         answer = _berth(worktree, "release", reservation, session_key=key)
-        if not _released_at(worktree, _lifecycle(worktree, reservation), checkpoint, merged_commit):
+        if not _checkpoint_matches(worktree, _lifecycle(worktree, reservation), checkpoint, merged_commit):
             raise StateRefused(f"berth did not release reservation {reservation} at checkpoint {checkpoint[:SHORT_COMMIT]}: "
                                + (_string(answer.get("message")) or "no answer") + "; it stays held")
     _ = clear(phase_dir, commit, worktree)
@@ -2105,7 +2105,8 @@ def release_bound_checkpoint(owner: staff.StaffRow, phase: str, checkpoint: str,
         merged_commit = commit_id(root, merged)
         reservation = pending.reservation_id
         found = _lifecycle(root, reservation)
-        if not _released_at(root, found, commit, merged_commit):
+        if (not _checkpoint_matches(root, found, commit, merged_commit)
+                or (original != root and found.get("status") not in CHECKPOINT_RELEASED)):
             if original != root:
                 raise _missing_phase_checkout(directory, original, state, home=root)
             key = phase_session_for_owner(owner, work.run, work.phase, instance=work.instance)
@@ -2116,7 +2117,7 @@ def release_bound_checkpoint(owner: staff.StaffRow, phase: str, checkpoint: str,
             if head != commit and not (_is_ancestor(root, commit, head) and _is_ancestor(root, head, merged_commit)):
                 raise StateRefused(f"{directory}: the bound checkout does not contain the checkpoint in the merged commit")
             answer = _berth(root, "release", reservation, session_key=key)
-            if not _released_at(root, _lifecycle(root, reservation), commit, merged_commit):
+            if not _checkpoint_matches(root, _lifecycle(root, reservation), commit, merged_commit):
                 detail = _string(answer.get("message")) or "no confirmation"
                 raise StateRefused(f"{directory}: Berth did not confirm the release of {reservation}: {detail}")
         if location != directory:
@@ -2567,10 +2568,11 @@ def _record_active_from_changes_locked(session_dir: Path, directory: Path, reque
         print("phase reservation: no open phase in this worktree; nothing to record")
         return 0
     status = lifecycle(root, recorded) if recorded and root is not None else ""
-    if recorded and status in ("outstanding", ""):
+    if recorded and status in (ACTIVE, "outstanding", ""):
         # A board that cannot be read leaves the record to drift, which names the failure.
         print(f"phase reservation: Active, reservation {recorded} is {status or 'unread'} on the board")
-        return 0
+        if status != ACTIVE:
+            return 0
     baseline_file = phase.directory / BASELINE_FILE
     baseline = baseline_file.read_text(encoding="utf-8").strip() if baseline_file.is_file() else ""
     if not baseline and status == ACTIVE:
@@ -3078,7 +3080,7 @@ def release_adhoc_edit(run: Path, root: Path, checkpoint: str) -> str:
                 return ""
             _ = _berth(root, "release", reservation, session_key=key)
             board = _lifecycle(root, reservation)
-        if board.get("status") not in CHECKPOINT_RELEASED or board.get("protected_tip") != checkpoint:
+        if board.get("status") not in CHECKPOINT_RECORDED or board.get("protected_tip") != checkpoint:
             raise StateRefused(f"{path}: Berth did not confirm the release of {reservation} at {checkpoint}")
         write_text_atomic(phase.directory / RELEASED_FILE, checkpoint + "\n")
         _forget_released_work_name(phase.directory)

@@ -3486,13 +3486,13 @@ class HeldForTicketTests(unittest.TestCase):
         self.assertEqual([call[1] for call in self.berth_calls()].count("release"), 1)
 
     def test_a_release_an_earlier_merge_made_is_confirmed_without_another(self) -> None:
-        self.hold()
-        self.board({"r1": {"status": "outstanding", "protected_tip": self.checkpoint}})
-        self.assertEqual(self.release()[0], 2)
-        self.assertEqual(self.state()["kind"], phase_reservation.PENDING)
-        self.board({"r1": {"status": "released_after_checkpoint", "protected_tip": self.checkpoint}})
-        self.assertEqual(self.release()[0], 0)
-        self.assertEqual(self.state(), {})
+        for status in ("outstanding", "released_after_checkpoint"):
+            with self.subTest(status=status):
+                phase_reservation._write_state(phase_reservation.phase_directory(self.session, "34h"), ACTIVE)  # pyright: ignore[reportPrivateUsage]
+                self.hold()
+                self.board({"r1": {"status": status, "protected_tip": self.checkpoint}})
+                self.assertEqual(self.release()[0], 0)
+                self.assertEqual(self.state(), {})
         self.assertEqual({call[1] for call in self.berth_calls()}, {"board"})
 
     def commit_tree(self, message: str, *parents: str) -> str:
