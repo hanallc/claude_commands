@@ -104,8 +104,10 @@ def _document_job_launch(job: astra_work.DocumentJob, folder: Path,
             source = folder / name
             if source.is_file():
                 documents.append(source.read_text(encoding="utf-8"))
-        options = ["--disable", "shell_tool", "--disable", "unified_exec", "-c", "mcp_servers={}"]
-        if job.brief.role != "designer":
+        options = ["-c", "mcp_servers={}"]
+        if job.brief.role == "designer":
+            options.extend(("--disable", "shell_tool", "--disable", "unified_exec"))
+        else:
             from scripts.astra import host_diagnostics
 
             # Every Astra consult reads host processes and locks (List 3004); the server only reads.
@@ -139,7 +141,7 @@ def verify_document_job_policy(job: astra_work.DocumentJob, folder: Path, accoun
             raise ValueError("The native document job has MCP servers enabled.")
         if f"model_reasoning_effort={json.dumps(profile.effort)}" not in arguments:
             raise ValueError("The native client did not select the job's effort.")
-        if not {"shell_tool", "unified_exec"}.issubset(
+        if job.brief.role == "designer" and not {"shell_tool", "unified_exec"}.issubset(
             value for flag, value in zip(arguments, arguments[1:]) if flag == "--disable"
         ):
             raise ValueError("The native document job has shell tools enabled.")
@@ -338,27 +340,20 @@ def _document_transcript(job: astra_work.DocumentJob, client: astra_work.Documen
     home = Path(client.account_home)
     if not home.is_absolute() or home.resolve() != home:
         return None
-    pattern = f"*{client.native_id}.jsonl" if job.profile.family == "codex" else f"{client.native_id}.jsonl"
-    roots = _transcript_roots(job, home)
+    codex = job.profile.family == "codex"
+    root = (home / ("sessions" if codex else "projects")).resolve()
+    pattern = f"*{client.native_id}.jsonl" if codex else f"{client.native_id}.jsonl"
     if client.session_store:
         store = Path(client.session_store)
-        if not any(store.is_relative_to(root) for root in roots) or store.resolve() != store:
+        if not store.is_relative_to(home) and not store.is_relative_to(root):
+            return None
+        if store.resolve() != store:
             return None
         candidates = transcripts.transcript_paths(store, pattern)
     else:
-        candidates = [path for root in roots for path in transcripts.transcript_paths(root, f"**/{pattern}")]
+        candidates = transcripts.transcript_paths(root, f"**/{pattern}" if codex else f"*/{pattern}")
     paths = {path for path in candidates if path.is_file() and path.resolve() == path and path.stat().st_nlink == 1}
     return paths.pop() if len(paths) == 1 else None
-
-
-def _transcript_roots(job: astra_work.DocumentJob, home: Path) -> tuple[Path, ...]:
-    """Return the account home and the real folder of its transcripts.
-
-    An account home can link its transcript folder to a store that other accounts share.
-    A search from the home does not follow that link.
-    """
-    folder = (home / ("sessions" if job.profile.family == "codex" else "projects")).resolve()
-    return (home,) if folder.is_relative_to(home) else (home, folder)
 
 
 def _saved_transcript(folder: Path, job: astra_work.DocumentJob,

@@ -18,7 +18,9 @@ from scripts.direct import assign
 from scripts.herdr import pane_reader, herdr, turn_end, worker_panes
 from scripts.hooks import codex_hooks
 from scripts.lib import models_registry, process_start
+from scripts.lib.agent_program import resolve_program
 from scripts.lib.script_envelope import script_prompt
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import session_records
@@ -462,7 +464,7 @@ class DocumentJobCleanupTests(StaffTestCase):
                 folder = astra_work.job_folder(identity)
                 home = self.root / f"{family}-account"
                 home.mkdir()
-                store = home / "actual-client-store"
+                store = home / ("sessions" if family == "codex" else "projects") / "actual-client-store"
                 source = store / (f"rollout-{native}.jsonl" if family == "codex" else f"{native}.jsonl")
                 label = f"{family}{9 if test_caller else 1}"
                 account = (accounts.NamedAccount(label, home) if family == "claude"
@@ -482,8 +484,9 @@ class DocumentJobCleanupTests(StaffTestCase):
                     if failures.pop("start", False):
                         return herdr.AgentLaunched("", herdr.ClaudeTrustNotWritten("fixture trust write failed"))
                     if kind == "codex":
-                        self.assertIn("shell_tool", options)
-                        self.assertIn("unified_exec", options)
+                        self.assertNotIn("shell_tool", options)
+                        self.assertNotIn("unified_exec", options)
+                        self.assertEqual(options[options.index("--sandbox") + 1], "read-only")
                     agent = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(native), "fixture-start", prepared.env)
                     launched.append(herdr.ForegroundLaunch(agent, 123, str(prepared.directory), options))
                     return herdr.AgentLaunched(pane["pane_id"], herdr.PromptSubmissionNotRequired())
@@ -499,7 +502,7 @@ class DocumentJobCleanupTests(StaffTestCase):
                         _ = plan.write_text("# The fixture edited the plan\n")
 
                 def write_transcript(text: str) -> None:
-                    store.mkdir()
+                    store.mkdir(parents=True)
                     at = datetime.now(timezone.utc).isoformat()
                     if family == "claude":
                         records = [{"type": "user", "message": {"content": text}},
@@ -613,6 +616,22 @@ class DocumentJobCleanupTests(StaffTestCase):
                 self.assertTrue(source.is_file())
                 self.assertEqual((folder / "transcript" / source.name).read_bytes(), source.read_bytes())
 
+    def test_codex_read_only_sandbox_allows_a_shell_read_and_refuses_a_write(self) -> None:
+        try:
+            codex = resolve_program("codex")
+        except FileNotFoundError:
+            self.skipTest("This host has no Codex sandbox.")
+        plan = self.root / "plan.md"
+        _ = plan.write_text("Original plan\n")
+        result = subprocess.run(
+            [codex, "sandbox", "-c", 'sandbox_mode="read-only"', "--", "sh", "-c",
+             "cat plan.md && echo changed > plan.md"],
+            cwd=self.root, env={**os.environ, "CODEX_HOME": str(self.root)}, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS,
+        )
+        self.assertEqual(result.stdout, "Original plan\n", result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(plan.read_text(), "Original plan\n")
+
     def test_assign_dispatches_both_document_roles_from_each_test_parent(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}"
         producer = fixture_member("test_producer", name=f"{prefix}-producer")
@@ -636,6 +655,7 @@ class DocumentJobCleanupTests(StaffTestCase):
         pane: pane_reader.PaneIdentity = {"pane_id": "w1:p1", "workspace_id": "w1", "terminal_id": "fixture-terminal",
                                     "session_id": ""}
         clients: list[herdr.ForegroundLaunch] = []
+        verify_policy = document_job.verify_document_job_policy
 
         def account(settings: models_registry.LaunchSettings) -> member_launch.ConfiguredLaunch:
             return member_launch.ConfiguredLaunch(NumberedAccountLabel(settings.kind, 1),
@@ -655,8 +675,22 @@ class DocumentJobCleanupTests(StaffTestCase):
             agent = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(native), "fixture-start", prepared.env)
             clients.append(herdr.ForegroundLaunch(agent, 123, str(prepared.directory), options))
             if family == "codex":
-                self.assertIn("shell_tool", options)
-                self.assertIn("unified_exec", options)
+                unsafe = options.copy()
+                if current.brief.role == "designer":
+                    self.assertIn("shell_tool", options)
+                    self.assertIn("unified_exec", options)
+                    index = unsafe.index("shell_tool")
+                    del unsafe[index - 1:index + 1]
+                    refusal = "The native document job has shell tools enabled."
+                else:
+                    self.assertNotIn("shell_tool", options)
+                    self.assertNotIn("unified_exec", options)
+                    sandbox = options.index("--sandbox") + 1
+                    self.assertEqual(options[sandbox], "read-only")
+                    unsafe[sandbox] = "workspace-write"
+                    refusal = "required --sandbox"
+                with self.assertRaisesRegex(ValueError, refusal):
+                    verify_policy(current, folder, prepared.env["CODEX_HOME"], prepared.env, unsafe)
                 context = (folder / "context.md").read_text()
                 self.assertIn(large_brief, context)
                 self.assertIn(large_document, context)
@@ -690,7 +724,7 @@ class DocumentJobCleanupTests(StaffTestCase):
             else:
                 self.assertIn(str(full_brief), text)
             home = self.root / f"{job.profile.family}-account"
-            store = home / job.id
+            store = home / ("sessions" if job.profile.family == "codex" else "projects") / job.id
             store.mkdir(parents=True)
             name = f"rollout-{target}.jsonl" if job.profile.family == "codex" else f"{target}.jsonl"
             reply = f"The fixture completed.\nDONE {job.id}"
@@ -725,7 +759,7 @@ class DocumentJobCleanupTests(StaffTestCase):
               patch.object(member_launch, "document_job_account", side_effect=account),
               patch.object(accounts, "configured_launch_account", side_effect=selected_account),
               patch.object(codex_hooks, "document_job_hooks", side_effect=job_hooks),
-              patch.object(document_job, "verify_document_job_policy", wraps=document_job.verify_document_job_policy) as policy,
+              patch.object(document_job, "verify_document_job_policy", wraps=verify_policy) as policy,
               patch.object(herdr, "prepare_agent_environment", side_effect=prepare),
               patch.object(herdr, "shared_session", return_value="fixture-herdr"),
               patch.object(pane_reader, "herdr_binary", return_value="fixture-herdr"),
@@ -908,34 +942,48 @@ class DocumentJobCleanupTests(StaffTestCase):
 
     def test_brief_proves_through_a_linked_transcript_folder(self) -> None:
         parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
-        brief = astra_work.DocumentBrief(parent.id, "linked-store", "reviewer", "",
-                                        str(self.root), "Read the plan.", (), ())
-        folder = astra_work.job_folder(astra_work.document_job_id(brief.caller, brief.request_id))
-        profile = astra_work.JobProfile("codex", "fixture", "high", "", "codex2")
-        job = astra_work.reserve_document_job(folder, brief, profile)
-        native = fixture_runtime_id(job.name)
-        shared = self.root / "shared-sessions"
-        source = shared / "2026" / "12" / "17" / f"rollout-2026-12-17T09-15-16-{native}.jsonl"
-        home = self.root / "codex2"
-        home.mkdir()
-        (home / "sessions").symlink_to(shared, target_is_directory=True)
-        reply = f"The fixture reviewed the plan.\nDONE {job.id}"
-        _ = (folder / "brief.md").write_text(brief.prompt)
-        _ = CollectorFixture().write_codex_session(source, native)
-        records = source.read_text().splitlines()
-        for event in ({"type": "task_started"}, {"type": "user_message", "message": brief.prompt},
-                      {"type": "agent_message", "message": reply}, {"type": "task_complete"}):
-            records.append(json.dumps({"type": "event_msg", "payload": event}))
-        _ = source.write_text("\n".join(records) + "\n")
-        submitting = astra_work.JobBriefSubmitting(remote.local_machine(), "2026-12-17T14:15:13+00:00", "fixture-herdr",
-                                                   str(home), native, "w1:p1", "fixture-terminal", "", 123)
-        astra_work.write_document_job(folder, replace(job, launch=submitting))
+        stores: tuple[tuple[staff.NativeFamily, str], ...] = (("codex", "sessions"), ("claude", "projects"))
+        for family, folder_name in stores:
+            with self.subTest(family=family):
+                brief = astra_work.DocumentBrief(parent.id, f"linked-{family}", "reviewer", "",
+                                                str(self.root), "Read the plan.", (), ())
+                folder = astra_work.job_folder(astra_work.document_job_id(brief.caller, brief.request_id))
+                profile = astra_work.JobProfile(family, "fixture", "high", "", f"{family}2")
+                job = astra_work.reserve_document_job(folder, brief, profile)
+                native = fixture_runtime_id(job.name)
+                shared = self.root / f"shared-{folder_name}"
+                home = self.root / f"{family}2"
+                home.mkdir()
+                (home / folder_name).symlink_to(shared, target_is_directory=True)
+                reply = f"The fixture reviewed the plan.\nDONE {job.id}"
+                _ = (folder / "brief.md").write_text(brief.prompt)
+                if family == "codex":
+                    source = shared / "2026" / "12" / "17" / f"rollout-2026-12-17T09-15-16-{native}.jsonl"
+                    _ = CollectorFixture().write_codex_session(source, native)
+                    records = source.read_text().splitlines()
+                    for event in ({"type": "task_started"}, {"type": "user_message", "message": brief.prompt},
+                                  {"type": "agent_message", "message": reply}, {"type": "task_complete"}):
+                        records.append(json.dumps({"type": "event_msg", "payload": event}))
+                else:
+                    source = shared / "-fixture-checkout" / f"{native}.jsonl"
+                    source.parent.mkdir(parents=True)
+                    archive = source.parent / "archive"
+                    archive.mkdir()
+                    _ = (archive / source.name).write_text("{}\n")
+                    records = [json.dumps({"type": "user", "sessionId": native,
+                                           "message": {"role": "user", "content": brief.prompt}}),
+                               json.dumps({"type": "assistant", "sessionId": native,
+                                           "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]}})]
+                _ = source.write_text("\n".join(records) + "\n")
+                submitting = astra_work.JobBriefSubmitting(remote.local_machine(), "2026-12-17T14:15:13+00:00", "fixture-herdr",
+                                                           str(home), native, "w1:p1", "fixture-terminal", "", 123)
+                astra_work.write_document_job(folder, replace(job, launch=submitting))
 
-        proved = document_job.document_job_at_stop(folder)
+                proved = document_job.document_job_at_stop(folder)
 
-        assert isinstance(proved.launch, astra_work.JobLaunchProved)
-        self.assertEqual(proved.launch.session_store, str(source.parent))
-        self.assertEqual(document_job.document_job_reply(folder, proved, native, str(source)), reply)
+                assert isinstance(proved.launch, astra_work.JobLaunchProved)
+                self.assertEqual(proved.launch.session_store, str(source.parent))
+                self.assertEqual(document_job.document_job_reply(folder, proved, native, str(source)), reply)
 
     def test_completed_job_with_no_log_or_a_missing_turn_records_unmeasured_usage(self) -> None:
         parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
@@ -959,7 +1007,7 @@ class DocumentJobCleanupTests(StaffTestCase):
                 reply = f"DONE {job.id}"
                 if partial_log:
                     _ = (folder / "brief.md").write_text(brief.prompt)
-                    source = home / f"rollout-{native}.jsonl"
+                    source = home / "sessions" / f"rollout-{native}.jsonl"
                     _ = CollectorFixture().write_codex_session(source, native)
                     records = source.read_text().splitlines()
                     records.insert(1, json.dumps({"type": "event_msg", "payload": {"type": "task_started"}}))
