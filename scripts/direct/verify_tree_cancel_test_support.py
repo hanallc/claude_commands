@@ -253,17 +253,14 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 from scripts.agents import detached_runs
+from scripts.message import send
 
 if sys.argv[1] == "launch-command":
     with Path(sys.argv[2]).with_suffix(".log").open("ab", buffering=0) as log:
         os.dup2(log.fileno(), 1)
         os.dup2(log.fileno(), 2)
 
-def deliver_result(path: Path) -> int:
-    return detached_runs.main(["deliver", str(path)])
-
-with (patch.object(detached_runs, "deliver", return_value="private fixture"),
-      patch.object(detached_runs, "deliver_in_fresh_process", side_effect=deliver_result),
+with (patch.object(send, "send", return_value=send.Result("queued", "private fixture")),
       patch.object(detached_runs.staff, "local_snapshot", return_value=detached_runs.staff.StaffSnapshot(()))):
     raise SystemExit(detached_runs.main(sys.argv[1:]))
 """

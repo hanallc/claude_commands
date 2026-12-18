@@ -10599,7 +10599,10 @@ class PaneWorkerMoveTests(unittest.TestCase):
         self.configuration.copy_to(config)
         system_root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="move-", dir="/tmp")))
         _ = write_pane_move_staff_settings(config, system_root=system_root)
-        _ = (config / "detached_runs.conf").write_text("# whole: 1..\nprocess_check_seconds=5\n", encoding="utf-8")
+        _ = (config / "detached_runs.conf").write_text(
+            "# whole: 1..\nprocess_check_seconds=5\n"
+            + "# whole: 1..\nresult_line_chars=300\n"
+            + "# whole: 1..\nresult_text_chars=2000\n", encoding="utf-8")
         _ = (config / "postmaster.conf").write_text(
             "# range: 0..\nwait_seconds=3\n"
             + "# range: 0..\nclaim_grace_seconds=15\n"
@@ -11062,8 +11065,8 @@ class PaneWorkerMoveTests(unittest.TestCase):
         from scripts.agents import detached_runs
         from scripts.direct import progress_history
         from scripts.lib.test_models_registry import write_registry
-        from scripts.message import send, send_budget
         from scripts.production import worker
+        from scripts.message import send
 
         cases: tuple[tuple[str, Literal["claude", "codex"]], ...] = (
             ("live-claude", "claude"), ("live-codex", "codex"), ("parked", "claude"),
@@ -11139,11 +11142,11 @@ class PaneWorkerMoveTests(unittest.TestCase):
                 record.update(session_dir=str(self.run_dir), label="fixture gate", done_message_file="")
                 atomic_file.write_text_atomic(Path(record["log"]), "The detached check passed.\n")
 
-                def deliver(member: staff.StaffRow, membership: staff.StaffSnapshot, text: str,
-                            **options: object) -> send.Result:
-                    del options
-                    self.assertEqual(member.id, row.id)
-                    self.assertEqual(membership.by_id(row.id), member)
+                def deliver(options: send.Options) -> send.Result:
+                    self.assertEqual(options.to, row.id)
+                    member = staff.by_id(row.id)
+                    assert member is not None
+                    text = send.body_text(options)
                     pane = next(pane for pane, process in self.world.foreground.items()
                                 if self.world.processes[process[0]].current_identity == member.current_session)
                     self.assertEqual(self.process_home(self.world.foreground[pane][0],
@@ -11152,16 +11155,11 @@ class PaneWorkerMoveTests(unittest.TestCase):
                     self.world.prompt(pane, text, target=str(member.current_session))
                     return send.Result("sent", "moved worker received the result")
 
-                record.update(status="finished", exit_code=0)
                 atomic_file.write_text_atomic(run_record, json.dumps(record))
-                with (patch.object(send, "deliver_worker_text", side_effect=deliver) as delivery,
-                      patch.object(send_budget, "seconds", return_value=1),
-                      patch.object(detached_runs, "result_text", return_value="The detached check passed.")):
-                    result = detached_runs.CompletedCommand(0)
-                    self.assertEqual(detached_runs.deliver(record, result), "sent: moved worker received the result")
-                    self.assertEqual(detached_runs.deliver(record, result), f"already delivered: {row.name}")
-                saved_result = cast(detached_runs.RunRecord, json.loads(run_record.read_text()))
-                self.assertEqual(saved_result.get("delivery"), "sent: moved worker received the result")
+                atomic_file.write_text_atomic(run_record.with_suffix(".exit"), "0\n")
+                with (patch.object(send, "delivery_timeout", return_value=1.0),
+                      patch.object(send, "send", side_effect=deliver) as delivery):
+                    self.assertEqual(detached_runs.main(["finish", str(run_record)]), 0)
                 delivery.assert_called_once()
                 result_prompt = next(command[-1] for command in reversed(self.world.commands)
                                      if command[:2] == ("agent", "prompt"))
