@@ -593,6 +593,7 @@ class KeyState(CodexBatchReceiptTarget):
     once_delivery_interrupted: NotRequired[bool]
     director_retry: NotRequired[DirectorRetry]
     delivery_copies: NotRequired[dict[str, int]]
+    producer_receipts: NotRequired[list[RelayTranscriptReceipt]]
     last_staff_check: NotRequired[float]
     absence_evidence: NotRequired[str]
     absence_start: NotRequired[float]
@@ -8187,10 +8188,12 @@ def once_relay_status(key: str, *, producer: bool = False, require_readable: boo
             receipt = claim.get("transcript_receipt")
             if receipt and (_owner_released(claim) or producer and _owns_attempt(claim)
                             or key.startswith(DIRECTOR_FALLBACK_PREFIX)):
-                received = relay_transcript_received(receipt)
-                if received:
+                results = [relay_transcript_received(receipt)]
+                if not results[0] and "producer_receipts" in snapshot:
+                    results.extend(relay_transcript_received(old) for old in snapshot["producer_receipts"])
+                if True in results:
                     scanned[address] = (attempt, True)
-                elif producer and received is False and "body_sha256" not in receipt:
+                elif producer and None not in results and "body_sha256" not in receipt:
                     retry_misses[address] = attempt
     elif not director[2].get("director_relay_expired"):
         session, _, director_state = director
@@ -8386,11 +8389,12 @@ def check_once_relay_status(key: str, scanned: dict[str, tuple[PendingDelivery, 
             return RepeatPending(POSTMASTER_UNCONFIRMED)
         pending = pending_deliveries(state)
         if director is None and retry_misses and retry_misses == pending:
-            counts = state.setdefault("delivery_copies", {})
-            copies = counts.get(key, 1)
+            copies = len(state.get("producer_receipts", [])) + len(retry_misses)
             if copies < delivery_copy_limit() and not (state.get("once_accepted") or state.get("once_confirmed")):
-                counts[key] = copies + 1
                 for address, attempt in retry_misses.items():
+                    claim = attempt["postmaster"]
+                    assert claim["stage"] == "relay-unconfirmed"
+                    state.setdefault("producer_receipts", []).append(claim["transcript_receipt"])
                     release_postmaster_claim(state, address, attempt)
                 _ = state.pop("batch_submission", None)
                 return ClaimGranted()
