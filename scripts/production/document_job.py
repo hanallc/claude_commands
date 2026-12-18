@@ -865,13 +865,8 @@ def retry_document_jobs() -> None:
     """Recover pending jobs from the launcher's records."""
     root = astra_work.document_jobs_root()
     pending_jobs = list((root / "pending").iterdir()) if (root / "pending").is_dir() else []
-    if not pending_jobs:
-        return
-    try:
-        record = staff.snapshot()
-    except (OSError, ValueError, staff.StaffRefused) as error:
-        print(f"document jobs: {error}", file=sys.stderr)
-        return
+    # One staff read serves every job; a run with only stale pointers needs none.
+    record: staff.StaffSnapshot | None = None
     for pending in pending_jobs:
         try:
             folder = Path(pending.read_text(encoding="utf-8").strip())
@@ -890,6 +885,8 @@ def retry_document_jobs() -> None:
                 if job.id != pending.name or isinstance(job.launch, astra_work.JobLaunchNotStarted):
                     pending.unlink(missing_ok=True)
                     continue
+            if record is None:
+                record = staff.snapshot()
             caller = record.by_id(staff.StaffId(job.brief.caller))
             if caller is None and record.completeness == staff.StaffCompleteness.COMPLETE:
                 _ = recover_document_job(folder, missing_caller=record)
