@@ -2479,9 +2479,6 @@ def _worktree_work_name(phase: OpenPhase) -> str:
 
     if phase_worktree_override(phase.directory) is None:
         return ""
-    held = {entry.reservation_id for entry in _worktree_reservations(phase.worktree.root)}
-    if len(held) != 1:
-        return ""
     result = _git_common_directory(phase.worktree.root)
     if result.returncode != 0:
         return ""
@@ -2492,11 +2489,18 @@ def _worktree_work_name(phase: OpenPhase) -> str:
         return ""
     siblings = {work_name.read_work_name(each) for each in phase.directory.parent.iterdir()
                 if each.is_dir() and each != phase.directory}
-    keys = [key for key in identities if key not in siblings
-            and (mapped := _mapped_reservation(identities, key)) is not None and mapped[0] in held]
-    # A work name with a start time comes first; a bare session key names no work.
-    named = ([key for key in keys if work_name.has_start_time(key)]
-             or [key for key in keys if work_name.legacy_session_id(key) != key])
+    # A bare session key names no work. The board is read last: only a mapped work name needs it.
+    mapped = {key: reservation[0] for key in identities
+              if key not in siblings and work_name.legacy_session_id(key) != key
+              and (reservation := _mapped_reservation(identities, key)) is not None}
+    if not mapped:
+        return ""
+    held = {entry.reservation_id for entry in _worktree_reservations(phase.worktree.root)}
+    if len(held) != 1:
+        return ""
+    keys = [key for key, reservation in mapped.items() if reservation in held]
+    # A work name with a start time comes first.
+    named = [key for key in keys if work_name.has_start_time(key)] or keys
     return named[0] if len(named) == 1 else ""
 
 
@@ -2533,7 +2537,9 @@ def _record_active_from_changes_locked(session_dir: Path, directory: Path, reque
     if root is None or not baseline:
         raise SystemExit("phase reservation: no repository or no phase baseline to compare against")
     # Paths a sibling phase owns, or no phase owns, are that phase's or the director's to answer.
-    attribution = attribute(phases, changed_since_baseline(root, baseline, target=_worktree_target(root)), root)
+    # Only a phase that moved into its own worktree can carry a baseline from another checkout.
+    target = _worktree_target(root) if phase_worktree_override(phase.directory) is not None else ""
+    attribution = attribute(phases, changed_since_baseline(root, baseline, target=target), root)
     if isinstance(attribution, NoOpenPhaseHere):
         print("phase reservation: no open phase in this worktree; nothing to record")
         return 0
