@@ -1232,8 +1232,9 @@ def _claim_submission_delivery(address: review_submissions.SubmissionAddress, st
                 assignment_line = f"\n{name} is the assignee."
             elif (recipient := staff.by_id(saved.owner)) is not None and base_kind(recipient.kind) == "producer":
                 assignment_line = "\nYou assign it."
+            # The evidence stays last: the List report delivery rewrites it in place.
             title_line = _summary_title_line(saved)
-            message = (f'New {label} {saved.id}{source}.{assignment_line}\n\n{words or saved.words}{evidence}{title_line}\n\n'
+            message = (f'New {label} {saved.id}{source}.{assignment_line}\n\n{words or saved.words}{title_line}{evidence}\n\n'
                        + change_page.reply_command(saved.key))
             record: change_page.StoredReviewMessage = {
                 'source': str(path), 'row': row, 'saved': True, 'owner': saved.owner,
