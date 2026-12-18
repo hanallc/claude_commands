@@ -87,7 +87,7 @@ class LocalKeyNoticeTests(unittest.TestCase):
             with patch("subprocess.run", return_value=reply) as send:
                 notices.deliver(self.root, "fixture")
             send.assert_called_once()
-            self.assertIn("--review-delivery", send.call_args.args[0])
+            self.assertIn("--review-delivery", cast(list[str], send.call_args.args[0]))
             self.assertEqual(notices.read_history(self.ledger)["fixture"]["firstKey"], expected)
         with patch("subprocess.run") as send:
             notices.deliver(self.root, "fixture")

@@ -2152,7 +2152,7 @@ class SendTests(SendFixture):
                         with self.assertRaises(KeyboardInterrupt):
                             _ = send.send(options)
                         retry = options._replace(selection=send.RosterLookup("session:recipient"))
-                        with (mock.patch.object(send, "OWN_PROCESS_START", {}),
+                        with (mock.patch.object(send, "OWN_PROCESS_START", dict[int, process_start.Started]()),
                               mock.patch.object(process_start, "process_start", return_value=process_start.Started("replacement-owner"))):
                             outcomes.append(send.send(retry).outcome)
                     else:
@@ -2205,12 +2205,12 @@ class SendTests(SendFixture):
                 self.postmaster_heartbeat(clock)
                 texts: list[str] = []
                 self.postmaster_mod(clock, texts)
-                with (mock.patch.object(send, "OWN_PROCESS_START", {}),
+                with (mock.patch.object(send, "OWN_PROCESS_START", dict[int, process_start.Started]()),
                       mock.patch.object(process_start, "process_start", return_value=process_start.Started("original-owner"))):
                     reservation = send.reserve_postmaster_claim(identity, send.now(), options.timeout, postmaster.new_entry_id())
                     self.assertIsInstance(reservation, send.ClaimGranted)
                 observed = process_start.Started("replacement-owner" if owner_ended else "original-owner")
-                with (mock.patch.object(send, "OWN_PROCESS_START", {}),
+                with (mock.patch.object(send, "OWN_PROCESS_START", dict[int, process_start.Started]()),
                       mock.patch.object(process_start, "process_start", return_value=observed)):
                     result = send.send(options)
                 self.assertEqual(result.outcome, "sent" if owner_ended else "pending")
@@ -2336,7 +2336,7 @@ class SendTests(SendFixture):
                     self.assertEqual(len(list((self.root / "postmaster/outbox").glob("*.json"))), 1)
                     for folder in ("outbox", "claimed", "results"):
                         shutil.rmtree(self.root / "postmaster" / folder, ignore_errors=True)
-                    with (mock.patch.object(send, "OWN_PROCESS_START", {}),
+                    with (mock.patch.object(send, "OWN_PROCESS_START", dict[int, process_start.Started]()),
                           mock.patch.object(process_start, "process_start", return_value=process_start.Started("replacement-owner")),
                           redirect_stdout(io.StringIO()) as output):
                         self.assertEqual(send.main(options), 0)

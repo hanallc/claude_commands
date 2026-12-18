@@ -31,7 +31,7 @@ class SendTests(SendFixture):
         key = "claim-owner"
         message = send.Message("session:one", "Sender", "", "Notice", key)
         recipient = send.StableRecipient(message.to)
-        with (mock.patch.object(send, "OWN_PROCESS_START", {}),
+        with (mock.patch.object(send, "OWN_PROCESS_START", dict[int, process_start.Started]()),
               mock.patch.object(process_start, "process_start", wraps=process_start.process_start) as read):
             self.assertIsInstance(send.claim(message, recipient, None, at, delivery_limit=30), send.ClaimGranted)
             send.accept_sent(key, recipient.value, at)
