@@ -670,7 +670,7 @@ def send_session(to: str, text: str, key: str, *, once_per_key: bool = False) ->
         return False
     outcome = send_result.send_outcome(result.returncode, result.stdout)
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
-        if outcome.header.outcome in ("sent", "queued", "kept"):
+        if outcome.header.copy_waits or outcome.header.outcome in ("sent", "queued", "kept"):
             return True
         if outcome.header.outcome == "skipped":
             if not once_per_key:

@@ -1419,6 +1419,14 @@ class ConversationPauseTests(ConversationPauseFixture):
         self.assertNotIn(["unpause", "unit-abc"], self.calls(self.notifier_log))
         self.assertTrue((instance / "state").read_text().startswith("ENABLED=0\n"))
 
+    def test_waiting_question_needs_no_retry(self) -> None:
+        _ = self.create_instance("conversation-pause", run="tick")
+        _ = self.write_record({"kind": "question_pending", "due_at": 100}, instances=("unit-abc",))
+        result = self.run_cli("tick", now=170, extra_env={"SEND_RESULT": "PENDING"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.record()["phase"], asked_not_read(170))
+        self.assertEqual(len(self.calls(self.send_log)), 1)
+
     def test_delivered_question_records_delivery_time(self) -> None:
         _ = self.create_instance("conversation-pause", run="tick")
         _ = self.write_record({"kind": "question_pending", "due_at": 100}, instances=("unit-abc",))

@@ -1365,7 +1365,7 @@ class SendTests(SendFixture):
         self.assertEqual(len(requests), 1)
         self.assertEqual(prompts, [text])
 
-    def test_urgent_producer_retry_preserves_the_waiting_copy(self) -> None:
+    def test_urgent_producer_send_replaces_only_the_matching_key(self) -> None:
         first = self.producer_batch()
         for reserved in (False, True):
             with self.subTest(reserved=reserved):
@@ -1382,15 +1382,14 @@ class SendTests(SendFixture):
                                   when="before", matches=lambda options: isinstance(options, send.Options)
                                   and options.review_delivery)
                 with mock.patch.object(send, "now", return_value=due):
-                    self.assertEqual(self.send_producer("New build status.", "--urgent", *key).outcome, "pending")
-                    self.assertEqual(self.send_producer("Repeat build status.", *key).outcome, "pending")
+                    self.assertEqual(self.send_producer("New build status.", "--urgent", *key).outcome, "sent")
+                    self.assertEqual(self.send_producer("Repeat build status.", *key).outcome, "skipped")
                 self.release_producer_batch(due + timedelta(seconds=60))
                 delivered, = self.relayed
                 batch = self.batch_text(delivered)
-                self.assertEqual(batch.count("Old build status."), 1)
+                self.assertEqual(batch.count("New build status."), 1)
                 self.assertEqual(batch.count("Independent report."), 1)
-                self.assertNotIn("New build status.", batch)
-                self.assertNotIn("Repeat build status.", batch)
+                self.assertNotIn("Old build status.", batch)
 
     def test_urgent_postmaster_delivery_prefixes_an_explicit_summary(self) -> None:
         clock = self.postmaster_clock()

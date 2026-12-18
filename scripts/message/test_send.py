@@ -4530,7 +4530,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         options = send.parse(push_texts.user_send_argv(rendered, key="ups-shutdown")[2:])
         self.assertEqual((options.key, options.need), ("ups-shutdown", "blocked"))
 
-    def test_first_keyed_shutdown_result_survives_restart_retire(
+    def test_keyed_shutdown_result_survives_restart_retire_and_replaces_older_result(
         self,
     ) -> None:
         address = "session:id-1"
@@ -4554,7 +4554,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
                 arguments[4:4] = ["--key", key]
             self.assertEqual(
                 send.send(local_options(arguments)).outcome,
-                "pending" if text == "latest stop result" else "queued",
+                "queued",
             )
 
         self.assertEqual(
@@ -4574,9 +4574,9 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
 
         self.session("id-1", "returned")
         pending = send.pending("returned")
-        self.assertIn("first stop result", pending)
+        self.assertNotIn("first stop result", pending)
         self.assertNotIn("old unkeyed stop result", pending)
-        self.assertNotIn("latest stop result", pending)
+        self.assertIn("latest stop result", pending)
 
     def test_unique_claude_roster_name_delivers_to_its_session_address(self) -> None:
         recipient = self.claude_row("id-1", "recipient")

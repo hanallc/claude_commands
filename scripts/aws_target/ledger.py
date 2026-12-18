@@ -2585,7 +2585,7 @@ def send_settled_changes(settings: SpendingSettings, changes: Sequence[_UnsentSe
     """Send one keyed notice for the current changes. A switched-off alert counts as sent."""
     # A gate process imports the alert code only when it sends a notice.
     from scripts.alerts import switch
-    from scripts.message import session_send
+    from scripts.message import send_result, session_send
     from scripts.production import duty_alert
 
     if not switch.allowed(SETTLED_CHANGE_ALERT):
@@ -2605,7 +2605,8 @@ def send_settled_changes(settings: SpendingSettings, changes: Sequence[_UnsentSe
         return False
     except (OSError, subprocess.SubprocessError):
         return False
-    return result.returncode == 0 and result.stdout.startswith(('SENT:', 'SKIPPED:'))
+    return (result.returncode == 0 and result.stdout.startswith(('SENT:', 'SKIPPED:'))
+            or send_result.waiting_copy_result(result.returncode, result.stdout))
 
 
 def send_read_limit_notice(settings: SpendingSettings, now: int, reads: int,
@@ -2639,7 +2640,7 @@ _COST_READ_FAILURE_TEXT = ('Two consecutive AWS cost reads failed. Switch AWS of
 
 def send_read_failure_notice(settings_path: Path, failed_at: int) -> str:
     """Return the recipient only when the urgent sender exits successfully."""
-    from scripts.message import session_send
+    from scripts.message import send_result, session_send
     from scripts.production import duty_alert
 
     try:
@@ -2652,7 +2653,8 @@ def send_read_failure_notice(settings_path: Path, failed_at: int) -> str:
                                 timeout=settings.whole('notification_timeout_s'), check=False)
     except (conf.Unusable, OSError, subprocess.SubprocessError):
         return ''
-    return recipient.address if result.returncode == 0 else ''
+    accepted = result.returncode == 0 or send_result.waiting_copy_result(result.returncode, result.stdout)
+    return recipient.address if accepted else ''
 
 
 def _record_cost_read_alert(notice: ChargeReadNotice) -> None:

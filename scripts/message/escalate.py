@@ -38,7 +38,7 @@ from scripts.alerts import switch
 from scripts.lib.process_failure import failure_detail
 from scripts.production.showrunners import load_settings
 from scripts.production import duty_alert, staff
-from scripts.message import send_budget, session_send
+from scripts.message import send_result, send_budget, session_send
 from scripts.notify import push_texts
 from scripts.notify import push_reference
 from scripts.whoami.agent_accounts import (KnownCodexAccount, UnknownCodexAccount, StoredCodexAccount,
@@ -548,7 +548,7 @@ def forward_review_hold(held: HeldMessage, reason: str, entry_key: str) -> list[
                                    "--text", f"Your relayed push {held.summary!r} was not sent. {reason} Revise and resend it.", send_script=SEND,
                                    urgent=False),
                                   capture_output=True, text=True, check=False, timeout=send_budget.seconds())
-            if done.returncode not in (0, 1):
+            if done.returncode not in (0, 1) and not send_result.waiting_copy_result(done.returncode, done.stdout):
                 errors.append(f"{relay['recipient']}: {failure_detail(done)}")
         except (OSError, subprocess.TimeoutExpired) as error:
             errors.append(f"{relay['recipient']}: {error}")

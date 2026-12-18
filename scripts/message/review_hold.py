@@ -610,8 +610,11 @@ class RecipientBatchState:
         return (*self.committed, *self.messages)
 
 
+@dataclass(frozen=True)
 class AlreadyKeptForReview:
     """A saved message already owns this key."""
+
+    same_text: bool
 
 
 class DirectorTimerUnavailable(RuntimeError):
@@ -2006,12 +2009,12 @@ def stop_producer_timer(unit: str) -> None:
     _ = _stop_timer(unit)
 
 
-def producer_key_is_saved(key: BatchRecipientKey, message_key: str) -> bool:
+def producer_key_is_saved(key: BatchRecipientKey, message_key: str, text: str | None = None) -> bool:
     path = key.state_path
     if not path.exists():
         return False
     with _locked(path):
-        return any(item.key == message_key for item in _read_state(path).saved)
+        return any(item.key == message_key and (text is None or item.text == text) for item in _read_state(path).saved)
 
 
 def typing_recent(key: BatchRecipientKey, at: float) -> bool:
@@ -2085,9 +2088,12 @@ def keep_producer_message(key: BatchRecipientKey, message: ReviewMessage, *,
             if urgent and replace_reserved_key:
                 saved = tuple(item for transfer in state.paused for item in transfer.messages)
             else:
-                saved = state.committed if urgent else state.saved
-            if any(item.key == message.key for item in saved):
-                return AlreadyKeptForReview()
+                saved = state.committed if urgent or not message.once_per_key else state.saved
+            for item in saved:
+                if item.key == message.key:
+                    return AlreadyKeptForReview(item.text == message.text)
+            if not message.once_per_key and any(item.key == message.key and item.text == message.text for item in state.messages):
+                return AlreadyKeptForReview(True)
         pending = tuple(item for item in state.messages if not message.key or item.key != message.key)
         if wait is BatchWait.DIRECTOR and director_batch_notice_bytes((*pending, message)) > director_batch_bytes():
             # Check the size under the same lock as the save, so two senders cannot overflow the group.

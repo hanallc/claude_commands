@@ -251,7 +251,8 @@ Send checks the transcript outside the message state lock and confirms only the 
 The conversation lock for a staff recipient waits at most the delivery timeout.
 If the wait expires, Send checks the key again before it queues a kept message.
 The kept message names the recipient's staff ID and retains its key.
-While one copy waits, a second send with the same key and recipient returns `pending: one copy waits` and sends nothing.
+While one copy waits, Send returns `pending: one copy waits` only for the same key, recipient and text.
+New text replaces the waiting text. Send delivers an urgent update immediately.
 Send automatically retries each kept Claude message for the staff member or the original conversation, including messages with a once-only key.
 Send keeps the message if a temporary lookup error prevents delivery to a known recipient.
 Each scan tries all marked mailboxes. A saved deadline sets the next wake time.

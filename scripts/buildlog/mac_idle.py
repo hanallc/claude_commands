@@ -237,8 +237,7 @@ def outage_repeat_minutes(since: float, now: float, settings: mac_idle_alert.Mac
 
 def notify_build_queue(text: str, *, identity: OutageMessage | RepairMessage = REPAIR_MESSAGE) -> bool:
     from scripts.lib.process_failure import failure_detail
-    from scripts.message import send_budget, session_send
-    from scripts.notify import push_texts
+    from scripts.message import send_budget, send_result, session_send
     from scripts.production import duty_alert, staff
 
     try:
@@ -251,7 +250,7 @@ def notify_build_queue(text: str, *, identity: OutageMessage | RepairMessage = R
             command.extend(["--key", identity.key, "--repeat-minutes", str(window),
                             "--recipient-key", f"duty:{duty}"])
         sent = subprocess.run(command, capture_output=True, text=True, timeout=send_budget.seconds(), check=False)
-        if sent.returncode != push_texts.SEND_RETRY_EXIT and sent.returncode in (0, 1):
+        if sent.returncode in (0, 1) or send_result.waiting_copy_result(sent.returncode, sent.stdout):
             return True
         reason = failure_detail(sent)
     except (OSError, ValueError, subprocess.SubprocessError) as error:

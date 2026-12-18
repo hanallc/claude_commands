@@ -191,6 +191,16 @@ class SendTests(SendFixture):
         self.assertEqual(result.header.payload, "QUEUED: quoted earlier result")
         self.assertIsInstance(send_result.send_outcome(1, output), send_result.UnconfirmedSendOutcome)
 
+    def test_only_an_identical_waiting_copy_counts_as_kept(self) -> None:
+        for detail in ("one copy waits", "on mac: one copy waits"):
+            output = f"PENDING: {detail}\n"
+            self.assertTrue(send_result.delivered_or_kept(5, output))
+            self.assertTrue(send_result.waiting_copy_result(5, output))
+        for code, output in ((0, "PENDING: one copy waits"), (5, "PENDING: uncertain"),
+                             (5, "PENDING: uncertain\nPENDING: one copy waits"), (5, "PENDING: one copy waits longer")):
+            self.assertFalse(send_result.delivered_or_kept(code, output))
+            self.assertFalse(send_result.waiting_copy_result(code, output))
+
     def test_send_outcome_requires_a_header_and_matching_exit(self) -> None:
         for code, output in ((0, ""), (1, ""), (0, "sent: lowercase"), (0, "finished"),
                              (0, "QUEUED: offline"), (1, "SENT: delivered"), (3, "SKIPPED: duplicate"),

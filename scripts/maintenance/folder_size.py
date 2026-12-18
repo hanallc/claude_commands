@@ -133,7 +133,7 @@ def _notify(folder: MeasuredProducerFolder, limit_mb: int, crossing: LimitCrossi
         raise OSError(f"send.py exceeded its {SEND_SECONDS}-second process limit.") from error
     outcome = send_result.send_outcome(result.returncode, result.stdout)
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
-        if outcome.header.outcome in ("sent", "skipped", "queued", "kept"):
+        if outcome.header.copy_waits or outcome.header.outcome in ("sent", "skipped", "queued", "kept"):
             return
         raise OSError(f"send.py {outcome.header.outcome}. {outcome.header.detail}")
     raise OSError(f"send.py did not confirm delivery (exit {result.returncode})")

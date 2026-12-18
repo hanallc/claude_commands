@@ -6,6 +6,7 @@ from enum import StrEnum
 from typing import Literal
 
 Outcome = Literal["sent", "skipped", "queued", "failed", "refused", "held", "replaced", "kept", "pending", "retry", "closed", "absent"]
+ONE_COPY_WAITS = "one copy waits"
 SEND_RETRY_EXIT = 6
 SEND_CLOSED_EXIT = 7
 SEND_ABSENT_EXIT = 8
@@ -30,6 +31,10 @@ class OutcomeHeader:
     detail: str
     payload: str
     wait: HandoffWait | None = None
+
+    @property
+    def copy_waits(self) -> bool:
+        return copy_waits(self.outcome, self.detail)
 
 
 @dataclass(frozen=True)
@@ -56,6 +61,8 @@ def parse_outcome(stdout: str) -> OutcomeHeader | NoOutcomeHeader:
 
 def handoff_wait(header: OutcomeHeader) -> HandoffWait | None:
     """Name the wait when the sender has the words."""
+    if header.copy_waits:
+        return header.wait
     match header.outcome:
         case "kept":
             return header.wait or HandoffWait.HELD
@@ -94,10 +101,26 @@ def send_outcome(returncode: int | None, stdout: str) -> ConfirmedSendOutcome | 
 
 
 
+def copy_waits(outcome: Outcome, detail: str) -> bool:
+    """A peer adds its host name to the result."""
+    if outcome != "pending":
+        return False
+    if detail.startswith("on "):
+        detail = detail.partition(": ")[2]
+    return detail == ONE_COPY_WAITS
+
+
+def waiting_copy_result(returncode: int | None, stdout: str) -> bool:
+    if returncode != EXIT["pending"]:
+        return False
+    header = parse_outcome(stdout)
+    return isinstance(header, OutcomeHeader) and header.copy_waits
+
+
 def delivered_or_kept(returncode: int | None, stdout: str, *, accept_skipped: bool = False) -> bool:
-    """Check delivery or durable storage. Accept skips when the caller permits them."""
+    """Accept delivery, a kept copy or an identical waiting copy. Accept skips when the caller permits them."""
     outcome = send_outcome(returncode, stdout)
     if isinstance(outcome, UnconfirmedSendOutcome):
         return False
     result = outcome.header.outcome
-    return result in ("sent", "kept") or (accept_skipped and result == "skipped")
+    return outcome.header.copy_waits or result in ("sent", "kept") or (accept_skipped and result == "skipped")

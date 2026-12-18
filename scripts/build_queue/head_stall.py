@@ -480,7 +480,7 @@ def _run(command: list[str], text: str = "") -> bool:
         return False
     outcome = send_result.send_outcome(result.returncode, result.stdout)
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
-        if outcome.header.outcome in {"sent", "skipped", "queued", "kept"}:
+        if outcome.header.copy_waits or outcome.header.outcome in {"sent", "skipped", "queued", "kept"}:
             return True
         print(f"head-stall watch: {outcome.header.outcome}: {outcome.header.detail}", file=sys.stderr)
     else:

@@ -478,7 +478,7 @@ class SendTests(SendFixture):
         self.assertEqual(len(self.relayed), 2)
         self.assertEqual(self.claims("notice"), {"staff:fixed": started.isoformat(), "staff:other": started.isoformat()})
 
-    def test_expired_staff_retry_preserves_the_previous_sessions_queued_body(self) -> None:
+    def test_expired_staff_retry_replaces_the_previous_sessions_queued_body(self) -> None:
         self.session("before", "resources")
         member = staff.StaffRow(staff.StaffId("fixed"), "unit", "resources", staff.StaffRoot(),
                                current_session=staff.StaffId("before"), unit_type=staff.UnitDetails("direct"))
@@ -501,17 +501,17 @@ class SendTests(SendFixture):
         preserved = {path: [entry for entry in send.read_queue(path) if entry.get("stable_recipient") == other.value]
                      for path in paths}
         with mock.patch.object(send, "now", return_value=started + timedelta(minutes=31)):
-            self.assertEqual(send.send(options._replace(text="Newer body")).outcome, "pending")
+            self.assertEqual(send.send(options._replace(text="Newer body")).outcome, "queued")
         queued = [entry for path in paths for entry in send.read_queue(path)
                   if entry.get("stable_recipient") == "staff:fixed"]
-        self.assertEqual([entry["text"] for entry in queued], ["Older body"])
+        self.assertEqual([entry["text"] for entry in queued], ["Newer body"])
         for path in paths:
             self.assertEqual([entry for entry in send.read_queue(path) if entry.get("stable_recipient") == other.value],
                              preserved[path])
         delivered = send.pending("session:after")
         self.assertEqual(delivered.count("Queued message "), 1)
-        self.assertIn("Older body", delivered)
-        self.assertNotIn("Newer body", delivered)
+        self.assertIn("Newer body", delivered)
+        self.assertNotIn("Older body", delivered)
         self.assertEqual(send.pending("session:after"), "")
         for path in paths:
             self.assertEqual(send.read_queue(path), preserved[path])
@@ -534,9 +534,7 @@ class SendTests(SendFixture):
         first = send.read_queue(send.queue_for("recipient"))[0]
         with (mock.patch.object(send, "now", return_value=started - timedelta(days=1)),
               mock.patch.object(time, "time_ns", return_value=100)):
-            send.enqueue(send.Message("recipient", "Sender", "", "Newer body", "notice"),
-                         "Delivery unavailable.", send.now(), recipient=send.StableRecipient("staff:recipient"),
-                         order=send.new_queue_order())
+            self.assertEqual(send.send(options._replace(text="Newer body")).outcome, "queued")
         queued = send.read_queue(send.queue_for("recipient"))
         self.assertEqual([entry["text"] for entry in queued], ["Newer body"])
         self.assertGreater(queued[0].get("send_order", 0), first.get("send_order", 0))
@@ -773,6 +771,19 @@ class SendTests(SendFixture):
         self.assertEqual(send.pending("session:recipient"), "")
         self.assertEqual(self.claims("result"), {"session:recipient": started.isoformat()})
 
+    def test_new_text_replaces_a_waiting_copy_inside_the_repeat_window(self) -> None:
+        self.session("recipient", "Recipient")
+        options = local_options(["--to", "session:recipient", "--from", "Sender", "--key", "result",
+                                 "--repeat-minutes", "30", "--text", "First result."])
+        self.outcome = send.Result("queued", "relay unavailable")
+        self.assertEqual(send.send(options).outcome, "queued")
+        latest = options._replace(text="Latest result.")
+        self.assertEqual(send.send(latest).outcome, "queued")
+        self.assertEqual(send.send(latest), send.Result("pending", "one copy waits"))
+        body = send.pending("session:recipient")
+        self.assertNotIn("First result.", body)
+        self.assertEqual(body.count("Latest result."), 1)
+
     def test_review_send_replays_the_saved_queue_wait(self) -> None:
         self.session("recipient", "Recipient")
         args = ["--here", "--to", "session:recipient", "--from", "images",
@@ -785,7 +796,7 @@ class SendTests(SendFixture):
             reply = send_result.send_outcome(code, output.getvalue())
             assert isinstance(reply, send_result.ConfirmedSendOutcome)
             self.assertEqual(reply.header.outcome, expected)
-            wait = reply.header.wait if expected == "pending" else send_result.handoff_wait(reply.header)
+            wait = send_result.handoff_wait(reply.header)
             self.assertIs(wait, send_result.HandoffWait.QUEUED)
         self.assertEqual(len(self.relayed), 1)
         self.assertIn("Use a darker border.", send.pending("session:recipient"))
@@ -1343,17 +1354,17 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(send.pending("codex:next-thread"), "")
         self.assertIn("Another review.", send.queue_path("session-other-thread").read_text())
 
-    def test_undelivered_is_queued_once_per_key_and_pending_clears(self) -> None:
+    def test_undelivered_is_queued_latest_per_key_and_pending_clears(self) -> None:
         self.outcome = send.Result("queued", "no agent named bogus")
         _ = self.send("--key", "k", "--text", "first\nbody")
-        self.assertEqual(self.send("--key", "k", "--text", "second").outcome, "pending")
+        _ = self.send("--key", "k", "--text", "second")
         _ = self.send("--text", "unkeyed")
         with mock.patch("sys.stdout"):
             self.assertEqual(send.main(["--to", "bogus", "--text", "again"]), 1)
         text = send.pending("bogus")
-        self.assertIn("first", text)
+        self.assertNotIn("first", text)
         self.assertIn("Queued message 1 of 3, from test", text)
-        self.assertNotIn("second", text)
+        self.assertIn("second", text)
         self.assertIn("again", text)
         self.assertEqual(send.pending("bogus"), "")
         entry = self.log()[0]

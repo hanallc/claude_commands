@@ -60,7 +60,7 @@ from typing import Literal, NamedTuple, NotRequired, TypedDict, cast
 from scripts.lib import conf
 
 from scripts.notify import push_texts  # noqa: E402
-from scripts.message import session_send, sessions  # noqa: E402
+from scripts.message import send_result, session_send, sessions  # noqa: E402
 from scripts.message.address import STAFF_PREFIX
 from scripts.production import showrunners  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
@@ -289,7 +289,7 @@ class ConfiguredSendBudget(Enum):
 
 
 def send(argv: list[str], *, seconds: float | ConfiguredSendBudget = ConfiguredSendBudget.CURRENT) -> tuple[bool, str]:
-    """Run send.py; whether it exited 0, and what it printed."""
+    """Return acceptance and the sender output."""
     seconds = send_seconds() if isinstance(seconds, ConfiguredSendBudget) else seconds
     if seconds <= 0:
         return False, "owner delivery budget exhausted; retained for the next pass"
@@ -298,7 +298,8 @@ def send(argv: list[str], *, seconds: float | ConfiguredSendBudget = ConfiguredS
                                 timeout=seconds, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         return False, str(error)
-    return result.returncode == 0, (result.stdout + result.stderr).strip()
+    accepted = result.returncode == 0 or send_result.waiting_copy_result(result.returncode, result.stdout)
+    return accepted, (result.stdout + result.stderr).strip()
 
 
 def tell_owner(case: Case, *, reminder: bool = False, deadline: float = math.inf) -> str:

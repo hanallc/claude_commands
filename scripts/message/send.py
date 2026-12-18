@@ -54,7 +54,7 @@ says what they must do: `note` nothing, `decision` decide while work goes on,
 it reaches them is `user()`'s business: no caller names the channel.
 
 `--key` names a message.
-A retry with the same key and recipient returns PENDING while one copy waits, with or without `--repeat-minutes`.
+A retry with the same key, text and recipient returns PENDING while one copy waits, with or without `--repeat-minutes`.
 With `--repeat-minutes`, a send with the same key to the
 same recipient inside the window is skipped; `ack` skips every later send with
 the key until `reopen`. A failed send does not count. A delivered send or a
@@ -178,7 +178,7 @@ from scripts.message.review_hold import (
     MESSAGE_LINE_BREAK, quote_sender_lines as quote_sender_lines, sent_line as sent_line,
 )
 from scripts.message.send_result import (
-    HANDOFF_HEADER, HANDOFF_UNREAD, REPEAT_GUARD_DETAIL, HandoffWait,
+    HANDOFF_HEADER, HANDOFF_UNREAD, ONE_COPY_WAITS, REPEAT_GUARD_DETAIL, HandoffWait,
     Outcome as Outcome, EXIT as EXIT, OUTCOME_HEADERS as OUTCOME_HEADERS,
     OutcomeHeader as OutcomeHeader, NoOutcomeHeader as NoOutcomeHeader, parse_outcome as parse_outcome,
     ConfirmedSendOutcome as ConfirmedSendOutcome, UnconfirmedSendOutcome as UnconfirmedSendOutcome,
@@ -515,6 +515,7 @@ BatchSubmission = PreparedBatchSubmission | SubmittingBatch
 
 
 class PendingDelivery(TypedDict):
+    text_hash: NotRequired[str]
     started: str
     limit_seconds: float
     relay_tries: NotRequired[int]
@@ -564,6 +565,7 @@ class LegacyWorkerPaneTarget(TypedDict):
 
 
 class KeyHandoff(TypedDict):
+    text_hash: NotRequired[str]
     accepted_at: str
     wait: HandoffWait
 
@@ -1856,9 +1858,9 @@ def enqueue(message: Message, reason: str, at: datetime, *,
             states = read_key_states(require_readable=True)
             state = states.setdefault(message.key, {"last": {}})
             previous = state["last"].get(recipient.value)
-            if previous is None or previous < entry["time"]:
+            if previous is None or previous <= entry["time"]:
                 state["last"][recipient.value] = entry["time"]
-                save_key_handoff(state, recipient.value, entry["time"], HandoffWait.QUEUED)
+                save_key_handoff(state, recipient.value, entry["time"], HandoffWait.QUEUED, text_hash(entry["text"]))
                 write_key_states(states)
         if message.key is not None and isinstance(recipient, StableRecipient):
             for previous, entries in queues[1:]:
@@ -2568,7 +2570,7 @@ def recorded_delivery(message: Message, repeat: timedelta | None, at: datetime, 
                     and not (reservation is not None and reservation["stage"] == "resolved"
                              and reservation["outcome"] == "delivered")):
                 continue
-            if expired_review_guard_hold(message, state, address, last, at):
+            if replaces_waiting_text(message, state, address, last) or expired_review_guard_hold(message, state, address, last, at):
                 continue
             if at - datetime.fromisoformat(last) < repeat:
                 if live:
@@ -2597,6 +2599,13 @@ def accepted_wait(state: KeyState, address: str, timestamp: str) -> HandoffWait 
     return HandoffWait.RESUME if state.get("pause_acceptance", {}).get(address) == timestamp else None
 
 
+def replaces_waiting_text(message: Message, state: KeyState, address: str, stamp: str) -> bool:
+    handoff = state.get("handoffs", {}).get(address)
+    return bool(handoff and handoff["accepted_at"] == stamp and not message.once_per_key
+                and handoff["wait"] in (HandoffWait.QUEUED, HandoffWait.BATCH)
+                and handoff.get("text_hash") != text_hash(message.text))
+
+
 def expired_review_guard_hold(message: Message, state: KeyState, address: str, timestamp: str, at: datetime) -> bool:
     if not message.review_delivery or accepted_wait(state, address, timestamp) is not HandoffWait.HELD:
         return False
@@ -2605,9 +2614,13 @@ def expired_review_guard_hold(message: Message, state: KeyState, address: str, t
             or (at - datetime.fromisoformat(timestamp)).total_seconds() >= limits.window_seconds)
 
 
-def save_key_handoff(state: KeyState, slot: str, timestamp: str, wait: HandoffWait | None) -> None:
+def text_hash(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def save_key_handoff(state: KeyState, slot: str, timestamp: str, wait: HandoffWait | None, digest: str = "") -> None:
     if wait is not None:
-        state.setdefault("handoffs", {})[slot] = {"accepted_at": timestamp, "wait": wait}
+        state.setdefault("handoffs", {})[slot] = {"accepted_at": timestamp, "wait": wait, "text_hash": digest}
     if wait is None and "handoffs" in state:
         _ = state["handoffs"].pop(slot, None)
         if not state["handoffs"]:
@@ -2635,7 +2648,7 @@ def settle_queue_waits_locked(entries: Iterable[QueuedMessage], owner: staff.Sta
             state = states.setdefault(key, {"last": {}})
             if address not in state["last"]:
                 state["last"][address] = entry["time"]
-                save_key_handoff(state, address, entry["time"], wait)
+                save_key_handoff(state, address, entry["time"], wait, text_hash(entry["text"]))
                 changed = True
         elif state is None:
             continue
@@ -2645,7 +2658,7 @@ def settle_queue_waits_locked(entries: Iterable[QueuedMessage], owner: staff.Sta
         for address in addresses:
             if ((stamp := state["last"].get(address)) is not None and stamp == entry["time"]
                     and accepted_wait(state, address, stamp) is HandoffWait.QUEUED):
-                save_key_handoff(state, address, stamp, wait)
+                save_key_handoff(state, address, stamp, wait, text_hash(entry["text"]))
                 changed = True
     if changed:
         write_key_states(states)
@@ -2669,7 +2682,7 @@ def record_acceptance(message: Message, at: datetime, *, push: PushIdentity | No
             state = states.setdefault(message.key, {"last": {}})
             slot = message.to if push is None else migrate_push_slot(state, push)
             state["last"][slot] = at.isoformat()
-            save_key_handoff(state, slot, at.isoformat(), wait)
+            save_key_handoff(state, slot, at.isoformat(), wait, text_hash(message.text) if wait else "")
 
 
 def record_released_acceptances(held: tuple[review_hold.ReviewMessage, ...], fallback_recipient: str, at: float) -> None:
@@ -2699,9 +2712,6 @@ class RepeatPending:
     reason: str
 
 
-ONE_COPY_WAITS = "one copy waits"
-
-
 @dataclass(frozen=True)
 class WaitingCopy(RepeatPending):
     reason: str = ONE_COPY_WAITS
@@ -2723,12 +2733,15 @@ def waiting_copy(message: Message, state: KeyState, addresses: tuple[str, ...],
             continue
         wait = accepted_wait(state, address, last)
         if wait in (HandoffWait.QUEUED, HandoffWait.BATCH) or paused and wait is HandoffWait.RESUME:
-            return WaitingCopy(wait=wait)
+            handoff = state.get("handoffs", {}).get(address)
+            if handoff and handoff.get("text_hash") == text_hash(message.text):
+                return WaitingCopy(wait=wait)
+            continue
         attempt = pending.get(address)
         if (attempt is not None and attempt["started"] == last and "postmaster" not in attempt
                 and not attempt.get("codex_pane_unconfirmed")
                 and at - datetime.fromisoformat(last) < timedelta(seconds=attempt["limit_seconds"])
-                and not _owner_released(attempt)):
+                and attempt.get("text_hash") == text_hash(message.text) and not _owner_released(attempt)):
             return WaitingCopy()
     return None
 
@@ -3279,7 +3292,7 @@ def _only_prepared_relay(state: KeyState, reservation: PostmasterReservation) ->
             and len(pending_deliveries(state)) == 1)
 
 
-def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
+def postmaster_claim(states: KeyStates, key: str, recipient: str, *, text: str | None = None,
                      review_delivery: bool = False,
                      receipt_query: bool = False,
                      director_batch: bool = False,
@@ -3293,6 +3306,11 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
         return ClaimGranted()
     if pending.get("relay_failed"):
         return RelayTriesExhausted(RELAY_FAILED)
+    def in_progress() -> RepeatPending:
+        if text is not None and pending.get("text_hash") == text_hash(text):
+            return WaitingCopy()
+        return RepeatPending(POSTMASTER_UNCONFIRMED)
+
     reservation = pending["postmaster"]
     accepted = reservation["stage"] == "resolved" and reservation["outcome"] in ("delivered", "queued")
     if (director_receipt_found is False and _only_prepared_relay(state, reservation)
@@ -3322,7 +3340,7 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
                 state["once_delivery_interrupted"] = True
             release_postmaster_claim(state, recipient, pending)
             return ClaimGranted()
-        return WaitingCopy()
+        return in_progress()
     if reservation["stage"] == "relaying" or reservation["stage"] == "relay-unconfirmed":
         owner_released = _owner_released(reservation)
         receipt = reservation.get("transcript_receipt") if reservation["stage"] == "relay-unconfirmed" else None
@@ -3334,7 +3352,7 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
         if not owner_released:
             return (RepeatUnconfirmed(POSTMASTER_UNCONFIRMED)
                     if review_delivery and reservation["stage"] == "relay-unconfirmed"
-                    else WaitingCopy())
+                    else in_progress())
         batch = state.get("batch_submission")
         if reservation["stage"] == "relay-unconfirmed" and (
                 (batch is not None and batch["stage"] == "submitting") or batch_receipt is not None):
@@ -3352,7 +3370,7 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
         if isinstance(receipt, postmaster.ResultPending):
             if postmaster.unpublished(STATE, reservation["entry_id"]):
                 return RepeatUnconfirmed(POSTMASTER_UNCONFIRMED)
-            return WaitingCopy()
+            return in_progress()
         target = pending.get("recipient")
         if target is not None and postmaster.receipt_has_recipient_fields(receipt) and (
                 target["kind"] == "relay-process" or "generation" not in target
@@ -3371,7 +3389,7 @@ def postmaster_claim(states: KeyStates, key: str, recipient: str, *,
             state["once_accepted"] = True
         detail = "delivery" if reservation["outcome"] == "delivered" else "queue acceptance"
         wait = HandoffWait.QUEUED if reservation["outcome"] == "queued" else None
-        save_key_handoff(state, recipient, pending["started"], wait)
+        save_key_handoff(state, recipient, pending["started"], wait, pending.get("text_hash", ""))
         return RepeatAccepted(f"postmaster confirmed {detail} of entry {reservation['entry_id']}", wait)
     if reservation["outcome"] == "expired" and pending.get("once_per_key"):
         state["once_delivery_interrupted"] = True
@@ -3407,7 +3425,7 @@ def _reserve_claude_delivery(message: Message, at: datetime, limit: float, entry
         return ClaimGranted()
     with key_states(require_readable=message.key.startswith(DIRECTOR_FALLBACK_PREFIX)) as states:
         state = states.get(message.key, {"last": {}})
-        result = postmaster_claim(states, message.key, message.to, review_delivery=message.review_delivery)
+        result = postmaster_claim(states, message.key, message.to, text=message.text, review_delivery=message.review_delivery)
         if isinstance(result, ClaimGranted) and entry_id:
             owner = process_start.process_start(os.getpid())
             if not isinstance(owner, process_start.Started):
@@ -3426,7 +3444,8 @@ def _reserve_claude_delivery(message: Message, at: datetime, limit: float, entry
                 reservation = DirectRelayInProgress(stage="direct-relay", **owner_record)
             else:
                 reservation = ReservedPostmaster(stage="reserved", **owner_record)
-            attempt = PendingDelivery(started=at.isoformat(), limit_seconds=limit, postmaster=reservation)
+            attempt = PendingDelivery(started=at.isoformat(), limit_seconds=limit, postmaster=reservation,
+                                      text_hash=text_hash(message.text))
             if message.once_per_key:
                 attempt["once_per_key"] = True
             if message.review_batch:
@@ -3672,10 +3691,10 @@ def complete_postmaster_fallback(message: Message, recipient: StableRecipient, e
         newer = later is not None and datetime.fromisoformat(later) > at
         wait = result_wait(result)
         state["last"][message.to] = marker["started"]
-        save_key_handoff(state, message.to, marker["started"], wait)
+        save_key_handoff(state, message.to, marker["started"], wait, text_hash(message.text) if wait else "")
         if not newer:
             state["last"][recipient.value] = marker["started"]
-            save_key_handoff(state, recipient.value, marker["started"], wait)
+            save_key_handoff(state, recipient.value, marker["started"], wait, text_hash(message.text) if wait else "")
         if message.once_per_key:
             state["once_accepted"] = True
         _ = state.get("pending", {}).pop(message.to, None)
@@ -3766,7 +3785,7 @@ def claim(message: Message, recipient: StableRecipient, repeat: timedelta | None
         slot = recipient.value if push is None else migrate_push_slot(state, push)
         addresses = (slot, *legacy_aliases) if push is None else (slot,)
         for alias in (postmaster_recipient, recipient.value, *legacy_aliases):
-            recorded = postmaster_claim(states, message.key, alias, review_delivery=message.review_delivery)
+            recorded = postmaster_claim(states, message.key, alias, text=message.text, review_delivery=message.review_delivery)
             if not isinstance(recorded, ClaimGranted):
                 return recorded
         if "acknowledged" in state:
@@ -3780,7 +3799,9 @@ def claim(message: Message, recipient: StableRecipient, repeat: timedelta | None
                 continue
             if not _owner_released(attempt):
                 if emergency or at - datetime.fromisoformat(attempt["started"]) < timedelta(seconds=attempt["limit_seconds"]):
-                    return WaitingCopy()
+                    if attempt.get("text_hash") == text_hash(message.text):
+                        return WaitingCopy()
+                    return RepeatPending(f"key {message.key!r}: an earlier send to {recipient.value} is pending; not yet accepted")
                 continue
             del state["last"][alias]
             if "pending" in state:
@@ -3793,7 +3814,7 @@ def claim(message: Message, recipient: StableRecipient, repeat: timedelta | None
             timestamp = state["last"].get(alias)
             if timestamp is None:
                 continue
-            if expired_review_guard_hold(message, state, alias, timestamp, at):
+            if replaces_waiting_text(message, state, alias, timestamp) or expired_review_guard_hold(message, state, alias, timestamp, at):
                 continue
             earlier = pending.get(alias)
             if earlier is not None and earlier["started"] == timestamp and (
@@ -3822,7 +3843,7 @@ def claim(message: Message, recipient: StableRecipient, repeat: timedelta | None
         if prior := staff_session_delivery(message, state, pending, repeat, at):
             return prior
         attempt = (codex_pane_attempt if codex_pane_attempt is not None
-                   else PendingDelivery(started=at.isoformat(), limit_seconds=delivery_limit))
+                   else PendingDelivery(started=at.isoformat(), limit_seconds=delivery_limit, text_hash=text_hash(message.text)))
         if isinstance(message.claude_attempt, ClaudeDeliveryAttempt):
             attempt["recipient"] = _attempt_record(message.claude_attempt)
         accepted_before = state["last"].get(slot)
@@ -3870,7 +3891,7 @@ def accept_sent(key: str, to: str, at: datetime, *, delivered: bool = True, push
             return
         if delivered and "clearing" in owned:
             state.setdefault("clearings", {})[slot] = owned["clearing"]
-        save_key_handoff(state, slot, owned["started"], wait)
+        save_key_handoff(state, slot, owned["started"], wait, owned.get("text_hash", ""))
         del pending[slot]
         if not pending:
             del state["pending"]
@@ -10489,7 +10510,7 @@ def staff_key_before_wait(message: Message, options: Options, director: staff.St
                 marker = pending_deliveries(state).get(address)
                 if marker is None or "recipient" in marker:
                     continue
-            prior = postmaster_claim(states, key, address, review_delivery=message.review_delivery)
+            prior = postmaster_claim(states, key, address, text=message.text, review_delivery=message.review_delivery)
             if isinstance(prior, RepeatAccepted):
                 if kept is None:
                     return prior.skipped(review_delivery=message.review_delivery)
@@ -11159,11 +11180,13 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
                 _save_transport_proof(message.acceptance, "rejected")
             raise
         if isinstance(kept, review_hold.AlreadyKeptForReview):
-            if not message.once_per_key:
+            if not message.once_per_key and kept.same_text:
                 _save_transport_proof(message.acceptance, "rejected")
                 return WaitingCopy(wait=HandoffWait.BATCH).result()
             _save_transport_proof(message.acceptance, "accepted")
-            return BatchHandoff("skipped", ONCE_ACCEPTED)
+            return BatchHandoff("skipped", ONCE_ACCEPTED if message.once_per_key
+                                or isinstance(message.acceptance, StaffTransportAcceptance)
+                                else f"key {message.key!r} is already held for {row.name}")
         _save_transport_proof(message.acceptance, "accepted")
         if urgent:
             # The saved group can now survive a timeout. Release only the conversation lock.
@@ -11589,7 +11612,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                 if marker and marker.get("relay_failed") and marker["started"] <= started.isoformat():
                     release_postmaster_claim(state, address, marker)
                     state["last"][address] = started.isoformat()
-                    save_key_handoff(state, address, started.isoformat(), HandoffWait.QUEUED)
+                    save_key_handoff(state, address, started.isoformat(), HandoffWait.QUEUED, text_hash(message.text))
         return kept
 
     prior = urgent_wait.check_key(key_check) if urgent_producer else key_check()
@@ -11618,7 +11641,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             current = staff.authority_snapshot().by_id(director.id)
             # Read the batch under the conversation lock, before a due release can remove it.
             if (ordinary_delivery and key and batch_key is not None and not message.once_per_key
-                    and review_hold.producer_key_is_saved(batch_key, key)):
+                    and review_hold.producer_key_is_saved(batch_key, key, delivery_preview(message.text, urgent=urgent_producer))):
                 return report(WaitingCopy(wait=HandoffWait.BATCH).result())
             waits_for_input = (
                 wait is review_hold.BatchWait.WHILE_TYPING and batch_key is not None
@@ -11692,7 +11715,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                     if isinstance(wait, review_hold.BatchWait) and not batch_delivery:
                         batch_key = review_hold.BatchRecipientKey(str(director.id))
                         _ = release_producer_batch(batch_key)
-                        if key is not None and review_hold.producer_key_is_saved(batch_key, key):
+                        if key is not None and review_hold.producer_key_is_saved(batch_key, key, None if message.once_per_key else text):
                             return BatchHandoff("skipped", ONCE_ACCEPTED if message.once_per_key else
                                                 f"key {key!r} is already held for {director.name}")
                     evidence = recorded_delivery(replace(message, to=stable.value), window, started,

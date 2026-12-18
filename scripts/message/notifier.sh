@@ -399,6 +399,8 @@ instance_tick() {
         esac
       elif (( rc == 1 )) && [[ $line == QUEUED:* ]]; then
         finished=1
+      elif (( rc == 5 )) && [[ $line == 'PENDING: one copy waits' || $line == 'PENDING: on '*': one copy waits' ]]; then
+        finished=1
       elif [[ $line == "PENDING: delivery '$notice_id' is uncertain"* ]]; then
         finished=1
         uncertain=1
