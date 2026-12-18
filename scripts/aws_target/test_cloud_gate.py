@@ -8249,6 +8249,7 @@ print('200', end='')
         return fixture
 
     def run_gate_with_slow_history(self, seconds: float, *, red_part: int = 0, missing_history: bool = False,
+                                  module_count: int = 24, stopped_boxes: Sequence[int] = (),
                                   initial_test_budget_s: float | None = None,
                                   longest_module_s: float | None = None, history_run_s: float = 700,
                                   interrupted_boxes: Sequence[int] = (), guest_error: str = '',
@@ -8266,7 +8267,7 @@ print('200', end='')
         deployment: dict[str, object] = {'deployment_id': 'fixture', 'bucket': 'fixture-bucket',
                                          'revision': 'fixture-revision', 'regions': [regional]}
         cloud_gate.save(self.state / 'gate-deployment.json', deployment)
-        for number in range(1, 23):
+        for number in range(1, module_count - 1):
             _ = (self.repo / f'scripts/fixture/test_{number:02}.py').write_text('import unittest\n')
         _ = commit_repository(self.repo, 'Add more fixture modules')
         now = time.time()
@@ -8287,6 +8288,15 @@ print('200', end='')
             status = int(red_part == number)
             run = gate.GateRun(tuple(gate.GateJobResult('fixture', Path(module).name, status, 1, '')
                                      for module in modules), float(number), 1)
+            if number in stopped_boxes:
+                finished = 455 if len(modules) == 893 else len(modules) // 2
+                header = 'time limit: limit 1371.74 s; elapsed 1371.772 s; running modules: fixture/test_01.py'
+                report = header + '\n--- fixture/test_01.py stopped ---'
+                run = replace(run, time_limit_report=report, jobs=tuple(
+                    job if position < finished else
+                    replace(job, returncode=-15, killed_for=header) if position < finished + 16 else
+                    replace(job, returncode=124, seconds=0, killed_for=report)
+                    for position, job in enumerate(run.jobs)))
             fake = FakeGateAws()
             fake.launch_reply = {'Instances': [{'InstanceId': f'i-fixture-{number}'}]}
             lose_launch_reply = (timed_out_replacement is not None and bool(request.get('retry_launch'))
@@ -8357,6 +8367,7 @@ print('200', end='')
               mock.patch.object(cloud_gate, 'recorded_module_seconds', return_value=medians),
               mock.patch.object(cloud_gate, 'slow_module_seconds', side_effect=slow_times),
               mock.patch.object(cloud_gate, 'gate_startup_seconds', return_value=cloud_gate.GateStartupUnmeasured()),
+              mock.patch.object(cloud_gate, 'record_lifetime_stop'),
               redirect_stdout(StringIO()) as output):
             outcome = self._run_gate_for_resume(service)
             if repeat_after_error:
@@ -8400,8 +8411,43 @@ print('200', end='')
             record = ledger.mapping(cast(object, json.loads(stored)))
             self.assertEqual(record['selection'], 'full')
             self.assertEqual(record['status'], int(not outcome.run.passed))
-            self.assertEqual(len(ledger.rows(record, 'modules')), 24)
+            rows = ledger.rows(record, 'modules')
+            self.assertEqual(len(rows), len(outcome.run.executions or outcome.run.jobs))
+            self.assertEqual(len({(row['suite'], row['module'], row['attempt']) for row in rows}), len(rows))
+            self.assertEqual(len(outcome.run.jobs), module_count)
         return outcome, boxes, output.getvalue()
+
+    def test_time_limit_runs_only_the_438_unfinished_modules(self) -> None:
+        outcome, boxes, _ = self.run_gate_with_slow_history(10, module_count=893, stopped_boxes=(1,))
+        assert isinstance(outcome, cloud_gate_run.CloudCompleted)
+        first, extra = boxes
+        self.assertEqual(len(first), 893)
+        self.assertCountEqual(extra, first[455:])
+        self.assertEqual(len(extra), 438)
+        self.assertCountEqual([job.module for job in outcome.run.jobs], first)
+        self.assertTrue(outcome.run.passed)
+
+    def test_time_limit_on_the_extra_box_fails_without_another_box(self) -> None:
+        outcome, boxes, _ = self.run_gate_with_slow_history(10, stopped_boxes=(1, 2))
+        assert isinstance(outcome, cloud_gate_run.CloudCompleted)
+        self.assertEqual([len(box) for box in boxes], [24, 12])
+        self.assertTrue(outcome.run.time_limit_report)
+        self.assertFalse(outcome.run.passed)
+
+    def test_module_failure_does_not_start_an_extra_box(self) -> None:
+        outcome, boxes, _ = self.run_gate_with_slow_history(10, red_part=1)
+        assert isinstance(outcome, cloud_gate_run.CloudCompleted)
+        self.assertEqual([len(box) for box in boxes], [24])
+        self.assertFalse(outcome.run.passed)
+
+    def test_each_split_part_can_finish_once_and_keeps_failures(self) -> None:
+        outcome, boxes, _ = self.run_gate_with_slow_history(900, stopped_boxes=(1, 3), red_part=1)
+        assert isinstance(outcome, cloud_gate_run.CloudCompleted)
+        first, first_extra, second, second_extra = boxes
+        self.assertCountEqual(first_extra, first[6:])
+        self.assertCountEqual(second_extra, second[6:])
+        self.assertCountEqual([job.module for job in outcome.run.jobs if job.returncode], first[:6])
+        self.assertFalse(outcome.run.passed)
 
     def test_slow_box_estimate_that_fits_uses_one_box(self) -> None:
         outcome, boxes, _ = self.run_gate_with_slow_history(600)
