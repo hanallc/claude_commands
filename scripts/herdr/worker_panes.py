@@ -1520,6 +1520,7 @@ def worker_dispatch_state(row: staff.StaffRow, run: Path,
                           detached: RunningDetachedWorkers | DetachedWorkAtUse = DetachedWorkAtUse.READ,
                           record: staff.StaffSnapshot | None = None, related_runs: Sequence[Path] = (),
                           read: Callable[[Path], dict[str, object]] = run_state,
+                          codex: Callable[[], herdr.CodexConversations] | None = None,
                           ) -> WorkerDispatchState:
     """Check the worker lock, detached runs, and all saved passes for this worker."""
 
@@ -1543,7 +1544,7 @@ def worker_dispatch_state(row: staff.StaffRow, run: Path,
         passed = worker_pass(row, run, record=record)
         if passed:
             return _pass_dispatch_state(row, run, passed, passed.get("status"), passed.get("instance_id"),
-                                        live_runs_checked=False)
+                                        live_runs_checked=False, codex=codex)
         passes = []
     else:
         passes = [(directory, item) for directory in dict.fromkeys((run, *related_runs))
@@ -1555,18 +1556,18 @@ def worker_dispatch_state(row: staff.StaffRow, run: Path,
         if (not isinstance(latest, progress_history.RecordedDispatch)
                 or latest.status is progress_history.DispatchDetailNotRecorded.UNRECORDED):
             return ReleasedWorkerPass.NO_PROMPT_DELIVERED
-        return _pass_dispatch_state(row, run, {}, latest.status, latest.instance_id, live_runs_checked=False)
+        return _pass_dispatch_state(row, run, {}, latest.status, latest.instance_id, live_runs_checked=False, codex=codex)
 
     passes.sort(key=lambda item: _pass_started_at(item[1]), reverse=True)
     directory, passed = passes[0]
     newest = _pass_dispatch_state(row, directory, passed, passed.get("status"), passed.get("instance_id"),
-                                  live_runs_checked=True)
+                                  live_runs_checked=True, codex=codex)
     if isinstance(newest, DispatchHoldsWorker):
         return newest
     for directory, passed in passes[1:]:
         if passed.get("status") == "active":
             state = _pass_dispatch_state(row, directory, passed, "active", passed.get("instance_id"),
-                                         live_runs_checked=True)
+                                         live_runs_checked=True, codex=codex)
             if isinstance(state, DispatchHoldsWorker):
                 return state
     return newest
@@ -1635,7 +1636,8 @@ def last_transcript_turn_event(source: Path, identity: str, since: float) -> Tra
         return None
 
 
-def _worker_turn_ended(row: staff.StaffRow, reason: str | CompletionRecovery, passed: dict[str, object]) -> bool:
+def _worker_turn_ended(row: staff.StaffRow, reason: str | CompletionRecovery, passed: dict[str, object], *,
+                       codex: Callable[[], herdr.CodexConversations] | None) -> bool:
     """Prove from the worker itself that its turn ended and its process is gone; the launcher is not evidence."""
     started = _pass_started_at(passed)
     backend = staff.backend(row)
@@ -1652,11 +1654,13 @@ def _worker_turn_ended(row: staff.StaffRow, reason: str | CompletionRecovery, pa
     if last is None or last.error is None:
         return False
     # A live worker process or app-server thread, with or without its launcher, keeps the pass.
-    return isinstance(herdr.read_conversation(str(row.current_session), "codex"), herdr.StoppedConversation)
+    snapshot = codex() if codex is not None else None
+    return isinstance(herdr.read_conversation(str(row.current_session), "codex", codex=snapshot), herdr.StoppedConversation)
 
 
 def _pass_dispatch_state(row: staff.StaffRow, run: Path, passed: dict[str, object], status: object,
-                         dispatch: object, *, live_runs_checked: bool) -> WorkerDispatchState:
+                         dispatch: object, *, live_runs_checked: bool,
+                         codex: Callable[[], herdr.CodexConversations] | None) -> WorkerDispatchState:
     # A stopped pass gets no DONE: result delivery refuses it, so a held reply would hold the worker for ever.
     if status in ("canceled", "interrupted"):
         return ReleasedWorkerPass.ENDED
@@ -1675,7 +1679,7 @@ def _pass_dispatch_state(row: staff.StaffRow, run: Path, passed: dict[str, objec
                                                0 if started_at == float("-inf") else started_at, live_runs_checked))
         if isinstance(hold, Kept):
             parked = progress_history.parked_worker_pass(passed)
-            if not parked and _worker_turn_ended(row, hold.reason, passed):
+            if not parked and _worker_turn_ended(row, hold.reason, passed, codex=codex):
                 return ReleasedWorkerPass.WORKER_ENDED
             return DispatchHoldsWorker(hold.reason, parked=parked)
         if active:

@@ -2420,11 +2420,12 @@ def _worker_detached_work(record: staff.StaffSnapshot, runs: unit_runs.LauncherR
 def _worker_dispatch_state(row: staff.StaffRow, record: staff.StaffSnapshot, detached: session_state.RunningDetachedWork,
                            lock: worker_panes.WorkerLockHold | worker_panes.WorkerLockAtUse = worker_panes.WorkerLockAtUse.ACQUIRE, *,
                            read: Callable[[Path], dict[str, object]] = worker_panes.run_state,
+                           codex: Callable[[], herdr.CodexConversations] | None = None,
                            ) -> worker_panes.WorkerDispatchState:
     run, *related = detached.launcher_runs.by_worker[row.id]
     try:
         return worker_panes.worker_dispatch_state(row, run, lock, detached=detached, record=record,
-                                                  related_runs=related, read=read)
+                                                  related_runs=related, read=read, codex=codex)
     except (OSError, ValueError) as error:
         detail = " ".join(str(error).splitlines())
         unit_runs.report_anomaly(f"anomaly: {row.name}: {detail}")
@@ -4324,7 +4325,8 @@ def list_all_workers(record: staff.StaffSnapshot, *, selection: WorkerFilter = W
         row.parent.id for row in workers if isinstance(row.parent, staff.ReportsTo))
         for state in worker_panes.observe(parent_id, record)} if selection is not WorkerFilter.ALL or not as_json else {}
     listing: list[dict[str, object]] = []
-    with progress_history.dispatch_reads(record, ()):
+    with herdr.observation_snapshot(), progress_history.dispatch_reads(record, ()):
+        codex = cache(herdr.codex_conversations)
         for row in workers:
             parent = record.parent_of(row)
             saved = dispatches.by_worker.get(row.id, WorkerDispatchRecord({}, 0))
@@ -4339,7 +4341,7 @@ def list_all_workers(record: staff.StaffSnapshot, *, selection: WorkerFilter = W
             elif isinstance(row.paused, staff.Paused):
                 status = "paused"
             work = "busy" if status == "active" else "idle" if status in ("completed", "error", "canceled", "interrupted", "paused", "exited") else "unknown"
-            dispatch = _worker_dispatch_state(row, record, detached, read=read)
+            dispatch = _worker_dispatch_state(row, record, detached, read=read, codex=codex)
             observed = states.get(row.id)
             if observed is None and isinstance(dispatch, worker_panes.DispatchHoldsWorker) and dispatch.parked:
                 found = worker_panes.observe_worker(parent.id, row, record)
@@ -4416,10 +4418,11 @@ def list_workers(parent: StaffId, record: staff.StaffSnapshot, *, as_json: bool 
     dispatches = (_recorded_worker_dispatches(record, runs=observed.runs)
                   if as_json else RecordedWorkerDispatches({}, {}))
     runs = dict.fromkeys((*observed.runs, *(path for paths in directories.by_worker.values() for path in paths)))
-    with progress_history.dispatch_reads(record, runs):
+    with herdr.observation_snapshot(), progress_history.dispatch_reads(record, runs):
+        codex = cache(herdr.codex_conversations)
         states = observed.states if as_json else sorted(observed.states, key=lambda state: not _open_worker(state))
         for state in states:
-            dispatch_state = _worker_dispatch_state(state.row, record, detached)
+            dispatch_state = _worker_dispatch_state(state.row, record, detached, codex=codex)
             pane, displayed_state = _worker_pane_state(state, dispatch_state)
             parked = displayed_state == "parked"
             if not _listed_worker(state, selection, parked=parked):

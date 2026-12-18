@@ -7468,6 +7468,29 @@ class WorkerCommandTests(unittest.TestCase):
                 self.assertEqual({row["id"] for row in rows}, {first.id, second.id})
                 self.assertEqual(errors, "")
 
+    def test_worker_lists_share_one_codex_scan_for_three_held_passes(self) -> None:
+        rows = [self.fixture.worker(name, family="codex") for name in ("impl", "impl2", "impl3")]
+        for row in rows:
+            dispatch = progress_history.begin_dispatch(self.run_dir, slot=row.name, phase="8", role="impl",
+                worker_name=row.name, worker_id=row.id, launcher_command=[], prompt=self.prompt, kind="impl", lens="")
+            progress_history.save_dispatch_delivery(self.run_dir, dispatch,
+                pass_recorder.DispatchDelivery("Work.", dispatch, str(self.run_dir / f"{row.name}.md")))
+        record = staff.snapshot()
+        for all_parents, live in ((True, rows[0]), (False, rows[1])):
+            snapshot = herdr.CodexConversations({str(live.current_session): (123,)}, ())
+            with (self.subTest(all_parents=all_parents),
+                  patch.object(worker_panes, "observe", return_value=[worker_panes.ClosedWorker(row) for row in rows]),
+                  patch.object(worker, "pass_reply_evidence", return_value=worker_panes.Kept("awaits completion")),
+                  patch.object(worker_panes, "last_transcript_turn_event",
+                               return_value=worker_panes.TranscriptTurnEvent(time.time(), "")) as tail,
+                  patch.object(herdr, "codex_conversations", return_value=snapshot) as scan):
+                listing = (worker.list_all_workers(record) if all_parents
+                           else worker.list_workers(self.fixture.parent.id, record))
+                self.assertEqual(tail.call_count, 3)
+                scan.assert_called_once_with()
+                self.assertEqual({item["name"]: item["work"] for item in listing},
+                                 {row.name: "busy" if row == live else "idle" for row in rows})
+
     def test_list_all_reads_each_record_once_without_live_calls(self) -> None:
         _first, _second, paths = self.recorded_list_fixture()
         reads: list[Path] = []
