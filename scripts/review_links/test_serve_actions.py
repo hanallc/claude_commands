@@ -214,7 +214,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             change_page.recover_question_answers(restarted)
         sent.assert_called_once()
         self.assertEqual(sent.call_args.kwargs["purpose"], "alert")
-        self.assertIn(change_page.UNSENT_QUESTION, sent.call_args.args[2])
+        self.assertIn(change_page.UNSENT_QUESTION, cast(str, sent.call_args.args[2]))
         record.assert_called_once()
         recovered = cast(change_page.MessageDelivery, record.call_args.args[0])
         assert isinstance(recovered.page, change_page.UserQuestionPage)
