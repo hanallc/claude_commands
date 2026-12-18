@@ -684,8 +684,8 @@ PLACEMENT_REASON_TEXT = {
     "linux_only": "this step runs only on Linux",
     "offload_exclude": "the target excludes this step",
 }
-GATE_SPENDING_REASONS = {"daily_limit": "the daily spending limit is reached",
-                         "monthly_limit": "the monthly spending limit is reached"}
+GATE_SPENDING_REASONS = {"daily_limit": "the daily spending limit has no room for this gate now",
+                         "monthly_limit": "the monthly spending limit has no room for this gate now"}
 
 
 def candidate_reason_words(reason: str) -> str:
