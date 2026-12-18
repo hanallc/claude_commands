@@ -150,7 +150,9 @@ class GateFolderGuardTests(unittest.TestCase):
             if name.startswith(".removing-") and not stages:
                 stages.append(suite / name)
                 # The writer still has the module directory as its working directory.
-                _ = writer.communicate(input=b"x", timeout=TEST_HANG_GUARD_SECS)
+                assert writer.stdin is not None
+                _ = writer.stdin.write(b"x")
+                self.assertEqual(writer.communicate(timeout=TEST_HANG_GUARD_SECS), (b"", b""))
                 self.assertEqual(writer.returncode, 0)
             rmdir(path, dir_fd=dir_fd)
 
@@ -160,11 +162,9 @@ class GateFolderGuardTests(unittest.TestCase):
             request = build_folders.BuildFolderSpec(kind="tool", parent=suite, purpose="m0001", suffix_length=0)
             with (mock.patch.object(os, "rmdir", side_effect=write_after_listing),
                   gate.module_folder(recovery, request) as module):
-                writer = subprocess.Popen(
+                writer = self.enterContext(launch(
                     [sys.executable, "-IS", "-c", "import os; os.read(0, 1); open('late', 'w').close()"],
-                    cwd=module, stdin=subprocess.PIPE, start_new_session=True)
-                self.addCleanup(writer.wait, timeout=TEST_HANG_GUARD_SECS)
-                self.addCleanup(writer.kill)
+                    cwd=module, stdin=subprocess.PIPE))
                 raise GateRefused("original failure")
         self.assertEqual(len(stages), 1, errors.getvalue())
         self.assertIn(str(stages[0]), errors.getvalue())
