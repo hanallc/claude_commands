@@ -452,9 +452,11 @@ The recorded note shows **Showrunner: <note>**, and the row returns to the count
 Feedback uses the existing question delivery record and startup recovery.
 Works and Does not work save the text from **Comment, question or feedback** as their comment.
 The server retains its verdict rules for text that starts with `works` or `fine`.
-The server manages delivery; the page shows no delivery notes, links, or resend controls.
-The server sends each message once to each recipient through `send.py`.
-`send.py` retries a failed relay up to `delivery_tries` times from `config/review_links.conf`, including the first send.
+The server manages delivery. The page shows no delivery notes, links, or resend controls.
+The server calls `send.py` once per recipient.
+For an unconfirmed relay, `send.py` counts the first send and later attempts up to `delivery_tries` in `config/review_links.conf`.
+Later attempts check for a receipt without another relay.
+`send.py` does not retry an ordinary failure.
 A `QUEUED:` result counts as kept and needs no retry.
 After the send fails, the server alerts the tab's showrunner once to pass the saved answer on by hand.
 The server resolves every staff recipient ID to its current session for each send.

@@ -4109,7 +4109,7 @@ The answer keeps the existing ETA.
 The server sends the answer to the item's saved producer and the picture owner.
 One staff id receives one message if it serves both roles.
 The server resolves each recipient to its current session and calls `send.py` once.
-Only `send.py` controls relay retries.
+`send.py` does not retry an ordinary failure.
 An answer message gives the verdict and any feedback.
 **Send Feedback** asks the recipients to show the user a new picture unless the feedback asks them to skip it.
 Words with **Approved** add a change line: if the words imply a change, the owner answers with a changed picture.
@@ -4680,7 +4680,8 @@ The page has no Resend or Retry buttons.
 
 Each page render reads `feedback_rows` once to set the height of the feedback boxes.
 Review calls `send.py` once per recipient for each delivery, including new questions, List feedback, Go decisions, and scheduled notices.
-Only `send.py` checks an unconfirmed relay again.
+`send.py` counts unconfirmed relay attempts up to the configured limit.
+It does not retry an ordinary failure.
 The `delivery_tries` limit in `config/review_links.conf` defaults to three attempts, including the first send.
 Later attempts check the receipt without another relay.
 Review does not use `delivery_pause_seconds`.
@@ -4697,7 +4698,7 @@ For a Review send, `PENDING` means the message may have arrived.
 Codex queue retries reuse the same client message ID.
 A timeout before the queue request reaches the socket is a definite failure.
 The server stops delivery for that recipient.
-After a final failure, the server alerts the showrunner who owns the item's tab.
+After an ordinary failure or an exhausted relay, the server alerts the showrunner who owns the item's tab.
 For a Review producer tab without a showrunner, the server uses the configured routing alert duty.
 For a List question, the item owner determines the alert route.
 If the showrunner is the failed recipient, the server records the failure without sending an alert.

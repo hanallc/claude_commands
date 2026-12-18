@@ -6359,6 +6359,24 @@ addEventListener('DOMContentLoaded', async () => {
         alert.assert_called_once()
         self.assertIn(producer, cast(str, alert.call_args.args[2]))
 
+    def test_exhausted_notice_alerts_and_sends_the_other_notice(self) -> None:
+        from scripts.message.send import RELAY_FAILED
+        from scripts.review_links import delivery_stops
+
+        body, producer, showrunner, receipt = self.scheduled_notice_fixture()
+        failed = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("failed", RELAY_FAILED, ""))
+        sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
+        with (patch.object(unrouted_alert, "message_outcome", side_effect=[(failed, RELAY_FAILED), (sent, "")]) as send,
+              patch.object(delivery_stops, "record") as stop,
+              patch.object(unrouted_alert, "send_message") as alert):
+            reply = self.new_item_http(body, finished=True)
+        self.assertEqual(reply.status, 200, reply.body)
+        self.assertEqual([attempt.args[0] for attempt in send.call_args_list], [producer, showrunner])
+        self.assertEqual(cast(dict[str, object], json.loads(receipt.read_text()))["confirmed"], [showrunner])
+        stop.assert_called_once_with(1, ANY, 1)
+        alert.assert_called_once()
+        self.assertIn(producer, cast(str, alert.call_args.args[2]))
+
     def test_scheduled_retry_and_restart_send_only_unconfirmed_notices(self) -> None:
         body, producer, showrunner, receipt = self.scheduled_notice_fixture()
         sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))

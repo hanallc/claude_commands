@@ -462,7 +462,10 @@ The key file replacement syncs its content and directory before the next step st
 
 For an unconfirmed agent relay, each retry checks for a receipt without another relay.
 Review calls `send.py` once per recipient.
-For Review, `send.py` uses `delivery_tries` from `review_links.conf`. The default is three attempts, including the first send.
+For Review, `send.py` counts unconfirmed relay attempts up to `delivery_tries` in `review_links.conf`.
+The default is three attempts, including the first send.
+`send.py` does not retry an ordinary failure.
+The Review server alerts the showrunner after an ordinary failure or when the relay reaches the limit.
 Other sends allow `result_push_retries` from `detached_runs.conf` after the first send.
 The sender counts an older claim without a count as one send.
 At the limit, the sender saves a resolved failure and blocks later sends for that key and recipient.

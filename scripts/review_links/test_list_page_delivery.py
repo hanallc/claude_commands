@@ -758,6 +758,29 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 self.assertIsNone(re.search(r'<tbody data-list-item [^>]+data-number="'+str(destination.number)+r'"[^>]*>',
                                             done_page))
 
+    def test_repair_alerts_only_the_failed_producer_when_the_owner_is_held(self) -> None:
+        from scripts.review_links import delivery_stops
+
+        item = self.file_repaired_report("Check the menu")
+        fields = self.fields(item, "not works", words="The menu still hides choices.")
+        delivery = list_page.submit(self.root / "reviews", urlencode(fields))
+
+        def send(recipient: staff.StaffId, *_args: str, **_options: str) -> change_page.DeliveryOutcome:
+            if recipient == DWIGHT.id:
+                raise OSError("The producer is unavailable.")
+            return change_page.DeliveryUnconfirmed(held=True)
+
+        with (patch.object(change_page, "send_to_staff", side_effect=send) as sender,
+              patch.object(delivery_stops, "record") as stop,
+              patch.object(list_page, "alert_showrunners", return_value=(OTHER,)),
+              patch.object(change_page, "alert_delivery_failures", return_value=True) as alert):
+            outcome = list_page.deliver_with_outcome(delivery)
+        self.assertCountEqual([attempt.args[0] for attempt in sender.call_args_list], [DWIGHT.id, OWNER.id])
+        stop.assert_called_once_with(1, mock.ANY, 1)
+        alert.assert_called_once()
+        self.assertEqual(alert.call_args.args[0], [change_page.DeliveryFailure(DWIGHT.id, "The producer is unavailable.")])
+        self.assertIsInstance(outcome, change_page.FailedDelivery)
+
     def test_repair_feedback_recovers_after_pending_or_partial_delivery(self) -> None:
         root = self.root / "reviews"
         words = "The menu still hides the last choice."
