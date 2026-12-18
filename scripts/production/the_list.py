@@ -3175,17 +3175,29 @@ def _studio_refusal(keeper: staff.StaffId, identity: str, enabled: bool, *,
 
 def close_refusal_from_for_you(owner: staff.StaffId, filename: str, episode: str) -> None:
     """Close the refusal shown on the card and its Studio item if it has one."""
-    with update_registration.wrap_question_locks(owner):
+    def read_refusal() -> update_registration.QuestionRecord:
         record = _read_list_question_source(owner, filename, staff.snapshot())
         if (not isinstance(record, update_registration.QuestionRecord) or "permission_refusals" not in record.item
                 or update_registration.staff_question_exchange_id(record.item) != episode):
             raise ListError("The refusal question changed. Refresh For you.")
+        return record
+
+    before = read_refusal()
+    saved = refusal_studio_item(before, require_receipt=False) if before.status != "closed" else None
+    guarded = open_question_ids(saved[1]) if saved is not None else frozenset[str]()
+    with ExitStack() as locks:
+        if saved is not None:
+            path = item_store(saved[0].keeper).path(saved[1].id)
+            _ = locks.enter_context(_question_locks(path, guarded))
+        _ = locks.enter_context(update_registration.wrap_question_locks(owner))
+        record = read_refusal()
         if record.status == "closed":
             return
-        saved = refusal_studio_item(record, require_receipt=False)
+        if record != before or refusal_studio_item(record, require_receipt=False) != saved:
+            raise ListError("The refusal question changed. Refresh For you.")
         prompt = (update_registration.staff_question_source_key(record), episode)
         if saved is not None and saved[1].state is not ItemState.CLOSED and _refusal_prompt(saved[1]) == prompt:
-            _ = close(saved[0].keeper, saved[1].id, "Closed in For you.", source=PAGE_SOURCE)
+            _ = close(saved[0].keeper, saved[1].id, "Closed in For you.", source=PAGE_SOURCE, guarded=guarded)
             return
         try:
             with update_registration.save_studio_refusal_end(record, now(), PAGE_SOURCE):
@@ -8444,6 +8456,7 @@ def _close_staff_question(keeper: staff.StaffId, identity: str, key: str, words:
 
 
 def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
+          guarded: frozenset[str] | None = None,
           notice: PageItemNotice | NoPageRequest = NoPageRequest.ABSENT,
           assigned_to: staff.StaffId | AllItems | ListCloseCaller = AllItems.INCLUDED,
           schedule_scope: ScheduleScope = ScheduleScope.UNSPECIFIED,
@@ -8455,7 +8468,10 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
         if source in PAGE_SOURCES or list_records.load(keeper, identity).question_kind is QuestionItemKind.TO_NATE:
             source = assigned_to.member.name
 
-    guarded = open_question_ids(list_records.load(keeper, identity))
+    # For you already holds these question locks and the owner lock.
+    acquire = guarded is None
+    if guarded is None:
+        guarded = open_question_ids(list_records.load(keeper, identity))
 
     def save_close(action: CloseWithoutRunSkip | SkipScheduledQuestionRun = CloseWithoutRunSkip.ORDINARY) -> ListItem:
         refusal_prompt = _refusal_prompt(list_records.load(keeper, identity)) if source == PAGE_SOURCE else None
@@ -8525,7 +8541,7 @@ def close(keeper: staff.StaffId, identity: str, words: str, *, source: str,
                                  else QuestionMove.CLOSE), refusal=refusal)
         return _record_decision(result).item
 
-    with _question_locks(item_store(keeper).path(identity), guarded):
+    with _question_locks(item_store(keeper).path(identity), guarded) if acquire else nullcontext():
         if isinstance(assigned_to, ListCloseCaller) and not studio_remove:
             current = list_records.load(keeper, identity)
             native = question_item_exchanges(current)
