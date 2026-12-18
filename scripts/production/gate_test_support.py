@@ -272,12 +272,7 @@ uv)
     exit 0
     ;;
 ssh)
-    if [[ -e $state/mac-answer ]]; then
-        cat "$state/mac-answer" || exit 1
-    else
-        printf 'ff_rc=0\nfixture-head\n'
-    fi
-    exit 0
+    exit 255
     ;;
 suite-python)
     exec __PYTHON__ "$@"
@@ -955,7 +950,6 @@ class MergeGateFixture(unittest.TestCase):
              "--unit", "fixture", "--phase", "l2",
              "--body", "Fixture checkpoint gate.",
              "--main-repo", str(self.main),
-             "--ssh", str(self.bin / "ssh"),
              *([] if callers_production or "--production" in extra else ["--production", "quiet"]),
              *extra]
         if self.suite_mode is gate.SuiteMode.TARGETED:
@@ -1024,7 +1018,6 @@ class MergeGateFixture(unittest.TestCase):
                          own_process: bool = False) -> subprocess.CompletedProcess[str]:
         arguments = [*(["--repo", str(self.checkout)] if explicit_checkout else []), "--merge-branch", "integration",
                      "--promote-only", "--main-repo", str(self.main),
-                     "--ssh", str(self.bin / "ssh"),
                      *([] if "--production" in extra else ["--production", "quiet"]), *extra]
         if own_process:
             return subprocess.run(
@@ -1121,9 +1114,7 @@ class MergeGateFixture(unittest.TestCase):
         _ = self.git(self.checkout, "push", "origin", "integration")
         tip = self.git(self.origin, "rev-parse", "refs/heads/integration")
         _ = self.save_ci_receipt(tip)
-        return gate.GateArguments(
-            main_repo=str(self.main), merge_branch="integration", production="quiet",
-            ssh=str(self.bin / "ssh"), mac_repo="~/fixture", mac_host="fixture")
+        return gate.GateArguments(main_repo=str(self.main), merge_branch="integration", production="quiet")
 
     @contextlib.contextmanager
     def release_lock_held_by_child(self) -> Generator[subprocess.Popen[str], None, None]:

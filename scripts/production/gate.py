@@ -57,7 +57,6 @@ import compileall
 import fcntl
 from functools import cache, partial
 import hashlib
-import inspect
 from importlib import import_module
 import importlib.util
 import json
@@ -191,9 +190,6 @@ class GateArguments(argparse.Namespace):
     body: str = "The full suite verified this checkpoint."
     promote: bool = False
     main_repo: str = "~/.claude"
-    ssh: str = "ssh"
-    mac_host: str = "mac"
-    mac_repo: str = "~/.claude"
     module_time_limit_s: float = DEFAULT_MODULE_TIME_LIMIT_S
     affected: bool = False
     tests_only: bool = False
@@ -3198,15 +3194,6 @@ def check_promotion(repo: Path, target: str) -> None:
             raise GateRefused(refusal)
 
 
-def promotion_tracked_check() -> str:
-    """Send the same function to a Mac without repository Python modules."""
-    return ("import json, os, stat, subprocess, sys, tempfile\nfrom pathlib import Path\n"
-            + inspect.getsource(matching_worktree_entries)
-            + inspect.getsource(promotion_edit_conflict)
-            + "reason = promotion_edit_conflict(Path.cwd(), *sys.argv[1:3])\n"
-            + "if reason: print(reason)\nraise SystemExit(bool(reason))\n")
-
-
 @dataclass(frozen=True)
 class RecordedPush:
     """The gate's exact local commit and the source and base that produced it."""
@@ -3289,9 +3276,7 @@ def checkpoint_retry_record(repo: Path, origin: str, checkpoint: str, head: str,
 
 def promote(args: GateArguments, *, release_lock_wait_s: float = RELEASE_LOCK_WAIT_S,
             release_lock_poll_s: float = 0.2) -> None:
-    from scripts.lib import waiting_rows
-    from scripts.lib import land_main
-    from scripts.lib import main_push_lock, waiting_rows
+    from scripts.lib import land_main, main_push_lock, waiting_rows
     from scripts.production import change_review, promotion
     from scripts.production.checkpoint_gate import Stop
 
@@ -3341,49 +3326,12 @@ def promote(args: GateArguments, *, release_lock_wait_s: float = RELEASE_LOCK_WA
 
         try:
             if args.legacy_direct_main:
-                published = promotion.publish_legacy_main(source, target, install,
-                                                          change_review.production_doc(args.production))
+                _ = promotion.publish_legacy_main(source, target, install, change_review.production_doc(args.production))
             else:
                 document = change_review.production_doc(args.production)
-                published = promotion.publish(promotion.CollectedCi(document), source, args.merge_branch, target, install)
+                _ = promotion.publish(promotion.CollectedCi(document), source, args.merge_branch, target, install)
         except (Stop, change_review.ChangeReviewError, land_main.LandError, ValueError) as error:
             raise GateRefused(str(error)) from error
-    promote_mac(args, main_repo, published)
-
-
-def promote_mac(args: GateArguments, main_repo: Path, published: promotion.PublishedMain) -> None:
-    from scripts.lib import waiting_rows
-    from scripts.agents import remote
-    from scripts.mac_test import mac_transport
-
-    promoted = published.sha
-    # Retain shell expansion of ~, while quoting arbitrary non-home paths.
-    mac_repo = str(args.mac_repo)
-    remote_path = '"$HOME"/' + shlex.quote(mac_repo[2:]) if mac_repo.startswith("~/") else shlex.quote(mac_repo)
-    check = "python3 -c " + shlex.quote(promotion_tracked_check()) + f" {shlex.quote(promoted)}"
-    waiting = shlex.quote(waiting_rows.WAITING_PATHS)
-    remote = (f"(cd {remote_path} && "
-              "git fetch -q origin +refs/heads/main:refs/remotes/origin/main && "
-              f"if git merge-base --is-ancestor {shlex.quote(promoted)} HEAD; then "
-              "if [ -f scripts/lib/waiting_rows.py ]; "
-              "then scripts/lib/py scripts/lib/waiting_rows.py fast-forward HEAD; fi; "
-              "elif [ -f scripts/lib/waiting_rows.py ]; "
-              f"then {check} {waiting} && scripts/lib/py scripts/lib/waiting_rows.py fast-forward {shlex.quote(promoted)}; "
-              f"else {check} && git merge --ff-only -q {shlex.quote(promoted)}; fi); rc=$?; "
-              "printf 'ff_rc=%s\\n' \"$rc\"; exit 0")
-    try:
-        result = mac_transport.run_mac_command([args.ssh, args.mac_host], remote,
-            lambda argv: subprocess.run(argv, cwd=main_repo, stdin=subprocess.DEVNULL, capture_output=True,
-                                        check=False, timeout=25),
-            marker=mac_transport.MacStatusMarker.FAST_FORWARD)
-    except (GateRefused, KeyboardInterrupt, OSError, subprocess.SubprocessError) as error:
-        raise GateRefused(f"main promoted to {promoted}; Mac fast-forward failed: {error}") from error
-    print(result.stdout, end="", flush=True)
-    if not isinstance(result, mac_transport.MacCommandExited) or result.status != 0:
-        detail = "; ".join(result.stdout.splitlines() + result.stderr.splitlines())
-        status = (f"ff_rc={result.status}" if isinstance(result, mac_transport.MacCommandExited)
-                  else f"no confirmed status (SSH exit={result.ssh_status})")
-        raise GateRefused(f"main promoted to {promoted}; Mac fast-forward failed: {status}; {detail}; the claude-sync job on the Mac retries within 15 minutes")
 
 
 @contextmanager
@@ -6008,9 +5956,6 @@ def parse_gate_arguments(arguments: Sequence[str], parser: argparse.ArgumentPars
                             help="the production staff name (default: the calling showrunner's)")
     _ = parser.add_argument("--promote", action="store_true")
     _ = parser.add_argument("--main-repo", "--main-checkout", default=GateArguments.main_repo)
-    _ = parser.add_argument("--ssh", default=GateArguments.ssh)
-    _ = parser.add_argument("--mac-host", default=GateArguments.mac_host)
-    _ = parser.add_argument("--mac-repo", default=GateArguments.mac_repo)
     _ = parser.add_argument("--tests-only", action="store_true")
     _ = parser.add_argument("--affected", action="store_true", help="run affected tests in a temporary test folder")
     _ = parser.add_argument("--nightly", action="store_true", help="fetch and fully test origin/<merge-branch> in a shared clone")
@@ -6020,7 +5965,7 @@ def parse_gate_arguments(arguments: Sequence[str], parser: argparse.ArgumentPars
     _ = parser.add_argument("--nightly-report", action="store_true",
                             help="report the scheduled type check to the production owner")
     _ = parser.add_argument("--promote-only", action="store_true",
-                            help="promote origin/<merge-branch> to main and the Mac with a collected CI verdict")
+                            help="promote origin/<merge-branch> to main with a collected CI verdict")
     _ = parser.add_argument(OUTSIDE_DAILY_LIMIT_FLAG, dest="daily_limit_words", default="",
                             help="nate's words that put this run outside daily_limit_usd; monthly_limit_usd still counts it")
     args = parser.parse_args(arguments, namespace=GateArguments(repo=repo_default))

@@ -31,7 +31,6 @@ class CommandOutput:
 
 class MacStatusMarker(Enum):
     RC = "rc="
-    FAST_FORWARD = "ff_rc="
     APPEND_RC = "append rc"
 
 
