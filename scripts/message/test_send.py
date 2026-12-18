@@ -3016,6 +3016,34 @@ class SendTests(SendFixture):
         self.assertEqual(result.outcome, "sent", result.detail)
         self.assertEqual([m.to for m in self.relayed], [address])
 
+    def test_busy_director_cannot_keep_a_socket_reply_without_a_notice_address(self) -> None:
+        _ = self.director_batch()
+        address = f"uds:{self.root / 'recipient.sock'}"
+        with (mock.patch.object(send, "sender_stamp", return_value=send.UnavailableSender()),
+              mock.patch.object(review_hold, "pause_lock", side_effect=OSError(errno.EBUSY, "busy")) as lock,
+              mock.patch.object(review_hold, "start_kept_delivery") as start):
+            result = self.send("--to", address, "--from", "unknown", "--text", "Busy reply")
+            lock.assert_called()
+            self.assertEqual(result.outcome, "failed", result.detail)
+            self.assertIn("no address for a delivery notice", result.detail)
+            start.assert_not_called()
+        archive, = (send.STATE / "undelivered-replies").glob("*.jsonl")
+        self.assertEqual(send.read_queue(archive)[0]["text"], "Busy reply")
+
+    def test_send_wakes_the_worker_after_a_reply_moves_to_the_session_queue(self) -> None:
+        address = self.relay_record(42, "verify")
+        with (mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("survey")),
+              mock.patch.object(review_hold, "start_kept_delivery") as start):
+            self.assertEqual(self.send("--to", address, "--text", "Reply").outcome, "kept")
+            self.session("original", "verify")
+            _ = self.drain()
+            self.assertFalse(any((send.STATE / "unresolved-replies").glob("*.jsonl")))
+            start.reset_mock()
+            with (mock.patch.object(review_hold, "start_reply_timer_check", side_effect=send.check_reply_timers),
+                  mock.patch.object(review_hold, "kept_timer_active", return_value=False)):
+                self.assertEqual(self.send("--text", "Next send").outcome, "sent")
+            start.assert_called_once_with("session:original")
+
     def test_send_wakes_the_worker_when_a_reply_timer_disappears(self) -> None:
         address = self.relay_record(42, "verify")
         with (mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("survey")),

@@ -8314,7 +8314,7 @@ def submit_peer_copy(options: Options) -> Result:
 
 def send(options: Options) -> Result:
     review_hold.prepare_message_keys(STATE)
-    if any((STATE / "unresolved-replies").glob("*.jsonl")):
+    if any((STATE / "unresolved-replies").glob("*.jsonl")) or any((STATE / "queue").glob("*.jsonl")):
         review_hold.start_reply_timer_check()
     if options.peer_receipt:
         return submit_peer_copy(options)
@@ -11878,6 +11878,8 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             if (isinstance(error, OSError) and error.errno in (errno.EBADF, errno.EAGAIN, errno.EINTR, errno.EBUSY)
                     and _can_keep_transport(options, message, pause_delivery)
                     and (not isinstance(member, staff.StaffRow) or member.id == director.id)):
+                if (no_notice := reply_without_notice()) is not None:
+                    return report(no_notice)
                 saved = keep_after_busy_lock(message, options, director, membership, started, str(error), keeps=True)
                 return report(QueuedHandoff("kept", saved.detail))
             return _pause_error(destination, error)
@@ -12590,21 +12592,36 @@ def run_release_worker(folder: Path, descriptor: int, owner_unit: str = "") -> i
 def check_reply_timers() -> None:
     """Check timers outside the send process. One worker scans all replies."""
     at = now()
-    for path in (STATE / "unresolved-replies").glob("*.jsonl"):
-        identity = staff.StaffId(RELAY_REPLY_PREFIX + path.stem)
-        try:
-            rows = _read_queue_rows(path)
-            if len(rows) != 1 or not isinstance(rows[0], ReadableQueueRow):
+    for folder in ("unresolved-replies", "queue"):
+        for path in (STATE / folder).glob("*.jsonl"):
+            try:
+                rows = _read_queue_rows(path)
+            except (OSError, ValueError):
                 continue
-            start = datetime.fromisoformat(rows[0].message["time"])
-            retry = review_hold.kept_marker(identity).with_suffix(".retry")
-            deadline = float(retry.read_text().split()[0]) if retry.exists() else start.timestamp() + 60
-            if at < start + timedelta(minutes=15) and deadline > at.timestamp() and review_hold.kept_timer_active(identity, deadline):
-                continue
-        except (OSError, ValueError, IndexError):
-            pass
-        review_hold.start_kept_delivery(identity)
-        return
+            for row in rows:
+                if not isinstance(row, ReadableQueueRow):
+                    continue
+                entry = row.message
+                if folder == "queue":
+                    if not entry.get("socket_reply") or not active_kept(entry):
+                        continue
+                    owner = _saved_mailbox_key(entry)
+                    if not owner.startswith((STAFF_PREFIX, SESSION_PREFIX, CODEX_PREFIX)):
+                        continue
+                    identity = staff.StaffId(owner.removeprefix(STAFF_PREFIX))
+                else:
+                    identity = staff.StaffId(RELAY_REPLY_PREFIX + path.stem)
+                try:
+                    start = datetime.fromisoformat(entry["time"])
+                    retry = review_hold.kept_marker(identity).with_suffix(".retry")
+                    deadline = float(retry.read_text().split()[0]) if retry.exists() else start.timestamp() + 60
+                    if (at < start + timedelta(minutes=15) and deadline > at.timestamp()
+                            and review_hold.kept_timer_active(identity, deadline)):
+                        continue
+                except (OSError, ValueError, IndexError):
+                    pass
+                review_hold.start_kept_delivery(identity)
+                return
 
 
 def release_entry(argv: list[str]) -> int:

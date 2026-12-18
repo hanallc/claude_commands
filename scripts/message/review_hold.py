@@ -1817,7 +1817,9 @@ def _start_release(command: list[str]) -> None:
                 with suppress(OSError):
                     with os.fdopen(os.open(path.parent / "wake", os.O_WRONLY | os.O_NONBLOCK), "wb") as wake:
                         _ = wake.write(b"x")
-                owner = resources.enter_context((path.parent / "owner").open("a"))
+            if command[2:3] in (["deliver-kept"], ["release-producer-batch"], ["check-reply-timers"]):
+                lock_name = "reply-timer-check" if command[2] == "check-reply-timers" else "owner"
+                owner = resources.enter_context((release_inbox() / lock_name).open("a"))
                 try:
                     fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
