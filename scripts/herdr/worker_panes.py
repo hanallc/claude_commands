@@ -1253,21 +1253,15 @@ class PromptMatch(Enum):
 
 
 def transcript_record_cursors(
-    source: Path, stream: str, matches_prompt: Callable[[str], PromptMatch], *,
-    checkpoints: tuple[TranscriptCursor, ...] = (),
+    source: Path, stream: str, matches_prompt: Callable[[str], PromptMatch],
 ) -> Generator[tuple[dict[str, object] | worker_admission.TornTranscriptRecord, TranscriptCursor]]:
     """Keep only reply evidence during the reverse scan. Replay it in order at the prompt."""
-    saved = {item.position: item for item in checkpoints if item.stream == stream}
 
     def line_cursor(end: int, line: bytes) -> TranscriptCursor:
         # Count the final newline even when the writer has not added it yet.
         if not line.endswith(b"\n"):
             line += b"\n"
             end += 1
-        # Earlier readers could save the last record without its newline.
-        previous = saved.get(end - 1)
-        if previous is not None and previous.digest == hashlib.sha256(line[:-1]).hexdigest():
-            return previous
         return TranscriptCursor(stream, end, hashlib.sha256(line).hexdigest())
 
     with open_transcript(source) as reader:

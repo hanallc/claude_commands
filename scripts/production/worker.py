@@ -548,7 +548,7 @@ def _dispatch_transcript(
             return worker_panes.PromptMatch.NONE
         return worker_panes.PromptMatch.OTHER
 
-    records = worker_panes.transcript_record_cursors(source, stream, matches_prompt, checkpoints=checkpoints)
+    records = worker_panes.transcript_record_cursors(source, stream, matches_prompt)
     failure, matched = _read_transcript(records, exact, fallback, previous=checkpoints)
     receipt = exact.finish(failure, extends_saved=previous in matched,
                            notice_positions=notice_positions, matched_cursors=matched)
