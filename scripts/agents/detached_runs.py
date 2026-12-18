@@ -1365,10 +1365,6 @@ def _has_accepted_result(record: Mapping[str, object]) -> bool:
     return "delivered_at" in record or (isinstance(delivery, str) and _result_delivery_accepted(delivery))
 
 
-def _old_result_pending(record: Mapping[str, object]) -> bool:
-    return record.get("completion_pending") is True and not _has_accepted_result(record)
-
-
 def _reap_orphans_locked(runs: Path, worker: str = "", *, only: Path | None = None) -> OrphanReapResult:
     """Reap orphan records while the caller holds the runs-folder admission lock."""
     now = time.time()
@@ -1387,14 +1383,16 @@ def _reap_orphans_locked(runs: Path, worker: str = "", *, only: Path | None = No
             # Remove the old jobs so the folder finisher can exit.
             for suffix in (".delivery-job", ".json", ".signaled"):
                 _remove_command_marker(queue / path.with_suffix(suffix).name)
-            if _old_result_pending(raw):
+            if raw.get("completion_pending") is True:
                 try:
                     with record_lock(path):
                         record = _read_record(path)
-                        if record["status"] == "finished" and _old_result_pending(record):
-                            result.pending_completions[path] = _worker_result_message(record, command_result(record))
+                        if record["status"] == "finished" and record.get("completion_pending") is True:
+                            del record["completion_pending"]
+                            write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
+                            print(f"detached_runs: {record['run_id']}: old pending result dropped", file=sys.stderr)
                 except (OSError, ValueError, SystemExit) as error:
-                    print(f"detached_runs: {path.stem}: cannot recover the pending result: {error}", file=sys.stderr)
+                    print(f"detached_runs: {path.stem}: cannot clear the old pending result: {error}", file=sys.stderr)
             continue
         supervisor_alive = _supervisor_alive(path, raw)
         try:
@@ -1536,7 +1534,7 @@ def _prune_finished_locked(runs: Path) -> list[str]:
         with record_lock(path):
             current = worker_lifecycle.read_json_object(path)
             if (current.get("run_id") != run_id or current.get("status") != "finished"
-                    or current.get("stop_notice_id") or _old_result_pending(current) or _finished_within(path, current)):
+                    or current.get("stop_notice_id") or _finished_within(path, current)):
                 continue
             if _has_saved_cgroup(current) and not _command_has_ended(current, _integer(current.get("pid"))):
                 continue
@@ -2730,10 +2728,8 @@ def _worker_result_message(record: RunRecord, result: CommandResult) -> str:
 def _send_result(path: Path, record: RunRecord, text: str) -> None:
     from scripts.message import send, session_send
 
-    pending = _old_result_pending(record)
-    key = ("--key", f"detached-run:{record['run_id']}", "--once-per-key") if pending else ()
     options = send.parse(session_send.send_arguments(
-        "--to", record["staff_id"], "--from", "detached-runs", "--text", text, *key, urgent=False))
+        "--to", record["staff_id"], "--from", "detached-runs", "--text", text, urgent=False))
     with contextlib.ExitStack() as locks:
         if record.get("pane_dispatch_id"):
             try:
@@ -2747,22 +2743,8 @@ def _send_result(path: Path, record: RunRecord, text: str) -> None:
             except (Exception, SystemExit) as error:
                 print(f"detached_runs: {path.stem}: cannot restore the parked worker: {error}", file=sys.stderr)
         sent = send.send(options)
-    delivery = f"{sent.outcome}: {sent.detail}"
-    if pending:
-        with record_lock(path):
-            record = _read_record(path)
-            if not _old_result_pending(record):
-                return
-            record["delivery"] = delivery
-            ended = sent.outcome in ("closed", "absent", "refused")
-            if ended or _result_delivery_accepted(delivery):
-                del record["completion_pending"]
-            write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
-            if ended:
-                print(f"detached_runs: {path.stem}: {sent.outcome}", file=sys.stderr)
-    else:
-        record["delivery"] = delivery
-        _ = _write_record(path, record)
+    record["delivery"] = f"{sent.outcome}: {sent.detail}"
+    _ = _write_record(path, record)
     if _cancels_pass(record):
         _complete_stopped_run(path, record)
 
