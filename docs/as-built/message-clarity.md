@@ -257,6 +257,9 @@ A known staff member keeps the timer while offline.
 Send requires at least three absence checks over `session_batch_minutes` before it reports a missing recipient.
 Each check requires complete staff data, both machine rosters and no live session.
 An incomplete read or an unreachable peer resets the observation window.
+Send checks the original peer address after SSH recovers. The peer reports socket errors separately from absence.
+An incomplete staff read cannot consume a notice attempt for a missing row.
+Send retains older staff messages without a known session until the staff record returns.
 Send queues each notice once and retries it up to `delivery_copy_limit` times.
 A missing socket or EACCES also limits attempts to `delivery_copy_limit`.
 After that limit, the recipient can read the original message from the queue. Send queues one notice about the socket.

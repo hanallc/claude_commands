@@ -1823,7 +1823,7 @@ def enqueue(message: Message, reason: str, at: datetime, *,
         entry["urgent"] = True
     if kept_after_busy:
         entry["kept_after_busy"] = True
-        if not peer_host and message.to.startswith((STAFF_PREFIX, SESSION_PREFIX, CODEX_PREFIX)):
+        if message.to.startswith((STAFF_PREFIX, SESSION_PREFIX, CODEX_PREFIX)):
             members = membership if membership is not None else staff.snapshot()
             native = message.to.partition(":")[2]
             target = (members.by_id(staff.StaffId(native)) if message.to.startswith(STAFF_PREFIX)
@@ -7234,6 +7234,12 @@ def remote(message: Message, host: str, options: Options) -> Result:
             return DeliveryLimitReached("retry", "the peer submitted the last permitted copy")
         if "KEPT_COPY_SUBMITTED" in err.splitlines():
             return UncertainRelayDelivery("failed", "the peer submitted a copy without a receipt")
+        if "KEPT_SOCKET_DENIED" in err.splitlines():
+            return KeptLookupMiss("retry", "the peer reports EACCES")
+        if "KEPT_SOCKET_MISSING" in err.splitlines():
+            return KeptLookupMiss("retry", "the peer reports no messaging socket")
+        if "KEPT_LOOKUP_MISS" in err.splitlines():
+            return KeptLookupMiss("retry", "the peer could not locate the recipient")
         if "KEPT_SESSION_OFFLINE" in err.splitlines():
             return KeptRecipientOffline("retry", "the peer reports that the session is not live")
         if isinstance(send_outcome(code, out), UnconfirmedSendOutcome):
@@ -10545,6 +10551,7 @@ class PeerMailbox:
 @dataclass(frozen=True)
 class RemovedStaffMailbox:
     address: str
+    completeness: staff.StaffCompleteness
     conversation: str = ""
 
 
@@ -10555,14 +10562,15 @@ def kept_identity(mailbox: ClaudeMailbox) -> staff.StaffId:
     return mailbox.staff_id if isinstance(mailbox, StaffClaudeRecipient) else staff.StaffId(mailbox.address)
 
 
-def kept_member(identity: staff.StaffId) -> KeptMember | None:
+def kept_member(identity: staff.StaffId) -> KeptMember:
     if identity.startswith("peer:"):
         return PeerMailbox(identity)
     if identity.startswith(CODEX_PREFIX):
         return CodexQueueOwner(identity.removeprefix(CODEX_PREFIX))
     if identity.startswith(SESSION_PREFIX):
         return ConversationRecipient(machine(), identity.removeprefix(SESSION_PREFIX))
-    return staff.authority_snapshot().by_id(identity)
+    membership = staff.authority_snapshot()
+    return membership.by_id(identity) or RemovedStaffMailbox(staff_queue_key(identity), membership.completeness)
 
 
 def kept_owner(member: KeptMember) -> str:
@@ -10576,7 +10584,7 @@ def kept_session(member: KeptMember) -> str:
 def deliver_kept(identity: staff.StaffId) -> int:
     """Only one drain can claim this mailbox. Ordinary sends never need its lock."""
     review_hold.prepare_message_keys(STATE)
-    member = kept_member(identity) or RemovedStaffMailbox(staff_queue_key(identity))
+    member = kept_member(identity)
     with kept_turn(kept_owner(member)) as acquired:
         if not acquired:
             return 0
@@ -10846,6 +10854,10 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                 break
     result = Result("pending", "The previous delivery is unconfirmed.")
     if isinstance(member, RemovedStaffMailbox):
+        if member.completeness is not staff.StaffCompleteness.COMPLETE:
+            for key in keys:
+                _ = sustained_absence(key, False)
+            return EXIT["failed"]
         result = KeptRecipientOffline("retry", "the staff row no longer exists")
     elif copies < limit and not pending:
         try:
@@ -10879,16 +10891,19 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         for item in entries:
             queue_delivery_notice(item, membership, "has no usable messaging socket")
         park = accepted = True
-    elif isinstance(result, (KeptLookupMiss, KeptRecipientOffline)) and not isinstance(member, PeerMailbox):
+    elif isinstance(result, (KeptLookupMiss, KeptRecipientOffline)):
         membership = staff.authority_snapshot()
-        removed = isinstance(member, RemovedStaffMailbox)
-        session = entries[0].get("recipient_session", "") if removed else kept_session(member)
-        current = (membership.by_id(staff.StaffId(owner.removeprefix(STAFF_PREFIX)))
-                   if owner.startswith(STAFF_PREFIX) else membership.by_current_session(session))
-        worker = current is not None and base_kind(current.kind) == "worker" and not removed
-        absent = ((current is None or worker and isinstance(result, KeptRecipientOffline))
-                  and (not removed or not session or membership.by_current_session(session) is None)
-                  and absent_on_both_machines(owner, session, membership))
+        target = entry["to"] if isinstance(member, PeerMailbox) else owner
+        if target.startswith(STAFF_PREFIX):
+            current = membership.by_id(staff.StaffId(target.removeprefix(STAFF_PREFIX)))
+            session = str(current.current_session) if current else entries[0].get("recipient_session", "")
+        else:
+            session = target.partition(":")[2] if target.startswith((SESSION_PREFIX, CODEX_PREFIX)) else ""
+            current = membership.by_current_session(session) if session else None
+        worker = current is not None and base_kind(current.kind) == "worker" and not isinstance(member, RemovedStaffMailbox)
+        absent = (bool(session) and (current is None or worker and isinstance(result, KeptRecipientOffline))
+                  and (current is not None or membership.by_current_session(session) is None)
+                  and absent_on_both_machines(target, session, membership))
         checks = [sustained_absence(key, absent) for key in keys]
         if not all(checks):
             return EXIT["failed"]
@@ -12496,7 +12511,7 @@ def next_kept_notice(notices: dict[staff.StaffId, float]) -> float | None:
             continue
         try:
             member = kept_member(identity)
-            due = check_kept_notices(member) if member is not None else None
+            due = None if isinstance(member, RemovedStaffMailbox) else check_kept_notices(member)
             if due is None:
                 del notices[identity]
             else:
@@ -12729,6 +12744,11 @@ def main(argv: list[str]) -> int:
                     print("KEPT_COPY_LIMIT", file=sys.stderr)
                 elif isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed)):
                     print("KEPT_COPY_SUBMITTED", file=sys.stderr)
+                elif isinstance(result, (KeptLookupMiss, RecipientNotReached)) and bounded_socket_fault(result.detail):
+                    marker = "KEPT_SOCKET_MISSING" if "no messaging socket" in result.detail else "KEPT_SOCKET_DENIED"
+                    print(marker, file=sys.stderr)
+                elif isinstance(result, KeptLookupMiss):
+                    print("KEPT_LOOKUP_MISS", file=sys.stderr)
                 elif isinstance(result, KeptRecipientOffline):
                     print("KEPT_SESSION_OFFLINE", file=sys.stderr)
             outcome = ("pending" if options.review_delivery and isinstance(result, UncertainRelayDelivery)
