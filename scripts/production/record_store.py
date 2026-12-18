@@ -355,6 +355,14 @@ class _FolderHistory:
     environment: tuple[tuple[str, str], ...]
     stamps: dict[Path, FileStamp]
     folders: tuple[Path, ...]
+    tips: frozenset[str] | None
+
+    def matches(self, stamps: dict[Path, FileStamp], tips: frozenset[str] | None) -> bool:
+        """Allow ref metadata to change only if Git sees the same tips."""
+        if tips is None or tips != self.tips:
+            return False
+        return all(_is_ref_input(path) or self.stamps.get(path) == stamps.get(path)
+                   for path in self.stamps.keys() | stamps.keys())
 
 
 _history_cache: OrderedDict[tuple[Path, HistoryScope], _FolderHistory] = OrderedDict()
@@ -572,8 +580,9 @@ def _is_ref_input(path: Path) -> bool:
     return path.name in ("HEAD", "packed-refs", "worktrees") or not {"refs", "reftable"}.isdisjoint(path.parts)
 
 
-def _history_tips(sources: list[Path] | None, repository: Path, history_scope: HistoryScope) -> frozenset[str] | None:
-    if not isinstance(sources, DerivedSources) or history_scope is not HistoryScope.ALL:
+def _history_tips(sources: list[Path] | None, repository: Path, history_scope: HistoryScope,
+                  *, cache: bool = False) -> frozenset[str] | None:
+    if history_scope is not HistoryScope.ALL or not (cache or isinstance(sources, DerivedSources)):
         return None
     try:
         return _ref_tips(repository)
@@ -623,6 +632,7 @@ def historical_issue_folders(doc: Path, *, sources: list[Path] | None = None,
     key = (resolved, history_scope)
     environment = tuple(sorted((key, value) for key, value in os.environ.items()
                                if key.startswith("GIT_") or key in ("HOME", "PATH", "XDG_CONFIG_HOME")))
+    cached = None
     if history_limit is not None:
         with _history_lock:
             cached = _history_cache.get(key)
@@ -630,12 +640,13 @@ def historical_issue_folders(doc: Path, *, sources: list[Path] | None = None,
                 _history_cache.move_to_end(key)
             while len(_history_cache) > history_limit:
                 _ = _history_cache.popitem(last=False)
-        if (cached is not None and cached.query == query and cached.environment == environment
-                and _stamps_match(cached.stamps)):
+        if cached is not None and (cached.query != query or cached.environment != environment):
+            cached = None
+        if cached is not None and _stamps_match(cached.stamps):
             if sources is not None:
                 sources.extend(cached.stamps)
             if sources is None or _stamps_match(cached.stamps):
-                _derive_history(sources, cached.stamps, cached.folders, _history_tips(sources, doc.parent, history_scope),
+                _derive_history(sources, cached.stamps, cached.folders, cached.tips,
                                 doc.parent, doc.name, lambda: _history_again(doc, review_scan, history_scope))
                 yield from cached.folders
                 return
@@ -666,8 +677,13 @@ def historical_issue_folders(doc: Path, *, sources: list[Path] | None = None,
     elif sources is not None:
         raise OSError(f"Cannot track Git history with overrides for {doc}.")
     # Read the ref tips before the log, so a ref that moves during the log reads as a change.
-    tips = _history_tips(sources, doc.parent, history_scope)
-    folders = _read_folder_history(doc, review_scan=review_scan, history_scope=history_scope)
+    tips = _history_tips(sources, doc.parent, history_scope, cache=bool(history_limit and stamps))
+    try:
+        folders = _read_folder_history(doc, review_scan=review_scan, history_scope=history_scope)
+    except GitHistoryUnreadable:
+        if cached is None or not stamps or not cached.matches(stamps, tips) or not _stamps_match(stamps):
+            raise
+        folders = cached.folders
     if folders is None:
         return
     if stamps:
@@ -675,7 +691,7 @@ def historical_issue_folders(doc: Path, *, sources: list[Path] | None = None,
                         lambda: _history_again(doc, review_scan, history_scope))
     if history_limit is not None and stamps and _stamps_match(stamps):
         with _history_lock:
-            _history_cache[key] = _FolderHistory(query, environment, stamps, folders)
+            _history_cache[key] = _FolderHistory(query, environment, stamps, folders, tips)
             _history_cache.move_to_end(key)
             if len(_history_cache) > history_limit:
                 _ = _history_cache.popitem(last=False)
