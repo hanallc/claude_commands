@@ -3084,8 +3084,11 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
             destination = file_work(current)
             try:
                 cleanup.save()
-                result = change_review.save_verdict(page.review_list, row_id, verdict, production, cleanup=cleanup,
-                                                    superseded=superseded)
+                if superseded:
+                    result = change_review.save_verdict(page.review_list, row_id, verdict, production,
+                                                        cleanup=cleanup, superseded=superseded)
+                else:
+                    result = change_review.save_verdict(page.review_list, row_id, verdict, production, cleanup=cleanup)
             except (change_review.ChangeReviewError, OSError):
                 cleanup.intent.unlink(missing_ok=True)
                 raise
