@@ -71,6 +71,57 @@ DEAD_PID = 2 ** 22 + 12345
 PASS_COMPLETION_ID = "pass-1-2"
 
 
+# The waiter from 0557ddfbe2 keeps this text in memory across an update.
+OLD_FINISH_LAUNCH = """import fcntl, os, sys
+python, script, record, watch = sys.argv[1:]
+os.chdir('/')
+if os.getsid(0) != os.getpid():
+    if os.getpgrp() == os.getpid() and os.fork():
+        sys.exit(0)
+    os.setsid()
+for name in ('VERIFY_PY_ENTRY', 'VERIFY_SCRIPT_PIN', 'VERIFY_SCRIPT_REPO',
+             'VERIFY_SCRIPT_COMMIT', 'VERIFY_SCRIPT_PIN_IDENTITY'):
+    os.environ.pop(name, None)
+# A work tree can launch commands before the installed source has List 2965.
+if os.path.isfile(os.path.join(os.path.dirname(script), '../lib/package_root.py')):
+    with open(script, 'rb') as entry:
+        folder_finishing = b'def _move_finish_queue()' in entry.read()
+    if not folder_finishing:
+        from pathlib import Path
+        source = Path(script).parents[2]
+        sys.path.insert(0, str(source))
+        from scripts.agents.detached_runs import _finish_launch_arguments
+        arguments = _finish_launch_arguments(source, Path(record) if record else None, watch=bool(watch))
+        os.execv(arguments[0], arguments)
+if not record:
+    os.execv(python, [python, script, 'finish-pending'])
+folder = os.path.dirname(record)
+try:
+    lock = open(os.path.join(folder, '.finish-results.lock'), 'a')
+except FileNotFoundError:
+    sys.exit(0)
+with lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        if watch:
+            sys.exit(0)
+        with open(os.path.join(folder, '.finish-results.standby.lock'), 'a') as standby:
+            try:
+                fcntl.flock(standby, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                sys.exit(0)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+    os.set_inheritable(lock.fileno(), True)
+    command = [python, script, 'finish-folder', folder, str(lock.fileno())]
+    while True:
+        child = os.posix_spawn(python, command, os.environ)
+        _, status = os.waitpid(child, 0)
+        if not os.WIFSIGNALED(status):
+            sys.exit(os.WEXITSTATUS(status))
+"""
+
+
 # Keep a legacy supervisor fixture live until its input closes.
 SUPERVISOR_STAND_IN = ["/bin/sh", "-c", "echo ready; while read -r line; do :; done"]
 
@@ -3054,6 +3105,44 @@ exit 143
         self.assertEqual(finish(path, 0), 0)
         self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
         self.assertEqual(self.pending()["messages"], ["ready \ufffd now"])
+
+    def test_old_waiter_finishes_one_record_and_exits_without_a_record(self) -> None:
+        source = self.root / "checkout"
+        library = source / "scripts/lib"
+        library.mkdir(parents=True)
+        entry = source / "scripts/agents/detached_runs.py"
+        entry.parent.mkdir()
+        script = Path(detached_runs.__file__).resolve()
+        entry.symlink_to(script)
+        for name in ("package_root.py", "python_startup"):
+            (library / name).symlink_to(script.parents[1] / "lib" / name)
+        launcher = library / "py"
+        _ = launcher.write_text(f"""#!{sys.executable}
+import sys
+from unittest.mock import patch
+sys.path.insert(0, {str(script.parents[2])!r})
+from scripts.agents import detached_runs
+from scripts.message import send
+
+def accept(options):
+    print(options.text.splitlines()[0])
+    return send.Result("queued", "private fixture")
+
+with patch.object(send, "send", side_effect=accept):
+    sys.exit(detached_runs.main(sys.argv[2:]))
+""")
+        launcher.chmod(0o755)
+        path = self.record(["true"], run_id="old-waiter")
+        write_text_atomic(path.with_suffix(".exit"), "0\n")
+        for record, watch, expected in ((str(path), "watch", "Detached run: old-waiter\n"), ("", "", "")):
+            result = subprocess.run([sys.executable, "-IS", "-c", OLD_FINISH_LAUNCH, str(launcher),
+                                     str(entry), record, watch], start_new_session=True,
+                                    capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, expected)
+        saved = worker_lifecycle.read_json_object(path)
+        self.assertEqual(saved["delivery"], "queued: private fixture")
+        self.assertNotIn("result_pending", saved)
 
     def test_old_delivery_commands_exit_without_changing_the_record_or_sending(self) -> None:
         path = self.finished_run("legacy", completion_pending=True)

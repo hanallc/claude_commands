@@ -2093,6 +2093,14 @@ def _verify_command_pin(command: list[str]) -> verify_script_pin.VerifyScriptPin
     return verify_script_pin.UnpinnedVerify.NO_PIN
 
 
+# List 3091: old waiters import this function before they start the current finisher.
+def _finish_launch_arguments(source: Path, record: Path | None = None, *, watch: bool = False) -> list[str]:
+    del watch
+    if record is None:
+        return [sys.executable, "-c", "pass"]
+    return [str(source / "scripts/lib/py"), str(source / "scripts/agents/detached_runs.py"), "finish", str(record)]
+
+
 def _launch_supervisor(record: Path, log: IO[bytes], cwd: str, *,
                        pin: verify_script_pin.VerifyScriptPin | None = None) -> subprocess.Popen[bytes]:
     script = Path(__file__).resolve()
