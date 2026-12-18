@@ -2488,84 +2488,58 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(send.pending("user"), "")
         self.assertEqual(self.log()[0]["outcome"], "failed")
 
-    def test_auto_mode_template_uses_its_sender_and_hides_refused_commands(self) -> None:
+    def test_auto_mode_refusal_opens_its_case_and_sends_no_push(self) -> None:
+        # List 659: a refused command sends no phone notice. A stopped session asks for a Go with session.needs_go.
         _ = (self.root / "sessions/123.json").write_text(json.dumps({"sessionId": "writer-id", "name": "cargo-liner-style"}))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CLAUDE_PID": "123"})))
-        options = local_options(self.auto_mode_arguments(waits="its build waits"))
-        self.assertEqual(options.summary, "modules: 2 commands refused; its build waits")
+        options = local_options(self.auto_mode_arguments(waits="its build waits", rule="Bash(git push:*)"))
+        self.assertEqual(options.summary, "modules: 2 commands refused")
         self.assertEqual(options.sender, "cargo-liner-style")
-        self.assertEqual(options.need, "decision")
-        self.assertIn("sender=cargo-liner-style", options.values)
-        self.assertEqual(options.text, "Session: modules\n")
-        self.assertEqual(options.action, ActionRequired("On natedev, in the modules pane, type: Go: run the refused commands"))
-        self.assertNotIn("rule", send.template_values(options))
-        self.assertNotIn("rule_line", send.template_values(options))
-        one = local_options(self.auto_mode_arguments(commands=("git push origin build-followups-messaging",),
-                                                     waits="its merge waits", rule="Bash(git push:*)"))
-        self.assertEqual(one.summary, "modules: 1 command refused; its merge waits")
-        self.assertEqual(one.text, "Session: modules\n")
-        self.assertEqual(one.action, ActionRequired("On natedev, in the modules pane, type: Go: run the refused command"))
-        self.assertEqual(send.template_values(one)["rule"], "Bash(git push:*)")
-        self.assertEqual(send.refusal_report(one).commands, ("git push origin build-followups-messaging",))
-        with mock.patch.object(send, "run", return_value=(0, "pushover: sent\n", "")) as run:
-            self.assertEqual(send.send(options).outcome, "sent")
-        command = cast(list[str], run.call_args.args[0])
-        self.assertEqual(command[command.index("--text-id") + 1], "auto_mode.refused")
-        self.assertIn("sender=cargo-liner-style", command)
-        self.assertEqual(self.cases[0].commands, ("assign.sh --role implement --to modules-impl", "review.sh --to modules-test"))
+        self.assertEqual(options.need, "note")
+        self.assertIsInstance(options.action, NoActionRequired)
+        self.assertEqual(send.template_values(options)["rule"], "Bash(git push:*)")
+        with (mock.patch.object(send, "run", side_effect=AssertionError("pushed")),
+              mock.patch.object(send, "user", side_effect=AssertionError("pushed"))):
+            result = send.send(options)
+        self.assertEqual(result, send.Result("skipped", send.AUTO_MODE_RECORDED))
+        self.assertIn("session.needs_go", result.detail)
+        # The case names the stopped session, not the sender, and each command in full. No alert went out, so it has no key.
+        self.assertEqual(self.cases, [rca.Report("modules", "natedev", "auto_mode", ("assign.sh --role implement --to modules-impl", "review.sh --to modules-test"),
+                                                 waits="Its build waits", source="cargo-liner-style")])
         for arguments in (self.auto_mode_arguments("--value", "sender=someone"), self.auto_mode_arguments("--from", "someone"),
                           self.auto_mode_arguments("--machine", "mac"), self.auto_mode_arguments(commands=()),
                           self.auto_mode_arguments(commands=("assign.sh", " ")), self.auto_mode_arguments(count="2"),
                           self.auto_mode_arguments(does="dispatch the writer"), self.auto_mode_arguments(colour="red"),
-                          self.auto_mode_arguments("--value", "waits=twice")):
+                          self.auto_mode_arguments("--value", "waits=twice"), self.auto_mode_arguments("--need", "blocked"),
+                          self.auto_mode_arguments("--need", "decision"),
+                          self.auto_mode_arguments("--clears-when", "true", "--need", "blocked")):
             with self.subTest(arguments=arguments), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 _ = send.parse(arguments)
         with mock.patch.dict(os.environ, {"CLAUDE_PID": ""}), redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
             _ = send.parse(["--here", *self.auto_mode_arguments()])
         self.assertIn("no session record", errors.getvalue())
 
-    def test_an_auto_mode_push_that_is_sent_or_kept_opens_a_case_for_the_stopped_session(self) -> None:
-        self.writer_session()
-        long = "cargo test --workspace --all-features " + "b" * 60
-        options = local_options(self.auto_mode_arguments(commands=("assign.sh --role implement --to modules-impl", long)))
-        replies = {"sent": (0, "pushover: sent\n", ""), "kept": (0, "pushover: kept: silence is on\n", ""),
-                   "held": (4, "", "pushover: held\n"), "failed": (1, "", "pushover: unreachable\n")}
-        for outcome, reply in replies.items():
-            self.cases.clear()
-            with self.subTest(outcome=outcome), mock.patch.object(send, "run", return_value=reply):
-                self.assertEqual(send.send(options).outcome, outcome)
-                # The case names the stopped session, not the sender, and each command in full.
-                expected = [rca.Report("modules", "natedev", "auto_mode", ("assign.sh --role implement --to modules-impl", long),
-                                       waits="The P542 build waits for them", source="Build writer",
-                                       key=send.auto_mode_key("modules", ("assign.sh --role implement --to modules-impl", long)))]
-                self.assertEqual(self.cases, expected if outcome in ("sent", "kept") else [])
-        self.cases.clear()
-        with mock.patch.object(send, "run", return_value=replies["sent"]):
-            self.assertEqual(send.send(local_options(self.needs_go_arguments())).outcome, "sent")
-        self.assertEqual(self.cases, [])
-
     def test_a_refusal_finishes_with_its_case_retained_when_owner_delivery_is_unavailable(self) -> None:
         self.writer_session()
         options = local_options(self.auto_mode_arguments())
-        with (mock.patch.object(send, "run", return_value=(0, "pushover: sent\n", "")),
+        with (mock.patch.object(send, "run", side_effect=AssertionError("pushed")),
               mock.patch.object(rca, "open_case", wraps=REAL_OPEN_CASE),
               mock.patch.object(rca, "STATE", self.root / "rca"),
               mock.patch.object(rca, "tell_owner", side_effect=AssertionError("owner unavailable")) as owner):
             result = send.send(options)
-            self.assertEqual(result.outcome, "sent")
+            self.assertEqual(result.outcome, "skipped")
             owner.assert_not_called()
             cases = rca.cases()
             self.assertEqual(len(cases), 1)
             self.assertFalse(cases[0].get("owner_told", True))
+            self.assertEqual(cases[0]["alert_key"], "")
 
-    def test_auto_mode_hides_long_commands_and_gives_rca_the_full_text(self) -> None:
+    def test_auto_mode_gives_rca_the_full_text_of_long_commands(self) -> None:
         self.writer_session()
         exact, long = "a" * 90, "cargo test --workspace --all-features " + "b" * 60
         options = local_options(self.auto_mode_arguments(commands=(exact, long)))
         self.assertEqual(options.summary, "modules: 2 commands refused")
-        self.assertEqual(options.text, "Session: modules\n")
-        with mock.patch.object(send, "run", return_value=(0, "pushover: sent\n", "")):
-            self.assertEqual(send.send(options).outcome, "sent")
+        self.assertEqual(send.send(options).outcome, "skipped")
         self.assertEqual(self.cases[0].commands, (exact, long))
 
     def test_auto_mode_waits_says_what_waits_and_gives_no_instruction(self) -> None:
@@ -2585,60 +2559,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 options = local_options(self.auto_mode_arguments(waits=waits))
                 self.assertEqual(send.template_values(options)["waits"], normalized)
                 self.assertEqual(options.summary, "modules: 2 commands refused")
-                self.assertEqual(options.text, "Session: modules\n")
-
-    def test_auto_mode_reviews_its_waits_clause_within_30_seconds(self) -> None:
-        self.writer_session()
-        options = local_options(self.auto_mode_arguments(waits="its build waits"))
-        example = review.Draft("s", "1", "t", NoActionRequired(), "b", False)
-        withheld = review.Withheld(example, "asks for nothing")
-        title_issue = review.RuleFailure("title-names-the-stake", "modules: 2 commands refused")
-        action_issue = review.RuleFailure("every-choice-says-what-it-does", "Go: run the refused commands")
-        waits_issue = review.RuleFailure("plain-words", "its build waits")
-        for verdict, kept in ((None, True), (review.Unreviewed("timeout"), False), (review.Unreviewed("review unavailable"), False),
-                              (review.Failed(example, ["plain-words"]), False),
-                              (review.Rewritten(example, ["plain-words"]), False),
-                              (review.Failed(example, [title_issue.rule, action_issue.rule], failures=(title_issue, action_issue)), True),
-                              (review.Failed(example, [action_issue.rule, waits_issue.rule], failures=(action_issue, waits_issue)), False),
-                              (withheld, False)):
-            self.verdict, self.reviews, self.cases = verdict, [], []
-            with (self.subTest(verdict=verdict), mock.patch.object(send, "run", return_value=(0, "pushover: sent\n", "")) as run,
-                  mock.patch.object(send, "user", wraps=send.user) as deliver,
-                  redirect_stderr(io.StringIO()) as errors):
-                self.assertEqual(send.send(options).outcome, "sent")
-            [(draft, limit, text_id)] = self.reviews
-            self.assertEqual(limit, send.waits_review_seconds())
-            self.assertEqual(send.waits_review_seconds(), 30)
-            self.assertEqual(text_id, "auto_mode.refused")
-            self.assertEqual(draft.title, "modules: 2 commands refused")
-            self.assertEqual(draft.body, "its build waits.")
-            pushed = cast(list[str], run.call_args.args[0])
-            self.assertIn("waits=its build waits" if kept else "waits=", pushed)
-            self.assertFalse(any(value.startswith("waits_line=") for value in pushed))
-            message = cast(send.Message, deliver.call_args.args[0])
-            title = "modules: 2 commands refused; its build waits" if kept else "modules: 2 commands refused"
-            self.assertEqual(message.summary, title)
-            self.assertEqual(self.log()[-1]["text"], "Session: modules")
-            self.assertEqual(self.cases[0].waits, "Its build waits" if kept else "")
-            self.assertEqual("goes without its waits clause" in errors.getvalue(), not kept)
-        # The switch disables the waits review.
-        self.verdict, self.reviews = None, []
-        (self.root / "notify").mkdir(exist_ok=True)
-        _ = (self.root / "notify/review_off").write_text("")
-        with mock.patch.object(send, "run", return_value=(0, "pushover: sent\n", "")):
-            self.assertEqual(send.send(options).outcome, "sent")
-        self.assertEqual(self.reviews, [])
-
-    def test_auto_mode_goes_with_one_key_per_session_and_set_of_commands_unless_the_session_gives_one(self) -> None:
-        self.writer_session()
-        key = local_options(self.auto_mode_arguments()).key
-        self.assertEqual(key, send.auto_mode_key("modules", ("assign.sh --role implement --to modules-impl", "review.sh --to modules-test")))
-        assert key is not None
-        self.assertRegex(key, r"^auto-mode:modules:[0-9a-f]{12}$")
-        swapped = local_options(self.auto_mode_arguments(commands=("review.sh  --to modules-test", "assign.sh --role implement --to modules-impl")))
-        self.assertEqual(swapped.key, key)
-        self.assertNotEqual(local_options(self.auto_mode_arguments(session="tile")).key, key)
-        self.assertEqual(local_options([*self.auto_mode_arguments(), "--key", "auto"]).key, "auto")
+                self.assertEqual(options.text, normalized)
 
     def test_a_registered_value_that_gives_a_second_action_is_refused(self) -> None:
         self.writer_session()
@@ -2671,11 +2592,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                                                          waits="The trunk plan waits for it"))
         self.assertEqual(options.summary, "types: 1 command refused")
         self.assertEqual(options.sender, "cargo-liner")
-        self.assertEqual(options.action, ActionRequired("On natedev, in the types pane, type: Go: run the refused command"))
-        self.assertEqual(options.text, "Session: types\n")
         self.assertEqual(send.refusal_report(options).commands, ("save_counts.py --per-unit",))
 
-    def test_a_free_text_auto_mode_refusal_is_held_with_the_template_call(self) -> None:
+    def test_a_free_text_auto_mode_refusal_is_held_with_the_record_call_and_the_go_steps(self) -> None:
         self.writer_session()
         for title, text in (("types: auto mode stopped", "It waits."), ("Build stopped", "Auto-mode DENIED two commands in types.")):
             with (self.subTest(title=title), mock.patch.object(send, "run", side_effect=AssertionError("pushed")),
@@ -2684,14 +2603,15 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                                   "--action", "Approve in the types pane", "--key", "auto", "--repeat-minutes", "30",
                                   "--text", text])
             self.assertEqual(code, 4)
-            self.assertTrue(output.getvalue().startswith("HELD: not sent: this push reports an auto-mode refusal."))
+            self.assertTrue(output.getvalue().startswith("HELD: not sent: an auto-mode refusal sends no push."))
             self.assertIn("--text-id auto_mode.refused --value session=<session>", output.getvalue())
+            self.assertIn("Then send the template with the item number.", output.getvalue())
             self.assertFalse(self.failure_marker().exists())
             self.assertEqual(self.log()[-1]["outcome"], "held")
-        # The hold claims no repeat window: the resend with the template goes out.
+        # The hold claims no repeat window: the record of the refusal and a later plain push both go on.
         _ = (self.root / "sessions/123.json").write_text(json.dumps({"sessionId": "writer-id", "name": "types"}))
-        with mock.patch.object(send, "run", return_value=(0, "pushover: sent\n", "")):
-            self.assertEqual(send.send(local_options([*self.auto_mode_arguments(), "--key", "auto", "--repeat-minutes", "30"])).outcome, "sent")
+        self.assertEqual(send.send(local_options([*self.auto_mode_arguments(), "--key", "auto", "--repeat-minutes", "30"])).outcome,
+                         "skipped")
         with mock.patch.object(send, "run", return_value=(0, "pushover: sent\n", "")):
             self.assertEqual(send.send(local_options(self.user_arguments("--key", "plain"))).outcome, "sent")
 
@@ -2704,13 +2624,12 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 self.assertIsInstance(options.action, NoActionRequired)
                 self.assertEqual(send.wrong_template(options, f"{title}\n{body}"), send.AUTO_MODE_HELD)
 
-    def test_help_lists_the_auto_mode_template_and_when_to_use_it(self) -> None:
+    def test_help_lists_the_auto_mode_record_and_when_to_ask_for_a_go(self) -> None:
         with redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit):
             _ = send.parse(["--help"])
-        self.assertIn("auto_mode.refused: auto mode refused a command; the session continues its other work.", output.getvalue())
-        self.assertIn("Send auto_mode.refused only when the refused step holds work and the user has no step for it yet. "
-                      + "If the user already has one, send nothing. "
-                      + "With other work to run, go on with it and leave out --need blocked.", output.getvalue())
+        self.assertIn("auto_mode.refused: auto mode refused a command. send.py opens its root cause case and sends no push: "
+                      + "a session that continues its work sends the user nothing.", output.getvalue())
+        self.assertIn("If the refused step stops work, ask for a Go. Open the ask first with", output.getvalue())
         self.assertIn("quota.paid_credits: an account now spends paid credits; a script with no Claude session names itself with --from.", output.getvalue())
         self.assertIn("quota.paid_credits_queued: an account now spends paid credits and the user queued a workers move;", output.getvalue())
         self.assertIn("session.needs_go: a session waits for a Go on a List item.", output.getvalue())

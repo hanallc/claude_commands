@@ -107,7 +107,8 @@ message text as one JSON line in STATE/log.jsonl:
   KEPT: why      saved for later delivery                         exit 0
   REFUSED: why   rejected before delivery; not kept              exit 2
   HELD: not sent, failed review; revise and resend, no fallback     exit 4
-        The detail gives the template for an auto-mode refusal or paid credit use.
+        The detail gives the record command and the Go steps for an auto-mode
+        refusal, or the template for paid credit use.
         For a Go request, open the ask with the_list.py ask.
         Then send session.needs_go with the List item number.
   HELD: repeat guard: copy N held; owner notice queued             exit 4
@@ -206,7 +207,7 @@ from scripts.notify.push_reference import PushIdentity
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
 from scripts.notify.user_action import (FIX, REFUSED_BEFORE_SENDING, ActionRefused, ActionRequired, ActionUnstated,
-                         UserAction, NoActionRequired, action_conflicts, named_places, notification_header, notification_message,
+                         UserAction, NoActionRequired, action_conflicts, named_places, notification_message,
                          parse_user_action, SessionLine, split_session, session_prefix, typed_texts)  # noqa: E402
 
 STATE = review_hold.message_state_directory()
@@ -248,10 +249,9 @@ NEEDS_GO_HELD = "not sent: this push asks for a Go. " + NEEDS_GO_STEPS
 # Registered pushes a session or script sends with --text-id; `send.py --help` lists them.
 SESSION_TEMPLATES = {
     "decision.choices": "a decision with structured choices and a recommendation; see review.py show decision.choices.",
-    AUTO_MODE_TEXT: ("auto mode refused a command; the session continues its other work. "
-                     + "Send auto_mode.refused only when the refused step holds work and the user has no step for it yet. "
-                     + "If the user already has one, send nothing. "
-                     + "With other work to run, go on with it and leave out --need blocked. " + AUTO_MODE_CALL),
+    AUTO_MODE_TEXT: ("auto mode refused a command. send.py opens its root cause case and sends no push: "
+                     + "a session that continues its work sends the user nothing. " + AUTO_MODE_CALL
+                     + ". If the refused step stops work, ask for a Go. " + NEEDS_GO_STEPS),
     PAID_CREDITS_TEXT: ("an account now spends paid credits; a script with no Claude session names itself with --from. "
                         + PAID_CREDITS_CALL),
     PAID_CREDITS_QUEUED_TEXT: ("an account now spends paid credits and the user queued a workers move; workers wait for"
@@ -261,8 +261,11 @@ SESSION_TEMPLATES = {
 }
 AUTO_MODE_REPORT = re.compile(r"\bauto[\s-]mode\b", re.IGNORECASE)
 AUTO_MODE_REFUSAL = re.compile(r"\b(refused|denied|stopped)\b", re.IGNORECASE)
-AUTO_MODE_HELD = ("not sent: this push reports an auto-mode refusal. Send it with the auto_mode.refused template: "
-                  + AUTO_MODE_CALL)
+AUTO_MODE_HELD = ("not sent: an auto-mode refusal sends no push. Record it with " + AUTO_MODE_CALL
+                  + ". If the refused step stops work, ask for a Go. " + NEEDS_GO_STEPS)
+# A refused command opens its root cause case and sends no push (List 659).
+AUTO_MODE_RECORDED = ("no push: the root cause case of the refused command is open. "
+                      + "If the refused step stops work, ask for a Go. " + NEEDS_GO_STEPS)
 PERMISSION_MODE = "auto"
 # Exec preserves this PID: Claude's cc-socks/<pid>.sock belongs to the recorded process.
 # Publish before Claude starts, so even an immediate reply can resolve its sender.
@@ -276,11 +279,6 @@ EMERGENCIES = "emergencies.json"
 NO_CLEAR_STEP = ("an emergency push (--need blocked) repeats on the phone until it is cancelled, and this one has no"
                  + ' way to clear. Add --clears-when "<command that exits 0 when fixed>", such as'
                  + " --clears-when github-warm-status: send.py then cancels the push when that command exits 0")
-
-
-def waits_review_seconds() -> float:
-    """Push review budget in seconds."""
-    return conf.read("send").number("waits_review_seconds")
 
 
 def delivery_timeout() -> float:
@@ -7398,13 +7396,6 @@ def auto_mode_values(values: dict[str, str], commands: list[str], sender: str) -
                      "waits": rca.one_line(waits)}
 
 
-def auto_mode_key(session: str, commands: tuple[str, ...]) -> str:
-    """The key an auto_mode.refused alert goes with when the session gives none: one per session and set of
-    commands, as rca.py joins its cases, so `send.py retire` finds the alert of a fixed case."""
-    joined = "\n".join(sorted({rca.one_line(command) for command in commands}))
-    return f"auto-mode:{session}:{hashlib.sha256(joined.encode()).hexdigest()[:12]}"
-
-
 def template_values(options: Options) -> dict[str, str]:
     """The --value key=value pairs of a template push, by key."""
     return {key: item for key, _, item in (value.partition("=") for value in options.values)}
@@ -7418,31 +7409,6 @@ def mac_locked_check(clears_when: str) -> str:
     scripts = Path(__file__).resolve().parents[1]
     off = shlex.join([str(scripts / "lib/py"), str(scripts / "mac_test/mac_test.py"), "off-on-purpose"])
     return f"{off} || {shlex.join(['/bin/sh', '-c', clears_when])}"
-
-
-def reviewed_waits(options: Options) -> Options:
-    """Review the waits clause within the budget."""
-    from scripts.notify import review
-    values = template_values(options)
-    waits = values.get("waits", "")
-    if not waits or review.switched_off():
-        return options
-    values["waits"] = ""
-    rendered = push_texts.render(AUTO_MODE_TEXT, **values)
-    # Put the clause in the review body so its text is separate from the fixed title.
-    draft = review.Draft(rendered.sender, decision_priority.priority(options.need, options.due), rendered.title, rendered.action,
-                         rca.waits_line(waits).strip(), False, rendered.session)
-    outcome = review.review(draft, False, limit=waits_review_seconds(), text_id=AUTO_MODE_TEXT)
-    if isinstance(outcome, review.Approved):
-        return options
-    header = notification_header(draft.action, draft.session)
-    if outcome.failures and all(failure.quote and (failure.quote in draft.title or failure.quote in header)
-                                for failure in outcome.failures):
-        return options
-    why = outcome.why if isinstance(outcome, review.Unreviewed | review.Withheld) else ", ".join(outcome.failed_rules)
-    print(f"send.py: {AUTO_MODE_TEXT} goes without its waits clause: {why}", file=sys.stderr)
-    return options._replace(values=tuple(f"{key}={item}" for key, item in values.items()),
-                            summary=rendered.title, text=session_prefix(rendered.session) + rendered.body)
 
 
 def paid_credits_values(text_id: str, values: dict[str, str], session: str, named: str | None) -> dict[str, str]:
@@ -7472,12 +7438,17 @@ def reports_auto_mode_refusal(text: str) -> bool:
 
 
 def refusal_report(options: Options) -> rca.Report:
-    """Give the RCA case the original commands and the reviewed waits clause."""
+    """Give the RCA case the original commands and the waits clause. No alert went out, so the case has no key."""
     values = template_values(options)
     waits = values["waits"]
     return rca.Report(values["session"], values["machine"], "auto_mode", options.commands,
-                      waits=waits[:1].upper() + waits[1:], source=options.sender or "",
-                      key=options.key or "")
+                      waits=waits[:1].upper() + waits[1:], source=options.sender or "")
+
+
+def record_refusal(options: Options) -> Result:
+    """Open the root cause case of a refused command. It sends no push (List 659)."""
+    _ = rca.open_case(refusal_report(options), defer_owner=True)
+    return Result("skipped", AUTO_MODE_RECORDED)
 
 
 def wrong_template(options: Options, shown: str) -> str | None:
@@ -7637,27 +7608,35 @@ def parse(argv: list[str]) -> Options:
             elif text_id in (PAID_CREDITS_TEXT, PAID_CREDITS_QUEUED_TEXT):
                 values = paid_credits_values(text_id, values, own_session_name(), optional_str(attr(args, "sender")))
                 raw_values = [f"{key}={item}" for key, item in values.items()]
-            # The List host adds the Go text. Render the title and session here for send accounting.
-            preview = ({key: values[key] for key in ("sender", "session", "item")} | {"what": ""}
-                       if text_id == NEEDS_GO_TEXT else values)
-            rendered = push_texts.render(text_id, **preview)
-            # A value must not give a second action: the Action line is the one thing the user does.
-            conflicts = action_conflicts(rendered.action, rendered.body)
-            if conflicts:
-                raise ValueError(text_id + " gives a second action: " + "; ".join(conflicts))
         except ValueError as error:
             parser.error(str(error))
-        args.summary, args.text = rendered.title, session_prefix(rendered.session) + rendered.body
-        args.need = "blocked" if as_str(attr(args, "need")) == "blocked" else rendered.need
-        args.action = rendered.action.text if isinstance(rendered.action, ActionRequired) else None
-        args.no_action = isinstance(rendered.action, NoActionRequired)
-        args.sender = optional_str(attr(args, "sender")) or rendered.sender
-        if text_id == "github.keys_cold":
-            args.key = "github.keys_cold:" + values["machine"]
-            if attr(args, "self_clearing") is not True:
-                args.clears_when = "github-warm-status"
-        if text_id == AUTO_MODE_TEXT and attr(args, "key") is None:
-            args.key = auto_mode_key(values["session"], tuple(commands))
+        if text_id == AUTO_MODE_TEXT:
+            # A refusal record sends no push, so it has no title, action or need of its own.
+            if as_str(attr(args, "need")) != "note" or attr(args, "clears_when") is not None:
+                parser.error(AUTO_MODE_TEXT + " sends no push: it takes no --need or --clears-when. " + AUTO_MODE_RECORDED)
+            args.summary, args.text = f'{values["session"]}: {values["count"]} {values["noun"]} refused', values["waits"]
+            args.sender, args.no_action = values["sender"], True
+        else:
+            try:
+                # The List host adds the Go text. Render the title and session here for send accounting.
+                preview = ({key: values[key] for key in ("sender", "session", "item")} | {"what": ""}
+                           if text_id == NEEDS_GO_TEXT else values)
+                rendered = push_texts.render(text_id, **preview)
+                # A value must not give a second action: the Action line is the one thing the user does.
+                conflicts = action_conflicts(rendered.action, rendered.body)
+                if conflicts:
+                    raise ValueError(text_id + " gives a second action: " + "; ".join(conflicts))
+            except ValueError as error:
+                parser.error(str(error))
+            args.summary, args.text = rendered.title, session_prefix(rendered.session) + rendered.body
+            args.need = "blocked" if as_str(attr(args, "need")) == "blocked" else rendered.need
+            args.action = rendered.action.text if isinstance(rendered.action, ActionRequired) else None
+            args.no_action = isinstance(rendered.action, NoActionRequired)
+            args.sender = optional_str(attr(args, "sender")) or rendered.sender
+            if text_id == "github.keys_cold":
+                args.key = "github.keys_cold:" + values["machine"]
+                if attr(args, "self_clearing") is not True:
+                    args.clears_when = "github-warm-status"
     elif raw_values:
         parser.error("--value needs --text-id")
     priority = optional_str(attr(args, "priority"))
@@ -7911,7 +7890,7 @@ def delivered_text(message: Message, entry_id: str) -> str:
 # The GitHub keys cold and Refused or needs go rows on the Alerts page (scripts/alerts/registry.py).
 KEYS_COLD_ALERT = 34
 REFUSED_ALERT = 41
-SWITCHED_TEXTS = {"github.keys_cold": KEYS_COLD_ALERT, AUTO_MODE_TEXT: REFUSED_ALERT, NEEDS_GO_TEXT: REFUSED_ALERT,
+SWITCHED_TEXTS = {"github.keys_cold": KEYS_COLD_ALERT, NEEDS_GO_TEXT: REFUSED_ALERT,
                   **registry.NIXOS_ALERT_NUMBERS}
 
 
@@ -7960,6 +7939,8 @@ def send(options: Options) -> Result:
     review_hold.prepare_message_keys(STATE)
     if options.peer_receipt:
         return submit_peer_copy(options)
+    if options.text_id == AUTO_MODE_TEXT:
+        return record_refusal(options)
     if (off := switched_off(options)) is not None:
         return off
     once = options.key if options.once_per_key else None
@@ -11220,8 +11201,6 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
     if options.to == USER:
         from scripts.notify import review
         options = options._replace(timeout=max(options.timeout, review.user_send_seconds()))
-    if options.text_id == AUTO_MODE_TEXT:
-        options = reviewed_waits(options)
     text = body_text(options).rstrip("\n")
     if not text.strip() and not options.text_id:
         usage_error("the message is empty")
@@ -11927,8 +11906,6 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                           text_id=options.text_id, values=options.values, due=options.due, reference=options.reference,
                           remote_forward=isinstance(options.sender_origin, ForwardedSender),
                           silence_policy=options.silence_policy, user_asked=options.user_asked)
-            if options.text_id == AUTO_MODE_TEXT and result.outcome in ("sent", "kept"):
-                _ = rca.open_case(refusal_report(options), defer_owner=True)
         elif isinstance(route, CodexPaneRecipient):
             named_staff = (isinstance(member, staff.StaffRow)
                            and not options.to.startswith((CODEX_PREFIX, SESSION_PREFIX)))

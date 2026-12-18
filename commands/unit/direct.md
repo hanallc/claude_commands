@@ -265,10 +265,10 @@ The closed list:
   Put the exact command in backticks in an answer that asks Nate to run it.
   For form-only refusals (`a && b`, pipes, subshells), run plain, separate steps
   that each pass the safety check (nate, 2026-12-03).
-  With no showrunner, report the action if auto mode refused it.
-  Use `send.py --to user --text-id auto_mode.refused` and its `--value`s.
-  Read the send rule in `send.py --help`.
-  If a List item needs a Go and you have no showrunner, have its producer open the Go ask with
+  Record each auto-mode refusal with `send.py --to user --text-id auto_mode.refused` and its `--value`s.
+  It opens the root cause case and sends no push: the user gets nothing while work continues.
+  If a refusal stops work and needs a Go, ask for it in the Studio.
+  If you have no showrunner, have the item's producer open the Go ask with
   `the_list.py ask LN --kind go --target "<staff id>" --what "<change>" --why "<reason>"`.
   Then send `send.py --to user --text-id session.needs_go
   --value "session=<session>" --value "item=N"`.
