@@ -1589,8 +1589,6 @@ def _pass_dispatch_state(row: staff.StaffRow, run: Path, passed: dict[str, objec
         return ReleasedWorkerPass.STALE_ACTIVE
     if status in ("", "error", "refused"):
         return ReleasedWorkerPass.NO_PROMPT_DELIVERED
-    if status in ("canceled", "interrupted"):
-        return ReleasedWorkerPass.ENDED
     return DispatchHoldsWorker("launcher has not recorded a completed pass")
 
 
