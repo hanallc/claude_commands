@@ -1513,7 +1513,7 @@ class _SavedListProjection(TypedDict):
     studio_facts: StudioRowFacts
 
 
-_LIST_PROJECTION_VERSION = 4
+_LIST_PROJECTION_VERSION = 5
 _projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.FileStamp, str]] = {}
 
 
@@ -1747,7 +1747,9 @@ def _studio_display_fields(item: ListItem) -> dict[str, str]:
     elif isinstance(kind := item.keyless_question_kind, QuestionItemKind):
         fields["question_kind"] = kind.value
     if asks := open_asks(item):
-        fields["asks"] = json.dumps([_stored_ask(replace(ask, what="-", why="-")) for ask in asks], ensure_ascii=False)
+        # The Studio Go box shows the text of a Go request; the row needs no text of the other asks.
+        fields["asks"] = json.dumps([_stored_ask(ask if ask.kind is AskKind.GO else replace(ask, what="-", why="-"))
+                                     for ask in asks], ensure_ascii=False)
     if isinstance(item.item_type, ItemType):
         fields["item_type"] = item.item_type.value
     if isinstance(report := item.report, ListReport):
@@ -9249,6 +9251,22 @@ def answerable_asks(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, 
     if item.state is ItemState.CLOSED:
         return ()
     return tuple(ask for ask in open_asks(item) if members.by_id(ask.target) is not None)
+
+
+def go_requests(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, ...]:
+    """Find the open Go requests that nate can answer. The Studio Go box shows them; Needs me does not."""
+    return tuple(ask for ask in answerable_asks(item, members) if ask.kind is AskKind.GO)
+
+
+def needs_me_asks(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, ...]:
+    """Find the open asks that nate can answer and that are not Go requests. These make an item Needs me."""
+    return tuple(ask for ask in answerable_asks(item, members) if ask.kind is not AskKind.GO)
+
+
+def go_request_count() -> int:
+    """Count the open Go requests on the List for the console menu."""
+    members = staff.snapshot()
+    return sum(len(go_requests(row.studio.display, members)) for row in list_projections().rows)
 
 
 def _waits_for_nate(item: ListItem, moment: datetime) -> bool:

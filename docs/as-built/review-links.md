@@ -2367,7 +2367,7 @@ If the add fails, the open item editor restores the query and its suggestions if
 The editor shows a save error only for the latest edit.
 
 For an item with a saved conversation, the saved turn and origin determine the Show filter.
-An open Go or approval can show Needs me in the State column without adding another filter.
+An open approval can show Needs me in the State column without adding another filter.
 New, Working, Delivered and Closed follow the saved state. Blocked and Paused follow the marks.
 A Paused mark on a Working item keeps it out of the Working count, including when a producer owes a follow-up.
 The List shows New answer on each row in Answered.
@@ -2384,7 +2384,7 @@ The Answered count and the New answer mark use the same unread reply check.
 New answer leaves the State label and its search and sort values unchanged.
 The Answering label stays while another question waits for a reply.
 Delivered holds completed questions after Mark read clears the last reply.
-For items without a saved conversation, an open Go or approval puts the item under Needs me until an unread reply takes priority.
+For items without a saved conversation, an open approval puts the item under Needs me until an unread reply takes priority.
 Only these items can appear under both Needs me and Question.
 On the Review page, a row that waits for a reply shows Answering. The State sort and search use that label.
 A closed item with an unread linked reply stays in Answered even if an agent question is open.
@@ -3209,21 +3209,49 @@ Closed items show no check text in the page or CLI.
 
 #### Asks for nate's Go
 
+##### The Studio Go box
+
+The box “Waiting for your Go <n>” shows each open Go request at the top of the Studio, above the filters (List 678).
+It shows on every filter. It lists the requests oldest first. With no open request, the Studio shows no box.
+The note “oldest first · work stops until you answer” follows the heading.
+Each card shows:
+
+1. What, as the card title.
+2. Who: the target's staff name and role.
+3. Why, and Stops when the request has a Stops line.
+4. “Answer ready” and a “Read it in item <n>” link while the item has an unread answer.
+5. A link to the item: “Item <n> · <title>”.
+6. The wait time: “waits <n> min”, “waits <n> h” or “waits <n> days”.
+7. The Go and No buttons, an “Ask a question” link to the item, and the note “Go sends your go to <agent>.”
+
+Go sends a signed POST to `/console/list-go`, as the row Go did. The card changes to the “Go sent to” line.
+No sends a signed POST to `/console/list-go-no`. `the_list.close_go_no` closes the request.
+The server then tells the team (or the target when the request has no team) to drop the step.
+The card changes to “No sent to <agent>. The team drops this step.” The next refresh drops the card.
+The Show line says “Go requests are not counted here and do not show in this list.” while a request is open.
+The List projection keeps What and Why of an open Go request, so the box needs no full read of the record.
+The console menu has a **Go** entry with the open Go count on every console page. It hides at zero.
+`/console/for-you.json` returns the count as `go_count` (`the_list.go_request_count`).
+A click on the entry opens the Studio at the box. An open Studio keeps its filters and scrolls to the box.
+
+##### Row asks
+
 An ask names one change that waits for nate's go or approval (List item 232).
 A producer opens it with `the_list.py ask` ([The List: `the_list.py`](showrunner-automation.md#the-list-the_listpy)).
-An open ask with a staff row puts the item in Needs me, also during an active park.
+An open approval ask with a staff row puts the item in Needs me, also during an active park.
+An open Go request does not count in Needs me and does not show there. It shows in the Studio Go box (List 678).
 An unread reply moves the item to Answered.
 An open ask whose target has no staff row shows no box and does not hold the item.
-`the_list.answerable_asks` supplies the asks for Needs me, the page boxes, Mark read and Go.
+`the_list.answerable_asks` supplies the asks for Mark read and Go.
+`the_list.needs_me_asks` supplies the approval asks for Needs me and the row boxes. `the_list.go_requests` supplies the Go box.
 Mark read on an item with an open ask that shows a box clears the unread state and keeps the state.
 It sends a message to the producer when the words box contains text.
-The open row shows one box for each open ask, above the item fields.
-The box has a warning border and a heading: “Needs your go” or “Needs your approval”.
+The open row shows one box for each open approval ask, above the item fields.
+The box has a warning border and the heading “Needs your approval”.
 It shows What, Who needs it (the target's staff name and role) and Why.
 The role comes from the staff row, such as “a unit director of sdlc”, “the merge director of sdlc” or “the List producer”.
-The button is Go for a go ask and Approved for an approval ask. A config ask has the same button.
-Small muted text next to the button names the target: “Pressing Go sends your go to <agent>.”
-For an approval ask, it says “Pressing Approved sends your approval to <agent>.”
+The button is Approved. A config ask has the same button.
+Small muted text next to the button names the target: “Pressing Approved sends your approval to <agent>.”
 The button has `aria-describedby` on that text. The keyboard and a screen reader use it like the other row buttons.
 A click sends a signed POST to `/console/list-go` with the item, the ask id, the page address, and the box words.
 The Go or Approved message adds those words to the existing message.
@@ -3260,7 +3288,7 @@ An accepted click does these steps in this order:
    When that read also fails, the record stays and the page shows “The Go could not be saved. Try again.”
    At each server start, the server reads the item of each kept record. It removes the record when no ask holds its go id, and keeps it when the read fails.
 3. The page applies the saved marks. The row can leave Needs me.
-   A Go box changes to a green line: “Go sent to <agent>. This log shows when <agent> starts and when it is done.”
+   A Go card in the Studio Go box changes to a green line: “Go sent to <agent>. This log shows when <agent> starts and when it is done.”
    An Approved box goes away.
 4. The server sends the Go to the ask target through the List Tell sender.
    The `go-copies` duty holder gets a copy when the holder differs from the target.
@@ -4818,6 +4846,7 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
 - `/console/` is rendered at each request, as [Hana console](#hana-console) states. Older console, browser and rebuild links get a 303 to the fixed address.
 - The server renders a published `changes.html` with a private manifest from the review record. A published console page, such as `memory_live.html`, gets HTTP 200 with no validator. For other regular files, it sends `ETag` and `Last-Modified` with HTTP 200 or 304. A matching `If-None-Match` gives HTTP 304. HTTP 200 also includes `Content-Type`, `Content-Length` and `X-Content-Type-Options: nosniff`.
 - Content types: `.html` and `.htm`, in any case, go out as `text/html; charset=utf-8`. A type that Python's `mimetypes` lists under `image/` keeps that type. All other files, `.md`, `.txt`, `.json` and `.pdf` included, go out as `text/plain; charset=utf-8`.
+- `POST /console/list-go-no` takes a No from the Studio Go box. It uses the signed fields of a Go.
 - `POST /console/list-go` takes a List Go. It passes the same host and origin check as the other POST requests.
   It writes the ledger record in `<state folder>/go-ledger/` before it closes the ask; see [Asks for nate's Go](#asks-for-nates-go).
 - `GET /console/go-check?id=<go id>&caller=<staff id>` answers `go_check.py` with JSON `ok` and `text`.

@@ -10,7 +10,7 @@ import time
 import unittest
 from contextlib import redirect_stdout
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import BinaryIO, cast, override
@@ -1707,15 +1707,18 @@ const change=async path=>{
                 server.shutdown()
                 thread.join()
 
-    def test_browser_go_closes_the_ask_and_the_item_leaves_needs_me(self) -> None:
-        added = self.add("Merge the needsme unit", marks=frozenset({list_records.ItemMark.NEEDS_ME}), number=1)
-        item = the_list.mark_read(MORTY.id, added.id, source="nate")
-        _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Merge needsme to main.",
+    def test_browser_go_box_sends_go_and_no(self) -> None:
+        # List 678: the Studio Go box above the filters answers each request; Needs me does not count Go requests.
+        first = self.add("Merge the needsme unit", number=1)
+        second = self.add("Push the test branch", number=2)
+        _ = the_list.add_ask(MORTY.id, first.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Merge needsme to main.",
                              why="The merge needs nate's go.", config=False, requester=MORTY.id, source="morty")
+        with patch.object(the_list, "now", return_value=the_list.now() + timedelta(minutes=5)):
+            _ = the_list.add_ask(MORTY.id, second.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Push the branch.",
+                                 why="The safety check refused the push.", config=False, requester=MORTY.id, source="morty")
         root = self.root / "reviews"
         results: list[list[str]] = []
         complete = threading.Event()
-        key = f"{MORTY.id}/{item.id}"
         probe = """<!doctype html><meta charset="utf-8">
 <style>iframe{width:100%;height:calc(100vh - 24px);border:0}</style>
 <iframe></iframe><script>
@@ -1729,55 +1732,37 @@ const settle=async (done,message)=>{
  try{
   await new Promise(resolve=>{
    frame.onload=resolve;
-   frame.src='LIST_PATH#'+new URLSearchParams({show:'needs-me',item:'KEY'});
+   frame.src='LIST_PATH#'+new URLSearchParams({show:'needs-me'});
   });
-  const doc=frame.contentDocument,win=frame.contentWindow;
-  const row=doc.querySelector('[data-number="1"]');
-  await settle(()=>!row.hidden && win.recordIsOpen(row),'The item shows open in Needs me.');
-  check(doc.getElementById('filter-show-needs-me').dataset.filterCount==='1' &&
-   doc.getElementById('filter-show-question').dataset.filterCount==='0','Needs me alone counts the open Go.');
-  await settle(()=>win.recordDetails(row)?.querySelector('.list-item-fields'),'The item detail loads.');
-  const state=row.querySelector('.list-row [data-label="State"]');
-  check(Array.from(state.querySelectorAll('.list-state'),pill=>pill.textContent).join()==='Needs me',
-   'The State box has one Needs me pill.');
-  const box=win.recordDetails(row).querySelector('[data-ask]');
-  const button=box?.querySelector('[data-go-form] button');
-  const note=button && doc.getElementById(button.getAttribute('aria-describedby'));
-  check(box?.querySelector('h3')?.textContent==='Needs your go' &&
-   box.compareDocumentPosition(win.recordDetails(row).querySelector('.list-item-fields'))&Node.DOCUMENT_POSITION_FOLLOWING,
-   'The open row shows the Go box above the item fields.');
-  check(button?.textContent==='Go' && note?.tagName==='SMALL' && note.textContent==='Pressing Go sends your go to sdlc.',
-   'The Go button has the small text through aria-describedby.');
-  button.focus();
-  check(doc.activeElement===button,'The Go button takes the keyboard focus.');
-  const words=win.recordDetails(row).querySelector('[data-feedback-form] textarea[name=words]');
-  words.value='Check the merge result.';
-  words.dispatchEvent(new win.Event('input',{bubbles:true}));
-  button.click();
-  await settle(()=>!box.isConnected && row.hidden,'Go closes the box and the item leaves Needs me.');
-  // List 1059: the Go box becomes the line that says where the Go went.
-  check(win.recordDetails(row).querySelector('.list-go-sent')?.textContent===
-   'Go sent to sdlc. This log shows when sdlc starts and when it is done.',
-   'The Go box changes to the Go sent line.');
-  doc.getElementById('filter-show-all').click();
-  await settle(()=>!row.hidden,'All shows the saved item.');
-  row.querySelector('.list-toggle').click();
-  const retry=()=>win.recordDetails(row).querySelector('[data-action-words-retries] button');
-  await settle(()=>retry()?.textContent==='Retry Go delivery','The item offers a delivery retry.');
-  const draft=win.recordDetails(row).querySelector('[data-feedback-form] textarea[name=words]');
-  check(draft.value==='Check the merge result.','The box keeps the words after a failed send.');
-  draft.value='Keep the newer words.';
-  draft.dispatchEvent(new win.Event('input',{bubbles:true}));
-  retry().click();
-  await settle(()=>!retry(),'Retry finishes the saved Go delivery.');
-  check(draft.value==='Keep the newer words.','Retry keeps the newer words.');
-  check(doc.getElementById('filter-show-needs-me').dataset.filterCount==='0','The Needs me count is 0 after Go.');
-  check(row.dataset.state==='Working' && row.querySelector('.list-row [data-label="State"] .list-state')?.textContent==='Working',
-   'The Go on the last ask sets the waiting row to Working in place.');
+  const doc=frame.contentDocument;
+  const box=()=>doc.getElementById('go-requests');
+  const cards=()=>[...(box()?.querySelectorAll('[data-go-card]') ?? [])];
+  await settle(()=>cards().length===2,'The Go box shows two requests on the Needs me filter.');
+  check(box().querySelector('.go-count')?.textContent==='2','The heading counts two requests.');
+  check(cards()[0].querySelector('h3')?.textContent==='Merge needsme to main.','The oldest request is first: '+cards().map(card=>card.querySelector('h3')?.textContent).join(' | '));
+  check(box().compareDocumentPosition(doc.querySelector('[data-record-filters]'))&Node.DOCUMENT_POSITION_FOLLOWING,
+   'The box is above the filters.');
+  check(doc.getElementById('filter-show-needs-me').dataset.filterCount==='0','Needs me does not count Go requests.');
+  check(doc.querySelector('.list-show-note')?.textContent==='Go requests are not counted here and do not show in this list.',
+   'The Show line says that Go requests are not counted.');
+  const go=cards()[0].querySelector('[data-go-box-form="go"] button');
+  const no=cards()[0].querySelector('[data-go-box-form="no"] button');
+  check(doc.getElementById(go.getAttribute('aria-describedby'))?.textContent==='Go sends your go to sdlc.',
+   'The Go button has its note.');
+  check(Math.abs(go.getBoundingClientRect().top-no.getBoundingClientRect().top)<2,'Go and No are on one line.');
+  const answered=cards()[0];
+  go.click();
+  await settle(()=>answered.querySelector('.list-go-sent')?.textContent===
+   'Go sent to sdlc. This log shows when sdlc starts and when it is done.' || cards().length===1,
+   'Go changes the card to the Go sent line.');
+  await settle(()=>cards().length===1 && box().querySelector('.go-count')?.textContent==='1',
+   'The refresh keeps one request in the box.');
+  cards()[0].querySelector('[data-go-box-form="no"] button').click();
+  await settle(()=>!box(),'The refresh removes the box after the last answer.');
  }catch(error){errors.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(errors)});
 })();
-</script>""".replace('LIST_PATH', studio_page.PAGE_PATH).replace('KEY', key).encode()
+</script>""".replace('LIST_PATH', studio_page.PAGE_PATH).encode()
 
         class Probe(serve.ReviewLinksHandler):
             @override
@@ -1796,20 +1781,11 @@ const settle=async (done,message)=>{
                 else:
                     super().do_POST()
 
-        target_sends = 0
-
-        def send_to_target(recipient: staff.StaffId, _sender: str, _message: str, **_options: str) -> None:
-            nonlocal target_sends
-            if recipient == OWNER.id:
-                target_sends += 1
-                if target_sends <= 3:
-                    raise OSError("The target is offline.")
-
         with (patch.object(serve, "ReviewLinksHandler", Probe),
               patch.object(review_page.ReviewSnapshotCache, "start"),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(list_page, "counts_strip", return_value=""),
-              patch.object(change_page, "send_to_staff", side_effect=send_to_target) as delivery,
+              patch.object(change_page, "send_to_staff"),
               serve.ReviewLinksServer(("127.0.0.1", 0), root) as server):
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
             thread.start()
@@ -1821,15 +1797,9 @@ const settle=async (done,message)=>{
                 complete.set()
                 server.shutdown()
                 thread.join()
-        saved = list_records.load(MORTY.id, item.id)
-        self.assertEqual((the_list.open_asks(saved), saved.state), ((), list_records.ItemState.WORKING))
-        self.assertIn(list_records.GoGiven(saved.asks[0]), [change.what for change in saved.log])
-        self.assertEqual(sorted(cast(str, sent.args[0]) for sent in delivery.call_args_list),
-                         sorted([OWNER.id] * 4 + [MORTY.id]))
-        target_calls = [sent for sent in delivery.call_args_list if sent.args[0] == OWNER.id]
-        self.assertEqual(len({(sent.args[2], sent.kwargs["key"]) for sent in target_calls}), 1)
-        self.assertIn("Nate's words:\nCheck the merge result.", cast(str, target_calls[-1].args[2]))
-
+        given, refused = list_records.load(MORTY.id, first.id), list_records.load(MORTY.id, second.id)
+        self.assertEqual((given.asks[0].state, refused.asks[0].state),
+                         (list_records.GoState.GIVEN, list_records.GoState.CLOSED_NO))
 
 if __name__ == '__main__':
     _ = unittest.main()

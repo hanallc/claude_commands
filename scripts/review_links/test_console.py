@@ -556,6 +556,42 @@ addEventListener('load', async () => {
             }, "/console/?" + query, "firefox"), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for this browser test.")
+    def test_go_entry_shows_the_go_count_and_opens_the_studio_box(self) -> None:
+        # List 678: the menu shows the Go count on every console page. A click opens the Studio at its Go box.
+        studio = console.ConsolePage("studio", "Studio", "clapperboard", "The Studio",
+                                    console.AvailablePage(page_frame.STUDIO_PAGE_PATH))
+        review = console.ConsolePage("review", "Review", "inbox", "Review",
+                                     console.AvailablePage("/console/review.html"))
+        setup = b"""<script>
+const nativeFetch=window.fetch.bind(window);
+window.fetch=(url,options)=>String(url).includes('for-you.json')
+ ? Promise.resolve(Response.json({available:true,count:0,entries:[],go_count:2}))
+ : nativeFetch(url,options);
+</script>"""
+        probe = b"""<script>
+addEventListener('load',async()=>{
+ const failures=[];
+ const check=(ok,label)=>{if(!ok) failures.push(label);};
+ const go=document.querySelector('[data-go-entry]');
+ for(let tries=0;tries<100 && go.hidden;tries++) await new Promise(resolve=>setTimeout(resolve,20));
+ check(!go.hidden && go.querySelector('[data-go-count]').textContent==='2' &&
+       go.getAttribute('aria-label')==='Waiting for your Go: 2','The menu shows the Go count.');
+ go.click();
+ const studio=document.querySelector('[data-console-page="studio"]');
+ const place=new URL(location.href).searchParams;
+ check(studio?.hidden===false && place.get('page')==='studio' &&
+       studio.getAttribute('src')==='/console/studio.html#go-requests','The Go entry opens the Studio at its Go box.');
+ await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+},{once:true});
+</script>"""
+        shell = (console.render((studio, review), console.UnavailablePage())
+                 .replace(b"</head>", setup + b"</head>", 1).replace(b"</body>", probe + b"</body>"))
+        self.assertEqual(window_probe_results({
+            "/console/": shell, page_frame.STUDIO_PAGE_PATH: b'<section id="go-requests">Waiting for your Go</section>',
+            "/console/review.html": b"<title>Review fixture</title>",
+        }, "/console/?page=review", "firefox"), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for this browser test.")
     def test_review_item_number_opens_studio_and_keeps_the_question_open(self) -> None:
         studio = console.ConsolePage("studio", "Studio", "clapperboard", "The Studio",
                                     console.AvailablePage(page_frame.STUDIO_PAGE_PATH))

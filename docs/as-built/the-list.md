@@ -396,7 +396,8 @@ Only `done` and `refused` store `result` and `result_at`.
   The List producer, the item producer, or the named team that owns the item can open it.
   The CLI reads the List producer from `page.list.owner`.
   The existing Go command form without the three new flags still works for producers.
-- The existing Go button calls `give_go` to save the grant. Approval uses the existing Approved button.
+- The Go button in the Studio Go box calls `give_go` to save the grant. Approval uses the Approved button in the row.
+- The No button in the Studio Go box calls `close_go_no`. The server tells the team to drop the step.
 - `undo_go` reopens the request with the current grant ID during the first 10 seconds.
   Undo clears the grant ID. A check of that ID then fails.
 - `go_check.py <go id>` verifies the target and uses the grant once.

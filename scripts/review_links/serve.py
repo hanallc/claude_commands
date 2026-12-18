@@ -1959,6 +1959,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return None
         if route.path == "/console/for-you.json":
             extra: dict[str, object] = {}
+            if route.query != "view=count":
+                try:
+                    with server.staff_read_scope():
+                        extra["go_count"] = the_list.go_request_count()
+                except (OSError, ValueError) as error:
+                    print(f"review-links Go count: {error}", file=sys.stderr)
             if route.query in ("view=console", "view=badges"):
                 extra["accounts_quota"] = {"level": accounts_page.QuotaLevel.NONE, "name": ""}
                 try:
@@ -2563,6 +2569,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         if route.path == go_ledger.GO_PATH:
             self._write_post(self.go_post)
+            return
+        if route.path == go_ledger.GO_NO_PATH:
+            self._write_post(self.go_no_post)
             return
         if route.path == CONSOLE_NEWS_PATH:
             self.news_post()
@@ -5432,6 +5441,30 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     _ = list_page.deliver_go(server.store_folder, go_id)
                 except (OSError, ValueError) as error:
                     print(f"review-links List Go delivery: {error}", file=sys.stderr)
+
+    def go_no_post(self) -> None:
+        """Close an open Go request when nate presses No, then tell its team to drop the step."""
+        server = cast(ReviewLinksServer, self.server)
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 100000:
+                raise ValueError("invalid List No size")
+            body = self.rfile.read(length).decode("utf-8")
+            with server.list_store_access():
+                closed = list_page.save_go_no(server.root, body)
+        except ValueError as error:
+            self.browser_failure(400, str(error), error)
+            return
+        except OSError as error:
+            self.browser_failure(503, "The No could not be saved. Try again.", error)
+            return
+        try:
+            self.json_response(200, {"state": "closed"})
+        finally:
+            try:
+                list_page.deliver_go_no(closed)
+            except (OSError, ValueError) as error:
+                print(f"review-links List No delivery: {error}", file=sys.stderr)
 
     def go_check(self, query: str) -> None:
         """Answer go_check.py: accept one use of a Go by its target session."""
