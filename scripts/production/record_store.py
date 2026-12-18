@@ -25,7 +25,7 @@ from typing import Literal, NamedTuple, TextIO, cast
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, existing_writer_lock, prepared_replacement, sync_folder, write_bytes_atomic, write_text_atomic
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib import conf, git_files
-from scripts.lib.showrunner_state import state_root as state_root
+from scripts.lib.showrunner_state import record_scope, state_root as state_root
 from scripts.agents.remote import local_machine
 from scripts.production import issues, staff
 from scripts.production.development_roles import base_kind
@@ -170,6 +170,12 @@ def record_owner(kind: RecordKind, issue: Issue, legacy_owner: str) -> staff.Sta
     return staff.StaffId(issue.value(field) or legacy_owner)
 
 
+def in_record_scope(path: Path) -> bool:
+    """Resolve links before accepting a store from a document, registry or vault."""
+    scope = record_scope()
+    return scope is None or path.resolve().is_relative_to(scope)
+
+
 def _folder_registry(owner: str, kind: str) -> Path:
     return state_root() / "review-folders" / (owner or ".unowned") / (kind + ".json")
 
@@ -189,7 +195,7 @@ def _registered_folders(path: Path, *, review_scan: bool = False) -> tuple[Path,
 
 def review_folders(owner: staff.StaffId, kind: str) -> tuple[Path, ...]:
     """Read this owner's recorded native folders."""
-    return _registered_folders(_folder_registry(owner, kind))
+    return tuple(path for path in _registered_folders(_folder_registry(owner, kind)) if in_record_scope(path))
 
 
 PROPOSALS_FIELD = "Proposals"
@@ -206,14 +212,14 @@ def issues_folder(doc: Path, *, lines: list[str] | None = None) -> Path | None:
         raise OSError(f"{doc}: {error}") from error
     folder = Path(field).expanduser()
     if folder.is_absolute():
-        return folder
+        return folder if in_record_scope(folder) else None
     try:
         root = git_files.locate(doc.parent).toplevel
     except git_files.NotACheckout:
         root = doc.parent.parent.parent
     except git_files.GitFilesError as error:
         raise OSError(f"{doc}: cannot find the repository: {error}") from error
-    return root / folder
+    return root / folder if in_record_scope(root / folder) else None
 
 
 FileStamp = tuple[int, int, int, int, int, int]
@@ -754,7 +760,7 @@ def known_folders(kind: RecordKind, owner: staff.StaffId, current: Iterable[Path
         roots.append(default_question_folder(owner))
     if kind is RecordKind.INVESTIGATION and owner:
         roots.append(state_root() / owner / "investigations")
-    if document is not None and kind is not RecordKind.INVESTIGATION:
+    if document is not None and kind is not RecordKind.INVESTIGATION and in_record_scope(document):
         if sources is not None:
             sources.append(document)
         require_existing = strict and require_existing_document
@@ -796,12 +802,15 @@ def known_folders(kind: RecordKind, owner: staff.StaffId, current: Iterable[Path
                     if review_scan or strict and require_document:
                         raise
     resolved: dict[Path, None] = {}
+    scope = record_scope()
     for path in roots:
         if sources is not None:
             sources.append(path)
         try:
             with review_scan_input(path, enabled=review_scan):
-                resolved[path.resolve()] = None
+                target = path.resolve()
+                if scope is None or target.is_relative_to(scope):
+                    resolved[target] = None
         except (OSError, RuntimeError):
             if strict or review_scan:
                 raise
@@ -840,6 +849,8 @@ def stored_paths(folders: Iterable[Path], *, strict: bool = False,
         sources.extend((*roots, *archives))
     seen: set[Path] = set()
     for folder, recursive in chain(((root, False) for root in roots), ((archive, True) for archive in archives)):
+        if not in_record_scope(folder):
+            continue
         try:
             paths = _strict_paths(folder, recursive=recursive) if strict else folder.glob("**/*.md" if recursive else "*.md")
             for path in paths:
@@ -871,7 +882,10 @@ def _configured_vault(stem: str, key: str) -> Iterator[Path]:
         if not value:
             raise ValueError("Expected a vault path.")
         vault = Path(value).expanduser()
-    yield _resolve_review_root(vault)
+    target = _resolve_review_root(vault)
+    scope = record_scope()
+    if scope is None or target.is_relative_to(scope):
+        yield target
 
 
 @dataclass(frozen=True)
@@ -930,6 +944,8 @@ def configured_review_vaults() -> tuple[Path, ...]:
 def local_review_staff() -> staff.StaffSnapshot:
     """Read the local staff record for Review discovery."""
     members = staff.StaffSnapshot(())
+    if not in_record_scope(staff.record_path()):
+        return members
     with review_scan_input(staff.record_path(), missing_ok=True):
         members = staff.local_snapshot()
     return members
@@ -962,7 +978,7 @@ def local_review_paths(extra_roots: Iterable[Path] = ()) -> Iterator[Path]:
     notes: set[Path] = set()
     while pending:
         folder = pending.pop()
-        if folder in visited:
+        if folder in visited or not in_record_scope(folder.path):
             continue
         visited.add(folder)
         entries: tuple[os.DirEntry[str], ...] = ()
@@ -1479,6 +1495,8 @@ class LockedRecordNumbers:
               folder: Path | None = None, new_record: bool = False, preview: bool = False,
               before_write: Callable[[], None] = lambda: None) -> Generator[None]:
         """Check the registry and reserve the ID unless this is a preview."""
+        if not in_record_scope(path):
+            raise OSError(f"{path}: outside the private record folder")
         try:
             root = (path.parent if folder is None else folder).resolve()
             ceiling = self.number(identity)
