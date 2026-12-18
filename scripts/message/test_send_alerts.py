@@ -1465,7 +1465,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
               mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()) as queue):
             result = send.send(local_options(["--skip-closed", "--to", "codex:thread-one", "--text", "hello"]))
         self.assertEqual(result.outcome, "sent")
-        queue.assert_called_once_with(self.daemon_owner(), "thread-one", mock.ANY, timeout=send.delivery_timeout())
+        queue.assert_called_once_with(self.daemon_owner(), "thread-one", mock.ANY, timeout=send.delivery_timeout(), message_id=mock.ANY)
 
     def test_codex_thread_address_queues_after_one_local_roster_read(self) -> None:
         output = io.StringIO()
@@ -1482,7 +1482,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
         self.assertEqual(code, 0)
         self.assertEqual(output.getvalue(), "SENT: queued on Codex session thread-one\n")
-        queue.assert_called_once_with(self.daemon_owner(), "thread-one", mock.ANY, timeout=send.delivery_timeout())
+        queue.assert_called_once_with(self.daemon_owner(), "thread-one", mock.ANY, timeout=send.delivery_timeout(), message_id=mock.ANY)
         self.assertEqual(without_sent_header(cast(str, queue.call_args.args[2])), "hello\nSender native id: unavailable")
         read_roster.assert_called_once()
 
@@ -1501,7 +1501,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             ]))
 
         self.assertEqual(result, send.Result("sent", "queued on Codex session Codex window"))
-        queue.assert_called_once_with(self.daemon_owner(), "thread-window", mock.ANY, timeout=send.delivery_timeout())
+        queue.assert_called_once_with(self.daemon_owner(), "thread-window", mock.ANY, timeout=send.delivery_timeout(), message_id=mock.ANY)
         self.assertEqual(without_sent_header(cast(str, queue.call_args.args[2])), "hello\nSender native id: unavailable")
 
     def test_codex_keeps_a_timeout_but_preserves_refusals_and_move_ownership(self) -> None:
@@ -1954,7 +1954,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             self.assertEqual(budgets[1][0] - budgets[0][0], 60)
             self.assertEqual(budgets[1][1] - budgets[0][1], 60)
 
-    def test_remote_reports_its_outcome_and_ssh_failure_is_failed(self) -> None:
+    def test_remote_reports_its_outcome_and_keeps_the_message_on_ssh_failure(self) -> None:
         commands: list[list[str]] = []
 
         def remote_run(command: list[str], stdin: str, timeout: float) -> tuple[int | None, str, str]:
@@ -1969,8 +1969,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertIn("--key k", commands[0][-1])
         self.assertIn("--here", commands[0][-1])
         self.assertEqual(send.pending("bogus"), "")
-        with mock.patch.object(send, "run", return_value=(255, "", "ssh: connect to host mac: timed out")):
-            self.assertEqual(self.send("--machine", "mac", "--text", "hi").outcome, "failed")
+        with (mock.patch.object(send, "run", return_value=(255, "", "ssh: connect to host mac: timed out")),
+              mock.patch.object(review_hold, "start_kept_delivery")):
+            self.assertEqual(self.send("--machine", "mac", "--text", "hi").outcome, "kept")
 
     def test_user_without_a_template_is_refused_before_any_delivery_work(self) -> None:
         for need, action in (("note", ["--no-action"]), ("decision", ["--action", "Choose retry"]),

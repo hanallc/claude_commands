@@ -23,7 +23,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Barrier, Event
 from typing import Literal, cast, final, override
@@ -191,7 +191,7 @@ class SendTests(SendFixture):
                   mock.patch.object(models_registry, "claude_model", return_value="fixture"),
                   mock.patch.object(send, "mark_direct_relay_write", new=clear_before_final),
                   mock.patch.object(send, "run", side_effect=launch)):
-                self.assertEqual(send.release_director_batch("recipient").outcome, "failed")
+                self.assertEqual(send.release_director_batch("recipient").outcome, "kept")
         self.session(current, "Director after clear", listen=True)
         del self.staff_rows[current]
         self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "sent")
@@ -1584,17 +1584,69 @@ class SendTests(SendFixture):
             self.assertEqual(self.send("--text", "same notice").outcome, "sent")
         self.assertEqual(len(self.relayed), 4)
 
-    def test_failed_forwarding_is_reported_once_by_the_originating_invocation(self) -> None:
+    def test_once_key_survives_an_ssh_refusal_and_a_lost_retry_reply(self) -> None:
+        key = "peer-report"
+        options = send.parse(["--machine", "mac", "--to", "session:recipient", "--from", "fixture",
+                              "--key", key, "--once-per-key", "--text", "Read the report."])
+        receipts: list[str] = []
+        peer = self.root / "peer"
+        peer.mkdir()
+        self.session("recipient", "Recipient")
+
+        def ssh(command: list[str], text: str, timeout: float) -> tuple[int | None, str, str]:
+            self.assertGreater(timeout, 0)
+            args = shlex.split(command[-1])[2:]
+            self.assertIn("--once-per-key", args)
+            self.assertEqual(args[args.index("--key") + 1], key)
+            receipts.append(args[args.index("--peer-receipt") + 1])
+            if len(receipts) == 1:
+                return 255, "", "ssh: connection refused"
+            with (mock.patch.object(send, "STATE", peer), mock.patch.object(sys, "stdin", io.StringIO(text)),
+                  mock.patch.dict(os.environ, {"SSH_CONNECTION": "192.0.2.1 12345 192.0.2.2 22"}),
+                  redirect_stdout(output := io.StringIO()), redirect_stderr(errors := io.StringIO())):
+                code = send.main(args)
+                self.assertTrue(send.once_accepted(key), output.getvalue() + errors.getvalue())
+            if len(receipts) == 2:
+                return 255, "", "connection lost"
+            return code, output.getvalue(), errors.getvalue()
+
+        with (mock.patch.object(send, "run", side_effect=ssh),
+              mock.patch.object(review_hold, "start_kept_delivery") as start, redirect_stderr(io.StringIO())):
+            self.assertEqual(send.send(options).outcome, "kept")
+            identity = cast(staff.StaffId, start.call_args.args[0])
+            entry, = send.read_queue(send.queue_path(identity))
+            self.assertEqual(entry["key"], key)
+            self.assertTrue(send.queued_once(entry))
+            self.assertEqual(self.relayed, [])
+            retries: dict[staff.StaffId, float] = {}
+            send.release_kept(identity, retries)
+            self.assertIn(identity, retries)
+            with mock.patch.object(send, "now", return_value=datetime.fromtimestamp(retries[identity], timezone.utc)):
+                send.release_kept(identity, retries)
+            self.assertEqual(send.send(options).outcome, "skipped")
+        self.assertEqual(receipts, [identity.removeprefix("peer:")] * 3)
+        self.assertEqual([message.text for message in self.relayed], ["Read the report."])
+        self.assertEqual(send.read_queue(send.queue_path(identity)), [])
+
+    def test_initial_ssh_failure_keeps_one_row_and_retries_on_the_peer(self) -> None:
         options = send.parse(["--machine", "mac", "--to", "codex:missing", "--from", "test", "--text", "failure notice"])
-        with mock.patch.object(send, "run", return_value=(255, "", "unreachable")) as forward:
+        with (mock.patch.object(send, "run", return_value=(255, "", "unreachable")) as forward,
+              mock.patch.object(review_hold, "start_kept_delivery") as start):
             result = send.send(options)
-        self.assertEqual(result.outcome, "failed")
+        self.assertEqual(result.outcome, "kept")
         rows = self.log()
         self.assertEqual(len(rows), 1)
-        self.assertEqual((rows[0]["outcome"], rows[0]["to"]), ("failed", "codex:missing"))
+        self.assertEqual((rows[0]["outcome"], rows[0]["to"]), ("kept", "codex:missing"))
         command = cast(list[str], forward.call_args.args[0])
         self.assertIn("--no-accounting", command[-1])
         self.assertIn("--report-recipient", command[-1])
+
+        identity = cast(staff.StaffId, start.call_args.args[0])
+        with mock.patch.object(send, "run", return_value=(0, "SENT: received", "")) as retry:
+            self.assertEqual(send.deliver_kept(identity), 0)
+        retry.assert_called_once()
+        self.assertIn("codex:missing", cast(list[str], retry.call_args.args[0])[-1])
+        self.assertEqual(send.read_queue(send.queue_path(identity)), [])
 
     def test_person_authored_and_relayed_messages_never_get_repeat_held(self) -> None:
         for flags in (("--from", "user"), ("--human",)):
@@ -2089,7 +2141,7 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         self.assertIn("no staff row or live session for 'shared'", errors)
         self.assertEqual(self.forwarded(), [])
 
-    def test_unreachable_peer_reports_one_problem_and_fails_the_send(self) -> None:
+    def test_unreachable_peer_keeps_known_staff_and_reports_unknown_targets(self) -> None:
         self.staff_member("remote", "only peer")
         holder = duty_holder_fixture(staff.Duty.UNIT_ANOMALIES)
         self.staff_rows[holder.id] = holder
@@ -2097,7 +2149,7 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
         self.local = self.recipient_roster([director], [])
         os.environ["SSH_SNAPSHOT"], os.environ["SSH_ROSTER_STATUS"] = "ssh: connection refused", "255"
         for target, expected_status in (
-            ("only peer", 3), ("queue-unit", 0), ("missing-peer", 3), ("session:missing-peer", 3), ("missing-name", 2),
+            ("only peer", 0), ("queue-unit", 0), ("missing-peer", 3), ("session:missing-peer", 3), ("missing-name", 2),
         ):
             if expected_status == 2:
                 self.local = roster.Roster([], [])
@@ -2105,6 +2157,7 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
                 self.peer([])
                 os.environ["SSH_ROSTER_STATUS"] = "0"
             with (self.subTest(target=target),
+                  mock.patch.object(review_hold, "start_kept_delivery") as start,
                   mock.patch.object(failed_lookup, "send_notice") as notice,
                   mock.patch.object(failed_lookup, "report", wraps=failed_lookup.report) as report):
                 status, output, errors = self.run_main(target)
@@ -2118,6 +2171,11 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
                     self.assertEqual(output, f"FAILED: recipient lookup failed for {target!r}\n")
                     report.assert_called_once()
                     self.assertEqual(cast(tuple[str, ...], report.call_args.args)[:2], ("fixture sender", target))
+                elif target == "only peer":
+                    self.assertTrue(output.startswith("KEPT:"), output)
+                    start.assert_called_once()
+                    notice.assert_not_called()
+                    report.assert_not_called()
                 elif expected_status == 2:
                     notice.assert_called_once_with(f"staff:{holder.id}", mock.ANY)
                     reason = f"send.py: no staff row or live session for {target!r}"
