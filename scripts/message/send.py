@@ -7510,6 +7510,21 @@ def transfer_parked_peer(identity: staff.StaffId) -> bool:
     return True
 
 
+def reply_without_notice(message: Message, started: datetime, membership: staff.StaffSnapshot | None = None) -> Result | None:
+    if not message.socket_reply or not isinstance(message.stamp, UnavailableSender):
+        return None
+    sender = message.sender
+    if membership is None:
+        membership = staff.snapshot()
+    if sender not in ("", USER, "send.py", message.to) and isinstance(resolve_staff_recipient(sender, membership), staff.StaffRow):
+        return None
+    archive = STATE / "undelivered-replies" / f"{uuid.uuid4().hex}.jsonl"
+    reason = "The reply has no address for a delivery notice."
+    _write_queue(archive, [_new_queue_row(_queue_entry(message, reason, started))])
+    _save_transport_proof(message.acceptance, "rejected")
+    return Result("failed", f"{reason} Archived the reply in {archive}")
+
+
 def remote(message: Message, host: str, options: Options) -> Result:
     """Forward delivery and queue ownership; this invocation owns its accounting."""
     selection = options.selection
@@ -7638,8 +7653,11 @@ def remote(message: Message, host: str, options: Options) -> Result:
         if (peer_receipt and not options.review_delivery and not options.skip_closed and not managed_result
                 and _pause_delivery(message) is PauseDelivery.ORDINARY
                 and not isinstance(message.acceptance, MovePromptAcceptance)):
+            queued_at = now()
+            if (no_notice := reply_without_notice(message, queued_at)) is not None:
+                return no_notice
             owner = "peer:" + peer_receipt
-            enqueue(replace(message, to=target), f"ssh {host}: {why}", now(), recipient=StableRecipient(owner),
+            enqueue(replace(message, to=target), f"ssh {host}: {why}", queued_at, recipient=StableRecipient(owner),
                     order=new_queue_order(), kept_after_busy=True, peer_host=host)
             review_hold.request_kept_delivery(staff.StaffId(owner))
             return QueuedHandoff("kept", f"the message for {target} waits for {host}")
@@ -11675,22 +11693,11 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
     urgent_wait.before_delivery = urgent_producer
     deadline = urgent_wait.deadline
 
-    def reply_without_notice() -> Result | None:
-        if not message.socket_reply or not isinstance(message.stamp, UnavailableSender):
-            return None
-        if sender not in ("", USER, "send.py", message.to) and isinstance(resolve_staff_recipient(sender, membership), staff.StaffRow):
-            return None
-        archive = STATE / "undelivered-replies" / f"{uuid.uuid4().hex}.jsonl"
-        reason = "The reply has no address for a delivery notice."
-        _write_queue(archive, [_new_queue_row(_queue_entry(message, reason, started))])
-        _save_transport_proof(message.acceptance, "rejected")
-        return Result("failed", f"{reason} Archived the reply in {archive}")
-
     def queue_claude(queued: Message, result: Result, mailbox: ClaudeMailbox, order: QueueOrder | LegacyQueueOrder,
                      *, attempted: bool = False,
                      generation: session_staff.ProvedProcessGeneration | NoQueuedProcessGeneration = NO_QUEUED_PROCESS_GENERATION) -> Result:
         kept = result.outcome == "kept" or (result.outcome == "queued" and ordinary_delivery)
-        if kept and (no_notice := reply_without_notice()) is not None:
+        if kept and (no_notice := reply_without_notice(message, started, membership)) is not None:
             return no_notice
         enqueue(replace(queued, to=stable_mailbox_key(mailbox), review_queue_recipient=stable.value), result.detail, started,
                 order=order, membership=membership, mailbox=mailbox, generation=generation,
@@ -11721,7 +11728,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             if isinstance(director, staff.StaffRow) and key and key.startswith("worker-completion:"):
                 target = StaffClaudeRecipient(director.id, conversation_recipient(target))
         elif isinstance(director, staff.StaffRow) and key and key.startswith("worker-completion:"):
-            if (no_notice := reply_without_notice()) is not None:
+            if (no_notice := reply_without_notice(message, started, membership)) is not None:
                 return no_notice
             saved = keep_failed_worker_notice(director.id, sender, text, message.stamp, key)
             _save_transport_proof(message.acceptance, "rejected")
@@ -11761,7 +11768,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                 if (prior := key_check(after_wait=True)) is not None:
                     return report(keep_for_retry(prior))
                 keeps = not batch_delivery and pause_delivery is PauseDelivery.ORDINARY
-                if keeps and (no_notice := reply_without_notice()) is not None:
+                if keeps and (no_notice := reply_without_notice(message, started, membership)) is not None:
                     return report(no_notice)
                 return keep_after_busy_lock(message, options, director, membership, started, str(error), keeps=keeps)
             if urgent_producer:
@@ -11900,7 +11907,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             if (isinstance(error, OSError) and error.errno in (errno.EBADF, errno.EAGAIN, errno.EINTR, errno.EBUSY)
                     and _can_keep_transport(options, message, pause_delivery)
                     and (not isinstance(member, staff.StaffRow) or member.id == director.id)):
-                if (no_notice := reply_without_notice()) is not None:
+                if (no_notice := reply_without_notice(message, started, membership)) is not None:
                     return report(no_notice)
                 saved = keep_after_busy_lock(message, options, director, membership, started, str(error), keeps=True)
                 return report(QueuedHandoff("kept", saved.detail))
@@ -12045,7 +12052,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             if (raw_socket and isinstance(plan, ClaudeRoutingFailed)
                     and isinstance(plan.failure, unit_lookup.ClaudeSocketAbsent)
                     and _can_keep_transport(options, message, pause_delivery)):
-                if (no_notice := reply_without_notice()) is not None:
+                if (no_notice := reply_without_notice(message, started, membership)) is not None:
                     return no_notice
                 kept = _keep_relay_reply(replace(message, review_queue_recipient=stable.value), started, mailbox)
                 record_acceptance(identity, started)
@@ -12068,7 +12075,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                         _ = staff.native_id(address.partition(":")[2])
                         unresolved = True
                 if (known or unresolved) and _can_keep_transport(options, message, pause_delivery):
-                    if (no_notice := reply_without_notice()) is not None:
+                    if (no_notice := reply_without_notice(message, started, membership)) is not None:
                         return no_notice
                     message.acceptance.start()
                     enqueue(replace(message, to=address, review_queue_recipient=stable.value), route.reason, started,
@@ -12107,7 +12114,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                                    delivery_id=options.delivery_id if isinstance(owner, staff.StaffOwner) else "")
             if (isinstance(result, (UncertainRelayDelivery, RelayTransportFailure))
                     and _can_keep_transport(options, message, pause_delivery)):
-                if (no_notice := reply_without_notice()) is not None:
+                if (no_notice := reply_without_notice(message, started, membership)) is not None:
                     return no_notice
                 address = f"codex:{route.thread_id}"
                 queue_owner = staff_queue_key(owner.staff_id) if isinstance(owner, staff.StaffOwner) else address
@@ -12176,7 +12183,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                         and isinstance(queue_recipient.reply_to, ConversationRecipient)):
                     queue_recipient = queue_recipient.reply_to
                 if isinstance(queue_recipient, RelayProcessRecipient):
-                    if (no_notice := reply_without_notice()) is not None:
+                    if (no_notice := reply_without_notice(message, started, membership)) is not None:
                         return delivery_message, no_notice
                     return delivery_message, _keep_relay_reply(
                         replace(delivery_message, review_queue_recipient=stable.value), started, submitted=submitted)

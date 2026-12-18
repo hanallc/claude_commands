@@ -4245,6 +4245,21 @@ class SendTests(SendFixture):
         self.assertEqual(retries, {})
         self.assertEqual([item.text for item in self.relayed], ["Original."])
 
+    def test_unconfirmed_remote_socket_reply_requires_a_notice_address(self) -> None:
+        target = "session:remote"
+        options = send.parse(["--machine", "mac", "--to", target, "--from", "unknown", "--text", "Reply."])
+        message = send.Message(target, "unknown", "Report", "Reply.", None, socket_reply=True)
+        with (mock.patch.object(send, "run", return_value=(255, "", "connection lost")) as ssh,
+              mock.patch.object(review_hold, "start_kept_delivery") as start):
+            result = send.remote(message, "mac", options)
+        ssh.assert_called()
+        self.assertEqual(result.outcome, "failed", result.detail)
+        self.assertIn("no address for a delivery notice", result.detail)
+        start.assert_not_called()
+        self.assertFalse(any((send.STATE / "queue").glob("*.jsonl")))
+        archive, = (send.STATE / "undelivered-replies").glob("*.jsonl")
+        self.assertEqual(send.read_queue(archive)[0]["text"], "Reply.")
+
     def peer_after_ssh_failure(self, target: str, summary: str = "Report") -> staff.StaffId:
         options = send.parse(["--machine", "mac", "--to", target, "--from", "session:origin", "--text", "Report."])
         with (mock.patch.object(send, "run", return_value=(255, "", "connection refused")),
