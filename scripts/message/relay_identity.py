@@ -85,7 +85,8 @@ def _matches_lifetime(pid: int, fields: dict[str, object]) -> bool:
             and fields.get("started") == lifetime.started and fields.get("boot") == lifetime.boot)
 
 
-def relay_reply_address(pid: int, directory: Path, *, before_ns: int | None = None, live: bool = False) -> str:
+def relay_reply_address(pid: int, directory: Path, *, before_ns: int | None = None, live: bool = False,
+                        expected_start: str = "") -> str:
     """Read the sender address only from the matching relay record."""
     try:
         raw = cast(object, json.loads((directory / f"{pid}.identity").read_text(encoding="utf-8")))
@@ -98,6 +99,8 @@ def relay_reply_address(pid: int, directory: Path, *, before_ns: int | None = No
     fields = cast(dict[str, object], raw)
     sender = read_relay_sender(pid, directory)
     if not isinstance(sender, SavedRelaySender) or fields.get("sender") != sender.sender:
+        return "unavailable"
+    if expected_start and fields.get("started") != expected_start:
         return "unavailable"
     if live and not _matches_lifetime(pid, fields):
         return "unavailable"

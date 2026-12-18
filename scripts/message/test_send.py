@@ -2688,8 +2688,11 @@ class SendTests(SendFixture):
         _ = path.write_text(json.dumps({**json.loads(path.read_text()), "started": "previous"}))
         self.assertEqual(self.send("--to", address, "--text", "body").outcome, "kept")
         _ = send.restore_kept_notices()
+        Path(address[4:]).unlink()
+        _ = send.restore_kept_notices()
         self.assertEqual(self.relayed, [])
         self.assertFalse(send.queue_for("session:bogus").exists())
+        self.assertEqual(len(list((self.root / "unresolved-replies").glob("*.jsonl"))), 1)
 
     def test_absent_session_address_queues_and_logs_queue_without_a_relay(self) -> None:
         with mock.patch.object(postmaster, "attempt", side_effect=AssertionError("no live recipient")):
@@ -2745,6 +2748,7 @@ class SendTests(SendFixture):
         options = local_options(["--to", address, "--key", "notice", "--repeat-minutes", "30",
                                  "--from", "fixture", "--text", "Notice"])
         self.assertEqual(send.send(options).outcome, "kept")
+        self.assertEqual(send.send(options).outcome, "skipped")
         held, = (self.root / "unresolved-replies").glob("*.jsonl")
         self.assertEqual(json.loads(held.read_text())["key"], "notice")
         self.assertEqual(self.relayed, [])
@@ -2826,6 +2830,45 @@ class SendTests(SendFixture):
                    if line.strip().startswith("Sender native id: ")]
         self.assertEqual(self.send("--to", target, "--from", "survey", "--text", "selected").outcome, "sent")
         self.assertEqual([m.to for m in self.relayed], [f"uds:{self.root / 'two.sock'}"])
+
+    def test_relay_reply_timer_retries_until_identity_and_registry_are_readable(self) -> None:
+        self.session("original", "Original")
+        address = self.relay_record(42, "verify")
+        directory = send.STATE / "relay_senders"
+        publish_relay_identity(42, "verify", directory, sender_native_id="session:original")
+        folder = review_hold.release_inbox()
+        at = send.now()
+        unreadable = sessions.RegistryRead((), (self.root / "sessions/unreadable.json",))
+        with ((folder / "owner").open("a") as lock, mock.patch.object(send, "now", return_value=at) as clock,
+              mock.patch.object(selectors.DefaultSelector, "select", side_effect=[[], [], []])):
+            def fire(number: int) -> None:
+                timers = [cast(list[str], json.loads(line)) for line in (self.root / "producer-timers").read_text().splitlines()
+                          if "deliver-kept" in line]
+                self.assertEqual(len(timers), number)
+                timer = timers[-1]
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                _ = subprocess.run(timer[timer.index("-e") - 1:], check=True, timeout=5)
+                self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
+
+            with mock.patch.object(sessions, "read_registry", return_value=unreadable):
+                result = self.send("--to", address, "--from", "survey", "--text", "reply")
+                self.assertEqual(result.outcome, "kept", result.detail)
+                self.assertEqual(self.log()[-1]["outcome"], "kept")
+                held, = (self.root / "unresolved-replies").glob("*.jsonl")
+                clock.return_value = at + timedelta(minutes=1)
+                fire(1)
+                self.assertTrue(held.exists())
+                self.assertFalse(send.queue_for("session:original").exists())
+            saved = directory.rename(directory.with_name("saved"))
+            clock.return_value = at + timedelta(minutes=2)
+            fire(2)
+            self.assertTrue(held.exists())
+            self.assertEqual(self.relayed, [])
+            _ = saved.rename(directory)
+            clock.return_value = at + timedelta(minutes=4)
+            fire(3)
+        self.assertFalse(held.exists())
+        self.assertEqual([(m.to, m.text) for m in self.relayed], [(f"uds:{self.root / 'original.sock'}", "reply")])
 
     def test_a_dead_socket_keeps_the_reply_until_the_native_record_returns(self) -> None:
         address = f"uds:{self.root / 'cc-socks' / '42.sock'}"
