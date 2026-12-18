@@ -1230,6 +1230,25 @@ class WorkerPaneTests(StaffTestCase):
                             else worker_panes.Kept(f"agent state is {status}"))
                 self.assertEqual(worker_panes.can_close(observed, run=worker_panes.DispatchRun(run)), expected)
 
+    def test_interrupted_pass_with_a_held_result_releases_the_worker(self) -> None:
+        from scripts.production import worker
+
+        row = self.worker()
+        run = self.run_state()
+        prompt = run / "prompt.md"
+        line = "Continue the task."
+        write_text_atomic(prompt, line + "\n")
+        dispatch = progress_history.begin_dispatch(run, slot="impl", phase="earlier", role="impl",
+            worker_name=row.name, worker_id=row.id, launcher_command=[], prompt=prompt, kind="impl", lens="")
+        progress_history.save_dispatch_delivery(run, dispatch,
+            pass_recorder.DispatchDelivery(line, dispatch, str(run / "reply.md")))
+        self.record_command("finish-pass", "--status", "interrupted", "--orphaned-launcher", at=3)
+        held = worker_panes.Kept(worker_panes.CompletionRecovery.WAITING_ON_REPLY)
+        with patch.object(worker, "pass_reply_evidence", return_value=held) as evidence:
+            state = worker_panes.worker_dispatch_state(row, run)
+        self.assertEqual(state, worker_panes.ReleasedWorkerPass.ENDED)
+        evidence.assert_not_called()
+
     def test_pass_end_and_restore_close_an_interrupted_worker_without_a_reply_and_keep_a_live_turn(self) -> None:
         from scripts.message import send
         from scripts.production import worker

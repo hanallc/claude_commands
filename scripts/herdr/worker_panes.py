@@ -1553,7 +1553,8 @@ def worker_dispatch_state(row: staff.StaffRow, run: Path,
 
 def _pass_dispatch_state(row: staff.StaffRow, run: Path, passed: dict[str, object], status: object,
                          dispatch: object, *, live_runs_checked: bool) -> WorkerDispatchState:
-    if status == "canceled":
+    # A stopped pass gets no DONE: result delivery refuses it, so a held reply would hold the worker for ever.
+    if status in ("canceled", "interrupted"):
         return ReleasedWorkerPass.ENDED
     delivery = pass_recorder.dispatch_delivery(passed)
     completion = progress_history.hook_completion(passed)
@@ -1588,8 +1589,6 @@ def _pass_dispatch_state(row: staff.StaffRow, run: Path, passed: dict[str, objec
         return ReleasedWorkerPass.STALE_ACTIVE
     if status in ("", "error", "refused"):
         return ReleasedWorkerPass.NO_PROMPT_DELIVERED
-    if status in ("canceled", "interrupted"):
-        return ReleasedWorkerPass.ENDED
     return DispatchHoldsWorker("launcher has not recorded a completed pass")
 
 
