@@ -1615,8 +1615,11 @@ The List keeps the earlier words. Review shows the current question as the waiti
 Recovery skips a cancelled request. The owner cannot answer it.
 On unlinked cards, the record and the owner's production log retain the superseded wait.
 Questions archive the old followup before the new action saves.
-The Review and change pages use one server check to refuse another change action during an open hand-off.
-The refusal preserves the request and its delivery state.
+A standalone Review change keeps its editable words box while a question waits.
+The card keeps Works, Does not work and Send feedback.
+Feedback leaves the question open. A saved verdict ends the wait.
+Review hides Ask question until the answer arrives.
+The server refuses a second question and preserves the first request and its delivery state.
 The selected Changes route shows the reason from the shared check when the change is Done or with the showrunner.
 Unlinked investigations close or replace their open request.
 Proposals replace their review mark; efficiencies also clear a deferred ledger state.

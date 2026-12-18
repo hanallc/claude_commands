@@ -3745,7 +3745,13 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
         return acknowledge_answer(root, item, validate, exact_copy=selected is not None)
     if item.type == ReviewType.RESPONSE:
         return submit_response(item, outcome, words, status, validate, reserve_response_delivery, request=request)
-    if waiting_change(item) or ((item.state == ReviewState.VALIDATING or item.retry_change_ask()) and outcome != 'question'):
+    if waiting_change(item):
+        if outcome not in item.actions:
+            raise change_page.ChangeHandoffRefused(change_page.WITH_SHOWRUNNER)
+        if outcome == 'feedback':
+            delivery, answer = review_actions.linked_change_feedback(item, words, status, revision=revision, check=validate)
+            return ReviewActionSave(delivery, answer, words_saved=True)
+    if (item.state == ReviewState.VALIDATING or item.retry_change_ask()) and outcome != 'question':
         raise change_page.ChangeHandoffRefused(change_page.WITH_SHOWRUNNER)
     if outcome == 'later':
         until = fields.get('later', [''])[0]

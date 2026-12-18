@@ -847,6 +847,27 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
         waiting = review_page.build_snapshot(self.root)
         self.assertEqual(waiting.render_body(waiting.records[key], waiting.assets).count(words.encode()), 1)
 
+    def test_waiting_change_accepts_feedback_and_both_verdicts(self) -> None:
+        for row, outcome in (('C1', 'works'), ('C2', 'not works')):
+            key = 'page-owner/' + row
+            ask, _ = review_page.submit(self.root, self.body(key, 'question', 'Which check passed?'), self.status)
+            assert isinstance(ask, change_page.MessageDelivery)
+            change_page.deliver(ask, self.status)
+            question = self.status.slots(ask.page, row).question
+            assert isinstance(question, change_page.OpenQuestion)
+            snapshot = review_page.build_snapshot(self.root)
+            body = self.card_body(snapshot, key, 'feedback', 'Check the spacing.')
+            feedback, _ = review_page.submit(self.root, body, self.status, snapshot=snapshot)
+            self.deliver_review_message(feedback, self.status)
+            self.assertEqual(self.status.slots(ask.page, row).question, question)
+            snapshot = review_page.build_snapshot(self.root)
+            body = self.card_body(snapshot, key, outcome, 'I checked the layout.')
+            verdict, _ = review_page.submit(self.root, body, self.status, snapshot=snapshot)
+            assert isinstance(verdict, (change_page.MessageDelivery, change_page.NoMessageDelivery))
+            change_page.deliver(change_page.finish_verdict_cleanup(verdict, self.status), self.status)
+            self.assertEqual(change_page.answer_row(ask.page, row)['Verdict'], outcome + ': I checked the layout.')
+            self.assertIsInstance(self.status.slots(ask.page, row).question, change_page.NoQuestion)
+
     def test_both_change_pages_refuse_a_second_handoff(self) -> None:
         key = 'page-owner/C1'
         delivery, _ = review_page.submit(self.root, self.body(key, 'validate', 'Check this.'), self.status)
@@ -3193,8 +3214,15 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                 entry = review_page.card_entry(snapshot.records[key], snapshot.members, snapshot.names, snapshot.zone)
                 self.assertTrue(entry.get('answering'))
                 if item.type == review_items.ReviewType.CHANGE:
-                    self.assertEqual(pending.actions, ())
-                    self.assertNotIn('value="question"', snapshot.body(key).decode())
+                    self.assertEqual(pending.actions, ('works', 'not works', 'feedback'))
+                    card = snapshot.body(key).decode()
+                    self.assertRegex(card, r'<textarea (?![^>]*(?:disabled|readonly))[^>]*name="feedback"')
+                    for action in pending.actions:
+                        self.assertIn(f'value="{action}"', card)
+                    self.assertNotIn('value="question"', card)
+                    with self.assertRaisesRegex(change_page.ChangeHandoffRefused, 'already with the showrunner'):
+                        _ = review_page.submit(self.root, self.card_body(snapshot, key, 'question', 'Ask again.'),
+                                               self.status, snapshot=snapshot)
                 reference = pending.id if item.type in (review_items.ReviewType.QUESTION,
                                                         review_items.ReviewType.INVESTIGATION) else key
                 args = ['answer-question','--item',reference,'--text','The second case passes.']
