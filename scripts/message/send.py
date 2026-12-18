@@ -4599,6 +4599,8 @@ def _recover_claimed_reply(path: Path, at: datetime, registry: sessions.Registry
         if not isinstance(target, NativeRelayReply):
             return
         address = target.address
+    if entry["key"] and "review_recipient" not in entry:
+        entry["review_recipient"] = entry["to"]
     entry["to"] = entry["stable_recipient"] = address
     entry["socket_reply"] = True
     entry["kept_after_busy"] = True

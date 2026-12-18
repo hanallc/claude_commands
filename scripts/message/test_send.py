@@ -3048,6 +3048,24 @@ class SendTests(SendFixture):
         archive, = (send.STATE / "undelivered-replies").glob("*.jsonl")
         self.assertEqual(send.read_queue(archive)[0]["text"], "Full reply.")
 
+    def test_expired_reply_allows_a_resend_with_the_same_once_key(self) -> None:
+        address = self.relay_record(42, "verify")
+        key = "retry-expired-reply"
+        args = ("--to", address, "--from", "survey", "--text", "Reply", "--key", key, "--once-per-key")
+        at = send.now()
+        with (mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("survey")),
+              mock.patch.object(send, "now", return_value=at) as clock,
+              mock.patch.object(review_hold, "start_kept_delivery")):
+            self.assertEqual(self.send(*args).outcome, "kept")
+            self.assertEqual(self.send(*args).outcome, "skipped")
+            held, = (send.STATE / "unresolved-replies").glob("*.jsonl")
+            clock.return_value = at + timedelta(minutes=15)
+            send.release_kept(staff.StaffId(send.RELAY_REPLY_PREFIX + held.stem), {})
+            self.assertFalse(send.once_accepted(key))
+            self.assertEqual(self.send(*args).outcome, "kept")
+            retry, = (send.STATE / "unresolved-replies").glob("*.jsonl")
+            self.assertNotEqual(retry, held)
+
     def test_expired_reply_releases_its_original_key_after_a_mailbox_change(self) -> None:
         address = self.relay_record(42, "verify")
         key = "reply-once"
@@ -3060,7 +3078,10 @@ class SendTests(SendFixture):
             self.assertTrue(send.once_accepted(key))
             self.session("original", "verify")
             _ = self.drain()
-            self.assertTrue(send.read_queue(send.queue_for("session:original")))
+            row, = send.read_queue(send.queue_for("session:original"))
+            self.assertEqual(row["to"], "session:original")
+            self.assertEqual(row.get("review_recipient"), address)
+            self.assertIn(address, send.read_key_states()[key]["last"])
             clock.return_value = at + timedelta(minutes=15)
             self.assertEqual(send.deliver_kept(staff.StaffId("session:original")), 0)
             self.assertFalse(send.once_accepted(key))
