@@ -5871,11 +5871,14 @@ def tell_time_limit(owner: str, repo: Path, run: GateRun) -> None:
     if not switch.allowed(GATE_TIME_ALERT):
         return
     try:
+        # The sender closes the gate's lock descriptors.
+        environment = os.environ.copy()
+        _ = environment.pop(file_lock.HELD_FDS_ENV, None)
         # Use stdin because a long report can exceed the argument size limit.
         sent = subprocess.run(session_send.send_argv("--to", owner, "--from", "gate",
                               "--key", f"gate-time-limit:{repo}", urgent=False),
                               input=time_limit_notice(run, gate_output_path()), capture_output=True, text=True,
-                              check=False, timeout=send_budget.seconds())
+                              check=False, env=environment, timeout=send_budget.seconds())
         if sent.returncode:
             raise ValueError(failure_detail(sent))
         print(f"Gate time limit notice: {sent.stdout.strip()}", flush=True)
