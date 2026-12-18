@@ -8,7 +8,6 @@ except FileNotFoundError:
     pass
 
 import base64
-import errno
 import json
 import os
 import socket
@@ -77,6 +76,7 @@ class QueueDisconnected(QueueFailed):
 @dataclass(frozen=True)
 class QueueTimedOut:
     seconds: float
+    submitted: bool = False
 
 
 @dataclass(frozen=True)
@@ -183,6 +183,8 @@ class _WebSocket:
             first_line = bytes(response).split(b"\r\n", 1)[0]
             if not first_line.startswith(b"HTTP/1.1 101 "):
                 detail = first_line.decode("utf-8", errors="replace")
+                if first_line.split()[1:2] in ([b"400"], [b"401"], [b"403"], [b"404"]):
+                    raise ValueError(f"WebSocket upgrade was refused: {detail}")
                 raise ConnectionError(f"WebSocket upgrade was refused: {detail}")
         except BaseException:
             self._socket.close()
@@ -199,8 +201,8 @@ class _WebSocket:
         if before_write is not None:
             before_write()
             self._prepare_operation()
-        self.writes += 1
         self._socket.sendall(payload)
+        self.writes += 1
         _ = self._deadline.remaining_seconds()
 
     def _receive_exact(self, size: int) -> bytes:
@@ -409,16 +411,15 @@ def _queue_socket(socket_path: Path, thread_id: str, text: str, timeout: float,
     except (OSError, ValueError) as error:
         submitted = before_queue is not None and client is not None and client.writes > before_queue
         if isinstance(error, TimeoutError):
-            if message_id and submitted:
-                return QueueUnconfirmed(f"Codex queue acceptance is unconfirmed after {timeout:g} s")
-            return QueueTimedOut(timeout)
+            return QueueTimedOut(timeout, submitted=submitted)
         reason = str(error).splitlines()[0] if str(error).splitlines() else type(error).__name__
         if isinstance(error, _RequestRejected):
+            if any(word in reason.lower() for word in ("busy", "try again", "temporarily unavailable", "overloaded")):
+                return QueueDisconnected(reason)
             return QueueFailed(reason)
-        if message_id and submitted:
+        if submitted:
             return QueueUnconfirmed(reason)
-        if isinstance(error, ConnectionError) or (
-                isinstance(error, OSError) and error.errno in (errno.EAGAIN, errno.EBUSY, errno.ENOENT, errno.ETIMEDOUT, errno.ENOBUFS)):
+        if isinstance(error, OSError):
             return QueueDisconnected(reason)
         return QueueFailed(reason)
     finally:

@@ -1584,17 +1584,25 @@ class SendTests(SendFixture):
             self.assertEqual(self.send("--text", "same notice").outcome, "sent")
         self.assertEqual(len(self.relayed), 4)
 
-    def test_failed_forwarding_is_reported_once_by_the_originating_invocation(self) -> None:
+    def test_initial_ssh_failure_keeps_one_row_and_retries_on_the_peer(self) -> None:
         options = send.parse(["--machine", "mac", "--to", "codex:missing", "--from", "test", "--text", "failure notice"])
-        with mock.patch.object(send, "run", return_value=(255, "", "unreachable")) as forward:
+        with (mock.patch.object(send, "run", return_value=(255, "", "unreachable")) as forward,
+              mock.patch.object(review_hold, "start_kept_delivery") as start):
             result = send.send(options)
-        self.assertEqual(result.outcome, "failed")
+        self.assertEqual(result.outcome, "kept")
         rows = self.log()
         self.assertEqual(len(rows), 1)
-        self.assertEqual((rows[0]["outcome"], rows[0]["to"]), ("failed", "codex:missing"))
+        self.assertEqual((rows[0]["outcome"], rows[0]["to"]), ("kept", "codex:missing"))
         command = cast(list[str], forward.call_args.args[0])
         self.assertIn("--no-accounting", command[-1])
         self.assertIn("--report-recipient", command[-1])
+
+        identity = cast(staff.StaffId, start.call_args.args[0])
+        with mock.patch.object(send, "run", return_value=(0, "SENT: received", "")) as retry:
+            self.assertEqual(send.deliver_kept(identity), 0)
+        retry.assert_called_once()
+        self.assertIn("codex:missing", cast(list[str], retry.call_args.args[0])[-1])
+        self.assertEqual(send.read_queue(send.queue_path(identity)), [])
 
     def test_person_authored_and_relayed_messages_never_get_repeat_held(self) -> None:
         for flags in (("--from", "user"), ("--human",)):

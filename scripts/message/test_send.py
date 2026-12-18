@@ -18,6 +18,7 @@ import sqlite3
 import subprocess
 import shlex
 import signal
+import selectors
 import shutil
 import sys
 import tempfile
@@ -41,7 +42,7 @@ from scripts.herdr.place import HerdrPlace
 from scripts.lib import file_lock, session_folder
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.socket_test_support import ShortUnixSocket, short_socket_directory
-from scripts.message import codex_daemon, review_hold, send
+from scripts.message import review_hold, send
 from scripts.message import repeat_guard
 from scripts.message.relay_identity import publish_relay_identity, relay_session_name
 from scripts.lib import conf, names, process_start, models_registry
@@ -122,7 +123,7 @@ class RelayAccountTests(unittest.TestCase):
             assert started
             program = """
 import os, re, signal, sys
-from scripts.message import codex_daemon, review_hold, send, send_later
+from scripts.message import review_hold, send, send_later
 
 def killed(_command, prompt, _timeout, _environment, _cwd):
     print(re.search(r'uds:(/tmp/claude-send-[^"]+/delivery.sock)', prompt)[1], flush=True)
@@ -1749,7 +1750,7 @@ class SendTests(SendFixture):
                 mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()) as queue, \
                 mock.patch.object(roster, "roster", return_value=self.recipient_roster([self.daemon_row("remote-thread")], [])):
             self.assertEqual(send.send(received).outcome, "sent")
-        queue.assert_called_once_with(self.daemon_owner(), "remote-thread", mock.ANY, timeout=send.delivery_timeout())
+        queue.assert_called_once_with(self.daemon_owner(), "remote-thread", mock.ANY, timeout=send.delivery_timeout(), message_id=mock.ANY)
         self.assertEqual(without_sent_header(cast(str, queue.call_args.args[2])),
                          "body\nSender native id: unavailable\nShown sender: sdlc · roles · worker test")
 
@@ -1803,7 +1804,7 @@ class SendTests(SendFixture):
                     "--to", "codex:thread-address", "--from", "sender-address", "--text", original,
                 ])).outcome, "sent")
                 expected = f"Message from sender-address: Preview\nSender native id: session:sender{shown}{sent_header}\n\n{body}"
-                queue.assert_called_once_with(self.daemon_owner(), "thread-address", expected, timeout=send.delivery_timeout())
+                queue.assert_called_once_with(self.daemon_owner(), "thread-address", expected, timeout=send.delivery_timeout(), message_id=mock.ANY)
                 if not sent_header:
                     self.assertEqual(len(errors.getvalue().splitlines()), 1)
                     self.assertIn("USER_ZONE", errors.getvalue())
@@ -1863,7 +1864,7 @@ class SendTests(SendFixture):
                     self.assertEqual(send.send(received).outcome, "sent")
                 expected = ("Message from sender-address: Preview\nSender native id: session:sender\n\nbody" if display == "sender-address" else
                             "Message from sender-address: Preview\nSender native id: session:sender\nShown sender: sdlc · roles · worker test\n\nbody")
-                queue.assert_called_once_with(self.daemon_owner(), "remote-thread", mock.ANY, timeout=send.delivery_timeout())
+                queue.assert_called_once_with(self.daemon_owner(), "remote-thread", mock.ANY, timeout=send.delivery_timeout(), message_id=mock.ANY)
                 self.assertEqual(without_sent_header(cast(str, queue.call_args.args[2])), expected)
                 logged = self.log()[-1]
                 self.assertEqual((logged["from"], logged["to"], logged["key"], logged["text"]),
@@ -3397,17 +3398,83 @@ class SendTests(SendFixture):
         self.assertEqual(restored, {})
         self.assertEqual([item.text for item in self.relayed], ["Read this."])
 
-    def test_codex_timeout_keeps_a_timer_until_the_thread_accepts(self) -> None:
-        identity = staff.StaffId("codex:thread-one")
-        with (mock.patch.object(roster, "roster", return_value=self.recipient_roster([self.daemon_row("thread-one")], [])),
-              mock.patch.object(review_hold, "start_kept_delivery") as start,
-              mock.patch.object(codex_daemon, "queue", side_effect=[codex_daemon.QueueTimedOut(0.5), codex_daemon.Queued()]) as queue):
-            result = send.send(local_options(["--to", identity, "--from", "fixture", "--text", "Thread report."]))
-            self.assertEqual(result.outcome, "kept")
-            start.assert_called_once_with(identity)
-            self.assertEqual(send.deliver_kept(identity), 0)
-            self.assertEqual(queue.call_count, 2)
-        self.assertEqual(send.pending(identity), "")
+    def test_codex_timeout_counts_only_a_submitted_copy(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
+        for submitted in (False, True):
+            thread = "thread-after" if submitted else "thread-before"
+            identity = staff.StaffId("codex:" + thread)
+            with (self.subTest(submitted=submitted),
+                  mock.patch.object(roster, "roster", return_value=self.recipient_roster([self.daemon_row(thread)], [])),
+                  mock.patch.object(review_hold, "start_kept_delivery") as start,
+                  mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.QueueTimedOut(0.5, submitted)) as queue,
+                  redirect_stderr(io.StringIO())):
+                result = send.send(local_options(["--to", identity, "--from", "fixture", "--text", "Thread report."]))
+                self.assertEqual(result.outcome, "kept")
+                self.assertTrue(cast(str, queue.call_args.kwargs["message_id"]))
+                start.assert_called_once_with(identity)
+                row, = send.read_queue(send.queue_path(identity))
+                keys = [send.kept_attempt_key(row)]
+                self.assertEqual(send.delivery_copies(keys, identity), int(submitted))
+                queue.return_value = codex_daemon.QueueTimedOut(0.5)
+                for _ in range(4):
+                    self.assertEqual(send.deliver_kept(identity), send.EXIT["failed"])
+                self.assertEqual(send.delivery_copies(keys, identity), int(submitted))
+                queue.return_value = codex_daemon.Queued()
+                self.assertEqual(send.deliver_kept(identity), 0)
+                self.assertEqual(queue.call_count, 6)
+                self.assertEqual(send.pending(identity), "")
+
+    def test_peer_reads_its_saved_count_when_ssh_loses_the_report(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
+        options = local_options(["--to", "session:recipient", "--from", "fixture", "--text", "Peer report."])
+        options = options._replace(peer_receipt="lost", forwarded_kept=True)
+        with mock.patch.object(send, "send_with_membership",
+                               return_value=send.UncertainRelayDelivery("failed", "no receipt")) as submit:
+            for _ in range(3):
+                _ = send.send(options)
+            self.assertIsInstance(send.send(options), send.DeliveryLimitReached)
+            self.assertEqual(submit.call_count, 3)
+        self.assertEqual(send.delivery_copies(["peer-copy:lost"], options.to), 3)
+
+    def test_busy_timer_fires_and_sends_one_copy(self) -> None:
+        self.session("recipient", "Recipient")
+        member = self.staff_rows["recipient"]
+        owner = send.staff_queue_key(member.id)
+        at = send.now()
+        send.enqueue(send.Message(owner, "send.py", "", "Timer report.", None), "busy", at,
+                     recipient=send.StableRecipient(owner), kept_after_busy=True)
+        folder = review_hold.release_inbox()
+        with ((folder / "owner").open("a") as lock, mock.patch.object(send, "now", return_value=at) as clock,
+              mock.patch.object(selectors, "DefaultSelector") as selector, redirect_stderr(io.StringIO())):
+            selector.return_value.__enter__.return_value.select.return_value = []
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with mock.patch.object(send, "_send_kept", return_value=send.Result("retry", "busy")) as attempt:
+                self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
+                attempt.assert_called_once()
+            timers = [cast(list[str], json.loads(line)) for line in (self.root / "producer-timers").read_text().splitlines()
+                      if "deliver-kept" in line]
+            timer, = timers
+            self.assertFalse(any(arg.startswith("--on-unit-inactive") for arg in timer))
+            clock.return_value = at + timedelta(minutes=1)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            start = timer.index("-e") - 1
+            _ = subprocess.run(timer[start:], check=True, timeout=5)
+            self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
+        self.assertEqual([item.text for item in self.relayed], ["Timer report."])
+        self.assertEqual(self.kept_entries(member), [])
+
+    def test_prefixed_connection_refusal_keeps_the_message(self) -> None:
+        self.session("recipient", "Recipient")
+        detail = "Error: connect ECONNREFUSED /tmp/delivery.sock"
+        events = stream(INIT, call(STAND_IN), answer(json.dumps({"success": False, "message": detail})))
+        response = send.RelayTransportResponse(0, events, "", RELAY_FIXTURE_TARGET, send.RelayRequestNotForwarded())
+        result = send.read_relay(response, "hello")
+        assert isinstance(result, send.RelayNotStarted)
+        self.outcome = result
+        with mock.patch.object(review_hold, "start_kept_delivery") as start:
+            result = send.send(local_options(["--to", "session:recipient", "--from", "fixture", "--text", "hello"]))
+        self.assertEqual(result.outcome, "kept")
+        start.assert_called_once()
 
     def test_ten_busy_timer_releases_cost_no_copies(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=15")

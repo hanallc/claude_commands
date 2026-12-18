@@ -363,7 +363,7 @@ class CodexDaemonTests(unittest.TestCase):
                     result = codex_daemon.queue(codex_daemon.CodexDaemon(chosen.parent.parent, chosen), "thread", "message",
                                                timeout=0.25, before_request=lambda: started.append(waiting_on))
 
-                self.assertEqual(result, codex_daemon.QueueTimedOut(0.25))
+                self.assertEqual(result, codex_daemon.QueueTimedOut(0.25, submitted=waiting_on == "thread/queue/add"))
                 self.assertEqual(started, [waiting_on] if waiting_on == "thread/queue/add" else [])
                 run.assert_not_called()
 
@@ -401,7 +401,7 @@ class CodexDaemonTests(unittest.TestCase):
             send_frame(connection, {"id": request["id"], "result": None})
         with FakeDaemon(chosen, conversation):
             result = codex_daemon.queue(codex_daemon.CodexDaemon(self.root, chosen), "thread-one", "hello")
-        self.assertEqual(result, codex_daemon.QueueFailed("thread/queue/add: response has no result object"))
+        self.assertEqual(result, codex_daemon.QueueUnconfirmed("thread/queue/add: response has no result object"))
 
     def test_queue_reports_a_stale_socket_as_failure(self) -> None:
         chosen = self.root / "stale.sock"
