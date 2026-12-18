@@ -3484,7 +3484,7 @@ class SendTests(SendFixture):
                      recipient=send.StableRecipient(owner), kept_after_busy=True)
         folder = review_hold.release_inbox()
         with ((folder / "owner").open("a") as lock, mock.patch.object(send, "now", return_value=at) as clock,
-              mock.patch.object(selectors.DefaultSelector, "select", return_value=[]), redirect_stderr(io.StringIO())):
+              mock.patch.object(selectors.DefaultSelector, "select", side_effect=[[], []]), redirect_stderr(io.StringIO())):
             fcntl.flock(lock, fcntl.LOCK_EX)
             with mock.patch.object(send, "_send_kept", return_value=send.Result("retry", "busy")) as attempt:
                 self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
@@ -5154,10 +5154,10 @@ class AccountDaemonRoutingTests(unittest.TestCase):
         self.assert_daemon_payload("named reply")
         self.assert_queues_unchanged()
 
-    def test_an_unloaded_thread_fails_and_names_every_account_without_writing_a_queue(self) -> None:
-        delivered = self.command("send.py", "--here", "--to", "codex:account-thread", "--from", "sdlc", "--text", "reply")
+    def test_an_unknown_thread_fails_and_names_every_account_without_writing_a_queue(self) -> None:
+        delivered = self.command("send.py", "--here", "--to", "codex:unknown-thread", "--from", "sdlc", "--text", "reply")
         self.assertEqual(delivered.returncode, 3, delivered.stderr)
-        self.assertEqual(delivered.stdout, "FAILED: no live Codex daemon has thread account-thread loaded; checked ~/.codex, ~/.codex2\n")
+        self.assertEqual(delivered.stdout, "FAILED: no live Codex daemon has thread unknown-thread loaded; checked ~/.codex, ~/.codex2\n")
         self.assertEqual(self.queued, [])
         self.assert_queues_unchanged()
 

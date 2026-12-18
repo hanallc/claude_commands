@@ -12194,6 +12194,9 @@ def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None) -
         request, _ = review_hold.release_request(review_hold.kept_command(identity))
         request.unlink(missing_ok=True)
         release_kept(identity, retries, ready=True)
+        # The scan can remove a row or find that its sender needs no notice.
+        if identity in notices:
+            notices[identity] = 0.0
     for key in review_hold.batches_without_timers():
         try:
             if review_hold.wait_for_release_turn(key):
