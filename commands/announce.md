@@ -11,8 +11,9 @@ Treat `$ARGUMENTS` as the user's message. Send it without changes. Show the comm
 
 When the user's message lifts a pause of all work, add `--unpause` after `--announcement`.
 Do not add it when the message unpauses only some work.
-Before the send, the command restarts each unit director with a pause or exit record, on both machines.
-It uses the `agents resume` path. The report has one line for each restarted director and each failure.
+Before the send, the command restarts each producer, showrunner and unit director with a pause or exit record, on both machines.
+It uses the `agents resume` path and restarts each parent before its members.
+The command refuses `--unpause` with `--production` or `--of`. The report has one line for each restarted director and each failure.
 A failed restart makes the command exit 1. The send continues.
 
 ## Delivery

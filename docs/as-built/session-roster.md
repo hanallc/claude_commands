@@ -590,8 +590,9 @@ broadcast.py [--here] [--announcement [--unpause]] --from NAME (--all TEXT | --p
 
 `BroadcastGroup = AllRoles | Producers | Showrunners | UnitDirectors | UnitsOfProduction(address, production) | Agents | Workers | WorkersOfUnit(address, unit, machine) | TopLevel`.
 The group type stays separate from the roster's `Role` because flags overlap.
-`--unpause` is valid only with `--announcement`. Before the send, `restart_stopped_unit_directors` reads staff.
-It runs `agents resume <id>` for each current unit row with a `Paused`, `Exited` or `ResumePending` hold.
+`--unpause` is valid only with `--announcement`, and it refuses `--production` and `--of`. Before the send, `restart_stopped_directors` reads staff.
+It runs `agents resume <id>` for each current producer, showrunner and unit row with a `Paused`, `Exited` or `ResumePending` hold.
+The order is producers, then showrunners by owner depth, then units. Each row is read again first: a parent resume can resume its tree.
 The resume path forwards a Mac row to the Mac. A failed restart or staff read makes the command exit 1, and the send continues.
 An ordinary broadcast omits workers whose reach is `CannotReceiveMessages`.
 An announcement selects running sessions.

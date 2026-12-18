@@ -9,7 +9,8 @@ left out by session or Codex thread identity. Every message names its groups so
 recipients know it was sent directly. Use --announcement for a message from
 the user. The send passes through pause, batch and review holds. The report
 names each session the announcement did not reach. Add --unpause when the user
-announces an unpause: each paused or exited unit director restarts before the send.
+announces an unpause of all work: each paused or exited producer, showrunner and
+unit director restarts before the send. --unpause refuses --production and --of.
 """
 from __future__ import annotations
 try:
@@ -40,7 +41,7 @@ from scripts.herdr.place import HerdrPlace
 from scripts.lib import atomic_file, names as display_names, peer_reach  # noqa: E402
 from scripts.message import send_result, session_send, sessions, unit_labels
 from scripts.message.review_hold import SessionMessageKind
-from scripts.production import staff
+from scripts.production import investigation, staff
 from scripts.production.development_roles import TEST_KINDS, is_test_kind
 
 SEND = Path(os.environ.get("BROADCAST_SEND") or session_send.SEND_SCRIPT)
@@ -1240,21 +1241,37 @@ class DirectorRestart:
     output: str
 
 
-def stopped_unit_directors(record: staff.StaffSnapshot) -> tuple[staff.StaffRow, ...]:
-    """Current unit directors that a pause, an exit or an unfinished resume holds."""
-    return tuple(row for row in staff.active(record, "unit")
-                 if isinstance(row.paused, staff.Paused) or isinstance(row.exited, staff.Exited)
-                 or isinstance(row.resume_pending, staff.ResumePending))
+DIRECTOR_ORDER: tuple[staff.Kind, ...] = ("producer", "showrunner", "unit")
 
 
-def restart_stopped_unit_directors() -> list[DirectorRestart]:
-    """Resume each stopped unit director through the agents resume path (List 2695)."""
+def _stopped(row: staff.StaffRow) -> bool:
+    return (isinstance(row.paused, staff.Paused) or isinstance(row.exited, staff.Exited)
+            or isinstance(row.resume_pending, staff.ResumePending))
+
+
+def stopped_directors(record: staff.StaffSnapshot) -> tuple[staff.StaffRow, ...]:
+    """Current producers, showrunners and unit directors that a hold stops, each parent before its members."""
+    return tuple(sorted((row for kind in DIRECTOR_ORDER for row in staff.active(record, kind) if _stopped(row)),
+                        key=lambda row: (DIRECTOR_ORDER.index(row.kind), len(investigation.owner_chain(row.id, record)))))
+
+
+def restart_stopped_directors() -> list[DirectorRestart]:
+    """Resume each stopped director through the agents resume path (List 2695).
+
+    A parent resume also resumes the paused members of its tree, so each row is read again before its own resume.
+    """
     try:
         record = staff.initial_snapshot()
     except (OSError, ValueError, staff.StaffRefused) as error:
-        return [DirectorRestart("unit directors", 1, f"staff read failed: {' '.join(str(error).split())}")]
+        return [DirectorRestart("directors", 1, f"staff read failed: {' '.join(str(error).split())}")]
     restarts: list[DirectorRestart] = []
-    for row in stopped_unit_directors(record):
+    for row in stopped_directors(record):
+        try:
+            current = staff.initial_snapshot().by_id(row.id)
+        except (OSError, ValueError, staff.StaffRefused):
+            current = row
+        if current is None or not _stopped(current):
+            continue
         done = subprocess.run([str(session_send.PYTHON_LAUNCHER), str(AGENTS), "resume", f"--why={UNPAUSE_WHY}",
                                "--", str(row.id)], capture_output=True, text=True, check=False)
         restarts.append(DirectorRestart(row.name, done.returncode, " ".join(f"{done.stdout}\n{done.stderr}".split())))
@@ -1268,7 +1285,7 @@ def _report_restarts(restarts: Sequence[DirectorRestart]) -> bool:
         else:
             _terminal_line(f"Restarted {restart.name}.", "1")
     if not restarts:
-        _terminal_line("No unit director was paused or exited.", "1")
+        _terminal_line("No director was paused or exited.", "1")
     return not any(restart.code for restart in restarts)
 
 
@@ -1310,7 +1327,8 @@ def main(arguments: list[str]) -> int:
                 production_pending = False
         index += 2
     if (not sender or not any(flag in FLAGS for flag, _ in pairs) or production_pending
-            or (unpause and message_kind is not SessionMessageKind.USER_ANNOUNCEMENT)):
+            or (unpause and (message_kind is not SessionMessageKind.USER_ANNOUNCEMENT
+                             or any(flag in ("--production", "--of") for flag, _ in pairs)))):
         print(USAGE, file=sys.stderr)
         return 2
     if os.environ.get("BROADCAST_RECOVER_PROOF") == "1" and (saved_id := os.environ.get("BROADCAST_DELIVERY_ID")):
@@ -1323,7 +1341,7 @@ def main(arguments: list[str]) -> int:
             dispositions = [f"{name} - legacy delivery outcome is unknown" for name in proof.legacy]
         print(json.dumps({"id": saved_id, "dispositions": dispositions}))
         return 0
-    restarted = _report_restarts(restart_stopped_unit_directors()) if unpause else True
+    restarted = _report_restarts(restart_stopped_directors()) if unpause else True
     identity = roster.sender_identity(os.environ)
     announcement = message_kind is SessionMessageKind.USER_ANNOUNCEMENT
     producer_group_selected = any(flag == "--producers" for flag, _ in pairs)
