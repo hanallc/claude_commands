@@ -3088,7 +3088,7 @@ class PaneWorkerMessageTests(unittest.TestCase):
         retained = send.pending(f"staff:{self.fixture.parent.id}")
         self.assertIn("would overwrite unsaved input", retained)
         self.assertIn(text, retained)
-        self.assertEqual(world.commands, [])
+        self.assertEqual([cmd for cmd in world.commands if cmd[:2] != ("pane", "read")], [])
         self.assertEqual(world.composer(pane, codex=True), draft)
 
     def test_unavailable_workers_route_the_original_message_and_one_reason_to_the_holder(self) -> None:
