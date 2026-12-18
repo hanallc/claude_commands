@@ -1147,7 +1147,7 @@ The Linux user service sends stderr to the journal.
 Its final line includes the names and steps for unresolved sessions from the first process.
 If log setup fails, the first line gives the path and the rest of the report still appears.
 If the command needs to detach, the report gives the repair for the log error.
-For an unknown log error, Nate sends the error to the efficiency unit.
+For an unknown log error, Nate sends the error to the top-level showrunner.
 The report counts confirmed sessions out of the total, including workers.
 Restart counts sessions that resumed and sessions that already run.
 Dry runs show the count and list sessions without making changes.

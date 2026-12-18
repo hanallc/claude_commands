@@ -42,13 +42,12 @@ from scripts.review_links import question_record
 from scripts.review_links.image_store import AnswerDraft as _AnswerDraft, feedback_round as feedback_round
 from scripts.review_links.image_store import images_root as images_root, records as records
 from scripts.review_links import change_browser, change_page, console, image_store, page_frame, page_question, page_version
-from scripts.review_links import review_link, send_hold
+from scripts.review_links import review_link, review_submissions, send_hold
 
 PAGE_NAME = picture_links.PAGE_NAME
 PAGE_PATH = picture_links.PAGE_PATH
 LOCK = image_store.LOCK
 SENDER = Path(__file__).stem
-MOCKUPS_UNIT = staff.StaffId("admin-console")
 MOCKUPS_RECOVERY_INITIAL_SECONDS = 5.0
 MOCKUPS_RECOVERY_MAX_SECONDS = 300.0
 # Each answer button and the first line of the message that it sends to the owner.
@@ -59,6 +58,11 @@ ACTIONS = frozenset(("delete", "question", "retry", "check", *ANSWERS))
 ANSWER_PREFIX = image_store.ANSWER_PREFIX
 ANSWER_PENDING = "Send has not confirmed acceptance yet."
 NEW_PICTURE_REQUEST = "Show the user a new picture unless the feedback asks you to skip it."
+
+
+def mockups_owner() -> staff.StaffId:
+    """Read the Mockups page owner: the recipient when no other recipient of an answer is available."""
+    return staff.StaffId(conf.read("console").values("page.images.owner").get("page.images.owner", ""))
 
 
 NO_OPEN_QUESTIONS: Mapping[str, QuestionSendState] = MappingProxyType({})
@@ -695,8 +699,6 @@ class ImageAnswerRoute:
     def resolve(cls, members: staff.StaffSnapshot, recipients: tuple[staff.StaffId, ...]) -> ImageAnswerRoute:
         if not recipients:
             return cls(recipients, page_frame.SendWithoutName.SAVE_ONLY)
-        if recipients == (MOCKUPS_UNIT,):
-            return cls(recipients, page_frame.SendTo(MOCKUPS_UNIT))
         return cls(recipients, change_browser.receiver_names(members, recipients))
 
 
@@ -1238,7 +1240,7 @@ def _picture_answer(directory: Path, identity: str, answer: str, feedback: str, 
     record = None if isinstance(picture, AnswerPictureIssue) else picture
     if saved is None:
         saved = (image_store.new_answers(record) if record is not None else owner_reference
-                 or {"id": identity, "owner": MOCKUPS_UNIT, "registered_at": "", "attempts": {}})
+                 or {"id": identity, "owner": mockups_owner(), "registered_at": "", "attempts": {}})
     if record is not None:
         saved = _answers_for_record(saved, record)
         if image_store.is_removed(folder):
@@ -1393,8 +1395,6 @@ def _legacy_image_delivery_address(members: staff.StaffSnapshot, row: staff.Staf
 
 def _image_delivery_address(members: staff.StaffSnapshot, recipient: staff.StaffId, key: str,
                             *, waiting: bool) -> ImageDeliveryAddress | UnavailableImageRecipient:
-    if recipient == MOCKUPS_UNIT:
-        return ImageDeliveryAddress(MOCKUPS_UNIT)
     row = members.by_id(recipient)
     if row is None:
         return UnavailableImageRecipient(f"{recipient} has no staff record.")
@@ -1436,7 +1436,8 @@ def _image_delivery_routes(directory: Path, saved: image_store.ImageAnswers, att
             item = ImageListRecords().read(saved, item_id)
             if isinstance(item, ListItem):
                 producer = item.producer
-        fallback = producer if producer != recipient else MOCKUPS_UNIT
+        # With no producer and no page owner set, the answer stays with its recipient for a retry.
+        fallback = (producer if producer != recipient else mockups_owner()) or recipient
         attempt["recipients"].remove(recipient)
         confirmed.discard(recipient)
         _ = waits.pop(recipient, None)
@@ -1446,12 +1447,16 @@ def _image_delivery_routes(directory: Path, saved: image_store.ImageAnswers, att
             continue
         target = _image_delivery_address(members, fallback, key, waiting=False)
         if isinstance(target, UnavailableImageRecipient):
-            fallback, target = MOCKUPS_UNIT, ImageDeliveryAddress(MOCKUPS_UNIT)
+            # The Mockups page owner route takes the last answer; a retry sends it when the route has a row again.
+            owner = review_submissions.page_owner("images", conf.read("console"), members)
+            fallback = owner.id if isinstance(owner, staff.StaffRow) else fallback
+            target = ImageDeliveryAddress(f"{STAFF_PREFIX}{fallback}") if isinstance(owner, staff.StaffRow) else target
         if fallback not in attempt["recipients"]:
             attempt["recipients"].append(fallback)
         _ = waits.pop(fallback, None)
         redirected[fallback] = " ".join(filter(None, (redirected.get(fallback), prior_reason, address.reason)))
-        routes[fallback] = target
+        if isinstance(target, ImageDeliveryAddress):
+            routes[fallback] = target
     if changed:
         attempt["confirmed"] = sorted(confirmed)
         attempt["redirected"] = redirected
@@ -2440,7 +2445,7 @@ def main(arguments: list[str]) -> int:
     _ = add.add_argument("--look-for", action="append", default=[], help="one point to check; repeat for each point")
     _ = add.add_argument("--owner", required=True, help="the staff id that owns the image")
     subject = add.add_mutually_exclusive_group(required=True)
-    _ = subject.add_argument("--change", help="the change id, such as sdlc/C12")
+    _ = subject.add_argument("--change", help="the change id, such as <list>/C12")
     _ = subject.add_argument("--phase", help="the phase id")
     _ = add.add_argument("--list-item", help="the List item, such as L324")
     remove = actions.add_parser("delete", help="remove an image from Mockups and keep its files")

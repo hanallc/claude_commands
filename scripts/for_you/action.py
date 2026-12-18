@@ -25,7 +25,7 @@ ActionStatus = Literal["open", "done", "withdrawn"]
 ActionCompletion = Literal["manual", "automatic"]
 REVIEW_PATH = "/console/review.html"
 FOR_YOU_QUERY = "?page=for-you"
-PRICE_READ_REQUESTER = "aws-unit"
+PRICE_READ_REQUESTER = "aws-price-read"
 SERVICE_REQUESTER_KEYS = frozenset({PRICE_READ_REQUESTER})
 _NO_REQUESTER_ALIASES: frozenset[str] = frozenset()
 _TAB_DIRECTIONS = re.compile(

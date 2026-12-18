@@ -722,7 +722,11 @@ class MergeGateLedgerTests(MergeGateFixture):
                     self.assertEqual(gate.check_nightly_assignments(), 0)
                     send.assert_not_called()
                 if case in ("manual assignment", "legacy"):
-                    self.assertEqual(gate.assign_nightly_red(str(fixer.id), path.stem), 0)
+                    # A bare unit name resolves under the caller's production.
+                    unit = str(fixer.id) if case == "manual assignment" else fixer.name
+                    with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "",
+                                                      "CLAUDE_CODE_SESSION_ID": owner.current_session}):
+                        self.assertEqual(gate.assign_nightly_red(unit, path.stem), 0)
                     self.assertIsInstance(gate.read_nightly_red(path).assignment, gate.NightlyFixAssigned)
                 if case == "unassigned":
                     self.assertEqual(gate.check_nightly_assignments(), 0)

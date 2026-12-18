@@ -681,7 +681,10 @@ class SendTests(SendFixture):
         delivered, = self.relayed
         self.assertIn("Report to accept once.", self.batch_text(delivered))
         with mock.patch.object(send, "now", return_value=at + timedelta(seconds=90)):
+            self.assertEqual(self.send_producer("Report to accept once.", *args).outcome, "skipped")
             self.assertEqual(self.send_producer("Repeat after the write failed.", *args).outcome, "skipped")
+            _ = send.release_producer_batch(review_hold.BatchRecipientKey("recipient"))
+            self.assertEqual(self.send_producer("Repeat after recovery.", *args).outcome, "skipped")
         self.assertEqual(self.relayed, [delivered])
 
         def relay_batch(message: send.Message, timeout: float) -> send.Result:

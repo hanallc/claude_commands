@@ -2061,6 +2061,9 @@ with open(sys.argv[1], "a") as lock:
                 entry, = send.read_queue(queue)
                 self.assertEqual(entry.get("key"), fault)
                 retry_at += timedelta(minutes=31)
+                with mock.patch.object(send, "now", return_value=retry_at):
+                    self.assertEqual(send.send(options), send.QueuedHandoff("skipped", "one copy waits"))
+                self.assertEqual(send.pending(address).count("Notice for exit"), 1)
             else:
                 self.assertEqual(first.outcome, "failed")
                 self.assertEqual(self.claims(fault), {})

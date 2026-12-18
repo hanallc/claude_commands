@@ -232,7 +232,7 @@ def cargo_liner_main(repository: Path) -> Path:
     document = owners[0].doc.path
     route = session_staff.showrunner_git(document)
     if main_checkout(repository) != route.repository:
-        raise Refused(1, f"{repository}: expected the cargo-liner production repository")
+        raise Refused(1, f"{repository}: expected {route.repository}, the repository of {document}")
     return route.repository
 
 

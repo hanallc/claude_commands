@@ -762,7 +762,7 @@ def time_html(moment: datetime, today: datetime) -> str:
 
 def log_row(index: str, moment: datetime, body: str, today: datetime, *,
             question: Literal["Question", "Answer"] | None = None, answerer: str = "") -> str:
-    """List 2495: an answer row names who answered: "Answer from linus"."""
+    """List 2495: an answer row names who answered: "Answer from <name>"."""
     color_class = ''
     if question is not None:
         color_class = ' class="question"'
@@ -1968,11 +1968,14 @@ def go_sent_html(ask: list_records.Ask, names: staff_names.StaffNames) -> str:
 
 
 def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> str:
-    """Show one box with a Go or Approved button for each open ask, and where each given Go went."""
+    """Show one box with an Approved button for each open approval ask, and where each given Go went.
+
+    Open Go requests show in the Studio Go box (go_box), not in the row.
+    """
     boxes = [go_sent_html(ask, names) for ask in entry.item.asks
              if ask.kind is list_records.AskKind.GO and ask.state is list_records.GoState.GIVEN]
     row_id = entry.key.replace("/", "-")
-    for ask in the_list.answerable_asks(entry.item, names.members):
+    for ask in the_list.needs_me_asks(entry.item, names.members):
         member = names.members.by_id(ask.target)
         assert member is not None
         box_id = html.escape(f"ask-{row_id}-{ask.ask_id}", quote=True)
@@ -1989,10 +1992,74 @@ def ask_boxes(entry: ListRecord, secret: str, names: staff_names.StaffNames) -> 
             + f'<form method="post" action="{go_ledger.GO_PATH}" data-go-form>' + hidden
             + f'<button type="submit" aria-describedby="{box_id}-note">{ASK_BUTTONS[ask.kind]}</button>'
             + f'<small id="{box_id}-note">{ASK_NOTES[ask.kind].format(agent=names.html(member.id, member.name))}</small>'
-            + '</form>'
-            + (f'<template data-go-sent>{go_sent_html(ask, names)}</template>' if ask.kind is list_records.AskKind.GO else '')
-            + '</section>')
+            + '</form></section>')
     return '<div class="list-asks">' + ''.join(boxes) + '</div>' if boxes else ''
+
+
+GO_SHOW_NOTE = '<small class="list-show-note">Go requests are not counted here and do not show in this list.</small>'
+
+
+class GoCard(NamedTuple):
+    """Hold one open Go request for the Studio Go box."""
+
+    entry: ListRecord
+    ask: list_records.Ask
+    unread_reply: bool
+
+
+def waits_text(opened: datetime, today: datetime) -> str:
+    """Say how long a request waits: minutes, then hours, then days."""
+    minutes = max(0, int((today - opened).total_seconds() // 60))
+    if minutes < 60:
+        return f"waits {minutes} min"
+    hours = minutes // 60
+    return f"waits {hours} h" if hours < 48 else f"waits {hours // 24} days"
+
+
+def go_box(cards: Sequence[GoCard], secret: str, names: staff_names.StaffNames, today: datetime) -> str:
+    """Show the open Go requests at the top of the Studio, oldest first. With no open request, show no box."""
+    if not cards:
+        return ''
+    ordered = sorted(cards, key=lambda card: card.ask.opened)
+    return ('<section class="go-box" id="go-requests" data-go-box aria-labelledby="go-box-heading">'
+            + f'<h2 id="go-box-heading">Waiting for your Go <span class="go-count">{len(ordered)}</span>'
+            + '<small>oldest first · work stops until you answer</small></h2>'
+            + '<ol>' + ''.join(go_card_html(card, secret, names, today) for card in ordered) + '</ol></section>')
+
+
+def go_card_html(card: GoCard, secret: str, names: staff_names.StaffNames, today: datetime) -> str:
+    """Show what, who, why and what stops for one Go request, with its Go and No buttons and its item links."""
+    entry, ask = card.entry, card.ask
+    member = names.members.by_id(ask.target)
+    assert member is not None
+    agent = names.html(member.id, member.name)
+    card_id = html.escape(f"go-{entry.key.replace('/', '-')}-{ask.ask_id}", quote=True)
+    token = signed_token(secret, entry.keeper, entry.item.id, go_ledger.token_prefix(ask.ask_id))
+    hidden = ''.join(f'<input type="hidden" name="{name}" value="{html.escape(value, quote=True)}">'
+                     for name, value in (("keeper", entry.keeper), ("id", entry.item.id),
+                                         ("ask", ask.ask_id), ("token", token)))
+    href = item_card_href(entry)
+    number = entry.item.number
+    stops = f'<dt>Stops</dt><dd>{item_text_html(ask.stops)}</dd>' if ask.stops else ''
+    answer = (f'<p class="go-answer"><span>Answer ready</span><a data-record-jump href="{href}">Read it in item {number}</a></p>'
+              if card.unread_reply else '')
+    return (f'<li class="go-card" data-go-card="{html.escape(ask.ask_id, quote=True)}" '
+            + f'data-key="{html.escape(entry.key, quote=True)}" aria-labelledby="{card_id}">'
+            + f'<div class="go-main"><h3 id="{card_id}">{item_text_html(ask.what)}</h3>'
+            + f'<p class="go-who">{agent}, {staff_role_html(member, names)}</p>' + answer
+            + f'<dl><dt>Why</dt><dd>{item_text_html(ask.why)}</dd>{stops}</dl>'
+            + f'<a class="go-item" data-record-jump href="{href}">Item {number} · {html.escape(entry.item.title)}</a></div>'
+            + f'<div class="go-side"><p class="go-waits">{waits_text(ask.opened, today)}</p>'
+            + f'<form method="post" action="{go_ledger.GO_PATH}" data-go-box-form="go">{hidden}'
+            + f'<button type="submit" aria-describedby="{card_id}-note">Go</button></form>'
+            + f'<form method="post" action="{go_ledger.GO_NO_PATH}" data-go-box-form="no">{hidden}'
+            + '<button type="submit">No</button></form>'
+            + f'<a class="go-ask" data-record-jump href="{href}">Ask a question</a>'
+            + f'<small id="{card_id}-note">Go sends your go to {agent}.</small>'
+            + '<p class="go-failure" role="status" hidden></p></div>'
+            + f'<template data-go-done="go">{go_sent_html(ask, names)}</template>'
+            + f'<template data-go-done="no"><p class="list-go-sent" role="status"><b>No sent to</b> {agent}. '
+            + 'The team drops this step.</p></template></li>')
 
 
 def report_state_time(item: list_records.ListItem, today: datetime) -> str:
@@ -3005,7 +3072,7 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
     parked = the_list.parking_active(item.parked_until, today) and not the_list.asked_after_park(item)
     reply = item_reply(item, parked=parked, unread_reply=False,
                        open_question=item.state is not list_records.ItemState.CLOSED and the_list.has_open_question(item),
-                       open_ask=bool(the_list.answerable_asks(item, names.members)),
+                       open_ask=bool(the_list.needs_me_asks(item, names.members)),
                        agent_question=the_list.has_open_question_to_nate(item))
     needs_me = "" if reply.state_pill is not None else needs_me_html(item)
     return ('<div class="list-panel list-panel-column"><div>' + ('' if status else created_line)
@@ -3891,7 +3958,7 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
     changes = item_changes(entry, review_page.read_linked_changes(reading.root, set(item.reviews), members, zone=zone))
     replies = unread_item_replies(item, changes)
     asked_after_park = parked and the_list.asked_after_park(item)
-    open_ask = bool(the_list.answerable_asks(item, members))
+    open_ask = bool(the_list.needs_me_asks(item, members))
     agent_question = the_list.has_open_question_to_nate(item)
     unread_reply = bool(replies)
     reply = item_reply(item, parked=parked and not asked_after_park, unread_reply=unread_reply,
@@ -4840,6 +4907,38 @@ def save_go(root: Path, ledger: Path, body: str, client: str, *,
     return entry["go_id"], state
 
 
+class GoNo(NamedTuple):
+    """Hold a Go request that nate closed with No."""
+
+    keeper: staff.StaffId
+    item: list_records.ListItem
+    ask: list_records.Ask
+
+
+def save_go_no(root: Path, body: str) -> GoNo:
+    """Close an open Go request when nate presses No in the Studio Go box."""
+    keeper, identity, ask_id, _, _ = _signed_go(root, body)
+    item = list_records.load(keeper, identity)
+    if not any(ask.ask_id == ask_id for ask in the_list.go_requests(item, staff.snapshot())):
+        raise question_record.AnswerRefused("This request is no longer open.")
+    return GoNo(keeper, item, the_list.close_go_no(keeper, identity, ask_id, source="nate"))
+
+
+def deliver_go_no(closed: GoNo) -> None:
+    """Tell the team of a Go request that nate pressed No, so that it drops the step."""
+    keeper, item, ask = closed
+    team = ask.target if isinstance(ask.team, list_records.NoGoDetails) else ask.team
+    settings = conf.read("review_links")
+    source = list_records.folder(keeper) / f"{item.id}.md"
+    text = (f"nate pressed No on the Go request {ask.ask_id} of {item.id} ({item.title}): {ask.what}\n"
+            + "Drop this step. Do not do it.")
+    failures = change_page.send_with_retries(change_page.SENDER, (staff.StaffId(team),), text,
+                                             settings.whole("delivery_tries"), settings.number("delivery_pause_seconds"),
+                                             key=change_page.review_delivery_key(source, item.id, ask.ask_id + "-no"))
+    for failure in failures:
+        print(f"review-links List No {item.id}: not sent to {failure.recipient}", file=sys.stderr)
+
+
 def saved_go_words(root: Path, ledger: Path, body: str) -> str:
     """Resolve a signed delivery request for a Go that already saved."""
     keeper, identity, ask_id, _, words = _signed_go(root, body)
@@ -5641,6 +5740,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     deferred_links = False
     shown = 0
     top_items: list[ListRecord] = []
+    go_cards: list[GoCard] = []
     settings = conf.read("review_links")
     seconds = settings.number("page_refresh_seconds")
 
@@ -5660,11 +5760,12 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         replies = projected_replies(row_facts, linked_changes)
         change_keys = linked_changes.keys
         asked_after_park = parked and row_facts["asked_after_park"]
-        open_ask = bool(the_list.answerable_asks(entry.item, members))
+        open_ask = bool(the_list.needs_me_asks(entry.item, members))
         agent_question = the_list.has_open_question_to_nate(entry.item)
         open_followup = row_facts["followup"]
         answered_to_nate = the_list.answered_question_to_nate(entry.item)
         unread_reply = bool(replies)
+        go_cards.extend(GoCard(entry, ask, unread_reply) for ask in the_list.go_requests(entry.item, members))
         reply = item_reply(entry.item, parked=parked and not asked_after_park, unread_reply=unread_reply,
                            open_question=open_question, open_ask=open_ask, agent_question=agent_question,
                            open_followup=open_followup, answered_to_nate=answered_to_nate)
@@ -5805,11 +5906,12 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' data-parking="{parking}" style="--list-log-max-height:{log_max_height}rem{producer_property}">'
                + page_frame.title(studio_page.TITLE, "studio", SCRIPT_VERSION, frozen_controls=frozen_controls,
                                   status_companion=studio_page.view_switch(), warning=change_record_alert.studio_line())
+               + go_box(go_cards, secret, names, today)
                + '<div data-record-filters>'
                + filter_line(owner_chips, owner_selected, selection.tags)
                + record_table.chip_row('Type', type_chips(chip_totals["type"], untyped=untyped), selection.selected["type"] or "all")
                + '<div class="list-show-filter"><div class="list-show-controls">' + record_table.chip_row('Show', shows, show_selected)
-               + _delivered_news_markup() + '</div>'
+               + _delivered_news_markup() + (GO_SHOW_NOTE if go_cards else '') + '</div>'
                + page_frame.action_failure("delivered-seen-failure")
                + '<p data-hidden-action-status role="status" hidden></p></div></div>'
                + top_bands(top_items, today, names, producers) + read_status
@@ -6246,6 +6348,32 @@ font-weight:600;cursor:pointer}
 .list-go-sent{margin:0 0 12px;padding:10px 14px;border-left:3px solid var(--done);border-radius:4px;background:var(--done-bg);
 overflow-wrap:anywhere}
 .list-go-sent b{color:var(--done)}
+.go-box{border:1px solid var(--warning);border-radius:14px;padding:14px 16px 16px;margin:0 0 18px}
+.go-box h2{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:center;margin:0 0 12px;font-size:1.02rem;color:var(--warning)}
+.go-box .go-count{padding:0 10px;border-radius:999px;background:var(--warning);color:#1b1503;font-size:.88rem}
+.go-box h2 small{color:var(--ink-3);font-weight:400;font-size:.86rem}
+.go-box ol{display:grid;gap:10px;margin:0;padding:0;list-style:none}
+.go-card{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 24px;align-items:start;padding:13px 16px;
+border:1px solid var(--line);border-left:4px solid var(--warning);border-radius:10px}
+.go-card:has(>.list-go-sent){display:block;padding:0;border:0}
+.go-card>.list-go-sent{margin:0}
+.go-card h3{margin:0;font-size:1.06rem;overflow-wrap:anywhere}
+.go-who{margin:0 0 6px;color:var(--ink-2);font-size:.9rem}
+.go-card dl{display:grid;grid-template-columns:62px minmax(0,1fr);gap:3px 10px;margin:0;font-size:.92rem}
+.go-card dt{color:var(--ink-3)}.go-card dd{margin:0;overflow-wrap:anywhere}
+.go-answer{display:flex;flex-wrap:wrap;gap:4px 10px;margin:0 0 6px;font-size:.9rem}
+.go-answer span{color:var(--done);font-weight:700}.go-answer span::before{content:"● "}
+.go-item,.go-ask{display:block;margin-top:9px;font-size:.88rem}
+.go-side{text-align:right}
+.go-waits{margin:0 0 10px;color:var(--warning);font-size:.88rem;font-variant-numeric:tabular-nums}
+.go-side form{display:inline}
+.go-side button{min-height:36px;padding:8px 26px;border:0;border-radius:9px;background:var(--accent);color:#fff;font-weight:700;cursor:pointer}
+.go-side [data-go-box-form="no"] button{margin-left:8px;padding:8px 16px;border:1px solid var(--line);background:none;color:var(--ink-2);font-weight:600}
+.go-side button:disabled{opacity:.45;cursor:default}
+.go-side small{display:block;margin-top:8px;color:var(--ink-3);font-size:.8rem}
+.go-failure{margin:8px 0 0;color:var(--error)}
+.list-show-note{color:var(--ink-3);font-size:.86rem}
+@media (max-width:700px){.go-card{grid-template-columns:minmax(0,1fr)}.go-side{text-align:left}}
 .list-parking-actions{display:flex;gap:inherit;margin-inline-start:auto}
 .list-table [data-parked]:not([data-parked="false"]) [data-list-check]{display:none}
 .list-table .list-row.open :is([data-parked-note],[data-scheduled-note],[data-start-delay-note]){display:none}
@@ -10054,6 +10182,36 @@ document.addEventListener('submit',async event=>{
  }finally{
   saving--;
   refreshAfterListSave(saved || refreshListToken);
+ }
+});
+// A Go box form sends Go or No for one request. The card shows where the answer went; the next refresh drops it.
+document.addEventListener('submit',async event=>{
+ const form=event.target instanceof Element ? event.target.closest('form[data-go-box-form]') : null;
+ if(!form || !content.contains(form)) return;
+ event.preventDefault();
+ const card=form.closest('[data-go-card]'),buttons=[...card.querySelectorAll('[data-go-box-form] button')];
+ if(buttons.some(button=>button.disabled)) return;
+ const failure=card.querySelector('.go-failure');
+ const data=new URLSearchParams(new FormData(form));
+ data.set('page',location.href);
+ buttons.forEach(button=>{button.disabled=true;});
+ failure.hidden=true;
+ startListSave();
+ let saved=false;
+ try{
+  const response=await fetch(form.action,{method:'POST',body:data,signal:listRequestSignal()});
+  const result=await response.json();
+  if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
+  saved=true;
+  const done=card.querySelector('template[data-go-done="'+form.dataset.goBoxForm+'"]');
+  card.replaceChildren(done.content.cloneNode(true));
+ }catch(error){
+  buttons.forEach(button=>{button.disabled=false;});
+  failure.textContent='Not sent: '+(error instanceof Error ? error.message : String(error));
+  failure.hidden=false;
+ }finally{
+  saving--;
+  refreshAfterListSave(saved);
  }
 });
 let listCounts=null,reviewSaveVersion=0;
