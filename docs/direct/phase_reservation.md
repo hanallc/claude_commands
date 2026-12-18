@@ -9,6 +9,9 @@ Open work with an old name keeps its session ID for the checkout.
 New phase and ad hoc work in that checkout use the same session ID and the new work ID.
 New work in another checkout uses the start time unless that checkout has open work with an old name.
 The phase directory stores the name in `berth_work_name` beside the checkout record.
+A phase that moves into a worktree keeps the name of the one live reservation that worktree holds.
+The worktree then gets no second reservation for the paths its first reservation holds.
+The paths a phase claims leave out the commits that the reservation target already has.
 A phase instance keeps its name when another instance uses the same phase label.
 Checkpoint merge and bound release use the instance in the checkpoint event.
 Each style claim keeps the name of the phase instance that acquired it.
