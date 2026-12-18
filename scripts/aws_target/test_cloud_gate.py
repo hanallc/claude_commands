@@ -9274,7 +9274,8 @@ print('200', end='')
     def _finish_gate_for_resume(self, command: Sequence[str], *, status: int = 0) -> int:
         folder = Path(command[command.index('--worker') + 1])
         request = cloud_gate.read(folder / 'request.json')
-        run = gate.GateRun(tuple(gate.GateJobResult(suite, path.name, status, 1, '') for suite, path in self.modules), 1, 1)
+        jobs = tuple(gate.GateJobResult(suite, path.name, status, 1, '') for suite, path in self.modules)
+        run = gate.GateRun(jobs, 1, 1, executions=jobs)
         result = {key: request[key] for key in ('attempt', 'commit', 'tree')}
         result.update(host='fixture-guest', verdict='pass' if run.passed else 'fail', gate=gate_box.encode_run(run),
             record=gate_box.completion_record(run, folder.name, ledger.text(request, 'commit'),
@@ -9401,7 +9402,8 @@ print('200', end='')
         service.assert_not_called()
         assert isinstance(outcome, cloud_gate_run.CloudCompleted)
         self.assertFalse(outcome.run.passed)
-        self.assertEqual(len(outcome.run.executions), 2)
+        self.assertEqual([(job.module, job.returncode) for job in outcome.run.executions],
+                         [('test_one.py', 1), ('test_two.py', 1)])
         self.assertEqual(cloud_gate.read(folder / 'imported.json')['id'], 'gate-' + folder.name)
         self.assertEqual([row['id'] for row in store.locked_rows(store.host_file('aws', 0))], ['gate-' + folder.name])
 
