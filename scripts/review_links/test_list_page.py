@@ -25,7 +25,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree
 from scripts.production import (
-    list_destination, list_records, change_record_alert, change_review, change_routing, list_exchange, record_store,
+    investigation, list_destination, list_records, change_record_alert, change_review, change_routing, list_exchange, record_store,
     showrunners, staff, the_list, update_registration,
 )
 from scripts.agents.remote import local_machine
@@ -2320,6 +2320,36 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_record_overlay_uses_the_open_row_and_returns_to_the_link(self) -> None:
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        item = self.add("Check the investigation", number=1)
+        _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const detail=await openRow(row(1));
+ await until(()=>detail.querySelector('[data-list-review-card]'));
+ const link=detail.querySelector('[data-list-review-card]');
+ link.focus();
+ const place=location.href,top=scrollY;
+ for(const action of ['Back','Escape','Close']){
+  const doc=await open(link);
+  check(doc.querySelector('.list-table .list-row.open .list-toggle[aria-expanded=true]') &&
+   doc.querySelector('[data-record-inline-detail] .review-panel'),'The record uses the open item layout.');
+  check(doc.querySelector('.review-waiting-why')?.textContent.includes('Work continues.'),'The record keeps its waiting reason.');
+  check(doc.querySelector('[data-review-form] [name=feedback]') && doc.querySelector('[data-later-toggle]'),
+   'The record keeps its feedback field and Later button.');
+  const returned=new Promise(resolve=>addEventListener('popstate',resolve,{once:true}));
+  if(action==='Back') history.back();
+  else if(action==='Escape') doc.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',cancelable:true}));
+  else close();
+  await returned;
+  check(!dialog.open && document.activeElement===link && recordIsOpen(row(1)) &&
+   location.href===place && scrollY===top,action+' returns to the same place.');
+ }
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_linked_overlay_replaces_the_item_and_escape_restores_focus(self) -> None:
         source = self.linked_overlay_fixture()
         with self.studio_review_server() as origin:
@@ -2330,7 +2360,7 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
  const link=recordDetails(original).querySelector('[data-sequence-number="2"] [data-list-linked-card]');
  link.scrollIntoView({block:'center',behavior:'instant'});
  await paint();
- const place=location.href,top=scrollY,historySize=history.length,searchWords=search.value;
+ const place=location.href,top=scrollY,searchWords=search.value;
  const show=document.querySelector('[data-filter-row="show"] [aria-pressed="true"]');
  const openingForm=recordDetails(original).querySelector('[data-feedback-form]');
  const fetchPage=window.fetch;
@@ -2345,6 +2375,10 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
  link.focus({preventScroll:true});link.click();
  const opened=()=>dialog.querySelector('[data-list-item]');
  check(dialog.open && opened()?.dataset.number==='2','The link opens the item in the shared window.');
+ check(opened().querySelector('.list-row.open') && recordDetails(opened()).matches('[data-record-inline-detail]'),
+  'The related item uses the open item layout.');
+ check(getComputedStyle(dialog,'::backdrop').backgroundColor==='rgba(255, 255, 255, 0.08)',
+  'The light backdrop keeps the list visible.');
  check(row(2).hidden && !recordIsOpen(row(2)),'The overlay can open a row outside the filter.');
  await readyDetail(opened());
  check(recordDetails(opened()).querySelector('[data-feedback-form]').elements.id.value==='L2',
@@ -2354,10 +2388,17 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
   'The second link replaces the item in the same window.');
  await readyDetail(opened());
  check(snapshotReads===0 && detailReads.join()==='L2,L1','Each open reads only its own detail.');
+ const returned=new Promise(resolve=>addEventListener('popstate',resolve,{once:true}));
  dialog.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+ await returned;
  check(!dialog.open && !opened(),'Escape closes the window without a back step.');
  check(document.activeElement===link && recordIsOpen(original),'Escape returns focus to the first link.');
- check(location.href===place && history.length===historySize,'The URL and history stay the same.');
+ check(location.href===place && recordIsOpen(original),'Escape restores the original history entry.');
+ link.click();
+ await readyDetail(opened());
+ history.back();
+ await until(()=>!dialog.open);
+ check(document.activeElement===link && location.href===place,'Back returns to the first link.');
  check(top>0 && scrollY===top && search.value===searchWords && searchWords==='Studio result' &&
   show.getAttribute('aria-pressed')==='true','Scroll and filters stay the same.');
  check(openingForm.isConnected,'The original form stays in place.');

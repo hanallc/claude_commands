@@ -4,21 +4,22 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 from scripts.accounts import accounts
 from scripts.agents import remote
-from scripts.astra import astra_work
+from scripts.astra import astra_work, host_diagnostics
 from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch, worker_panes
 from scripts.lib import atomic_file, conf, file_lock, models_registry, process_start, transcripts
 from scripts.message import session_send
-from scripts.production import staff, worker_admission
+from scripts.production import plan_write, staff, worker_admission
 from scripts.production.development_roles import document_job_caller_kind, is_test_kind
 from scripts.whoami import quota_state
 
@@ -73,6 +74,88 @@ def document_job_launch_options(job: astra_work.DocumentJob, folder: Path, *,
     return environment, arguments
 
 
+def _role_server(role: staff.DocumentJobRole, folder: Path) -> tuple[str, str]:
+    if role == "designer":
+        return plan_write.SERVER_NAME, plan_write.codex_config(folder)
+    return host_diagnostics.SERVER_NAME, host_diagnostics.codex_config()
+
+
+def _enabled_servers(checkout: Path, arguments: list[str], environment: dict[str, str]) -> list[str]:
+    from scripts.agents import member_launch
+    from scripts.lib.agent_program import resolve_program
+
+    config = conf.read("direct")
+    timeout = config.number("pane_agent_start_seconds")
+    failure = "Codex could not read the MCP server list."
+    invalid = f"{failure} Its output was not a JSON server list."
+    try:
+        program = resolve_program(tool="codex", environment=environment, include_home_installation=False)
+        command = member_launch.codex_command([*arguments, "mcp", "list", "--json"],
+                                              program=program, environment=environment)
+        result = subprocess.run(command.argv, cwd=checkout, env=command.environment,
+                                capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(f"{failure} It took longer than {timeout:g} seconds.") from error
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        raise ValueError(f"{failure} {error}") from error
+    if result.returncode:
+        detail = (result.stderr.strip() or "No error message").splitlines()[-1].removesuffix(".")
+        raise ValueError(f"{failure} It exited with status {result.returncode}: {detail}.")
+    try:
+        servers = cast(object, json.loads(result.stdout))
+    except ValueError as error:
+        raise ValueError(invalid) from error
+    if not isinstance(servers, list):
+        raise ValueError(invalid)
+    enabled: list[str] = []
+    for server in cast(list[object], servers):
+        match server:
+            case {"name": str(name), "enabled": True}:
+                enabled.append(name)
+            case {"enabled": False}:
+                continue
+            case _:
+                raise ValueError(invalid)
+    return enabled
+
+
+def _disable_server(name: str) -> str:
+    key = name
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+        key = json.dumps(name, ensure_ascii=False).replace("\x7f", r"\u007f")
+    return f"mcp_servers.{key}.enabled=false"
+
+
+def restrict_servers(home: Path, checkout: Path, arguments: list[str], keep: str) -> None:
+    """Disable inherited servers for this launch and verify the final server list."""
+    from scripts.lib import nix_env
+
+    loaded = nix_env.ensure(checkout)
+    if isinstance(loaded, nix_env.Refused):
+        raise ValueError(str(loaded))
+    environment = {**loaded.env, "CODEX_HOME": str(home)}
+    for name in _enabled_servers(checkout, arguments, environment):
+        if name != keep:
+            arguments.extend(("-c", _disable_server(name)))
+    enabled = _enabled_servers(checkout, arguments, environment)
+    if enabled != [keep]:
+        others = ", ".join(name for name in enabled if name != keep)
+        failure = f"The Codex account must enable only the {keep} server."
+        if others:
+            raise ValueError(f"{failure} Still on: {others}. Remove them from the account config.toml.")
+        raise ValueError(f"{failure} Check the {keep} setting in the account config.toml.")
+
+
+def _server_disable(setting: str, keep: str) -> bool:
+    key = setting.removeprefix("mcp_servers.").removesuffix(".enabled=false")
+    if key.startswith('"'):
+        try:
+            key = cast(str, json.loads(key))
+        except ValueError:
+            return False
+    return key != keep and setting == _disable_server(key)
+
+
 def _document_job_launch(job: astra_work.DocumentJob, folder: Path,
                          caller_kind: staff.Kind, *, target: str = "") -> tuple[astra_work.JobProfile, dict[str, str], list[str]]:
     from scripts.agents import member_launch
@@ -102,27 +185,23 @@ def _document_job_launch(job: astra_work.DocumentJob, folder: Path,
                      "--mcp-config", worker_panes.CLAUDE_REVIEW_MCP, "--disable-slash-commands", "-n", job.name]
     else:
         key = "CODEX_HOME"
-        sandbox = "workspace-write" if job.brief.role == "designer" else "read-only"
         context_path = folder / "context.md"
         documents: list[str] = []
         for name in ("full-brief.md", "documents.md"):
             source = folder / name
             if source.is_file():
                 documents.append(source.read_text(encoding="utf-8"))
-        options = ["--disable", "shell_tool", "--disable", "unified_exec", "-c", "mcp_servers={}"]
-        if job.brief.role != "designer":
-            from scripts.astra import host_diagnostics
-
-            # Every Astra consult reads host processes and locks (List 3004); the server only reads.
-            options.extend(("-c", host_diagnostics.codex_config()))
+        keep, setting = _role_server(job.brief.role, folder)
+        options = ["-c", setting]
         if documents:
             context = "\n\n".join(documents)
             _ = atomic_file.create_text_atomic(context_path, context)
             if context_path.read_text(encoding="utf-8") != context:
                 raise ValueError("The saved document job context changed.")
             options.extend(("-c", f"model_instructions_file={json.dumps(str(context_path))}"))
-        arguments = member_launch.codex_command(options, settings=settings, sandbox=sandbox,
-                                                  trust_folder=checkout).arguments
+        arguments = member_launch.codex_command(options, settings=settings, sandbox="read-only",
+                                                 trust_folder=checkout).arguments
+        restrict_servers(home, checkout, arguments, keep)
     return profile, {key: str(home), member_launch.DOCUMENT_JOB_ENV: str(folder)}, arguments
 
 
@@ -135,19 +214,25 @@ def verify_document_job_policy(job: astra_work.DocumentJob, folder: Path, accoun
         raise ValueError("The native client did not select the saved account home.")
     required = {"--model": profile.model}
     if profile.family == "codex":
-        required.update({"--sandbox": "workspace-write" if job.brief.role == "designer" else "read-only",
+        required.update({"--sandbox": "read-only",
                          "--ask-for-approval": "never"})
         context = folder / "context.md"
         if context.is_file() and f"model_instructions_file={json.dumps(str(context))}" not in arguments:
             raise ValueError("The native client did not select the saved document job context.")
-        if "mcp_servers={}" not in arguments:
-            raise ValueError("The native document job has MCP servers enabled.")
+        keep, setting = _role_server(job.brief.role, folder)
+        servers: list[str] = []
+        for arg in arguments:
+            option = arg.removeprefix("--config=").removeprefix("-c").lstrip(" =")
+            key = option.partition("=")[0].strip().strip("\"'")
+            if key in ("approval_policy", "approvals_reviewer", "default_tools_approval_mode"):
+                raise ValueError(f"The Codex document job cannot set {key} globally.")
+            if option.startswith(("mcp_servers", '"mcp_servers"', "'mcp_servers'")):
+                servers.append(arg)
+        if (servers.count(setting) != 1 or ("-c", setting) not in zip(arguments, arguments[1:])
+                or any(not _server_disable(arg, keep) for arg in servers if arg != setting)):
+            raise ValueError(f"The {job.brief.role} requires only the {keep} server for this job.")
         if f"model_reasoning_effort={json.dumps(profile.effort)}" not in arguments:
             raise ValueError("The native client did not select the job's effort.")
-        if not {"shell_tool", "unified_exec"}.issubset(
-            value for flag, value in zip(arguments, arguments[1:]) if flag == "--disable"
-        ):
-            raise ValueError("The native document job has shell tools enabled.")
     else:
         required.update({"--effort": profile.effort,
                          "--permission-mode": "acceptEdits" if job.brief.role == "designer" else "plan",
@@ -388,27 +473,20 @@ def _document_transcript(job: astra_work.DocumentJob, client: astra_work.Documen
     home = Path(client.account_home)
     if not home.is_absolute() or home.resolve() != home:
         return None
-    pattern = f"*{client.native_id}.jsonl" if job.profile.family == "codex" else f"{client.native_id}.jsonl"
-    roots = _transcript_roots(job, home)
+    codex = job.profile.family == "codex"
+    root = (home / ("sessions" if codex else "projects")).resolve()
+    pattern = f"*{client.native_id}.jsonl" if codex else f"{client.native_id}.jsonl"
     if client.session_store:
         store = Path(client.session_store)
-        if not any(store.is_relative_to(root) for root in roots) or store.resolve() != store:
+        if not store.is_relative_to(home) and not store.is_relative_to(root):
+            return None
+        if store.resolve() != store:
             return None
         candidates = transcripts.transcript_paths(store, pattern)
     else:
-        candidates = [path for root in roots for path in transcripts.transcript_paths(root, f"**/{pattern}")]
+        candidates = transcripts.transcript_paths(root, f"**/{pattern}" if codex else f"*/{pattern}")
     paths = {path for path in candidates if path.is_file() and path.resolve() == path and path.stat().st_nlink == 1}
     return paths.pop() if len(paths) == 1 else None
-
-
-def _transcript_roots(job: astra_work.DocumentJob, home: Path) -> tuple[Path, ...]:
-    """Return the account home and the real folder of its transcripts.
-
-    An account home can link its transcript folder to a store that other accounts share.
-    A search from the home does not follow that link.
-    """
-    folder = (home / ("sessions" if job.profile.family == "codex" else "projects")).resolve()
-    return (home,) if folder.is_relative_to(home) else (home, folder)
 
 
 def _saved_transcript(folder: Path, job: astra_work.DocumentJob,

@@ -52,17 +52,26 @@ class ListWriteLockBusy(BlockingIOError):
     """The List write lock could not be acquired."""
 
 
+class QuestionOwnerLockBusy(BlockingIOError):
+    """A List writer cannot wait for the question owner."""
+
+
 class RecordText(NamedTuple):
     fields: dict[str, str]
     body: str
 
 
-class _ListDestinationLocks(local):
+class _ListLocks(local):
     def __init__(self) -> None:
         self.held: set[Path] = set()
 
 
-_list_destination_locks = _ListDestinationLocks()
+_list_locks = _ListLocks()
+
+
+def holds_list_lock() -> bool:
+    """A thread with a destination or List lock must never wait for a question owner."""
+    return bool(_list_locks.held)
 
 
 @contextmanager
@@ -70,7 +79,7 @@ def list_destination_lock() -> Generator[None]:
     """Hold the List lock across destination discovery and publication."""
     root = state_root()
     lock = root / ".list-allocation.lock"
-    held = _list_destination_locks.held
+    held = _list_locks.held
     if lock in held:
         yield
         return
@@ -1687,6 +1696,9 @@ class NumberedRecords:
                 if self.collection != "list":
                     raise
                 raise ListWriteLockBusy(error.errno, error.strerror or str(error), lock) from error
+            if self.collection in ("list", "unallocated-list"):
+                _list_locks.held.add(lock)
+                _ = locks.callback(_list_locks.held.remove, lock)
             if check is not None:
                 _ = check()
             yield

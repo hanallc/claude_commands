@@ -572,6 +572,69 @@ ACTION_STATUS_SCRIPT = r'''function showActionFailure(status,message=''){
 '''
 
 
+# List 587 (nate): a save that fails on a console page shows one Not saved line and sends the fault by itself.
+PAGE_SAVE_REPORT_PATH = "/console/page-save-report"
+# A refusal (4xx) is the answer to the request, so it shows its reason and sends no fault.
+# A fault (no answer, 5xx or an unreadable reply) also goes to the save-faults duty. A report that cannot reach
+# the server waits in this browser and goes at the next page load. A later good save clears the fault.
+PAGE_SAVE_SCRIPT = ("const pageSaveReportPath=" + json.dumps(PAGE_SAVE_REPORT_PATH) + r''';
+const pageSaveReports='console-page-save-reports';
+// A page can wrap fetch for its own requests, so the fault report keeps the browser's own fetch.
+const pageSaveFetch=window.fetch.bind(window);
+class PageSaveRefusal extends Error{}
+function pendingPageSaves(){
+ try{const saved=JSON.parse(localStorage.getItem(pageSaveReports) || '{}');return saved && typeof saved==='object' ? saved : {};}
+ catch{return {};}
+}
+function keepPageSaves(saved){try{localStorage.setItem(pageSaveReports,JSON.stringify(saved));}catch{}}
+async function pageSaveReply(response){
+ let reply;
+ try{reply=await response.json();}catch{throw new Error('The server reply is unreadable.');}
+ if(response.ok) return reply;
+ const reason=typeof reply?.reason==='string' && reply.reason ? reply.reason : 'HTTP '+response.status;
+ throw response.status<500 ? new PageSaveRefusal(reason) : new Error(reason);
+}
+async function reportPageSave(page,report){
+ keepPageSaves({...pendingPageSaves(),[page]:report});
+ const response=await pageSaveFetch(pageSaveReportPath,{method:'POST',signal:AbortSignal.timeout(10000),
+  body:new URLSearchParams({page,outcome:report.outcome,reason:report.reason,attempt:report.attempt})});
+ const reply=await response.json();
+ if(!response.ok) throw new Error(reply?.reason || 'HTTP '+response.status);
+ const current=pendingPageSaves();
+ if(current[page]?.attempt===report.attempt){
+  if(report.outcome==='saved') delete current[page]; else current[page]={...report,sent:true};
+  keepPageSaves(current);
+ }
+ return typeof reply?.save_fault==='string' ? reply.save_fault : '';
+}
+function newPageSaveAttempt(){
+ return Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join('');
+}
+function pageSaveLine(error){
+ const reason=error?.message || String(error);
+ if(error instanceof PageSaveRefusal) return 'Not saved: '+reason;
+ return (typeof saveTimeoutWords==='function' ? saveTimeoutWords(error) : '') || 'Not saved: '+reason;
+}
+// The promise gives the full line, with the fault report notice, for a page that shows the line again later.
+async function showSaveFailure(status,page,error,line=pageSaveLine(error)){
+ showActionFailure(status,line);
+ if(error instanceof PageSaveRefusal) return line;
+ let shown;
+ try{
+  const notice=await reportPageSave(page,{outcome:'failed',reason:line,attempt:newPageSaveAttempt(),sent:false});
+  shown=notice ? line+' '+notice : line;
+ }catch{shown=line+' The fault report waits for the server.';}
+ if(status.textContent===line) showActionFailure(status,shown);
+ return shown;
+}
+function noteSaveSuccess(page){
+ if(pendingPageSaves()[page]) void reportPageSave(page,{outcome:'saved',reason:'',attempt:newPageSaveAttempt(),sent:false}).catch(()=>{});
+}
+for(const [page,report] of Object.entries(pendingPageSaves())){
+ if(report && !report.sent) void reportPageSave(page,report).catch(()=>{});
+}
+''')
+
 def template(source: str, text: str, page: str) -> str:
     """Fill the shared title, style and script in a static page template."""
     return (source.replace("__PAGE_FRAME_STYLE__", STYLE).replace("__PAGE_TITLE__", title(text, page))
