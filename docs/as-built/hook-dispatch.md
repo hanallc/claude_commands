@@ -14,7 +14,7 @@ Claude registers `pre_tool_use`, `post_tool_use`, and `stop`.
 Private Codex accounts also register `codex_pre_tool_use`, `codex_role_start`, `codex_role_prompt`, and `codex_stop`.
 The private Codex shell dispatcher checks Bash calls.
 The private Codex role handlers restore session context, apply pause and hold rules, and continue director runs.
-Claude document jobs use `codex_hooks.py job-tool claude` for the PreToolUse check.
+Document jobs use `codex_hooks.py job-tool <claude|codex>` for the PreToolUse check of their client family.
 The dispatcher reads stdin once and starts the matching hooks in table order.
 Each hook runs in a child process.
 The dispatcher reports an invalid deadline or result frame as a hook error.

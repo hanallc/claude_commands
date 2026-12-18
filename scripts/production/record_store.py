@@ -728,9 +728,10 @@ def historical_issue_folders(doc: Path, *, sources: list[Path] | None = None,
     tips = _history_tips(sources, doc.parent, history_scope, cache=bool(history_limit and stamps))
     try:
         folders = _read_folder_history(doc, review_scan=review_scan, history_scope=history_scope)
-    except GitHistoryUnreadable:
+    except GitHistoryUnreadable as error:
         if cached is None or not stamps or not cached.matches(stamps, tips) or not _stamps_match(stamps):
             raise
+        print(f"kept history used for {doc}: {str(error).replace(chr(10), ' ')}", file=sys.stderr)
         folders = cached.folders
     if folders is None:
         return

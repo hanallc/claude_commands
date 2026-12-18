@@ -9,6 +9,8 @@ The List checks the saved owner under the write lock and names the caller in the
 
 Writers take the question owner lock first, then the destination lock, then the List lock.
 A writer that already holds the destination lock tries the owner lock without waiting.
+A List message save takes its question locks before the owner lock.
+A writer that holds an owner lock tries a question lock without waiting.
 A writer with only the List lock takes the owner lock second, also without waiting.
 If the owner lock is busy, the error names the item and owner and asks the caller to retry.
 
@@ -178,6 +180,7 @@ An Enhancement title states the new ability. Put results and details in the stat
 The List checks new and changed titles against `max_chars.title`. The default limit is 200 characters.
 New item checks the first line with words before it creates a Review record.
 A List item from Review uses at most 120 characters from that line.
+The New item message asks the producer to replace that title with a short summary title. A Scheduled item keeps its instruction.
 A Scheduled item uses the instruction as its title.
 
 | Type | Bad title | Good title |

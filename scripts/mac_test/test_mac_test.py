@@ -3233,6 +3233,18 @@ class MacActivityScriptTests(NotificationGuardedTestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, f"active=1\nwork={work}\nrc=0\n")
 
+    def test_cargo_subcommands_outside_the_mirror_are_work(self) -> None:
+        for executable, active in (("/home/bin/cargo-mend", 1), ("/home/bin/cargo-clippy", 1),
+                                   ("/toolchain/bin/cargo", 1), ("/usr/bin/python3", 0)):
+            with self.subTest(executable=executable):
+                # No process uses the mirror, so only the program name can count the process.
+                setup = ("id() { echo 501; }\npgrep() { return 1; }\nlsof() { printf 'p42\\nn/elsewhere\\n'; }\n"
+                         + f"ps() {{ printf '42 501 {executable}\\n'; }}\n")
+                result = subprocess.run(["bash", "-c", setup + mac_test.mac_activity_script()],
+                                        capture_output=True, text=True, timeout=10, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, f"active={active}\nwork={active}\nrc=0\n")
+
 
 class ClaimPassEnded(Exception):
     """Stop the test after one claim watcher pass."""
@@ -3282,6 +3294,8 @@ class ClaimWatchTests(NotificationGuardedTestCase):
         _ = self.enterContext(mock.patch.object(process_identity, "process_start", return_value=process_identity.Started("owner-start")))
         _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=AssertionError("Unexpected external command")))
         _ = self.enterContext(mock.patch.object(subprocess, "Popen", side_effect=AssertionError("Unexpected external command")))
+        # No Git call: an unread revision keeps the watcher in this process.
+        _ = self.enterContext(mock.patch.object(mac_test, "source_revision", return_value=""))
 
     @staticmethod
     def run_private_shell(command: str, root: Path,
@@ -4080,6 +4094,20 @@ fi
 
         self.addCleanup(end_orphan)
         return pid
+
+    def test_watcher_reexecutes_itself_when_the_source_revision_changes(self) -> None:
+        revisions = iter(["old", "old", "new"])
+        with mock.patch.object(mac_test, "source_revision", side_effect=lambda: next(revisions)), \
+             mock.patch.object(mac_test, "claim_watch_pass", return_value=True) as passes, \
+             mock.patch.object(time, "sleep", side_effect=[None, None, ClaimPassEnded]), \
+             mock.patch.object(os, "execv", side_effect=ClaimPassEnded) as execv:
+            with self.assertRaises(ClaimPassEnded):
+                _ = mac_test.command_watch_claim(self.paths, mac_test.read_config())
+            # The new process must find the watcher lock free.
+            with mac_test.lock_if_available(self.paths.claim_watch_lock) as acquired:
+                self.assertTrue(acquired)
+        self.assertEqual(passes.call_count, 2)
+        execv.assert_called_once_with(sys.executable, sys.orig_argv)
 
     def test_watcher_ends_the_orphan_fence_holders_of_an_ended_owner(self) -> None:
         # The Dec 1 state: the owner on natedev ended, and its Mac process tree kept the start fence for hours.

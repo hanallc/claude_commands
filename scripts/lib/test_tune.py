@@ -15,7 +15,7 @@ from typing import cast, override
 import unittest
 from unittest import mock
 
-from scripts.lib import conf, live_settings, main_publish, main_push_lock, models_registry, tune, waiting_rows
+from scripts.lib import conf, live_settings, mac_wake, main_publish, main_push_lock, models_registry, tune, waiting_rows
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_main_publish import PublicationTestCase, pending_rows
 from scripts.production import change_review, promotion, staff
@@ -613,7 +613,9 @@ class TuneTests(PublicationTestCase):
             self.assertEqual(lines, ["settings wait for the running merge, which adds them to main"])
             self.assertEqual(repo.remote_tip(), remote)
             self.assertEqual([change.value for change in self.waiting()], ["3"])
+            self.assertEqual(repo.mac_pulls(), 0)
             self.assertEqual(live_settings.publish_waiting(), ["main: pushed", "mac: pulled"])
+            self.assertEqual(repo.mac_pulls(), 1)
         self.assertIn("amount=3", repo.git(repo.origin, "show", "main:config/example.conf"))
         self.assertEqual(self.waiting(), [])
 
@@ -621,10 +623,12 @@ class TuneTests(PublicationTestCase):
         repo = self.repository
         result = self.run_tune("example", "amount", "3", "--why", "Approved tuning", "--user-words", "yes")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        _ = (repo.root / "OFFLINE").write_text("")
+        repo.ssh_log.unlink()
         real_publish = live_settings.publish
         contended: list[bool] = []
 
-        def publish_under_hold(checkout: Path, *, wait: bool) -> list[str] | None:
+        def publish_under_hold(checkout: Path, *, wait: bool, sync_mac: bool = True) -> list[str] | None:
             with (repo.checkout / ".git/main-push.lock").open("a") as other:
                 try:
                     fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -632,9 +636,10 @@ class TuneTests(PublicationTestCase):
                     contended.append(True)
                 else:
                     fcntl.flock(other, fcntl.LOCK_UN)
-            return real_publish(checkout, wait=wait)
+            return real_publish(checkout, wait=wait, sync_mac=sync_mac)
 
         with mock.patch.dict(os.environ, repo.env, clear=True), \
+                mock.patch.object(mac_wake, "start") as wake, \
                 mock.patch.object(live_settings, "publish", side_effect=publish_under_hold), \
                 mock.patch.object(models_registry, "publish_pending", return_value=False), \
                 mock.patch.object(change_review, "git_step_timeout", return_value=300.0), \
@@ -644,7 +649,11 @@ class TuneTests(PublicationTestCase):
                                                       repo.checkout / "production.md")
         self.assertEqual(published, promotion.PublishedMain(tip))
         self.assertEqual(contended, [True])
-        self.assertIn("settings: ok — main: pushed; mac: pulled", output.getvalue())
+        self.assertFalse(repo.ssh_log.exists())
+        wake.assert_not_called()
+        self.assertFalse((repo.root / "state/mac.json").exists())
+        self.assertIn("settings: ok — main: pushed", output.getvalue())
+        self.assertNotRegex(output.getvalue(), r"(?i)\bmac\b")
         self.assertIn("amount=3", repo.git(repo.origin, "show", "main:config/example.conf"))
         self.assertEqual(self.waiting(), [])
 

@@ -45,6 +45,8 @@ class WaitingChange:
     row: dict[str, str]
     slots: change_page.DeliverySlots = change_page.DeliverySlots(change_page.NoDelivery(), change_page.NoDelivery())
     anomaly: str = ""
+    failed: bool = False
+
     @property
     def question(self) -> change_page.NoQuestion | change_page.OpenQuestion | change_page.AnsweredQuestion:
         return self.slots.question
@@ -225,7 +227,8 @@ def prepare(browser: ReviewBrowser, status: change_page.DeliveryStatus, *,
                 slots = delivery.slots(target, row["#"], sources=sources)
                 grouped.setdefault(tab, []).append(WaitingChange(
                     key, tab, page, row, slots,
-                    owner.note if isinstance(owner, change_routing.UnroutedChange) else ""))
+                    owner.note if isinstance(owner, change_routing.UnroutedChange) else "",
+                    change_page.review_question_failed(status, target, row["#"], slots.question)))
     queues, orders = change_orders(grouped, change_review.PreparedChangeLists(snapshots, routing),
                                   settings.text("changes_first_root"))
     by_key = {item.key: item for items in grouped.values() for item in items}
@@ -329,7 +332,7 @@ def section(change: WaitingChange, feedback_rows: int, members: staff.StaffSnaps
     anomaly = f"<p>{html.escape(change.anomaly)}</p>" if change.anomaly else ""
     showrunner = (names.showrunner_kind(page.owner.showrunner_recipients)
                   if names is not None and isinstance(page, change_page.AssignedReviewPage) else "showrunner")
-    question = change_page.question_html(change.question, names=names, showrunner=showrunner)
+    question = change_page.question_html(change.question, failed=change.failed, names=names, showrunner=showrunner)
     attributes = (f'hidden data-type="changes" data-key="{html.escape(change.key)}" '
                   + f'data-shown="{html.escape(shown)}" data-tab="{html.escape(change.tab)}" '
                   + f'data-pending="{str(change.waiting).lower()}"')
@@ -339,8 +342,9 @@ def section(change: WaitingChange, feedback_rows: int, members: staff.StaffSnaps
 {anomaly}{question}<p>{html.escape(page.reason)}</p>
 {change_page.change_details(row)}'''
     else:
-        form = change_page.answer_form(page, change_page.AnswerNotice(row["#"]), feedback_rows).replace(
-            '<form method="post">', f'<form method="post" action="{change_page.PAGE_NAME}">') if change.waiting else ""
+        retry = change.failed and not change.slots.validation_requested and not row.get("Verdict")
+        form = change_page.answer_form(page, change_page.AnswerNotice(row["#"]), feedback_rows, ask_only=retry).replace(
+            '<form method="post">', f'<form method="post" action="{change_page.PAGE_NAME}">') if change.waiting or retry else ""
         controls = ""
         if members is not None and form:
             controls = change_receiver_controls(change_receivers(page.owner, members))

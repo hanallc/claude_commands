@@ -1059,6 +1059,26 @@ class SendTests(SendFixture):
         self.assertTrue(send.once_accepted(batch.receipt))
         self.assertFalse(review_hold.has_producer_batch(key))
 
+    def test_transient_socket_faults_keep_the_message_until_recovery(self) -> None:
+        self.session("recipient", "Recipient")
+        row = sessions.addressed("session:recipient", sessions.live_sessions())
+        assert row is not None
+        for reason in ("the snapshot names a different Claude messaging socket", "the owner has no messaging socket",
+                       *(f"cannot check the messaging socket: [Errno {code}] error"
+                         for code in (errno.EMFILE, errno.EINTR, errno.EACCES))):
+            with (self.subTest(reason=reason), mock.patch.object(send, "relay", REAL_RELAY),
+                  mock.patch.object(send, "claude_binary", return_value="/fixture/claude"),
+                  mock.patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.LegacyHomeLaunch()),
+                  mock.patch.object(models_registry, "claude_model", return_value="fixture"),
+                  mock.patch.object(unit_lookup, "current_claude_record", return_value=row),
+                  mock.patch.object(unit_lookup, "connect_claude_socket", return_value=unit_lookup.SocketUnavailable(reason)),
+                  mock.patch.object(review_hold, "start_kept_delivery") as start):
+                result = send.send(local_options(["--to", "session:recipient", "--from", "fixture", "--text", reason]))
+                self.assertEqual(result.outcome, "kept", result.detail)
+                start.assert_called_once_with("session:recipient")
+            send.release_kept(staff.StaffId("session:recipient"), {}, ready=True)
+            self.assertEqual(self.relayed.pop().text, reason)
+
     def test_registered_send_refuses_a_wrong_peer_without_postmaster(self) -> None:
         self.session("recipient", "Recipient")
         row = sessions.addressed("session:recipient", sessions.live_sessions())
@@ -3433,11 +3453,25 @@ class SendTests(SendFixture):
         options = options._replace(peer_receipt="lost", forwarded_kept=True)
         with mock.patch.object(send, "send_with_membership",
                                return_value=send.UncertainRelayDelivery("failed", "no receipt")) as submit:
-            for _ in range(3):
+            for count in (1, 2):
                 _ = send.send(options)
-            self.assertIsInstance(send.send(options), send.DeliveryLimitReached)
+                self.assertEqual(send.delivery_copies(["peer-copy:lost"], options.to), count)
+            for _ in range(2):
+                self.assertIsInstance(send.send(options), send.DeliveryLimitReached)
             self.assertEqual(submit.call_count, 3)
-        self.assertEqual(send.delivery_copies(["peer-copy:lost"], options.to), 3)
+        self.assertNotIn("peer-copy:lost", send.read_key_states())
+        self.assertEqual(list((self.root / "delivery-locks").glob("*.lock")), [])
+
+    def test_one_hundred_settled_peer_sends_release_their_counters_and_locks(self) -> None:
+        options = local_options(["--to", "session:recipient", "--from", "fixture", "--text", "Report."])
+        with mock.patch.object(send, "send_with_membership", return_value=send.Result("sent", "accepted")) as submit:
+            for _ in range(100):
+                attempt = options._replace(peer_receipt=uuid4().hex)
+                self.assertEqual(send.send(attempt).outcome, "sent")
+                self.assertEqual(send.send(attempt).outcome, "skipped")
+            self.assertEqual(submit.call_count, 100)
+        self.assertFalse(any(key.startswith("peer-copy:") for key in send.read_key_states()))
+        self.assertEqual(list((self.root / "delivery-locks").glob("*.lock")), [])
 
     def test_unlock_precedes_the_timer_for_staff_and_native_mailboxes(self) -> None:
         self.session("recipient", "Recipient")
@@ -3544,22 +3578,439 @@ class SendTests(SendFixture):
         self.assertEqual(retries, {})
         self.assertEqual([item.text for item in self.relayed], ["Wait for me."])
 
+    def check_absence_window(self, identity: staff.StaffId) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=15\ndelivery_copy_limit=3")
+        retries: dict[staff.StaffId, float] = {}
+        start = send.now()
+        with (mock.patch.object(send, "now", return_value=start) as clock,
+              mock.patch.object(review_hold, "start_kept_delivery"), redirect_stderr(io.StringIO())):
+            for minutes in (0, 1, 4, 14):
+                clock.return_value = start + timedelta(minutes=minutes)
+                send.release_kept(identity, retries, ready=True)
+                self.assertIn(identity, retries)
+                self.assertTrue(review_hold.kept_marker(identity).exists())
+                self.assertEqual(self.relayed, [])
+            clock.return_value = start + timedelta(minutes=15)
+            send.release_kept(identity, retries, ready=True)
+            self.assertFalse(review_hold.kept_marker(identity).exists())
+            if identity.startswith("peer:"):
+                self.assertEqual(retries, {identity: start.timestamp() + 960})
+                return
+            self.assertEqual(retries, {})
+            send.release_kept(identity, retries, ready=True)
+            self.assertEqual(retries, {})
+
     def test_kept_message_for_a_dead_session_goes_to_the_director_once(self) -> None:
         self.session("director", "Director")
         member = replace(self.staff_rows["recipient"], kind="worker", parent=staff.ReportsTo(staff.StaffId("director")))
         self.staff_rows["recipient"] = member
-        owner = send.staff_queue_key(member.id)
-        send.enqueue(send.Message(owner, "fixture", "", "Offline report.", None), "busy", send.now(),
+        owner = staff.StaffId("session:recipient")
+        for status in ("stopped; pane 7", "closed"):
+            closure = roster.WorkerClosure.CONFIRMED if status == "closed" else roster.WorkerClosure.UNCONFIRMED
+            worker = roster.RosterEntry(
+                "machine", "claude", "worker", member.name, status, roster.CannotReceiveMessages(status),
+                "/worker", roster.NoShowrunner(), roster.UnderDirector("unit", "Director", "session:director"),
+                roster.WorkerAssignment("review", "/fixture/run"), session=roster.ClaudeSession("recipient"),
+                worker_closure=closure)
+            send.enqueue(send.Message(owner, "fixture", "", status, None), "busy", send.now(),
+                         recipient=send.StableRecipient(owner), kept_after_busy=True)
+            retries: dict[staff.StaffId, float] = {}
+            with (mock.patch.object(roster, "roster", return_value=roster.Roster([worker], [])),
+                  mock.patch.object(roster, "peer_roster", return_value=roster.Roster([], []))):
+                send.release_kept(owner, retries)
+                self.assertEqual(retries, {})
+                self.assertEqual(send.read_queue(send.queue_for(owner)), [])
+                send.release_kept(owner, retries, ready=True)
+            forwarded, = self.relayed
+            self.relayed.clear()
+            self.assertTrue(forwarded.to.endswith("director.sock"))
+            self.assertIn(status, forwarded.text)
+
+    def test_removed_worker_and_unit_send_one_copy_to_the_saved_director(self) -> None:
+        self.session("director", "Director")
+        expected: list[str] = []
+        for kind in ("worker", "unit"):
+            expected.append(kind)
+            member = replace(self.staff_rows["recipient"], kind=kind, parent=staff.ReportsTo(staff.StaffId("director")))
+            self.staff_rows["recipient"] = member
+            owner = send.staff_queue_key(member.id)
+            send.enqueue(send.Message(owner, "fixture", "", kind, None), "busy", send.now(),
+                         recipient=send.StableRecipient(owner), kept_after_busy=True)
+            del self.staff_rows["recipient"]
+            self.check_absence_window(member.id)
+            parked = send.read_queue(send.queue_path(owner))
+            self.assertEqual([row["text"] for row in parked], expected)
+            self.assertFalse(any(send.active_kept(row) for row in parked))
+            send.release_kept(staff.StaffId("director"), {})
+            send.release_kept(staff.StaffId("director"), {})
+            forwarded, = self.relayed
+            self.relayed.clear()
+            self.assertTrue(forwarded.to.endswith("director.sock"))
+            self.assertEqual(forwarded.text.splitlines()[-1], kind)
+            self.staff_member("recipient", "Recipient")
+
+    def test_removed_staff_and_retired_session_notify_the_sender_once(self) -> None:
+        self.session("origin", "Origin")
+        for owner in ("staff:recipient", "session:retired"):
+            identity = staff.StaffId(owner.removeprefix("staff:"))
+            send.enqueue(send.Message(owner, "session:origin", "", "Old report.", None), "busy", send.now(),
+                         recipient=send.StableRecipient(owner), kept_after_busy=True)
+            _ = self.staff_rows.pop("recipient", None)
+            with mock.patch.object(roster, "peer_roster", return_value=roster.Roster([], [])):
+                self.check_absence_window(identity)
+            send.release_kept(staff.StaffId("session:origin"), {})
+            send.release_kept(staff.StaffId("session:origin"), {})
+            notice, = self.relayed
+            self.relayed.clear()
+            self.assertTrue(notice.to.endswith("origin.sock"))
+            self.assertEqual(notice.text, f"not delivered: {owner} no longer exists\nMessage: Old report.")
+
+    def test_unreachable_sender_keeps_one_notice_after_the_timer_limit(self) -> None:
+        owner = "staff:recipient"
+        send.enqueue(send.Message(owner, "session:origin", "", "Report.", None), "busy", send.now(),
                      recipient=send.StableRecipient(owner), kept_after_busy=True)
+        del self.staff_rows["recipient"]
+        self.check_absence_window(staff.StaffId("recipient"))
+        parked, = send.read_queue(send.queue_path(owner))
+        self.assertFalse(send.active_kept(parked))
+        identity = staff.StaffId("session:origin")
         retries: dict[staff.StaffId, float] = {}
-        with mock.patch.object(send, "_send_kept", return_value=send.KeptRecipientOffline("retry", "closed")):
-            for _ in range(2):
-                send.release_kept(member.id, retries)
+        with mock.patch.object(roster, "peer_roster", return_value=roster.Roster([], [])):
+            for step in range(3):
+                send.release_kept(identity, retries, ready=True)
+                self.assertEqual(identity in retries, step < 2)
+        notice, = send.read_queue(send.queue_for(identity))
+        self.assertFalse(send.active_kept(notice))
+        self.assertEqual(notice["text"], "not delivered: staff:recipient no longer exists\nMessage: Report.")
+        self.assertEqual(self.relayed, [])
+
+    def test_permanent_socket_faults_stop_after_three_tries_and_keep_the_body(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
+        self.session("origin", "Origin")
+        self.session("recipient", "Recipient")
+        identity = staff.StaffId("session:recipient")
+        for reason in ("the owner has no messaging socket", "cannot check the messaging socket: [Errno 13] denied"):
+            send.enqueue(send.Message(identity, "session:origin", "", reason, None), "busy", send.now(),
+                         recipient=send.StableRecipient(identity), kept_after_busy=True)
+            retries: dict[staff.StaffId, float] = {}
+            failure = send.ClaudeRoutingFailed(unit_lookup.SocketUnavailable(reason))
+            with (mock.patch.object(send, "relay_plan", return_value=failure) as plan,
+                  mock.patch.object(review_hold, "start_kept_delivery")):
+                for step in range(4):
+                    send.release_kept(identity, retries, ready=True)
+                    self.assertEqual(identity in retries, step < 2)
+                self.assertEqual(plan.call_count, 3)
+            send.release_kept(staff.StaffId("session:origin"), {})
+            notice, = self.relayed
+            self.relayed.clear()
+            self.assertEqual(notice.text, "not delivered: session:recipient has no usable messaging socket")
+            self.assertIn(reason, send.pending(identity))
+
+    def test_staff_returns_with_a_new_session_after_the_absence_window(self) -> None:
+        self.session("origin", "Origin")
+        member = self.staff_rows["recipient"]
+        owner = send.staff_queue_key(member.id)
+        send.enqueue(send.Message(owner, "session:origin", "", "Saved report.", None), "busy", send.now(),
+                     recipient=send.StableRecipient(owner), kept_after_busy=True)
+        del self.staff_rows["recipient"]
+        self.check_absence_window(member.id)
+        send.release_kept(staff.StaffId("session:origin"), {})
+        notice, = self.relayed
+        self.assertIn("Saved report.", notice.text)
+        self.session("replacement", "Replacement")
+        del self.staff_rows["replacement"]
+        self.staff_rows["recipient"] = replace(member, current_session=staff.StaffId("replacement"))
+        self.assertIn("Saved report.", send.pending("session:replacement"))
+        self.assertEqual(send.pending("session:replacement"), "")
+
+    def test_staff_account_move_delivers_to_the_new_session(self) -> None:
+        member = self.staff_rows["recipient"]
+        owner = send.staff_queue_key(member.id)
+        send.enqueue(send.Message(owner, "session:origin", "", "Account report.", None), "busy", send.now(),
+                     recipient=send.StableRecipient(owner), kept_after_busy=True)
+        del self.staff_rows["recipient"]
+        retries: dict[staff.StaffId, float] = {}
+        send.release_kept(member.id, retries)
+        self.assertIn(member.id, retries)
+        self.session("replacement", "Replacement")
+        del self.staff_rows["replacement"]
+        self.staff_rows["recipient"] = replace(member, current_session=staff.StaffId("replacement"))
+        send.release_kept(member.id, retries, ready=True)
         self.assertEqual(retries, {})
-        forwarded, = self.relayed
-        self.assertTrue(forwarded.to.endswith("director.sock"))
-        self.assertIn("Offline report.", forwarded.text)
-        self.assertEqual(self.kept_entries(member), [])
+        message, = self.relayed
+        self.assertTrue(message.to.endswith("replacement.sock"))
+        self.assertEqual(message.text, "Account report.")
+
+    def test_restart_and_resume_keep_the_original(self) -> None:
+        for event in ("restart", "resume"):
+            native = event
+            if event == "resume":
+                self.session(native, event)
+                (self.root / f"sessions/{native}.json").unlink()
+            identity = staff.StaffId("session:" + native)
+            send.enqueue(send.Message(identity, "session:origin", "", event, None), "busy", send.now(),
+                         recipient=send.StableRecipient(identity), kept_after_busy=True)
+            retries: dict[staff.StaffId, float] = {}
+            with mock.patch.object(roster, "peer_roster", return_value=roster.Roster([], [])):
+                send.release_kept(identity, retries)
+                self.assertIn(identity, retries)
+                self.assertEqual(self.relayed, [])
+                self.session(native, event)
+                send.release_kept(identity, retries, ready=True)
+            self.assertEqual(retries, {})
+            self.assertEqual([item.text for item in self.relayed], [event])
+            self.relayed.clear()
+
+    def test_live_session_blocks_retirement_after_staff_removal(self) -> None:
+        self.session("recipient", "Recipient")
+        owner = "staff:recipient"
+        identity = staff.StaffId("recipient")
+        send.enqueue(send.Message(owner, "session:origin", "", "Original.", None), "busy", send.now(),
+                     recipient=send.StableRecipient(owner), kept_after_busy=True)
+        member = self.staff_rows.pop("recipient")
+        retries: dict[staff.StaffId, float] = {}
+        start = send.now()
+        with mock.patch.object(send, "now", return_value=start) as clock:
+            for minutes in (0, 5, 20):
+                clock.return_value = start + timedelta(minutes=minutes)
+                send.release_kept(identity, retries, ready=True)
+                self.assertIn(identity, retries)
+        self.staff_rows["recipient"] = member
+        send.release_kept(identity, retries, ready=True)
+        self.assertEqual(retries, {})
+        self.assertEqual([item.text for item in self.relayed], ["Original."])
+
+    def test_incomplete_staff_read_cannot_retire_a_mailbox(self) -> None:
+        owner = "staff:recipient"
+        identity = staff.StaffId("recipient")
+        send.enqueue(send.Message(owner, "session:origin", "", "Original.", None), "busy", send.now(),
+                     recipient=send.StableRecipient(owner), kept_after_busy=True)
+        unreadable = staff.StaffSnapshot((), completeness=staff.StaffCompleteness.INCOMPLETE)
+        retries: dict[staff.StaffId, float] = {}
+        start = send.now()
+        with (mock.patch.object(staff, "authority_snapshot", return_value=unreadable),
+              mock.patch.object(send, "now", return_value=start) as clock):
+            for minutes in (0, 5, 20):
+                clock.return_value = start + timedelta(minutes=minutes)
+                send.release_kept(identity, retries, ready=True)
+                self.assertIn(identity, retries)
+                self.assertEqual(len(send.read_queue(send.queue_path(owner))), 1)
+        self.session("recipient", "Recipient")
+        send.release_kept(identity, retries, ready=True)
+        self.assertEqual(retries, {})
+        self.assertEqual([item.text for item in self.relayed], ["Original."])
+
+    def peer_after_ssh_failure(self, target: str) -> staff.StaffId:
+        options = send.parse(["--machine", "mac", "--to", target, "--from", "session:origin", "--text", "Report."])
+        with (mock.patch.object(send, "run", return_value=(255, "", "connection refused")),
+              mock.patch.object(review_hold, "start_kept_delivery") as start):
+            result = send.remote(send.Message(target, "session:origin", "Report", "Report.", None), "mac", options)
+            self.assertEqual(result.outcome, "kept", result.detail)
+            start.assert_called_once()
+            identity = cast(staff.StaffId, start.call_args.args[0])
+            self.assertTrue(identity.startswith("peer:"))
+            return identity
+
+    def peer_command(self, command: list[str], text: str, _timeout: float) -> tuple[int, str, str]:
+        args = shlex.split(command[-1])[2:]
+        with (mock.patch.dict(os.environ, {"SSH_CONNECTION": "fixture"}),
+              mock.patch.object(send, "machine", return_value="mac"),
+              mock.patch.object(send, "STATE", self.root / "peer-state"),
+              redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err):
+            if args == ["receive-parked"]:
+                with mock.patch.object(sys, "stdin", io.StringIO(text)):
+                    code = send.main(args)
+            else:
+                self.assertIn("--forwarded-kept", args)
+                code = send.main([*args, "--text", text])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_peer_socket_errors_stop_after_three_replies(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
+        self.session("origin", "Origin")
+        for reason in ("the owner has no messaging socket", "cannot check the messaging socket: [Errno 13] denied"):
+            identity = self.peer_after_ssh_failure("session:recipient")
+            retries: dict[staff.StaffId, float] = {}
+            with (mock.patch.object(send, "run", side_effect=self.peer_command) as ssh,
+                  mock.patch.object(unit_lookup, "checked_conversation", return_value=unit_lookup.UnknownUnit(reason)),
+                  mock.patch.object(review_hold, "start_kept_delivery")):
+                for _ in range(3):
+                    send.release_kept(identity, retries, ready=True)
+                self.assertEqual(ssh.call_count, 3)
+                self.assertFalse(review_hold.kept_marker(identity).exists())
+                with mock.patch.object(send, "now", return_value=datetime.fromtimestamp(retries[identity], timezone.utc)):
+                    send.release_kept(identity, retries)
+                self.assertEqual(retries, {})
+                self.assertEqual(ssh.call_count, 4)
+            send.release_kept(staff.StaffId("session:origin"), {})
+            notice, = self.relayed
+            self.relayed.clear()
+            self.assertEqual(notice.text, "not delivered: session:recipient has no usable messaging socket")
+
+    def test_retired_peer_session_sends_one_notice_after_ssh_recovers(self) -> None:
+        self.session("origin", "Origin")
+        identity = self.peer_after_ssh_failure("session:retired")
+        with (mock.patch.object(send, "run", side_effect=self.peer_command) as ssh,
+              mock.patch.object(roster, "peer_roster", return_value=roster.Roster([], []))):
+            self.check_absence_window(identity)
+            self.assertEqual(ssh.call_count, 5)
+            with mock.patch.object(send, "now", return_value=send.now() + timedelta(minutes=17)):
+                send.release_kept(identity, {})
+            self.assertEqual(ssh.call_count, 6)
+        self.assertEqual(send.read_queue(send.queue_path(identity)), [])
+        send.release_kept(staff.StaffId("session:origin"), {})
+        notice, = self.relayed
+        self.assertEqual(notice.text, "not delivered: session:retired no longer exists\nMessage: Report")
+        self.session("retired", "Resumed")
+        self.assertEqual(send.pending("session:retired"), "")
+        with mock.patch.object(send, "STATE", self.root / "peer-state"):
+            self.assertIn("Report.", send.pending("session:retired"))
+            self.assertEqual(send.pending("session:retired"), "")
+
+    def test_incomplete_staff_reads_preserve_the_notice_budget(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
+        self.session("recipient", "Recipient")
+        identity = staff.StaffId("recipient")
+        owner = send.staff_queue_key(identity)
+        notice = send.Message(owner, "send.py", "Notice", "Delivery notice.", "missing-recipient:test", once_per_key=True)
+        send.enqueue(notice, "delivery notice", send.now(), recipient=send.StableRecipient(owner), kept_after_busy=True)
+        row, = send.read_queue(send.queue_path(owner))
+        key = send.kept_attempt_key(row)
+        retries: dict[staff.StaffId, float] = {}
+        unreadable = staff.StaffSnapshot((), completeness=staff.StaffCompleteness.INCOMPLETE)
+        with mock.patch.object(staff, "authority_snapshot", return_value=unreadable):
+            for _ in range(4):
+                send.release_kept(identity, retries, ready=True)
+                self.assertIn(identity, retries)
+                self.assertEqual(send.delivery_copies([key], owner), 0)
+        send.release_kept(identity, retries, ready=True)
+        self.assertEqual(retries, {})
+        self.assertEqual([item.text for item in self.relayed], ["Delivery notice."])
+
+    def test_old_staff_entry_parks_and_the_next_entry_gets_its_own_check(self) -> None:
+        self.session("origin", "Origin")
+        identity = staff.StaffId("recipient")
+        owner = send.staff_queue_key(identity)
+        send.enqueue(send.Message(owner, "session:origin", "", "Old report.", None), "busy", send.now(),
+                     recipient=send.StableRecipient(owner), kept_after_busy=True)
+        path = send.queue_path(owner)
+        row, = send.read_queue(path)
+        del row["recipient_session"]
+        _ = path.write_text(json.dumps(row) + "\n")
+        send.enqueue(send.Message(owner, "session:origin", "", "New report.", None), "busy", send.now(),
+                     recipient=send.StableRecipient(owner), kept_after_busy=True)
+        del self.staff_rows["recipient"]
+        retries: dict[staff.StaffId, float] = {}
+        with mock.patch.object(review_hold, "start_kept_delivery"):
+            send.release_kept(identity, retries)
+        old, new = send.read_queue(path)
+        self.assertFalse(send.active_kept(old))
+        self.assertTrue(send.active_kept(new))
+        self.assertTrue(review_hold.kept_marker(identity).exists())
+        send.release_kept(staff.StaffId("session:origin"), {})
+        first, = self.relayed
+        self.assertIn("Old report.", first.text)
+        self.assertNotIn("no longer exists", first.text)
+        self.relayed.clear()
+        self.check_absence_window(identity)
+        send.release_kept(staff.StaffId("session:origin"), {})
+        second, = self.relayed
+        self.assertIn("New report.", second.text)
+        self.session("recipient", "Recipient")
+        self.assertIn("Old report.", send.pending("session:recipient"))
+        self.assertEqual(send.pending("session:recipient"), "")
+
+    def test_native_resume_after_the_absence_window_reads_the_body_once(self) -> None:
+        self.session("origin", "Origin")
+        for owner in ("session:late", "codex:later"):
+            identity = staff.StaffId(owner)
+            send.enqueue(send.Message(owner, "session:origin", "", "First line.\nSecond line.", None), "busy",
+                         send.now(), recipient=send.StableRecipient(owner), kept_after_busy=True)
+            with (mock.patch.object(roster, "peer_roster", return_value=roster.Roster([], [])),
+                  mock.patch.object(codex_daemon, "daemons", return_value=[])):
+                self.check_absence_window(identity)
+            send.release_kept(staff.StaffId("session:origin"), {})
+            notice, = self.relayed
+            self.relayed.clear()
+            self.assertEqual(notice.text, f"not delivered: {owner} no longer exists\nMessage: First line.")
+            with mock.patch.object(send, "now", return_value=send.now() + timedelta(minutes=20)):
+                if owner.startswith("session:"):
+                    self.session("late", "Resumed")
+                    target: str | send.CodexQueueOwner = owner
+                else:
+                    target = send.CodexQueueOwner("later")
+                self.assertIn("Second line.", send.pending(target))
+                self.assertEqual(send.pending(target), "")
+
+    def test_removed_peer_staff_parks_once_during_an_ssh_outage(self) -> None:
+        self.session("origin", "Origin")
+        identity = self.peer_after_ssh_failure("staff:recipient")
+        del self.staff_rows["recipient"]
+        with (mock.patch.object(send, "run", return_value=(255, "", "connection refused")),
+              mock.patch.object(roster, "peer_roster", return_value=roster.Roster([], ["peer not reached"]))):
+            self.check_absence_window(identity)
+        parked, = send.read_queue(send.queue_path(identity))
+        self.assertFalse(send.active_kept(parked))
+        send.release_kept(staff.StaffId("session:origin"), {})
+        notice, = self.relayed
+        self.assertIn("Message: Report", notice.text)
+        self.assertNotIn("no longer exists", notice.text)
+        self.assertEqual(parked.get("peer_host"), "mac")
+        self.session("recipient", "Recipient")
+        options = send.parse(["--machine", "mac", "--to", "session:origin", "--from", "fixture", "--text", "Next."])
+        lose_reply = True
+
+        def contact(command: list[str], text: str, timeout: float) -> tuple[int, str, str]:
+            if command[-1].endswith(" receive-parked"):
+                self.assertEqual(timeout, send.delivery_timeout())
+                reply = self.peer_command(command, text, timeout)
+                return (255, "", "reply lost") if lose_reply else reply
+            return 0, "SENT: accepted", ""
+        retries: dict[staff.StaffId, float] = {}
+        tick = send.now() + timedelta(minutes=17)
+        with (mock.patch.object(send, "run", side_effect=contact) as ssh,
+              mock.patch.object(send, "now", return_value=tick) as clock):
+            message = send.Message("session:origin", "fixture", "", "Next.", None)
+            self.assertEqual(send.remote(message, "mac", options).outcome, "sent")
+            self.assertEqual(ssh.call_count, 1)
+            send.release_kept(identity, retries)
+            self.assertEqual(ssh.call_count, 2)
+            self.assertEqual(retries, {identity: tick.timestamp() + 120})
+            self.assertEqual(send.read_queue(send.queue_path(identity)), [parked])
+            with mock.patch.object(send, "STATE", self.root / "peer-state"):
+                self.assertIn("Report.", send.pending("session:recipient"))
+            lose_reply = False
+            clock.return_value = tick + timedelta(seconds=120)
+            send.release_kept(identity, retries)
+            self.assertEqual(retries, {})
+        self.assertEqual(send.read_queue(send.queue_path(identity)), [])
+        with mock.patch.object(send, "STATE", self.root / "peer-state"):
+            self.assertEqual(send.pending("session:recipient"), "")
+
+    def test_unknown_native_address_waits_for_ssh_and_reaches_the_peer(self) -> None:
+        native = str(uuid4())
+        peer = replace(self.claude_row(native, "Peer"), machine="mac")
+        (self.root / f"sessions/{native}.json").unlink()
+        del self.staff_rows[native]
+        identity = staff.StaffId("session:" + native)
+        start = send.now()
+        with (mock.patch.object(roster, "peer_roster", return_value=roster.Roster([], ["peer not reached"])) as lookup,
+              mock.patch.object(send, "_peer_has_live_session", return_value=False),
+              mock.patch.object(review_hold, "start_kept_delivery"), redirect_stderr(io.StringIO()),
+              mock.patch.object(send, "now", return_value=start) as clock,
+              mock.patch.object(send, "remote", return_value=send.Result("sent", "accepted")) as remote_send):
+            result = send.send(send.parse(["--to", identity, "--from", "session:origin", "--text", "Report."]))
+            self.assertEqual(result.outcome, "kept", result.detail)
+            retries: dict[staff.StaffId, float] = {}
+            for minutes in (0, 4, 20):
+                clock.return_value = start + timedelta(minutes=minutes)
+                send.release_kept(identity, retries, ready=True)
+                self.assertIn(identity, retries)
+            lookup.return_value = roster.Roster([peer], [])
+            send.release_kept(identity, retries, ready=True)
+            remote_send.assert_called_once()
+            self.assertEqual(retries, {})
+        self.assertEqual(send.read_queue(send.queue_for(identity)), [])
 
     def test_known_session_waits_for_a_readable_registry(self) -> None:
         identity = staff.StaffId("session:recipient")

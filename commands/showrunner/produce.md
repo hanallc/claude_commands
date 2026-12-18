@@ -1043,9 +1043,9 @@ Use `cargo-berth sequence` for merge order.
    3. **Otherwise, tell the user exactly what to do,** in one line they can act on from
       a phone: the session, the exact words to type or the exact allow rule
       to add, and why the check refused it, in a few words. Put it in
-      `needed:` and send it as a <Notify/> `blocked` alert. An auto-mode refusal
-      goes as `send.py --to user --need blocked --clears-when "<check>" --text-id auto_mode.refused` with its
-      `--value`s. Read the send rule in `send.py --help`.
+      `needed:` and send it as a <Notify/> `blocked` alert. Record an auto-mode
+      refusal with `send.py --to user --text-id auto_mode.refused` and its `--value`s.
+      It sends no push. When the refusal stops work, ask for a Go as below.
       When the word must be typed in your own tab, also file the For you
       action of "A wait for a word only the user can type in your tab".
       For a Go request, have the item's producer open the ask with

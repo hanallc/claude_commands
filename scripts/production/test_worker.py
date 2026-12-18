@@ -4750,6 +4750,39 @@ class WorkerCommandTests(unittest.TestCase):
         (pending,) = self.run_dir.glob(".*.pending-answer.json")
         self.assertEqual(worker_lifecycle.read_json_object(pending)["question_call"], "new-format")
 
+    def test_answer_reports_a_lost_box_answer_and_takes_a_new_one(self) -> None:
+        # List 571: a box answer that never reached the worker is not a success, and a new answer replaces it.
+        config = self.fixture.root / "conf/direct.conf"
+        atomic_file.write_text_atomic(config, config.read_text().replace("worker_settle_seconds=30", "worker_settle_seconds=1"))
+        opened = self.answerable_worker(status="blocked")
+        self.agent.question_record(opened.pane, "format")
+        answer = ("answer", "impl", "--text", "Use JSON.")
+        with patch.object(self.fixture.world, "answer_question") as box:
+            code, output, error = self.command(*answer)
+        box.assert_called_once()
+        self.assertEqual((code, output), (worker.ExitCode.UNCERTAIN, ""))
+        self.assertIn("answer delivery unknown: the worker transcript does not show the answer", error)
+        self.assertEqual(self.agent.answers, [])
+        self.assertEqual(len(list(self.run_dir.glob(".*.pending-answer.json"))), 1)
+        self.assertEqual(self.command(*answer), (0, "done\n", ""))
+        self.assertEqual(self.agent.answers, [(opened.pane, "Use JSON.")])
+
+    def test_answer_keeps_a_proved_box_answer_pending(self) -> None:
+        # List 571: the transcript proves the box answer, so a second answer to the same question sends nothing.
+        opened = self.answerable_worker(status="blocked")
+        self.agent.question_record(opened.pane, "format")
+        answer = ("answer", "impl", "--text", "Use JSON.")
+        self.assertEqual(self.command(*answer), (0, "done\n", ""))
+        world = self.fixture.world
+        world.locations[opened.pane]["agent_status"] = "blocked"
+        self.agent.questions[opened.pane] = "Which format must I use?"
+        with patch.object(world, "answer_question", wraps=world.answer_question) as box:
+            code, output, error = self.command(*answer)
+        self.assertEqual((code, output), (worker.ExitCode.BUSY, ""))
+        self.assertIn("an answer is pending for this input request", error)
+        box.assert_not_called()
+        self.assertEqual(self.agent.answers, [(opened.pane, "Use JSON.")])
+
     def test_answer_allows_retry_after_target_refusal_before_input(self) -> None:
         opened = self.answerable_worker()
         answer = ("answer", "impl", "--text", "Use JSON.")

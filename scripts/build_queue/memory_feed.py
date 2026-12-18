@@ -497,7 +497,7 @@ class CallNotes(TypedDict, total=False):
 
 CALL_VALUE_OPTIONS = parse.CARGO_VALUE_OPTIONS | frozenset({
     "-E", "--bench", "--bin", "--body", "--change-review", "--checkout", "--checkpoint", "--example",
-    "--filter", "--filterset", "--mac-host", "--mac-repo", "--main-checkout", "--main-repo", "--merge-branch",
+    "--filter", "--filterset", "--main-checkout", "--main-repo", "--merge-branch",
     "--module", "--module-time-limit-s", "--phase", "--previous-checkpoint", "--production", "--repo",
     "--run-ignored", "--skip", "--ssh", "--test", "--test-threads", "--tree", "--type-dir", "--type-dirs",
     "--unit", "--unit-branch",
@@ -5854,7 +5854,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     mac_status = queue_view.mac_reading_status(mac_reading, explanation.now)
     if mac_status:
         name = QueueRowName.fixed(QueueKind.MAC)
-        work_rows.append({"kind": "mac-unavailable", **queue_row_labels(name, name), "unit": "—",
+        work_rows.append({"kind": "mac-unavailable", "key": "mac-unavailable", **queue_row_labels(name, name), "unit": "—",
             **job_notes(NotGateStep(), names, kind="mac-unavailable"),
             "pid": admission_records.PidNotRecorded(), "machine": "mac", "started_at": 0,
             "read_at": mac_reading.read_at, "used": queue_view.MacMemoryUnavailable(),

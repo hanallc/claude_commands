@@ -542,26 +542,9 @@ class PushTextTests(unittest.TestCase):
     def test_vault_stops_have_no_phone_template(self) -> None:
         self.assertNotIn("vault.stopped", {entry.id for entry in push_texts.catalog()})
 
-    def test_auto_mode_refusal_says_what_happened_and_what_to_type(self) -> None:
-        entry = next(entry for entry in push_texts.catalog() if entry.id == "auto_mode.refused")
-        self.assertEqual(entry.need, "decision")
-        typical, one_with_rule, no_waits = (PushExample(example.name, push_samples.fill(example.values, name))
-                                            for example, name in zip(entry.examples, ("modules", "messaging", "demo")))
-        modules_message = "Session: modules\nAction: On natedev, in the modules pane, type: Go: run the refused commands"
-        for example, title, message in (
-            (typical, "modules: 2 commands refused; its build waits", modules_message),
-            (one_with_rule, "messaging: 1 command refused; its work waits",
-             "Session: messaging\nAction: On natedev, in the messaging pane, type: Go: run the refused command"),
-            (no_waits, "demo: 1 command refused",
-             "Session: demo\nAction: On natedev, in the demo pane, type: Go: run the refused command"),
-            (PushExample("long_waits", typical.values | {"waits": "its release waits"}),
-             "modules: 2 commands refused", modules_message),
-        ):
-            with self.subTest(example=example.name):
-                push = push_texts.render_entry(entry, example.values)
-                self.assertEqual(push.title, title)
-                self.assertEqual(push.message, message)
-                self.assertEqual(push.values, example.values)
+    def test_auto_mode_refusals_have_no_phone_template(self) -> None:
+        # List 659: a refused command sends no phone notice; a stopped session asks for a Go with session.needs_go.
+        self.assertNotIn("auto_mode.refused", {entry.id for entry in push_texts.catalog()})
 
     def test_paid_credits_keeps_the_user_approved_lines(self) -> None:
         entry = next(entry for entry in push_texts.catalog() if entry.id == "quota.paid_credits")

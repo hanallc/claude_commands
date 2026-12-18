@@ -1590,6 +1590,12 @@ def remove_git_checkout(path: Path, repository: Path, *, force: bool = False, re
         production_doc.require_removable_checkout(path, repository, registered.get(path, ""))
     except production_doc.ProductionPathsError as error:
         raise Refused(1, str(error)) from error
+    if isinstance(layout, RecordedWorktreeOutput):
+        from scripts.direct import phase_reservation
+
+        for owner in staff_record().rows:
+            if owner.name == layout.unit:
+                phase_reservation.release_checkout(owner, path, repository)
     retain_checkout = os.path.lexists(path) or _is_registered_worktree(path, repository)
     if before_report is None:
         report_output()
