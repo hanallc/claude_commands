@@ -1181,7 +1181,7 @@ class ProducerRelayPending(Result):
 
 
 class ProducerRelayStalled(ProducerRelayPending):
-    """No receipt scan or new submission could start."""
+    """The receipt check found no match. The group still waits for a retry."""
 
 
 class ProducerCopiesExhausted(ProducerRelayPending):
@@ -2906,6 +2906,10 @@ class RepeatUnconfirmed(RepeatPending):
 
 class ProducerScanIncomplete(RepeatPending):
     """A partial transcript cannot prove a miss."""
+
+
+class ProducerScanMiss(RepeatPending):
+    """The completed checks found no receipt for the current attempts."""
 
 
 class ProducerCopyLimit(RepeatPending):
@@ -8495,9 +8499,11 @@ def once_relay_status(key: str, *, producer: bool = False, require_readable: boo
                     scanned[address] = (attempt, True)
                 elif producer and None in results:
                     incomplete = True
-                elif producer and "body_sha256" not in receipt:
-                    retry_misses[address] = attempt
-        if incomplete and not scanned:
+                elif producer:
+                    scanned[address] = (attempt, False)
+                    if "body_sha256" not in receipt:
+                        retry_misses[address] = attempt
+        if incomplete and not any(match is True for _, match in scanned.values()):
             return ProducerScanIncomplete(POSTMASTER_UNCONFIRMED)
     elif not director[2].get("director_relay_expired"):
         session, _, director_state = director
@@ -8748,9 +8754,12 @@ def check_once_relay_status(key: str, scanned: dict[str, tuple[PendingDelivery, 
         if batch is not None and batch["stage"] == "submitting":
             if _owner_released(batch):
                 return BatchSubmissionUnconfirmed(BATCH_SUBMISSION_UNCONFIRMED)
-            return RepeatPending(BATCH_SUBMISSION_UNCONFIRMED)
+            status = RepeatPending(BATCH_SUBMISSION_UNCONFIRMED)
         if batch is None and any(name in state for name in ("codex_batch_queue", "codex_batch_pane", "legacy_worker_pane")):
             return BatchSubmissionUnconfirmed(BATCH_SUBMISSION_UNCONFIRMED)
+        if (director is None and pending and isinstance(status, RepeatPending)
+                and all(current_scans.get(address) is False for address in pending)):
+            return ProducerScanMiss(status.reason)
     return status
 
 
@@ -8895,9 +8904,11 @@ def send_once(options: Options, key: str) -> Result:
         return ProducerRelayPending("pending", prior.reason)
     if isinstance(prior, ProducerCopyLimit):
         return ProducerCopiesExhausted("pending", prior.reason)
+    if isinstance(prior, ProducerScanMiss):
+        return ProducerRelayStalled("pending", prior.reason)
     if batch_release and isinstance(prior, RepeatPending) and (
             "producer_receipts" in state or any("postmaster" in attempt for attempt in pending_deliveries(state).values())):
-        return ProducerRelayStalled("pending", prior.reason)
+        return ProducerRelayPending("pending", prior.reason)
     if isinstance(prior, BatchSubmissionUnconfirmed):
         return UncertainBatchDelivery("pending", prior.reason)
     if isinstance(prior, RepeatUnconfirmed) and not (pause_notice or batch_release or options.director_release
