@@ -187,7 +187,7 @@ from scripts.message.send_result import (
 )
 from scripts.message import sessions  # noqa: E402
 from scripts.message.relay_identity import (
-    RelayIdentity, SavedRelaySender, live_relay_identity, read_relay_sender, relay_session_name,
+    RelayIdentity, SavedRelaySender, live_relay_identity, read_relay_sender, relay_reply_address, relay_session_name,
 )
 from scripts.message import postmaster  # noqa: E402
 from scripts.message import codex_daemon  # noqa: E402
@@ -271,8 +271,8 @@ PERMISSION_MODE = "auto"
 RELAY_EXEC = """import os, sys
 from pathlib import Path
 from scripts.message.relay_identity import publish_relay_identity
-publish_relay_identity(os.getpid(), sys.argv[2], Path(sys.argv[1]))
-os.execvpe(sys.argv[3], sys.argv[3:], os.environ)
+publish_relay_identity(os.getpid(), sys.argv[2], Path(sys.argv[1]), sender_native_id=sys.argv[3])
+os.execvpe(sys.argv[4], sys.argv[4:], os.environ)
 """
 EMERGENCIES = "emergencies.json"
 NO_CLEAR_STEP = ("an emergency push (--need blocked) repeats on the phone until it is cancelled, and this one has no"
@@ -1720,6 +1720,34 @@ def _queued_not_newer(entry: QueuedMessage, order: QueueOrder | LegacyQueueOrder
     return isinstance(order, LegacyQueueOrder) or "send_order" not in entry or entry["send_order"] <= order.value
 
 
+def _queue_entry(message: Message, reason: str, at: datetime) -> QueuedMessage:
+    if message.key is None:
+        entry: QueuedMessage = {
+            "time": at.isoformat(),
+            "to": message.to,
+            "key": None,
+            "summary": message.summary,
+            "text": message.text,
+            "reason": reason,
+            "shown_sender": message.shown_sender,
+            "sender_native_id": sender_native_id(message.stamp),
+            "from": message.sender,
+        }
+    else:
+        entry = {
+            "time": at.isoformat(),
+            "to": message.to,
+            "key": message.key,
+            "summary": message.summary,
+            "text": message.text,
+            "reason": reason,
+            "shown_sender": message.shown_sender,
+            "sender_native_id": sender_native_id(message.stamp),
+            "from": message.sender,
+        }
+    return entry
+
+
 def enqueue(message: Message, reason: str, at: datetime, *,
             recipient: StableRecipient | TransportQueueOwner = TRANSPORT_QUEUE_OWNER,
             order: QueueOrder | LegacyQueueOrder = LEGACY_QUEUE_ORDER,
@@ -1747,30 +1775,7 @@ def enqueue(message: Message, reason: str, at: datetime, *,
         path = queue_path(owner if isinstance(mailbox, StaffClaudeRecipient) else f"session-{mailbox.conversation}")
         message = replace(message, to=owner)
         recipient = StableRecipient(owner)
-    if message.key is None:
-        entry: QueuedMessage = {
-            "time": at.isoformat(),
-            "to": message.to,
-            "key": None,
-            "summary": message.summary,
-            "text": message.text,
-            "reason": reason,
-            "shown_sender": message.shown_sender,
-            "sender_native_id": sender_native_id(message.stamp),
-            "from": message.sender,
-        }
-    else:
-        entry = {
-            "time": at.isoformat(),
-            "to": message.to,
-            "key": message.key,
-            "summary": message.summary,
-            "text": message.text,
-            "reason": reason,
-            "shown_sender": message.shown_sender,
-            "sender_native_id": sender_native_id(message.stamp),
-            "from": message.sender,
-        }
+    entry = _queue_entry(message, reason, at)
     sender = _relay_sender_row(message.stamp, membership)
     if isinstance(sender, staff.StaffRow):
         entry["sender_staff_id"] = sender.id
@@ -4112,9 +4117,23 @@ def _relay_reply_conversation(address: str, sender: str, membership: staff.Staff
     return NO_RELAY_REPLY_MAILBOX
 
 
+class NativeRelayReply(NamedTuple):
+    address: str
+
+
+def _native_reply(pid: int, *, before_ns: int | None = None) -> NativeRelayReply | ClaudeRoutingFailed | None:
+    address = relay_reply_address(pid, STATE / "relay_senders", before_ns=before_ns)
+    if not address:
+        return None
+    with suppress(ValueError):
+        if not isinstance(read_sender_stamp(address), UnavailableSender):
+            return NativeRelayReply(address)
+    return ClaudeRoutingFailed(unit_lookup.ClaudeSocketAbsent("the relay sender has no verified native address"))
+
+
 def _socket_delivery_plan(message: Message, registry: sessions.RegistryRead,
                           records: list[sessions.SessionRecord], membership: staff.StaffSnapshot,
-                          mailbox: ClaudeMailbox | NoRelayReplyMailbox) -> RelayPlan:
+                          mailbox: ClaudeMailbox | NoRelayReplyMailbox) -> RelayPlan | NativeRelayReply:
     path = message.to.removeprefix("uds:")
     owners = {record["sessionId"] for record in records if record["messagingSocketPath"] == path}
     if len(owners) > 1:
@@ -4138,6 +4157,9 @@ def _socket_delivery_plan(message: Message, registry: sessions.RegistryRead,
         _ = Path(path).lstat()
         os.kill(pid, 0)
     except (FileNotFoundError, ProcessLookupError) as error:
+        native = _native_reply(pid)
+        if native is not None:
+            return native
         fallback = _relay_reply_conversation(message.to, relay_sender(message.to), membership)
         if isinstance(fallback, RecipientLookupFailed):
             return ClaudeRoutingFailed(unit_lookup.SocketUnavailable(fallback.reason))
@@ -4151,6 +4173,9 @@ def _socket_delivery_plan(message: Message, registry: sessions.RegistryRead,
     started = sessions.process_start(pid)
     identity = live_relay_identity(pid, STATE / "relay_senders")
     if started and isinstance(identity, RelayIdentity):
+        native = _native_reply(pid)
+        if native is not None:
+            return native
         fallback = _relay_reply_conversation(message.to, identity.sender, membership)
         if isinstance(fallback, RecipientLookupFailed):
             return ClaudeRoutingFailed(unit_lookup.SocketUnavailable(fallback.reason))
@@ -4262,7 +4287,7 @@ def relay_socket(message: Message, timeout: float, *,
     if isinstance(mailbox, RelayProcessRecipient):
         mailbox = mailbox.reply_to
     if isinstance(mailbox, NoRelayReplyMailbox):
-        return message, RecipientNotReached("failed", f"{result.detail}; {dead_socket_reason(message.to)}")
+        return message, result
     try:
         registry = sessions.read_registry()
         # A staff mailbox follows the member's current session.
@@ -4279,8 +4304,6 @@ def relay_socket(message: Message, timeout: float, *,
     if isinstance(plan, ClaudeRoutingFailed):
         return message, RecipientNotReached("failed", plan.failure.reason)
     address = conversation_recipient(mailbox).address
-    if isinstance(attempt.recipient, RelayProcessRecipient) and isinstance(plan, SessionIdWithoutLiveRecipient):
-        return message, RecipientNotReached("failed", f"{result.detail}; {dead_socket_reason(message.to)}")
     if isinstance(plan, SessionIdWithoutLiveRecipient) or plan.message.claude_attempt == attempt:
         return message, ConfirmedSocketMiss("queued", result.detail, receiver=address)
     retried = relay(plan.message, max(1.0, timeout - (time.monotonic() - started)))
@@ -4429,10 +4452,50 @@ def _socket_recovery_id(path: Path, index: int, row: ReadableQueueRow) -> str:
     return "socket-recovery:" + hashlib.sha256(f"{path.name}:{index}:".encode() + raw).hexdigest()
 
 
+def _keep_relay_reply(message: Message, at: datetime) -> QueuedHandoff:
+    reason = "Waiting for the relay sender's native address"
+    message.acceptance.start()
+    entry = _queue_entry(message, reason, at)
+    if message.urgent:
+        entry["urgent"] = True
+    if message.once_per_key and entry["key"] is not None:
+        entry["once_per_key"] = True
+    path = STATE / "unresolved-replies" / f"{uuid.uuid4().hex}.jsonl"
+    _write_queue(path, [_new_queue_row(entry)])
+    _save_transport_proof(message.acceptance, "rejected")
+    return QueuedHandoff("kept", reason)
+
+
+def _recover_relay_replies(at: datetime) -> None:
+    for path in (STATE / "unresolved-replies").glob("*.jsonl"):
+        rows = _read_queue_rows(path)
+        if len(rows) != 1 or not isinstance(rows[0], ReadableQueueRow):
+            continue
+        entry = rows[0].message
+        pid = _relay_socket_pid(entry["to"])
+        if isinstance(pid, NoRelaySocketPid):
+            continue
+        target = _native_reply(pid, before_ns=path.stat().st_mtime_ns)
+        if not isinstance(target, NativeRelayReply):
+            continue
+        entry["to"] = entry["stable_recipient"] = target.address
+        entry["kept_after_busy"] = True
+        entry["kept_id"] = path.stem
+        entry["kept_notice_at"] = at.timestamp() + conf.read("send").number("session_batch_minutes") * 60
+        destination = queue_for(target.address)
+        with locked():
+            existing = _read_queue_rows(destination)
+            existing.insert(0, _new_queue_row(entry))
+            _write_queue(destination, existing)
+        review_hold.request_kept_delivery(staff.StaffId(target.address))
+        path.unlink()
+
+
 def recover_socket_queues(registry: sessions.RegistryRead, at: datetime) -> tuple[int, list[str]]:
     """With the drain lock held, retry bound replies and archive uncertain deliveries."""
     records = sessions.running_records(registry)
     membership = staff.snapshot()
+    _recover_relay_replies(at)
     outcomes = socket_reply_outcomes()
     old_files: list[tuple[SocketQueueCheckpoint, list[datetime]]] = []
     lines: list[str] = []
@@ -6665,7 +6728,8 @@ def relay(message: Message, timeout: float) -> Result:
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 return RecipientNotReached("failed", f"cannot prepare the relay: {error}")
             command = [str(Path(__file__).resolve().parents[1] / "lib/py"), "-c", RELAY_EXEC,
-                       str(STATE / "relay_senders"), message.sender, claude, *launch.arguments]
+                       str(STATE / "relay_senders"), message.sender, sender_native_id(message.stamp),
+                       claude, *launch.arguments]
             folder = resources.enter_context(session_folder.prepare_launch(launch, relay_env, Path.home()))
         except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
             if isinstance(message.acceptance, OrdinarySendAcceptance):
@@ -6820,7 +6884,7 @@ def _claude_delivery_plan(message: Message, mailbox: ClaudeMailbox, registry: se
 
 
 def relay_plan(message: Message, registry: sessions.RegistryRead, records: list[sessions.SessionRecord],
-               membership: staff.StaffSnapshot, mailbox: ClaudeMailbox | NoRelayReplyMailbox) -> RelayPlan:
+               membership: staff.StaffSnapshot, mailbox: ClaudeMailbox | NoRelayReplyMailbox) -> RelayPlan | NativeRelayReply:
     """Bind delivery to the conversation and process in the routing snapshot."""
     if message.to.startswith("uds:"):
         return _socket_delivery_plan(message, registry, records, membership, mailbox)
@@ -11352,6 +11416,8 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                 f"no live Claude session answers to staff ID {mailbox.staff_id}"))
     elif claude_route:
         plan = relay_plan(message, resolved.registry, resolved.running, membership, mailbox)
+        if isinstance(plan, NativeRelayReply):
+            return _send(options._replace(selection=RosterLookup(plan.address), text=text, file=None), membership=membership)
     else:
         plan = ClaudeRoutingFailed(unit_lookup.SocketUnavailable("this route does not use a Claude socket"))
     if isinstance(route, QueuedStaffRecipient) and not isinstance(plan, SessionIdWithoutLiveRecipient):
@@ -11769,6 +11835,10 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
         if isinstance(route, RecipientLookupFailed):
             from scripts.message import failed_lookup
 
+            if (raw_socket and isinstance(plan, ClaudeRoutingFailed)
+                    and isinstance(plan.failure, unit_lookup.ClaudeSocketAbsent)
+                    and _can_keep_transport(options, message, pause_delivery)):
+                return _keep_relay_reply(message, started)
             if route.temporary and ordinary_delivery and not options.skip_closed and not fixed:
                 if options.kept_entry is not None:
                     return KeptLookupMiss("retry", route.reason)
@@ -11887,11 +11957,11 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                 if options.director_release:
                     return delivery_message, relayed_result._replace(outcome="failed")
                 queue_recipient = attempt.recipient
-                if (isinstance(queue_recipient, RelayProcessRecipient) and relayed_result.outcome == "kept"
+                if (isinstance(queue_recipient, RelayProcessRecipient)
                         and isinstance(queue_recipient.reply_to, ConversationRecipient)):
                     queue_recipient = queue_recipient.reply_to
                 if isinstance(queue_recipient, RelayProcessRecipient):
-                    return delivery_message, failure("failed", f"{relayed_result.detail}; {dead_socket_reason(message.to)}")
+                    return delivery_message, _keep_relay_reply(delivery_message, started)
                 if isinstance(relay_message.acceptance, StaffTransportAcceptance):
                     relay_message.acceptance.start()
                 queue_claude(delivery_message, relayed_result, queue_recipient, order, attempted=submitted)

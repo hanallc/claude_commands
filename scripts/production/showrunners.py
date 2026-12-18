@@ -306,8 +306,8 @@ def _registered(timer: TimerRegistration, *,
         socket = record["messagingSocketPath"] if record is not None and live else ""
         name = owner.name if live else ""
     result = Showrunner(session=name, socket=socket or "", name=timer.name, zone=timer.zone, doc=doc)
-    if address:
-        result["address"] = address
+    if address or socket:
+        result["address"] = address or target
     return result
 
 
@@ -473,8 +473,7 @@ def current_address(production_name: str, *, deadline: float = math.inf, discove
 def _address_in(production_name: str, runners: list[Showrunner]) -> str:
     for runner in runners:
         if runner["name"] == production_name:
-            socket = runner["socket"]
-            return runner.get("address", f"uds:{socket}" if socket else "")
+            return runner.get("address", "")
     return ""
 
 
