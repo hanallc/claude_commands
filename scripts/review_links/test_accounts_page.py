@@ -5443,7 +5443,8 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                     run.assert_called_once_with((str(root / "lib/py"), str(root / "lib/tune.py"),
                         "statusline", "account.claude1", "#af875f", "--why",
                         "The user chose this color with the Accounts page color chooser.", "--user-words",
-                        "account.claude1 set to #af875f with Save on the console Accounts page"),
+                        "account.claude1 set to #af875f with Save on the console Accounts page",
+                        "--changed-by", tune.ON_THE_CONSOLE),
                         capture_output=True, text=True, check=False)
             with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess((), 0, "", "")) as run:
                 self.assertEqual(accounts_page.save_color("role.worker", "#123456"), accounts_page.Saved())
@@ -5466,7 +5467,8 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                     self.assertEqual(accounts_page.save_credit_use(label, on), accounts_page.Saved())
                     run.assert_called_once_with((*console_tune.CREDIT_USE, label, on,
                         "--why", "The user switched credit use on the console Accounts page.",
-                        "--user-words", f"{label} credit use {on} with the switch on the console Accounts page"),
+                        "--user-words", f"{label} credit use {on} with the switch on the console Accounts page",
+                        "--changed-by", tune.ON_THE_CONSOLE),
                         capture_output=True, text=True, check=False)
                     run.reset_mock()
 
@@ -5576,9 +5578,12 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         with (patch.object(platform, "system", return_value="Darwin"),
               patch.object(main_publish, "forward", return_value=0) as forward,
               patch.object(tune, "change", side_effect=AssertionError("The Mac must forward the Save.")),
-              patch.dict(os.environ, {"ZONE_SSH": "fixture-ssh"})):
+              patch.dict(os.environ, {"ZONE_SSH": "fixture-ssh", "CLAUDE_CODE_SESSION_ID": "", "CODEX_THREAD_ID": ""})):
             self.assertEqual(console_tune.main(args), 0)
-        forward.assert_called_once_with("review_links/console_tune.py", args, label="tune", ssh_program="fixture-ssh")
+            self.assertEqual(console_tune.main([*args, "--changed-by", tune.ON_THE_CONSOLE]), 0)
+        self.assertEqual(forward.call_args_list, [
+            call("review_links/console_tune.py", [*args, "--changed-by", changer], label="tune", ssh_program="fixture-ssh")
+            for changer in (tune.AT_A_TERMINAL, tune.ON_THE_CONSOLE)])
 
     def test_tune_leaves_the_staged_credit_list_to_main_and_skips_an_unchanged_list(self) -> None:
         args = tune.RequestedValueChange(file="accounts", key="codex_credit_accounts", value="on",
