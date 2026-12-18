@@ -13,9 +13,8 @@ from urllib.parse import parse_qs
 from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 from scripts.production import investigation, staff
-from scripts.production.list_destination import ListDestination
-from scripts.review_links import change_browser, change_page, console, console_paths, page_frame, page_version, review_link
-from scripts.review_links import question_record, review_actions
+from scripts.review_links import change_browser, change_page, console, page_frame, page_version, review_link
+from scripts.review_links import question_record
 from scripts.review_links import staff_names
 
 PAGE_PATH = f"/{change_page.CONSOLE_FOLDER}/investigations.html"
@@ -65,15 +64,6 @@ def request_token(root: Path, owner: str, identity: str) -> str:
     return hmac.new(token.encode(), f"investigation:{owner}:{identity}".encode(), hashlib.sha256).hexdigest()
 
 
-def ask_href(item: investigation.Investigation) -> str:
-    """Open the place where nate asks the owner: the List item, or else the Studio card (List 595)."""
-    destination = item.list_destination
-    if isinstance(destination, ListDestination):
-        return console_paths.console_place_url(
-            "studio", page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(destination.keeper, destination.number))
-    return review_actions.studio_card_place(investigation.investigation_record_key(item))
-
-
 def card(item: investigation.Investigation, root: Path, members: staff.StaffSnapshot,
          names: staff_names.StaffNames | staff_names.NameReading = staff_names.NameReading.CURRENT) -> str:
     names = staff_names.for_page(names, members)
@@ -92,9 +82,7 @@ def card(item: investigation.Investigation, root: Path, members: staff.StaffSnap
                     + f'<input type="hidden" name="token" value="{request_token(root, item.owner, item.id)}">'
                     + '<button>Mark read</button><span role="status" data-save-status hidden></span></form>')
     elif item.state == investigation.InvestigationState.OPEN:
-        # List 595: a waiting investigation offers nate one action, a question to its owner.
-        content += ('<p data-waiting>Waiting for an answer from ' + names.source(item.owner)
-                    + f'. <a href="{html.escape(ask_href(item), quote=True)}" target="_top">Ask question</a></p>')
+        content += '<p>Waiting for an answer</p>'
     content += '<dl class="change-details">' + ''.join(
         f'<dt>{label}:</dt><dd>{names.source(item.owner) if label == "source" else html.escape(value)}</dd>'
         for label, value in details) + '</dl></article>'

@@ -4,12 +4,10 @@ from scripts.lib.socket_test_support import browser_socket_environment
 from scripts.console_text.test_support import accepting_console_text
 from scripts.lint.memory_test_support import write_config_fixture
 
-import html
 import io
 import json
 import os
 from contextlib import redirect_stderr
-from dataclasses import replace
 from pathlib import Path
 import shutil
 import subprocess
@@ -22,8 +20,7 @@ from urllib.parse import urlencode
 from scripts.review_links.browser_test_support import assert_status_states, newer_script_reload_results
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.production import investigation, staff
-from scripts.production.list_destination import ListDestination
-from scripts.review_links import console, console_paths, investigations_page, page_frame, review_actions
+from scripts.review_links import console, investigations_page, page_frame
 
 RUNNER = staff.StaffRow(staff.StaffId("a0882376-677b-4da5-adbb-f11db9146021"), "showrunner", "Alpha", staff.StaffRoot(),
                         current_session=staff.StaffId("a0882376-677b-4da5-adbb-f11db9146021"))
@@ -119,15 +116,6 @@ class InvestigationsPageTests(unittest.TestCase):
         self.assertLess(body.index(f'<option value="{RUNNER.id}"'), body.index(f'<option value="{UNIT.id}"'))
         self.assertIn(f'<option value="{UNIT.id}">Builder</option>', body)
         self.assertIn(f'<option value="{ORPHAN}">{ORPHAN}</option>', body)
-
-    def test_waiting_card_asks_the_owner_on_its_list_item_or_studio_card(self) -> None:
-        record = self.file(UNIT.id, "Find the cause", "2026-11-16T13:05:00+00:00")
-        card = review_actions.studio_card_place(investigation.investigation_record_key(record))
-        body = investigations_page.render(self.root / "reviews").decode()
-        self.assertIn(f'<a href="{html.escape(card, quote=True)}" target="_top">Ask question</a>', body)
-        filed = replace(record, list_destination=ListDestination(RUNNER.id, 595))
-        self.assertEqual(investigations_page.ask_href(filed), console_paths.console_place_url(
-            "studio", page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(RUNNER.id, 595)))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_page_status_uses_the_real_investigations_loader(self) -> None:
