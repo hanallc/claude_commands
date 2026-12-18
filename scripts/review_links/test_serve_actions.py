@@ -62,7 +62,7 @@ from scripts.review_links.review_links_test_support import (
 
 class ReviewLinksServerTests(ReviewLinksServerFixture):
     @patch.object(review_actions, "list_question_action", new=Mock(return_value=None))
-    def test_studio_ask_and_answer_keep_their_own_pending_delivery_records(self) -> None:
+    def test_studio_recovery_retries_only_the_answer(self) -> None:
         case, key, row = self.filed_studio_team_question()
         _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         words = ("Does the wide layout fit on a laptop?", "Use the wide layout.")
@@ -81,23 +81,16 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         with patch.object(change_page, "send_to_staff", return_value=None) as delivered:
             change_page.recover_question_answers(restarted)
             change_page.recover_question_answers(restarted)
-        self.assertEqual(delivered.call_count, 2)
-        self.assertEqual(len({cast(str, entry.kwargs["key"]) for entry in delivered.call_args_list}), 2)
+        delivered.assert_called_once()
+        self.assertEqual(delivered.call_args, pending.call_args_list[1])
         for entry, text in zip(pending.call_args_list, words, strict=True):
             self.assertEqual(entry.args[0], row.item.owner)
             self.assertIn(text, cast(str, entry.args[2]))
-        first_ask, first_answer = pending.call_args_list
-        retried_ask, = (entry for entry in delivered.call_args_list if entry.kwargs == first_ask.kwargs)
-        self.assertEqual(retried_ask.args[:2], first_ask.args[:2])
-        self.assertIn(words[0], cast(str, retried_ask.args[2]))
-        self.assertIn("This question no longer accepts a reply.", cast(str, retried_ask.args[2]))
-        self.assertNotIn("answer-question", cast(str, retried_ask.args[2]))
-        self.assertIn(first_answer, delivered.call_args_list)
 
-    def test_studio_ask_recovery_delivers_the_original_reply_command(self) -> None:
+    def test_studio_accepts_a_late_reply_to_the_original_ask(self) -> None:
         self.check_studio_ask_recovery("open")
 
-    def test_studio_ask_recovery_omits_the_command_after_the_question_closes(self) -> None:
+    def test_studio_alert_omits_the_command_when_the_question_closes_during_send(self) -> None:
         self.check_studio_ask_recovery("new-alert")
 
     def test_studio_alert_omits_the_command_after_the_question_closes(self) -> None:
@@ -107,9 +100,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         case, key, row = self.filed_studio_team_question()
         _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         delivery = self.save_studio_question_for_recovery(case, key, row, "question", "Does the wide layout fit?")
-        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()),
+        with (patch.object(change_page, "send_to_staff", side_effect=change_page.FinalSendFailure("The owner is offline.")),
               patch.object(change_page, "studio_alert_targets", return_value=())):
-            self.assertIsInstance(change_page.deliver_with_outcome(delivery, case.status), change_page.DeliveryUnconfirmed)
+            self.assertIsInstance(change_page.deliver_with_outcome(delivery, case.status), change_page.FailedDelivery)
         fields = case.status.closeout_fields(delivery.page, delivery.row)
         first, = fields.get("pending_alerts", [])
         self.assertIn("answer-question", first["message"])
@@ -194,7 +187,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         failure = case.status.failed_delivery(delivery.page, delivery.row)
         assert isinstance(failure, change_page.FailedDelivery)
         self.assertEqual(failure.last_error, "The Question could not be parsed.")
-        self.assertTrue(case.status.has_deferred_questions())
+        self.assertFalse(case.status.has_deferred_studio_notices())
 
     def test_studio_ask_recovers_its_reference_from_the_save_receipt(self) -> None:
         case, key, row = self.filed_studio_team_question()
@@ -215,11 +208,17 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertNotIn("review_ask", saved.saved)
         self.assertFalse(saved.saved["saved"])
         restarted = change_page.DeliveryStatus(case.status.root)
-        with patch.object(change_page, "send_to_staff", return_value=None) as sent:
+        with (patch.object(change_page, "send_to_staff", return_value=None) as sent,
+              patch.object(restarted, "record_result_locked", wraps=restarted.record_result_locked) as record):
             change_page.recover_question_answers(restarted)
             change_page.recover_question_answers(restarted)
         sent.assert_called_once()
-        self.assertEqual(sent.call_args.kwargs["review_ask"], reference)
+        self.assertEqual(sent.call_args.kwargs["purpose"], "alert")
+        self.assertIn(change_page.UNSENT_QUESTION, cast(str, sent.call_args.args[2]))
+        record.assert_called_once()
+        recovered = cast(change_page.MessageDelivery, record.call_args.args[0])
+        assert isinstance(recovered.page, change_page.UserQuestionPage)
+        self.assertEqual(recovered.page.saved.get("review_ask"), reference)
 
     def test_studio_undo_replay_confirms_the_save_while_delivery_is_blocked(self) -> None:
         case, key, row = self.filed_studio_team_question()

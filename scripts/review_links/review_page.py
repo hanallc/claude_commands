@@ -2603,7 +2603,7 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
             closes.append(assignment)
     later = ''
     if (linked is None and (inline or not studio_answer) and item.state not in (ReviewState.DONE, ReviewState.VALIDATING)
-            and item.type not in (ReviewType.RESPONSE, ReviewType.FOR_YOU) and not waiting_change(item)
+            and item.type not in (ReviewType.RESPONSE, ReviewType.FOR_YOU) and not waiting_change(item) and not item.retry_change_ask()
             and not (item.type == ReviewType.QUESTION and (closes or returns))):
         # List 2412: a question has no Later; nate answers it at once. An unowned question keeps its only action.
         later = record_table.park_control('Later', field='later', action='outcome', value='later')
@@ -3745,7 +3745,7 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
         return acknowledge_answer(root, item, validate, exact_copy=selected is not None)
     if item.type == ReviewType.RESPONSE:
         return submit_response(item, outcome, words, status, validate, reserve_response_delivery, request=request)
-    if waiting_change(item) or (item.state == ReviewState.VALIDATING and outcome != 'question'):
+    if waiting_change(item) or ((item.state == ReviewState.VALIDATING or item.retry_change_ask()) and outcome != 'question'):
         raise change_page.ChangeHandoffRefused(change_page.WITH_SHOWRUNNER)
     if outcome == 'later':
         until = fields.get('later', [''])[0]

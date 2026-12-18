@@ -976,14 +976,14 @@ The pending Review or Studio message stores its Ask ID and log position.
 The question queue saves the pending Ask and its log entry together. The delivery uses that log position.
 The saved reference survives a unit rename during the save.
 If the delivery slot write fails, Review uses the save receipt to restore the Ask reference and words before delivery.
-The first send and each retry use this same Ask ID in the sender log.
+The sender log uses the saved Ask ID.
 A delayed message for a superseded Ask includes its original command and the supersession notice while the Question is open.
 A delayed message for a closed Question gives the closure notice and omits the reply command.
 A pending Studio delivery alert checks whether the Question is closed before it sends.
 If the alert duty has no holder, the console owner remains eligible even if the user's message to that owner failed.
 For a closed Question, the alert gives the closure notice and omits the reply command.
 If the check cannot read the Question, Studio logs the error and continues with the next alert.
-If Studio cannot read the Question, it records the failure and keeps the Ask for retry.
+If Studio cannot read the Question, it reports the error once. It does not schedule another Ask.
 Review uses sent, queued and kept entries to recover an earlier Ask.
 Review reads these entries from the Ask log `message/review-asks.jsonl`, not from the whole message log.
 `send.py` adds each Review Ask message to the Ask log when it writes `log.jsonl`.
@@ -2772,12 +2772,18 @@ Acceptance includes a confirmed place in the transport queue.
 The List changes the search results, chip counts, and totals as soon as the browser receives the save result.
 The console updates its unread indicator on its own news refresh.
 The shared question renderer shows one “Question not delivered.” line for each confirmed failure.
-List, Mockups, and Review use this renderer.
+Mockups and Review use this renderer. Studio keeps delivery errors off saved rows.
 The saved attempt ID names the sender lock.
-List, Mockups, and Review question sends use the same retry loop.
-An unconfirmed send keeps its saved message ID for the next attempt.
-The server retries unresolved attempts during recovery.
-If the server cannot record a failure, it logs one line and keeps the attempt for recovery.
+List, Mockups, and Review send a question once to each recipient.
+Send, answer, Close and replacement use the same question lock.
+The server stores question locks in the shared showrunner state folder.
+The lock name uses a hash of the full source path and question ID.
+The sender releases the Review and store locks before it calls `send.py`.
+At startup, the server reports each unsent question once. It sends one alert even if the showrunner is the only recipient.
+A repeated Ask during or after a successful send starts no new send.
+A kept or queued copy can arrive after the answer.
+The server sends the refusal alert before it writes the result. It reports the refusal and any write error on one line.
+If Studio sends the alert directly after a journal write fails, the failure line identifies the write error.
 The question reader checks the saved question words and answer command.
 An attempt saved before the `--keeper` flag also matches the same command without the flag.
 A List title edit preserves the delivery state.
@@ -2819,19 +2825,17 @@ The entry keeps the question ID, words, time, and saved recipient.
 The question no longer accepts answers or retries.
 Older Closed records stay in the store in their original format.
 Question delivery checks the current List record under the same lock that Close uses.
-List, Mockups, and Review use the same send loop.
-The loop checks the saved source and recipient before each attempt.
+Studio Remove and Review supersession lock the open questions before the List write.
+The sender checks the saved source and recipient before it sends.
 New List attempts save the keeper and the resolved item path.
 The sender checks that the keeper's item still resolves to that path.
 An older attempt can name the keeper only in its saved answer command.
 The sender checks that this keeper's item resolves to the saved path.
 For a command without `--keeper`, the sender can use the recipient, the source path, or Morty to locate the keeper.
-Recovery sends the original command.
+Recovery preserves the original command.
 A close preserves the delivery result of a send already in progress.
-The sender checks the item again before it sends a failure alert.
-A read error during retry authorization preserves the confirmed failure and reports the read error separately.
 Recovery skips closed or answered questions.
-The server checks deferred questions again after the sender locks become free.
+Startup skips a question when another sender holds its lock.
 A new Ask on a Closed item is refused.
 An Ask with a saved request ID can resume its existing attempt.
 A replay after a confirmed failure returns the saved result without sending again.
@@ -2943,10 +2947,9 @@ The transport can confirm `sent`, `queued`, or `failed`.
 A missing confirmation leaves the outcome `unknown`.
 Recovery takes the row lock, the saved attempt lock, and the lock named by the saved job ID without waiting.
 Recovery creates missing lock files.
-If a lock is busy, recovery queues the attempt for another pass.
-If a lock fails to open, recovery queues the attempt and logs one line.
-Recovery verifies the saved question and keeps all locks through the send and result write.
-If a sender stopped after it wrote the send marker, recovery reuses the same message ID.
+Recovery skips a busy lock. If a lock fails to open, recovery logs one line.
+Recovery verifies the saved question before it reports an unsent attempt.
+A send marker prevents another send.
 A closed item or a question that has an answer requires no send.
 The server clears that claim without a failure notice.
 If the server cannot start the send for another reason, it clears the claim and logs the error.
@@ -3081,7 +3084,7 @@ Console words use the urgent send route, so a producer gets them at once and not
 A kept message, a queued message, a batched message, a send with no result header and a busy key leave delivery unconfirmed.
 For a staff recipient, such a result is held: the sender has the words of the key.
 A held send gets no second try, and it stays held until the staff receipt of the key (List 3052).
-A question with a pending send retries later.
+Only `send.py` manages a pending question after the first send. Each new Ask after a refusal has a new attempt ID and alert key.
 When the relay reports that it used all tries without a receipt, the review server records a failure.
 It alerts once and removes the delivery from recovery.
 A restart cannot start another round for that delivery.
@@ -4652,7 +4655,12 @@ An open question stores `question_id`, `text`, and `delivery`.
 The delivery contains its attempt ID and state or `null` after delivery.
 An answered question stores `question_id`, `text`, and `answer`.
 The command replaces the open question with the answered question under the delivery lock.
-Repeated question saves with the same text never write or send again while that question is open.
+After a final failure, Change shows the question and the Ask form again. The legacy queue count stays the same.
+In Review, the Change card moves from Waiting to Open. It shows the failure and only the Ask action.
+If the result write fails, Review saves the refusal in the question dispatch record.
+The card still shows the failure after a restart.
+A successful new Ask returns the card to Waiting.
+A new Ask with the same words starts one send. A repeat of a saved List request ID starts no send.
 A fresh question after an answer gets a new ID.
 Before the verdict write, the server stores a pending intent with a new attempt ID.
 If this intent write fails, the server refuses the verdict write.
@@ -4671,7 +4679,7 @@ Each page render reads `feedback_rows` once to set every feedback box's height.
 Tests use a zero pause.
 Each round sends once to every recipient that has not succeeded.
 The server pauses once between rounds.
-For questions, it retries failed sends and unconfirmed sends that are not held.
+These retry settings exclude questions.
 A kept, queued, batch, in-flight or unknown result for a staff recipient is held and gets no second try.
 The showrunner receives its first attempt before any recipient receives a second attempt.
 Review uses the record and saved attempt to identify each message.
@@ -4730,8 +4738,10 @@ If only the destination changed, startup recovery keeps that copy.
 If both copies changed or a digest is missing, recovery reports the refusal and keeps both copies and the journal.
 The completed move retains the original delivery path if the filing receipt is missing.
 Recovery preserves attempts that a live request owns.
-It resumes a List or Mockups question if the saved sender released its lock during delivery.
-It reuses the question's message ID.
+Recovery never sends a question. Recovery and live sends use the same function to alert the team before the result write.
+If the result write fails, the server reports the original failure and the write error on one line.
+For an unsent List or Images question, the server saves the failure in the closeout record if the attempt write fails.
+The next startup uses the attempt ID to restore the result without another report or alert.
 Recovery scans each review list once and finds each record through `change_routing.delivery_path`.
 It ignores the `page` field in legacy records.
 The browser and recovery use `StaffRouting.owner_and_production` for the same owner and production document.
@@ -4739,11 +4749,9 @@ The `Production:` line names the showrunner in live and recovered messages.
 It never delivers a verdict without a saved verdict in the review list.
 Legacy failed records decode as nothing to deliver; they produce no send or page controls.
 A legacy failed validation keeps validation ownership without a message attempt.
-The server retains the attempt if both the Change question and its alert fail.
-It records acceptance of the question or its alert before it clears the attempt.
-Recovery clears an accepted attempt without sending again.
-Recovery retries a started Change question without an acceptance record.
-A stop between acceptance and the receipt write can cause a second send.
+The server records each Change question before it starts the send.
+A final refusal shows one failure line and triggers an alert.
+Recovery clears a started attempt even if the server stopped before it recorded the result.
 Review confirms that the question was saved before it sends the message.
 A validation keeps its ownership slot and recipient IDs with state `sent`.
 An open question keeps its question ID and text; an answered question keeps its answer.

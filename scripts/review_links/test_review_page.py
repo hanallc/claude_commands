@@ -21,13 +21,14 @@ import sys
 import time
 import threading
 import unittest
-from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from datetime import date, datetime, timedelta
 from typing import BinaryIO, Callable, TextIO, cast, override
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lib import atomic_file, conf, urgency
+from scripts.lib import atomic_file, conf, file_lock, urgency
 from scripts.lib.user_zone import user_zone
 from dataclasses import replace
 from pathlib import Path
@@ -40,7 +41,7 @@ from scripts.production.issues import Issue
 from scripts.production.investigation import InvestigationKind
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
-    answer_sources, change_browser, change_page, for_you, page_frame, review_items, review_page, review_link,
+    answer_sources, change_browser, change_page, question_record, for_you, page_frame, review_items, review_page, review_link,
     decision_items, for_you_page, list_page, efficiency_reviews, new_item_dialog, review_events,
     review_later, review_submissions,
 )
@@ -258,6 +259,92 @@ class ReviewPageTests(ReviewPageFixture):
         self.assertEqual(list_records.load(keeper, identity), before)
         self.assertEqual(update_registration.read_question_record(question.path, question.owner), question)
         self.assertTrue(any(row.key == key for row in for_you.read().open_rows))
+
+    def test_for_you_and_studio_close_the_same_refusal_without_deadlock(self) -> None:
+        question = self.file_refusal(self.fixture.unit)
+        linked = the_list.refusal_studio_item(question)
+        assert linked is not None
+        destination, item = linked
+        keeper = destination.keeper
+        saved = the_list.save_message(keeper, item.id, sender=list_exchange.Nate.USER,
+            action=list_exchange.ConversationAction.ASK, words="Which file?", request="ask-file", recipient=question.owner)
+        assert saved is not None
+        identity, = the_list.open_question_ids(saved.item)
+        path = question_record.lock_path(list_records.item_store(keeper).path(item.id), identity)
+        studio_locked = threading.Event()
+        for_you_started = threading.Event()
+
+        @contextmanager
+        def acquire(target: Path, *, wait: bool = True) -> Generator[file_lock.LockResult]:
+            if target == path and studio_locked.is_set():
+                for_you_started.set()
+            with file_lock.exclusive(target, wait=wait) as lock:
+                if target == path and not studio_locked.is_set():
+                    studio_locked.set()
+                    self.assertTrue(for_you_started.wait(TEST_HANG_GUARD_SECS))
+                    # Detect an inverted lock order without blocking the test.
+                    with update_registration.outstanding_lock(
+                            update_registration.outstanding_path_for_owner(question.owner), wait=False):
+                        pass
+                yield lock
+
+        def studio() -> None:
+            with file_lock.wait_limit(TEST_HANG_GUARD_SECS):
+                _ = the_list.close(keeper, item.id, "Closed in Studio.", source=list_records.PAGE_SOURCE)
+
+        def card() -> None:
+            with file_lock.wait_limit(TEST_HANG_GUARD_SECS):
+                the_list.close_refusal_from_for_you(question.owner, question.source_name or question.path.name,
+                                                   update_registration.staff_question_exchange_id(question.item))
+
+        with patch.object(the_list, "exclusive", acquire), ThreadPoolExecutor(2) as pool:
+            first = pool.submit(studio)
+            self.assertTrue(studio_locked.wait(TEST_HANG_GUARD_SECS))
+            second = pool.submit(card)
+            first.result(timeout=TEST_HANG_GUARD_SECS)
+            second.result(timeout=TEST_HANG_GUARD_SECS)
+        self.assertIs(list_records.load(keeper, item.id).state, list_records.ItemState.CLOSED)
+
+    def test_for_you_closes_a_refusal_after_a_reply_during_the_lock_wait(self) -> None:
+        question = self.file_refusal(self.fixture.unit)
+        linked = the_list.refusal_studio_item(question)
+        assert linked is not None
+        destination, item = linked
+        keeper = destination.keeper
+        saved = the_list.save_message(keeper, item.id, sender=list_exchange.Nate.USER,
+            action=list_exchange.ConversationAction.ASK, words="Which file?", request="ask-file", recipient=question.owner)
+        assert saved is not None
+        path = question_record.lock_path(list_records.item_store(keeper).path(item.id), saved.message.id)
+        waiting = threading.Event()
+
+        @contextmanager
+        def acquire(target: Path, *, wait: bool = True) -> Generator[file_lock.LockResult]:
+            if target == path:
+                with file_lock.exclusive(path, wait=False) as probe:
+                    self.assertEqual(probe, file_lock.LockResult.BUSY)
+                waiting.set()
+            with file_lock.exclusive(target, wait=wait) as lock:
+                yield lock
+
+        def card() -> None:
+            with file_lock.wait_limit(TEST_HANG_GUARD_SECS):
+                the_list.close_refusal_from_for_you(question.owner, question.source_name or question.path.name,
+                                                   update_registration.staff_question_exchange_id(question.item))
+
+        with patch.object(the_list, "exclusive", acquire), ThreadPoolExecutor(1) as pool:
+            with file_lock.exclusive(path):
+                close = pool.submit(card)
+                self.assertTrue(waiting.wait(TEST_HANG_GUARD_SECS))
+                reply = the_list.save_message(keeper, item.id, sender=question.owner,
+                    action=list_exchange.ConversationAction.REPLY, words="The archive.", request="reply-file",
+                    reply_to=saved.message.id)
+                assert reply is not None
+                self.assertIsNot(reply.item.state, list_records.ItemState.CLOSED)
+            close.result(timeout=TEST_HANG_GUARD_SECS)
+        current = list_records.load(keeper, item.id)
+        self.assertIs(current.state, list_records.ItemState.CLOSED)
+        assert current.conversation is not None
+        self.assertIn(reply.message, current.conversation.messages)
 
     def test_studio_can_close_a_refusal_after_later_expires(self) -> None:
         question = self.file_refusal(self.fixture.unit)
