@@ -1249,10 +1249,21 @@ class LaunchRecordRecoveryTests(HanaShotTest):
             mock.patch.object(shutil, "which", return_value="/fake/direnv"),
         ):
             state = self.launch_without_starting_hana(owner="fixture")
-            prefix = process_stop.own_scope_prefix()
-        self.assertIn("--scope", prefix)
-        expected = [*prefix, "/fake/direnv", "exec", str(self.root.resolve()), "env"]
-        self.assertEqual(self.launch_command[:len(expected)], expected)
+        self.assertEqual(self.launch_command[:7], [
+            "systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no", "--slice=builds.slice",
+        ])
+        self.assertRegex(self.launch_command[7], rf"^--unit=hana-shot-{self.port}-[0-9a-f]{{8}}\.scope$")
+        self.assertEqual(self.launch_command[8:13], ["--", "/fake/direnv", "exec", str(self.root.resolve()), "env"])
+        self.assertEqual(state["pid"], 424242)
+
+    def test_detached_launch_without_a_user_scope_runs_directly(self) -> None:
+        self.stop_fake_listener()
+        with (
+            mock.patch.dict(os.environ, {process_stop.DETACHED_SLICE_ENV: "builds-detached-test.slice"}),
+            mock.patch.object(process_stop, "user_scope_available", return_value=False),
+        ):
+            state = self.launch_without_starting_hana(owner="fixture")
+        self.assertEqual(self.launch_command[0], "env")
         self.assertEqual(state["pid"], 424242)
 
     def test_attached_launch_keeps_the_callers_scope_when_a_user_scope_is_available(self) -> None:

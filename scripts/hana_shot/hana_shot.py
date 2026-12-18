@@ -2821,7 +2821,8 @@ def launch(port: int, worktree: str | None, binary: str | None, purpose: str = "
         if direnv is not None and (root / ".envrc").exists():
             command = [direnv, "exec", str(root), *command]
         if os.environ.get(process_stop.DETACHED_SLICE_ENV):
-            command = [*process_stop.own_scope_prefix(), *command]
+            unit = f"hana-shot-{port}-{secrets.token_hex(4)}.scope"
+            command = [*process_stop.own_scope_prefix(slice_name="builds.slice", unit=unit), *command]
         if sys.platform == "darwin":
             print("hana_shot: macOS ignores XDG_CONFIG_HOME; this Hana reads your real config", file=sys.stderr)
         process: subprocess.Popen[bytes] | None = None

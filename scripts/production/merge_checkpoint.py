@@ -2693,10 +2693,10 @@ def gate_scope(merge_head: str) -> GateScope:
     if sys.platform != "linux" or os.environ.get("BUILDLOG_SCOPE") == "0":
         return GateScope("", ())
     unit = f"bump-gate-{merge_head[:12]}-{secrets.token_hex(4)}.scope"
-    prefix = ("systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no",
-              f"--slice={GATE_SLICE}", f"--unit={unit}", "--")
+    prefix = tuple(process_stop.scope_prefix(slice_name=GATE_SLICE, unit=unit))
+    probe_prefix = process_stop.scope_prefix(slice_name=GATE_SLICE, unit=f"{unit.removesuffix('.scope')}-probe.scope")
     try:
-        probe = subprocess.run([*prefix[:-2], f"--unit={unit.removesuffix('.scope')}-probe.scope", "--", "true"],
+        probe = subprocess.run([*probe_prefix, "true"],
                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10, check=False)
     except subprocess.TimeoutExpired as error:
         raise OSError(f"the gate scope probe did not end: {error}") from error

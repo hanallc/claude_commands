@@ -102,11 +102,21 @@ def user_scope_available(environment: Mapping[str, str] = os.environ) -> bool:
             and Path(runtime, "systemd", "private").is_socket() and shutil.which("systemd-run") is not None)
 
 
-def own_scope_prefix() -> list[str]:
-    """Start a command in a new user scope, outside the caller's cgroup and its memory limit; [] with no scope."""
+def scope_prefix(*, slice_name: str, unit: str) -> list[str]:
+    """Build the command prefix for callers that check scope support themselves."""
+    args = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no"]
+    if slice_name:
+        args.append(f"--slice={slice_name}")
+    if unit:
+        args.append(f"--unit={unit}")
+    return [*args, "--"]
+
+
+def own_scope_prefix(*, slice_name: str = "", unit: str = "") -> list[str]:
+    """Use a separate scope when the user manager supports it."""
     if not user_scope_available():
         return []
-    return ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no", "--"]
+    return scope_prefix(slice_name=slice_name, unit=unit)
 
 
 def _require_live(process: ProcessLifetime) -> None:
