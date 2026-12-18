@@ -38,6 +38,7 @@ Codex review prompts also include section 3's command block.
    `copies.py run ... -- scripts/lib/py scripts/production/gate.py --tests-only --module <suite>/<file>.py`.
    Send longer test work to a worker with write access.
    From a worker with write access, start longer commands as detached runs.
+   Always run `hana_shot.py launch` and `hana_shot.py shot --launch` without `--shutdown` attached to your session.
    Use each verify.sh line as listed. It detaches itself.
    Run other long commands with
    `~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py start --label "<what>" -- <command>`.
