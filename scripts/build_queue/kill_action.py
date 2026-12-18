@@ -37,7 +37,7 @@ from scripts.lib.build_steps import (GATE_STEPS, RECORDED_VERBS, VERIFY_VERBS, O
 from scripts.lib.user_zone import user_zone
 from scripts.lint import memory_admit
 from scripts.mac_test import claim_state
-from scripts.message import send_budget, session_send
+from scripts.message import send_budget, send_result, session_send
 from scripts.production import staff
 
 
@@ -1293,6 +1293,9 @@ def deliver(action: SavedKillAction) -> DeliveryState | RetryNotice:
     if response.returncode == 0 and (output.startswith("SENT:") or
             output.startswith("SKIPPED:") and "postmaster confirmed delivery" in output):
         return DeliveryState.SENT
+    notice = send_result.send_outcome(response.returncode, output)
+    if isinstance(notice, send_result.ConfirmedSendOutcome) and notice.header.copy_waits and notice.header.wait is not None:
+        return DeliveryState.QUEUED
     if (response.returncode == 1 and output.startswith("QUEUED:")
             or response.returncode == 0 and output.startswith(("KEPT:", "SKIPPED:"))):
         return DeliveryState.QUEUED

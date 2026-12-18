@@ -1279,18 +1279,27 @@ class DirectorPauseHold(PauseFiles):
     stage: PausedDirector | AwaitingContinuation | SealedContinuation
 
     def keep(self, messages: tuple[PauseHeldMessage, ...], at: float, *, batch_receipt: str = "") -> None:
-        if messages:
+        entries: list[ReviewMessage] = []
+        for item in messages:
+            if item.message.key and not item.message.once_per_key and item.receipt.startswith("pause-queue:"):
+                self.keep_latest(item.message, queue_receipt=item.receipt)
+            else:
+                entries.append(replace(item.message, key=item.receipt))
+        if entries:
             self.restore_legacy()
-            _ = _file_once(self.path, tuple(replace(item.message, key=item.receipt) for item in messages),
-                           _release_header(at), batch_receipt=batch_receipt)
+            _ = _file_once(self.path, tuple(entries), _release_header(at), batch_receipt=batch_receipt)
 
-    def keep_latest(self, message: ReviewMessage) -> None:
+    def keep_latest(self, message: ReviewMessage, *, queue_receipt: str = "") -> None:
         """Replace one keyed entry in the open part of the pause file."""
         self.restore_legacy()
         contents = self.path.read_text(encoding="utf-8") if self.path.exists() else ""
         sealed = self.sealed_path.read_text(encoding="utf-8") if self.sealed_path.exists() else ""
         if not contents.startswith(sealed):
             raise ValueError(f"{self.path}: the open file differs from the sealed batch")
+        # Keep the transfer receipt outside the text that a later send can replace.
+        receipt = _key_marker(queue_receipt) if queue_receipt else ""
+        if receipt and receipt in contents:
+            return
         identity = json.dumps([message.key_recipient, message.key])
         start = _key_marker("pause-start:" + identity)
         end = _key_marker("pause-end:" + identity)
@@ -1300,7 +1309,7 @@ class DirectorPauseHold(PauseFiles):
             if not closed:
                 raise ValueError(f"{self.path}: incomplete pause entry")
         entry = start + _release_header(message.sent) + "\n\n" + numbered_entries((message,)) + end
-        write_text_atomic(self.path, sealed + before + entry + rest, new_file_mode=0o600)
+        write_text_atomic(self.path, sealed + before + receipt + entry + rest, new_file_mode=0o600)
 
     def continuation_notice(self) -> str:
         if not self.sealed_path.exists():

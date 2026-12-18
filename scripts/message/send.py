@@ -2491,7 +2491,7 @@ def queued_pause_message(entry: QueuedMessage, identity: str) -> review_hold.Pau
         sent,
         delivery_preview(entry["text"], urgent=entry.get("urgent", False)),
         entry.get("sender_native_id", "unavailable"), key=entry["key"] or "",
-        key_recipient=entry.get("review_recipient", ""), once_per_key=queued_once(entry))
+        key_recipient=entry.get("review_recipient") or _saved_mailbox_key(entry), once_per_key=queued_once(entry))
     return review_hold.PauseHeldMessage.queued(message, identity)
 
 

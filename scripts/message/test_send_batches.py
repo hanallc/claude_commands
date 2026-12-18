@@ -511,6 +511,29 @@ class SendTests(SendFixture):
             _ = self.paused_message("linus", "The route preceded the pause.")
         self.assertEqual(self.relayed, [])
 
+    def test_changed_text_replaces_the_queue_transfer_in_the_open_pause(self) -> None:
+        address = "session:recipient"
+        args = ["--to", address, "--key", "status", "--repeat-minutes", "30"]
+        result = send.send(local_options([*args, "--text", "Queued report."]))
+        self.assertEqual(result.outcome, "queued")
+        path = send.queue_path("session-recipient")
+        queued = path.read_bytes()
+        row = self.pause_recipient()
+        self.assertEqual(send.pending(address), "")
+        hold = review_hold.director_pause(row, directory=send.STATE)
+        assert isinstance(hold, review_hold.DirectorPauseHold)
+        self.assertIn("Queued report.", hold.path.read_text())
+        update = local_options([*args, "--text", "Updated report."])
+        self.assertEqual(send.send(update).outcome, "kept")
+        self.assertEqual(send.send(update).outcome, "pending")
+        # Replay the transfer after a lost queue acknowledgement.
+        _ = path.write_bytes(queued)
+        self.assertEqual(send.pending(address), "")
+        self.assertEqual(send.send(self.resume_recipient(row)).outcome, "sent")
+        contents = self.continuation_file().read_text()
+        self.assertNotIn("Queued report.", contents)
+        self.assertEqual(contents.count("Updated report."), 1)
+
     def test_queue_drain_moves_messages_to_the_pause_before_the_continuation(self) -> None:
         result = send.send(local_options(["--to", "session:recipient", "--text", "Message queued before pause."]))
         self.assertEqual(result.outcome, "queued")
