@@ -823,6 +823,7 @@ class Waiter(TypedDict):
     verify: NotRequired[VerifyCall]
     job: NotRequired[StepJob]
     gate_targets: NotRequired[placement.GateTargets]
+    run_kind: NotRequired[placement.RunKind]
     # The caller's own text for the work, such as the mac_queue_run --what text.
     what: NotRequired[str]
     item: NotRequired[ItemRecord]
@@ -1383,7 +1384,7 @@ class MachineChoiceWait(_FieldlessTag):
 
 
 # Only a queue row waits for a machine choice. An admission reply never carries it.
-WaitingStepReason = WaitReason | MachineChoiceWait
+WaitingStepReason = WaitReason | MachineChoiceWait | placement.AllTargetsExcluded
 
 
 def held_text(wait: HomeHeld) -> str:
@@ -2337,7 +2338,16 @@ def read_memory_config(*, report: bool = True,
                 gpu_lanes = {name: target_config.lane_count(limit) for name, limit in
                              target_config.repository_lanes(registry, "natedev", gpu_tests=True).items()}
                 gpu_tests = GpuTestSlots(0, frozenset(gpu_lanes), by_repository=gpu_lanes)
-                exempt_unit = registry.value(target_config.LANE_EXEMPT_UNIT_KEY, str, default="")
+                # A local import keeps land_runs out of the modules that a detached run start loads.
+                from scripts.production import land_runs
+
+                try:
+                    merge = land_runs.merge_unit(registry)
+                except target_config.ConfigError as error:
+                    # A bad value stops no build, gate or gate cleanup: the merge unit runs with no exemption.
+                    merge = None
+                    messages.append(f"warning: {error}")
+                exempt_unit = merge.name if merge is not None else ""
                 repository_runs = RepositoryRunLimits(run_limits, exempt_unit, configured=True,
                     enabled=target_config.target_enabled(registry, "natedev"))
             if "cargo" not in first_peaks:
@@ -2897,6 +2907,8 @@ def blocking_wait_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingSte
 
 def reason_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep]) -> str:
     match reason:
+        case placement.AllTargetsExcluded():
+            return reason.text()
         case MachineChoiceWait():
             return "waits for a machine choice"
         case TokenWaitingWaiter():

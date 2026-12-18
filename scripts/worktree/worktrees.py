@@ -232,7 +232,7 @@ def cargo_liner_main(repository: Path) -> Path:
     document = owners[0].doc.path
     route = session_staff.showrunner_git(document)
     if main_checkout(repository) != route.repository:
-        raise Refused(1, f"{repository}: expected the cargo-liner production repository")
+        raise Refused(1, f"{repository}: expected {route.repository}, the repository of {document}")
     return route.repository
 
 
@@ -583,12 +583,11 @@ def retire(unit: str) -> None:
     _ = build_folders.unit_folder("validation", unit)
     if not root.is_dir():
         return
+    excluded = build_folders.copy_exclusions()
     for repo in sorted(root.iterdir()):
-        if (repo.name in build_folders.BUILD_ROOT_EXCEPTIONS
-                or repo.name in ("cargo", "paths", "hana-ci")
-                or repo.name.startswith("old-") or repo.is_symlink() or not repo.is_dir()):
+        if excluded(repo.name) or repo.is_symlink() or not repo.is_dir():
             continue
-        folder = build_folders.unit_folder(repo.name, unit)
+        folder = build_folders.unit_folder(repo.name, unit, root=root)
         if folder.is_dir() and not folder.is_symlink():
             report_retained_folder(folder, "the unit retired")
 
@@ -775,9 +774,13 @@ def origin_retention(ref: str) -> str:
         return str(error)
 
 
-def push_destination_heads(repo: Path, url: str, *patterns: str) -> dict[str, str]:
+def check_push_destination(repo: Path, url: str) -> None:
     if git(repo, "ls-remote", "--get-url", "--", url).stdout.rstrip("\n") != url:
         raise Refused(1, "Git rewrites the resolved push destination")
+
+
+def push_destination_heads(repo: Path, url: str, *patterns: str) -> dict[str, str]:
+    check_push_destination(repo, url)
     heads = git(repo, "ls-remote", "--heads", "--", url, *patterns).stdout.splitlines()
     return {name: tip for tip, name in (line.split("\t", 1) for line in heads)}
 
@@ -1591,6 +1594,12 @@ def remove_git_checkout(path: Path, repository: Path, *, force: bool = False, re
         production_doc.require_removable_checkout(path, repository, registered.get(path, ""))
     except production_doc.ProductionPathsError as error:
         raise Refused(1, str(error)) from error
+    if isinstance(layout, RecordedWorktreeOutput):
+        from scripts.direct import phase_reservation
+
+        for owner in staff_record().rows:
+            if owner.name == layout.unit:
+                phase_reservation.release_checkout(owner, path, repository)
     retain_checkout = os.path.lexists(path) or _is_registered_worktree(path, repository)
     if before_report is None:
         report_output()
@@ -4878,6 +4887,8 @@ class WorktreeDeletionPreview(DeletionApproval):
 
 class BranchOnlyDeletionPreview(DeletionApproval):
     scope: Literal["branch-only"]
+    push_url: str
+    origin_commit: str
 
 
 DeletionPreview = WorktreeDeletionPreview | BranchOnlyDeletionPreview
@@ -4901,15 +4912,16 @@ def deletion_local_identity(path: Path, repository: Path, branch: str) -> Deleti
                                  common_dir=str(local.common_dir), branch_ref=ref, local_commit=tip)
 
 
-def branch_only_identity(path: Path, repository: Path, ref: str) -> DeletionLocalIdentity:
+def branch_only_identity(path: Path | None, repository: Path, ref: str) -> DeletionLocalIdentity:
     from scripts.production import production_doc
 
-    try:
-        _ = path.lstat()
-    except FileNotFoundError:
-        path = path.resolve()
-    else:
-        raise Refused(1, f"{path}: the worktree path still exists")
+    if path is not None:
+        try:
+            _ = path.lstat()
+        except FileNotFoundError:
+            path = path.resolve()
+        else:
+            raise Refused(1, f"{path}: the worktree path still exists")
     if not ref.startswith("refs/heads/"):
         raise Refused(1, "give the full local ref under refs/heads/")
     repository = main_checkout(git_files.at(repository.resolve(strict=True)).toplevel)
@@ -4918,13 +4930,25 @@ def branch_only_identity(path: Path, repository: Path, ref: str) -> DeletionLoca
     default = git(repository, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD", check=False)
     if branch == "main" or default.stdout.strip() == f"refs/remotes/origin/{branch}":
         raise Refused(1, f"{ref}: protected branch")
-    production_doc.require_removable_checkout(path, repository, branch)
+    if path is not None:
+        production_doc.require_removable_checkout(path, repository, branch)
+    else:
+        folder = state_folder()
+        try:
+            files = list(folder.iterdir())
+        except FileNotFoundError:
+            files = []
+        for file in files:
+            if file.suffix == ".json":
+                record = read_record(file)
+                if record.branch == branch and Path(record.repo).resolve() == repository:
+                    raise Refused(1, f"{ref}: a worktree record holds this branch")
     if branch in worktree_branches(repository).values():
         raise Refused(1, f"{ref}: a registered worktree holds this branch")
     common = git_files.at(repository).common_dir
     reject_branch_in_use(common, branch)
     tip = git(repository, "show-ref", "--verify", "--hash", ref).stdout.strip()
-    return DeletionLocalIdentity(worktree_path=str(path), repository=str(repository),
+    return DeletionLocalIdentity(worktree_path=str(path) if path is not None else "", repository=str(repository),
                                  common_dir=str(common), branch_ref=ref, local_commit=tip)
 
 
@@ -5021,13 +5045,30 @@ def deletion_preview(path: Path, directory: Path, ttl: int) -> dict[str, object]
     }
 
 
-def branch_only_preview(path: Path, repo: Path, ref: str, directory: Path, ttl: int) -> dict[str, object]:
+def branch_only_origin(repo: Path, ref: str) -> tuple[str, str]:
+    if reason := origin_retention(ref):
+        raise Refused(1, reason)
+    urls = origin_push_urls(repo)
+    if not urls:
+        return "", ""
+    url = single_push_url(urls)
+    check_push_destination(repo, url)
+    lines = git(repo, "ls-remote", "--symref", "--", url, "HEAD", ref).stdout.splitlines()
+    refs = {name: value for value, name in (line.split("\t", 1) for line in lines)}
+    if f"ref: {ref}\tHEAD" in lines:
+        raise Refused(1, f"{ref}: protected origin default branch")
+    return url, refs.get(ref, "")
+
+
+def branch_only_preview(path: Path | None, repo: Path, ref: str, directory: Path, ttl: int) -> dict[str, object]:
     identity = branch_only_identity(path, repo, ref)
     branch = ref.removeprefix("refs/heads/")
     local_only = int(git(Path(identity["repository"]), "rev-list", "--count", identity["local_commit"], "--not",
                          f"--exclude={branch}", "--branches").stdout)
+    url, tip = branch_only_origin(Path(identity["repository"]), ref) if path is None else ("", "")
     now = int(time.time())
     record = BranchOnlyDeletionPreview(
+        push_url=url, origin_commit=tip,
         local=identity, scope="branch-only", created_at=now, expires_at=now + ttl,
     )
     return {
@@ -5035,6 +5076,7 @@ def branch_only_preview(path: Path, repo: Path, ref: str, directory: Path, ttl: 
         "worktree_path": identity["worktree_path"], "repository": identity["repository"],
         "branch_ref": ref, "local_commit": identity["local_commit"],
         "local_only_count": local_only,
+        **({"origin_commit": tip, "origin_action": "delete" if tip else "absent"} if path is None else {}),
     }
 
 
@@ -5093,17 +5135,38 @@ def take_deletion_preview(directory: Path, preview_id: str, *, automatic: bool) 
         used.unlink()
 
 
-def delete_branch_only(directory: Path, preview_id: str, path: Path, repo: Path, ref: str) -> None:
+def delete_branch_only(directory: Path, preview_id: str, path: Path | None, repo: Path, ref: str) -> None:
     from scripts.production import production_doc
 
-    production_doc.require_removable_checkout(path, repo, ref.removeprefix("refs/heads/"))
+    if path is not None:
+        production_doc.require_removable_checkout(path, repo, ref.removeprefix("refs/heads/"))
     preview = take_deletion_preview(directory, preview_id, automatic=False)
     if preview["scope"] != "branch-only":
         raise Refused(1, "create and confirm a branch-only preview")
     identity = branch_only_identity(path, repo, ref)
     if preview["local"] != identity:
         raise Refused(1, "the local branch identity changed after preview")
-    _ = git(Path(identity["repository"]), "update-ref", "--no-deref", "-d", ref, identity["local_commit"])
+    repo = Path(identity["repository"])
+    local = identity["local_commit"]
+    if path is None:
+        from scripts.lib import origin_deletion
+
+        url, tip = branch_only_origin(repo, ref)
+        if (url, tip) != (preview["push_url"], preview["origin_commit"]):
+            raise Refused(1, "the origin branch or push destination changed after preview")
+        with move_lock():
+            if branch_only_identity(None, repo, ref) != identity:
+                raise Refused(1, "the local branch identity changed after preview")
+            record_discard(ref.removeprefix("refs/heads/"), local, tip)
+            if tip:
+                result = origin_deletion.delete(repo, "origin", ref, tip, expected_push_url=url)
+                if isinstance(result, origin_deletion.Kept):
+                    raise Refused(1, result.reason)
+                if branch_only_identity(None, repo, ref) != identity:
+                    raise Refused(1, "the local branch changed during origin deletion")
+            _ = git(repo, "update-ref", "--no-deref", "-d", ref, local)
+    else:
+        _ = git(repo, "update-ref", "--no-deref", "-d", ref, local)
     print(f"Deleted local ref {ref}.")
 
 
@@ -5207,8 +5270,9 @@ def main() -> int:
     _ = preview.add_argument("path", type=Path)
     _ = preview.add_argument("directory", type=Path)
     _ = preview.add_argument("ttl", type=int)
+    path_help = "Omit the path to discard both local and origin refs."
     branch_preview = commands.add_parser("branch-only-preview")
-    _ = branch_preview.add_argument("path", type=Path)
+    _ = branch_preview.add_argument("path", type=Path, nargs="?", help=path_help)
     _ = branch_preview.add_argument("repository", type=Path)
     _ = branch_preview.add_argument("ref")
     _ = branch_preview.add_argument("directory", type=Path)
@@ -5216,7 +5280,7 @@ def main() -> int:
     branch_delete = commands.add_parser("delete-branch-only")
     _ = branch_delete.add_argument("directory", type=Path)
     _ = branch_delete.add_argument("preview_id")
-    _ = branch_delete.add_argument("path", type=Path)
+    _ = branch_delete.add_argument("path", type=Path, nargs="?", help=path_help)
     _ = branch_delete.add_argument("repository", type=Path)
     _ = branch_delete.add_argument("ref")
     confirm = commands.add_parser("confirm-deletion")
@@ -5246,10 +5310,10 @@ def main() -> int:
             if command == "deletion-preview":
                 print(json.dumps(deletion_preview(cast(Path, arguments.path), directory, cast(int, arguments.ttl))))
             elif command == "branch-only-preview":
-                print(json.dumps(branch_only_preview(cast(Path, arguments.path), cast(Path, arguments.repository),
+                print(json.dumps(branch_only_preview(cast(Path | None, arguments.path), cast(Path, arguments.repository),
                                                      cast(str, arguments.ref), directory, cast(int, arguments.ttl))))
             elif command == "delete-branch-only":
-                delete_branch_only(directory, cast(str, arguments.preview_id), cast(Path, arguments.path),
+                delete_branch_only(directory, cast(str, arguments.preview_id), cast(Path | None, arguments.path),
                                    cast(Path, arguments.repository), cast(str, arguments.ref))
             elif command == "confirm-deletion":
                 confirm_deletion(directory, cast(str, arguments.preview_id))

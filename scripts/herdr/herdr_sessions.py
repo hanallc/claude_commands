@@ -21,7 +21,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.message import sessions as native_sessions
 from scripts.herdr import herdr_types
 
@@ -92,7 +92,7 @@ def _attach_remote(host: RemoteHost, name: str) -> int:
     if not shared:
         print(f"herdr_sessions: {host.target}: remote session is unknown", file=sys.stderr)
         return 1
-    binary = herdr.herdr_binary()
+    binary = pane_reader.herdr_binary()
     os.execvp(binary, [binary, "--remote", host.target, "--session", shared, "--remote-keybindings", "local"])
 
 
@@ -151,7 +151,7 @@ def _launch(verb: str, arguments: list[str]) -> int:
     if not folder.is_dir():
         raise ValueError(f"{folder}: not a directory")
     if options.name is not None:
-        _ = herdr.server_unit(options.name)
+        _ = pane_reader.server_unit(options.name)
     record = staff.initial_snapshot()
     owner = (record.by_member_reference(options.session_id) if verb == "resume"
              else record.unit_by_worktree(remote.local_machine(), folder))

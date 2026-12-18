@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from scripts.production import list_records
 from scripts.agents import pane_record, producer_creation, remote, restart, restart_support, shutdown_record, stop_resume
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import atomic_file, build_folders, models_registry
 from scripts.maintenance.vault_save import install_producer_media_rules
@@ -195,9 +195,17 @@ def _forget_producer_creation(row: staff.StaffRow) -> None:
                 path.unlink(missing_ok=True)
 
 
-def _protect_morty(row: staff.StaffRow) -> None:
-    if row.name.casefold() == "morty":
-        raise ValueError("morty: keep the List producer")
+def _list_keeper_id(record: staff.StaffSnapshot, action: str) -> staff.StaffId:
+    """Refuse the producer change when page.list.owner gives no staff ID of a producer row (List 3016)."""
+    try:
+        return staff.require_list_producer_id(record.rows, action)
+    except staff.StaffRefused as error:
+        raise ValueError(str(error)) from error
+
+
+def _protect_list_producer(row: staff.StaffRow, record: staff.StaffSnapshot, action: str) -> None:
+    if row.id == _list_keeper_id(record, action):
+        raise ValueError(f"{row.name}: keep the List producer")
 
 
 def _document_folder(row: staff.StaffRow) -> Path:
@@ -250,7 +258,7 @@ def rename(old: str, new: str, repair_displays: Callable[[staff.StaffRow, str], 
                 raise ValueError(f"{path}: the saved rename no longer matches its producer")
         if base_kind(row.kind) != "producer" or row.awaits_legacy_removal:
             raise ValueError(f"{old}: no active producer")
-        _protect_morty(row)
+        _protect_list_producer(row, record, "renamed")
         _require_local(row)
         with (staff.slot_operation("producer-first-" + previous, previous),
               staff.slot_operation("producer-first-" + new, new),
@@ -484,8 +492,8 @@ def _machinery_stop(row: staff.StaffRow) -> None:
     terminals: dict[str, str] = {}
     for _, pane in panes:
         place = client.pane_row(pane)
-        if not isinstance(place, herdr.NoPane):
-            terminals[pane] = herdr.json_text(place.get("terminal_id"), "producer terminal")
+        if not isinstance(place, pane_reader.NoPane):
+            terminals[pane] = pane_reader.json_text(place.get("terminal_id"), "producer terminal")
     if not restart.stop_row(row, client):
         raise ValueError(f"{row.name}: the conversation did not stop")
     for pane, terminal in terminals.items():
@@ -503,7 +511,7 @@ def retire(reference: str, *, to: str | None, duty_to: str | None = None,
         if row is None:
             _require_no_admission(reference)
             raise ValueError(f"{reference}: no producer row")
-        _protect_morty(row)
+        _protect_list_producer(row, record, "retired")
         _require_local(row)
         path = _path("retire", row.id)
         name = row.name
@@ -581,15 +589,17 @@ def _retire(row: staff.StaffRow, record: staff.StaffSnapshot, path: Path, to: st
         raise ValueError(str(error)) from error
     if questions:
         raise ValueError(f"{row.name}: close its open questions before retirement")
-    keeper = lookup("morty", record)
+    keeper_id = _list_keeper_id(record, "retired")
+    keeper = record.by_id(keeper_id)
     if keeper is None:
-        raise ValueError("morty: no List producer row")
+        raise ValueError(f"no staff row has the List producer ID {keeper_id} from {staff.LIST_KEEPER_KEY}. "
+                         + f"Check the row with: {staff.row_check(keeper_id)}")
     saved: dict[str, object] = _read(path)
     if saved and (session := _text(saved, "session")) != row.current_session:
         raise ValueError(f"{row.name}: retirement belongs to session {session}. Current session is {row.current_session}.")
-    destination = (record.by_id(staff.StaffId(_text(saved, "destination"))) if saved else lookup(to or "morty", record))
+    destination = (record.by_id(staff.StaffId(_text(saved, "destination"))) if saved else lookup(to, record) if to else keeper)
     if destination is None or destination not in staff.active(record, "producer") or destination.id == row.id:
-        raise ValueError(f"{to or 'morty'}: choose a different active producer")
+        raise ValueError(f"{to or keeper.name}: choose a different active producer")
     if to and to not in (destination.name, destination.id, destination.current_session):
         raise ValueError(f"{row.name}: finish the retirement to {destination.name}")
     if to or destination.id != keeper.id:

@@ -32,7 +32,7 @@ from scripts.production.staff_test_support import fixture_member, isolated_staff
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.lib.build_copies_test_support import private_copy_config
-from scripts.copies.copies_test_support import mirror_arguments, publish_mirror
+from scripts.copies.copies_test_support import activate_fixture_receive, mirror_arguments, publish_mirror
 from scripts.copies.remote_test_support import local_remote_transport, own_cgroup_process_scan, warm_claim_servers
 from scripts.lint import sweep, tmp_sweep
 from scripts.lib import build_folders, conf, file_lock, scratch
@@ -123,6 +123,8 @@ class RemoteEntryTests(unittest.TestCase):
         self.source = self.root / "checkout"
         _ = copies.git(self.source, "update-index", "--refresh")
         self.mirror = self.root / "mirrors/repository"
+        _ = write_config_fixture(conf.path("mac_test"), "mirror_root=~/mirrors\nsweep_floor_roots=/tmp ~/rust ~/mirrors\n")
+        _ = activate_fixture_receive(self.root)
 
     def mirror_record(self, owner: str = "alpha", path: Path | None = None) -> remote_copy_records.RemoteMirror:
         return remote_copy_records.RemoteMirror(owner, copies.SelectedRepository("repository"), "host",
@@ -425,8 +427,8 @@ class RemoteEntryTests(unittest.TestCase):
             return run(command, descriptors, environment)
 
         with mock.patch.object(copies, "run_mirror_receiver", replace_before_launch):
-            self.assertEqual(copies.mirror_run(args), 0)
-        self.assertTrue((held / "repository/payload").is_file())
+            self.assertEqual(copies.mirror_run(args), 1)
+        self.assertFalse((held / "repository/payload").exists())
         self.assertEqual(list(outside.iterdir()), [])
 
     def test_standing_checkout_offload_records_and_removes_the_gate_owner(self) -> None:
@@ -911,6 +913,7 @@ assert Path(sys.argv[1]).read_text() == 'complete replacement'
         self.fail(f"The fixture did not report {label}")
 
     def test_slot_shell_child_keeps_the_lease_after_both_parents_end(self) -> None:
+        self.mirror = self.root / ".local/state/build-target/mirror/repository"
         mirror = self.mirror_record()
         self.assertEqual(publish_mirror(mirror), 0)
         tool_home = self.root / "slot-tools"

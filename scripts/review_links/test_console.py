@@ -31,7 +31,7 @@ from scripts.production import investigation, producer_map, record_store, staff,
 from scripts.production.change_routing import UnavailableProduction
 from scripts.rebuild import need
 from scripts.review_links import (
-    change_browser, change_page, console, for_you, investigations_page, item_links, list_page, page_frame, record_table, review_link,
+    change_browser, change_page, console, for_you, item_links, list_page, page_frame, record_table, review_link,
     review_items, review_page, review_submissions, serve,
 )
 from scripts.review_links.browser_test_support import firefox_probe_results, firefox_until_complete
@@ -183,7 +183,7 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
         showrunner = staff.StaffRow(staff.StaffId("showrunner-staff"), "showrunner", "natedev", staff.STAFF_ROOT,
                                     current_session=staff.StaffId("showrunner-session"),
                                     doc=staff.LiveDoc(local_machine(), production))
-        producer = staff.StaffRow(staff.StaffId("producer-staff"), "producer", "morty", staff.STAFF_ROOT,
+        producer = staff.StaffRow(staff.StaffId("01a00000-0000-7000-8000-0000000000f3"), "producer", "morty", staff.STAFF_ROOT,
                                   current_session=staff.StaffId("producer-session"))
         owners = {
             page: producer if page in ("list", "studio") else staff.StaffRow(
@@ -373,7 +373,7 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
         self.assertEqual(markup.pages, ["accounts", "aws", "aws_machines", "builds", "disks", "alerts", "images", "studio",
                                         "review", "placement_disk", "settings"])
         self.assertEqual(markup.sources, [])
-        self.assertEqual(source.count('aria-hidden="true" focusable="false"'), 27)
+        self.assertEqual(source.count('aria-hidden="true" focusable="false"'), 28)
         self.assertEqual(source.count('class="lucide lucide-sparkle"'), 11)
         self.assertEqual(source.count('<span class="new-mark" hidden>'), 10)
         self.assertIn('<span class="new-mark" id="menu-new" hidden>', source)
@@ -393,7 +393,7 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
         self.assertIn(f'data-frame-retry-seconds="{retry}"', source)
         self.assertIn("try { loaded = frame.contentWindow.location.origin === location.origin; } catch (_) {}", source)
         self.assertIn('<a class="rebuild-link" id="rebuild-link" href="?page=rebuilds" data-page="rebuilds"', source)
-        self.assertIn("const pages = [...entries, rebuildLink];", source)
+        self.assertIn("const pages = [...entries.filter(entry => !entry.hasAttribute('data-go-entry')), rebuildLink];", source)
         self.assertIn("if (shown) shown.replaceWith(shown.ownerDocument.importNode(parsed, true));", source)
         self.assertIn("const opened = current === rebuildLink || current.dataset.page === 'for-you' || !document.hasFocus()", source)
         self.assertIn("body: new URLSearchParams({open: opened})", source)
@@ -556,12 +556,49 @@ addEventListener('load', async () => {
             }, "/console/?" + query, "firefox"), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for this browser test.")
+    def test_go_entry_shows_the_go_count_and_opens_the_studio_box(self) -> None:
+        # List 678: the menu shows the Go count on every console page. A click opens the Studio at its Go box.
+        studio = console.ConsolePage("studio", "Studio", "clapperboard", "The Studio",
+                                    console.AvailablePage(page_frame.STUDIO_PAGE_PATH))
+        review = console.ConsolePage("review", "Review", "inbox", "Review",
+                                     console.AvailablePage("/console/review.html"))
+        setup = b"""<script>
+const nativeFetch=window.fetch.bind(window);
+window.fetch=(url,options)=>String(url).includes('for-you.json')
+ ? Promise.resolve(Response.json({available:true,count:0,entries:[],go_count:2}))
+ : nativeFetch(url,options);
+</script>"""
+        probe = b"""<script>
+addEventListener('load',async()=>{
+ const failures=[];
+ const check=(ok,label)=>{if(!ok) failures.push(label);};
+ const go=document.querySelector('[data-go-entry]');
+ for(let tries=0;tries<100 && go.hidden;tries++) await new Promise(resolve=>setTimeout(resolve,20));
+ check(!go.hidden && go.querySelector('[data-go-count]').textContent==='2' &&
+       go.getAttribute('aria-label')==='Waiting for your Go: 2','The menu shows the Go count.');
+ go.click();
+ const studio=document.querySelector('[data-console-page="studio"]');
+ const place=new URL(location.href).searchParams;
+ check(studio?.hidden===false && place.get('page')==='studio' &&
+       studio.getAttribute('src')==='/console/studio.html#go-requests','The Go entry opens the Studio at its Go box.');
+ await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+},{once:true});
+</script>"""
+        shell = (console.render((studio, review), console.UnavailablePage())
+                 .replace(b"</head>", setup + b"</head>", 1).replace(b"</body>", probe + b"</body>"))
+        self.assertEqual(window_probe_results({
+            "/console/": shell, page_frame.STUDIO_PAGE_PATH: b'<section id="go-requests">Waiting for your Go</section>',
+            "/console/review.html": b"<title>Review fixture</title>",
+        }, "/console/?page=review", "firefox"), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for this browser test.")
     def test_review_item_number_opens_studio_and_keeps_the_question_open(self) -> None:
         studio = console.ConsolePage("studio", "Studio", "clapperboard", "The Studio",
                                     console.AvailablePage(page_frame.STUDIO_PAGE_PATH))
         review = console.ConsolePage("review", "Review", "inbox", "Review",
                                      console.AvailablePage("/console/review.html"))
-        target = item_links.ItemLinkTarget("keeper", 2262, "Compare the result", True)
+        keeper = staff.StaffId("01a00000-0000-7000-8000-0000000000f2")
+        target = item_links.ItemLinkTarget(keeper, 2262, "Compare the result", True)
         link = item_links.link_html("Check item 2262.", {2262: target}.get, item_links.ItemLinkLocation.STUDIO_PAGE)
         question = f'<details open><summary>The question</summary><p>{link}</p></details>'
         probe = b"""<script>
@@ -573,14 +610,14 @@ addEventListener('load',async()=>{
  const studio=document.querySelector('[data-console-page="studio"]');
  const place=new URL(location.href).searchParams;
  if(studio?.hidden!==false || place.get('page')!=='studio' ||
-    studio.getAttribute('src')!=='/console/studio.html#item=keeper%2FL2262&reveal=1')
+    studio.getAttribute('src')!=='/console/studio.html#item=KEEPER%2FL2262&reveal=1')
   failures.push('The link must open the item at its Studio place.');
  document.querySelector('[data-page="review"]').click();
  if(review.hidden || review.contentDocument.querySelector('details[open]')!==question)
   failures.push('Review must keep its open question.');
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 },{once:true});
-</script>"""
+</script>""".replace(b"KEEPER", keeper.encode())
         shell = console.render((studio, review), console.UnavailablePage()).replace(b"</body>", probe + b"</body>")
         self.assertEqual(window_probe_results({
             "/console/": shell, page_frame.STUDIO_PAGE_PATH: b"<title>Studio fixture</title>",
@@ -588,7 +625,6 @@ addEventListener('load',async()=>{
         }, "/console/?page=review", "firefox"), [[]])
 
         with self.subTest(studio="open with an unsaved description"):
-            keeper = staff.StaffId("keeper")
             producer = staff.StaffRow(keeper, "producer", "keeper", staff.StaffRoot(), current_session=keeper)
             members = staff.StaffSnapshot((producer,))
             root = self.root / "snapshots"
@@ -1065,23 +1101,6 @@ addEventListener('load',async()=>{
                     lambda _request: frozenset(changes)),
                 console.ConsolePage("questions", "Questions", "list-checks", "Questions", console.AvailablePage("/console/review.html"),
                     lambda _request: frozenset(questions)))
-
-    def test_ready_investigation_answers_mark_the_page_until_a_visit(self) -> None:
-        pages = (console.ConsolePage("investigations", "Investigations", "search", "Investigations",
-                    console.AvailablePage("/console/review.html"), investigations_page.waiting_investigations),)
-        root = self.root / "snapshots"
-        owner = staff.StaffId("orphan-owner")
-        self.assertEqual(console.news(root, pages, "changes"), ())
-        item = investigation.write_record(owner, "Find the cause", "Why?", waiting_why='The owner must complete the investigation.')
-        self.assertEqual(console.news(root, pages, "changes"), ())
-        ready = investigation.answer(owner, item.id, "Found it.")
-        self.assertEqual(investigations_page.waiting_investigations(console.NewsRequest(root)),
-                         frozenset({f"{owner}/{item.id}/{ready.answered}"}))
-        self.assertEqual(console.news(root, pages, "changes"), ("investigations",))
-        self.assertEqual(console.news(root, pages, "investigations"), ())
-        self.assertEqual(console.news(root, pages, "changes"), ())
-        _ = investigation.mark_read(owner, item.id)
-        self.assertEqual(investigations_page.waiting_investigations(console.NewsRequest(root)), frozenset())
 
     def test_a_page_is_new_when_an_item_arrives_after_its_last_open(self) -> None:
         root = self.root / "snapshots"

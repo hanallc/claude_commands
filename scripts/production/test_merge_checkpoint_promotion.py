@@ -56,6 +56,20 @@ def setUpModule() -> None:
 
 @final
 class MergeCheckpointTests(MergeCheckpointFixture):
+    def test_showrunner_send_uses_the_delivery_timeout_and_caller_margin(self) -> None:
+        _ = (self.root / "send.conf").write_text(
+            "# range: 0.001..\ndelivery_timeout=27\n# range: 0.001..\ncaller_margin_seconds=6\n")
+        with (mock.patch.dict(os.environ, self.env, clear=True),
+              mock.patch.object(checkpoint_gate, "tool", return_value="send.py"),
+              mock.patch.object(merge_checkpoint, "child_runner", return_value="session:test"),
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run):
+            self.assertTrue(merge_checkpoint.send_showrunner_message("example", "unit", "published", "notice", urgent=True))
+        run.assert_called_once_with(
+            [str(merge_checkpoint.PYTHON), "send.py", "--to", "session:test", "--from", "unit",
+             "--text", "published", "--timeout", "27", "--urgent"],
+            capture_output=True, text=True, check=False, timeout=33,
+        )
+
     def test_checkpoint_promotes_from_the_enrolled_integration_checkout(self) -> None:
         _ = self.git("switch", "--detach", "main", cwd=self.promote)
         _ = self.git("switch", "main")
@@ -625,12 +639,18 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         def held(claim_id: str, _arguments: list[str]) -> Generator[land_queue.BumpExecution]:
             yield Claim(claim_id, ("example", "production"))
 
-        with mock.patch.object(land_queue, "run_bump_claim", side_effect=held):
+        with (mock.patch.object(land_queue, "run_bump_claim", side_effect=held),
+              mock.patch.object(land_queue, "pending_bump", return_value={"label": "queue repair"}),
+              mock.patch.object(merge_checkpoint, "send_showrunner_message") as notice):
             result = self.run_checkpoint(self.checkpoint(), "--bump", "--bump-claim", "c" * 64)
         self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
         self.assertNotIn("mac-installed", result.process.stdout)
         self.assertEqual(self.events("ssh"), [])
         tip = self.git("rev-parse", "production", cwd=self.origin)
+        self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), tip)
+        notice.assert_called_once_with("example", "example",
+                                       f"On main at {tip}.\nalpha phase 2, row queue repair, merge {tip}",
+                                       "publish notice for example", urgent=True)
         _ = self.wait_bump_gate_runs(1)
         _ = self.wait_bump_result(tip)
         self.assertEqual(finished, [False])
@@ -654,11 +674,13 @@ class MergeCheckpointTests(MergeCheckpointFixture):
 
         checkpoint = self.checkpoint()
         with (mock.patch.object(land_queue, "run_bump_claim", side_effect=held),
+              mock.patch.object(merge_checkpoint, "send_showrunner_message") as notice,
               mock.patch.object(merge_checkpoint, "promote", side_effect=checkpoint_gate.Stop(
                   "promote", "failed", "cannot read live state", "retry"))):
             result = self.run_checkpoint(checkpoint, "--bump", "--bump-claim", "c" * 64)
         self.assertEqual(result.process.returncode, 1, result.process.stdout + result.process.stderr)
         tip = self.git("rev-parse", "production", cwd=self.origin)
+        notice.assert_not_called()
         _ = self.wait_bump_gate_runs(1)
         _ = self.wait_bump_result(tip)
         self.assertEqual(finished, [False])

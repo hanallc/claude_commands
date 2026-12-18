@@ -40,5 +40,10 @@ def staff_kind(kind: BaseKind, *, test: bool) -> BaseKind | TestKind:
             return kind
 
 
+def document_job_caller_kind(kind: BaseKind | TestKind) -> bool:
+    """Check the staff kind for a document job caller."""
+    return base_kind(kind) in ("producer", "showrunner", "unit")
+
+
 def is_test_role(name: str) -> bool:
     return name.startswith("i1716-")

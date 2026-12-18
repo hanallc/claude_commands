@@ -1111,7 +1111,7 @@ def _open_red_fixes() -> dict[str, str]:
 def release_red_fix_holds(commit: str) -> str:
     """Release the holds on the List item of a red fix after its green bump gate. Return the item, or "".
 
-    linus, Dec 13 (List 2467): rows held on a main-red item waited until a producer closed the item,
+    List 2467: rows held on a main-red item waited until a producer closed the item,
     after the fix had merged and its gate was green. The item stays open for its producer.
     """
     if commit not in _read_red_fixes():
@@ -1161,7 +1161,7 @@ def take_bump(*, retry_filing: RetryFiling | None = None) -> str:
                               for group in groups.values() if group.step is not merge_group_record.Step.DONE
                               for member in group.members if member.outcome in (
                                   merge_bisect.Outcome.PENDING, merge_bisect.Outcome.HELD_WITH_ANCESTOR)}
-        # nate, Dec 11: natemerge takes a fix for a red main first, with no bump add and no stop order.
+        # nate, Dec 11: the merge unit takes a fix for a red main first, with no bump add and no stop order.
         ordered = sorted(((_red_fix(row), index, row) for index, row in enumerate(items)), key=lambda entry: not entry[0])
         for red_fix, index, row in ordered:
             if ((row.get("bump", False) or red_fix) and _ready(row) and (entry := _claim_request(row)) is not None
@@ -1279,7 +1279,7 @@ def wake_merge_units(destinations: Collection[str], reason: str, *, skip: str = 
     """Tell each merge unit that serves a destination with waiting rows to claim them.
 
     Without this notice, a row added during another group, or rows freed at the end of another unit's group,
-    wait until someone messages the merge unit (sdlc, Dec 13). The merge unit of skip, and a merge unit that
+    wait until someone messages the merge unit. The merge unit of skip, and a merge unit that
     makes the change itself, get no notice.
     """
     for member, waiting in _merge_units_to_wake(destinations, skip=skip).items():
@@ -1484,7 +1484,7 @@ def recover_group(*, retry_filing: RetryFiling | None = None) -> Claim | None:
 
 
 def _caller_serves() -> Callable[[str], bool]:
-    """Accept the productions that the calling merge unit serves (linus, Dec 14).
+    """Accept the productions that the calling merge unit serves.
 
     Recovery offered a group of another merge unit to every merge unit. A caller that is no merge unit, or no
     staff record, accepts every production. A production that no merge unit serves is accepted too.
@@ -1677,7 +1677,7 @@ def listing() -> str:
         return "the land line is empty"
     groups = _groups()
     preview_groups(items, groups)
-    # A row waits only for a group of its own destination and branch (linus, Dec 14).
+    # A row waits only for a group of its own destination and branch.
     recoveries: dict[tuple[str, str], merge_group_record.GroupRecord | None] = {}
 
     def recovery_of(place: tuple[str, str]) -> merge_group_record.GroupRecord | None:

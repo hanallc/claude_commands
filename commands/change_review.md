@@ -156,7 +156,7 @@ Use `--repo` to supply a checkout for the commit search.
 4. A row with no match and no closed verdict gets a new open item.
 A closed verdict starts with works, fine or withdrawn, or names the change as superseded, obsolete, closed, retired, removed or a duplicate.
 A verdict that starts with `not works` or `returned` is not closed.
-The row's routed owner owns a new item. `--owner hanadocs=sdlc` gives the owner for a list with no routed owner.
+The row's routed owner owns a new item. `--owner <list>=<showrunner>` gives the owner for a list with no routed owner.
 The command prints one line for each new item, then the count of each result.
 A second run changes nothing, because each row then names its item or `before the List`.
 
@@ -306,7 +306,7 @@ what the person sees:
 … edit [--production <name>] --row <id> --output <text file>
 ```
 
-Pass the displayed ID, such as `sdlc/C9`.
+Pass the displayed ID, such as `<list>/C9`.
 The prefix names the responsible showrunner, even when another showrunner's list stores the row.
 Commands also accept the list-based ID and a bare row number with the selected list.
 Pass `--list <path>` when the displayed ID matches several lists.
@@ -327,9 +327,9 @@ The file contains an array of items:
 
 ```json
 [
-  {"op": "edit", "production": "hana", "row": "hana/C1", "change": "New text", "check": "Open the page", "see": "The result"},
-  {"op": "edit", "production": "hana", "row": "hana/C2", "image": "/path/shot.png"},
-  {"op": "verdict", "production": "hana", "row": "hana/C3", "verdict": "works", "validation": "<validation id>"}
+  {"op": "edit", "production": "<production>", "row": "<production>/C1", "change": "New text", "check": "Open the page", "see": "The result"},
+  {"op": "edit", "production": "<production>", "row": "<production>/C2", "image": "/path/shot.png"},
+  {"op": "verdict", "production": "<production>", "row": "<production>/C3", "verdict": "works", "validation": "<validation id>"}
 ]
 ```
 
@@ -444,22 +444,27 @@ Ask showrunner to check removes the row from every waiting count and Skip for no
 A direct link shows **The showrunner will validate this** without answer buttons.
 Ask a question uses the **Comment, question or feedback** field.
 It removes the row from every waiting count until the showrunner answers.
-A direct link shows **The showrunner will answer this** without answer buttons.
+A direct link shows **The showrunner will answer this**.
+On a standalone Review change, the words box stays editable while the question waits.
+Review keeps **Works**, **Does not work** and **Send feedback**.
+Feedback keeps the question open. A verdict ends the wait.
+Review hides **Ask question** until the showrunner answers.
 Send feedback asks the showrunner to act on the text.
 Open feedback removes the row from every waiting count until the showrunner records its action.
 A direct link shows **The showrunner will act on this** without answer buttons.
 The recorded note shows **Showrunner: <note>**, and the row returns to the count.
-Feedback uses the existing question delivery record, retry budget, and startup recovery.
+Feedback uses the existing question delivery record and startup recovery.
 Works and Does not work save the text from **Comment, question or feedback** as their comment.
 The server retains its verdict rules for text that starts with `works` or `fine`.
-The server manages delivery; the page shows no delivery notes, links, or resend controls.
-The server reads `delivery_tries` and `delivery_pause_seconds` from `config/review_links.conf` when delivery starts.
-The initial values are 3 tries and a 5 second pause.
-Each round sends to all remaining recipients before one pause; later rounds retry only failed recipients.
-A `QUEUED:` result counts as kept and needs no retry.
-After all tries fail, the server alerts the tab's showrunner once to pass the saved answer on by hand.
+The server manages delivery. The page shows no delivery notes, links, or resend controls.
+The server calls `send.py` once per recipient.
+For an unconfirmed relay, `send.py` counts the first send and later attempts up to `delivery_tries` in `config/review_links.conf`.
+Later attempts check for a receipt without another relay.
+`send.py` does not retry an ordinary failure.
+The sender keeps messages with a `QUEUED:` or `KEPT:` result. These messages need no alert.
+After the send fails, the server alerts the tab's showrunner once to pass the saved answer on by hand.
 The server resolves every staff recipient ID to its current session for each send.
-At startup, the server scans the review lists and resumes pending records with the same retry budget.
+At startup, the server scans the review lists and resumes pending records.
 It ignores legacy page context and reads the current owner and production document through the same function as the browser.
 Recovery skips records that a live request owns.
 It ignores legacy failed records and preserves validation ownership and open questions.
@@ -482,7 +487,7 @@ A row absent from the list gives an error.
 The list keeps the order of `/next` (`commands/next.md`): the row `show`
 printed stays first until its verdict. When the user calls a row important,
 run `mark-important [--production <name>] --row <id>`, with the ID as `/next` shows it,
-such as `sdlc/C434` or `sdlc/C9`.
+such as `<list>/C434` or `<list>/C9`.
 
 ## A folder for the user to try
 
@@ -527,7 +532,7 @@ Then:
 … verdict [--production <name>] --row <id> --verdict "<the user's words>" [--validation <id>]
 ```
 
-Pass the displayed ID, such as `sdlc/C9`, or its existing list-based ID.
+Pass the displayed ID, such as `<list>/C9`, or its existing list-based ID.
 For a showrunner check, include `--validation <id>` from the validation message.
 An ordinary verdict moves the row to `## Reviewed` with the verdict, today's date and its Merged cell.
 For `not works: <words>`, the command files on the item that holds the review key.
@@ -555,7 +560,7 @@ Use this action when the user withdraws an open or reviewed change.
 … withdraw [--production <name>] --row <id> --reason "<the user's words>" [--off-item]
 ```
 
-Pass the displayed ID, such as `hana/C386`.
+Pass the displayed ID, such as `<list>/C386`.
 The row moves to Reviewed with the verdict `withdrawn`.
 The Review log keeps the user's words, the withdrawal time and any previous verdict.
 A repeat with the same words leaves the history unchanged.

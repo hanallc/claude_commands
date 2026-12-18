@@ -225,6 +225,7 @@ class Identity:
     # The waiting runs of the unit that this new run replaces; it takes the earliest of their places (List 590).
     replaces: tuple[RunIdentity, ...] = field(default=(), kw_only=True)
     item: ItemRecord | None = field(default=None, kw_only=True)
+    run_kind: placement.RunKind = field(default_factory=lambda: placement.STANDARD_RUN, kw_only=True)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -472,6 +473,7 @@ class MachinePermission:
 
     The next run of the member takes the permission before `until`. Later steps of that run keep the pin until the run ends.
     A run or step that was in line at the grant never takes it: `older` names their run keys and episodes (L2602 part b).
+    `pinned` names the run that the permission pinned before its assignment: it keeps the permission past `until`.
     """
     member_id: str
     member: str
@@ -481,6 +483,7 @@ class MachinePermission:
     until: float
     run: RunIdentity | NoRun = NO_RUN
     older: tuple[str, ...] = ()
+    pinned: RunIdentity | NoRun = NO_RUN
 
 
 @dataclass(frozen=True)
@@ -519,6 +522,7 @@ class QueueMoved:
     line: records.QueueMoveLine
     old_place: int
     new_place: int
+    notice: str = ""
 
 
 @dataclass(frozen=True)
@@ -638,7 +642,7 @@ REPLACED_REASON = "a newer run of this unit took its place"
 # A withdrawn run records itself as the run that took its place, so this reason needs no saved field (List 590).
 WITHDRAWN_REASON = "its unit withdrew this waiting run"
 # A refusal under the List 845 rule starts with this text; the client prints it as a rule, not an outage.
-# nate via bob, Dec 9 08:44 HKT (List 2602): one line, first, so the refusal never reads as a missing argument.
+# nate via the producer, Dec 9 08:44 HKT (List 2602): one line, first, so the refusal never reads as a missing argument.
 NAMED_MACHINES_RULE = "You may not ask for a machine; only a producer can authorize a named machine."
 
 
@@ -850,9 +854,6 @@ class PlacementResourceWait:
     aws_gate_refusal: records.AwsGateRefusal = field(default_factory=lambda: records.NoAwsGateRefusal(), kw_only=True)
 
 
-MAC_ASSIGNMENT_HOLD_PREFIX = "held by "
-
-
 @dataclass(frozen=True)
 class PlacementWait:
     """The wait holds candidate eligibility, queue position, and provider diagnostics."""
@@ -1008,6 +1009,10 @@ def _write_wire_record(value: object) -> object:
         del record["gate_targets"]
     if "item" in record and record["item"] is None:
         del record["item"]
+    if record.get("kind") == "Identity" and record.get("run_kind") == {"kind": "StandardRun"}:
+        del record["run_kind"]
+    if record.get("kind") == "QueueMoved" and record.get("notice") == "":
+        del record["notice"]
     if record.get("kind") not in _WIRE_SHAPED_KINDS:
         return record
     if record.get("plan") == {"kind": "NoStepPlan"}:

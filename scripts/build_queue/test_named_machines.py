@@ -912,6 +912,25 @@ class MachinePermissionTests(unittest.TestCase):
         self.assertNotIn("pinned", written)
         self.assertEqual(self.case.fixture.server.machine_permissions, {})
 
+    def test_a_pinned_run_that_waits_past_the_end_keeps_the_pin_until_its_assignment(self) -> None:
+        # fusion 17:50 +07 Dec 18: a busy Mac kept the pinned run in line past --until, and the resend lost the pin.
+        _ = self.allow()
+        self.as_showrunner()
+        first, _ = self.step()
+        server = self.case.fixture.server
+        # A busy Mac closes the attempt, and the queue forgets the episode's request (admission_service.py, ended episodes).
+        _ = server.placement_requests.pop(first.episode)
+        _ = server.placement_request_digests.pop(first.episode, None)
+        _ = server.pinned_episodes.pop(first.episode, None)
+        self.case.fixture.clock.advance(3600)
+        _, written = self.step(wire.RunIdentity(first.owner.pid + 1, first.owner.start_time))
+        self.assertNotIn("pinned", written, "another run of the member does not take the pin past the end")
+        key = service.permission_key(str(self.showrunner.id), "mac")
+        self.assertIn(key, server.machine_permissions, "another run of the member leaves the waiting pin")
+        _, written = self.step(first.run, assign=True)
+        self.assertIn("producer bob pinned this run of builds to mac", written)
+        self.assertEqual(server.machine_permissions[key].run, first.run, "the assignment takes the permission")
+
     def test_natedev_is_the_local_route(self) -> None:
         permission = wire.MachinePermission("1", "builds", "bob", "natedev", "proof", 0.0)
         self.assertEqual(named_machines.permission_route(permission),

@@ -157,7 +157,7 @@ class ActionTests(unittest.TestCase):
             self.assertEqual(self.store.list(), before)
 
     def test_cli_keeps_a_service_key_when_a_staff_name_matches(self) -> None:
-        service_key = "aws-unit"
+        service_key = action.PRICE_READ_REQUESTER
         member = replace(self.requester, name=service_key)
         service = self.add(service_key)
         with staff.supplied_snapshot(staff.StaffSnapshot((member,))):
@@ -177,7 +177,7 @@ class ActionTests(unittest.TestCase):
             self.assertEqual(self.store.get(staff_key).status, "open")
 
     def test_cli_withdraws_an_exact_key_without_reading_staff(self) -> None:
-        for requester in ("aws-unit", self.requester.id):
+        for requester in (action.PRICE_READ_REQUESTER, self.requester.id):
             with self.subTest(requester=requester):
                 existing = self.add(requester)
                 errors = io.StringIO()

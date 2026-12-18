@@ -16,6 +16,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 from threading import Lock
 from typing import TYPE_CHECKING, BinaryIO, Literal, cast
@@ -726,6 +727,37 @@ def reader_binary() -> Path:
     """Resolve the compatible installed cargo-style without building it."""
     with _installation_lock:
         return _require_reader(_reader_installation(_reader_location())).binary
+
+
+TICKET_PROTOCOL = 1
+
+
+class TicketWriter:
+    """Load the ticket extension once for the connection that owns the ledger transaction."""
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self.connection: sqlite3.Connection = connection
+        binary = reader_binary().resolve(strict=True)
+        suffix = ".dylib" if sys.platform == "darwin" else ".so"
+        extension = binary.with_name("libcargo_style_ticket" + suffix)
+        check = subprocess.run([str(binary), "ticket", "--protocol"], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, check=False)
+        if check.returncode or check.stdout.strip() != str(TICKET_PROTOCOL):
+            raise ReaderError(f"{binary} does not support ticket protocol {TICKET_PROTOCOL}")
+        connection.enable_load_extension(True)
+        try:
+            connection.load_extension(str(extension), entrypoint="sqlite3_styleticket_init")
+        finally:
+            connection.enable_load_extension(False)
+        if connection.execute("SELECT style_ticket_protocol()").fetchone() != (TICKET_PROTOCOL,):
+            raise ReaderError(f"{extension} does not support ticket protocol {TICKET_PROTOCOL}")
+
+    def write(self, action: str, request: dict[str, object]) -> dict[str, object]:
+        row = cast(tuple[object] | None, self.connection.execute(
+            "SELECT style_ticket_write(?, ?)", (action, json.dumps(request))).fetchone())
+        if row is None:
+            raise ReaderError(f"cargo style ticket {action} returned no result")
+        return json_object(cast(object, json.loads(json_text(row[0]))))
 
 
 def reader_version_line() -> str:

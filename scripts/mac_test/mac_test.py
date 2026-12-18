@@ -884,8 +884,9 @@ def claim_lane_status(paths: StatePaths, claim: HeldClaim, scope: ClaimScope, *,
                     and claim.scope.name == mirror_name))
     if not overlaps or not run_is_live(claim.record):
         return LaneClaimStatus.NO_LIVE_CLAIM
-    if (mac and claim.record.get("copy") is not True and cleanup_claim_matches(paths, claim, scope)
-            and recoverable_kept_claim(claim.record)):
+    # A kept claim whose owner ended holds only leftovers, so the next run takes over its cleanup.
+    # This holds for an ended copy too; a copy whose owner still runs stays held.
+    if mac and cleanup_claim_matches(paths, claim, scope) and recoverable_kept_claim(claim.record):
         return LaneClaimStatus.RECOVERABLE_CLEANUP
     return LaneClaimStatus.HELD
 
@@ -1547,7 +1548,8 @@ executable_records=$(printf '%s\n' "$process_records" | awk -v user="$activity_u
         sub(/^[[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]+/, "", executable)
         name = executable
         sub(/^.*\//, "", name)
-        compiler = name == "cargo" || name == "rustc" || name == "cargo-nextest"
+        # cargo replaces itself with an external subcommand program, such as cargo-mend.
+        compiler = name == "rustc" || name ~ /^cargo(-|$)/
         if (compiler || executable ~ /\/target\//)
             print $1, (!compiler && executable ~ /\/target\// && executable !~ /\/deps\//) ? "app" : "work"
     }') || exit 1
@@ -1973,12 +1975,23 @@ def end_kept_fence_holders(paths: StatePaths, config: MacTestConfig, path: Path,
           + f"result={type(result).__name__}{remaining}", flush=True)
 
 
+def source_revision() -> str:
+    """Return the Git revision of the installed scripts, or an empty string when Git cannot read it."""
+    try:
+        result = subprocess.run(["git", "-C", str(Path(__file__).resolve().parents[2]), "rev-parse", "--verify", "HEAD"],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
 def command_watch_claim(paths: StatePaths, config: MacTestConfig) -> int:
     with ExitStack() as watcher_lock:
         acquired = watcher_lock.enter_context(lock_if_available(paths.claim_watch_lock))
         if not acquired:
             return 0
         holds = KeptFenceHolds({})
+        started_revision = source_revision()
         while True:
             try:
                 if not claim_watch_pass(paths, config, holds):
@@ -1991,6 +2004,10 @@ def command_watch_claim(paths: StatePaths, config: MacTestConfig) -> int:
             except (OSError, StateReadError) as error:
                 print(f"Mac claim state unreadable: {error}", flush=True)
             time.sleep(config.claim_poll_seconds)
+            if started_revision and source_revision() not in ("", started_revision):
+                # A long watcher keeps the code it started with: load the merged code in a new process (L3092).
+                watcher_lock.close()
+                os.execv(sys.executable, sys.orig_argv)
 
 
 def pending_with_wait(

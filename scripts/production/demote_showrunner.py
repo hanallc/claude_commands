@@ -21,7 +21,7 @@ from uuid import uuid4
 
 from scripts.accounts import accounts
 from scripts.herdr import herdr_types
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.lib import build_folders
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import add_unit, production_lifecycle, promote_showrunner, showrunners, staff, transfer_unit, unit_config, unit_lookup, update_registration
@@ -228,7 +228,7 @@ def launch(request: Demotion) -> int:
         target = accounts.account_for_group_launch("unit", resume=True)
         account_arguments = ["--config-dir", str(target.dir)]
     port = ["--port", str(request.port.number)] if isinstance(request.port, unit_config.AppPort) else []
-    return add_unit.main(["--production", request.parent.name, request.child.name, "--plan", str(plan),
+    return add_unit.main(["--production", request.parent.name, request.child.name, str(plan),
                           "--unit-type", request.unit_type,
                           flag, session, "--cwd", str(request.worktree), *account_arguments, *port])
 
@@ -248,7 +248,7 @@ def finish_codex_restore(path: Path, pending: PendingCodexRestore) -> int:
     """Remove the journal after the retained pane proves its Codex session."""
     session = pending["native"]
     try:
-        observed = herdr.Herdr(pending["host"]).native_session(pending["pane"], "codex", herdr.PROGRAM_TIMEOUT_SECONDS)
+        observed = herdr.Herdr(pending["host"]).native_session(pending["pane"], "codex", pane_reader.PROGRAM_TIMEOUT_SECONDS)
     except (OSError, ValueError, subprocess.SubprocessError, herdr_types.HerdrFailure) as error:
         print(f"{session}: Codex restore pending: {error}", file=sys.stderr)
         return 1
@@ -296,7 +296,7 @@ def restore(path: Path) -> int:
             if pending["native"] != session:
                 raise Refusal(f"{source.name}: the director changed before restore")
             pane = herdr.Herdr(pending["host"]).pane_row(pending["pane"])
-            if not isinstance(pane, herdr.NoPane):
+            if not isinstance(pane, pane_reader.NoPane):
                 return finish_codex_restore(path, pending)
             del fields["restore_pane"]
             save(path, fields, saved_step(fields))

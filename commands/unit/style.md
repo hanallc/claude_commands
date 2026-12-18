@@ -39,7 +39,6 @@ Read the source at that step.
 | <PhaseReservationContract/>, <CoordinatePhaseReservation/>, <RetainPhaseReservation/> | `docs/direct/phase_reservation.md` |
 | <BerthDecisions/> | `docs/direct/berth_decisions.md` |
 | <WorkerLaunchFailure/> | `docs/direct/launch_failure.md` |
-| <HeldAstraRoles/> | `docs/direct/held_astra_roles.md` |
 | <CheckpointCommit/>, <PushCheckpoint/> | `commands/unit/checkpoint.md` |
 | <PhaseCleanup/>, <RecordPhaseCompletion/> | `commands/unit/direct.md` |
 | <ProductionUnit/> | `docs/production_format.md` |
@@ -111,7 +110,6 @@ Follow the yielding procedure in `docs/style_production.md`.
 Use `style_plan.py widen` to add a required path to the active dispatch.
 Repeat the same widen if the ledger saved the path before the dispatch update.
 Read the updated `ticket-paths.txt` before you edit that path.
-Apply <HeldAstraRoles/> when a ticket holds an Astra role.
 </StyleTicketExecution>
 
 ## Ticket gate

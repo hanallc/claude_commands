@@ -45,7 +45,7 @@ Run these steps in order for each completed loop or verbose phase:
    Send a printed `removal list:` path to the showrunner.
    When the phase used its own model worktree and the merge notice says the phase is on main, run `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish <path>`.
    Exit 0 means the checkout, its build output and both branches are gone.
-   Exit 3 means a pushed branch is not on main: send the printed line to the showrunner for bob.
+   Exit 3 means a pushed branch is not on main: send the printed line to the showrunner for the staff member that the line names.
    Exit 4 means uncommitted work: file the printed line as a question for nate.
    Exit 1 prints the reason the worktree stays.
    Use a distinct short name `p<phase id>` for each phase.

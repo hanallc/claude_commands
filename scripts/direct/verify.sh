@@ -357,7 +357,7 @@ parse_routing_arguments() {
                     fi
                     ;;
                 --linux-only)
-                    # L2602 part a (bob, section 4a): the worker states the Linux output fact; the queue picks the machine.
+                    # L2602 part a (producer, section 4a): the worker states the Linux output fact; the queue picks the machine.
                     if [[ "$CMD" != build ]]; then
                         echo 'verify.sh: --linux-only is a build flag: verify.sh build <package> --linux-only.' >&2
                         exit 2
@@ -1813,7 +1813,6 @@ esac
 # from another program, such as a Python gate, runs attached.
 # Exit 3 means the caller is not a worker, unit director or showrunner, or the
 # Claude session did not type the call; this call then runs attached.
-# Exit 4 refuses the run at its live-run limit; never run that command attached.
 # The detached run sets UNIT_DETACHED_RUN, so it does not detach again.
 # A build call with --attached does not detach: its caller reads the binary line inline.
 DETACHED_RUNS_SCRIPT="${VERIFY_DETACHED_RUNS_SCRIPT:-$BUILD_HELPER_ROOT/agents/detached_runs.py}"
@@ -1824,7 +1823,7 @@ finish_verify_detach() {
         exit "$status"
     fi
     case "$status" in
-        0|4|125|126) exit "$status" ;;
+        0|125|126) exit "$status" ;;
         3) ;;
         *) echo "verify.sh: detached_runs.py could not detach this run (exit $status); running attached" >&2 ;;
     esac
@@ -4205,7 +4204,7 @@ run_natedev_followup() {
         restore+=$(declare -p "$name" 2>/dev/null || printf 'unset %s' "$name")$'\n'
     done
     local VERIFY_STEP_RESTORE=$restore${VERIFY_STEP_RESTORE:-}
-    # The package has Linux-only code: any free Linux machine runs the step (L2602 part a, bob 11:22).
+    # The package has Linux-only code: any free Linux machine runs the step (L2602 part a, producer 11:22).
     local LOCAL_FACT=linux-only
     local STEP_FORCE_MAC=0 LINT_MEMORY_JUDGMENT=0 VERIFY_NATEDEV_FOLLOWUP=1
     "$@"
@@ -4217,8 +4216,6 @@ route_compiling_step() {
         if [[ "$MAC_PASSED" == 1 ]]; then
             STEP_RAN_ON_MAC=1
             BUILDLOG_PLACEMENT_PREPARED=0
-        elif [[ "$CMD" == test && "${LOCAL_ONLY:-0}" == 0 && -z "${LOCAL_FACT:-}" && -z "${COPY_WATCH_PID:-}" ]]; then
-            start_copy_watch
         fi
     }
     if [[ "${VERIFY_WAIT_RESTORING:-0}" == 1 && "${VERIFY_WAIT_REPAIR_GRANT:-0}" != 1 ]]; then

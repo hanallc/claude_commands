@@ -293,18 +293,15 @@ def validate_needs_go_values(values: dict[str, str]) -> None:
 def _answerable_go_asks(item: str) -> tuple[list_records.Ask, ...]:
     try:
         members = staff.snapshot()
-        row = record_store.list_keeper(conf.read_or_repository("console"), members)
+        keeper = record_store.list_keeper_row(conf.read_or_repository("console"), members).id
     except (OSError, ValueError) as error:
         raise GoListReadFailed(f"Cannot find the List record for L{item}: {error}") from error
-    if row is None:
-        raise GoListReadFailed(f"Cannot find the List record for L{item}: the List keeper is unavailable")
-    keeper = row.id
     path = list_records.folder(keeper) / f"L{item}.md"
     try:
         record = list_records.load(keeper, f"L{item}")
     except (OSError, ValueError) as error:
         raise GoListReadFailed(f"Cannot read List record {path}: {error}") from error
-    return tuple(ask for ask in the_list.answerable_asks(record, members) if ask.kind == list_records.AskKind.GO)
+    return the_list.go_requests(record, members)
 
 
 def _resolve_go_ask(values: dict[str, str]) -> tuple[GoAskReference, str]:

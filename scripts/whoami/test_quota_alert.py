@@ -29,11 +29,11 @@ from scripts.lib.test_models_registry import write_registry
 from scripts.whoami import quota_alert_test_support as support
 from scripts.whoami import quota_alert, quota_state, run_out
 from scripts.direct import progress_history
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.herdr import worker_panes
 from scripts.production import codex_hard_stop, showrunners, staff
 from scripts.production.codex_hard_stop_test_support import isolated_hard_stop, write_process
-from scripts.production.staff_test_support import fixture_member, fixture_session, fixture_worker
+from scripts.production.staff_test_support import fixture_list_producer, fixture_member, fixture_session, fixture_worker
 from scripts.whoami import agent_accounts
 from scripts.whoami.agent_accounts import Quota, Report
 from scripts.whoami import usage_store
@@ -391,7 +391,7 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
             after_signals((lifetime,))
             return codex_hard_stop.HardStopReport((pid,), ())
 
-        def native_process(pid: int, kind: str) -> herdr.NativeAgentProcess:
+        def native_process(pid: int, kind: str) -> pane_reader.NativeAgentProcess:
             self.assertEqual(kind, "codex")
             home = homes[pid]
             self.assertCountEqual(killed, homes.values())
@@ -399,13 +399,13 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
             looked_up.append(home)
             if home == first:
                 raise ValueError("fixture cannot prove the first process owner")
-            return herdr.NativeAgentProcess(herdr.PaneSessionReport(workers[home].current_session), str(pid), {})
+            return pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(workers[home].current_session), str(pid), {})
 
         with (mock.patch.dict(os.environ, {"ROSTER_RUN_ROOT": str(self.root / "runs"), "RUN_DIR": ""}),
               mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
               mock.patch.object(worker_panes, "parent_run_roots", return_value=()),
               mock.patch.object(codex_hard_stop, "stop_live", side_effect=stop_live),
-              mock.patch.object(herdr, "native_process", side_effect=native_process)):
+              mock.patch.object(pane_reader, "native_process", side_effect=native_process)):
             _ = self.alert()
 
         self.assertCountEqual(looked_up, homes.values())
@@ -551,13 +551,13 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
 
                 def stalled_pane_query(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
                     nonlocal monotonic
-                    self.assertLess(timeout, herdr.PROGRAM_TIMEOUT_SECONDS)
+                    self.assertLess(timeout, pane_reader.PROGRAM_TIMEOUT_SECONDS)
                     self.assert_quota_state_unlocked()
                     pane_queries.append(argv[3:])
                     monotonic += timeout
                     raise subprocess.TimeoutExpired(argv, timeout)
 
-                def native_process(pid: int, kind: str) -> herdr.NativeAgentProcess:
+                def native_process(pid: int, kind: str) -> pane_reader.NativeAgentProcess:
                     self.assertEqual(kind, "codex")
                     if leader_disappears:
                         self.assertFalse((proc / str(pid)).is_dir())
@@ -571,7 +571,7 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                         _ = herdr.Herdr("fixture").result("pane", "process-info", "--pane", "fixture")
                         self.fail("the pane query must time out")
                     owner = peer if pid == peer_process.pid else worker
-                    return herdr.NativeAgentProcess(herdr.PaneSessionReport(owner.current_session), str(pid), {})
+                    return pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(owner.current_session), str(pid), {})
 
                 def active_dispatch(worker_id: staff.StaffId, _run: Path) -> (
                         progress_history.ActiveDispatch | progress_history.ActiveDispatchUnavailable | progress_history.NoActiveDispatch):
@@ -671,7 +671,7 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                       nullcontext() if use_shell else
                       mock.patch.object(quota_alert, "edit_registry", new=edit_fixture_worker),
                       mock.patch.object(codex_hard_stop, "stop_live", side_effect=stop_live),
-                      mock.patch.object(herdr, "native_process", side_effect=native_process),
+                      mock.patch.object(pane_reader, "native_process", side_effect=native_process),
                       mock.patch.object(progress_history, "active_dispatch", side_effect=active_dispatch),
                       mock.patch.object(quota_alert, "_write_state", side_effect=interrupt_after_recording_kills),
                       mock.patch.object(self.broadcasts, "record_command", side_effect=launch_cleanup) as launched):
@@ -682,8 +682,8 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                         timeout_pane = minute == 0 and lookup_times_out
                         with (worker_panes.worker_id_lock(worker.id) if cleanup_failed == "busy worker" else nullcontext(),
                               mock.patch.object(time, "monotonic", side_effect=lambda: monotonic) if timeout_pane else nullcontext(),
-                              mock.patch.object(herdr, "herdr_binary", return_value="/fixture/herdr") if timeout_pane else nullcontext(),
-                              mock.patch.object(herdr, "run_program", side_effect=stalled_pane_query) if timeout_pane else nullcontext(),
+                              mock.patch.object(pane_reader, "herdr_binary", return_value="/fixture/herdr") if timeout_pane else nullcontext(),
+                              mock.patch.object(pane_reader, "run_program", side_effect=stalled_pane_query) if timeout_pane else nullcontext(),
                               self.assertRaises(KeyboardInterrupt)
                               if minute == 0 and cleanup_failed in (
                                   "interrupted", "interrupted after signal", "peer still live") else nullcontext()):
@@ -1100,6 +1100,7 @@ always=quota-notices
                              [str(row.id) for row in members[1:]])
 
     def test_recipient_identity_merges_ids_names_and_the_here_exclusion(self) -> None:
+        _ = fixture_list_producer()
         from scripts.message import sessions
         from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
 
@@ -1179,6 +1180,7 @@ always=quota-notices
         self.assertEqual(self.sent, [])
 
     def test_current_session_is_found_up_the_process_tree(self) -> None:
+        _ = fixture_list_producer()
         from scripts.production import staff
         from scripts.production.staff_test_support import fixture_member
 

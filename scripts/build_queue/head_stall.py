@@ -87,7 +87,7 @@ class OutsideShortfall:
     largest: tuple[AgentScope, ...] = ()
 
 
-# What the duty holder does at once when no queue event ends the wait (bob, List 2856).
+# What the duty holder does at once when no queue event ends the wait (producer, List 2856).
 ACT_NOW = ("Act now:",
            "1. Read the live queue: admission_client.py explain.",
            "2. Find the holds and the largest memory users: the holds in the queue and the agent sessions above.",

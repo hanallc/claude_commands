@@ -34,7 +34,7 @@ from scripts.production import (
     investigation, list_exchange, nate_turns, producer_map, prompt_record, record_store, repeat_rule, staff, the_list,
 )
 from scripts.production.development_roles import base_kind, is_test_kind
-from scripts.review_links import change_page, for_you, list_draft, new_item_dialog, page_frame, review_actions, review_items, review_page, review_submissions
+from scripts.review_links import change_page, for_you, list_draft, new_item_dialog, page_frame, review_page, review_submissions
 from scripts.console_text import check as console_text
 
 if TYPE_CHECKING:
@@ -49,23 +49,6 @@ MAY_BE_FILED = "The item may be filed. Check the List before a retry."
 
 class AssignmentSender(Protocol):
     def __call__(self, recipient: staff.StaffRow, text: str, *, urgent: bool) -> None: ...
-
-
-def file_review_save_bug(failure: review_submissions.ReviewSaveFailure) -> int:
-    """File a failed Review save for morty and return its List number."""
-    members = staff.snapshot()
-    owner = producer_map.find_member("morty", members, ("producer",))
-    if isinstance(owner, producer_map.UnknownMember) or owner.name != "morty":
-        raise record_store.SubmissionError("The Bug needs one active List producer.")
-    bug = review_submissions.file_review_save_bug(failure, owner.id, members)
-    origin = bug.submission
-    assert isinstance(origin, new_item_dialog.ReviewSubmission)
-    key = review_items.investigation_record_key(bug)
-    evidence = review_actions.studio_card_place(key)
-    return the_list.add_review_item(owner.id, bug.title, owner=owner.id, producer=owner.id,
-                                    unit="", words=bug.question, evidence=evidence, review_key=key,
-                                    source="nate via Review", reservation=review_submissions.list_filing_reservation(origin),
-                                    item_type=list_records.ItemType.BUG)
 
 
 class ItemType(StrEnum):
@@ -712,6 +695,22 @@ def _legacy_draft(address: for_you.ConsoleAddress, session: str, item_type: Item
     return path, _parse_draft([*fields, assignee, reference])
 
 
+def _filed_reply(draft: PendingListDraft) -> ServerReply | None:
+    """Confirm the saved request against the List row. A number reservation alone proves no filing."""
+    from scripts.review_links import review_actions
+
+    try:
+        saved = review_submissions.filed_list_submission(draft.request_id, draft.recipient)
+        if saved is None:
+            return None
+        fields = review_actions.submission_list_receipt(saved, staff.snapshot())
+        if "list_url" in fields:
+            return ServerReply(200, {**fields, "id": saved.id, "reply_owner": saved.owner})
+    except (OSError, ValueError, staff.StaffRefused):
+        return None
+    return None
+
+
 def post_item(address: for_you.ConsoleAddress, options: Options, item_type: ItemType,
               draft: PendingListDraft, words: str, *,
               filing: new_item_dialog.CommandFiling | new_item_dialog.NoCommandFiling =
@@ -719,9 +718,15 @@ def post_item(address: for_you.ConsoleAddress, options: Options, item_type: Item
               caller: FilingIdentity = LEGACY_FILING_CALLER) -> ServerReply:
     """Retry an unconfirmed POST with the same draft ID and recipient."""
     def send(current: Options) -> ServerReply:
-        return exchange(address, "POST", review_page.NEW_ITEM_PATH,
-                        request_body(current, item_type, draft.recipient, words, draft.assignee, draft.request_id, draft.routing,
-                                     filing=filing, caller=caller))
+        body = request_body(current, item_type, draft.recipient, words, draft.assignee, draft.request_id, draft.routing,
+                            filing=filing, caller=caller)
+        try:
+            reply = exchange(address, "POST", review_page.NEW_ITEM_PATH, body)
+        except ServerUnavailable:
+            if filed := _filed_reply(draft):
+                return filed
+            raise
+        return (_filed_reply(draft) or reply) if reply.status == 503 else reply
 
     try:
         reply = send(options)
@@ -892,7 +897,7 @@ def prepare_scheduled(assignee: str | staff.StaffRow, schedule: Scheduled, membe
             _ = review_submissions.selected_recipient(mapped.producer.id, members)
         except record_store.SubmissionConflict as error:
             raise FilingRefused(FilingRefusal.UNAVAILABLE_PRODUCER, str(error)) from error
-    keeper = the_list.producer_id(members, "morty")
+    keeper = the_list.list_producer_row(members).id
     run = schedule.first if isinstance(schedule, list_records.ScheduledSeries) else schedule
     if run.start.astimezone(UTC) <= the_list.now():
         raise FilingRefused(FilingRefusal.INVALID_SCHEDULE, "The start must be in the future.")
@@ -910,16 +915,19 @@ def _assignment_notices(title: str, producer_id: staff.StaffId, keeper: staff.St
         return (), "At least one assignment notice failed. The List item is saved."
     title = title if title.endswith((".", "?", "!")) else title + "."
     if producer_assigns:
-        return (review_submissions.ListAssignmentNotice(producer.id, "producer", f"{title} You assign it."),), ""
+        return (review_submissions.ListAssignmentNotice(producer.id, "producer", f"{title} You assign it.",
+                                                            producer_name=producer.name),), ""
     showrunner = producer_map.showrunner_of(member, members)
     if base_kind(showrunner.kind) == "showrunner":
         notices = (
-            review_submissions.ListAssignmentNotice(producer.id, "producer", f"{title} Its showrunner is {showrunner.name}."),
+            review_submissions.ListAssignmentNotice(producer.id, "producer", f"{title} Its showrunner is {showrunner.name}.",
+                                                    producer_name=producer.name),
             review_submissions.ListAssignmentNotice(showrunner.id, "showrunner", f"{title} "
                 + f"Send design questions on this item to {producer.name}.", producer_name=producer.name),
         )
         return notices, ""
-    notice = review_submissions.ListAssignmentNotice(producer.id, "producer", f"{title} The item has no assigned showrunner.")
+    notice = review_submissions.ListAssignmentNotice(producer.id, "producer", f"{title} The item has no assigned showrunner.",
+                                                       producer_name=producer.name)
     return (notice,), "At least one assignment notice failed. The List item is saved."
 
 
@@ -928,9 +936,10 @@ def _assignment_message(notice: review_submissions.ListAssignmentNotice, identit
     if notice.role == "producer":
         launcher = cast(str, getattr(the_list, "_LAUNCHER"))
         update = ", ".join(f"`{option}`" for option in the_list.PRODUCER_SCHEDULE_UPDATE_OPTIONS)
+        source = shlex.quote(notice.producer_name or notice.recipient)
         return (f"You are the producer of item {number}: {notice.text}\n"
                 + f"Run `{launcher} list --all --latest-status` to read it. "
-                + f"Run `{launcher} update --id {identity}` to update it. Use any of {update}.")
+                + f"Run `{launcher} update --id {identity} --source {source}` to update it. Use any of {update}.")
     if notice.producer_name:
         return f"{notice.producer_name} is the producer of item {number}: {notice.text}"
     return f"Item {number}: {notice.text}"
@@ -946,10 +955,10 @@ def _deliver_scheduled_notice(notice: review_submissions.ListAssignmentNotice, i
         owner = page_frame.console_owner(members, notice.recipient)
         if isinstance(owner, staff.LegacyOwner) or members.by_id(notice.recipient) is None:
             outcome, error = change_page.console_words_outcome(
-                notice.recipient, "morty", message, key, notice.recipient, "--recipient-kind", notice.role)
+                notice.recipient, the_list.list_sender_name(members), message, key, notice.recipient, "--recipient-kind", notice.role)
         else:
-            outcome, error = change_page.owned_words_outcome(owner, "morty", message, key, "--recipient-kind", notice.role)
-    except (OSError, subprocess.SubprocessError, UnicodeError) as failure:
+            outcome, error = change_page.owned_words_outcome(owner, the_list.list_sender_name(members), message, key, "--recipient-kind", notice.role)
+    except (OSError, subprocess.SubprocessError, UnicodeError, change_page.FinalSendFailure) as failure:
         error = str(failure)
     else:
         if isinstance(outcome, change_page.UnprovedDelivery):
@@ -1256,7 +1265,7 @@ def main(arguments: list[str] | None = None) -> int:
             _review_draft(key, args.item_type, run.words)
             _say_schedule(filing.readback)
             requester = (list_records.RequestedBy.NATE if isinstance(caller, LegacyFilingCaller)
-                         else the_list.requester_for(caller.row))
+                         else caller.row.id)
             source = command_filing.source if isinstance(command_filing, new_item_dialog.CommandFiling) else SOURCE
             saved = filing.save(source=source, requested_by=requester)
             console_text.clear_refusal(key)

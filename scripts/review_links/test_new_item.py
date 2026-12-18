@@ -15,7 +15,7 @@ import tempfile
 import threading
 import unittest
 from collections.abc import Callable, Mapping
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
@@ -23,10 +23,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal, NoReturn, cast, override
 from unittest import mock
-from urllib.parse import parse_qs, quote, urlencode, urlsplit
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 from uuid import uuid4
 
+from scripts.production.question_test_support import legacy_question_store
 from scripts.production import list_destination
 from scripts.production import list_records
 from scripts.agents.remote import local_machine
@@ -1186,6 +1187,13 @@ class ScheduledNoticeTests(unittest.TestCase):
                 self.assertIn("--urgent", argv)
                 self.assertEqual(argv[argv.index("--recipient-kind") + 1], "producer")
 
+    def test_a_producer_notice_gives_an_update_command_with_the_producer_source(self) -> None:
+        for producer_name, source in (("bob", "bob"), ("", BOB.id)):
+            with self.subTest(producer_name=producer_name):
+                notice = review_submissions.ListAssignmentNotice(BOB.id, "producer", "Fix the page.", producer_name)
+                message = new_item._assignment_message(notice, "L7")  # pyright: ignore[reportPrivateUsage]
+                self.assertIn(f" update --id L7 --source {source}`", message)
+
 
 class NewItemServerTests(unittest.TestCase):
     @override
@@ -1193,6 +1201,63 @@ class NewItemServerTests(unittest.TestCase):
         folder = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(mock.patch.dict(os.environ, {"NOTIFY_STATE_DIR": folder}))
         self.enterContext(accepting_console_text())
+
+    def test_lost_command_reply_reads_the_list_row_before_notice_preparation_finishes(self) -> None:
+        server = test_serve.ReviewLinksServerTests()
+        self.addCleanup(server.doCleanups)
+        server.setUp()
+        case = server.review_fixture()
+        owner = fixture_member("producer", name="bob")
+        keeper = fixture_member("producer", name="morty")
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        address = for_you.ConsoleAddress("127.0.0.1", server.port)
+        started = threading.Event()
+        release = threading.Event()
+        prepare = review_actions.prepare_submission_deliveries
+        posts: list[bytes] = []
+
+        def slow_notice(saved: review_submissions.SavedSubmission, words: str, status: change_page.DeliveryStatus,
+                        *, evidence_page: str, members: staff.StaffSnapshot, claims: ExitStack) -> review_actions.SubmissionDeliveries:
+            started.set()
+            if not release.wait(TEST_HANG_GUARD_SECS):
+                raise AssertionError("The notice blocked the receipt.")
+            return prepare(saved, words, status, evidence_page=evidence_page, members=members, claims=claims)
+
+        def lose_reply(target: for_you.ConsoleAddress, method: Literal["GET", "POST"], path: str,
+                       body: bytes = b"") -> new_item.ServerReply:
+            reply = EXCHANGE(target, method, path, body)
+            if method == "POST":
+                posts.append(body)
+                self.assertEqual(reply.status, 200, reply.fields)
+                raise new_item.ServerUnavailable(new_item.MAY_BE_FILED)
+            return reply
+
+        output, errors = io.StringIO(), io.StringIO()
+        with (mock.patch.object(server.server, "review_cache", cache),
+              mock.patch.object(server.server, "delivery_status", case.status),
+              mock.patch.object(for_you, "console_address", return_value=address),
+              mock.patch.object(change_page, "send_message"),
+              mock.patch.object(review_actions, "prepare_submission_deliveries", side_effect=slow_notice),
+              mock.patch.object(new_item, "exchange", side_effect=lose_reply),
+              mock.patch("platform.system", return_value="Linux")):
+            try:
+                with redirect_stdout(output), redirect_stderr(errors):
+                    result = new_item.main(["bug", owner.name, "The chart disappears."])
+                self.assertEqual(result, new_item.Outcome.FILED, errors.getvalue())
+                self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+                body, = posts
+                row, = the_list.records(keeper.id)
+                self.assertIn(f"List item {row.number}.", output.getvalue())
+                release.set()
+                retry = server.new_item_http(body)
+                self.assertEqual(retry.status, 200, retry.body)
+                self.assertEqual(json.loads(retry.body)["list_number"], row.number)
+                self.assertEqual([item.id for item in the_list.records(keeper.id)], [row.id])
+            finally:
+                release.set()
+                server.finish_new_item_posts()
 
     def test_each_type_accepts_an_edited_draft_after_one_model_refusal(self) -> None:
         server = test_serve.ReviewLinksServerTests()
@@ -1484,6 +1549,21 @@ class NewItemServerTests(unittest.TestCase):
         delivered = threading.Condition()
         copies: list[tuple[str, str]] = []
 
+        # Hold the first question refresh after both notices reach the test.
+        release = threading.Event()
+        published: list[str] = []
+        publish = cache.publish_delivery_result
+        self.addCleanup(release.set)
+
+        def refresh(key: str) -> None:
+            if release.wait(TEST_HANG_GUARD_SECS):
+                publish(key)
+                published.append(key)
+
+        def finish_posts() -> None:
+            release.set()
+            server.finish_new_item_posts()
+
         def capture(recipient: str, _sender: str, message: str, **_options: str) -> None:
             command = message.splitlines()[-1]
             with delivered:
@@ -1507,6 +1587,7 @@ class NewItemServerTests(unittest.TestCase):
               mock.patch.object(server.server.RequestHandlerClass, "log_request"),
               mock.patch.object(change_page, "send_message", side_effect=capture),
               mock.patch.object(for_you, "console_address", return_value=address),
+              mock.patch.object(cache, "publish_delivery_result", refresh),
               mock.patch("platform.system", return_value="Linux")):
             for item_type in REPLY_TYPES:
                 with self.subTest(item_type=item_type):
@@ -1519,6 +1600,9 @@ class NewItemServerTests(unittest.TestCase):
                     self.assertEqual(command_owner, f"session:{owner.current_session}")
                     self.assertIn("List item ", output.getvalue())
                     self.assertTrue(output.getvalue().endswith(f". Reply command goes to {owner.name}, this session.\n"))
+                    if item_type == new_item.ItemType.QUESTION:
+                        finish_posts()
+                        self.assertEqual(len(published), 1)
                     token = self.run_reply_command(command, "The command reply works.")
                     self.assertNotIn(token, output.getvalue())
 
@@ -1793,7 +1877,6 @@ class NewItemServerTests(unittest.TestCase):
         case.setUp()
         keeper = MORTY
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
-        _ = write_config_fixture(conf.path("review_links"), "delivery_pause_seconds=0\n")
         _ = conf.path("producer_map").write_text("# Use the List producer.\n", encoding="utf-8")
         request = test_review_submissions.request(new_item_dialog.SubmissionKind.BUG)
         with investigation.file_for_list(investigation.InvestigationPurpose.BUG_REPORT):
@@ -1848,7 +1931,6 @@ class NewItemServerTests(unittest.TestCase):
         case = test_review_submissions.ReviewSubmissionTests()
         self.addCleanup(case.doCleanups)
         case.setUp()
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         request = test_review_submissions.request(new_item_dialog.SubmissionKind.BUG)
         with investigation.file_for_list(investigation.InvestigationPurpose.BUG_REPORT):
             saved = review_submissions.submit(request)
@@ -1886,6 +1968,45 @@ class NewItemServerTests(unittest.TestCase):
         stored = restarted.metadata_page(page)
         assert isinstance(stored, change_page.ReviewMessagePage)
         self.assertTrue(stored.delivery_confirmed())
+        self.assertIsInstance(restarted.failed_delivery(page, row), change_page.NoFailedDelivery)
+        self.assertEqual(restarted.slots(page, row).intents(), ())
+
+    def test_a_held_new_item_notice_goes_one_time_until_its_receipt(self) -> None:
+        # List 3052 (I508): the sender kept the notice, and each try and each restart sent a new copy.
+        case = test_review_submissions.ReviewSubmissionTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        request = test_review_submissions.request(new_item_dialog.SubmissionKind.BUG)
+        with investigation.file_for_list(investigation.InvestigationPurpose.BUG_REPORT):
+            saved = review_submissions.submit(request)
+        status = change_page.DeliveryStatus(case.root / "review")
+        row = saved.request_id + change_page.ASSIGNEE_ROW_SUFFIX
+        assignee = staff.StaffId("assignee-fixture")
+        message = f"New bug {saved.id}. You are the assignee."
+        record: change_page.StoredReviewMessage = {
+            "source": str(saved.path), "row": row, "saved": True, "owner": assignee,
+            "message": message, "submission_request": row,
+        }
+        page = change_page.ReviewMessagePage(saved.path, saved.path.parent, (row,), "", record)
+        intent = change_page.DeliveryIntent(uuid4().hex, "verdict", recipients=(assignee,))
+        with status.locked():
+            status.write_slots(page, row, status.slots(page, row).updated("verdict", intent))
+        delivery = change_page.MessageDelivery(page, row, intent.recipients, message, intent.attempt, (assignee,))
+        held = change_page.DeliveryUnconfirmed(needs_staff_receipt=True, held=True)
+        with (mock.patch.object(change_page, "send_to_staff", return_value=held) as send,
+              mock.patch.object(staff, "delivery_recorded", return_value=False),
+              redirect_stderr(io.StringIO())):
+            change_page.deliver(delivery, status)
+            self.assertEqual(send.call_count, 1)
+            for _ in range(2):
+                change_page.recover_review_messages(change_page.DeliveryStatus(status.root))
+            self.assertEqual(send.call_count, 1)
+        with (mock.patch.object(change_page, "send_to_staff", return_value=held) as send,
+              mock.patch.object(staff, "delivery_recorded", return_value=True),
+              redirect_stderr(io.StringIO())):
+            change_page.recover_review_messages(change_page.DeliveryStatus(status.root))
+            send.assert_not_called()
+        restarted = change_page.DeliveryStatus(status.root)
         self.assertIsInstance(restarted.failed_delivery(page, row), change_page.NoFailedDelivery)
         self.assertEqual(restarted.slots(page, row).intents(), ())
 
@@ -2079,7 +2200,7 @@ function storedRecipient(id) {
             for number, (caller, relay, requester, label, route) in enumerate((
                     (builds, (), builds.id, "builds", "producer"),
                     (builds, ("--for-nate",), list_records.RequestedBy.NATE, "nate", "producer"),
-                    (dwight, (), list_records.RequestedBy.DWIGHT, "dwight", "producer"),
+                    (dwight, (), dwight.id, "dwight", "producer"),
                     (builds, (), builds.id, "builds", "selected"),
                     (builds, (), list_records.RequestedBy.NATE, "nate", "selected replay"),
                     (builds, (), builds.id, "builds", "selected retry")), 1):
@@ -2096,7 +2217,9 @@ function storedRecipient(id) {
                           redirect_stdout(output), redirect_stderr(errors)):
                         if route == "selected replay":
                             attempts.clear()
-                            with mock.patch.object(new_item, "exchange", side_effect=lose_send_reply):
+                            with (mock.patch.object(new_item, "exchange", side_effect=lose_send_reply),
+                                  mock.patch.object(review_submissions, "filed_list_submission",
+                                                    side_effect=OSError("Receipt unavailable."))):
                                 self.assertEqual(new_item.main([*arguments, "--for-nate"]), new_item.Outcome.FAILED,
                                                  errors.getvalue())
                                 server.finish_new_item_posts()
@@ -2132,30 +2255,6 @@ function storedRecipient(id) {
                     self.assertEqual(source.question, expected)
 
 
-    def test_cli_save_bug_files_evidence_that_opens_the_studio_card(self) -> None:
-        server = test_serve.ReviewLinksServerTests()
-        self.addCleanup(server.doCleanups)
-        server.setUp()
-        _ = server.review_fixture()
-        keeper = server.configure_list_keeper()
-        failure = review_submissions.ReviewSaveFailure(
-            review_page.PAGE_PATH, "page-owner/C1", "The card changed.", "Keep this draft.", uuid4().hex)
-        number = new_item.file_review_save_bug(failure)
-        row = list_records.load(keeper.id, f"L{number}")
-        bug, = investigation.records(keeper.id)
-        key = review_items.investigation_record_key(bug)
-        self.assertEqual(row.reviews, (key,))
-        target = urlsplit(row.evidence)
-        self.assertEqual(target.path, "/console/")
-        query = parse_qs(target.query)
-        self.assertEqual(query, {
-            "page": ["studio"], "at.studio": ["/console/studio/card?" + urlencode({"body": key})],
-        })
-        card = server.request(query["at.studio"][0])
-        self.assertEqual(card.status, 200)
-        self.assertIn(b"Keep this draft.", card.body)
-
-
 class ListFilingRecoveryTests(unittest.TestCase):
     keeper: staff.StaffId = staff.StaffId("")
     producer: staff.StaffId = staff.StaffId("")
@@ -2187,7 +2286,8 @@ class ListFilingRecoveryTests(unittest.TestCase):
                           page="list", request_id="r6-" + uuid4().hex,
                           page_recipient=new_item_dialog.PageRecipient.SELECTED)
         # A legacy List draft could file for a showrunner and route the List row to a producer.
-        saved = review_submissions.submit(request)
+        with legacy_question_store():
+            saved = review_submissions.submit(request)
         route = review_submissions.ListFilingRoute(keeper=self.keeper, owner=owner.id, producer=self.producer,
                                                    unit="", unit_id=self.unit, source="nate via /new_item")
         route_file = review_submissions.image_folder(saved).parent / "list-filing.json"

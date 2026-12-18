@@ -29,6 +29,7 @@ from scripts.production import record_store, staff, update_registration
 _RECORD_MARKERS = (b'"tool_use"', b'"tool_result"')
 _MISSING_TRANSCRIPT_GRACE = 86400
 _COMMAND = "env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions"
+_RESUMED_EFFECT = 'The card gets a "work resumed" entry and closes. Review keeps the closed card.'
 _DECODE_STALL_SECONDS = 120
 _LABEL_FIELDS = ("command", "code", "file_path", "notebook_path", "url", "pattern", "query", "prompt")
 _RUN_FOR_NATE = re.compile(
@@ -468,8 +469,9 @@ def _send_notice(job: RefusalScan, notice: RefusalNotice, deadline: float) -> No
             f"Refusal ID: {notice.identity}\n"
             f"{tool_line}Command: {refusal['text']}\n{cut_line}"
             f"Reason: {refusal['reason']}\n\n"
-            f"If work continues, run this command in the {unit} session.\n"
-            f"{_COMMAND} resumed {identity}\n\n"
+            f"If work continues, run this command alone, in its own call, in the {unit} session.\n"
+            f"{_COMMAND} resumed {identity}\n"
+            f"{_RESUMED_EFFECT}\n\n"
             f"If work stops and needs Nate, run this command in the {unit} session.\n"
             f'{_COMMAND} file {identity} --question "<question?>" --action "<action>" --why "<why>" '
             '--answer "<answer>: <effect>" --answer "<answer>: <effect>"\n'
@@ -593,6 +595,7 @@ def _file_question(folder: Path, record: update_registration.QuestionRecord, mem
 
 def _read_repair_record(path: Path) -> update_registration.QuestionRecord | None:
     try:
+        # TEMPORARY: removed in List 2973 phase 4
         return update_registration.read_question_record(path, path.parent.parent.name)
     except (OSError, ValueError, update_registration.RegistrationFailure) as error:
         print(f"refused-actions: cannot read a refusal question at {path}: {error}", file=sys.stderr)

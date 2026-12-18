@@ -3919,9 +3919,10 @@ def mac_build_outputs(mirror: Path) -> list[MacBuildOutput]:
     build = Path.home().resolve() / "build"
     if build.is_symlink():
         return outputs
+    excluded = build_folders.BUILD_ROOT_EXCEPTIONS.for_scan()
     for repo in mac_child_directories(build):
         check_mac_floor_reader()
-        if repo.name in build_folders.BUILD_ROOT_EXCEPTIONS:
+        if excluded(repo.name):
             continue
         outputs.extend(mac_repository_build_outputs(repo, build))
     return outputs
@@ -4496,8 +4497,9 @@ def trim_mac_run(target: Path, budget: int, recent_minutes: float, *, lint_setti
         raise_mac_open_file_limit()
         with ExitStack() as mirror_lease:
             try:
-                _ = mirror_lease.enter_context(build_folders.mac_mirror_hold(checkout, build_folders.MacMirrorHold.UPGRADE,
-                    root=checkout.parent))
+                root = conf.UseConfiguredValue.CURRENT if build_folders.mac_build_host() else checkout.parent
+                _ = mirror_lease.enter_context(build_folders.mac_mirror_hold(
+                    checkout, build_folders.MacMirrorHold.UPGRADE, root=root))
             except BlockingIOError:
                 print(display_field(f"repository lease is busy (kept {target})"))
                 return 1
@@ -4681,21 +4683,53 @@ def mac_floor_mirror_leases(mirrors: set[Path]) -> Generator[bool]:
 def run_after_mac_floor_group(mirror_path: str, argv: list[str]) -> NoReturn:
     """Wait for the current floor group, then start the mirror command."""
     mirror = floor_claims.mirror_local_path(mirror_path)
+    executable = copies.checked_receiver_executable(argv, mirror)
+    start = copies.gate_program_start(argv)
+    invocation = argv[start + 1:start + 3]
+    if len(invocation) == 2 and Path(invocation[0]).name == "copies.py" and invocation[1] == "mirror-receive":
+        request = copies.parse_copy_arguments(argv[start + 2:])
+        if floor_claims.mirror_local_path(request.path) != mirror:
+            raise ValueError(f"{mirror}: the floor launcher and receiver name different destinations")
+        # The receiver checks the command and holds the group for the whole transfer.
+        os.execv(executable, argv)
     try:
-        with (copies.mirror_removal_parent(mirror, create=True) as parent,
-              build_folders.mac_mirror_hold(mirror, build_folders.MacMirrorHold.SHARED, root=mirror.parent,
-                                            removal_parent=parent) as group):
-            parent.check_current(mirror)
-            if isinstance(group, int):
-                os.set_inheritable(group, True)
-                descriptors = tuple(dict.fromkeys((*floor_claims.inherited_mirror_descriptors(), group)))
-                os.environ[floor_claims.MIRROR_LEASE_FDS] = ",".join(map(str, descriptors))
-            if copies.is_rsync_receiver(argv):
-                with parent.open_child(mirror.name, parent.check_entry(mirror.name)) as checkout:
-                    command = copies.checked_rsync_receiver(argv, mirror, checkout)
-                    os.set_inheritable(checkout.directory, True)
-                    os.execvp(command[0], command)
-            os.execvp(argv[0], argv)
+        with copies.check_receive_destination(mirror) as destination:
+            receives = copies.is_rsync_receiver(argv)
+            holder: copies.FixedReceiveAuthorization | copies.UnboundReceive = copies.UnboundReceive.NO_HOLDER
+            if receives:
+                copies.check_rsync_destination(argv, mirror, destination.canonical)
+                holder = copies.receive_holder(destination)
+                _ = copies.active_process_groups()
+            checked_parent = destination.parent if destination.checked_name == destination.canonical else None
+            root = (conf.UseConfiguredValue.CURRENT if build_folders.mac_build_host() else mirror.parent)
+            with (build_folders.mac_mirror_hold(
+                      mirror, build_folders.MacMirrorHold.SHARED, root=root,
+                      removal_parent=checked_parent) as group,
+                  copies.mirror_receive_parent(destination) as parent):
+                destination.recheck()
+                descriptors = floor_claims.inherited_mirror_descriptors()
+                if isinstance(group, int):
+                    os.set_inheritable(group, True)
+                    descriptors = tuple(dict.fromkeys((*descriptors, group)))
+                if receives:
+                    names = destination.receive_names()
+                    with (build_folders.hold_publication_names(names) as publication,
+                          parent.open_child(mirror.name, parent.check_entry(mirror.name)) as checkout):
+                        destination.verify_hold(publication)
+                        destination.recheck()
+                        if isinstance(holder, copies.FixedReceiveAuthorization):
+                            holder.recheck(mirror, parent)
+                        command = copies.pinned_receiver(argv, executable, mirror, checkout)
+                        holds = tuple(dict.fromkeys((*descriptors, *publication.descriptors)))
+                        environment = {**os.environ, floor_claims.MIRROR_LEASE_FDS: ",".join(map(str, holds))}
+                        status = copies.run_mirror_receiver(command, (*holds, checkout.directory), environment)
+                        if status == 0:
+                            destination.recheck()
+                            checkout.recheck(checkout.path / floor_claims.MIRROR_RECORD)
+                        raise SystemExit(status)
+                if descriptors:
+                    os.environ[floor_claims.MIRROR_LEASE_FDS] = ",".join(map(str, descriptors))
+                os.execv(executable, argv)
     except TimeoutError as error:
         raise SystemExit(str(error)) from None
 
@@ -6373,6 +6407,39 @@ def mac_sweep_proved() -> bool:
     return re.fullmatch(rb"[0-9a-f]{40}\n", commit) is not None
 
 
+def take_unused_folder_lock(lock: io.TextIOWrapper, scope: finished_output.SweepScope,
+                            lint_settings: conf.ConfigRead) -> bool:
+    """Take the unused-folder sweep lock, and say whether this sweep holds it.
+
+    A land to main starts a sweep of one repository. That sweep can hold the lock when the timer
+    starts the whole-disk sweep. The whole-disk sweep waits for the lock, so that the other
+    repositories keep their slot. The wait must leave the timer run inside its 20-minute limit.
+    A sweep of one repository does not wait: a running whole-disk sweep covers its folders.
+    """
+    def try_lock() -> bool:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+
+    if try_lock():
+        return True
+    if not isinstance(scope, finished_output.AllSweepFolders):
+        return False
+    wait = lint_settings.whole("disk_cleanup.lock_wait_seconds")
+    retry = lint_settings.whole("disk_cleanup.lock_retry_seconds")
+    if not wait:
+        return False
+    deadline = time.monotonic() + wait
+    print("lint sweep: another unused-folder sweep runs; this sweep waits for it")
+    while (remaining := deadline - time.monotonic()) > 0:
+        time.sleep(min(retry, remaining))
+        if try_lock():
+            return True
+    return False
+
+
 def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.ConfigRead,
                          scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS) -> int:
     """List expired build folders, finished worktree output and finished worktrees for review.
@@ -6382,7 +6449,6 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
     """
     from scripts.lint import tmp_sweep
 
-    _ = lint_settings
     if sys.platform == "darwin" and not dry_run and not mac_sweep_proved():
         print("lint sweep: report only. The macOS sandbox-exec proof is missing or invalid.")
         dry_run = True
@@ -6395,10 +6461,8 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
             lock_path = tmp_sweep.state_dir() / UNUSED_FOLDER_SWEEP_LOCK
             lock_path.parent.mkdir(parents=True, exist_ok=True)
             lock = held.enter_context(lock_path.open("a"))
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                # Two sweeps judge the same folders at one time; the second stops before its first check.
+            if not take_unused_folder_lock(lock, scope, lint_settings):
+                # Two sweeps never judge the same folders at one time; the second stops before its first check.
                 print("lint sweep: another unused-folder sweep runs; this sweep stops")
                 return 0
         notices = SweepNotices()

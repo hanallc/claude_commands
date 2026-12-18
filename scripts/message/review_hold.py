@@ -32,7 +32,7 @@ from urllib.parse import quote, unquote
 from uuid import uuid4
 
 from scripts.lib import conf, file_lock, operation_deadline
-from scripts.lib.atomic_file import sync_folder, write_text_atomic
+from scripts.lib.atomic_file import prepared_replacement, sync_folder, write_bytes_atomic, write_text_atomic
 from scripts.lib.user_zone import user_zone
 
 if TYPE_CHECKING:
@@ -193,9 +193,120 @@ def _logged_review_asks(log: Path) -> Generator[str]:
         return
 
 
+# Keep the file a JSON object. A tab on its own line identifies the record layout.
+KEY_HEADER = b"{\n\t\n"
+KEY_FOOTER = b"\n}\n"
+LARGE_KEY_FILE = 1024 * 1024
+
+
+def _key_line(key: str, value: object) -> bytes:
+    return (json.dumps(key) + ":" + json.dumps(value, separators=(",", ":"))).encode("ascii")
+
+
+class MessageKeyRecords(MutableMapping[str, object]):
+    """Decode requested records. Copy the other lines intact on publication."""
+
+    def __init__(self, text: bytes) -> None:
+        self.text: bytes = text
+        self.loaded: dict[str, object] = {}
+        self.spans: dict[str, tuple[int, int]] = {}
+
+    def _locate(self, key: str) -> None:
+        if not self.text or key in self.spans:
+            return
+        prefix = b"\n" + json.dumps(key).encode("ascii") + b":"
+        start = self.text.find(prefix)
+        if start < 0:
+            self.spans[key] = (0, 0)
+            return
+        end = self.text.index(b"\n", start + 1)
+        self.spans[key] = (start + 1, end + 1)
+        self.loaded[key] = json.loads(self.text[start + len(prefix):end].removesuffix(b","))
+
+    @override
+    def __getitem__(self, key: str) -> object:
+        self._locate(key)
+        return self.loaded[key]
+
+    @override
+    def __setitem__(self, key: str, value: object) -> None:
+        self._locate(key)
+        self.loaded[key] = value
+
+    @override
+    def __delitem__(self, key: str) -> None:
+        self._locate(key)
+        del self.loaded[key]
+
+    @override
+    def __iter__(self) -> Iterator[str]:
+        if self.text:
+            records = cast(dict[str, object], json.loads(self.text))
+            for key in self.spans:
+                _ = records.pop(key, None)
+            self.loaded.update(records)
+            self.text = b""
+            self.spans.clear()
+        return iter(self.loaded)
+
+    @override
+    def __len__(self) -> int:
+        return len(self.loaded) if not self.text else sum(1 for _ in self)
+
+    def render(self) -> bytes:
+        # Each span includes the line separator. Remove the last separator only once.
+        parts: list[bytes | memoryview[int]] = [KEY_HEADER]
+        for key, value in self.loaded.items():
+            parts.extend((_key_line(key, value), b",\n"))
+        view = memoryview(self.text)
+        cursor = len(KEY_HEADER)
+        for start, end in sorted(self.spans.values()):
+            if start:
+                if cursor < start:
+                    parts.append(view[cursor:start])
+                cursor = end
+        if cursor < len(view) - len(KEY_FOOTER):
+            parts.append(view[cursor:-len(KEY_FOOTER)])
+        elif len(parts) > 1:
+            parts[-1] = parts[-1][:-2]
+        parts.append(KEY_FOOTER)
+        return b"".join(parts)
+
+
+def prepare_message_keys(directory: Path) -> None:
+    """Format a large legacy file outside the lock. Publish only over the same snapshot."""
+    path = directory / "keys.json"
+    try:
+        with path.open("rb") as stream:
+            source = os.fstat(stream.fileno())
+            if source.st_size < LARGE_KEY_FILE or stream.read(len(KEY_HEADER)) == KEY_HEADER:
+                return
+            _ = stream.seek(0)
+            records = cast(object, json.load(stream))
+        if not isinstance(records, dict):
+            return
+        rows = (_key_line(key, value) for key, value in cast(dict[str, object], records).items())
+        text = KEY_HEADER + b",\n".join(rows) + KEY_FOOTER
+        with prepared_replacement(path, text, mode=source.st_mode & 0o777) as staging:
+            with lock_message_state(directory, timeout=0):
+                current = path.stat()
+                if os.path.samestat(current, source) and current.st_ctime_ns == source.st_ctime_ns:
+                    os.replace(staging, path)
+                    sync_folder(directory)
+    except (OSError, ValueError, RecursionError):
+        # A busy or unreadable file still uses the normal reader and its error policy.
+        return
+
+
 def read_message_keys(directory: Path, *, require_readable: bool = False) -> object:
     try:
-        return cast(object, json.loads((directory / "keys.json").read_text(encoding="utf-8")))
+        path = directory / "keys.json"
+        if path.stat().st_size >= LARGE_KEY_FILE:
+            data = path.read_bytes()
+            if data.startswith(KEY_HEADER) and data.endswith(KEY_FOOTER):
+                return MessageKeyRecords(data)
+            return cast(object, json.loads(data))
+        return cast(object, json.loads(path.read_text(encoding="utf-8")))
     except FileNotFoundError:
         return {}
     except (OSError, ValueError):
@@ -205,14 +316,17 @@ def read_message_keys(directory: Path, *, require_readable: bool = False) -> obj
 
 
 def write_message_keys(directory: Path, keys: object) -> None:
-    write_text_atomic(directory / "keys.json", json.dumps(keys, separators=(",", ":")) + "\n")
+    if isinstance(keys, MessageKeyRecords):
+        write_bytes_atomic(directory / "keys.json", keys.render())
+    else:
+        write_text_atomic(directory / "keys.json", json.dumps(keys, separators=(",", ":")) + "\n")
 
 
 class KeyChanges[T](MutableMapping[str, T]):
     """Copy each record on first access so nested edits also count as changes."""
 
-    def __init__(self, records: dict[str, T]) -> None:
-        self.records: dict[str, T] = records
+    def __init__(self, records: MutableMapping[str, T]) -> None:
+        self.records: MutableMapping[str, T] = records
         self.before: dict[str, T | None] = {}
 
     def remember(self, key: str) -> None:
@@ -260,7 +374,7 @@ def record_released_acceptances(held: tuple[ReviewMessage, ...], fallback_recipi
     accepted_at = datetime.fromtimestamp(at, timezone.utc)
     with lock_message_state(directory):
         records = read_message_keys(directory, require_readable=require_readable)
-        states = KeyChanges(cast(dict[str, _ReleaseKeyState], records))
+        states = KeyChanges(cast(MutableMapping[str, _ReleaseKeyState], records))
         for key, address in keyed:
             state = states.setdefault(key, {"last": {}})
             last = state["last"].get(address)
@@ -921,13 +1035,43 @@ def mark_kept(identity: StaffId) -> None:
     path.touch()
 
 
+def request_kept_delivery(identity: StaffId) -> None:
+    """The sender starts delivery when it releases its own pause lock."""
+    mark_kept(identity)
+    if (os.getpid(), get_ident(), _pause_lock_path(identity)) not in _pause_locks.get():
+        start_kept_delivery(identity)
+
+
 def clear_kept_mark(identity: StaffId) -> None:
     kept_marker(identity).unlink(missing_ok=True)
 
 
+def kept_command(identity: StaffId) -> list[str]:
+    return [sys.executable, str(Path(__file__).resolve().with_name("send.py")), "deliver-kept", identity]
+
+
 def start_kept_delivery(identity: StaffId) -> None:
-    send = Path(__file__).resolve().with_name("send.py")
-    _start_release([sys.executable, str(send), "deliver-kept", identity])
+    _start_release(kept_command(identity))
+
+
+def wake_kept_at_turn_end(address: str) -> None:
+    """Wake the native mailbox and the staff mailbox without delaying the hook for delivery."""
+    from scripts.production import staff
+
+    native = staff.StaffId(address)
+    if kept_marker(native).exists():
+        start_kept_delivery(native)
+    with suppress(OSError, staff.StaffUnreadable, staff.StaffRefused):
+        row = staff.local_by_current_session(address.partition(":")[2])
+        if row is not None and kept_marker(row.id).exists():
+            start_kept_delivery(row.id)
+
+
+def mark_native_waiter(lock_id: StaffId, identity: StaffId) -> None:
+    """A native mailbox can wait for the lock of its staff member."""
+    folder = _director_release_marks(lock_id)
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    (folder / ("kept-" + quote(identity, safe=""))).touch()
 
 
 def _director_release_marks(identity: StaffId) -> Path:
@@ -989,6 +1133,12 @@ def _after_pause_lock_release(identity: StaffId) -> None:
             _start_release(_release_command(key))
     if kept_marker(identity).exists():
         start_kept_delivery(identity)
+    for mark in _director_release_marks(identity).glob("kept-*"):
+        with suppress(OSError):
+            mark.unlink()
+            native = cast("StaffId", unquote(mark.name.removeprefix("kept-")))
+            if kept_marker(native).exists():
+                start_kept_delivery(native)
 
 
 class NoDirectorPause:
@@ -1175,9 +1325,9 @@ def continuation_accepted(key: str, directory: Path) -> bool:
 
 
 def _continuation_accepted(keys: object, key: str) -> bool:
-    if not isinstance(keys, dict):
+    if not isinstance(keys, MutableMapping):
         raise ValueError("the message receipt file is invalid")
-    state = cast(dict[str, object], keys).get(key, {})
+    state = cast(MutableMapping[str, object], keys).get(key, {})
     if not isinstance(state, dict):
         raise ValueError(f"the message receipt for {key} is invalid")
     receipt = cast(dict[str, object], state)
@@ -1440,6 +1590,17 @@ def timer_gate(command: list[str]) -> list[str]:
     path, payload = release_request(command)
     perl = shutil.which("perl") or "/usr/bin/perl"
     return [perl, "-e", _TIMER_GATE, str(path.parent), str(path), payload, *command]
+
+
+def arm_kept_timer(identity: StaffId, deadline: float) -> bool:
+    """Wake the release inbox once. The next result determines the next deadline."""
+    command = [*kept_command(identity), "timer"]
+    invocation, environment = _timer_invocation(timer_gate(command))
+    unit = "message-kept-" + hashlib.sha256(f"{release_inbox()}:{identity}:{deadline}".encode()).hexdigest()[:32]
+    return _run_timer(["systemd-run", "--user", "--collect", f"--unit={unit}",
+                       f"--on-active={max(0.001, deadline - time()):.6f}s",
+                       "--timer-property=AccuracySec=1ms", *environment, *invocation],
+                      report_failure=False) or _timer_active(unit)
 
 
 def wait_for_release_turn(key: BatchRecipientKey) -> bool:
@@ -1769,6 +1930,14 @@ def record_user_prompt(key: BatchRecipientKey, at: float) -> None:
         ready = _ready(state, at)
         typed = at if isinstance(state.typed_at, NoTypedPrompt) else max(at, state.typed_at)
         state = replace(state, typed_at=typed, ready=ready)
+        if state.messages and not ready and state.wait is not BatchWait.DIRECTOR:
+            # A human prompt moves the timer. Keep the original promise for the sender's record.
+            release = _release_time(state)
+            assert isinstance(release, ProducerReleaseTime)
+            notice = math.ceil(release.epoch / 60) * 60 + producer_batch_minutes() * 60
+            state = replace(state, messages=tuple(
+                replace(item, notice_at=notice) if 0 < item.notice_at < notice else item
+                for item in state.messages))
         _write_state(path, state)
         if ready or state.reservations or _pause_transfer_needs_recovery(key, state):
             _start_release(_release_command(key))
@@ -1837,12 +2006,12 @@ def stop_producer_timer(unit: str) -> None:
     _ = _stop_timer(unit)
 
 
-def producer_key_is_saved(key: BatchRecipientKey, message_key: str) -> bool:
+def producer_key_is_saved(key: BatchRecipientKey, message_key: str, text: str | None = None) -> bool:
     path = key.state_path
     if not path.exists():
         return False
     with _locked(path):
-        return any(item.key == message_key for item in _read_state(path).saved)
+        return any(item.key == message_key and (text is None or item.text == text) for item in _read_state(path).saved)
 
 
 def typing_recent(key: BatchRecipientKey, at: float) -> bool:

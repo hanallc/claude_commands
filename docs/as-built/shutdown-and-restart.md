@@ -284,7 +284,7 @@ Resume makes one attempt.
 A detached check watches its pid and start generation for ten seconds.
 The watchdog owns later recovery.
 A missing tab or unreadable liveness returns a named error.
-All batch stops finish before any resume.
+A full restart finishes every stop before any resume.
 Pane input waits up to ten seconds for the target shell to finish its startup work.
 Launch seeding reads process information only for selected panes.
 
@@ -299,7 +299,19 @@ It normalizes the account label and preserves the result and output.
 Each attempt has its own move ID and cause.
 Delegated callers and sessions proved live on the target write nothing.
 
-`move_sessions` uses the same stop and resume functions. All stops and prompt cancellation requests finish before any resumes. A retained request compares its wall-clock cutoff with the prompt's immutable observation-start time. Stall-watch can retire an observation that spans a stop and resume. The next pass reads the resumed prompt again. A prompt first observed after the stop stays. Stall-watch retries a failed retirement. A normal move resumes the member in its own pane on the target account. Each member has a separate result. A selected caller hands off the same batch before any signal. Linux uses a user systemd service. macOS uses a detached process. An optional warning lasts for the requested duration. The detached batch clears `CLAUDE_CODE_SESSION_ID` to prevent another handoff. The shutdown state folder's `logs` directory stores one final line per member.
+Each move member stops and resumes independently.
+After its source exits, the member publishes a prompt retirement request and starts its resume.
+Stall-watch compares the retirement time with the prompt observation start.
+It can retire a prompt observed before the stop and preserves a prompt first observed after the stop.
+Stall-watch retries a failed retirement.
+A move reuses the prepared launch and pane when they identify the same live unit.
+Before launch, Herdr checks that the selected pane contains its empty shell.
+A selected caller hands off the batch before any signal.
+Linux uses a user systemd service.
+macOS uses a detached process.
+An optional warning lasts for the requested duration.
+The detached batch clears `CLAUDE_CODE_SESSION_ID` to prevent another handoff.
+The shutdown state folder's `logs` directory stores one final line per member.
 
 A move checks for a pending Code Mode takeover for each director, regardless of pause state.
 If the replacement is live and the source is stopped, the resume uses the replacement on its current account.
@@ -342,7 +354,32 @@ The move checks the operation deadline before it parses the send options and aga
 
 The batch reads its setting before it saves the message. A failed read proves nondelivery. The relay counts recipient bytes for the move's unkeyed send. A zero-byte failure permits one queue copy. A partial write prevents that copy. An ordinary relay uses `sendall` and keeps its claim once the final write starts. If the sender lookup refuses the sender ID, the move saves the message with an unavailable sender.
 
-Confirmation starts a fresh registry window within the caller's deadline. An incomplete read triggers a final read at the deadline if earlier retries do not resolve it. The process check has until that deadline plus `registry_delay_seconds`. If the move already proved the target process live, an unknown confirmation logs an anomaly and preserves the moved result. For Claude and Codex, an unknown stay check or an expired stay deadline also preserves the moved result. If the process start time is unavailable, the stay check can use the PID to prove absence before the deadline. Proof of an early exit still records a failure.
+For an active Claude unit, the batch proves the destination process generation and account before it counts the move.
+The member thread releases the row and sends the resume message after launch, even if the account check fails.
+A separate stay check watches the process and records an early exit for watchdog recovery.
+A failed account check does not prove that the process stopped.
+
+The member row records the resume message separately from the move count.
+The unit starts its opening prompt after the move deadline scope ends.
+The native identity check and the first submission share `opening_prompt_seconds`.
+An earlier deadline in the member thread shortens this window.
+If Herdr reports `not_sent` or `unknown`, the move sends the message once through `_deliver_move_prompt`.
+The move does not read the transcript again.
+The row records whether the relay sent or queued the message or could not confirm delivery.
+If delivery remains unconfirmed, the move prints the manual `send.py` command to stderr.
+The row keeps the manual `send.py` command in `resume_command` while delivery is pending or unconfirmed.
+After an interruption, check the transcript before you use that command.
+A confirmed or queued delivery clears the command.
+
+Other moves use `_confirm_move_start`. They include workers, showrunners, plain sessions, test units, paused units and Codex sessions.
+The batch checks that the session stays live before it records the result.
+Confirmation starts a fresh registry window within the caller's deadline.
+If a read remains incomplete, the batch reads the registry again at the deadline.
+The process check has until that deadline plus `registry_delay_seconds`.
+If the batch already proved the target process live, an unknown confirmation preserves the move and logs an anomaly.
+An unknown stay check or an expired stay deadline also preserves the move.
+If the start time is unavailable, the stay check can use the PID to prove absence before the deadline.
+A proved early exit still records a failure.
 
 A resume in the same pane skips the source close check.
 A resume in a different pane checks that the source contains no other work before it closes the source.
@@ -361,7 +398,6 @@ A later group account selection applies to the next stop attempt.
 The batch writes its output to its move log.
 The supervisor needs a restart request; an exited child alone does not cause a restart.
 A saved launch keeps its conversation marks but cannot replace an explicit destination account.
-The batch includes the existing stay observation before it records a confirmed or failed move outcome.
 A failed unit stay observation names the unit by its full staff name.
 The batch marks progress ended in its final write.
 The Accounts page can save a recovered Claude result after that mark or proof that the writer process is gone.
@@ -383,6 +419,9 @@ Only a user command sets the user-command flag:
 
 A detached `move workers --follow-role` run gets the cause and the flag of the swap that started it.
 The move cause is only a label for the move journal; it does not set the flag.
+The move record names the job that holds the row. It omits the path and arguments.
+The same member changes from waiting to moving and keeps the job name in its result.
+
 A user command takes a row that another operation holds:
 
 1. The command moves the free rows at once, and keeps no lock on a held row.
@@ -391,6 +430,18 @@ A user command takes a row that another operation holds:
 4. The first hand move in the queue can claim a held row. A later hand move waits for it.
 5. An automatic move checks its claim before the stop. If a hand move replaced it, the automatic move skips the row.
 6. The command tries the held rows after each poll and moves a row when it becomes free.
+
+Automatic moves also keep rows that another job locks. They start the free members first.
+The scheduled move checks the remaining rows while the free members start. Each free row keeps its original batch.
+A hand claim still has priority.
+At `move.stuck_seconds`, both hand and automatic moves end the job that holds the row.
+They send SIGTERM even if the job still makes progress. The check of the session tabs can lose a producer start this way.
+They send SIGKILL if the same job still holds the row after `kill_grace_seconds`.
+After the wait, the scheduled move reads the panes and session registry again.
+A free member publishes its result and releases its row before the batch ends.
+The watchdog can recover a stopped unit while another member waits.
+The move sends pending alerts for completed members during the wait. It skips those alerts at the end.
+The batch ends when all members have results.
 
 A user claim is live while the process that wrote it lives, or while that process cannot be read.
 A command that cannot read its own process start after two reads records no start.
@@ -406,20 +457,23 @@ An automatic move cannot replace a live hand move claim or pass a live hand move
 The restart record check keeps the move out of the gap between the stop and the start of a restart.
 The restart record is the shared list of rows to restart, and it can keep rows that an earlier stop saved.
 While any restart is active, a user command waits for each row in the record, and an automatic move reports it as busy.
-A hand move starts its `move.stuck_seconds` timer when it first records a held row. The default is 60 seconds.
+Each move starts its `move.stuck_seconds` timer when it first records a held row. The default is 60 seconds.
 A detached hand move requires the parent's monotonic deadline from `--move-deadline`.
 If the parent finds no held row, it sets the deadline at handoff.
-A detached automatic move takes no deadline.
+A detached automatic move starts its own timer when it first records a held row.
 The child takes transferred hand move claims before it confirms readiness.
 The parent cleans up untaken hand move claims if the handoff fails.
 A local scheduled group move hands off the batch before it takes member locks or claims.
 The child takes the batch record before it confirms readiness.
 It locks and claims one member, then checks its source and sends SIGTERM before it takes the next member.
 A member that cannot stop does not delay other members.
-The batch confirms all stops before it starts sessions on the target.
+Each admitted member starts its resume after its own source exits.
 On the Mac, the child waits for the parent to acknowledge readiness before it starts a move.
-If a hand move includes a held row and the caller, the parent transfers the batch before it reads source accounts.
-The child starts the watch when it records a held row and keeps the parent's deadline.
+If a move includes a held row and the caller, the parent transfers the batch before it reads source accounts.
+An automatic move writes a request for a held row before transfer when the caller belongs to the batch or requests a detached move.
+Otherwise it writes the request when it takes the row.
+A recovery error after a confirmed start can skip the resume message, journal result, request removal and group admission completion.
+The child starts the watch when it records a held row. A hand move keeps the parent's deadline.
 A separate deadline check can prove and signal holders while the move prepares or starts a free row.
 The watch drops a row as soon as the move takes it.
 Before each signal, the watch checks that the move still waits for the row.
@@ -437,7 +491,8 @@ After the wait, the move sends `SIGKILL` only to a process that still holds a pr
 If it sends no `SIGKILL`, the move checks the same process for exit again.
 Each confirmed holder exit lets the move retry that row for up to `upkeep_row_wait_seconds`.
 The move retries recovered rows one at a time. The holder check can continue while a recovered row starts.
-Once the move confirms the target account, it removes the recovered restart entry under the row lock it holds.
+The batch saves the confirmed start before it removes the restart entry under the row lock.
+A cleanup error leaves the session result and the progress record marked as moved.
 This includes a row that was already on the target account.
 If removal fails, the move reports the row and the restart record path.
 If the move cannot end a proved holder or take the row, it reports the holder when known and gives a retry command.
@@ -454,10 +509,9 @@ When the caller is in the batch, the detached child takes the held rows with the
 The parent waits up to 15 seconds for the child to confirm its start.
 Before the child confirms, it writes its own pid and process start into each claim of its parent.
 So each claim stays live through the handoff.
-An automatic move never waits for a busy row and never writes a request for it, also when its cause is "by hand".
-It reports a move to the same account as in progress.
-Other busy rows remain pending while the batch moves available members, and the pending result gives a retry command.
-The batch omits busy members from the self-move handoff.
+An automatic move waits for the job that holds a row lock. A live hand move has priority.
+The batch reports an existing move to the same account as in progress.
+A background completion with the cause "by hand" still reports a busy row at once.
 Each attempt reads the member's live account while it holds the row lock.
 If the read fails, the batch leaves the request file and writes no journal request.
 For a live source, the stop must prove the same PID and start time before it records the request.
@@ -481,7 +535,8 @@ Success removes the move's own file under the locks.
 Failure leaves the file for retry.
 Each explicit group request checks all members, including members that appear to be on the target.
 If the live account matches the target, the request clears the earlier file under the native lock.
-A busy lock makes an automatic move report the row as pending.
+At `move.stuck_seconds`, an automatic move sends SIGTERM to the confirmed holder, even if the job still makes progress.
+It sends SIGKILL if the job still holds the row after the grace period.
 A user command waits for the row, and at its limit it prints a fresh `batch --target` command for an explicit target.
 For a group request, it prints `batch --group` so the batch reads the current group target under the session lock.
 The batch creates the default `move.log` directory and its parents before it opens the log.
@@ -499,10 +554,13 @@ The command uses `--group` when the legacy report names a group.
 The journal writer rolls back an incomplete append before it releases the journal lock.
 The refusal watcher reads the row lock, and the unit watchdog holds it through recovery.
 
-The batch keeps the showrunner notices and sends one phone push for the members that still need help.
+The batch keeps the showrunner notices and sends a phone alert for members that still need help.
+A scheduled move can send an alert during a wait. It retries unconfirmed alerts at the end.
+An alert error does not stop the move.
 The push shows qualified names and gives a short command to retry pending moves.
 If the names and the phone footer exceed the push limit, the message gives a command to read the full list.
 The group and target identify the phone push for repeat suppression.
+For an automatic group selection, the key also identifies the failed sessions. Long lists use separate alerts.
 `move_alert_repeat_minutes` sets the repeat window to 1,440 minutes by default.
 A standalone resume failure uses a keyed `shutdown.restart_failed` push.
 Standalone failures, watchdog recovery, and manual retries share one active failure ID per session and account.
@@ -616,7 +674,7 @@ A completed recovery rerun restores the workers again.
 
 ## Producer launch and admission
 
-`resume morty`, `resume brain`, and `resume dwight` use `stop_resume.resume`.
+`resume <producer name>` uses `stop_resume.resume`.
 Account moves and restart share the same resume arguments, account selection, and pane launch code.
 Each producer uses its own tab in the `producers` workspace of the shared herdr session.
 `config/staff.conf` supplies the workspace through `producer_workspace`.
@@ -765,7 +823,7 @@ Prune keeps an override if an enrolled producer owns the name.
 It is separate from an admitted `StaffRow`.
 `producer_folder_root` in `config/staff.conf` defaults to `~/rust/hanadocs`.
 The first start requires `<root>/<name>/README.md`.
-Dwight uses `~/rust/hanadocs/dwight/README.md`.
+A producer named `ada` uses `~/rust/hanadocs/ada/README.md`.
 
 The first-start path uses this order:
 
@@ -1007,7 +1065,7 @@ Before a power-off, run `agents stop --all`.
 After login, run `agents restart`.
 
 `agents stop --all` selects live Claude and Codex rows on this machine from `staff.json`.
-The selection includes producers, such as brain, morty, and dwight.
+The selection includes producers, such as the List producer.
 A complete unscoped read prunes recorded rows whose sessions still run.
 Each prune checks current liveness again while it holds the row lock.
 A refused row lock preserves the entry.
@@ -1089,7 +1147,7 @@ The Linux user service sends stderr to the journal.
 Its final line includes the names and steps for unresolved sessions from the first process.
 If log setup fails, the first line gives the path and the rest of the report still appears.
 If the command needs to detach, the report gives the repair for the log error.
-For an unknown log error, Nate sends the error to the efficiency unit.
+For an unknown log error, Nate sends the error to the top-level showrunner.
 The report counts confirmed sessions out of the total, including workers.
 Restart counts sessions that resumed and sessions that already run.
 Dry runs show the count and list sessions without making changes.

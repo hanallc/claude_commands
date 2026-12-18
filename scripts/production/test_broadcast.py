@@ -313,6 +313,13 @@ class BroadcastTests(unittest.TestCase):
         _ = path.write_text(record.encode(), encoding="utf-8")
         return str(path)
 
+    def test_agents_exclude_producers_and_include_staff_sessions(self) -> None:
+        producer = entry("producer", "session:producer", role="producer")
+        self.assertFalse(broadcast.selects(broadcast.Agents(), producer))
+        self.assertTrue(broadcast.selects(broadcast.Producers(), producer, {"producer"}))
+        self.assertTrue(broadcast.selects(broadcast.AllRoles(), producer))
+        self.assertTrue(broadcast.selects(broadcast.Agents(), entry("staff", "session:staff", role="session")))
+
     def test_producers_reach_both_machines_by_current_staff_session(self) -> None:
         sender, local, peer, offline = (str(uuid4()) for _ in range(4))
         self.rows.extend([
@@ -446,10 +453,6 @@ class BroadcastTests(unittest.TestCase):
                 "review", "/run", "review", "code6"),
                     director=roster.UnderDirector("roles", "director", "session:director")),
             replace(base, name="unit-director", role="freestanding"),
-            replace(base, name="held-designer", kind="codex", role="astra-designer",
-                    assignment=roster.HeldDesignRole("designer", "/held")),
-            replace(base, name="held-reviewer", kind="codex", role="astra-reviewer",
-                    assignment=roster.HeldDesignRole("reviewer", "/held")),
         ]
         for group, expected in ((broadcast.Showrunners(), {"misleading-impl"}),
                                 (broadcast.UnitDirectors(), {"code6"}),
@@ -1821,23 +1824,16 @@ class BroadcastTests(unittest.TestCase):
                           reach=roster.CannotReceiveMessages("between turns"))
         blind = replace(entry("blind", "session:blind", role="worker"), status="running",
                         reach=roster.CannotReceiveMessages("blind reviewer"))
-        held = replace(entry("held", "", role="astra-designer", kind="codex"), status="RoleOpen",
-                       reach=roster.CannotReceiveMessages("held role; add pending messages through design_roles.py"),
-                       assignment=roster.HeldDesignRole("designer", "/fixture/design"),
-                       thread=roster.CodexThread("held-thread"))
-        reviewer = replace(held, name="reviewer", role="astra-reviewer",
-                           assignment=roster.HeldDesignRole("reviewer", "/fixture/design"),
-                           reach=roster.Messageable("codex:reviewer"))
-        self.rows = [worker, stopped, blind, reviewer]
-        self.peer_rows = [replace(row, machine="mac") for row in (waiting, held)]
+        self.rows = [worker, stopped, blind]
+        self.peer_rows = [replace(row, machine="mac") for row in (waiting,)]
         code, output, errors = self.run_main("--announcement", "--all", "Update", here=False, terminal=True)
         self.assertEqual((code, errors), (0, ""), output)
         self.assertEqual(set(self.sent_texts()), {"worker:run/running"})
         self.assertEqual(self.peer_sends(), [])
         self.assertEqual([line for line in output.splitlines() if "not sent" in line],
-                         ["\033[90m5 sessions not sent (no error)\033[0m"])
+                         ["\033[90m3 sessions not sent (no error)\033[0m"])
         self.assertNotIn("Sessions not reached", output)
-        for row in (stopped, blind, waiting, held, reviewer):
+        for row in (stopped, blind, waiting):
             self.assertNotIn(row.name, output)
 
     def test_announcement_reports_workers_with_uncertain_roster_evidence(self) -> None:

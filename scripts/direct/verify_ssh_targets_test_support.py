@@ -125,7 +125,7 @@ from unittest import mock
 
 source = Path(os.environ["TEST_SOURCE_REPO"])
 with open(source / "scripts/lib/package_root.py") as package_root: exec(package_root.read(), {"__file__": package_root.name})
-from scripts.mac_test import eligibility, offload, mac_test, claim_state
+from scripts.mac_test import command_capture, eligibility, offload, mac_test, claim_state
 from scripts.build_queue import admission_client, admission_protocol as queue_wire, execution_identity, placement
 
 args = offload.parser().parse_args(namespace=offload.CliArguments())
@@ -166,7 +166,7 @@ def complete(arguments, attempt):
     adopted_claim_ids.extend(claim.record["claim_id"] for claim in after if claim.record["pid"] == os.getpid())
     same_path = any(claim.path in before and claim.record["pid"] == os.getpid() for claim in after)
 
-def capture(arguments, deadline=offload.NO_COMMAND_TIME_LIMIT):
+def capture(arguments, deadline=command_capture.NO_COMMAND_TIME_LIMIT):
     if len(arguments) > 2 and arguments[2] in ("release", "give-back"):
         parsed = mac_test.parser().parse_args(arguments[2:], namespace=mac_test.CliArguments())
         actions.append(arguments[2])

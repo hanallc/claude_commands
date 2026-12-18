@@ -23,6 +23,7 @@ import unittest
 from unittest import mock
 from typing import Literal, TextIO, cast, override
 
+from scripts.mac_test import command_capture
 from scripts.build_queue import admission_alerts
 from scripts.build_queue import admission_state
 from scripts.alerts import switch as alert_switch
@@ -615,6 +616,74 @@ class ManualSpendingReader(service.InProcessScalerReader):
 
 
 class AwsGatePlacementTests(unittest.TestCase):
+    def test_moves_report_the_order_after_merge_tests_keep_first_place(self) -> None:
+        from scripts.build_queue.test_queue_order import move_line
+
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            now = fixture.clock.now()
+            for index, kind in enumerate((placement.STANDARD_RUN, placement.MERGE_TEST_RUN,
+                                          placement.STANDARD_RUN, placement.MERGE_TEST_RUN)):
+                request = fixture.request(since=now + index)
+                request = replace(request, identity=replace(request.identity, run_kind=kind))
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+            line = move_line(fixture)
+            merge_first, merge_second, standard_first, standard_second = [row.row_id for row in line.members]
+            moved, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "standard-to-head", standard_second, line.revision, wire.QueueHeadDrop()))
+            assert isinstance(moved, wire.QueueMoved)
+            self.assertEqual([row.row_id for row in moved.line.members],
+                             [merge_first, merge_second, standard_second, standard_first])
+            self.assertEqual(moved.new_place, 3)
+            self.assertEqual(move_line(fixture), moved.line)
+            dropped, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "merge-to-tail", merge_first, moved.line.revision, wire.QueueDrop(standard_first, "after")))
+            assert isinstance(dropped, wire.QueueMoved)
+            self.assertEqual([row.row_id for row in dropped.line.members],
+                             [merge_second, merge_first, standard_second, standard_first])
+            self.assertEqual(dropped.new_place, 2)
+            self.assertEqual(move_line(fixture), dropped.line)
+
+    def test_cross_group_moves_keep_every_row(self) -> None:
+        from scripts.build_queue.test_queue_order import move_line
+
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            now = fixture.clock.now()
+            for index, kind in enumerate((placement.MERGE_TEST_RUN, placement.MERGE_TEST_RUN,
+                                          placement.STANDARD_RUN, placement.STANDARD_RUN)):
+                request = fixture.request(since=now + index)
+                request = replace(request, identity=replace(request.identity, run_kind=kind))
+                self.assertIsInstance(fixture.server.handle_request(request)[0], wire.Wait)
+            line = move_line(fixture)
+            merge_a, merge_b, standard_a, standard_b = [row.row_id for row in line.members]
+            first, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "merge-after-standard", merge_a, line.revision, wire.QueueDrop(standard_b, "after")))
+            assert isinstance(first, wire.QueueMoved)
+            second, = fixture.server.handle_request(wire.QueueMoveRequest(
+                "standard-after-merge", standard_b, first.line.revision, wire.QueueDrop(merge_a, "after")))
+            assert isinstance(second, wire.QueueMoved)
+            self.assertEqual([row.row_id for row in second.line.members], [merge_b, merge_a, standard_b, standard_a])
+            self.assertEqual(move_line(fixture), second.line)
+            self.assertEqual((first.new_place, second.new_place), (2, 3))
+            self.assertIn("group", first.notice)
+            self.assertIn("group", second.notice)
+            self.assertEqual(wire.parse_reply(wire.encode_reply(second)), second)
+            cycle = (admission_state.QueuePin(merge_a, admission_state.QueueRowAnchor(standard_b)),
+                     admission_state.QueuePin(standard_b, admission_state.QueueRowAnchor(merge_a)))
+            order = [merge_a, merge_b, standard_a, standard_b]
+            self.assertCountEqual(service.pinned_order(order, cycle), order)
+
+    def test_merge_kind_round_trips_and_old_requests_use_the_standard_kind(self) -> None:
+        with PlacementFixture() as fixture:
+            standard = scaler_gate_request(fixture)
+            merge = replace(standard, identity=replace(standard.identity, run_kind=placement.MERGE_TEST_RUN))
+            self.assertNotIn('"run_kind"', wire.encode_request(standard))
+            self.assertEqual(wire.parse_request(wire.encode_request(standard)), standard)
+            self.assertEqual(wire.parse_request(wire.encode_request(merge)), merge)
+
     def test_an_aws_grant_needs_a_spending_answer_for_the_current_grants(self) -> None:
         """The pass never waits for the check, and a new grant makes the earlier answer unusable."""
         with PlacementFixture() as fixture:
@@ -770,7 +839,7 @@ class AwsGatePlacementTests(unittest.TestCase):
             reply, = fixture.server.handle_request(request)
             assert isinstance(reply, wire.PlacementWait), reply
             reasons = memory_feed.gate_target_reasons(targets, reply.eligibility, targets.names)
-            self.assertIn("aws: the daily spending limit is reached", reasons)
+            self.assertIn("aws: the daily spending limit has no room for this gate now", reasons)
             self.assertIn(f"natedev: {AWS_FIRST_REASON}", reasons)
 
     def test_a_cost_file_change_waits_for_a_new_check_and_never_excludes_aws(self) -> None:
@@ -2708,6 +2777,25 @@ class PlacementTests(unittest.TestCase):
                     self.assertEqual(running.placement_candidates, (
                         placement.CandidateEligibility(guest.destination, placement.TemporaryExclusion("the guest is off")),
                         placement.CandidateEligibility(local_candidate(fixture).destination, ALLOWED_HOST)))
+
+    def test_one_allowed_candidate_keeps_the_local_admission_reason(self) -> None:
+        with PlacementFixture() as fixture:
+            _ = only_admitted(fixture.server.handle_request(fixture.request(need=GIB)))
+            fixture.allow_next_start()
+            fixture.hold_starts()
+            step = placement_request(fixture)
+            _ = publish_candidate(fixture, step, placement.TemporaryExclusion("busy"))
+            candidates = (local_candidate(fixture), *step.constraints.candidates)
+            request = replace(step, constraints=replace(step.constraints, candidates=candidates))
+            reply, = fixture.connect(request).replies()
+            assert isinstance(reply, wire.PlacementWait), reply
+            assert isinstance(reply.wait, wire.Wait), reply.wait
+            self.assertIsInstance(reply.eligibility[0].eligibility, placement.AllowedHost)
+            self.assertIsNone(placement.all_targets_excluded(reply.eligibility))
+            view, = fixture.connect(wire.ViewRequest()).replies()
+            assert isinstance(view, wire.ViewReply), view
+            row, = view.reading.view.waiting
+            self.assertIsInstance(limits_view.waiting_cause(row), records.MemoryPressure)
 
     def test_a_placement_wait_row_waits_for_a_machine_choice_not_a_reading(self) -> None:
         with PlacementFixture() as fixture:
@@ -5163,6 +5251,26 @@ class PlacementTests(unittest.TestCase):
             self.assertNotIn(replacement.attempt, attempts)
             self.assertEqual(replacement.episode, request.episode)
 
+    def test_a_guest_probe_that_read_a_decline_keeps_a_newer_available_reading(self) -> None:
+        with (PlacementFixture() as fixture, mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)):
+            request = mac_linux_and_natedev_request(fixture, natedev=False)
+            key = fixture.server.host_evidence_key(request, request.constraints.candidates[0].destination)
+            _ = fixture.server.handle_request(request)
+            worker = fixture.server.host_readers[key].worker
+            assert isinstance(worker, ManualEvidenceWorker)
+            declined = publish_candidate(fixture, request, placement.TemporaryExclusion(MAC_LINUX_NO_ANSWER))
+            fixture.clock.advance(1)
+            newer: list[placement.HostEvidence] = []
+
+            def read_decline_then_publish(_key: placement.HostEvidenceKey) -> placement.HostEvidence:
+                # A slow probe read the decline; a newer reading arrives before the probe ends.
+                newer.append(publish_candidate(fixture, request))
+                return declined
+
+            fixture.server.host_probe = read_decline_then_publish
+            self.assertEqual(worker.probe_next(), key)
+            self.assertEqual(worker.evidence(key), newer[0])
+
     def test_settings_refusals_retry_after_the_provider_settings_change(self) -> None:
         for reason in ("off", "repo", "command"):
             with self.subTest(reason=reason), PlacementFixture() as fixture:
@@ -5619,11 +5727,11 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 fixture.server.host_requests[key] = request
 
                 def ssh_reply(arguments: Sequence[str],
-                              deadline: offload.CommandDeadline = offload.NO_COMMAND_TIME_LIMIT) -> offload.CommandOutput:
+                              deadline: command_capture.CommandDeadline = command_capture.NO_COMMAND_TIME_LIMIT) -> offload.CommandOutput:
                     self.assertEqual(arguments[0], "ssh")
                     self.assertEqual(arguments[-2], "fixture-box")
                     self.assertIn(free_space.IMPORTANT_USAGE_KEY, arguments[-1])
-                    self.assertIsInstance(deadline, offload.CommandTimeLimit)
+                    self.assertIsInstance(deadline, command_capture.CommandTimeLimit)
                     return offload.CommandOutput(0, "free_gib=1000\nhost=fixture-box\nrc=0\n", "")
 
                 with mock.patch.object(offload.ProcessController, "capture", side_effect=ssh_reply):
@@ -6462,7 +6570,7 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 def __init__(self, key: placement.HostEvidenceKey,
                              probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence],
                              clock: service.Clock, wake: int, interval: float, *, timeout: float,
-                             launch_gate: offload.CaptureLaunchGate | None = None) -> None:
+                             launch_gate: command_capture.CaptureLaunchGate | None = None) -> None:
                     del timeout
                     super().__init__(key, probe, clock, wake, interval, timeout=TEST_HANG_GUARD_SECS,
                                      launch_gate=launch_gate)

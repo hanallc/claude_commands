@@ -192,6 +192,48 @@ class WorktreeAttributionTests(unittest.TestCase):
             code = phase_reservation.main(args)
         return code, errors.getvalue()
 
+    def test_a_phase_worktree_keeps_the_work_name_of_its_first_reservation(self) -> None:
+        # List 3085: a second name for the same worktree made a second reservation, and berth refused the release.
+        from scripts.lib import berth_board
+
+        phases = {phase.phase: phase for phase in self.phases({"2": self.second})}
+        directory = phases["2"].directory
+        first = "reservation.2026-12-14.21:40:49"
+        ledger = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY
+        ledger.mkdir(exist_ok=True)
+        _ = (ledger / phase_reservation.SESSION_MAP_FILE).write_text(json.dumps({"identities": {
+            "fixture-session": {"reservation_id": "r1", "coordination_run_id": "c1"},
+            first: {"reservation_id": "r1", "coordination_run_id": "c1"}}}))
+        for holder, kept in ((self.second, True), (self.first, False)):
+            with self.subTest(holder=holder.name):
+                (directory / work_name.WORK_NAME_FILE).unlink(missing_ok=True)
+                shutil.rmtree(directory / phase_reservation.INSTANCE_NAMES_DIR, ignore_errors=True)
+                board = berth_board.Board((berth_board.Reservation("r1", "refs/heads/main", holder, "fixture", (),
+                                                                 "active", "blocking"),))
+                with mock.patch.object(berth_board, "read_board", return_value=board):
+                    name = phase_reservation._start_work_name(phases["2"], session_id="fixture-session")  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(name == first, kept, name)
+                self.assertEqual(work_name.read_work_name(directory), name)
+
+    def test_changed_paths_leave_out_what_the_target_already_has(self) -> None:
+        # List 3085: a baseline kept from an earlier checkout names the target's own history.
+        def git(root: Path, *command: str) -> str:
+            return subprocess.run(["git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                   *command], check=True, capture_output=True, text=True,
+                                  timeout=TEST_HANG_GUARD_SECS).stdout.strip()
+
+        baseline = git(self.second, "rev-parse", "HEAD")
+        _ = (self.main / "target.txt").write_text("target\n")
+        _ = git(self.main, "add", "target.txt")
+        _ = git(self.main, "commit", "-q", "-m", "target work")
+        _ = git(self.second, "merge", "-q", "--ff-only", "main")
+        _ = (self.second / "phase.txt").write_text("phase\n")
+        _ = git(self.second, "add", "phase.txt")
+        _ = git(self.second, "commit", "-q", "-m", "phase work")
+        self.assertEqual(phase_reservation.changed_since_baseline(self.second, baseline), ["phase.txt", "target.txt"])
+        self.assertEqual(phase_reservation.changed_since_baseline(self.second, baseline, target="refs/heads/main"),
+                         ["phase.txt"])
+
     def test_claim_records_the_model_worktree(self) -> None:
         directory = phase_reservation.phase_directory(self.session, "2")
         self.assertEqual(self.claim("2", self.second), (0, ""))
@@ -752,13 +794,18 @@ class WorktreeAttributionTests(unittest.TestCase):
         directory, missing = self.gone_checkout_phase()
         active = phase_reservation.read_state(directory)
         head = phase_reservation.commit_id(self.first, "HEAD")
+        state_path = self.session / plan_history.STATE_FILENAME
+        state = cast(dict[str, object], json.loads(state_path.read_text()))
+        state["open_phases"] = []
+        _ = state_path.write_text(json.dumps(state))
+        history = self.closed_phase_history("2", head)
+        receipt = {"event_type": "merge_receipt", "phase_id": "2", "source_checkpoint": head, "merge_commit": head}
+        _ = (history / "merge_receipts.jsonl").write_text(json.dumps(receipt) + "\n")
         original = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
-        for status in ("active", "outstanding"):
+        for status in ("released_without_checkpoint", "active"):
             with self.subTest(status=status):
                 _ = (directory / phase_reservation.STATE_FILE).write_text(json.dumps(active))
                 lifecycle_record = {"status": status}
-                if status == "outstanding":
-                    lifecycle_record["protected_tip"] = head
                 board: dict[str, object] = {"reservation_id": "stale", "lifecycle": lifecycle_record}
 
                 def run(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
@@ -768,25 +815,26 @@ class WorktreeAttributionTests(unittest.TestCase):
                     if command[1] == "board":
                         self.assertEqual(command, ["cargo-berth", "board", "--reservation", "stale", "--json"])
                         return subprocess.CompletedProcess(command, 0, json.dumps({"payload": {"data": board}}), "")
-                    self.assertEqual(command, ["cargo-berth", "resolve", "stale", "--retire-orphan", "--why",
-                                               "The phase checkout is gone.", "--json"])
+                    self.assertEqual(command, ["cargo-berth", "release", "stale", "--json"])
                     self.assertEqual(status, "active")
-                    board["lifecycle"] = {"status": "released_without_checkpoint"}
-                    return subprocess.CompletedProcess(command, 0, "", "")
+                    board["lifecycle"] = {"status": "released_after_checkpoint", "protected_tip": head,
+                                          "disposition": "integrated"}
+                    return subprocess.CompletedProcess(command, 0, json.dumps({"status": "integrated"}), "")
 
                 with (mock.patch.object(subprocess, "run", side_effect=run),
                       contextlib.redirect_stdout(io.StringIO())):
                     with self.assertRaises(phase_reservation.StateRefused) as refused:
                         _ = phase_reservation.read_phase_work_name(directory, DIRECTOR_SESSION)
                     self.assertIn(f"Phase 2 cannot read its checkout because {missing} is missing.", str(refused.exception))
-                    with self.assertRaisesRegex(phase_reservation.StateRefused, "Release proof is missing") as clear:
-                        _ = phase_reservation.clear(directory, repo=self.first)
                     commands = [match[1] for match in re.finditer(r"`([^`]+)`", str(refused.exception))]
-                    self.assertEqual([match[1] for match in re.finditer(r"`([^`]+)`", str(clear.exception))], commands)
-                    action = "Tell your showrunner. Run this only on its word: " if status == "active" else "Run "
-                    instruction = f"{action}`{commands[-2]}`. Then run `{commands[-1]}`."
-                    self.assertIn(instruction, str(refused.exception))
-                    self.assertIn(instruction, str(clear.exception))
+                    if status == "active":
+                        with self.assertRaisesRegex(phase_reservation.StateRefused, "Release proof is missing") as clear:
+                            _ = phase_reservation.clear(directory, repo=self.first)
+                        self.assertEqual([match[1] for match in re.finditer(r"`([^`]+)`", str(clear.exception))], commands)
+                        self.assertNotIn("--retire-orphan", str(refused.exception))
+                        self.assertIn("If Berth reports integrated, run", str(refused.exception))
+                        self.assertIn("If Berth refuses the release, keep the phase record.", str(refused.exception))
+                        self.assertIn("Report reservation stale and the refusal to your producer.", str(refused.exception))
                     verbs: list[str] = []
                     for command in commands:
                         argv = shlex.split(command)
@@ -797,8 +845,8 @@ class WorktreeAttributionTests(unittest.TestCase):
                         else:
                             self.assertEqual(phase_reservation.main(argv[2:]), 0)
                             verbs.append(argv[2])
-                    self.assertEqual(verbs, ["committed", "clear"] if status == "outstanding"
-                                     else ["resolve", "clear"])
+                    self.assertEqual(verbs, ["clear"] if status == "released_without_checkpoint"
+                                     else ["release", "clear"])
                     self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
 
     def test_gone_unit_home_uses_the_surviving_main_checkout_for_the_query(self) -> None:
@@ -822,24 +870,29 @@ class WorktreeAttributionTests(unittest.TestCase):
 
     def test_gone_checkout_board_query_names_the_follow_up_commands(self) -> None:
         directory, _ = self.gone_checkout_phase()
-        for lifecycle in ({}, {"status": "outstanding"}):
-            with (self.subTest(lifecycle=lifecycle),
-                  mock.patch.object(phase_reservation, "_reservation_board_data",
-                                    return_value={"reservation_id": "stale", "lifecycle": lifecycle}),
-                  self.assertRaises(phase_reservation.StateRefused) as refused):
-                phase_reservation.reset_for_start(directory, "2")
-            message = str(refused.exception)
-            commands = [shlex.split(match[1]) for match in re.finditer(r"`([^`]+)`", message)]
-            query, released, retire, active, committed, clear = commands
-            self.assertEqual(query[3:], ["cargo-berth", "board", "--reservation", "stale", "--json"])
-            self.assertEqual(released, active)
-            self.assertEqual(released[2], "clear")
-            self.assertIn("--retire-orphan", retire)
-            self.assertIn("For active, follow these steps. Tell your showrunner. Run this only on its word:", message)
-            self.assertEqual(committed[2], "committed")
-            self.assertEqual(committed[-2:], ["--commit", "$tip"])
-            self.assertEqual(clear[2], "clear")
-            self.assertEqual(clear[-2:], ["--released", "$tip"])
+        with (mock.patch.object(phase_reservation, "_reservation_board_data", return_value={}),
+              self.assertRaises(phase_reservation.StateRefused) as refused):
+            phase_reservation.reset_for_start(directory, "2")
+        message = str(refused.exception)
+        query, released, release, active = [shlex.split(command) for command in message.split("`")[1::2]]
+        self.assertEqual(query[3:], ["cargo-berth", "board", "--reservation", "stale", "--json"])
+        self.assertEqual(released, active)
+        self.assertEqual(released[2], "clear")
+        self.assertEqual(release, ["cd", str(self.first), "&&", "cargo-berth", "release", "stale", "--json"])
+        self.assertNotIn("--retire-orphan", message)
+        self.assertIn("For active, follow these steps. Run", message)
+        self.assertIn("Report reservation stale and the refusal to your producer.", message)
+
+    def test_gone_checkout_keeps_an_outstanding_reservation_even_with_a_tip(self) -> None:
+        directory, _ = self.gone_checkout_phase()
+        board = {"reservation_id": "stale", "lifecycle": {"status": "outstanding",
+                 "protected_tip": phase_reservation.commit_id(self.first, "HEAD")}}
+        with (mock.patch.object(phase_reservation, "_reservation_board_data", return_value=board),
+              self.assertRaisesRegex(phase_reservation.StateRefused, "outstanding") as refused):
+            _ = phase_reservation.clear(directory)
+        self.assertNotIn("--released", str(refused.exception))
+        self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
+        self.assertFalse((directory / phase_reservation.RELEASED_FILE).exists())
 
     def test_gone_checkout_refusal_keeps_its_path_when_staff_is_unreadable(self) -> None:
         directory, missing = self.gone_checkout_phase()
@@ -865,7 +918,8 @@ class WorktreeAttributionTests(unittest.TestCase):
                 line, = errors.getvalue().splitlines()
                 self.assertIn("Phase handoff skipped: Phase 2", line)
                 if kind == phase_reservation.ACTIVE:
-                    self.assertRegex(line, r"Tell your showrunner\. Run this only on its word: `[^`]+ --retire-orphan ")
+                    self.assertIn("cargo-berth release stale --json", line)
+                    self.assertNotIn("--retire-orphan", line)
                 else:
                     self.assertIn(f"--released {head}", line)
 
@@ -874,13 +928,13 @@ class WorktreeAttributionTests(unittest.TestCase):
         _ = phase_reservation.enroll(directory, "1", "board_ready")
         checkpoint = phase_reservation.commit_id(self.first, "HEAD")
         self.assertTrue(phase_reservation.record_active(directory, phase_reservation.Acquisition("r1", "c1", checkpoint)))
-        board = {"reservation_id": "r1", "lifecycle": {"status": "outstanding", "protected_tip": checkpoint}}
+        board = {"reservation_id": "r1", "lifecycle": {"status": "released_after_checkpoint", "protected_tip": checkpoint}}
         with (mock.patch.object(phase_reservation, "_reservation_board_data", return_value=board),
               self.assertRaises(phase_reservation.StateRefused) as refused):
             phase_reservation.reset_for_start(directory, "1")
         command = ["committed", "--session-dir", str(self.session), "--phase", "1", "--repo", str(self.first),
                    "--commit", checkpoint]
-        self.assertIn("Phase 1 still records Active. Berth reports outstanding for reservation r1.",
+        self.assertIn("Phase 1 still records Active. Berth reports released_after_checkpoint for reservation r1.",
                       str(refused.exception))
         self.assertIn(shlex.join(["python3", phase_reservation.__file__, *command]), str(refused.exception))
         self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
@@ -889,20 +943,12 @@ class WorktreeAttributionTests(unittest.TestCase):
         self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.PENDING)
 
     def test_clear_matches_the_closed_phase_checkpoint_to_the_merge_tip(self) -> None:
-        phase = "berth-2562"
-        reservation = "01a25692-9bbe-7182-b112-729e2bd6d7a8"
-        run_id = "01a25691-775a-7f52-aee9-e8e97224c0e0"
-        directory = phase_reservation.phase_directory(self.session, phase)
-        _ = phase_reservation.enroll(directory, phase, "board_ready")
-        head = phase_reservation.commit_id(self.first, "HEAD")
-        self.assertTrue(phase_reservation.record_active(directory, phase_reservation.Acquisition(reservation, run_id, head)))
-        commits: list[str] = []
-        for message in ("checkpoint", "merge"):
-            _ = subprocess.run(["git", "-C", str(self.first), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-                                "commit", "-q", "--allow-empty", "-m", message], check=True, capture_output=True,
-                               timeout=TEST_HANG_GUARD_SECS)
-            commits.append(phase_reservation.commit_id(self.first, "HEAD"))
-        checkpoint, merged = commits
+        self.check_closed_phase_release(self.first)
+
+    def test_clear_confirms_a_released_phase_after_its_checkout_disappears(self) -> None:
+        self.check_closed_phase_release(self.second / "gone")
+
+    def closed_phase_history(self, phase: str, checkpoint: str) -> Path:
         history = self.session / "history"
         _ = self.enterContext(cast(contextlib.AbstractContextManager[object],
                                    mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(history)})))
@@ -913,6 +959,25 @@ class WorktreeAttributionTests(unittest.TestCase):
                   {"event_type": "checkpoint", "checkpoint_commit": checkpoint, **fields},
                   {"event_type": "phase_finished", "status": "completed", **fields}]
         _ = events_path.write_text("".join(json.dumps(event) + "\n" for event in events))
+        return history
+
+    def check_closed_phase_release(self, checkout: Path) -> None:
+        phase = "berth-2562"
+        reservation = "01a25692-9bbe-7182-b112-729e2bd6d7a8"
+        run_id = "01a25691-775a-7f52-aee9-e8e97224c0e0"
+        directory = phase_reservation.phase_directory(self.session, phase)
+        _ = phase_reservation.enroll(directory, phase, "board_ready")
+        head = phase_reservation.commit_id(self.first, "HEAD")
+        self.assertTrue(phase_reservation.record_active(directory, phase_reservation.Acquisition(reservation, run_id, head)))
+        _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(checkout))
+        commits: list[str] = []
+        for message in ("checkpoint", "merge"):
+            _ = subprocess.run(["git", "-C", str(self.first), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                "commit", "-q", "--allow-empty", "-m", message], check=True, capture_output=True,
+                               timeout=TEST_HANG_GUARD_SECS)
+            commits.append(phase_reservation.commit_id(self.first, "HEAD"))
+        checkpoint, merged = commits
+        history = self.closed_phase_history(phase, checkpoint)
         board = {"reservation_id": reservation, "lifecycle": {"status": "released_after_checkpoint",
                  "protected_tip": merged, "disposition": "integrated"}}
         state_file = directory / phase_reservation.STATE_FILE
@@ -922,15 +987,15 @@ class WorktreeAttributionTests(unittest.TestCase):
         receipts = history / "merge_receipts.jsonl"
         with mock.patch.object(phase_reservation, "_reservation_board_data", return_value=board) as query:
             with self.assertRaisesRegex(phase_reservation.StateRefused, "No merge receipt"):
-                _ = phase_reservation.clear(directory, repo=self.first)
+                _ = phase_reservation.clear(directory, repo=checkout)
             _ = receipts.write_text(json.dumps({**receipt, "merge_commit": head}) + "\n")
             with self.assertRaisesRegex(phase_reservation.StateRefused, "No merge receipt"):
-                _ = phase_reservation.clear(directory, repo=self.first)
+                _ = phase_reservation.clear(directory, repo=checkout)
             self.assertTrue(state_file.exists())
             self.assertFalse(marker.exists())
 
             _ = receipts.write_text(json.dumps(receipt) + "\n")
-            self.assertTrue(phase_reservation.clear(directory, repo=self.first))
+            self.assertTrue(phase_reservation.clear(directory, repo=checkout))
             self.assertFalse(state_file.exists())
             self.assertEqual(marker.read_text().strip(), checkpoint)
             query.assert_called_with(self.first, reservation)
@@ -1420,6 +1485,24 @@ class WorktreeAttributionTests(unittest.TestCase):
         self.assertEqual(code, 0)
         check.assert_called_once_with(self.first, ["changed.txt"], mock.ANY)
         self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
+
+    def test_checkpoint_claims_every_changed_file_for_an_active_phase(self) -> None:
+        directory = phase_reservation.phase_directory(self.session, "1")
+        _ = phase_reservation.enroll(directory, "1", "board_ready")
+        self.assertEqual(self.claim("1", self.first), (0, ""))
+        held = phase_reservation.Acquisition("r1", "c1", phase_reservation.commit_id(self.first, "HEAD"))
+        self.assertTrue(phase_reservation.record_active(directory, held))
+        _ = (directory / phase_reservation.FILES_FILE).write_text("first.txt\n")
+        _ = (self.first / "first.txt").write_text("first edit")
+        _ = subprocess.run(["git", "-C", str(self.first), "add", "first.txt"], check=True)
+        _ = (self.first / "later.txt").write_text("later edit")
+        answer = phase_reservation.CheckAnswer(phase_reservation.CLEAR, "", held)
+        with (mock.patch.object(phase_reservation, "lifecycle", return_value="active"),
+              mock.patch.object(phase_reservation, "check", return_value=answer) as check,
+              contextlib.redirect_stdout(io.StringIO())):
+            self.assertEqual(phase_reservation.main(["record-active", "--session-dir", str(self.session),
+                                                    "--phase", "1", "--repo", str(self.first)]), 0)
+        check.assert_called_once_with(self.first, ["first.txt", "later.txt"], mock.ANY)
 
     def test_record_active_reports_unmapped_and_sibling_reservations(self) -> None:
         phase, sibling = self.phases({"1": self.first, "2": self.first})
@@ -2710,7 +2793,7 @@ class PhaseRepairTests(unittest.TestCase):
         _ = (self.directory / phase_reservation.BASELINE_FILE).write_text(head + "\n")
         _ = (self.directory / phase_reservation.BASELINE_STATUS_FILE).write_text("?? existing.txt\n")
         _ = (self.directory / phase_reservation.FILES_FILE).write_text("changed.txt\n")
-        for status in ("released_after_checkpoint", "outstanding"):
+        for status in phase_reservation.CHECKPOINT_RELEASED:
             for mapping, post_failure in (({}, False), ({name: "r1"}, False), ({}, True)):
                 with self.subTest(status=status, mapping=mapping, post_failure=post_failure):
                     for path in (self.directory / phase_reservation.STATE_FILE,
@@ -2790,7 +2873,7 @@ class PhaseRepairTests(unittest.TestCase):
                     self.assertEqual((self.root / "posts.log").read_text().splitlines(), posts)
 
     def test_an_active_record_without_checkpoint_release_proof_keeps_its_files(self) -> None:
-        for case in ("release_marker", "unreadable_board", "released", "unknown", "finished_phase", "unreadable_mapping"):
+        for case in ("release_marker", "unreadable_board", "released", "outstanding", "unknown", "finished_phase", "unreadable_mapping"):
             with self.subTest(case=case):
                 self.recorder_phases("34h")
                 self.map_sessions({})
@@ -2955,7 +3038,7 @@ elif sys.argv[1] == "release":
         print(json.dumps({"message": "ledger busy"}))
         sys.exit(6)
     head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-    board[sys.argv[2]] = {"status": "outstanding", "protected_tip": head}
+    board[sys.argv[2]] = {"status": "released_after_checkpoint", "protected_tip": head}
     json.dump(board, open(os.environ["HELD_BOARD"], "w"))
     print(json.dumps({"payload": {"data": {"status": "checkpointed"}}}))
 else:

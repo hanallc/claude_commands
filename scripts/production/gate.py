@@ -57,7 +57,6 @@ import compileall
 import fcntl
 from functools import cache, partial
 import hashlib
-import inspect
 from importlib import import_module
 import importlib.util
 import json
@@ -191,9 +190,6 @@ class GateArguments(argparse.Namespace):
     body: str = "The full suite verified this checkpoint."
     promote: bool = False
     main_repo: str = "~/.claude"
-    ssh: str = "ssh"
-    mac_host: str = "mac"
-    mac_repo: str = "~/.claude"
     module_time_limit_s: float = DEFAULT_MODULE_TIME_LIMIT_S
     affected: bool = False
     tests_only: bool = False
@@ -2157,6 +2153,49 @@ def report_selection(selection: AffectedSelection | FullSuite, total: int) -> No
         print(", ".join(f"{path.parent.name}/{path.name}" for path in selection.modules) or "(none)", flush=True)
 
 
+def placement_selection_file(repo: Path) -> Path | None:
+    """The queue keeps one assignment file across attempts, even when it starts a new gate process."""
+    path = os.environ.get("BUILDLOG_PLACEMENT_FILE")
+    if not path or not isinstance(routed_gate_tree(repo), RoutedGateTree):
+        return None
+    return Path(path + ".selection")
+
+
+def placement_selection(ledger: PassedTreeLedger, paths: list[Path], dirty: set[str]) -> AffectedSelection | FullSuite:
+    repo = ledger.repo
+    saved = placement_selection_file(repo)
+    if saved is None:
+        return select_affected(repo, ledger.certified_base(), paths, dirty, state_dir=gate_state_dir())
+
+    # Bind the list to the request and the exact checkout. Refuse a changed input on a replacement target.
+    routed = routed_gate_tree(repo)
+    assert isinstance(routed, RoutedGateTree)
+    commit = ledger.tree.commit if isinstance(ledger.tree, CleanTestTree) else checked_git(repo, "rev-parse", "HEAD")
+    names = {str(path.relative_to(repo)): path for path in paths}
+    inputs = [os.environ["BUILDLOG_PLACEMENT_EPISODE"], str(repo), commit, routed.tree, sorted(dirty), sorted(names)]
+    if not saved.exists():
+        selection = select_affected(repo, ledger.certified_base(), paths, dirty, state_dir=gate_state_dir())
+        result: object = selection.reason if isinstance(selection, FullSuite) else [
+            selection.base.commit, selection.base.at, selection.changed_files,
+            [str(path.relative_to(repo)) for path in selection.modules]]
+        if create_text_atomic(saved, json.dumps([inputs, result])):
+            return selection
+
+    try:
+        previous, result = cast(tuple[object, object], json.loads(saved.read_text()))
+        if previous != inputs:
+            raise GateRefused("The checkout or module list changed between gate attempts")
+        if isinstance(result, str):
+            return FullSuite(result)
+        base, at, changed, selected = cast(tuple[object, object, object, object], result)
+        if not isinstance(base, str) or not isinstance(at, str):
+            raise ValueError("invalid certified base")
+        return AffectedSelection(CertifiedBase(base, at), affected_modules.scan_strings(changed),
+                                 tuple(names[name] for name in affected_modules.scan_strings(selected)))
+    except (KeyError, ValueError, TypeError) as error:
+        raise GateRefused(f"Cannot read the gate selection from {saved}: {error}") from error
+
+
 def select_targeted_modules(repo: Path, tested_tree: CleanTestTree | UnrecordableTestTree,
                             modules: Sequence[tuple[str, Path]], *,
                             source: Literal["tests-only", "checkpoint"] = "tests-only"
@@ -2166,10 +2205,7 @@ def select_targeted_modules(repo: Path, tested_tree: CleanTestTree | Unrecordabl
         raise GateRefused("the test list is empty")
     ledger = PassedTreeLedger(repo, source, tested_tree, sorted({suite for suite, _ in modules}))
     dirty = set(tested_tree.dirty_paths) if isinstance(tested_tree, UnrecordableTestTree) else set[str]()
-    base = ledger.certified_base()
-    paths = [path for _, path in modules]
-    state_dir = gate_state_dir()
-    selection = select_affected(repo, base, paths, dirty, state_dir=state_dir)
+    selection = placement_selection(ledger, [path for _, path in modules], dirty)
     report_selection(selection, len(modules))
     return selection, ledger
 
@@ -2568,7 +2604,9 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         ledger = PassedTreeLedger(repo, source, tested_tree, suites)
         if isinstance(selected, AllModules):
             required = full_required() if mode is SuiteMode.GATE else NO_FULL_RUN_REQUIRED
-            reused = not full and isinstance(required, NoFullRunRequired) and ledger.reuse()
+            saved = placement_selection_file(repo) if mode is SuiteMode.TARGETED else None
+            reused = (not full and isinstance(required, NoFullRunRequired)
+                      and (saved is None or not saved.exists()) and ledger.reuse())
             selection = FullSuite("passed tree reused")
             if not reused:
                 if isinstance(required, FullSuite):
@@ -3198,15 +3236,6 @@ def check_promotion(repo: Path, target: str) -> None:
             raise GateRefused(refusal)
 
 
-def promotion_tracked_check() -> str:
-    """Send the same function to a Mac without repository Python modules."""
-    return ("import json, os, stat, subprocess, sys, tempfile\nfrom pathlib import Path\n"
-            + inspect.getsource(matching_worktree_entries)
-            + inspect.getsource(promotion_edit_conflict)
-            + "reason = promotion_edit_conflict(Path.cwd(), *sys.argv[1:3])\n"
-            + "if reason: print(reason)\nraise SystemExit(bool(reason))\n")
-
-
 @dataclass(frozen=True)
 class RecordedPush:
     """The gate's exact local commit and the source and base that produced it."""
@@ -3289,9 +3318,7 @@ def checkpoint_retry_record(repo: Path, origin: str, checkpoint: str, head: str,
 
 def promote(args: GateArguments, *, release_lock_wait_s: float = RELEASE_LOCK_WAIT_S,
             release_lock_poll_s: float = 0.2) -> None:
-    from scripts.lib import waiting_rows
-    from scripts.lib import land_main
-    from scripts.lib import main_push_lock, waiting_rows
+    from scripts.lib import land_main, main_push_lock, waiting_rows
     from scripts.production import change_review, promotion
     from scripts.production.checkpoint_gate import Stop
 
@@ -3341,49 +3368,12 @@ def promote(args: GateArguments, *, release_lock_wait_s: float = RELEASE_LOCK_WA
 
         try:
             if args.legacy_direct_main:
-                published = promotion.publish_legacy_main(source, target, install,
-                                                          change_review.production_doc(args.production))
+                _ = promotion.publish_legacy_main(source, target, install, change_review.production_doc(args.production))
             else:
                 document = change_review.production_doc(args.production)
-                published = promotion.publish(promotion.CollectedCi(document), source, args.merge_branch, target, install)
+                _ = promotion.publish(promotion.CollectedCi(document), source, args.merge_branch, target, install)
         except (Stop, change_review.ChangeReviewError, land_main.LandError, ValueError) as error:
             raise GateRefused(str(error)) from error
-    promote_mac(args, main_repo, published)
-
-
-def promote_mac(args: GateArguments, main_repo: Path, published: promotion.PublishedMain) -> None:
-    from scripts.lib import waiting_rows
-    from scripts.agents import remote
-    from scripts.mac_test import mac_transport
-
-    promoted = published.sha
-    # Retain shell expansion of ~, while quoting arbitrary non-home paths.
-    mac_repo = str(args.mac_repo)
-    remote_path = '"$HOME"/' + shlex.quote(mac_repo[2:]) if mac_repo.startswith("~/") else shlex.quote(mac_repo)
-    check = "python3 -c " + shlex.quote(promotion_tracked_check()) + f" {shlex.quote(promoted)}"
-    waiting = shlex.quote(waiting_rows.WAITING_PATHS)
-    remote = (f"(cd {remote_path} && "
-              "git fetch -q origin +refs/heads/main:refs/remotes/origin/main && "
-              f"if git merge-base --is-ancestor {shlex.quote(promoted)} HEAD; then "
-              "if [ -f scripts/lib/waiting_rows.py ]; "
-              "then scripts/lib/py scripts/lib/waiting_rows.py fast-forward HEAD; fi; "
-              "elif [ -f scripts/lib/waiting_rows.py ]; "
-              f"then {check} {waiting} && scripts/lib/py scripts/lib/waiting_rows.py fast-forward {shlex.quote(promoted)}; "
-              f"else {check} && git merge --ff-only -q {shlex.quote(promoted)}; fi); rc=$?; "
-              "printf 'ff_rc=%s\\n' \"$rc\"; exit 0")
-    try:
-        result = mac_transport.run_mac_command([args.ssh, args.mac_host], remote,
-            lambda argv: subprocess.run(argv, cwd=main_repo, stdin=subprocess.DEVNULL, capture_output=True,
-                                        check=False, timeout=25),
-            marker=mac_transport.MacStatusMarker.FAST_FORWARD)
-    except (GateRefused, KeyboardInterrupt, OSError, subprocess.SubprocessError) as error:
-        raise GateRefused(f"main promoted to {promoted}; Mac fast-forward failed: {error}") from error
-    print(result.stdout, end="", flush=True)
-    if not isinstance(result, mac_transport.MacCommandExited) or result.status != 0:
-        detail = "; ".join(result.stdout.splitlines() + result.stderr.splitlines())
-        status = (f"ff_rc={result.status}" if isinstance(result, mac_transport.MacCommandExited)
-                  else f"no confirmed status (SSH exit={result.ssh_status})")
-        raise GateRefused(f"main promoted to {promoted}; Mac fast-forward failed: {status}; {detail}; the claude-sync job on the Mac retries within 15 minutes")
 
 
 @contextmanager
@@ -4027,10 +4017,22 @@ def send_nightly_red(directory: Path, result: NightlyRedResult) -> bool:
     return True
 
 
+def _caller_production(record: staff.StaffSnapshot) -> staff.StaffRow | None:
+    """Find the showrunner above the calling session, or None when the caller has no staff row."""
+    from scripts.production import staff
+    from scripts.production.development_roles import base_kind
+
+    member = record.by_current_session(staff.caller_identity())
+    while member is not None and base_kind(member.kind) != "showrunner":
+        member = record.parent_of(member)
+    return member
+
+
 def assign_nightly_red(unit: str, identity: str = "") -> int:
     from scripts.production import staff
     record = staff.snapshot()
-    row = record.by_member_reference(unit) or record.by_path(unit if "/" in unit else f"sdlc/{unit}")
+    production = None if "/" in unit else _caller_production(record)
+    row = record.by_member_reference(unit) or record.by_path(unit if production is None else f"{production.name}/{unit}")
     if row is None or row.kind != "unit" or record.parent_of(row) is None:
         raise GateRefused(f"{unit}: choose a unit director by staff ID or <production>/<unit> path")
     if re.fullmatch(r"[a-zA-Z0-9_-]+", identity) and (gate_state_dir() / "main-red" / f"{identity}.json").is_file():
@@ -5809,8 +5811,10 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
             if isinstance(tested_tree, CleanTestTree) and tested_tree.tree != routed.tree:
                 raise GateRefused("The checkout changed before test selection")
             modules = discover_test_modules(repo)
+            saved = placement_selection_file(repo)
+            retry = saved is not None and saved.exists()
             selection, ledger = select_targeted_modules(repo, tested_tree, modules, source=source)
-            if ledger.reuse(report=not type_dirs):
+            if not retry and ledger.reuse(report=not type_dirs):
                 if type_dirs and isinstance(target, MacLinuxAssignment):
                     return run_selected(TreeSelection((), routed.tree), NoGateRecord())
                 return finish_remote(GateRun((), 0.0, 0.0, tests_reused=True))
@@ -5889,7 +5893,7 @@ def run_named_modules(repo: Path, names: Sequence[str], mode: SuiteMode, *,
     """Run the named modules through shared admission, with the hold exemption for the configured unit.
 
     The unit identity is not proof against a session that claims to be that unit.
-    It is the same trust that the run limit exemption uses, and builds accepts it.
+    It is the same trust that the run limit exemption uses.
     """
     from scripts.lint import memory_admit
     if (isinstance(local_grant, NoLocalGateGrant) and not GATE_CHOSE_NATEDEV.get()
@@ -5996,9 +6000,6 @@ def parse_gate_arguments(arguments: Sequence[str], parser: argparse.ArgumentPars
                             help="the production staff name (default: the calling showrunner's)")
     _ = parser.add_argument("--promote", action="store_true")
     _ = parser.add_argument("--main-repo", "--main-checkout", default=GateArguments.main_repo)
-    _ = parser.add_argument("--ssh", default=GateArguments.ssh)
-    _ = parser.add_argument("--mac-host", default=GateArguments.mac_host)
-    _ = parser.add_argument("--mac-repo", default=GateArguments.mac_repo)
     _ = parser.add_argument("--tests-only", action="store_true")
     _ = parser.add_argument("--affected", action="store_true", help="run affected tests in a temporary test folder")
     _ = parser.add_argument("--nightly", action="store_true", help="fetch and fully test origin/<merge-branch> in a shared clone")
@@ -6008,7 +6009,7 @@ def parse_gate_arguments(arguments: Sequence[str], parser: argparse.ArgumentPars
     _ = parser.add_argument("--nightly-report", action="store_true",
                             help="report the scheduled type check to the production owner")
     _ = parser.add_argument("--promote-only", action="store_true",
-                            help="promote origin/<merge-branch> to main and the Mac with a collected CI verdict")
+                            help="promote origin/<merge-branch> to main with a collected CI verdict")
     _ = parser.add_argument(OUTSIDE_DAILY_LIMIT_FLAG, dest="daily_limit_words", default="",
                             help="nate's words that put this run outside daily_limit_usd; monthly_limit_usd still counts it")
     args = parser.parse_args(arguments, namespace=GateArguments(repo=repo_default))

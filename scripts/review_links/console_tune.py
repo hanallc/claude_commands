@@ -191,7 +191,8 @@ def stage_build_limit(key: str, value: str, shown_value: str, local_time: str) -
         check_displayed(current)
         return (f"{tune.SUBJECT}{document}): {key} {current} -> {value}\n\n"
                 f"The user changed {key} on the Builds page.\n\n"
-                f"User-Approved: Save on the Builds page, {local_time}, {key} {current} to {value}")
+                f"User-Approved: Save on the Builds page, {local_time}, {key} {current} to {value}\n"
+                f"Changed-By: {tune.ON_THE_CONSOLE}")
 
     saved = live_settings.stage_save(live_settings.WaitingChange(document, key, value, ""), describe=describe)
     if isinstance(saved, live_settings.UnchangedSave):
@@ -239,7 +240,7 @@ def publish_credit_use(label: str, value: str, *, why: str, user_words: str) -> 
 
 def _publish(command: tuple[str, ...], *, why: str, user_words: str) -> Saved | SaveFailed:
     try:
-        done = subprocess.run((*command, "--why", why, "--user-words", user_words),
+        done = subprocess.run((*command, "--why", why, "--user-words", user_words, "--changed-by", tune.ON_THE_CONSOLE),
                               capture_output=True, text=True, check=False)
     except OSError as error:
         return SaveFailed(" ".join(str(error).split()))
@@ -267,13 +268,15 @@ def main(arguments: list[str] | None = None) -> int:
     _ = parser.add_argument("value", choices=("on", "off"))
     _ = parser.add_argument("--why", required=True)
     _ = parser.add_argument("--user-words", required=True)
+    tune.add_changed_by(parser)
     try:
         args = parser.parse_args(argv, namespace=tune.RequestedValueChange())
         account = live_settings.credit_use_account(args.credit_use_for or "")
         if isinstance(account, InvalidAccountLabel):
             raise conf.Unusable("Use a codexN label or a claudeN label for credit use.")
         args.file, args.key = live_settings.CREDIT_USE_STEM, live_settings.credit_use_key(account.tool)
-        for name, value in (("--why", args.why), ("--user-words", args.user_words)):
+        argv = tune.with_changed_by(args, argv)
+        for name, value in (("--why", args.why), ("--user-words", args.user_words), ("--changed-by", args.changed_by)):
             if not value.strip() or "\n" in value or "\r" in value:
                 raise conf.Unusable(f"{name} must be one nonempty line")
         if platform.system() == "Darwin":

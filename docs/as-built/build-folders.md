@@ -2,6 +2,8 @@
 
 Editable source lives under `~/worktrees`. Cargo output lives under the configured build root. Fixed-commit tests use numbered copies with their own Cargo output. The same folder lock protects each numbered copy during use and removal.
 
+All cleanup tools keep `roots.archive` and its contents, even when a repository has the same name.
+
 Verify checks Cargo output placement before it runs Cargo metadata or starts a build.
 Verify keeps an existing target under the configured build root, including worktree output links and numbered copy targets.
 For other checkouts, Verify allocates `<build root>/<repo>/.verify/w-<checkout-path hash>` through `build_folders.py`.
@@ -540,7 +542,23 @@ Rule A: an ended session folder goes whole. The session ended when all of these 
 5. No process of this user uses a path in the folder. As on `/build`, the scan (`finished_output.user_process_uses`)
    reads only this user's processes, and a process that it cannot read does not count (nate, Dec 14).
    Session folders belong to this user, and root and service processes do not work in them.
-6. Each Git repository in the folder holds no work that is not on a remote. A bare repository keeps the folder.
+6. Each Git repository has a clean work tree and no stash. The sweep keeps a folder with a bare repository.
+   A symbolic link at `.git` or at the repository’s `HEAD` keeps the folder.
+   The sweep keeps a repository with an assume-unchanged or skip-worktree index entry.
+   Every commit from `HEAD`, local branches and the repository's own tags must be reachable from a main branch.
+   Use `refs/remotes/<remote>/main`, or `refs/remotes/<remote>/master` if that remote has no main.
+   The remote name must come from `git remote`.
+   For a file remote, use the source's `refs/heads/main`, or `refs/heads/master` if the source has no main.
+   The temporary sweep uses the same Git check.
+7. The folder has no loose regular file at any depth. The sweep skips links and keeps unreadable folders.
+   The sweep exempts tracked files in a saved repository and its `.git` marker.
+   The Git directory and the shared Git directory use the same metadata list.
+   It includes `HEAD`, `config`, `description`, `index`, `packed-refs`, `FETCH_HEAD`, `ORIG_HEAD`, and `COMMIT_EDITMSG`.
+   It also includes `shallow`, `info/exclude`, `info/refs`, `objects/`, `refs/`, `logs/`, and `hooks/*.sample`.
+   A directory with a regular `CACHEDIR.TAG` exempts the files below it.
+   The first line of the tag must be exactly `Signature: 8a477f597d28d172789f06886806bc55`.
+   A cache exemption stops at a repository root. Only the metadata list applies inside Git directories.
+   An invalid tag is loose. A Git ignored file is loose outside a valid cache.
 
 Rule B: in each other folder, only an old Cargo target of a clone goes, by the finished-build-folder rule.
 A clone is a folder one to three levels below `<session root>/<folder>` that holds `.git` and `Cargo.toml`.
@@ -553,7 +571,7 @@ and `kept <path>: <reason>` for each other folder and target.
 Session rows stay report rows until the session proof record exists, as the Mac rows wait for the macOS sandbox proof.
 Until then `removal.mode=remove` removes in `/build` and prints `session sweep: report only. The session proof record is missing or invalid.`
 With the record, session rows also wait for nate's approval of `session` ("nate's approval of each kind" below).
-After the tests are on main and testcut passed three report runs in a row, `scripts/lint/sweep.py prove session <list> <list> <list>`
+After the tests are on main and three report runs in a row passed, `scripts/lint/sweep.py prove session <list> <list> <list>`
 writes `session-removal-proof.json` in the sweep state folder. It names the three removal lists; each must be in the removal list folder and hold a session row.
 `sweep.py prove old-unit <list> <list> <list>` writes the kind 3 record the same way (`scripts/lib/removal_proof.py`).
 A session record that the earlier `session_sweep.py prove` wrote has the same path and form, so it stays valid with no new prove step.
@@ -864,6 +882,33 @@ The command checks those refs in the origin. It keeps the clone if any save, pus
 The clone check reads Git object alternates under `~/rust`, `~/worktrees`, and the configured build root.
 It skips absent rows before it resolves repository paths.
 The check reads the immediate children of `~/rust`. It scans the other two roots to seven levels.
+
+## Mirror receive
+
+The receiver checks the executable and destination before it takes a lease or recovers a stage.
+The receiver needs no activation record.
+The receiver checks the move lease.
+It opens existing path components without following symbolic links.
+The configured Mac mirror root can be a symbolic link.
+The receiver checks the identity of the directory that the configured root selects.
+A fixed offload receive checks the holder receipt, the held dispatch fence, and the checkout identity.
+
+The receiver takes the Mac repository group hold before the publication and mirror leases.
+The destination must have a publication name.
+The receiver checks that the move lease covers that name before it creates parents or changes metadata.
+Recovery closes the shared descriptor that the launcher transferred.
+The launcher repeats the checks and takes the exclusive group lease.
+Another shared holder blocks recovery and keeps the pending authority intact.
+The receiver starts the command in the pinned checkout.
+An rsync receiver uses a relative destination in that checkout.
+The receiver checks that it can inspect process groups before it starts the transfer.
+It holds the leases while it checks for active children after the leader exits.
+Before transfer, a separate process takes copies of the lease descriptors.
+If a scan fails or cleanup exceeds its time limit, the receiver sends a stop signal and reports failure.
+The separate process then holds the leases until the kernel reports that the group no longer exists.
+A disconnect interrupts the transfer only if the group still has active members.
+If the leader returned success and the group ended, the order of the two pipe closures does not affect success.
+It retires recovered removal authority after the transfer succeeds.
 
 ## Publication root record
 

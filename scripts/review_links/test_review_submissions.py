@@ -27,6 +27,7 @@ from typing import TextIO, cast, final, override
 from unittest.mock import patch
 from urllib.parse import urlencode
 
+from scripts.production.question_test_support import legacy_question_store
 from scripts.production import list_destination
 from scripts.console_text.test_support import accepting_console_text
 from scripts.agents import pane_record
@@ -43,7 +44,7 @@ from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import change_browser, change_page, image_store, new_item_dialog, page_frame, question_record, reply_proofs, reply_tokens, review_actions, review_events, review_items, review_later, review_page, review_submissions as submissions
 
 OWNER = staff.StaffId("builds-staff")
-PRODUCER = staff.StaffId("producer-staff")
+PRODUCER = staff.StaffId("01a00000-0000-7000-8000-0000000000f6")
 PNG = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAHUlEQVQ4y2O0bH/6n4ECwESJ5lEDRg0YNWAwGQAA9/QCxAu8SdgAAAAASUVORK5CYII="
 IMAGE = submissions.PastedImage("image/png", PNG)
 EVIDENCE = submissions.BuildStepEvidence(
@@ -153,7 +154,7 @@ class ReviewSubmissionTests(unittest.TestCase):
 
     def test_scheduled_alert_asks_the_showrunner_to_relay_the_notice_after_retry(self) -> None:
         _ = write_config_fixture(conf.path("review_links"),
-            "review_attachments_root=attachments\ndelivery_tries=1\ndelivery_pause_seconds=0\n"
+            "review_attachments_root=attachments\n"
             + "unrouted_alert_recipient=unrouted-alerts\nunrouted_alert_retry_seconds=5\n")
         root = self.root / "review"
         draft = new_item_dialog.ScheduledDraftId("s1-" + "a" * 32)
@@ -208,6 +209,19 @@ class ReviewSubmissionTests(unittest.TestCase):
                                                         review_items.ReviewState.OPEN))
         self.assertEqual(row.log[-1].words, 'Answer: '+answer)
         self.assertEqual(row.response, submissions.QuestionResponse(payload.words, answer, row.log[-1].time))
+
+    def test_scoped_question_reply_holds_the_exchange_lock(self) -> None:
+        saved = submissions.submit(request(submissions.SubmissionKind.QUESTION))
+        reference = reply_tokens.exchange_id(reply_tokens.digest(reply_tokens.RawReplyToken(saved.reply_token)))
+        path = question_record.lock_path(saved.path, reference)
+
+        def save() -> bool:
+            with file_lock.exclusive(path, wait=False) as lock:
+                self.assertIs(lock, file_lock.LockResult.BUSY)
+            return False
+
+        with patch.object(update_registration, "prepare_submission_reply", return_value=save):
+            self.assertFalse(submissions.answer(saved.key, "Use the desktop layout.", saved.reply_token))
 
     def test_scoped_review_replies_release_recipient_locks_and_recheck_the_record(self) -> None:
         words = "Use the desktop layout."
@@ -289,6 +303,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertIn(investigation.folder(OWNER), sources)
         self.assertIn(investigation.folder(OWNER) / "I2.md", sources)
 
+    @legacy_question_store()
     def test_question_filing_keeps_peer_note_and_saves_proof_after_a_path_collision(self) -> None:
         scope = read_production(OWNER, self.members)
         kind = submissions.SubmissionKind.QUESTION
@@ -322,6 +337,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertIsInstance(origin.reply_proof, reply_tokens.ReplyTokenProof)
         self.assertTrue(new_item_dialog.matches_reply_token(origin, origin.reply_token))
 
+    @legacy_question_store()
     def test_producer_uses_its_default_and_configured_stores(self) -> None:
         question = submissions.submit(request(submissions.SubmissionKind.QUESTION, recipient=PRODUCER))
         payload = request(submissions.SubmissionKind.PROPOSAL, "proposal", recipient=PRODUCER)
@@ -434,7 +450,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         folder = submissions.image_folder(filed).parent
         index = folder.with_name(f"r4-{filed.payload_hash}")
         # Use the request ID saved by the former Review writer.
-        legacy_id = "r5-41376d3bac7a559d06f72b25a540463474593b17db0d54ad77023690e4252718-bug-producer-staff"
+        legacy_id = f"r5-41376d3bac7a559d06f72b25a540463474593b17db0d54ad77023690e4252718-bug-{PRODUCER}"
         review_key = save_former_request(filed, legacy_id)
         binding, = index.glob("binding-*")
         recipient = index / f"recipient-{PRODUCER}"
@@ -461,7 +477,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         binding.unlink()
         recipient.unlink(missing_ok=True)
         builds = submissions.submit(replace(formerly_review, page=""))
-        builds_id = "r5-86bc9422c74204b6b770a349ac79fbb0f622ccf40ac75b7001c2cdac8278d81c-bug-producer-staff"
+        builds_id = f"r5-86bc9422c74204b6b770a349ac79fbb0f622ccf40ac75b7001c2cdac8278d81c-bug-{PRODUCER}"
         builds_key = save_former_request(builds, builds_id)
         recipient.unlink()
         _ = (index / "page-review").write_text(legacy_id + "\n")
@@ -484,7 +500,7 @@ class ReviewSubmissionTests(unittest.TestCase):
             list_item = submissions.submit(list_draft)
             list_folder = submissions.image_folder(list_item).parent
             list_index = list_folder.with_name(f"r4-{list_item.payload_hash}")
-            list_id = "r5-7e25ce2b2f5c6649c32ce42a4643e6a342f6f0535dd6ba10a97126ec9537b2ab-bug-producer-staff"
+            list_id = f"r5-7e25ce2b2f5c6649c32ce42a4643e6a342f6f0535dd6ba10a97126ec9537b2ab-bug-{PRODUCER}"
             list_key = save_former_request(list_item, list_id)
             for marker in (".indexed", f"recipient-{PRODUCER}", f"binding-owner-{PRODUCER}"):
                 (list_index / marker).unlink()
@@ -513,6 +529,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertEqual([record.id for record in investigation.records(OWNER)], [saved.id])
         self.assertEqual(investigation.records(PRODUCER), [])
 
+    @legacy_question_store()
     def test_list_producer_uses_native_stores_without_its_staff_document(self) -> None:
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(self.root / "config")})))
         _ = write_config_fixture(conf.path("console"),
@@ -839,6 +856,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         with patch.object(Path, "read_text", autospec=True, side_effect=read):
             self.assertEqual(submissions.move_reply_proofs(self.members, dry_run=False), (0, 0))
 
+    @legacy_question_store()
     def test_move_uses_the_legacy_question_and_investigation_owners(self) -> None:
         scope = read_production(OWNER, self.members)
         title = "Which check passed?"
@@ -870,6 +888,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertEqual((found.path, found.owner), (question.path, OWNER))
         self.assertTrue(submissions.answer(report.key, "The check passed.", token))
 
+    @legacy_question_store()
     def test_move_keeps_existing_replies_for_vault_and_state_notes(self) -> None:
         kinds = submissions.SubmissionKind
         vault = submissions.submit(request(kinds.QUESTION, "vault"))
@@ -907,6 +926,7 @@ class ReviewSubmissionTests(unittest.TestCase):
                 self.assertTrue(submissions.answer(item.key, "The old link works.", token))
                 self.assertFalse(submissions.answer(item.key, "The old link works.", token))
 
+    @legacy_question_store()
     def test_move_command_scans_an_extra_root_and_dry_run_only_counts(self) -> None:
         saved = submissions.submit(request(submissions.SubmissionKind.QUESTION))
         self.assertEqual(saved.path.parent, self.issues)
@@ -938,6 +958,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertTrue(proof.is_file())
         self.assertTrue(submissions.answer(saved.key, "The restored link works.", token))
 
+    @legacy_question_store()
     def test_move_saves_a_private_full_backup_before_rewriting_each_note(self) -> None:
         saved = submissions.submit(request(submissions.SubmissionKind.QUESTION))
         clean = saved.path.read_bytes()
@@ -965,6 +986,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertEqual(submissions.move_reply_proofs(self.members, dry_run=False), (0, 0))
         self.assertTrue((rewrites[0] / saved.path.relative_to(saved.path.anchor)).read_bytes() == original)
 
+    @legacy_question_store()
     def test_move_stops_before_rewrite_when_the_proof_cannot_be_read_back(self) -> None:
         saved = submissions.submit(request(submissions.SubmissionKind.INVESTIGATION))
         clean = saved.path.read_bytes()
@@ -985,6 +1007,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertTrue(saved.path.read_bytes() == clean)
         self.assertTrue(submissions.answer(saved.key, "The original reply works.", token))
 
+    @legacy_question_store()
     def test_move_reports_only_paths_and_removed_fields_after_rewrite(self) -> None:
         kinds = (submissions.SubmissionKind.QUESTION, submissions.SubmissionKind.PROPOSAL,
                  submissions.SubmissionKind.INVESTIGATION)
@@ -1008,6 +1031,7 @@ class ReviewSubmissionTests(unittest.TestCase):
             self.assertTrue(submissions.current_reply_proof(note.key) == proof)
             self.assertTrue(submissions.answer(note.key, "The original reply works.", token))
 
+    @legacy_question_store()
     def test_dry_run_counts_uncommitted_and_open_notes_without_writing(self) -> None:
         kinds = submissions.SubmissionKind
         clean, dirty, staged, untracked, ignored = (
@@ -1054,6 +1078,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         after = {path: path.stat().st_mtime_ns for path in self.root.rglob("*") if path.is_file()}
         self.assertTrue(before == after)
 
+    @legacy_question_store()
     def test_dry_run_leaves_missing_state_and_vault_unchanged(self) -> None:
         question = submissions.submit(request(submissions.SubmissionKind.QUESTION))
         proposal = submissions.submit(request(submissions.SubmissionKind.PROPOSAL))
@@ -1075,6 +1100,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertEqual(after, before)
         self.assertTrue(all(path.read_bytes() == content for path, content in notes.items()))
 
+    @legacy_question_store()
     def test_preview_and_move_refuse_a_backup_inside_the_vault_before_scanning(self) -> None:
         saved = submissions.submit(request(submissions.SubmissionKind.PROPOSAL))
         _ = self.put_proof_in_old_note(saved)
@@ -1093,6 +1119,7 @@ class ReviewSubmissionTests(unittest.TestCase):
             self.assertEqual(vaults.call_count, 2)
             scan.assert_not_called()
 
+    @legacy_question_store()
     def test_preview_and_move_refuse_an_invalid_rewrite_journal(self) -> None:
         saved = submissions.submit(request(submissions.SubmissionKind.PROPOSAL))
         _ = self.put_proof_in_old_note(saved)
@@ -1111,6 +1138,7 @@ class ReviewSubmissionTests(unittest.TestCase):
             self.assertEqual(journal.read_bytes(), invalid)
             self.assertFalse(proof.exists())
 
+    @legacy_question_store()
     def test_preview_and_move_refuse_an_invalid_number_sequence(self) -> None:
         saved = submissions.submit(request(submissions.SubmissionKind.PROPOSAL))
         _ = self.put_proof_in_old_note(saved)
@@ -1129,6 +1157,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertIn(str(saved.path), errors.getvalue())
         self.assertTrue(saved.path.read_bytes() == note)
 
+    @legacy_question_store()
     def test_dry_run_holds_existing_writer_locks_during_each_note_read(self) -> None:
         kinds = submissions.SubmissionKind
         question, report, proposal = (submissions.submit(request(kind))
@@ -1164,6 +1193,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         after = {path: path.stat().st_mtime_ns for path in self.root.rglob("*")}
         self.assertEqual(after, before)
 
+    @legacy_question_store()
     def test_note_move_run_controls_locks_and_writes(self) -> None:
         saved = submissions.submit(request(submissions.SubmissionKind.QUESTION))
         clean = saved.path.read_bytes()
@@ -1202,6 +1232,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         held = file_lock.LockAvailability.HELD
         self.assertEqual(locks, [(held, file_lock.LockAvailability.AVAILABLE), (held, held)])
 
+    @legacy_question_store()
     def test_move_preserves_single_quoted_question_registration(self) -> None:
         saved = submissions.submit(request(submissions.SubmissionKind.QUESTION))
         clean = saved.path.read_bytes()
@@ -1251,6 +1282,7 @@ class ReviewSubmissionTests(unittest.TestCase):
                 self.assertTrue(saved.path.read_bytes() == expected)
                 self.assertTrue(submissions.answer(saved.key, "The original reply works.", token))
 
+    @legacy_question_store()
     def test_move_discovers_block_values_and_escaped_names_with_cr_endings(self) -> None:
         saved = submissions.submit(request(submissions.SubmissionKind.QUESTION))
         clean = saved.path.read_text(encoding="utf-8")
@@ -1278,6 +1310,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertTrue(submissions.answer(saved.key, "The original reply works.", token))
         self.assertEqual(submissions.move_reply_proofs(self.members, dry_run=True), (0, 0))
 
+    @legacy_question_store()
     def test_move_maps_numbered_submission_escapes_to_original_bytes(self) -> None:
         kinds = submissions.SubmissionKind
         for kind in (kinds.INVESTIGATION, kinds.BUG):
@@ -1309,6 +1342,7 @@ class ReviewSubmissionTests(unittest.TestCase):
                 self.assertTrue(saved.path.read_bytes() == encoded_submission(clean))
                 self.assertTrue(submissions.answer(saved.key, "The original reply works.", token))
 
+    @legacy_question_store()
     def test_preview_reports_every_refusal_and_preserves_duplicate_containers(self) -> None:
         saved = submissions.submit(request(submissions.SubmissionKind.QUESTION))
         clean = saved.path.read_bytes()
@@ -1340,6 +1374,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertTrue(saved.path.read_bytes() == original)
         self.assertFalse(reply_proofs.move_journal_path().exists())
 
+    @legacy_question_store()
     def test_preview_and_move_refuse_malformed_legacy_proof_containers(self) -> None:
         malformed = '{"reply_token_sha256":"example"'
         records = (
@@ -1365,6 +1400,7 @@ class ReviewSubmissionTests(unittest.TestCase):
                     self.assertTrue(path.read_bytes() == original)
         self.assertFalse(reply_proofs.move_journal_path().exists())
 
+    @legacy_question_store()
     def test_preview_continues_after_a_question_with_invalid_since(self) -> None:
         saved = submissions.submit(request(submissions.SubmissionKind.QUESTION))
         _ = self.put_proof_in_old_note(saved)
@@ -1388,6 +1424,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertTrue(second.read_bytes() == invalid_proof)
         self.assertFalse(reply_proofs.move_journal_path().exists())
 
+    @legacy_question_store()
     def test_move_refuses_duplicate_nested_submissions_and_proof_members(self) -> None:
         saved = submissions.submit(request(submissions.SubmissionKind.QUESTION))
         clean = saved.path.read_text(encoding="utf-8")
@@ -1412,6 +1449,7 @@ class ReviewSubmissionTests(unittest.TestCase):
                 self.assertIn(reason, errors.getvalue())
                 self.assertTrue(saved.path.read_text(encoding="utf-8") == text)
 
+    @legacy_question_store()
     def test_move_preview_refuses_a_conflicting_saved_proof(self) -> None:
         saved = submissions.submit(request(submissions.SubmissionKind.PROPOSAL))
         _ = self.put_proof_in_old_note(saved)
@@ -1464,6 +1502,7 @@ class ReviewSubmissionTests(unittest.TestCase):
             self.assertTrue(other.read_bytes() == conflict)
             self.assertTrue(proof.exists())
 
+    @legacy_question_store()
     def test_move_accepts_indented_question_fences_without_changing_them(self) -> None:
         for index, fence in enumerate((b"   --- \t\r\n", "\u00a0\t---\u2002\n".encode())):
             with self.subTest(case=index):
@@ -1481,6 +1520,7 @@ class ReviewSubmissionTests(unittest.TestCase):
                 self.assertTrue(saved.path.read_bytes() == clean)
                 self.assertTrue(submissions.answer(saved.key, "The original reply works.", token))
 
+    @legacy_question_store()
     def test_moved_legacy_raw_token_keeps_its_reply_and_closed_refusal(self) -> None:
         kind = submissions.SubmissionKind.QUESTION
         opened = submissions.submit(request(kind, "open"))
@@ -1825,6 +1865,7 @@ class ReviewSubmissionTests(unittest.TestCase):
                 if kind in (submissions.SubmissionKind.INVESTIGATION, submissions.SubmissionKind.BUG):
                     self.assertEqual(investigation.load(OWNER, saved.id).answer, reply)
 
+    @legacy_question_store()
     def shared_question_title(self, title: str) -> tuple[update_registration.QuestionRecord, submissions.SavedSubmission]:
         scope = read_production(OWNER, self.members)
         parts = update_registration.QuestionParts(ask=title, context='Ordinary context.', items=[], recommend='', choices=[])
@@ -1882,6 +1923,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertIn(sent.key, str(refused.exception))
         self.assertEqual(self.question_files(), before)
 
+    @legacy_question_store()
     def test_f021_title_search_includes_open_sent_questions_after_a_folder_change(self) -> None:
         title = 'Check the earlier folder'
         sent = submissions.submit(replace(request(submissions.SubmissionKind.QUESTION), words=title))
@@ -1998,6 +2040,7 @@ class ReviewSubmissionTests(unittest.TestCase):
                     assert pending is not None
                     self.assertEqual(pending['text'], 'The follow-up')
 
+    @legacy_question_store()
     def test_f036_refiling_in_the_same_minute_does_not_reuse_the_selected_question(self) -> None:
         scope = read_production(OWNER, self.members)
         ordinary, _ = self.shared_question_title('Check the replacement under lock')
@@ -2025,6 +2068,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertNotEqual(current.item.get('review_id'), ordinary.item.get('review_id'))
         self.assertEqual(update_registration.selected_question_records([current.path], (), None), [current])
 
+    @legacy_question_store()
     def test_f036_native_key_survives_a_rename_and_folder_change(self) -> None:
         scope = read_production(OWNER, self.members)
         ordinary, _ = self.shared_question_title('Check the renamed staff Question')
@@ -2127,6 +2171,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertNotEqual(saved.path, collision)
         self.assertEqual(submissions.submit(payload), saved)
 
+    @legacy_question_store()
     def test_f082_archived_send_retries_find_each_request_before_locking(self) -> None:
         cases = ((submissions.SubmissionKind.QUESTION, False), (submissions.SubmissionKind.PROPOSAL, False),
                  (submissions.SubmissionKind.BUG, False), (submissions.SubmissionKind.BUG, True))
@@ -2231,6 +2276,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertEqual(submissions.submit(payload), first)
         self.assertEqual([issue.path for issue in self.proposals()], [first.path])
 
+    @legacy_question_store()
     def test_f070_question_retry_refuses_an_unreadable_archive(self) -> None:
         kind = submissions.SubmissionKind.QUESTION
         payload = request(kind)
@@ -2319,6 +2365,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertEqual([(item.owner, item.id) for item in items], [(OWNER, "builds/P1")])
         self.assertEqual(frontmatter(saved.path)["production_id"], [OWNER])
 
+    @legacy_question_store()
     def test_f038_filing_reserves_ids_across_folders_and_archives(self) -> None:
         kinds = submissions.SubmissionKind.QUESTION, submissions.SubmissionKind.PROPOSAL
         first = [submissions.submit(request(kind)) for kind in kinds]
@@ -2335,6 +2382,7 @@ class ReviewSubmissionTests(unittest.TestCase):
                 self.assertTrue(submissions.answer(saved.key, 'Reply to the old item', saved.reply_token))
                 self.assertEqual(submissions.submit(request(kind)).path, archive / saved.path.name)
 
+    @legacy_question_store()
     def test_f056_reply_succeeds_with_a_duplicate_id_in_the_active_folder(self) -> None:
         for kind in (submissions.SubmissionKind.QUESTION, submissions.SubmissionKind.PROPOSAL):
             with self.subTest(kind=kind):
@@ -2376,6 +2424,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertEqual(restored.path, archived)
         self.assertEqual(saved.path.read_text(), 'A different issue now uses this old filename.\n')
 
+    @legacy_question_store()
     def test_f041_renamed_archived_question_can_retry_reply_and_mark_important(self) -> None:
         kind = submissions.SubmissionKind.QUESTION
         saved = submissions.submit(request(kind))
@@ -2401,6 +2450,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertTrue(submissions.answer(saved.key, 'Reply to the renamed report', saved.reply_token))
         self.assertEqual(investigation.load(OWNER, saved.id).answer, 'Reply to the renamed report')
 
+    @legacy_question_store()
     def test_f042_default_question_folder_keeps_its_number_and_key(self) -> None:
         title = 'Question before the Proposals folder'
         default = self.root / 'state' / OWNER / 'questions'
@@ -2433,6 +2483,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertEqual(proposal_issue.number([plain], date(2026, 11, 17)), ['number ordinary.md: P2'])
         self.assertEqual(submissions.submit(request(submissions.SubmissionKind.PROPOSAL)).id, 'P3')
 
+    @legacy_question_store()
     def test_f047_shared_folder_uses_one_sequence_after_a_reply(self) -> None:
         other = staff.StaffId('other-staff')
         other_doc = self.checkout / 'other.md'
@@ -2468,6 +2519,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertEqual(submissions.submit(request()).id, 'I2')
         self.assertEqual(submissions.submit(request(submissions.SubmissionKind.QUESTION)).id, 'Q8')
 
+    @legacy_question_store()
     def test_f046_each_later_allocation_checks_unreadable_native_records(self) -> None:
         for kind in (submissions.SubmissionKind.QUESTION, submissions.SubmissionKind.PROPOSAL,
                      submissions.SubmissionKind.BUG):
@@ -2485,6 +2537,7 @@ class ReviewSubmissionTests(unittest.TestCase):
                     _ = submissions.submit(request(kind, 'unreadable'))
                 self.assertEqual(submissions.submit(request(kind, 'unreadable')).id, saved.id[0] + '2')
 
+    @legacy_question_store()
     def test_f047_allocation_reads_ids_synced_into_the_target_archive(self) -> None:
         for kind in (submissions.SubmissionKind.QUESTION, submissions.SubmissionKind.PROPOSAL,
                      submissions.SubmissionKind.BUG):
@@ -2546,6 +2599,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertEqual((self.root / 'state' / 'record-ids' / 'question.water').read_text(), '1\n')
         self.assertEqual(submissions.submit(payload).id, 'Q2')
 
+    @legacy_question_store()
     def test_f042_reseeds_from_recorded_folders_when_the_sequence_is_missing(self) -> None:
         kind = submissions.SubmissionKind.QUESTION
         first = submissions.submit(request(kind))
@@ -2556,6 +2610,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertEqual((first.id, second.id), ('Q1', 'Q2'))
         self.assertEqual(record_store.review_folders(OWNER, kind), (self.issues, active))
 
+    @legacy_question_store()
     def test_f048_failed_reply_does_not_move_the_waiting_record(self) -> None:
         active = self.root / 'new-issues'
         for kind, module, writer in ((submissions.SubmissionKind.QUESTION, update_registration, 'write_question_record'),
@@ -2594,6 +2649,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         number = self.root / 'state' / 'record-ids' / 'proposal.water'
         self.assertEqual(number.read_text(), '2\n')
 
+    @legacy_question_store()
     def test_f054_updating_a_synced_question_raises_the_sequence(self) -> None:
         scope = read_production(OWNER, self.members)
         ordinary, _ = self.shared_question_title('Synced Question')
@@ -2676,6 +2732,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertEqual(Issue(actual, frontmatter(actual)).value('proposal_id'), 'P2')
         self.assertEqual(sent.path.read_bytes(), original)
 
+    @legacy_question_store()
     def test_f042_seed_includes_legacy_question_in_git_folder_history(self) -> None:
         scope = read_production(OWNER, self.members)
         title = 'Question in the original folder'
@@ -2739,6 +2796,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertEqual(locations, [decision, decision])
         self.assertTrue(submissions.answer(saved.key, 'Reply to the old proposal', saved.reply_token))
 
+    @legacy_question_store()
     def test_f056_reply_keeps_its_path_when_a_new_proposal_uses_its_filename(self) -> None:
         payload = request(submissions.SubmissionKind.PROPOSAL)
         saved = submissions.submit(payload)
@@ -2754,6 +2812,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertEqual(marker.read_text(), 'A different Proposal uses this name.\n')
         self.assertIn(b'Answer at the original path', saved.path.read_bytes())
 
+    @legacy_question_store()
     def test_f087_send_uses_a_peer_record_for_the_same_request_at_the_link(self) -> None:
         for kind in submissions.SubmissionKind:
             with self.subTest(kind=kind):
@@ -3142,6 +3201,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertEqual(stored.item.get("waiting_why"), "Which result is correct?")
         self.assertIn("Superseded followup: Check the current result.", stored.item.get("review_log", ""))
 
+    @legacy_question_store()
     def test_send_to_a_wrapped_owner_files_with_the_active_owner(self) -> None:
         wrapped = self.wrap_fixture()
         parent = wrapped.rows[1]
@@ -3219,6 +3279,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         record, = investigation.records(OWNER)
         self.assertEqual(record.answer, 'Answer in Open')
 
+    @legacy_question_store()
     def test_f031_archived_question_and_proposal_keep_their_paths(self) -> None:
         for kind in (submissions.SubmissionKind.QUESTION, submissions.SubmissionKind.PROPOSAL):
             with self.subTest(kind=kind):
@@ -3297,6 +3358,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         self.assertEqual((restored.key, restored.path), (proposal.key, proposal.path))
         self.assertTrue(proposal.path.exists())
 
+    @legacy_question_store()
     def test_f032_mark_important_uses_the_sent_question_key(self) -> None:
         title = 'Check the shared title'
         sent = submissions.submit(replace(request(submissions.SubmissionKind.QUESTION), words=title))
@@ -3352,6 +3414,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         with patch.object(proposal_issue, 'find_review_proposal', side_effect=AssertionError('Retry scanned the store.')):
             self.assertEqual(submissions.submit(payload), saved)
 
+    @legacy_question_store()
     def test_f021_next_displays_the_command_that_closes_only_the_sent_question(self) -> None:
         title = 'Check the shared title'
         payload = replace(request(submissions.SubmissionKind.QUESTION), words=title)

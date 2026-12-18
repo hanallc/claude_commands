@@ -27,6 +27,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, NotRequired, TypedDict, cast, final, override
 
+from scripts.mac_test import command_capture
 from scripts.build_queue import execution_identity
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib import process_start as process_identity
@@ -40,7 +41,7 @@ from scripts.production import hold_words, staff
 from scripts.build_hold.build_hold_test_support import (
     FIXTURE_HOLD_CLI, fixture_hold_words, fixture_words_patch, hold_cli_arguments,
 )
-from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
+from scripts.production.staff_test_support import fixture_list_producer, fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.copies import remote_copy_records
 from scripts.mac_test import claim_state, mac_test
 from scripts.mac_test.offload_test_support import OffloadCommandFixture
@@ -1791,6 +1792,7 @@ for arguments in (
         self.assertEqual(len(self.hold_events(2)), 2)
 
         with isolated_staff_file(self.root / "staff.json", self.environment):
+            _ = fixture_list_producer()
             member = fixture_member("producer", name="before-rename")
             result = self.command("block", "--holder", member.id, "--for", "staff hold")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -3231,6 +3233,18 @@ class MacActivityScriptTests(NotificationGuardedTestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, f"active=1\nwork={work}\nrc=0\n")
 
+    def test_cargo_subcommands_outside_the_mirror_are_work(self) -> None:
+        for executable, active in (("/home/bin/cargo-mend", 1), ("/home/bin/cargo-clippy", 1),
+                                   ("/toolchain/bin/cargo", 1), ("/usr/bin/python3", 0)):
+            with self.subTest(executable=executable):
+                # No process uses the mirror, so only the program name can count the process.
+                setup = ("id() { echo 501; }\npgrep() { return 1; }\nlsof() { printf 'p42\\nn/elsewhere\\n'; }\n"
+                         + f"ps() {{ printf '42 501 {executable}\\n'; }}\n")
+                result = subprocess.run(["bash", "-c", setup + mac_test.mac_activity_script()],
+                                        capture_output=True, text=True, timeout=10, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, f"active={active}\nwork={active}\nrc=0\n")
+
 
 class ClaimPassEnded(Exception):
     """Stop the test after one claim watcher pass."""
@@ -3280,6 +3294,8 @@ class ClaimWatchTests(NotificationGuardedTestCase):
         _ = self.enterContext(mock.patch.object(process_identity, "process_start", return_value=process_identity.Started("owner-start")))
         _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=AssertionError("Unexpected external command")))
         _ = self.enterContext(mock.patch.object(subprocess, "Popen", side_effect=AssertionError("Unexpected external command")))
+        # No Git call: an unread revision keeps the watcher in this process.
+        _ = self.enterContext(mock.patch.object(mac_test, "source_revision", return_value=""))
 
     @staticmethod
     def run_private_shell(command: str, root: Path,
@@ -3338,6 +3354,34 @@ class ClaimWatchTests(NotificationGuardedTestCase):
             self.paths.run.unlink()
             result = mac_test.adopt_wait_claim(args, self.paths, scope, session=NoOwningSession())
         self.assertIsInstance(result, mac_test.ClaimFinished)
+
+    def test_an_ended_copy_claim_frees_the_lane_for_cleanup(self) -> None:
+        """Dec 17 13:09 +07: an ended copy's kept claim made the Mac read busy while status said free."""
+        from scripts.mac_test import eligibility
+
+        key = "https://github.com/hanallc/hana"
+        scope = claim_state.RepositoryScope("hana", key)
+        path = mac_test.claim_path(self.paths, scope)
+        path.parent.mkdir(parents=True)
+        mirror = claim_state.MacRepositoryIdentity(key, scope.name, path.name, path.stem,
+                                                   claim_state.KnownMacHistoryKey(key))
+        copy: claim_state.RemoteJobClaim = {
+            "claim_id": "copy", "episode": "copy", "attempt": "copy", "submitting_session": "",
+            "pid": os.getpid(), "proc_start": "ended-start", "what": "nextest hana", "worktree": str(self.root),
+            "since": self.now.isoformat(), "copy": True, "repo_name": scope.name, "repo_key": key,
+            "mac_repository": mirror.record(), "remote_host": "fixture-mac",
+        }
+        live = process_identity.process_start(os.getpid())
+        assert isinstance(live, process_identity.Started), live
+        for owner_start, status, answer in (
+                ("ended-start", mac_test.LaneClaimStatus.RECOVERABLE_CLEANUP, "free"),
+                (live.start, mac_test.LaneClaimStatus.HELD, "busy")):
+            with self.subTest(owner_start=owner_start):
+                mac_test.write_json(path, {**copy, "proc_start": owner_start})
+                claim, = mac_test.read_claims(self.paths)
+                self.assertIs(mac_test.claim_lane_status(self.paths, claim, scope), status)
+                self.assertEqual(mac_test.free_now(self.paths, eligibility.DEFAULT_MAC_SETTINGS, self.root,
+                                                   mac_scope=scope), answer)
 
     def write_claim(self, **changes: object) -> dict[str, object]:
         record: dict[str, object] = {
@@ -4050,6 +4094,20 @@ fi
 
         self.addCleanup(end_orphan)
         return pid
+
+    def test_watcher_reexecutes_itself_when_the_source_revision_changes(self) -> None:
+        revisions = iter(["old", "old", "new"])
+        with mock.patch.object(mac_test, "source_revision", side_effect=lambda: next(revisions)), \
+             mock.patch.object(mac_test, "claim_watch_pass", return_value=True) as passes, \
+             mock.patch.object(time, "sleep", side_effect=[None, None, ClaimPassEnded]), \
+             mock.patch.object(os, "execv", side_effect=ClaimPassEnded) as execv:
+            with self.assertRaises(ClaimPassEnded):
+                _ = mac_test.command_watch_claim(self.paths, mac_test.read_config())
+            # The new process must find the watcher lock free.
+            with mac_test.lock_if_available(self.paths.claim_watch_lock) as acquired:
+                self.assertTrue(acquired)
+        self.assertEqual(passes.call_count, 2)
+        execv.assert_called_once_with(sys.executable, sys.orig_argv)
 
     def test_watcher_ends_the_orphan_fence_holders_of_an_ended_owner(self) -> None:
         # The Dec 1 state: the owner on natedev ended, and its Mac process tree kept the start fence for hours.
@@ -5176,8 +5234,8 @@ class DelayedMacLaunchTests(OffloadCommandFixture):
             return floor_command(mirror, command)
 
         def launch(controller: offload.ProcessController, arguments: Sequence[str],
-                   limit: offload.CleanupAfterVerdict | offload.CleanupOnly | offload.NoCommandTimeLimit
-                   = offload.NO_COMMAND_TIME_LIMIT) -> offload.RemoteRunStatus:
+                   limit: offload.CleanupAfterVerdict | offload.CleanupOnly | command_capture.NoCommandTimeLimit
+                   = command_capture.NO_COMMAND_TIME_LIMIT) -> offload.RemoteRunStatus:
             self.assertIsInstance(limit, offload.CleanupAfterVerdict)
             self.assertIsInstance(controller.mac_attempt_boot, claim_state.MacAttemptBoot)
             for boot, status, expected in ((new_boot, 75, ""), (original_boot, 0, payload)):

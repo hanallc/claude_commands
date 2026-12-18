@@ -18,6 +18,8 @@ from typing import TypedDict, cast, override
 import unittest
 from unittest import mock
 
+from scripts.mac_test import command_capture
+from scripts.copies.copies_test_support import activate_fixture_receive
 from scripts.lib import process_stat
 from scripts.lib.helper_tree_test_support import COPY_HELPERS, copy_helpers
 
@@ -764,7 +766,7 @@ class LinuxCopyTests(unittest.TestCase):
         return path
 
     def capture(self, arguments: Sequence[str],
-                _deadline: offload.CommandDeadline = offload.NO_COMMAND_TIME_LIMIT) -> offload.CommandOutput:
+                _deadline: command_capture.CommandDeadline = command_capture.NO_COMMAND_TIME_LIMIT) -> offload.CommandOutput:
         argv = list(arguments)
         self.commands.append(argv)
         if argv[0] == "git":
@@ -792,10 +794,12 @@ class LinuxCopyTests(unittest.TestCase):
         remote_home = self.root / "remote-home"
         remote_home.mkdir()
         _ = copy_helpers(remote_home, *COPY_HELPERS, "config")
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(remote_home / ".claude/config")}):
+            _ = activate_fixture_receive(remote_home)
         ssh = self.root / "ssh"
         _ = ssh.write_text('#!/bin/bash\nwhile [[ $1 == -o ]]; do shift 2; done\n'
                            + '[[ $1 == natedev ]] && exit 255\n'
-                           + 'shift\ncd "$TEST_REMOTE_HOME" || exit 1\nunset CONF_DIR\nexec bash -c "$*"\n')
+                           + 'shift\ncd "$TEST_REMOTE_HOME" || exit 1\nexport CONF_DIR="$HOME/.claude/config"\nexec bash -c "$*"\n')
         ssh.chmod(0o755)
         controller = offload.ProcessController()
         request = offload.OffloadRequest(self.source, "hana", "copy", offload.NO_RESULT_FILE, (), owner="verify", target="linux", holder_session="fixture-session")
@@ -888,7 +892,7 @@ class LinuxCopyTests(unittest.TestCase):
                 self.stamps.clear()
 
                 def capture(arguments: Sequence[str],
-                            deadline: offload.CommandDeadline = offload.NO_COMMAND_TIME_LIMIT) -> offload.CommandOutput:
+                            deadline: command_capture.CommandDeadline = command_capture.NO_COMMAND_TIME_LIMIT) -> offload.CommandOutput:
                     result = self.capture(arguments, deadline)
                     if arguments[0] == "rsync":
                         if change == "worktree":

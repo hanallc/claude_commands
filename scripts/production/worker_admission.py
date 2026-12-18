@@ -86,7 +86,6 @@ class WorkerStartAllowed:
     parent: staff.StaffId
     run: Path
     slot: NewWorkerSlot | ExistingWorkerSlot
-    design_claim: staff.DesignWorkerClaim | staff.NoDesignWorkerClaim = staff.NO_DESIGN_WORKER_CLAIM
 
     @property
     def lock_reference(self) -> staff.StaffId:
@@ -195,15 +194,6 @@ def find_worker(record: staff.StaffSnapshot, owner: staff.StaffId, name: str) ->
     return next((row for row in record.children(owner, "worker") if name in (row.name, row.id)), None)
 
 
-def document_job_caller(record: staff.StaffSnapshot, native: str) -> staff.StaffRow:
-    """Admit an active test producer, showrunner or unit director."""
-    owner = staff.resolve_native_owner(record, native)
-    if (isinstance(owner, (staff.StaffOwner, staff.LegacyOwner)) and is_test_kind(owner.row.kind)
-            and base_kind(owner.row.kind) in ("producer", "showrunner", "unit")):
-        return owner.row
-    raise AdmissionRefused("The caller has no active test producer, showrunner or unit record.")
-
-
 def admit(name: str, run: Path, *, reference: str = "") -> WorkerStartAllowed:
     """Refuse before starting a backend or taking lifecycle, inbox or roster locks."""
     try:
@@ -233,11 +223,11 @@ def admit_switch_worker(expected: staff.StaffRow, run: Path) -> WorkerStartAllow
         record = staff.authority_snapshot()
         row = record.by_id(expected.id)
         if (row is None or row.kind != expected.kind
-                or (row.name, row.current_session, row.ownership, row.role, row.parent, row.design_claim, row.paused, row.exited)
+                or (row.name, row.current_session, row.ownership, row.role, row.parent, row.paused, row.exited)
                 != (expected.name, expected.current_session, expected.ownership, expected.role, expected.parent,
-                    expected.design_claim, expected.paused, expected.exited)):
+                    expected.paused, expected.exited)):
             raise AdmissionRefused(f"{expected.id}: worker owner changed")
-        if (isinstance(row.job_binding, staff.DocumentJobBinding) or isinstance(row.design_claim, staff.DesignWorkerClaim)
+        if (isinstance(row.job_binding, staff.DocumentJobBinding)
                 or isinstance(row.role, staff.KnownWorkerRole) and row.role.value in ("astra-designer", "astra-reviewer")):
             raise AdmissionRefused(f"{row.name}: document jobs keep their family\n" +
                                    "The saved launch and document access rules use that family.")
@@ -408,7 +398,8 @@ class NoRestoredAssignment(Enum):
     NONE = "no restored assignment"
 
 
-def _restored_handoff(run: Path, worker: staff.StaffId) -> CatchUpHandoff | NoFamilyHandoff | NoRestoredAssignment:
+def restored_handoff(run: Path, worker: staff.StaffId) -> CatchUpHandoff | NoFamilyHandoff | NoRestoredAssignment:
+    """Read the handoff for the worker's restored assignment."""
     from scripts.direct import pass_record, recorder_state
 
     try:
@@ -631,7 +622,7 @@ def switch_worker(allowed: WorkerStartAllowed, family: staff.NativeFamily, *,
         prior = dispatch_record(allowed.run, allowed.name)
         request = request or (hashlib.sha256(f"{allowed.slot.row.id}:{family}".encode()).hexdigest()
                               if isinstance(allowed.slot, ExistingWorkerSlot) else "")
-        restored = (_restored_handoff(allowed.run, row.id) if row is not None and is_test_kind(row.kind)
+        restored = (restored_handoff(allowed.run, row.id) if row is not None and is_test_kind(row.kind)
                     else NoRestoredAssignment.NONE)
         if isinstance(restored, CatchUpHandoff):
             handoff = restored
@@ -693,8 +684,6 @@ def publish(allowed: WorkerStartAllowed, runtime_id: str, *,
                                                        expected_owner=source, owner_start=owner_start)
                 else:
                     row = staff.update_current_session(source.current_session, identity)
-            elif isinstance(allowed.design_claim, staff.DesignWorkerClaim):
-                row = staff.ensure_worker(identity, allowed.name, allowed.parent, design_claim=allowed.design_claim)
             else:
                 row = staff.ensure_worker(identity, allowed.name, allowed.parent)
             if isinstance(launch_home, staff.SessionHome):

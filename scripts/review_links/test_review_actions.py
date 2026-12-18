@@ -12,6 +12,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 from uuid import uuid4
 
+from scripts.production.question_test_support import legacy_question_store
 from scripts.production import list_destination
 from scripts.production import list_records
 from scripts.lib.fixture_test_support import set_up_fixture
@@ -318,7 +319,9 @@ class WaitingActionTests(unittest.TestCase):
         for report_kind in investigation.InvestigationKind:
             record = investigation.write_record(owner, f'Check the {report_kind}', 'What caused this?',
                                         waiting_why=fixtures.WHY, kind=report_kind)
-            _ = investigation.answer(owner, record.id, 'The cause is known.')
+            # Keep the answer on Review to exercise its own Waiting reason.
+            with patch.object(the_list, 'file_exchanges', side_effect=OSError('The List save failed.')):
+                _ = investigation.answer(owner, record.id, 'The cause is known.')
         for kind in review_items.REVIEW_TYPES:
             with self.subTest(kind=kind):
                 item = next(item for item in review_items.read(self.fixture.root) if item.type == kind)
@@ -346,6 +349,7 @@ class WaitingActionTests(unittest.TestCase):
                 self.assertEqual(current.state, review_items.ReviewState.WAITING)
                 self.assertEqual(current.waiting_why, words)
 
+    @legacy_question_store()
     def test_review_sends_a_followup_with_trailing_spaces_and_a_newline(self) -> None:
         doc = self.fixture.fixture.production
         _ = doc.write_text(doc.read_text() + '\n> **Status: PRODUCTION — running.**\n')

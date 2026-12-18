@@ -28,7 +28,6 @@ from scripts.copies.test_copy_guard import argv_policy_cases, repair_policy_case
 from scripts.agents import member_launch
 from scripts.astra import astra_work
 from scripts.hooks import codex_hooks
-from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
@@ -382,13 +381,10 @@ class CodexHookInstallerTests(unittest.TestCase):
         _ = self.environment.pop("STUB_REFUSE", None)
 
     def run_installer(self, action: str, cwd: Path | None = None, *,
-                      private_home: Path | None = None, check_workspace: bool = False,
-                      continuing: bool = False) -> subprocess.CompletedProcess[str]:
+                      private_home: Path | None = None) -> subprocess.CompletedProcess[str]:
         args = [action]
         if private_home is not None:
-            args.extend(("--private-continuing-home" if continuing else "--private-role-home", str(private_home)))
-        if check_workspace:
-            args.append("--check-workspace")
+            args.extend(("--private-continuing-home", str(private_home)))
         if process_boundary_for_case(self):
             return subprocess.run(
                 [sys.executable, str(INSTALLER), *args],
@@ -569,7 +565,6 @@ class CodexHookInstallerTests(unittest.TestCase):
 
     @process_boundary
     def test_private_installer_refuses_live_account_homes(self) -> None:
-        _ = self.environment.pop("HELD_DESIGN_FIXTURE_STATE_ROOT", None)
         selected_claude = self.root / "custom-claude"
         login_home = self.root / "login"
         login_home.mkdir()
@@ -614,75 +609,13 @@ raise SystemExit(codex_hooks.main())
                 for destination in (home, alias):
                     result = subprocess.run(
                         [sys.executable, "-c", audit_home_reads, str(self.root.resolve()), str(login_home),
-                         action, "--private-role-home", str(destination)],
+                         action, "--private-continuing-home", str(destination)],
                         env=self.environment, capture_output=True, text=True, check=False,
                         timeout=TEST_HANG_GUARD_SECS,
                     )
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                     self.assertIn("cannot use a live account home", result.stderr)
                     self.assertEqual(settings.read_bytes(), original)
-
-    def test_registered_role_tool_check_replays_allow_and_denial_for_both_clients(self) -> None:
-        self.prepare_private_hooks(claude=True)
-        checked = self.run_installer("check", private_home=self.codex_home)
-        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
-        for role_hook in ("shell-checks", "role-tool", "role-start", "role-prompt", "role-stop", "role-end"):
-            self.assertIn(f"{role_hook} codex hook: trusted", checked.stdout)
-        _ = subprocess.run(["git", "init", "--quiet", str(self.root)], env=fixture_git_environment(self.root),
-                           capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
-        self.environment["STUB_DISABLED_WORKSPACE"] = str(self.root)
-        role_tool = self.private_registration("PreToolUse", "role-tool codex")
-        for disabled in (False, True):
-            with self.subTest(workspace_hook_disabled=disabled):
-                self.environment["STUB_DISABLED_COMMAND"] = role_tool if disabled else ""
-                workspace = self.run_installer("check", self.root, private_home=self.codex_home, check_workspace=True)
-                self.assertIn("role-tool codex hook: trusted", workspace.stdout.splitlines())
-                self.assertEqual(workspace.returncode, int(disabled), workspace.stdout + workspace.stderr)
-                if disabled:
-                    self.assertIn("the checkout has no trusted native role hook", workspace.stderr)
-        self.assertEqual(self.private_registration("PreToolUse", "fixture-check", family="claude", matcher="Bash"),
-                         "fixture-check")
-        script = codex_hooks.PythonHookScript
-        start = [handler["command"] for group in self.private_claude_groups("SessionStart")
-                 for handler in cast(list[dict[str, object]], group["hooks"])]
-        self.assertEqual(start, [script("session-start-pane-record.py").command(),
-                                 script("session-start-pane-record.py", ("--restore-role",)).command(),
-                                 script("showrunner-compaction.py", ("--restore-role",)).command()])
-        self.assertIn("Use read-only access.", (self.codex_home / "AGENTS.md").read_text(encoding="utf-8"))
-        for family in ("claude", "codex"):
-            command = self.private_registration("PreToolUse", f"role-tool {family}", family=family)
-            unbound_env = {**self.environment, "PATH": os.environ["PATH"]}
-            _ = unbound_env.pop("HELD_DESIGN_ROLE", None)
-            unbound = subprocess.run(["sh", "-c", "exec " + command], cwd=self.root, capture_output=True,
-                                     text=True, env=unbound_env, input="{",
-                                     timeout=TEST_HANG_GUARD_SECS, check=False)
-            self.assertEqual((unbound.returncode, unbound.stdout, unbound.stderr), (0, "", ""))
-            account = {"CLAUDE_CONFIG_DIR": str(self.root / "claude-home")} if family == "claude" else {
-                "CODEX_HOME": str(self.codex_home)}
-            missing_role = subprocess.run(["sh", "-c", "exec " + command], cwd=self.root, capture_output=True,
-                text=True, env={**unbound_env, **account}, input=json.dumps({"hook_event_name": "PreToolUse",
-                    "tool_name": "Read", "tool_input": {}}), timeout=TEST_HANG_GUARD_SECS, check=False)
-            self.assertEqual((missing_role.returncode, missing_role.stderr), (0, ""))
-            denial = cast(dict[str, dict[str, str]], json.loads(missing_role.stdout))["hookSpecificOutput"]
-            self.assertEqual(denial["permissionDecision"], "deny")
-            self.assertEqual(denial["permissionDecisionReason"], "The held design role is unproved.")
-            for role in ("designer", "reviewer"):
-                env = {"HELD_DESIGN_ROLE": role, "HELD_DESIGN_ID": "", "DESIGN_BINDING_GENERATION": ""}
-                for tool in ("Read", "Write"):
-                    with self.subTest(family=family, role=role, tool=tool):
-                        result = self.replay_hook(command, {"hook_event_name": "PreToolUse", "tool_name": tool,
-                                                           "tool_input": {}, "cwd": str(self.root),
-                                                           "session_id": fixture_runtime_id(f"i1716-hook-{family}-{role}")},
-                                                  environment=env)
-                        self.assertEqual((result.returncode, result.stderr), (0, ""))
-                        if tool == "Read":
-                            self.assertEqual(result.stdout, "")
-                        else:
-                            document = cast(dict[str, dict[str, str]], json.loads(result.stdout))
-                            decision = document["hookSpecificOutput"]
-                            self.assertEqual(decision["hookEventName"], "PreToolUse")
-                            self.assertEqual(decision["permissionDecision"], "deny")
-                            self.assertTrue(decision["permissionDecisionReason"])
 
     def test_continuing_private_homes_keep_tools_after_install(self) -> None:
         shared = self.home / ".claude"
@@ -709,16 +642,10 @@ raise SystemExit(codex_hooks.main())
             with self.subTest(family=family):
                 path.parent.mkdir(exist_ok=True)
                 _ = path.write_text(json.dumps(initial))
-                fresh = self.run_installer(action, private_home=home, continuing=True)
+                fresh = self.run_installer(action, private_home=home)
                 self.assertEqual(fresh.returncode, 0, fresh.stdout + fresh.stderr)
                 self.assertNotIn(f"role-tool {family}", path.read_text())
 
-                design = self.run_installer(action, private_home=home)
-                self.assertEqual(design.returncode, 0, design.stdout + design.stderr)
-                self.assertIn(f"role-tool {family}", path.read_text())
-                restored = self.run_installer(action, private_home=home, continuing=True)
-                self.assertEqual(restored.returncode, 0, restored.stdout + restored.stderr)
-                self.assertNotIn(f"role-tool {family}", path.read_text())
                 command = self.private_registration("PreToolUse", tool, family=family)
                 selected_home = "CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"
                 result = self.replay_hook(command, {"hook_event_name": "PreToolUse", "tool_name": "Write"},
@@ -807,7 +734,7 @@ raise SystemExit(codex_hooks.main())
             f"roots.session={self.root / 'sessions'}\n", encoding="utf-8")
         models = write_registry(configuration / "models.conf", {"roles": {"producer": "codex:gpt-test:high"}})
         for family in ("claude", "codex"):
-            names = ("producer", "showrunner", "unit", "worker", "designer", "reviewer")
+            names = ("producer", "showrunner", "unit", "worker")
             ids = {role: staff.native_id(fixture_runtime_id(f"{self.root.name}-{family}-{role}")) for role in names}
             sessions = {role: staff.native_id(fixture_runtime_id(f"session-{identity}")) for role, identity in ids.items()}
             run = self.root / family
@@ -830,10 +757,6 @@ raise SystemExit(codex_hooks.main())
                                       run=staff.OpenRun(run)),
                 "worker": staff.StaffRow(ids["worker"], "worker", f"{run.name}-worker", staff.ReportsTo(ids["unit"]),
                                         current_session=sessions["worker"], role=staff.KnownWorkerRole("impl")),
-                "designer": staff.StaffRow(ids["designer"], "worker", f"{run.name}-designer", staff.ReportsTo(ids["unit"]),
-                                          current_session=sessions["designer"], role=staff.KnownWorkerRole("astra-designer")),
-                "reviewer": staff.StaffRow(ids["reviewer"], "worker", f"{run.name}-reviewer", staff.ReportsTo(ids["unit"]),
-                                          current_session=sessions["reviewer"], role=staff.KnownWorkerRole("astra-reviewer")),
             }
             staff_file = run / "staff.json"
             env = {
@@ -895,12 +818,6 @@ raise SystemExit(codex_hooks.main())
                         self.assertIn("Hold at the prompt.", result)
                         self.assertNotIn(str(doc), result)
 
-                for role, expected in (("designer", "Edit only the plan files"), ("reviewer", "Use read-only access.")):
-                    with self.subTest(family=family, role=role):
-                        self.assertIn("Read the assigned document and brief.",
-                                      self.replay_staff_start(family, sessions[role], "startup", env))
-                        self.assertIn(expected, self.replay_staff_start(family, fixture_runtime_id(
-                            f"{self.root.name}-{family}-fresh-{role}"), "startup", {**env, "HELD_DESIGN_ROLE": role}))
 
     def replay_staff_start(self, family: str, session: str, source: str, env: dict[str, str]) -> str:
         if family == "claude":
@@ -1107,9 +1024,9 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         self.environment["CODEX_BIN"] = binary
         self.environment["PATH"] = os.environ["PATH"]
         self.prepare_private_hooks()
-        checked = self.run_installer("check", cwd=self.root, private_home=self.codex_home, check_workspace=True)
+        checked = self.run_installer("check", cwd=self.root, private_home=self.codex_home)
         self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
-        for name in ("shell-checks", "role-tool", "role-start", "role-prompt", "role-stop", "role-end"):
+        for name in ("shell-checks", "role-start", "role-prompt", "role-stop", "role-end"):
             self.assertIn(f"{name} codex hook: trusted", checked.stdout.splitlines())
 
     def test_private_shell_check_denies_git_stash(self) -> None:

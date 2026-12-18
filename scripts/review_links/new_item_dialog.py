@@ -1658,6 +1658,12 @@ SCRIPT = page_frame.ACTION_STATUS_SCRIPT + r'''(() => {
  const listDraftPrefix = listSendKey + '.';
  const listStatePrefix = listDraftPrefix + 'state.';
  const browserDraftId = /^(?:r6|s1)-[0-9a-f]{32}$/;
+ const editKey = source => 'console.new-item.edit.' + source;
+ function storedEdit(source) {
+  try {
+   return JSON.parse(sessionStorage.getItem(editKey(source)));
+  } catch (_) { return null; }
+ }
  const submittedKey = 'console.new-item.submitted';
  const submittedPrefix = submittedKey + '.';
  const reportDraftPrefix = source => 'console.report.pending-send.' + source + '.';
@@ -1772,7 +1778,7 @@ function bindDraft(dialog, fresh = false) {
  let captureSession, pageContext, savedItem;
  let awaitingEarlierSend = false, awaitingNativeRecovery = false, submittedDraft;
  let separateFromNativeDraft = false, nativeListEdit, separateListEdit;
- let draftDatabase, submittedStorageKey;
+ let draftDatabase, submittedStorageKey, imageKey;
  let pageCapture = {status: 'unavailable'};
 
  let source = '', evidence = {kind: 'none'}, tipPreview = null;
@@ -2047,6 +2053,7 @@ function bindDraft(dialog, fresh = false) {
   showSentDetails();
   setError('');
   updateSend();
+  saveEdit();
  }
 
  function removeImage(image) {
@@ -2054,6 +2061,7 @@ function bindDraft(dialog, fresh = false) {
   images = images.filter(entry => entry !== image);
   URL.revokeObjectURL(image.url);
   image.row.remove();
+  saveImages();
   previews.hidden = images.length === 0;
   (next?.querySelector('button') || words).focus();
   editDraft();
@@ -2074,6 +2082,7 @@ function bindDraft(dialog, fresh = false) {
    return;
   }
   addImagePreviews(files);
+  saveImages();
   editDraft();
  });
 
@@ -2670,6 +2679,7 @@ function bindDraft(dialog, fresh = false) {
   }
   submittedStorageKey = key;
   submittedDraft = draft;
+  clearEdit();
  }
 
  async function restoreSubmittedDraft(signal) {
@@ -2749,15 +2759,51 @@ function bindDraft(dialog, fresh = false) {
   addImagePreviews(files);
  }
 
+ function saveImages() {
+  if (awaitingEarlierSend || separateFromNativeDraft) return;
+  imageKey ||= 'images.' + randomNonce();
+  const key = imageKey, files = images.map(image => image.file);
+  void draftTransaction('readwrite', store => files.length ? store.put(files, key) : store.delete(key))
+   .catch(() => setError('Could not save pasted images for reload.'));
+  if (!files.length) imageKey = undefined;
+ }
+
+ function saveEdit() {
+  if (!source || savedItem || submittedDraft || awaitingEarlierSend || separateFromNativeDraft) return;
+  if (!words.value && !images.length && !imageKey) return clearEdit();
+  ensureDraftId();
+  const edit = {...editFields(), imageKey, evidence, open: dialog.open};
+  try {
+   sessionStorage.setItem(editKey(source), JSON.stringify(edit));
+  } catch (_) { setError('Could not save the draft for reload.'); }
+ }
+
+ function clearEdit() {
+  if (!source) return;
+  try {
+   if (storedEdit(source)?.id === draftId) sessionStorage.removeItem(editKey(source));
+  } catch (_) {}
+  if (imageKey) {
+   const key = imageKey;
+   imageKey = undefined;
+   void draftTransaction('readwrite', store => store.delete(key)).catch(() => {});
+  }
+ }
+
+ function editFields() {
+  return {kind: form.elements.kind.value, mockup: form.elements.mockup.value, recipient: selectedRecipient,
+          assignee: selectedAssignee, words: words.value, include: includePage.checked, id: draftId};
+ }
+
  function editSnapshot() {
-  return {kind: form.elements.kind.value, recipient: selectedRecipient, assignee: selectedAssignee, words: words.value,
-          include: includePage.checked, files: images.map(image => image.file), pageContext, ownerPage, id: draftId};
+  return {...editFields(), files: images.map(image => image.file), pageContext, ownerPage};
  }
 
  function showEdit(draft) {
   ownerPage = draft.ownerPage;
   pageContext = draft.pageContext;
   form.elements.kind.value = draft.kind;
+  form.elements.mockup.value = draft.mockup || 'first';
   draftId = draft.id;
   selectedRecipient = draft.recipient;
   selectedAssignee = draft.assignee || null;
@@ -2931,6 +2977,8 @@ function bindDraft(dialog, fresh = false) {
   releasePageCapture();
   if (dialog.open) hideDialog();
   keepDraft = !returnToNative && !sent && !result && !cancelRecovery && Boolean(words.value || images.length);
+  if (keepDraft) saveEdit();
+  else if (!sent && !returnToNative) clearEdit();
   if (!keepDraft) {
    if (!returnToNative) finishDraft();
    if (result) showConfirmation();
@@ -2981,6 +3029,15 @@ function bindDraft(dialog, fresh = false) {
   launcherPage = page;
   rowRecipientPage = recipientPage;
   token = '';
+  const edit = !draftId && !keepDraft && storedEdit(source);
+  if (edit) {
+   form.reset();
+   setError('');
+   imageKey = edit.imageKey;
+   evidence = edit.evidence || evidence;
+   showEdit({...edit, files: [], pageContext, ownerPage});
+   keepDraft = true;
+  }
   if (!draftId && !keepDraft) {
    const stored = isListPage() ? storedListDraft() : storedReportDraft(source);
    if (stored) {
@@ -3043,7 +3100,13 @@ function bindDraft(dialog, fresh = false) {
   initialFocus.focus({preventScroll: true});
   if (resetScroll) body.scrollTop = 0;
   try {
-   let restored = await restoreSubmittedDraft(signal);
+   if (imageKey && !images.length) {
+    const files = await draftTransaction('readonly', store => store.get(imageKey)).catch(() => null);
+    if (signal.aborted) return;
+    if (files) addImagePreviews(files);
+    else setError('Could not restore pasted images.');
+   }
+   let restored = keepDraft ? undefined : await restoreSubmittedDraft(signal);
    if (signal.aborted) return;
    const id = restored?.payload.request_id || (awaitingEarlierSend ? draftId : undefined);
    const filed = await draftIsFiled(id, signal);
@@ -3224,6 +3287,8 @@ function bindDraft(dialog, fresh = false) {
     if (!hadEarlierSend) {
      clearSubmittedDraft();
      awaitingEarlierSend = false;
+     if (images.length) saveImages();
+     saveEdit();
      if (captureSession) captureSession.sent = false;
      storeListDraft();
     }
@@ -3252,6 +3317,10 @@ function bindDraft(dialog, fresh = false) {
      }
     }
     awaitingEarlierSend = awaitingNativeRecovery || (failure.staleToken && hadEarlierSend);
+    if (!failure.filedId) {
+     if (images.length) saveImages();
+     saveEdit();
+    }
     storeListDraft();
    }
    if (failure?.filedId) {
@@ -3313,7 +3382,10 @@ function bindDraft(dialog, fresh = false) {
   get id() { return draftId; },
   get source() { return source; },
   get sending() { return sending; },
-  pagehide() { if (!sending) discardCapture(); },
+  pagehide() {
+   if (!sending) discardCapture();
+   if (!sending && dialog.open && (words.value || images.length)) saveEdit();
+  },
   pageshow() { if (dialog.open) startCapture(); },
  };
  return draft;
@@ -3337,7 +3409,11 @@ function bindDraft(dialog, fresh = false) {
  }
  window.addEventListener('pagehide', () => drafts.forEach(draft => draft.pagehide()));
  window.addEventListener('pageshow', event => {
-  if (event.persisted) drafts.forEach(draft => draft.pageshow());
+  if (event.persisted) return drafts.forEach(draft => draft.pageshow());
+  if (performance.getEntriesByType('navigation')[0]?.type !== 'reload') return;
+  const trigger = document.querySelector('[data-page-owner] [data-owner-new]');
+  const page = trigger?.closest('[data-page-owner]').dataset.pageOwner;
+  if (page && storedEdit('page:' + page)?.open) openDraft(trigger, page, 'page:' + page);
  });
  function openDraft(trigger, page, key, options) {
   const active = drafts.find(draft => draft.dialog.open && draft.dialog.contains(trigger));

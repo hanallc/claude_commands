@@ -41,7 +41,7 @@ from scripts.lib import conf, unit_runs
 from scripts.herdr import worker_panes
 from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lint.memory_test_support import write_config_fixture
 
@@ -160,7 +160,7 @@ class TmpSweepCase(unittest.TestCase):
         self.pane_world.bind_process_root(self)
         pane_patches = [
             cast(object, self.enterContext(mock.patch.object(worker_panes, "_client", return_value=self.pane_world))),
-            cast(object, self.enterContext(mock.patch.object(herdr, "native_process", side_effect=self.pane_world.native_process))),
+            cast(object, self.enterContext(mock.patch.object(pane_reader, "native_process", side_effect=self.pane_world.native_process))),
             cast(object, self.enterContext(mock.patch.object(herdr, "_startup_processes", side_effect=self.pane_world.descendants))),
         ]
         self.addCleanup(pane_patches.clear)
@@ -1540,6 +1540,32 @@ thread.join()
 
 
 class ScratchRootTests(TmpSweepCase):
+    def test_dataclass_cache_inside_the_archive_stays_out_of_the_removal_list(self) -> None:
+        archive = copy_record.build_root() / "saved"
+        cache = archive / "x"
+        cache.mkdir(mode=0o700, parents=True)
+        expired = write(cache / "cpython-313" / "code")
+        os.utime(expired, (1, 1))
+        key = build_folders.ARCHIVE_ROOT_KEY
+        _ = write_config_fixture(conf.path("build_folders"), f"{key}={archive}\n{key}.natedev={archive}\n")
+        self.assertEqual(cache.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(cache.stat().st_uid, os.getuid())
+        with mock.patch.object(tmp_sweep, "listing", side_effect=AssertionError("entered the archive")):
+            self.assertEqual(tmp_sweep.prune_dataclass_code(str(cache), 3 * DAY, 1, tmp_sweep.Sweep(), plan=self.plan), 0)
+
+    def test_archive_stays_even_when_selected_as_the_scratch_root(self) -> None:
+        build = copy_record.build_root()
+        archive = build / "archive"
+        (archive / "x").mkdir(parents=True)
+        key = build_folders.ARCHIVE_ROOT_KEY
+        _ = write_config_fixture(conf.path("build_folders"),
+                                 f"{key}={archive}\n{key}.natedev={archive}\n")
+        with mock.patch.dict(os.environ, {copy_record.ROOT_ENV: str(archive)}):
+            self.assertTrue(scratch.protected_build_path(archive / "x"))
+            roots = tmp_sweep.Roots((), (), (), scratch=(str(archive),))
+            with mock.patch.object(tmp_sweep, "listing", side_effect=AssertionError("entered the archive")):
+                self.assertEqual(list(roots.entries(str(archive))), [])
+
     def test_open_tasks_use_the_configured_idle_limit(self) -> None:
         self.now = float(int(self.now))
         idle_seconds = DAY
@@ -2485,7 +2511,7 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
     def clone(self, name: str, *options: str) -> Path:
         source = self.tmp.parent / f"source-{name}"
         source.mkdir()
-        self.git(source, "init", "-q")
+        self.git(source, "init", "-q", "--initial-branch=main")
         _ = write(source / "file", "saved\n")
         self.git(source, "add", "file")
         self.git(source, "commit", "-qm", "saved")
@@ -2533,6 +2559,15 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
                 self.assertTrue((repo / "new").exists())
                 self.assertIn(str(repo.parent), result.kept[tmp_sweep.UNSAVED_WORK])
 
+    def test_symbolic_head_keeps_a_clean_clone(self) -> None:
+        repo = self.clone("linked-head")
+        head = repo / ".git/HEAD"
+        head.unlink()
+        head.symlink_to("refs/heads/main")
+        with mock.patch.object(tmp_sweep, "checked_git", side_effect=AssertionError("Git read a linked HEAD")):
+            self.assertIs(tmp_sweep.git_work(repo), tmp_sweep.GitWork.UNREADABLE)
+        self.assertTrue(head.is_symlink())
+
     def test_clean_pushed_clone_without_worker_is_removed(self) -> None:
         repo = self.clone("pushed")
         result = self.sweep()
@@ -2540,15 +2575,46 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
         self.assertIn(str(repo.parent), [entry["path"] for entry in result.review])
 
     def test_clone_source_refs_save_a_local_clone_without_remote_tracking_refs(self) -> None:
-        for kind in ("local", "shared"):
-            with self.subTest(kind=kind):
-                repo = self.clone(kind, *(('--shared',) if kind == "shared" else ()))
-                self.git(repo, "remote", "remove", "origin")
-                if kind == "local":
-                    self.git(repo, "remote", "add", "origin", str(self.tmp.parent / f"source-{kind}"))
+        repo = self.clone("local")
+        source = self.tmp.parent / "source-local"
+        self.git(source, "branch", "-M", "master")
+        self.git(source, "commit", "-qm", "new source tip", "--allow-empty")
+        self.git(repo, "remote", "remove", "origin")
+        self.git(repo, "remote", "add", "origin", source.as_uri())
+        result = self.sweep()
+        self.assert_reviewed(repo.parent)
+        self.assertIn(str(repo.parent), [entry["path"] for entry in result.review])
+
+    def test_alternate_refs_without_a_remote_do_not_save_a_shared_clone(self) -> None:
+        repo = self.clone("shared", "--shared")
+        self.git(repo, "remote", "remove", "origin")
+        result = self.sweep()
+        self.assertIn(str(repo.parent), result.kept[tmp_sweep.UNSAVED_WORK])
+
+    def test_file_remote_uses_its_main_instead_of_stale_tracking_refs(self) -> None:
+        repo = self.clone("stale")
+        source = self.tmp.parent / "source-stale"
+        self.git(source, "branch", "-M", "work")
+        result = self.sweep()
+        self.assertIn(str(repo.parent), result.kept[tmp_sweep.UNSAVED_WORK])
+
+    def test_nested_remote_tracking_branch_does_not_save_a_commit(self) -> None:
+        repo = self.clone("nested-main")
+        self.git(repo, "remote", "set-url", "origin", "https://example.invalid/repo.git")
+        self.git(repo, "checkout", "-q", "--detach")
+        self.git(repo, "commit", "-qm", "nested branch", "--allow-empty")
+        self.git(repo, "update-ref", "refs/remotes/origin/feature/main", "HEAD")
+        result = self.sweep()
+        self.assertIn(str(repo.parent), result.kept[tmp_sweep.UNSAVED_WORK])
+
+    def test_index_flags_that_hide_edits_keep_the_clone(self) -> None:
+        for flag in ("assume-unchanged", "skip-worktree"):
+            with self.subTest(flag=flag):
+                repo = self.clone(flag)
+                self.git(repo, "update-index", f"--{flag}", "file")
+                _ = write(repo / "file", "hidden edit\n")
                 result = self.sweep()
-                self.assert_reviewed(repo.parent)
-                self.assertIn(str(repo.parent), [entry["path"] for entry in result.review])
+                self.assertIn(str(repo.parent), result.kept[tmp_sweep.UNSAVED_WORK])
 
     def test_git_file_worktree_with_an_unsaved_edit_stays(self) -> None:
         repo = self.clone("linked-source")

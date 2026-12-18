@@ -24,7 +24,7 @@ from scripts.production import add_showrunner, add_unit, showrunners
 from scripts.production import add_showrunner_test_support
 from scripts.accounts import accounts, moves, role_map
 from scripts.agents import member_launch, pane_record, remote, shutdown, stop_resume, worker_lifecycle
-from scripts.herdr import foreground_test_support, herdr, herdr_types, pane_launch, turn_end, worker_panes
+from scripts.herdr import pane_reader, foreground_test_support, herdr, herdr_types, pane_launch, turn_end, worker_panes
 from scripts.direct import pass_record
 from scripts.direct.assign_launcher_test_support import AssignLauncherFixture
 from scripts.production import unit_lookup
@@ -111,14 +111,14 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
             if starting:
                 (claim,) = (Path(self.env["SHOWRUNNER_STATE_DIR"]) / "pending-codex").glob("*.json")
                 self.assertEqual(add_unit.read_opening(claim)["pane"], pane)
-                raise herdr.CodexPaneStarting(herdr.StartingCodexPane(pid))
+                raise pane_reader.CodexPaneStarting(pane_reader.StartingCodexPane(pid))
             entry = pane_launch.launch(pane, foreground_identity, str(doc.parent), environment, arguments, kind="codex")
             entry.update(pid=foreground_pid, proc_start=foreground_started)
             return entry
 
-        def native_process(observed_pid: int, kind: str) -> herdr.NativeAgentProcess:
+        def native_process(observed_pid: int, kind: str) -> pane_reader.NativeAgentProcess:
             self.assertEqual((observed_pid, kind), (foreground_pid, "codex"))
-            return herdr.NativeAgentProcess(herdr.EnvironmentThread(foreground_identity), foreground_started, environment)
+            return pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(foreground_identity), foreground_started, environment)
 
         def foreground_process(_pane: str, _terminal: str) -> herdr.AgentProcessIdentity:
             return herdr.AgentProcessIdentity(foreground_pid, 123)
@@ -145,13 +145,13 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
         with (patch.object(role_map, "is_role_map_host", return_value=True),
               patch.object(herdr, "start_server"), patch.object(herdr, "launch_agent", side_effect=launch) as started,
               patch.object(herdr.Herdr, "command_terminal", return_value=saved_terminal),
-              patch.object(herdr.Herdr, "pane_row", return_value={"terminal_id": "pilot-terminal"}),
+              patch.object(pane_reader.HerdrReader, "pane_row", return_value={"terminal_id": "pilot-terminal"}),
               patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
               patch.object(herdr.Herdr, "pane_agent_process", side_effect=foreground_process),
               patch.object(herdr.Herdr, "native_session", return_value=identity),
               patch.object(add_showrunner, "codex_launch_place", return_value=herdr.HerdrPlace("agents", pane)) as locate,
               patch.object(herdr.Herdr, "codex_launch", side_effect=foreground),
-              patch.object(herdr, "native_process", side_effect=native_process),
+              patch.object(pane_reader, "native_process", side_effect=native_process),
               patch.object(pane_record, "process_arguments", side_effect=process_arguments),
               patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=submit) as submitted,
               patch.object(add_showrunner, "running", return_value=False),
@@ -184,7 +184,7 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
                 return
             self.assertEqual(retry.returncode, 91, retry.stderr)
             if name.endswith("-stopped-after-opening"):
-                locate.return_value = herdr.NotInHerdr()
+                locate.return_value = pane_reader.NotInHerdr()
                 unproved = self.run_command(name)
                 self.assertEqual(unproved.returncode, 2, unproved.stderr)
                 self.assertIn("the saved opening is unconfirmed", unproved.stderr)
@@ -264,7 +264,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         assert isinstance(request.session, add_unit.ResumedSession)
         with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
               patch.object(unit_lookup, "labeled_session", return_value=None)):
-            checked = self.cli("alpha", "--plan", "docs/plans/given.md", "--resume",
+            checked = self.cli("alpha", "docs/plans/given.md", "--resume",
                                request.session.session_id, "--cwd", str(wrong))
         self.assertEqual(checked.returncode, 2, checked.stdout + checked.stderr)
         self.assertIn("its staff row names", checked.stderr)
@@ -296,7 +296,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             self.assertTrue(pending.exists(), "model discovery removed the pending opening")
             self.assertEqual(pending.read_bytes(), before)
             with patch.object(add_unit, "launch_session", side_effect=RuntimeError("stopped at new backend")) as launch:
-                result = self.cli("alpha", "--plan", "docs/plans/given.md")
+                result = self.cli("alpha", "docs/plans/given.md")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("stopped at new backend", result.stderr)
         launch.assert_called_once()
@@ -310,14 +310,14 @@ class AddUnitRerunTests(AddUnitTestCase):
             raise OSError("stopped after brief commit")
 
         with patch.object(add_unit, "commit_unit", side_effect=interrupted):
-            stopped = self.cli("alpha", "--brief", "Keep the committed brief in the unit worktree.")
+            stopped = self.cli("alpha", "Keep the committed brief in the unit worktree.")
         self.assertEqual(stopped.returncode, 1, stopped.stdout + stopped.stderr)
         worktree = self.unit_tree("alpha")
         config = unit_config.read(worktree)
         assert isinstance(config, unit_config.UnitConfig)
         assert isinstance(config.plan, unit_config.PlanFile)
         self.assertFalse((worktree / config.plan.path).exists())
-        _ = self.successful("alpha", "--brief", "Keep the committed brief in the unit worktree.")
+        _ = self.successful("alpha", "Keep the committed brief in the unit worktree.")
         self.assertEqual((worktree / config.plan.path).read_bytes(), (self.checkout / config.plan.path).read_bytes())
         self.assertEqual(self.git("-C", str(worktree), "rev-parse", "HEAD"),
                          self.git("rev-parse", "build-followups"))
@@ -325,14 +325,14 @@ class AddUnitRerunTests(AddUnitTestCase):
         before = (self.staff.staff_file.read_bytes(), self.doc.read_bytes(), (worktree / ".unit.toml").read_bytes(),
                   self.git("-C", str(worktree), "rev-parse", "HEAD"))
         starts = sum(fixture_claude_pane_launch(command) for command in self.herdr_calls())
-        _ = self.successful("alpha", "--brief", "Keep the committed brief in the unit worktree.")
+        _ = self.successful("alpha", "Keep the committed brief in the unit worktree.")
         self.assertEqual((self.staff.staff_file.read_bytes(), self.doc.read_bytes(), (worktree / ".unit.toml").read_bytes(),
                           self.git("-C", str(worktree), "rev-parse", "HEAD")), before)
         self.assertEqual(staff.by_id(row.id), row)
         self.assertEqual(sum(fixture_claude_pane_launch(command) for command in self.herdr_calls()), starts)
 
     def test_retry_finishes_a_registered_unit_checkout(self) -> None:
-        arguments = ("alpha", "--plan", "docs/plans/given.md")
+        arguments = ("alpha", "docs/plans/given.md")
         with patch.object(worktrees, "ensure_target_link", side_effect=OSError("output setup stopped")):
             stopped = self.cli(*arguments)
         self.assertEqual(stopped.returncode, 1, stopped.stdout + stopped.stderr)
@@ -355,7 +355,7 @@ class AddUnitRerunTests(AddUnitTestCase):
 
     def test_retry_finishes_an_empty_pending_unit_checkout(self) -> None:
         tree = self.unit_tree("alpha")
-        arguments = ("alpha", "--plan", "docs/plans/given.md")
+        arguments = ("alpha", "docs/plans/given.md")
 
         def stop_before_git(request: build_folders.LinkedEditableRepository) -> None:
             self.assertEqual(request.path, tree)
@@ -389,7 +389,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             record_path = worktree_records.record_file(tree)
             expected = worktrees.output_record("origin", "alpha", "worktree")
 
-        _ = self.successful("alpha", "--plan", "docs/plans/given.md")
+        _ = self.successful("alpha", "docs/plans/given.md")
 
         self.assertEqual(worktree_records.read_record(record_path),
                          replace(legacy, owner="alpha", merge_branch="build-followups", layout=expected))
@@ -403,7 +403,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             _ = publish(worktree, config)
             raise OSError("stopped after config publication")
 
-        arguments = ("alpha", "--plan", "docs/plans/given.md", "--port", "8123",
+        arguments = ("alpha", "docs/plans/given.md", "--port", "8123",
                      "--responsibility", "nightly")
         with patch.object(unit_config, "write", side_effect=interrupted):
             stopped = self.cli(*arguments)
@@ -545,13 +545,13 @@ class AddUnitRerunTests(AddUnitTestCase):
             with self.subTest(evidence=evidence):
                 claim = json.dumps({"herdr_session": "agents", "pane": "w1:p2", "terminal": "old-terminal", **evidence})
                 _ = opening.write_text(claim)
-                with (patch.object(herdr.Herdr, "pane_row", return_value=herdr.NoPane("w1:p2")),
-                      patch.object(herdr.Herdr, "panes", return_value=[]),
+                with (patch.object(pane_reader.HerdrReader, "pane_row", return_value=pane_reader.NoPane("w1:p2")),
+                      patch.object(pane_reader.HerdrReader, "panes", return_value=[]),
                       patch.object(herdr, "agent_process_identity", return_value=None),
                       patch.object(herdr, "codex_processes_for_launch", return_value=()),
                       patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (199100,))) as read,
                       patch.object(add_unit, "launch_session", side_effect=Refusal("The fixture refused a second launch.")) as launch):
-                    result = pilot_cli(self, pilot.name, "--standby", "--account", "codex2")
+                    result = pilot_cli(self, pilot.name, "--account", "codex2")
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn("the enrolled Codex conversation still runs", result.stderr)
                 self.assertIn(f"Run agents stop {member.id} to stop the enrolled unit.", result.stderr)
@@ -606,7 +606,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         claim = pending.read_bytes()
         pid = 199111
         live_pid = True
-        native = herdr.NativeAgentProcess(herdr.EnvironmentThread(identity), "fixture-start", {})
+        native = pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(identity), "fixture-start", {})
 
         def observe(asked: str, kind: str = "") -> herdr.LiveConversation | herdr.StoppedConversation:
             self.assertIn(kind, ("", "codex"))
@@ -623,13 +623,13 @@ class AddUnitRerunTests(AddUnitTestCase):
             self.assertEqual((target, started), (pid, native.started))
             return live_pid
 
-        with (patch.object(herdr.Herdr, "pane_row", return_value=herdr.NoPane("w1:p1")),
-              patch.object(herdr.Herdr, "panes", return_value=[]),
+        with (patch.object(pane_reader.HerdrReader, "pane_row", return_value=pane_reader.NoPane("w1:p1")),
+              patch.object(pane_reader.HerdrReader, "panes", return_value=[]),
               patch.object(herdr, "agent_process_identity", return_value=None),
               patch.object(herdr, "codex_processes_for_launch", return_value=()),
               patch.object(herdr, "read_conversation", side_effect=observe),
               patch.object(add_unit, "launch_session", side_effect=Refusal("The fixture refused a second launch.")) as launch):
-            refused = pilot_cli(self, pilot.name, "--standby", "--account", "codex2")
+            refused = pilot_cli(self, pilot.name, "--account", "codex2")
             self.assertEqual(refused.returncode, 2, refused.stderr)
             self.assertIn(f"the enrolled Codex conversation still runs as {identity}.", refused.stderr)
             self.assertEqual(pending.read_bytes(), claim)
@@ -638,7 +638,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             command = shlex.split(stop_text)
             self.assertEqual(command, ["agents", "stop", member.id])
             with (patch.object(stop_resume, "_record_launches"), patch.object(stop_resume, "_retire_prompt"),
-                  patch.object(herdr, "native_process", return_value=native),
+                  patch.object(pane_reader, "native_process", return_value=native),
                   patch.object(herdr, "check_native_target", return_value=True),
                   patch.object(stop_resume, "_same_process", side_effect=process_exists),
                   patch.object(stop_resume, "_signal_process", side_effect=stop_process)):
@@ -653,8 +653,8 @@ class AddUnitRerunTests(AddUnitTestCase):
         launch_record = pane_launch.launch(pane, identity, str(self.unit_tree(pilot.name)), {}, [], kind="codex")
         launch_record.update(pid=pid, proc_start=native.started)
         verified = add_unit.VerifiedCodexLaunch(place, herdr.SessionTranscript(home.path, identity), launch_record, [])
-        with (patch.object(herdr.Herdr, "pane_row", return_value=herdr.NoPane("w1:p1")),
-              patch.object(herdr.Herdr, "panes", return_value=[]),
+        with (patch.object(pane_reader.HerdrReader, "pane_row", return_value=pane_reader.NoPane("w1:p1")),
+              patch.object(pane_reader.HerdrReader, "panes", return_value=[]),
               patch.object(herdr, "agent_process_identity", return_value=None),
               patch.object(herdr, "codex_processes_for_launch", return_value=()),
               patch.object(herdr, "read_conversation", side_effect=observe),
@@ -665,17 +665,17 @@ class AddUnitRerunTests(AddUnitTestCase):
               patch.object(add_unit, "verify_codex_director", return_value=verified),
               patch.object(add_unit, "claimed_codex_process", return_value=process),
               patch.object(herdr.Herdr, "pane_agent_process", return_value=process),
-              patch.object(herdr, "native_process", return_value=native),
+              patch.object(pane_reader, "native_process", return_value=native),
               patch.object(herdr, "local_process_generation_matches", return_value=True),
               patch.object(add_unit, "submit_codex_director", return_value=herdr.PromptSubmitted(datetime.now(timezone.utc))) as submit):
             if not replacement:
                 open_tab.side_effect = TimeoutError("The fixture could not open the pane.")
-                interrupted = pilot_cli(self, pilot.name, "--standby", "--account", "codex2")
+                interrupted = pilot_cli(self, pilot.name, "--account", "codex2")
                 self.assertEqual(interrupted.returncode, 2, interrupted.stderr)
                 self.assertIn("The fixture could not open the pane.", interrupted.stderr)
                 self.assertEqual(add_unit.read_opening(pending)["resume"], identity)
                 open_tab.side_effect = None
-            retried = pilot_cli(self, pilot.name, "--standby", "--account", "codex2")
+            retried = pilot_cli(self, pilot.name, "--account", "codex2")
         self.assertEqual(retried.returncode, 0, retried.stderr)
         start.assert_called_once()
         self.assertEqual(start.call_args.args[4][-2:], ["resume", identity])
@@ -689,7 +689,7 @@ class AddUnitRerunTests(AddUnitTestCase):
 
     def assert_fresh_codex_unit(self, production: Production, name: str, *, case: str, native_suffix: str = "",
                                 unit_type: staff.UnitType | None = None) -> None:
-        options = ("--plan", "docs/plans/given.md") if case == "plan" else ("--standby",)
+        options = ("docs/plans/given.md",) if case == "plan" else ()
         if unit_type is not None:
             options = (*options, "--unit-type", unit_type)
         pane, terminal, pid = "w1:p1", "pilot-terminal", 199100
@@ -823,7 +823,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             if case == "other-wrong-home":
                 raise Refusal("the Codex pane has another account home")
             if not has_session:
-                raise herdr.CodexPaneStarting(herdr.StartingCodexPane(pid))
+                raise pane_reader.CodexPaneStarting(pane_reader.StartingCodexPane(pid))
             entry = pane_launch.launch(target, identity, str(worktree), environment, arguments, kind="codex")
             entry.update(pid=pid, proc_start="pilot-start")
             return entry
@@ -849,11 +849,11 @@ class AddUnitRerunTests(AddUnitTestCase):
                 raise herdr_types.HerdrFailure("the Codex process exited")
             return process
 
-        def pane_row(target: str) -> dict[str, str] | herdr.NoPane:
+        def pane_row(target: str) -> dict[str, str] | pane_reader.NoPane:
             if case == "reused-pane" and target == "w1:p2":
                 return {"pane_id": target, "terminal_id": "another-terminal"}
             return ({"pane_id": current_pane, "terminal_id": terminal} if target == current_pane
-                    else herdr.NoPane(target))
+                    else pane_reader.NoPane(target))
 
         def wait_first_turn(target: str, _timeout: int) -> herdr.ObservedAgentState:
             self.assertEqual(target, current_pane)
@@ -922,8 +922,8 @@ class AddUnitRerunTests(AddUnitTestCase):
                 events.append("opening")
                 raise SystemExit(91)
 
-            with (patch.object(herdr.Herdr, "result", side_effect=result),
-                  patch.object(herdr.Herdr, "run", side_effect=run),
+            with (patch.object(pane_reader.HerdrReader, "result", side_effect=result),
+                  patch.object(pane_reader.HerdrReader, "run", side_effect=run),
                   patch.object(herdr.Herdr, "submit_opening_prompt", REAL_OPENING_SUBMIT),
                   patch.object(sessions, "running_sessions", return_value=[])):
                 stopped = pilot_cli(self, name, *options, "--account", "codex2")
@@ -936,7 +936,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                         "payload": {"type": "user_message", "message": sent}}) + "\n")
                 return pilot_cli(self, name, *options, "--account", "codex2")
 
-        native_process = herdr.NativeAgentProcess(herdr.EnvironmentThread(identity), "pilot-start", environment)
+        native_process = pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(identity), "pilot-start", environment)
         launch = nullcontext() if case == "standby" else patch.object(herdr, "launch_prepared_agent", side_effect=start)
         lock = (patch.object(worker_lifecycle, "acquire_flock", side_effect=exit_at_record_lock)
                 if case == "exit-during-staff-lock" else nullcontext())
@@ -949,8 +949,8 @@ class AddUnitRerunTests(AddUnitTestCase):
               patch.object(herdr.Herdr, "start_command", autospec=True, side_effect=start_command),
               patch.object(herdr.Herdr, "open_tab", return_value="w2:p2" if case == "reused-editor" else pane) as opened,
               patch.object(herdr.Herdr, "command_terminal", return_value=terminal),
-              patch.object(herdr.Herdr, "panes", side_effect=lambda: [pane_row(current_pane)] if running else []),
-              patch.object(herdr.Herdr, "pane_row", side_effect=pane_row),
+              patch.object(pane_reader.HerdrReader, "panes", side_effect=lambda: [pane_row(current_pane)] if running else []),
+              patch.object(pane_reader.HerdrReader, "pane_row", side_effect=pane_row),
               patch.object(herdr.Herdr, "pane_activity", side_effect=activity),
               patch.object(herdr, "agent_process_identity", side_effect=process_identity),
               patch.object(herdr.Herdr, "pane_agent_process", side_effect=foreground_process),
@@ -960,14 +960,14 @@ class AddUnitRerunTests(AddUnitTestCase):
               patch.object(herdr.Herdr, "native_session", side_effect=native_session),
               patch.object(herdr.Herdr, "prompt_terminal") as prompted,
               patch.object(herdr.Herdr, "wait_turn_end", side_effect=wait_first_turn),
-              patch.object(herdr, "native_process", return_value=native_process),
+              patch.object(pane_reader, "native_process", return_value=native_process),
               patch.object(herdr.Herdr, "native_pane_process", return_value=native_process),
               patch.object(pane_record, "process_arguments", return_value=arguments)):
             _ = patches.enter_context(launch)
             _ = patches.enter_context(lock)
             if case == "resumed-replacement":
                 _ = patches.enter_context(patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", (pid,))))
-                _ = patches.enter_context(patch.object(herdr, "process_placement", return_value=replacement_pane))
+                _ = patches.enter_context(patch.object(pane_reader, "process_placement", return_value=replacement_pane))
                 _ = patches.enter_context(patch.object(add_unit, "verify_codex_director", return_value=replacement_launch))
             _ = patches.enter_context(patch.object(herdr, "start_server"))
             _ = patches.enter_context(patch.object(herdr, "local_process_generation_matches",
@@ -1170,7 +1170,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         pilot = prepare_pilot_launch(self)
         identity, pane, pid = fixture_runtime_id(pilot.name), "w1:p1", 199100
         worktree = self.unit_tree(pilot.name)
-        options = ("--standby", "--account", "codex2")
+        options = ("--account", "codex2")
         with patch.dict(os.environ, self.env):
             production = read_production(pilot.parent.name)
             authority = role_map.read_authoritative_role_map()
@@ -1312,7 +1312,7 @@ class AddUnitRerunTests(AddUnitTestCase):
 
         def foreground(_pane: str) -> pane_launch.CurrentLaunch:
             if starting:
-                raise herdr.CodexSessionPending(f"pid {pid}: Codex launch identity is unavailable")
+                raise pane_reader.CodexSessionPending(f"pid {pid}: Codex launch identity is unavailable")
             entry = pane_launch.launch(pane, identity, str(worktree), environment, arguments, kind="codex")
             entry.update(pid=pid, proc_start="pilot-start")
             return entry
@@ -1338,14 +1338,14 @@ class AddUnitRerunTests(AddUnitTestCase):
         with (patch.object(herdr, "start_server"), patch.object(herdr, "launch_prepared_agent", side_effect=start),
               patch.object(herdr.Herdr, "open_tab", return_value=pane) as opened,
               patch.object(herdr.Herdr, "command_terminal", return_value="pilot-terminal"),
-              patch.object(herdr.Herdr, "pane_row", return_value={"terminal_id": "pilot-terminal"}),
+              patch.object(pane_reader.HerdrReader, "pane_row", return_value={"terminal_id": "pilot-terminal"}),
               patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
               patch.object(herdr.Herdr, "pane_agent_process", return_value=herdr.AgentProcessIdentity(pid, 123)),
               patch.object(herdr, "local_process_generation_matches", return_value=True),
               patch.object(herdr.Herdr, "wait_turn_end", return_value=herdr.ObservedAgentState(herdr.AgentStatus.DONE)),
               patch.object(herdr.Herdr, "codex_launch", side_effect=foreground),
-              patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(
-                  herdr.EnvironmentThread(identity), "pilot-start", environment)),
+              patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(
+                  pane_reader.EnvironmentThread(identity), "pilot-start", environment)),
               patch.object(pane_record, "process_arguments", side_effect=process_arguments),
               patch.object(add_unit, "verify_codex_director", side_effect=verify_then_lose_capacity),
               patch.object(quota_state, "no_worker_mode", side_effect=lambda: capacity_lost),
@@ -1492,7 +1492,7 @@ class AddUnitRerunTests(AddUnitTestCase):
     def test_live_resumed_session_finishes_its_pending_opening_without_second_start(self) -> None:
         prior = self.root / "prior-session"
         prior.mkdir()
-        arguments = ("alpha", "--plan", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior),
+        arguments = ("alpha", "docs/plans/given.md", "--resume", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(prior),
                      "--autocompact", "200k")
         with (patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
               patch.object(add_unit, "launched_unit", return_value=add_unit.NoLabeledSession()),
@@ -1514,7 +1514,7 @@ class AddUnitRerunTests(AddUnitTestCase):
     def test_closed_pending_session_does_not_block_a_different_marked_session(self) -> None:
         with (patch.object(add_unit, "launched_unit", return_value=add_unit.NoLabeledSession()),
               patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=RuntimeError("stopped before prompt"))):
-            stopped = self.cli("alpha", "--plan", "docs/plans/given.md")
+            stopped = self.cli("alpha", "docs/plans/given.md")
         self.assertEqual(stopped.returncode, 1, stopped.stderr)
         marked = unit_lookup.LabeledSession("alpha", unit_lookup.LiveClaude("alpha", "replacement", "/fixture", 1234),
                                        herdr.HerdrPlace("agents", "w1:p1"), identity=unit_lookup.LiveSession(unit_membership("build-followups", "alpha").current_session))
@@ -1522,7 +1522,7 @@ class AddUnitRerunTests(AddUnitTestCase):
         with (patch.object(add_unit, "launched_unit", return_value=add_unit.LabeledSessionFound(marked)),
               patch.object(add_unit, "wait_for_remote_control", return_value=marked),
               patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive())):
-            finished = self.successful("alpha", "--plan", "docs/plans/given.md")
+            finished = self.successful("alpha", "docs/plans/given.md")
         self.assertIn("alpha started:", finished.stdout)
         self.assertFalse((self.checkout / ".git/add-unit-openings/alpha.json").exists())
         self.assertFalse(any(fixture_claude_pane_launch(row) or row[2:4] == ["agent", "prompt"]
@@ -1531,13 +1531,13 @@ class AddUnitRerunTests(AddUnitTestCase):
     def test_other_live_pending_session_is_refused_and_keeps_its_record(self) -> None:
         with (patch.object(add_unit, "launched_unit", return_value=add_unit.NoLabeledSession()),
               patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=RuntimeError("stopped before prompt"))):
-            stopped = self.cli("alpha", "--plan", "docs/plans/given.md")
+            stopped = self.cli("alpha", "docs/plans/given.md")
         self.assertEqual(stopped.returncode, 1, stopped.stderr)
         marked = unit_lookup.LabeledSession("alpha", unit_lookup.LiveClaude("alpha", "replacement", "/fixture", 1234),
                                        herdr.HerdrPlace("agents", "w1:p1"), identity=unit_lookup.LiveSession(unit_membership("build-followups", "alpha").current_session))
         with (patch.object(add_unit, "launched_unit", return_value=add_unit.LabeledSessionFound(marked)),
               patch.object(sessions, "session_liveness", return_value=sessions.LiveSessionProcess(5678))):
-            refused = self.cli("alpha", "--plan", "docs/plans/given.md")
+            refused = self.cli("alpha", "docs/plans/given.md")
         self.assertEqual(refused.returncode, 2, refused.stderr)
         self.assertIn("pending opening does not name the session that carries the unit's session label", refused.stderr)
         self.assertTrue((self.checkout / ".git/add-unit-openings/alpha.json").exists())
@@ -1545,7 +1545,7 @@ class AddUnitRerunTests(AddUnitTestCase):
     def test_unsubmitted_opening_on_rerun_is_a_refusal_then_can_finish(self) -> None:
         with (patch.object(add_unit, "launched_unit", return_value=add_unit.NoLabeledSession()),
               patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=RuntimeError("stopped before prompt"))):
-            stopped = self.cli("alpha", "--plan", "docs/plans/given.md")
+            stopped = self.cli("alpha", "docs/plans/given.md")
         self.assertEqual(stopped.returncode, 1, stopped.stderr)
         session_id = self.env["FAKE_CLAUDE_SESSION_ID"]
         arguments = self.agent_arguments()
@@ -1557,11 +1557,11 @@ class AddUnitRerunTests(AddUnitTestCase):
         with (patch.object(add_unit, "launched_unit", return_value=add_unit.LabeledSessionFound(marked)),
               patch.object(add_unit, "wait_for_remote_control", return_value=marked)):
             with patch.object(herdr.Herdr, "submit_opening_prompt", return_value=herdr.PromptNotSubmitted("pane busy")):
-                refused = self.cli("alpha", "--plan", "docs/plans/given.md")
+                refused = self.cli("alpha", "docs/plans/given.md")
             self.assertEqual(refused.returncode, 2, refused.stderr)
             self.assertIn("add_unit: alpha: opening prompt not submitted: pane busy", refused.stderr)
             self.assertTrue((self.checkout / ".git/add-unit-openings/alpha.json").exists())
-            finished = self.successful("alpha", "--plan", "docs/plans/given.md")
+            finished = self.successful("alpha", "docs/plans/given.md")
         self.assertIn("alpha started:", finished.stdout)
         self.assertFalse((self.checkout / ".git/add-unit-openings/alpha.json").exists())
 
@@ -1576,10 +1576,10 @@ class AddUnitRerunTests(AddUnitTestCase):
                 write(path, text)
 
         with patch.object(add_unit, "write_text_atomic", side_effect=interrupted_stub):
-            stopped = self.cli("alpha", "--brief", "Keep every source word.")
+            stopped = self.cli("alpha", "Keep every source word.")
         self.assertEqual(stopped.returncode, 1, stopped.stderr)
         # Locate by its content after the rerun, without relying on the stub naming rule.
-        finished = self.successful("alpha", "--brief", "Keep every source word.")
+        finished = self.successful("alpha", "Keep every source word.")
         self.assertIn("alpha started:", finished.stdout)
         stubs = [path for path in self.plan.parent.glob("*.md") if "Keep every source word." in path.read_text()]
         self.assertEqual(len(stubs), 1)
@@ -1589,7 +1589,7 @@ class AddUnitRerunTests(AddUnitTestCase):
     def test_started_session_without_opening_gets_its_prompt_on_rerun_without_second_start(self) -> None:
         with (patch.object(add_unit, "launched_unit", return_value=add_unit.NoLabeledSession()),
               patch.object(herdr.Herdr, "submit_opening_prompt", side_effect=RuntimeError("stopped before prompt"))):
-            stopped = self.cli("alpha", "--plan", "docs/plans/given.md")
+            stopped = self.cli("alpha", "docs/plans/given.md")
         self.assertEqual(stopped.returncode, 1, stopped.stderr)
         session_id = self.env["FAKE_CLAUDE_SESSION_ID"]
         arguments = self.agent_arguments()
@@ -1610,7 +1610,7 @@ class AddUnitRerunTests(AddUnitTestCase):
               patch.object(add_unit, "wait_for_remote_control", return_value=marked),
               patch.object(herdr.Herdr, "submit_opening_prompt",
                            submit_prompt)):
-            finished = self.successful("alpha", "--plan", "docs/plans/given.md")
+            finished = self.successful("alpha", "docs/plans/given.md")
         self.assertIn("alpha started:", finished.stdout)
         self.assertEqual(len(submitted), 1)
         self.assertEqual(submitted[0].text, "/unit:direct docs/plans/given.md")

@@ -40,7 +40,7 @@ from scripts.production import unit_lookup
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.message import sessions
 from scripts.lib import build_folders, unit_runs
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.production.session_pane import HerdrFailure, read_place
 from scripts.production.production_doc import Production, ProductionDocument, Refusal, read_new_production, read_production
 
@@ -289,11 +289,11 @@ def save_promotion(promotion: Promotion, target: Path) -> None:
 
 def finish_child(promotion: Promotion, target: Path, pending: Path, pid: int) -> int:
     """Finish our saved conversation in its child tab, without launching it again."""
-    place = herdr.process_placement(pid)
-    if isinstance(place, herdr.UnprovedHerdrPlacement):
+    place = pane_reader.process_placement(pid)
+    if isinstance(place, pane_reader.UnprovedHerdrPlacement):
         raise Refusal(place.reason)
-    if (isinstance(place, herdr.NotInHerdr)
-            or herdr.Herdr(place.session).native_session(place.pane, "claude", herdr.PROGRAM_TIMEOUT_SECONDS)
+    if (isinstance(place, pane_reader.NotInHerdr)
+            or herdr.Herdr(place.session).native_session(place.pane, "claude", pane_reader.PROGRAM_TIMEOUT_SECONDS)
             != promotion.native.session_id):
         raise Refusal(f"session {promotion.native.session_id} runs outside {promotion.child.name}'s tab")
     fields = cast(dict[str, str], json.loads(pending.read_text(encoding="utf-8")))
@@ -376,14 +376,13 @@ def account_line() -> str:
 
 
 def restore_line(promotion: Promotion) -> str:
-    """Resume the stopped unit with its saved plan and type."""
+    """Resume the stopped unit with its type. add_unit reads the saved plan from the unit record."""
     config = unit_config.read(promotion.worktree, cleanup=False)
     if isinstance(config, unit_config.ConfigMissing):
         return f"add_unit.py with --unit-type {promotion.unit_type} --resume {promotion.native.session_id}; {config.reason}"
     return "~/.claude/scripts/lib/py ~/.claude/scripts/production/add_unit.py " + shlex.join([
         "--production", promotion.parent.name, promotion.unit,
         "--unit-type", promotion.unit_type,
-        *unit_config.plan_arguments(config.plan),
         "--resume", promotion.native.session_id, "--cwd", str(promotion.worktree)])
 
 

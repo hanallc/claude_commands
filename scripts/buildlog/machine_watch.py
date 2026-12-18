@@ -20,10 +20,12 @@ import re
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from scripts.alerts import switch
 from scripts.buildlog import mac_idle, mac_idle_alert, store
@@ -78,6 +80,7 @@ class AwsStepsWait:
     reasons: tuple[str, ...]
     needs_person: bool
     waiting_since: float
+    daily_limit_day: str = ""
 
 
 @dataclass(frozen=True)
@@ -117,7 +120,15 @@ class NoChange:
 NO_CHANGE = NoChange()
 
 
-Reading = Outage | NoOutage | NoChange
+@dataclass(frozen=True)
+class DailyLimitReading:
+    """The daily limit and any other outage need separate notices."""
+
+    limit: AwsStepsWait
+    other: Outage | NoOutage
+
+
+Reading = Outage | NoOutage | NoChange | DailyLimitReading
 
 
 @dataclass(frozen=True)
@@ -146,7 +157,7 @@ LOCAL_MACHINE = LocalMachine()
 
 @dataclass(frozen=True)
 class ScalerMachine:
-    """The cloud gate starts a new box for each run, so no transport reaches it. Bob repairs it."""
+    """The cloud gate starts a new box for each run, so no transport reaches it. The producer repairs it."""
 
 
 SCALER_MACHINE = ScalerMachine()
@@ -247,7 +258,7 @@ def transport_for(target: RegisteredTarget) -> Transport:
 
 
 def nate_repairs(transport: Transport) -> bool:
-    """Nate repairs a local or plain SSH machine that does not answer. Bob repairs a Hana or cloud gate machine."""
+    """Nate repairs a local or plain SSH machine that does not answer. The producer repairs a Hana or cloud gate machine."""
     from scripts.build_targets.execution_transport import HanaGpuNextestTransport
 
     return not isinstance(transport, HanaGpuNextestTransport | ScalerMachine)
@@ -522,7 +533,37 @@ def blocked_gate_scalers(registry: conf.ConfigRead) -> tuple[str, ...]:
     return ()
 
 
-def scaler_reading(target: ScalerTarget, now: float, *, blocked_scalers: tuple[str, ...] = ()) -> Reading:
+def daily_limit_day(now: float) -> str:
+    """Use the same day boundary as the AWS spending limit."""
+    zone = conf.read_or_repository("aws_target").text("accounting_zone")
+    try:
+        return datetime.fromtimestamp(now, ZoneInfo(zone)).date().isoformat()
+    except ZoneInfoNotFoundError as error:
+        raise ValueError(f"Unknown AWS accounting zone {zone}") from error
+
+
+@dataclass
+class AwsWaitGroup:
+    """Steps that share one notice and one start time."""
+
+    starts: list[float] = field(default_factory=list)
+    immediate_starts: list[float] = field(default_factory=list)
+    reasons: dict[str, None] = field(default_factory=dict)
+
+    def add(self, since: float, words: str, immediate: bool) -> None:
+        self.starts.append(since)
+        if immediate:
+            self.immediate_starts.append(since)
+        if words:
+            self.reasons[words] = None
+
+    def cause(self, day: str = "") -> AwsStepsWait:
+        return AwsStepsWait(len(self.starts), tuple(self.reasons), bool(self.immediate_starts),
+                            min(self.immediate_starts or self.starts), day)
+
+
+def scaler_reading(target: ScalerTarget, now: float, *, blocked_scalers: tuple[str, ...] = (),
+                   notified_day: str = "") -> Reading:
     """Read the published queue view, the same read as the Builds page (List 948).
 
     A running step clears waits that can recover without a person. A stale view keeps the saved state.
@@ -548,9 +589,8 @@ def scaler_reading(target: ScalerTarget, now: float, *, blocked_scalers: tuple[s
         return Outage(AwsStepsWait(len(blocked), (ALL_GATE_TARGETS_OFF,), True, since), since)
 
     running = any(step.assignment_target == target.name for step in view.running)
-    starts: list[float] = []
-    immediate_starts: list[float] = []
-    reasons: dict[str, None] = {}
+    limits = AwsWaitGroup()
+    others = AwsWaitGroup()
     for step in view.waiting:
         candidates = step.placement_candidates
         backup_ready = any(candidate.destination.target != target.name
@@ -565,28 +605,33 @@ def scaler_reading(target: ScalerTarget, now: float, *, blocked_scalers: tuple[s
             off = reason in ("off", placement.PLACEMENT_REASON_TEXT["off"],
                              placement.LANE_CLOSED) or placement.CLOUD_GATE_OFF_REASON in reason
             words = placement.candidate_reason_words(reason)
-            limit = any(value in words.casefold() for value in ("daily limit", "daily spending limit", "retry limit"))
-            immediate = not backup_ready and (off or limit)
+            folded = words.casefold()
+            daily = "daily limit" in folded or "daily spending limit" in folded
+            immediate = not backup_ready and (off or daily or "retry limit" in folded)
             if off and backup_ready or running and not immediate:
                 continue
-            starts.append(step.since)
-            if words:
-                reasons[words] = None
-            if immediate:
-                immediate_starts.append(step.since)
+            group = limits if daily else others
+            group.add(step.since, words, immediate)
             break
-    if not starts:
-        return NO_OUTAGE
-    waiting_since = min(immediate_starts or starts)
-    since = waiting_since if immediate_starts else max(waiting_since, newest_good_start())
-    return Outage(AwsStepsWait(len(starts), tuple(reasons), bool(immediate_starts), waiting_since), since)
+    other: Outage | NoOutage = NO_OUTAGE
+    if others.starts:
+        cause = others.cause()
+        since = cause.waiting_since if cause.needs_person else max(cause.waiting_since, newest_good_start())
+        other = Outage(cause, since)
+    if limits.starts:
+        day = daily_limit_day(now)
+        if day != notified_day:
+            return DailyLimitReading(limits.cause(day), other)
+    return other
 
 
 def read_machine(target: RegisteredTarget, transport: Transport, paths: WatchPaths, now: float) -> Reading:
     from scripts.build_targets.target_config import ScalerTarget, SshTarget, uses_legacy_mac_layout
 
     if isinstance(target, ScalerTarget):
-        return scaler_reading(target, now)
+        saved = mac_idle.read_record(paths.state / f"{target.name}-daily-limit.json")
+        day = saved.get("day")
+        return scaler_reading(target, now, notified_day=day if isinstance(day, str) else "")
     if isinstance(target, SshTarget) and uses_legacy_mac_layout(target.platform):
         return mac_reading(paths, now)
     broken = unusable(target, transport)
@@ -609,13 +654,14 @@ def cause_text(cause: Unusable | StepsWait | AwsStepsWait) -> str:
     return f"{waiting} for it, and nobody turned it off."
 
 
-def send_session(to: str, text: str, key: str) -> bool:
-    """Send one session message. A key that the sender already has gives no second delivery."""
+def send_session(to: str, text: str, key: str, *, once_per_key: bool = False) -> bool:
+    """Ask the sender to protect a unique key across loss of local notice state."""
     from scripts.message import send_budget, send_result
     from scripts.message.session_send import session_send_argv
 
-    command = session_send_argv(to, sender=SENDER, urgent=False)
-    command.extend(["--key", key])
+    command = session_send_argv(to, sender=SENDER, urgent=False, once_key=key if once_per_key else "")
+    if not once_per_key:
+        command.extend(["--key", key])
     try:
         result = subprocess.run(command, input=text, text=True, capture_output=True,
                                 timeout=send_budget.seconds(), check=False)
@@ -623,9 +669,15 @@ def send_session(to: str, text: str, key: str) -> bool:
         print(f"Machine watch: message to {to} failed: {error}", file=sys.stderr)
         return False
     outcome = send_result.send_outcome(result.returncode, result.stdout)
-    if isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome in (
-            "sent", "skipped", "queued", "kept"):
-        return True
+    if isinstance(outcome, send_result.ConfirmedSendOutcome):
+        if outcome.header.outcome in ("sent", "queued", "kept"):
+            return True
+        if outcome.header.outcome == "skipped":
+            if not once_per_key:
+                return True
+            from scripts.message.send import is_once_accepted_skip
+
+            return is_once_accepted_skip(outcome.header.detail)
     print(f"Machine watch: message to {to} not confirmed: {result.stdout.strip() or result.returncode}",
           file=sys.stderr)
     return False
@@ -664,7 +716,8 @@ def send_notice(target: RegisteredTarget, kind: NoticeKind, cause: Unusable | St
     from scripts.production import duty_alert, staff
 
     if not switch.allowed(MACHINE_DOWN_ALERT) or isinstance(target, ScalerTarget) and not switch.allowed(AWS_ALERT):
-        return True
+        # A disabled alert cannot consume the first daily notice after the switch returns.
+        return not (isinstance(cause, AwsStepsWait) and cause.daily_limit_day)
     machine = target.name
     if isinstance(cause, UnreachableMacAlert):
         return mac_idle.push_outage(cause.alert, now)
@@ -678,6 +731,9 @@ def send_notice(target: RegisteredTarget, kind: NoticeKind, cause: Unusable | St
     except (OSError, ValueError) as error:
         print(f"Machine watch: cannot route the outage alert: {error}", file=sys.stderr)
         return False
+    if isinstance(cause, AwsStepsWait) and cause.daily_limit_day:
+        key = f"machine-watch-{machine}-daily-limit-{cause.daily_limit_day}"
+        return send_session(recipient.address, recipient.message(text), key, once_per_key=True)
     return send_session(recipient.address, recipient.message(text), f"machine-watch-{machine}-{int(since)}")
 
 
@@ -787,6 +843,13 @@ def watch_machine(target: RegisteredTarget, paths: WatchPaths, now: float, setti
     transport = transport_for(target)
     reading = (scaler_reading(target, now, blocked_scalers=blocked_scalers)
                if reports_block and isinstance(target, ScalerTarget) else read_machine(target, transport, paths, now))
+    if isinstance(reading, DailyLimitReading):
+        limit = reading.limit
+        since = limit.waiting_since if limit.needs_person else max(limit.waiting_since, newest_good_start())
+        if limit.needs_person or now - since >= notice:
+            if send_notice(target, NoticeKind.MESSAGE, limit, since, now):
+                mac_idle.write_record(paths.state / f"{target.name}-daily-limit.json", {"day": limit.daily_limit_day})
+        reading = reading.other
     if awaiting_guest_answer and (not isinstance(reading, Outage) or not isinstance(reading.cause, Unusable)):
         reading = Outage(Unusable("Builds could not connect to it (no fresh answer)"), FIRST_SEEN)
     if isinstance(reading, NoChange):

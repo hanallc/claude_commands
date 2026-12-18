@@ -407,6 +407,13 @@ If a background batch finishes later, the next swap removes the settled record b
 
 ## Moves, refusals, and workers
 
+The agent-notes refusals step checks Claude refusals and starts eligible account moves first.
+It then reports Codex quota refusals and turns that ended without a reply.
+Each report reads each linked run once and indexes the transcript folders by conversation ID.
+The reports read the newest records first.
+For a possible missing reply, the job verifies the dispatch receipt before it sends a notice to the director.
+The next report reads new records and retries notices that failed.
+
 Account moves use the shared stop and resume API.
 Each recorded session attempt writes a request and one confirmed or failed outcome to `~/.local/state/accounts/moves.jsonl`.
 If the request append fails, the batch reports the error and refuses that member before any stop.
@@ -426,6 +433,18 @@ The child adopts the same file and keeps the roster and earlier results.
 The batch stores elapsed seconds for trigger to admission, member discovery, and refusal owner lookup in `step_times`.
 Trigger to admission starts when the command starts or when the watcher checks the trigger.
 It ends when the group selection succeeds or the session move accepts its members.
+Each member checks its own process and saves the recovery receipt before SIGTERM.
+A shared signal fence permits concurrent member signals.
+Stop Move closes the fence while it saves the stop request.
+A member that has received SIGTERM resumes on the admitted destination.
+For an active Claude unit, the member thread counts the move when it proves the destination process and account.
+The thread releases the row and sends the message even if another member still waits for admission.
+The row records the opening message status separately from the move count.
+Member step times include the wait for the signal and claim locks.
+They also time source exit, prompt retirement, shell proof, command submission and native start.
+The `native_proof` time measures the interval from command submission until the registry confirms the live process.
+The count time starts when the batch begins its member work.
+It ends when the member thread records the successful move.
 Discovery includes both membership reads when the watcher needs a fresh read.
 Each member stores elapsed seconds for the row operation, move request claim, and source read in its own `step_times`.
 The member keeps the first result for each step when the batch checks the row again.
@@ -458,7 +477,7 @@ A refresh token needs a future `refreshTokenExpiresAt`.
 If only an access token is present, it needs a future `expiresAt`.
 The watcher checks the sign-in when it selects a target and again before it changes the group account.
 The [shutdown design](shutdown-and-restart.md) owns process identity, pane reuse, prompt delivery, and recovery details.
-The batch stops the available members before it resumes them.
+Each member resumes after its own source process exits.
 Each session resumes its own conversation on the target account.
 A selected caller delegates the batch to a detached process before any signal.
 The notes timer delegates its moves through the same boundary before its part deadline can kill them.
@@ -522,7 +541,10 @@ The file holds the request ID and the account or group.
 The move checks each selected member under the native lock.
 This check includes group members that appear to be on the target.
 A member on the target clears its pending file.
-A busy lock makes an automatic move report the row as pending.
+An automatic move starts free rows first. At `move.stuck_seconds`, it sends SIGTERM to the confirmed holder of a busy row.
+It can interrupt a job that still makes progress, such as the check of the session tabs during a producer start.
+It sends SIGKILL if the same job still holds the row after the grace period.
+A row that another move marks as moving can return **not moved** at once.
 A user command waits for the row, and at its limit it prints a fresh `batch --target` command for an explicit target.
 For a group request, it prints `batch --group` so the batch reads the current group target under the session lock.
 `retry` can run only a saved request.
@@ -573,8 +595,8 @@ The refusal watcher skips members whose staff rows are busy.
 The watcher resolves refusing owners from the staff authority and live registry records.
 The watcher reads the staff authority only if a refusing session has an account and stops if that read fails.
 The owner lookup checks the PID and start time and skips the account inventory.
-An automatic move does not wait for a busy row; that member's move fails at once.
-The next refusal pass after the row is free moves that member to the group account.
+If a job takes a row lock after discovery, the automatic batch moves the free rows first.
+It retries each busy row in the same batch when the job releases the lock.
 The watcher uses one read of the move journal for all members.
 The watcher keeps a member on a different account when its latest individual move was by hand and newer than the group selection.
 Each new move request records a `scope` of `group` or `session`.
@@ -872,16 +894,20 @@ A session move's opening message selects only its [own worker children](shutdown
 `MoveWorld` in `scripts/accounts/move_test_support.py` runs whole account moves on made-up accounts and sessions.
 `world_home` makes its temporary home, configuration and login. `RefusalWatchTests.setUp` uses the same builder.
 
-These parts are real: the refusal watch, the session registry reader, `accounts.move_group`, `stop_resume.move_sessions`, the move batch record and the Moves list.
+These parts are real: the refusal watch, the session registry reader, `accounts.move_group`, `stop_resume.move_sessions`, `_run_moves`, `_move_now`, `_stop`, the move journal and admission, the move batch record and the Moves list.
 
 These parts are fake:
 
-- A made-up pid table stands in for processes, registry liveness and messaging sockets.
-- `stop_resume._run_moves` and `_run_scheduled_moves` stop and start each member. A member with `stops=False` gives `StopFailed`. Every other member gets a new pid on the target and a new registry record without `updatedAt`.
+- A made-up pid table stands in for processes, registry liveness (`os.kill` signal 0) and messaging sockets.
+- A made-up Herdr has no workspaces, tabs or panes. Any Herdr call other than a list fails the test.
+- `stop_resume._unit_restart_refusals` grants the unit restart proof, because the world has no panes.
+- `pane_reader.native_process` and `herdr.check_native_target` prove the conversation of a made-up pid.
+- `stop_resume._signal_process` ends the made-up process. A member with `stops=False` refuses the signal, so its stop fails.
+- `stop_resume._resume_move` starts each stopped member: a new pid on the target and a new registry record without `updatedAt`. A member with `starts=False` raises an error.
 - `WorldTime` is the one clock for the watch, the move and the readings.
-- `subprocess.run`, `subprocess.Popen`, `os.kill`, ssh and the network fail the test.
+- `subprocess.run`, `subprocess.Popen`, a real signal, ssh and the network fail the test.
 
-The fake stop and start sits above the per-member flow, so the later stay check is not part of the world.
+The fake start replaces `_resume_move`, so the stay check after a start is not part of the world.
 
 To write a move test:
 
@@ -905,7 +931,7 @@ A move stops no live unit when the current pane evidence cannot prove its later 
 A unit that stays down after a failed move start sends one alert.
 A queued recovery holds the same row lock through its liveness check and resume.
 Historical jobs remain keyed by session id.
-Account notes keep historical rows without using them as current counts.
+Account notes count sessions from the local roster only. Historical rows stay in the notes.
 A failed roster read reports one anomaly and sets the derived count to zero.
 Recovery keeps its grace period, dispatch limit, and result until a fresh observation confirms the session state.
 The watchdog sends no phone push, showrunner notice, or message to a live session.
@@ -930,11 +956,9 @@ The `board` comes from `accounts.status_board()`.
 The console uses its cells to build the Accounts and Roles tables.
 `accounts.models_board()` groups the same role counts by full model ID and effort.
 Herdr upkeep saves the account and session observations for the Accounts page.
-It refreshes the saved peer counts through the existing peer reader.
 The page reads current quota, role assignments, move progress, and settings with the saved observations.
 If the local observation is missing or unreadable, the page shows that it is unavailable.
 The render does not inspect credentials, account identity files, process environments, or transcripts.
-The render does not start a peer refresh.
 The live footer supplies the model and effort when it shows both values.
 `SessionModelReader` finds the pane of a session in the pane list of the shared herdr session.
 If the pane list has no session ID for a worker, the reader uses the pane that the staff scan matches to that worker.
@@ -960,7 +984,6 @@ The Accounts page reads the saved observations at each refresh.
 A session gives `unknown` when the available evidence lacks a full model ID or a known effort.
 A paused or exited session has no live screen and gives `unknown`.
 The Models table uses local role counts, model counts, and session names.
-The peer count reader validates each stored document job entry before it merges entries with the same model and effort.
 The Models table puts the remainder of each role count in the `unknown` row.
 Hover over a positive count or focus it to see the session names in order.
 The tooltip uses the staff name or the Claude registry name.
@@ -1036,8 +1059,7 @@ Both check for the presence of override variables before they enforce the weekly
 The stop saves process lifetimes before it sends signals and checks that each signaled process exits.
 The setting `all` keeps the existing behavior.
 The default `all` enables every Claude account.
-If you turn off one account while `all` is set, the save lists the remaining accounts on both machines.
-The save keeps `all` if it cannot read either inventory.
+When you disable one account under `all`, the save lists the remaining local Claude labels.
 Use `none` for an empty list.
 The Credits column shows Claude's reported credit use and USD amounts.
 If a successful response omits credit data, the column shows an unknown state with the new read time.
@@ -1257,7 +1279,7 @@ If the write reply times out, the Mac reads the move ID from the authority and r
 The Mac reports if the authority recorded the selection and records no refusal for the timeout.
 A lock file with no name gets ten more reads, 50 ms apart, before the hand move refuses.
 While it waits, its progress record has one request row in the `waiting` state with the holder's name.
-The Moves card shows **Now: Waits for the quota check to end.** for that row.
+The Moves card shows **Waits for the quota check to end.** for that row.
 The record goes when the wait ends; the move then writes its own record.
 A hand move from the Mac sends its selection to natedev, which cannot wait inside the ssh call.
 For a `by hand` selection, natedev refuses with **The quota check holds the group. The move tries again when it ends.** when the quota check holds the claim and no move is active.
@@ -1335,30 +1357,18 @@ Retry clears the saved group request after the member resumes on its saved desti
 Role counts are `busy`, `idle`, `paused`, `exited` and `total`.
 The accounts board has no activity column, the same as the cargo-handler accounts table.
 The activity of each session shows only in the cargo-handler tiles, from `cargo-handler census --json`.
-An older peer's document holds waiting within busy and starting within idle, with separate `starting` and `waiting` fields.
-The decoder moves that peer's `starting` count from idle to busy.
 Claude and Codex producers count under `producers` with the same hold and activity rules.
 A live producer counts on the account from its process environment.
 Without a live Claude session, producers count on their launch account.
 Without a live Codex session, producers count on their recorded home or the selected workers account.
 Claude producers use the producers move group.
 Codex producers retain their workers move group.
-`session-counts-read` prints the same live count document without publishing a file.
-Peer counts use the shared role-map transport in a detached fetch.
-One claim prevents concurrent fetches.
-The normal status path never waits for that fetch.
-The cache keeps each machine's counts separate and uses the `usage_stale_minutes` age limit from `config/accounts.conf`.
-Canonical `mac` and `natedev` names identify observations independently of a desktop hostname.
 The board uses local counts for each assigned role and for the total.
 Only an unreadable local Claude registry makes the Claude roles and the total unknown.
-An unreadable Claude registry in a fresh peer copy adds one Problems line.
 The JSON field `role_counts_by_machine` uses the local key for each assigned role.
-A peer key can supply a `spare` count for an existing spare row. The spare count cells stay blank.
-It shows the time and age of usable Mac counts after a failed fetch or once the copy is one minute old.
-It reports the peer as unavailable when no usable copy exists.
+The spare count cells stay blank.
 
-`status --stored` reads saved usage, role maps, and peer counts.
-It does not wait for the detached counts fetch.
+`status --stored` reads saved usage and role maps.
 Local session counts still use current local registry evidence.
 The count reads detached command records from each owner's open run, worker fallback run, and dispatch links.
 It also checks older run folders that contain a `detached_runs` entry.
@@ -1524,6 +1534,22 @@ The card omits missing or unusable checks and warm machines outside the notice p
 The page hides the card when it has no lines.
 
 ## Moves card and dialog
+
+**Move again** keeps the original card. The latest retry replaces only its session line in the card and dialog.
+
+Older retries without an original batch ID stay on separate lines.
+The card names the job that holds a session. The line shows **moved** after the session reaches the destination.
+The card uses neutral text and counts during the move. Only an ended move can show a red start failure.
+
+A later success replaces the failed count and line. An older session read cannot reverse that result.
+
+The card uses the longest successful start for this group on this machine before the move or latest retry.
+Without a sample, it uses `move.start_default_seconds` in `config/shutdown.conf` (72 seconds).
+It subtracts each row's elapsed time and shows the largest time left. Above 90 seconds it shows minutes.
+While a row waits, the status line omits the time left. The row shows the expected start duration after the job ends.
+A late row shows how much longer it takes than usual.
+
+The heading and attention table use the group name. Each count uses its own singular or plural form.
 
 The card and dialog read the same move progress records during each refresh.
 The Moves icon shows an accent dot and the title `Moves: N running` while moves run.

@@ -21,6 +21,7 @@ from urllib.request import urlopen
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from scripts.production.question_test_support import legacy_question_store
 from scripts.production import list_records
 from scripts.agents.remote import local_machine
 from scripts.for_you.action import ActionListItem, ActionStore, WordDecision
@@ -647,7 +648,7 @@ currentCard().querySelector('[data-refusal-answer="Keep it"]').click();
     def test_saved_answer_warning_stays_visible_until_delivery_retry_succeeds(self) -> None:
         unit, draft = self.refusal_draft()
         question = update_registration.file_refusal_question(unit, NOW, draft)
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\npage_refresh_seconds=5\n")
+        _ = write_config_fixture(conf.path("review_links"), "page_refresh_seconds=5\n")
         with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
                                       "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
               patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
@@ -686,7 +687,7 @@ check();
                 self.assertEqual(reloaded["value"], result["value"])
                 send.side_effect = None
                 send.return_value = "sent"
-                change_page.recover_deferred_questions(cast(change_page.DeliveryStatus, defer.call_args.args[0]))
+                change_page.recover_deferred_studio_notices(cast(change_page.DeliveryStatus, defer.call_args.args[0]))
                 after_retry = r"""
 const done=arguments[0], cards=document.querySelector('[data-for-you-cards]');
 const removed=()=>!cards.querySelector('[data-action^="question/"]');
@@ -703,6 +704,7 @@ document.dispatchEvent(new Event('visibilitychange'));
         self.assertEqual(closed.status, "closed")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio fault test.")
+    @legacy_question_store()
     def test_studio_filing_fault_shows_the_latest_reason_until_retry(self) -> None:
         unit, draft = self.refusal_draft()
         notifier = self.root / "notifier/refused-actions"

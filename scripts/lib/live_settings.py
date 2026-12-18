@@ -232,9 +232,9 @@ def stage_credit_use(label: str, enabled: bool, *,
         if (all_claude or label in labels) == enabled:
             return UnchangedSave()
         if all_claude:
-            from scripts.accounts.accounts import claude_status_labels_on_both_machines
+            from scripts.accounts.accounts import claude_status_labels
 
-            labels = set(claude_status_labels_on_both_machines())
+            labels = set(claude_status_labels())
         updated = labels | {label} if enabled else labels - {label}
         value = " ".join(sorted(updated)) or "none"
         check_value_line(stem, key, value)
@@ -299,8 +299,8 @@ def _publish_rows(checkout: Path, pending: LockedJournal, changes: list[WaitingC
     return lines
 
 
-def publish(checkout: Path, *, wait: bool) -> list[str] | None:
-    """Publish waiting changes and request a Mac pull. Return None if the lock is busy and wait is False."""
+def publish(checkout: Path, *, wait: bool, sync_mac: bool = True) -> list[str] | None:
+    """Publish waiting changes. Return None if the lock is busy and wait is False."""
     with ExitStack() as locks:
         try:
             locks.enter_context(main_push_lock.main_push_lock(checkout, wait=wait))
@@ -320,6 +320,8 @@ def publish(checkout: Path, *, wait: bool) -> list[str] | None:
             if retained != pending.changes:
                 pending.changes = retained
                 pending.save()
+    if not sync_mac:
+        return lines
     label = " ".join(f"{change.stem}.{change.key}" for change in changes) or "main"
     return [*lines, pull_mac(checkout, label)]
 
@@ -376,7 +378,8 @@ def publish_in_merge(repository: Path) -> MergePublication:
         with locked_journal(journal_path()) as pending:
             first = next((change for change in pending.changes if change.publish_on_main), None)
         if first is not None and _shares_git(conf.path(first.stem).resolve().parent, common):
-            lines += publish(main_publish.checkout_of(conf.path(first.stem).resolve()), wait=True) or []
+            checkout = main_publish.checkout_of(conf.path(first.stem).resolve())
+            lines += publish(checkout, wait=True, sync_mac=False) or []
     except (OSError, main_publish.Refusal, conf.Unusable) as error:
         lines.append(f"settings not on main yet: {' '.join(str(error).split())}; the notes timer tries again")
         failed = True

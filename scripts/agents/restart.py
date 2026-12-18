@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, cas
 from importlib import import_module
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.herdr import herdr_types
 from scripts.message import sessions, codex_daemon, session_records
 from scripts.production import staff, session_staff, worker_admission
@@ -48,6 +48,9 @@ from scripts.herdr import pane_launch
 from scripts.direct import phase_reservation
 from scripts.whoami import agent_accounts
 from scripts.whoami.account import UnknownAccountName, UnreadableAccount, named_account_environment
+
+# The step for an error with no known repair.
+UNKNOWN_ERROR_STEP = "Nate sends this error to the top-level showrunner."
 
 if TYPE_CHECKING:
     from scripts.herdr.worker_panes import AllWorkers, SelectedWorkerRows as WorkerRowSelection
@@ -135,7 +138,7 @@ class ProfileSwitchPane:
         try:
             terminal = client.command_terminal(self.pane)
         except herdr_types.HerdrFailure as error:
-            if isinstance(client.pane_row(self.pane), herdr.NoPane):
+            if isinstance(client.pane_row(self.pane), pane_reader.NoPane):
                 raise herdr_types.HerdrFailure(f"{self.pane}: the saved pane is missing", "pane_not_found") from error
             raise
         if terminal != self.terminal:
@@ -288,7 +291,7 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
     role = base_kind(row.kind)
     if not is_test_kind(row.kind) or role == "session":
         raise ValueError("profile switches require a continuing test role")
-    if isinstance(row.design_claim, staff.DesignWorkerClaim):
+    if isinstance(row.job_binding, staff.DocumentJobBinding):
         raise ValueError("document jobs keep their launch profile")
     if isinstance(row.code_mode, staff.CodeMode) and settings.kind != "claude":
         raise ValueError("the current Code Mode role requires Claude")
@@ -379,7 +382,7 @@ def verify_unstarted_profile_pane(client: herdr.Herdr, pane: str, terminal: str)
     if not pane:
         return
     row = client.pane_row(pane)
-    if isinstance(row, herdr.NoPane):
+    if isinstance(row, pane_reader.NoPane):
         return
     if row["session_id"] is not None or not herdr.check_target(
             "", action="close", place=herdr.HerdrPlace(client.session, pane), terminal=terminal, pane_info=row, client=client):
@@ -403,12 +406,12 @@ def verify_live_pane_profile(client: herdr.Herdr, pane: str, identity: str,
                              owner_kind: staff.Kind | None = None) -> None:
     """Check the current model and effort of the verified pane."""
     terminal = terminal or client.command_terminal(pane)
-    process = client.native_pane_process(pane, settings.kind, operation_deadline.remaining(herdr.PROGRAM_TIMEOUT_SECONDS))
+    process = client.native_pane_process(pane, settings.kind, operation_deadline.remaining(pane_reader.PROGRAM_TIMEOUT_SECONDS))
     if process.current_identity != identity:
         raise herdr_types.HerdrFailure(f"{pane}: the conversation changed", "wrong_target")
     if settings.kind == "claude":
         home = process_account_home(process.environment, "CLAUDE_CONFIG_DIR", "claude")
-        model = claude_account_model(settings.model, home, herdr.PROGRAM_TIMEOUT_SECONDS)
+        model = claude_account_model(settings.model, home, pane_reader.PROGRAM_TIMEOUT_SECONDS)
         wanted = session_footer.claude_model_key(model)
         visible = (claude_pane_profile(client, pane, terminal, identity),)
     else:
@@ -477,7 +480,7 @@ def start_profile_destination(launch: ProfileSwitchLaunch, pane: str, client: he
         if launch.settings.kind == "codex":
             options = iter(native.arguments[1:])
             proved = any(option == "-c" and value == marker for option, value in
-                         (herdr.codex_option(arg, options) for arg in options))
+                         (pane_reader.codex_option(arg, options) for arg in options))
         else:
             proved = identity == start.marker and ("--session-id", start.marker) in zip(native.arguments, native.arguments[1:])
         if not proved:
@@ -955,7 +958,7 @@ class BulkReport:
     def detached_row_failure(self, key: str, error: BaseException) -> None:
         status = "stopped" if self.command == "agents stop --all" else "back"
         reason = f"Could not confirm the session is {status}. {_error_reason(error)}"
-        self.issues[key] = FollowUp(self.targets[key], reason, "Nate sends this error to the efficiency unit.", operator=True)
+        self.issues[key] = FollowUp(self.targets[key], reason, UNKNOWN_ERROR_STEP, operator=True)
 
     def log_repair_step(self) -> str:
         error = self.log_error
@@ -973,12 +976,12 @@ class BulkReport:
             with suppress(OSError):
                 blocked = next((parent for parent in self.log.parents if parent.is_file()), None)
             if blocked is None:
-                return "Nate sends this error to the efficiency unit."
+                return UNKNOWN_ERROR_STEP
             repair = f"moves the file at {shlex.quote(str(blocked))} and creates a writable folder at that path"
         elif cause == errno.ENOSPC:
             repair = f"frees space on the filesystem that contains {path}"
         else:
-            return "Nate sends this error to the efficiency unit."
+            return UNKNOWN_ERROR_STEP
         return f"Nate {repair}. Then Nate runs {self.retry} again."
 
     def finish(self, key: str) -> None:
@@ -2031,7 +2034,6 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             environment = {**names.environment(projected), **environment}
         launch_name = row.name
         if isinstance(idle_restart, IdleAgentRestart) and base_kind(row.kind) == "worker":
-            from scripts.astra.design_roles import PRIVATE_DESIGN_ROOT_ENV
             from scripts.herdr import worker_panes
 
             parent = record.parent_of(row)
@@ -2039,8 +2041,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                 raise OSError("The worker has no director")
             launch_name = worker_panes.agent_name(parent, row.name)
             source_environment = idle_restart.foreground.process.environment
-            for key in ("HOME", "UNIT_TEAM_ROLE", "UNIT_RUN_DIR", "DESIGN_ROLES_STATE", PRIVATE_DESIGN_ROOT_ENV,
-                        worker_panes.DESIGN_ID_ENV, worker_panes.DESIGN_ROLE_ENV, worker_panes.DESIGN_GENERATION_ENV):
+            for key in ("HOME", "UNIT_TEAM_ROLE", "UNIT_RUN_DIR"):
                 if key in source_environment:
                     environment[key] = source_environment[key]
             if kind == "claude":
@@ -2455,7 +2456,7 @@ def _read_live_members(rows: Iterable[staff.StaffRow], record: staff.StaffSnapsh
                 observed = herdr.read_conversation(str(row.current_session), codex=codex)
             if isinstance(observed, herdr.LiveConversation):
                 if (isinstance(account, AllRestartAccounts)
-                        or any(account_matches(observed.kind, herdr.process_environment(pid), account)
+                        or any(account_matches(observed.kind, pane_reader.process_environment(pid), account)
                                for pid in observed.pids)
                         or not observed.pids and observed.kind == "codex"
                         and isinstance(account, accounts.CodexWorkersAccount)
@@ -2511,17 +2512,17 @@ def _codex_conversations(client: herdr.Herdr) -> PaneConversations:
                 _discovery_anomaly(f"Could not check the Herdr panes. {_error_reason(error)}")
         return PaneConversations(herdr.codex_conversations(), names)
     try:
-        tabs = {herdr.json_text(tab.get("tab_id"), "tab id"):
-                herdr.json_text(tab.get("label") or "", "tab label") for tab in client.listed("tab")}
+        tabs = {pane_reader.json_text(tab.get("tab_id"), "tab id"):
+                pane_reader.json_text(tab.get("label") or "", "tab label") for tab in client.listed("tab")}
     except (OSError, ValueError, herdr_types.HerdrFailure):
         tabs = {}
     for pane in panes:
         display = "Herdr pane"
         try:
-            pane_id = herdr.json_text(pane.get("pane_id"), "pane id")
+            pane_id = pane_reader.json_text(pane.get("pane_id"), "pane id")
             display = f"Herdr pane {pane_id}"
             tab_name = tabs.get(str(pane.get("tab_id", "")), "")
-            label = herdr.json_text(pane.get("label") or "", "pane label")
+            label = pane_reader.json_text(pane.get("label") or "", "pane label")
             display = f"{tab_name} {label} ({pane_id})".strip()
             if checking_reboot is not None:
                 info = client.result("pane", "process-info", "--pane", pane_id).get("process_info")
@@ -2533,11 +2534,11 @@ def _codex_conversations(client: herdr.Herdr) -> PaneConversations:
                         live[owner.identity] = ()
                         resolved_tabs.add(f"{tab_name} (Codex thread unknown)")
                 continue
-            if identity := herdr.pane_session(pane):
+            if identity := pane_reader.pane_session(pane):
                 names[identity] = display
             if pane.get("agent") != "codex":
                 continue
-            info = herdr.json_object(client.result("pane", "process-info", "--pane", pane_id).get("process_info"),
+            info = pane_reader.json_object(client.result("pane", "process-info", "--pane", pane_id).get("process_info"),
                                      "native pane processes")
             identity = herdr.pane_native_process(info, "codex", pane).current_identity
             live[identity] = ()
@@ -2697,10 +2698,10 @@ def _after_unconfirmed_stop(row: staff.StaffRow, before: herdr.CodexConversation
     unknown: list[str] = []
     for pid in pids:
         try:
-            place = herdr.herdr_place_of(pid)
+            place = pane_reader.herdr_place_of(pid)
             if isinstance(place, herdr.HerdrPlace):
                 herdr.forget_pane_evidence(place.session, place.pane)
-            process = herdr.native_process(pid, kind)
+            process = pane_reader.native_process(pid, kind)
             if process.current_identity != identity:
                 raise ValueError(f"pid {pid}: current conversation differs; original generation is unknown")
             state = sessions.process_liveness(pid, process.started)
@@ -2709,10 +2710,10 @@ def _after_unconfirmed_stop(row: staff.StaffRow, before: herdr.CodexConversation
             elif isinstance(state, sessions.SessionLivenessUnknown):
                 raise OSError(state.reason)
             else:
-                place = herdr.herdr_place_of(pid)
+                place = pane_reader.herdr_place_of(pid)
                 if isinstance(place, herdr.HerdrPlace):
                     herdr.forget_pane_evidence(place.session, place.pane)
-                current = herdr.native_process(pid, kind)
+                current = pane_reader.native_process(pid, kind)
                 if current.started != process.started and current.current_identity != identity:
                     continue
                 raise ValueError(f"pid {pid}: generation changed without proof that the target exited")
@@ -2778,7 +2779,7 @@ def _detach_stop(command: BulkCommand, selected: list[staff.StaffRow], record: s
             else:
                 report.writer = LogWriter.UNKNOWN
                 reason = detail
-                step = "Nate sends this error to the efficiency unit."
+                step = UNKNOWN_ERROR_STEP
         else:
             if not claimed:
                 report.writer = LogWriter.CHILD
@@ -2840,7 +2841,7 @@ def _restart_one(reference: str, why: str) -> str:
         if not isinstance(live, herdr.LiveConversation) or len(live.pids) != 1:
             raise OSError("The session has no unique live process")
         pid = live.pids[0]
-        place = herdr.herdr_place_of(pid)
+        place = pane_reader.herdr_place_of(pid)
         if not isinstance(place, herdr.HerdrPlace):
             raise OSError("The process has no proved Herdr pane")
         client = herdr.Herdr(place.session)
@@ -3298,7 +3299,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                 step = _record_retry_step(resume_retry([member]))
             else:
                 reason = f"Could not save the restart record. {_error_reason(error)}"
-                step = "Nate sends this error to the efficiency unit."
+                step = UNKNOWN_ERROR_STEP
             issue = report.issues.get(member)
             report.issues[member] = (FollowUp(report.targets[member], reason, step, operator=True) if issue is None else
                 replace(issue, reason=f"{issue.reason.rstrip('.')}. {reason}", step=f"{issue.step} {step}", operator=True))
@@ -3548,7 +3549,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
             return
         server_checked = True
         try:
-            server = herdr.restore_server(client.session, int(herdr.PROGRAM_TIMEOUT_SECONDS * 1000),
+            server = herdr.restore_server(client.session, int(pane_reader.PROGRAM_TIMEOUT_SECONDS * 1000),
                                           session_kind=herdr.security_session())
             if isinstance(server, herdr.WindowServerCreated):
                 focused = first
@@ -3715,7 +3716,7 @@ def _run_detached_child(action: Callable[[], int], report: BulkReport, log_fd: i
             if code:
                 detail = _error_reason(output.getvalue().strip() or stage).removeprefix("shutdown: ")
                 failure = report.issues.get("") or FollowUp(report.command, detail,
-                    "Nate sends this error to the efficiency unit.", operator=True)
+                    UNKNOWN_ERROR_STEP, operator=True)
             stage = "Could not write the report"
             result_offset = log.tell()
             save_report(log, failure)
@@ -3733,7 +3734,7 @@ def _run_detached_child(action: Callable[[], int], report: BulkReport, log_fd: i
             stage = f"Could not write the log at {report.log}. The command did not start"
             prefix = "\n"
         if report.stop_plan_recorded or result_offset is not None:
-            step = "Nate sends this error to the efficiency unit."
+            step = UNKNOWN_ERROR_STEP
         failure = FollowUp(report.command, f"{stage}. {detail}", step, operator=True)
         try:
             with io.FileIO(log_fd, "wb", closefd=False) as log:

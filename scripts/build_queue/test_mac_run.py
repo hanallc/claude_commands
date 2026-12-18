@@ -19,6 +19,7 @@ from typing import cast, final, override
 import unittest
 from unittest import mock
 
+from scripts.mac_test import command_capture
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_queue import execution_identity, mac_run, placement, step_estimator
 from scripts.build_queue.admission_records import RepositoryIdentity
@@ -1541,7 +1542,7 @@ with patch.object(Path, "unlink", interrupt_unlink), patch.object(Path, "replace
                     with copies.remote_lease(old_mirror):
                         return offload.FreshMacClaim(1)
 
-                def release(command: list[str], _deadline: offload.CommandDeadline) -> offload.CommandOutput:
+                def release(command: list[str], _deadline: command_capture.CommandDeadline) -> offload.CommandOutput:
                     self.assertEqual(command[command.index("--claim-id") + 1], identity.claim_id)
                     self.assertEqual(mac_test.command_release(waiting, self.paths), 0)
                     return offload.CommandOutput(0, "", "")

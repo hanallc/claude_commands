@@ -7,8 +7,8 @@ from typing import cast
 
 from scripts.lib.display_text import display_field
 from scripts.notify.gpu_xid import XID_MEANINGS
-from scripts.notify.push_texts import (ActionTemplate, NoActionNeeded, PushExample, PushText, SessionTemplate,
-                                       TemplateValues, decision_values, display_values)
+from scripts.notify.push_texts import (SAMPLE_AGENT, ActionTemplate, NoActionNeeded, PushExample, PushText,
+                                       SessionTemplate, TemplateValues, decision_values, display_values)
 from scripts.production import nightly_schedule
 
 # Codex usage destination: https://learn.chatgpt.com/docs/pricing (read 2026-10-14).
@@ -283,22 +283,6 @@ def nightly_not_run_values(given: dict[str, str]) -> TemplateValues:
                            "next_run": nightly_schedule.nightly_next_run()}, dict(given))
 
 
-AUTO_MODE_REFUSED_TITLE = "{session}: {count} {noun} refused"
-
-
-def auto_mode_refused_values(given: dict[str, str]) -> TemplateValues:
-    """Add the waits clause when it fits in the title."""
-    values = hide_sender_values(given, hidden=tuple(field for field in ("waits", "rule") if field in given))
-    waits = given.get("waits", "")
-    clause = ""
-    if waits and {"session", "count", "noun"} <= values.displayed.keys():
-        suffix = f"; {waits}"
-        title = AUTO_MODE_REFUSED_TITLE.format(**values.displayed)
-        if len(title + suffix) <= 44:
-            clause = suffix
-    return TemplateValues(values.displayed | {"waits_clause": clause}, values.supplied)
-
-
 def silence_auto_off_values(given: dict[str, str]) -> TemplateValues:
     """Shorten the held-push sentence for the title."""
     if "held" not in given:
@@ -381,7 +365,7 @@ ENTRIES = (
         "Situation: {situation}\n\nChoices:\n{choices}\n\n"
         + "Recommendation: {recommended_choice}. {recommendation_reason}",
         (PushExample("hana", {
-            "sender": "hana", "title": "Assembly opening stalls on cable routes", "session": "hana", "machine": "natedev",
+            "sender": SAMPLE_AGENT, "title": "Assembly opening stalls on cable routes", "session": SAMPLE_AGENT, "machine": "natedev",
             "situation": "Opening an Assembly stalls for several seconds because each animation frame recalculates all 26 cable routes.",
             "choices": '[{"label":"Fix now","effect":"cables-unit makes this small fix, then returns to its hold. Assemblies open without this stall."},{"label":"Wait","effect":"cables-unit remains on hold. The stall remains until its cable work resumes."}]',
             "recommended_choice": "Fix now",
@@ -391,7 +375,7 @@ ENTRIES = (
     PushText("hana_shot.mac_locked", "Hana screenshot", "blocked", "Mac lock blocks a Hana app screenshot",
         ActionTemplate("Unlock the Mac or log in. This clears the alert."),
         "This session needs a screenshot of the Hana app to continue its work.",
-        (PushExample("typical", {"owner": "phases"}),),
+        (PushExample("typical", {"owner": SAMPLE_AGENT}),),
         purpose="A locked Mac blocks a session's Hana app screenshot.",
         session=SessionTemplate("{owner}"), expand_values=mac_lock_values),
     PushText("mac_idle.unreachable", "Mac idle watch", "blocked", "Mac does not answer; {tests}",
@@ -412,9 +396,9 @@ ENTRIES = (
     PushText("stall_watch.permission_prompt", "stall-watch", "blocked", "{title}",
         ActionTemplate("On {machine}, open the {unit} herdr tab and answer its prompt"),
         "It asks to {request}.",
-        (PushExample("typical", {"unit": "handler", "machine": "natedev", "since": "09:01 AST",
+        (PushExample("typical", {"unit": SAMPLE_AGENT, "machine": "natedev", "since": "09:01 AST",
             "request": "run cargo build -p cargo-handler"}),
-         PushExample("edit", {"unit": "messaging", "machine": "natedev", "since": "06:05 AST",
+         PushExample("edit", {"unit": SAMPLE_AGENT, "machine": "natedev", "since": "06:05 AST",
             "request": "edit send.py"})),
         purpose="A session waits for you to answer its permission prompt.",
         session=SessionTemplate("{unit}"), expand_values=permission_prompt_values),
@@ -422,20 +406,20 @@ ENTRIES = (
         NoActionNeeded(),
         "{agent} tried to change its top priority item while you were away. The change was refused. "
         + "{agent} is not stuck at the permission prompt. It continues to work.",
-        (PushExample("typical", {"agent": "bob"}),),
+        (PushExample("typical", {"agent": SAMPLE_AGENT}),),
         purpose="An unattended permission prompt refused a top priority change."),
     PushText("stall_watch.delegate_refused", "stall-watch", "note", "Delegate refused",
         NoActionNeeded(),
         "{producer} tried to type your words to {agent} while you were away. The prompt was refused. "
         + "{producer} is not stuck at the permission prompt. It continues to work.",
-        (PushExample("typical", {"producer": "bob", "agent": "builds"}),),
+        (PushExample("typical", {"producer": SAMPLE_AGENT, "agent": SAMPLE_AGENT}),),
         purpose="An unattended permission prompt refused a delegate call."),
     PushText(RESTART_FAILED_TEXT_ID, "shutdown", "decision", "{session}" + _RESTART_FAILED_SUFFIX + "{account}",
         ActionTemplate("In the natedev session, run: /agents resume {resume_arguments}"),
         "",
-        (PushExample("typical", {"session": "trunk", "identity": "019b3a40-4250-7000-8000-000000000101",
+        (PushExample("typical", {"session": SAMPLE_AGENT, "identity": "019b3a40-4250-7000-8000-000000000101",
              "account": "claude4"}),
-         PushExample("one_long_name", {"session": "account-migration-verification", "identity": "019b3a40-4250-7000-8000-000000000102",
+         PushExample("one_long_name", {"session": f"{SAMPLE_AGENT}-account-migration-verification", "identity": "019b3a40-4250-7000-8000-000000000102",
              "account": "claude3"}),
          PushExample("unnamed", {"session": "", "identity": "019b3a40-4250-7000-8000-000000000103",
              "account": "codex2"})),
@@ -630,27 +614,27 @@ ENTRIES = (
     PushText("mac.locked", "{sender}", "blocked", "Mac locked: GPU shots stopped",
         ActionTemplate('Unlock the Mac and keep its display awake, then type "Mac unlocked" in the {sender} tab on natedev'),
         "Every Mac screenshot is black. {waiting}. Code and test work goes on.",
-        (PushExample("typical", {"sender": "hana", "waiting": "One unit's phase waits for 2 shots"}),),
+        (PushExample("typical", {"sender": SAMPLE_AGENT, "waiting": "One unit's phase waits for 2 shots"}),),
         purpose="The Mac is locked and screenshots wait for you to unlock it."),
     PushText("github.keys_cold", "{sender}", "blocked", "GitHub keys locked on {machine}",
         ActionTemplate("Run github-warmup in a terminal on {machine}"), "",
-        (PushExample("typical", {"sender": "hana", "machine": "natedev"}),),
+        (PushExample("typical", {"sender": SAMPLE_AGENT, "machine": "natedev"}),),
         purpose="GitHub keys are cold. Unlock them once for every session."),
     PushText("build_hold.blocking", "{sender}", "blocked", "{machine} build hold is blocking all work",
         ActionTemplate("Say 'release' in the {holder} tab"),
         "{holder} holds {machine} for: {reason}. That work finished at {finished}, but the hold still pauses every other build.",
-        (PushExample("typical", {"sender": "hana", "machine": "natedev", "holder": "builds",
+        (PushExample("typical", {"sender": SAMPLE_AGENT, "machine": "natedev", "holder": SAMPLE_AGENT,
                                  "reason": "a compiler check", "finished": "09:10 EST"}),),
         purpose="Finished work left a build hold that you must release."),
     # Agent-written fields: short and to the point; live review selects a fixed text when one fits.
     PushText("alert.blocked", "{sender}", "blocked", "{title}", ActionTemplate("{action}"), "{body}",
-        (PushExample("typical", {"sender": "hana", "title": "Hana crashes at start on the Mac",
-            "action": "On the Mac, tell the hana tab to roll back or keep the Bevy update",
+        (PushExample("typical", {"sender": SAMPLE_AGENT, "title": "Hana crashes at start on the Mac",
+            "action": f"On the Mac, tell the {SAMPLE_AGENT} tab to roll back or keep the Bevy update",
             "body": "Hana stops at start with a shader error since the Bevy update at 09:10. Mac screenshots wait until it starts again."}),),
         purpose="Work stopped. Write title, action and body short and to the point.", agent_written=True),
     PushText("alert.decision", "{sender}", "decision", "{title}", ActionTemplate("{action}"), "{body}",
-        (PushExample("typical", {"sender": "builds", "title": "Keep the old build cache?",
-            "action": "Say keep or delete in the builds tab",
+        (PushExample("typical", {"sender": SAMPLE_AGENT, "title": "Keep the old build cache?",
+            "action": f"Say keep or delete in the {SAMPLE_AGENT} tab",
             "body": "The old build cache uses 120 GiB. Deleting it frees the space; the next build of each repo takes about 10 minutes longer."}),),
         purpose="A choice for you. Write title, action and body short and to the point.", agent_written=True),
     # /nate adhoc: an agent writes the values at send time; review them like free text (user, 2026-10-28).
@@ -661,23 +645,11 @@ ENTRIES = (
         (PushExample("typical", {"sender": "natedev", "title": "the /nate skill is ready",
                                  "description": "You asked to be told when the /nate skill is ready. It is ready now: "
                                  + "/nate adhoc <instructions> sends you an update like this one."}),
-         PushExample("long_sender", {"sender": "cargo-liner-style", "title": "renames are done",
+         PushExample("long_sender", {"sender": f"{SAMPLE_AGENT}-style", "title": "renames are done",
                                      "description": "You asked to be told when the tile and handler renames finish. "
                                      + "Both are done, and both units run under their new names."})),
         purpose="An update that an agent writes for you with /nate adhoc.",
         header=False, agent_written=True),
-    # send.py counts the refused commands and reviews the waits clause.
-    PushText("auto_mode.refused", "{sender}", "decision", AUTO_MODE_REFUSED_TITLE + "{waits_clause}",
-        ActionTemplate("On {machine}, in the {session} pane, type: Go: run the refused {noun}"),
-        "",
-        (PushExample("typical", {"sender": "cargo-liner-style", "session": "modules", "machine": "natedev",
-            "count": "2", "noun": "commands", "waits": "its build waits"}),
-         PushExample("one_with_rule", {"sender": "build-followups", "session": "messaging", "machine": "natedev",
-            "count": "1", "noun": "command", "waits": "its work waits", "rule": "Bash(git push:*)"}),
-         PushExample("file_change_no_waits", {"sender": "hana", "session": "demo", "machine": "natedev",
-            "count": "1", "noun": "command"})),
-        purpose="Auto mode refused a session's commands. The commands wait for you.",
-        session=SessionTemplate("{session}"), expand_values=auto_mode_refused_values),
     # send.py fills the sender from the session or the script name.
     PushText("quota.paid_credits", "{sender}", "decision", "{title}",
         ActionTemplate(PAID_CREDIT_ACTION_PREFIX + "{credit_accounts}"),
@@ -700,9 +672,9 @@ ENTRIES = (
     # The user approved this layout on 2026-11-24. send.py supplies the sender for the footer.
     PushText(NEEDS_GO_TEXT, "{sender}", "decision", "{session} waits for your go",
         ActionTemplate("Press Go on List item {item}: {what}"), "",
-        (PushExample("typical", {"sender": "natedev", "session": "trunk", "item": "412",
+        (PushExample("typical", {"sender": "natedev", "session": SAMPLE_AGENT, "item": "412",
             "what": "remove arrange_jacks/ from phases/130/files; 140 owns it"}),
-         PushExample("delete_worktree", {"sender": "build-followups", "session": "herdr", "item": "413",
+         PushExample("delete_worktree", {"sender": SAMPLE_AGENT, "session": SAMPLE_AGENT, "item": "413",
             "what": "delete the herdr-panes worktree and its branch"})),
         purpose="A session waits for your Go on a List item.",
         session=SessionTemplate("{session}")),

@@ -76,6 +76,12 @@ class ImageZoomAssetTests(unittest.TestCase):
         self.assertEqual(page_frame.with_zoom(b"<p>fragment</p>"), b"<p>fragment</p>")
 
 
+class ListItemDialogTests(unittest.TestCase):
+    def test_the_dialog_opens_ordinary_list_item_links(self) -> None:
+        self.assertIn("event.target.closest('a[data-review-item-link]')", page_frame.LIST_ITEM_DIALOG_SCRIPT)
+        self.assertNotIn("data-review-bug-link", page_frame.LIST_ITEM_DIALOG_SCRIPT)
+
+
 class PageStatusTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
@@ -99,14 +105,13 @@ class PageStatusTests(unittest.TestCase):
                 self.assertEqual(page_frame.template(source, page.title(), page).count(page_frame.BUTTON_STATES), 1)
 
     def test_a_change_in_a_shared_part_changes_the_version_of_each_page(self) -> None:
-        from scripts.review_links import (accounts_page, alerts_page, change_browser, images, investigations_page,
+        from scripts.review_links import (accounts_page, alerts_page, change_browser, images,
                                           list_page, new_item_dialog, page_version, review_page)
         pages: tuple[tuple[str, tuple[str, ...], str], ...] = (
             ("accounts", accounts_page.VERSION_PARTS, accounts_page.SCRIPT_VERSION),
             ("alerts", alerts_page.VERSION_PARTS, alerts_page.SCRIPT_VERSION),
             ("change browser", change_browser.VERSION_PARTS, change_browser.SCRIPT_VERSION),
             ("images", images.VERSION_PARTS, images.SCRIPT_VERSION),
-            ("investigations", investigations_page.VERSION_PARTS, investigations_page.SCRIPT_VERSION),
             ("list", list_page.VERSION_PARTS, list_page.SCRIPT_VERSION),
             ("review", review_page.VERSION_PARTS, review_page.SCRIPT_VERSION))
         for _, parts, version in pages:

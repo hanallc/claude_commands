@@ -45,7 +45,7 @@ from scripts.accounts import accounts, moves, next_moves, refusal_watch, refusal
 from scripts.accounts.move_test_support import (FakeSessionMoves, MoveCall, make_claude_account, world_home,
                                                write_claude_move_credentials)
 from scripts.agents import stop_resume
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.message import send as message_send
 from scripts.whoami import run_out
@@ -72,10 +72,6 @@ else:
     restart_support = import_module("scripts.agents.restart_support")
     sessions = import_module('scripts.message.sessions')
     pane_record = import_module("scripts.agents.pane_record")
-
-
-def setUpModule() -> None:
-    _ = unittest.enterModuleContext(patch.object(accounts, "_start_session_counts_fetch", return_value=True))
 
 
 @contextmanager
@@ -255,7 +251,7 @@ class RefusalWatchTests(unittest.TestCase):
         _ = self.enterContext(patch.object(transcripts, "subprocess", SimpleNamespace(
             run=partial(subprocess.run, env={"PATH": os.environ.get("PATH", os.defpath)}), PIPE=subprocess.PIPE)))
         self.home = self.enterContext(world_home("America/New_York", "main@example.invalid"))
-        _ = self.enterContext(patch.object(herdr, "herdr_binary", return_value=MISSING_HERDR_BIN))
+        _ = self.enterContext(patch.object(pane_reader, "herdr_binary", return_value=MISSING_HERDR_BIN))
         _ = self.enterContext(patch.object(role_map, "ssh_role_map", side_effect=AssertionError("watcher reached ssh")))
         for label, login in (("claude1", SOURCE_LOGIN), ("claude2", "main@example.invalid"), ("claude3", TARGET_LOGIN)):
             make_claude_account(self.home / "notes", label, login)
@@ -4015,6 +4011,7 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertIsInstance(refusal_watch.session_refusal("probe"), refusal_watch.NoSessionRefusal)
         self.assertIsInstance(refusal_watch.session_refusal("other"), refusal_watch.NoSessionRefusal)
         with staff_test_support.isolated_staff_file(self.home / "proof-staff.json", {}):
+            _ = staff_test_support.fixture_list_producer()
             member = staff_test_support.fixture_member("producer", name="old-probe")
             owner = self.owner(str(member.current_session))
             owner["name"] = "old-probe"

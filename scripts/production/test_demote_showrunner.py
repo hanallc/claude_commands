@@ -20,7 +20,7 @@ from uuid import uuid4
 
 from scripts.herdr import foreground_test_support
 from scripts.accounts import accounts
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.lib import build_folders, conf, conf_fixture, models_registry, registry_rows
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.git_test_support import fixture_git_environment
@@ -185,7 +185,7 @@ class DemoteShowrunnerTests(StaffTestCase):
 
     def start_unit(self, args: list[str]) -> int:
         self.events.append("start")
-        self.assertEqual(args, ["--production", self.parent_name, self.child_name, "--plan", str(self.plan_relative),
+        self.assertEqual(args, ["--production", self.parent_name, self.child_name, str(self.plan_relative),
                                "--unit-type", self.unit_type,
                                "--resume", self.child.current_session, "--cwd", str(self.child_tree),
                                "--config-dir", str(self.root / "units-account"),
@@ -511,7 +511,7 @@ class DemoteShowrunnerTests(StaffTestCase):
         def launch_with_plan(args: list[str]) -> int:
             self.assertTrue(untracked.is_file())
             self.assertEqual(untracked.read_text(), content)
-            self.assertEqual(args[args.index("--plan") + 1], str(self.plan_relative))
+            self.assertEqual(args[3], str(self.plan_relative))
             return self.start_unit(args)
 
         self.start.side_effect = launch_with_plan
@@ -941,8 +941,8 @@ class DemoteShowrunnerTests(StaffTestCase):
                 self.start.reset_mock()
                 shell = herdr.HerdrProcess(991001, place, marks, "zsh", str(self.root))
                 with (mock.patch.object(herdr, "live_sessions", return_value=[{"name": place.session}]),
-                      mock.patch.object(herdr.Herdr, "listed", return_value=[{"pane_id": place.pane}]),
-                      mock.patch.object(herdr.Herdr, "result", return_value={"process_info": {
+                      mock.patch.object(pane_reader.HerdrReader, "listed", return_value=[{"pane_id": place.pane}]),
+                      mock.patch.object(pane_reader.HerdrReader, "result", return_value={"process_info": {
                           "shell_pid": 991001, "foreground_process_group_id": 991001,
                           "foreground_processes": [{"pid": 991001, "argv": ["zsh"]}],
                       }})):

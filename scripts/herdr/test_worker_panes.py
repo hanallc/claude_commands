@@ -51,7 +51,7 @@ from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.accounts import accounts, moves, role_map
 from scripts.whoami import agent_accounts, note_file
-from scripts.herdr import foreground_test_support, herdr, pane_end, pane_launch, worker_panes
+from scripts.herdr import pane_reader, foreground_test_support, herdr, pane_end, pane_launch, worker_panes
 from scripts.direct import progress_history
 from scripts.agents import detached_run_process, detached_runs, worker_lifecycle
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
@@ -133,7 +133,7 @@ class PaneWorld(herdr.Herdr):
         self.process_directory = TemporaryDirectory(prefix="pane-world-proc-")
         self.process_cleanup = finalize(self, self.process_directory.cleanup)
         self.locations: dict[str, dict[str, object]] = {}
-        self.processes: dict[int, herdr.NativeAgentProcess] = {}
+        self.processes: dict[int, pane_reader.NativeAgentProcess] = {}
         self.foreground: dict[str, tuple[int, str, list[str]]] = {}
         self.shells: dict[str, int] = {}
         self.exiting_panes: set[str] = set()
@@ -202,9 +202,9 @@ class PaneWorld(herdr.Herdr):
             "SHUTDOWN_STATE_DIR": str(test.root / "shutdown"),
         })))
         create_staff_launch_claude_account("claude2", "worker-fixture@example.invalid")
-        _ = test.enterContext(patch.object(herdr, "herdr_binary", return_value=MISSING_HERDR_BIN))
+        _ = test.enterContext(patch.object(pane_reader, "herdr_binary", return_value=MISSING_HERDR_BIN))
         _ = test.enterContext(patch.object(herdr, "Herdr", return_value=self))
-        _ = test.enterContext(patch.object(herdr, "native_process", side_effect=self.native_process))
+        _ = test.enterContext(patch.object(pane_reader, "native_process", side_effect=self.native_process))
         _ = test.enterContext(patch.object(herdr, "_startup_processes", side_effect=self.descendants))
         _ = test.enterContext(patch.object(sessions, "process_start", side_effect=self.process_start))
         def role_account(_role: str) -> accounts.CodexWorkersAccount:
@@ -285,9 +285,9 @@ class PaneWorld(herdr.Herdr):
 
     def activate(self, identity: str, pane: str, family: Literal["claude", "codex"]) -> None:
         pid = FIXTURE_PID_BASE + 600 + len(self.processes)
-        native = herdr.EnvironmentThread(identity) if family == "claude" else herdr.PaneSessionReport(identity)
+        native = pane_reader.EnvironmentThread(identity) if family == "claude" else pane_reader.PaneSessionReport(identity)
         environment = {"UNIT_RUN_DIR": run} if (run := os.environ.get("UNIT_RUN_DIR")) else {}
-        self.processes[pid] = herdr.NativeAgentProcess(native, "fixture-generation", environment)
+        self.processes[pid] = pane_reader.NativeAgentProcess(native, "fixture-generation", environment)
         self.foreground[pane] = pid, family, [family, "--resume" if family == "claude" else "resume", identity]
 
     @property
@@ -330,14 +330,14 @@ class PaneWorld(herdr.Herdr):
                 self.stops.append(self.processes[pid].identity.id)
                 self.end_agent(pane)
 
-    def native_process(self, pid: int, kind: str, reported: str = "") -> herdr.NativeAgentProcess:
+    def native_process(self, pid: int, kind: str, reported: str = "") -> pane_reader.NativeAgentProcess:
         if self.foreground and kind not in ("claude", "codex"):
             raise AssertionError(f"unexpected family {kind}")
         process = self.processes[pid]
-        if isinstance(process.identity, herdr.LaunchArgument):
+        if isinstance(process.identity, pane_reader.LaunchArgument):
             if not reported:
-                raise herdr.CodexPaneStarting(herdr.StartingCodexPane(pid))
-            return herdr.NativeAgentProcess(herdr.PaneSessionReport(reported), process.started, process.environment)
+                raise pane_reader.CodexPaneStarting(pane_reader.StartingCodexPane(pid))
+            return pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(reported), process.started, process.environment)
         return process
 
     def descendants(self, shell: herdr.PaneShell, kind: str,
@@ -370,7 +370,7 @@ class PaneWorld(herdr.Herdr):
 
     @override
     def native_pane_process(self, pane: str, kind: str, timeout: float, *,
-                            pane_row: Mapping[str, object] | herdr.PaneNotRead = herdr.PANE_NOT_READ) -> herdr.NativeAgentProcess:
+                            pane_row: Mapping[str, object] | pane_reader.PaneNotRead = pane_reader.PANE_NOT_READ) -> pane_reader.NativeAgentProcess:
         del timeout, pane_row
         if pane in self.foreground and self.foreground[pane][0] in self.unreadable_environment:
             raise herdr_types.HerdrFailure("process environment is unreadable")
@@ -381,9 +381,9 @@ class PaneWorld(herdr.Herdr):
             if self.report_reads_before_publish == 0:
                 process = self.processes[self.foreground[pane][0]]
                 self.locations[pane]["agent_session"] = {"value": process.identity.id}
-                self.processes[self.foreground[pane][0]] = herdr.NativeAgentProcess(
-                    herdr.PaneSessionReport(process.identity.id), process.started, process.environment)
-        info = herdr.json_object(self.result("pane", "process-info", "--pane", pane).get("process_info"), "fixture processes")
+                self.processes[self.foreground[pane][0]] = pane_reader.NativeAgentProcess(
+                    pane_reader.PaneSessionReport(process.identity.id), process.started, process.environment)
+        info = pane_reader.json_object(self.result("pane", "process-info", "--pane", pane).get("process_info"), "fixture processes")
         return herdr.pane_native_process(info, kind, self.locations[pane])
 
     def launch_through_herdr(self, name: str, destination: herdr.NewTab | herdr.SplitPane | herdr.ExistingPane,
@@ -467,7 +467,7 @@ class PaneWorld(herdr.Herdr):
         self.foreground[pane] = pid, family, [kind, *agent_arguments]
         if kind == "codex" and "resume" not in agent_arguments:
             process = self.processes[pid]
-            self.processes[pid] = herdr.NativeAgentProcess(herdr.LaunchArgument(process.identity.id), process.started, process.environment)
+            self.processes[pid] = pane_reader.NativeAgentProcess(pane_reader.LaunchArgument(process.identity.id), process.started, process.environment)
         fixture_session(identity, staff.ClaudeBackend() if kind == "claude" else
                         staff.CodexBackend(Path(prepared.env["CODEX_HOME"])))
         if kind == "codex":
@@ -475,7 +475,7 @@ class PaneWorld(herdr.Herdr):
             if not source.read_text():
                 write_text_atomic(source, json.dumps({"type": "session_meta", "payload": {"id": identity}}) + "\n")
         if kind == "claude" and self.publish_claude_start or kind == "codex" and not isinstance(
-                self.processes[pid].identity, herdr.LaunchArgument):
+                self.processes[pid].identity, pane_reader.LaunchArgument):
             entry = pane_launch.launch(pane, identity, str(prepared.directory), prepared.env,
                                        [kind, *agent_arguments], kind=cast(Literal["claude", "codex"], family))
             if kind == "codex":
@@ -585,8 +585,8 @@ class PaneWorld(herdr.Herdr):
             process = self.processes[pid]
             if not self.report_reads_before_publish:
                 self.locations[pane]["agent_session"] = {"value": process.identity.id}
-                self.processes[pid] = herdr.NativeAgentProcess(
-                    herdr.PaneSessionReport(process.identity.id), process.started, process.environment)
+                self.processes[pid] = pane_reader.NativeAgentProcess(
+                    pane_reader.PaneSessionReport(process.identity.id), process.started, process.environment)
         return ""
 
     @override
@@ -605,7 +605,7 @@ class PaneWorld(herdr.Herdr):
             return subprocess.CompletedProcess(arguments, 0,
                 json.dumps({"result": {"agent": {"agent_status": self.turn_end_status.value}}}), "")
 
-        with patch.object(herdr, "run_program", side_effect=wait):
+        with patch.object(pane_reader, "run_program", side_effect=wait):
             return super().wait_turn_end(pane, timeout_ms)
 
 
@@ -617,6 +617,18 @@ class WorkerPaneTests(StaffTestCase):
         with patch.dict(os.environ, {"HERDR_BIN": ""}), patch.object(shutil, "which", return_value=None):
             world = PaneWorld()
         self.assertEqual(world.binary, MISSING_HERDR_BIN)
+
+    def test_ordinary_worker_start_refuses_a_live_document_job(self) -> None:
+        job_id = "a" * 64
+        _ = staff.reserve_document_job_host(self.parent, job_id, "b" * 64, "natedev")
+        name = staff.WorkerName.parse("document-review")
+        native = staff.native_id(fixture_runtime_id(name.value))
+        _ = staff.publish_document_job(self.parent, native, name.value, staff.SessionHome(self.root),
+            staff.NativeOwnerStart("codex", "natedev", datetime.now(timezone.utc)), job_id, "reviewer")
+        with patch.object(herdr, "launch_prepared_agent", side_effect=AssertionError("ordinary client started")):
+            result = worker_panes.start_or_resume(self.parent.id, name, "review")
+        self.assertEqual(result, worker_panes.AdmissionRefused("A document job cannot resume as an ordinary worker.\n" +
+            "Run `/astra_review --retry <run folder>` or repeat the original `assign.sh` request with the same request ID."))
 
     @property
     def parent(self) -> staff.StaffRow:
@@ -900,8 +912,8 @@ class WorkerPaneTests(StaffTestCase):
                 self.world.add(row, pane, family="codex", label=worker_panes.agent_name(self.parent, row.name))
                 process = self.world.processes[self.world.foreground[pane][0]]
                 # This process models an interrupted worker start before its thread is proved.
-                self.world.processes[self.world.foreground[pane][0]] = herdr.NativeAgentProcess(
-                    herdr.LaunchArgument(process.identity.id), process.started, process.environment)
+                self.world.processes[self.world.foreground[pane][0]] = pane_reader.NativeAgentProcess(
+                    pane_reader.LaunchArgument(process.identity.id), process.started, process.environment)
                 if explicit_home:
                     process.environment["CODEX_HOME"] = str(home)
                 self.world.locations[pane]["cwd"] = str(self.root)
@@ -2267,11 +2279,11 @@ worker.{row.id}=320000
                     pane_id = next((identity for identity, pane in self.world.locations.items()
                                     if pane.get("label") == "unit-" + name), "")
                     if arguments[:2] == ("pane", "list"):
-                        panes = [dict(herdr.json_object(item, "fixture pane"))
-                                 for item in herdr.json_items(payload["panes"], "fixture panes")]
+                        panes = [dict(pane_reader.json_object(item, "fixture pane"))
+                                 for item in pane_reader.json_items(payload["panes"], "fixture panes")]
                         for pane in panes:
                             if pane["pane_id"] == pane_id:
-                                reports.append(herdr.pane_session(pane))
+                                reports.append(pane_reader.pane_session(pane))
                                 if mode == "starting" and published():
                                     for field in ("agent_session", "session_id"):
                                         if field in pane:
@@ -2284,7 +2296,7 @@ worker.{row.id}=320000
                         return {**payload, "panes": panes}
                     if (mode == "stopped" and published() and arguments[:2] == ("pane", "process-info")
                             and arguments[-1] == pane_id):
-                        info = dict(herdr.json_object(payload["process_info"], "fixture processes"))
+                        info = dict(pane_reader.json_object(payload["process_info"], "fixture processes"))
                         info.update(foreground_process_group_id=info["shell_pid"], foreground_processes=[])
                         return {**payload, "process_info": info}
                     return payload
@@ -2312,16 +2324,16 @@ worker.{row.id}=320000
                         _ = scope.enter_context(herdr.observation_snapshot())
                     return launched
 
-                def process(pid: int, kind: str, reported: str = "") -> herdr.NativeAgentProcess:
+                def process(pid: int, kind: str, reported: str = "") -> pane_reader.NativeAgentProcess:
                     observed = self.world.processes[pid]
                     if kind == "codex" and observed.environment.get("UNIT_TEAM_ROLE") == name and not reported:
-                        raise herdr.CodexPaneStarting(herdr.StartingCodexPane(pid))
+                        raise pane_reader.CodexPaneStarting(pane_reader.StartingCodexPane(pid))
                     return native(pid, kind, reported)
 
                 _ = scope.enter_context(patch.object(self.world, "result", side_effect=result))
                 _ = scope.enter_context(patch.object(self.world, "run", side_effect=transport))
                 _ = scope.enter_context(patch.object(herdr, "launch_prepared_agent", side_effect=started))
-                _ = scope.enter_context(patch.object(herdr, "native_process", side_effect=process))
+                _ = scope.enter_context(patch.object(pane_reader, "native_process", side_effect=process))
                 start = herdr._ForegroundStart(1, 0)  # pyright: ignore[reportPrivateUsage]
                 _ = scope.enter_context(patch.object(herdr, "_foreground_start", return_value=start))
                 _ = scope.enter_context(patch.object(time, "monotonic", return_value=100.0))
@@ -2488,13 +2500,13 @@ worker.{row.id}=320000
     def test_codex_resume_in_a_new_pane_without_a_report_needs_no_first_turn(self) -> None:
         row = self.worker("reviewer", family="codex")
 
-        def resumed_process(pid: int, kind: str, reported: str = "") -> herdr.NativeAgentProcess:
+        def resumed_process(pid: int, kind: str, reported: str = "") -> pane_reader.NativeAgentProcess:
             process = self.world.native_process(pid, kind, reported)
             if kind == "codex" and process.identity.id == row.current_session:
-                return herdr.NativeAgentProcess(herdr.LaunchArgument(row.current_session), process.started, process.environment)
+                return pane_reader.NativeAgentProcess(pane_reader.LaunchArgument(row.current_session), process.started, process.environment)
             return process
 
-        with (patch.object(herdr, "native_process", side_effect=resumed_process),
+        with (patch.object(pane_reader, "native_process", side_effect=resumed_process),
               patch.object(time, "sleep", side_effect=AssertionError("resume must not wait for a report")),
               patch.object(Event, "wait", side_effect=AssertionError("resume must not wait for a report"))):
             opened = self.start("reviewer", "review")
@@ -3329,7 +3341,7 @@ worker.{row.id}=320000
         entries = pane_launch.read(pane_launch.record_directory() / f"{self.world.session}.json")
         self.assertEqual(entries[opened.pane].get("staff_id"), opened.row.id)
         self.assertEqual(pane_launch.agent_kind(entries[opened.pane]), "codex")
-        self.assertEqual(herdr.pane_session(self.world.locations[opened.pane]), opened.row.current_session)
+        self.assertEqual(pane_reader.pane_session(self.world.locations[opened.pane]), opened.row.current_session)
         probe, catch_up = self.prompts()
         self.assertIn("Reply with ready. Do not use tools.", probe[3])
         self.assertIn(opening, catch_up[3])
@@ -3416,7 +3428,7 @@ worker.{row.id}=320000
                             return SourceReleased()
 
                         def prove_native(pane: str, kind: str, timeout: float, *,
-                                         pane_row: Mapping[str, object] | herdr.PaneNotRead = herdr.PANE_NOT_READ) -> str:
+                                         pane_row: Mapping[str, object] | pane_reader.PaneNotRead = pane_reader.PANE_NOT_READ) -> str:
                             nonlocal proof_failed
                             identity = native(pane, kind, timeout, pane_row=pane_row)
                             if (len(self.world.launches) > launch_count and (kind == "claude" or proof_failed)
@@ -3592,8 +3604,8 @@ worker.{row.id}=320000
                     pane = "w1:p1"
                     pid = case.world.foreground[pane][0]
                     process = case.world.processes[pid]
-                    case.world.processes[pid] = herdr.NativeAgentProcess(
-                        herdr.PaneSessionReport(process.identity.id), process.started, process.environment)
+                    case.world.processes[pid] = pane_reader.NativeAgentProcess(
+                        pane_reader.PaneSessionReport(process.identity.id), process.started, process.environment)
                     entry = pane_launch.launch(pane, process.identity.id, str(case.root),
                         process.environment, ["codex", "-n", "native-reviewer"], kind="codex")
                     pane_launch.write(pane_launch.record_directory() / "agents.json", entry)
@@ -4146,7 +4158,7 @@ worker.{row.id}=320000
                     continue
                 read = self.world.pane_row
 
-                def changed_pane(identity: str) -> herdr.PaneIdentity | herdr.NoPane:
+                def changed_pane(identity: str) -> pane_reader.PaneIdentity | pane_reader.NoPane:
                     if change == "reused":
                         self.world.locations[pane]["terminal_id"] = "replacement-terminal"
                     else:
@@ -4746,7 +4758,7 @@ worker.{row.id}=320000
         child = pid + 100
         grandchild = child + 1
         process = self.world.processes[pid]
-        self.world.processes[pid] = replace(process, identity=herdr.LaunchArgument(row.current_session))
+        self.world.processes[pid] = replace(process, identity=pane_reader.LaunchArgument(row.current_session))
         read = self.world.result
         record = staff.snapshot()
         body = "Detached run: fixture-run\nRun finished: fixture checks"
@@ -4769,8 +4781,8 @@ worker.{row.id}=320000
                 def result(*args: str, deadline: float = math.inf) -> dict[str, object]:
                     reply = read(*args, deadline=deadline)
                     if args == ("pane", "process-info", "--pane", pane):
-                        info = herdr.json_object(reply["process_info"], "fixture process info")
-                        processes = herdr.json_items(info["foreground_processes"], "fixture foreground processes")
+                        info = pane_reader.json_object(reply["process_info"], "fixture process info")
+                        processes = pane_reader.json_items(info["foreground_processes"], "fixture foreground processes")
                         extra: dict[str, object] = {"pid": grandchild, "name": "python3"}
                         if not exiting:
                             extra["argv"] = ["python3", "fixture.py"]
@@ -4805,14 +4817,14 @@ worker.{row.id}=320000
         claude_pid = codex_pid + 100
         arguments = ["claude", "--resume", claude.current_session]
         fake_unit_host.process(os.environ, claude_pid, codex_pid, arguments, {})
-        self.world.processes[claude_pid] = herdr.NativeAgentProcess(
-            herdr.EnvironmentThread(claude.current_session), "fixture-generation", {})
+        self.world.processes[claude_pid] = pane_reader.NativeAgentProcess(
+            pane_reader.EnvironmentThread(claude.current_session), "fixture-generation", {})
         read = self.world.result
 
         def result(*args: str, deadline: float = math.inf) -> dict[str, object]:
             reply = read(*args, deadline=deadline)
             if args == ("pane", "process-info", "--pane", pane):
-                info = herdr.json_object(reply["process_info"], "fixture process info")
+                info = pane_reader.json_object(reply["process_info"], "fixture process info")
                 info["foreground_processes"] = [{"pid": codex_pid, "name": "codex"},
                                                 {"pid": claude_pid, "name": "claude", "argv": arguments}]
                 (self.world.process_root / str(codex_pid) / "cmdline").unlink()
@@ -4848,8 +4860,8 @@ worker.{row.id}=320000
         claude_arguments = ["claude", "--resume", claude.current_session]
         fake_unit_host.process(os.environ, pid, 1, codex_arguments, {})
         fake_unit_host.process(os.environ, child, pid, claude_arguments, {})
-        self.world.processes[child] = herdr.NativeAgentProcess(
-            herdr.EnvironmentThread(claude.current_session), "fixture-generation", {})
+        self.world.processes[child] = pane_reader.NativeAgentProcess(
+            pane_reader.EnvironmentThread(claude.current_session), "fixture-generation", {})
         location = self.world.locations[pane]
         terminal = str(location["terminal_id"])
         codex_process: dict[str, object] = {"pid": pid, "name": "codex", "argv": codex_arguments}
@@ -4922,21 +4934,21 @@ worker.{row.id}=320000
                 def result(*args: str, deadline: float = math.inf) -> dict[str, object]:
                     reply = read(*args, deadline=deadline)
                     if args == ("pane", "process-info", "--pane", pane):
-                        info = herdr.json_object(reply["process_info"], "fixture process info")
-                        processes = herdr.json_items(info["foreground_processes"], "fixture foreground processes")
+                        info = pane_reader.json_object(reply["process_info"], "fixture process info")
+                        processes = pane_reader.json_items(info["foreground_processes"], "fixture foreground processes")
                         info["foreground_processes"] = [*processes,
                             {"pid": child, "name": program, "argv": [program, "private-argument"]}]
                     return reply
 
-                def native(process: int, kind: str, reported: str = "") -> herdr.NativeAgentProcess:
+                def native(process: int, kind: str, reported: str = "") -> pane_reader.NativeAgentProcess:
                     if process == child:
-                        raise herdr.NativeRegistryUnavailable("the Claude child has no session")
+                        raise pane_reader.NativeRegistryUnavailable("the Claude child has no session")
                     return self.world.native_process(process, kind, reported)
 
                 record = staff.snapshot()
                 self.world.commands.clear()
                 with (patch.object(self.world, "result", side_effect=result),
-                      patch.object(herdr, "native_process", side_effect=native),
+                      patch.object(pane_reader, "native_process", side_effect=native),
                       patch.object(send, "delivery_timeout", return_value=1.0),
                       patch.object(send, "_send", return_value=send.Result("sent", "fixture holder")) as holder,
                       redirect_stderr(io.StringIO()) as errors, ExitStack() as fixture):
@@ -4979,7 +4991,7 @@ worker.{row.id}=320000
         self.world.activate(row.current_session, pane, "codex")
         pid = self.world.foreground[pane][0]
         process = self.world.processes[pid]
-        self.world.processes[pid] = replace(process, identity=herdr.LaunchArgument(row.current_session))
+        self.world.processes[pid] = replace(process, identity=pane_reader.LaunchArgument(row.current_session))
         start = herdr._ForegroundStart(1, 90)  # pyright: ignore[reportPrivateUsage]
         with (patch.object(herdr, "_foreground_start", return_value=start),
               patch.object(herdr, "_pane_agent_start_limit", return_value=90),
@@ -5068,7 +5080,7 @@ worker.{row.id}=320000
         row = self.worker(family="codex")
         self.world.add(row, "w1:p1", family="codex")
         pid = self.world.foreground["w1:p1"][0]
-        self.world.processes[pid] = herdr.NativeAgentProcess(herdr.LaunchArgument(row.current_session), "generation", {})
+        self.world.processes[pid] = pane_reader.NativeAgentProcess(pane_reader.LaunchArgument(row.current_session), "generation", {})
         result = worker_panes.start_or_resume(self.parent.id, staff.WorkerName.parse(row.name), "impl")
         self.assertIsInstance(result, worker_panes.ProcessUnknownWorker)
         self.assertEqual((self.world.launches, self.world.closed), ([], []))
