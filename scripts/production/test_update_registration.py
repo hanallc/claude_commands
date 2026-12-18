@@ -571,13 +571,15 @@ class QuestionIdentityTests(RegistrationFixture):
         row = staff.set_worktree(row.id, staff.RemovedWorktree(remote.local_machine(), removed),
                                  expected=row.worktree)
         displays = RenameDisplays(row, live=False)
-        with (self.forbid_legacy_question_access(),
-              displays.installed(), redirect_stdout(io.StringIO())):
+        # A real send starts a detached delivery that writes under the fixture home after the test ends.
+        with (self.forbid_legacy_question_access(), displays.installed(), redirect_stdout(io.StringIO()),
+              mock.patch.object(shutdown, "rename_send_notice") as notice):
             _ = shutdown.rename_apply(str(self.asker_id), "renamed")
             renamed = staff.by_id(self.asker_id)
             assert renamed is not None
             self.assertEqual((renamed.id, renamed.name), (self.asker_id, "renamed"))
             _ = shutdown.rename_apply(str(self.asker_id), "renamed")
+        notice.assert_called_once()
         self.assertEqual({path: path.read_bytes() for path in self.issues.glob("*.md")}, before)
         self.assertEqual(self.question_rows()[0]["asked_by"], self.asker_id)
 

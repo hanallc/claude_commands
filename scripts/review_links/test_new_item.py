@@ -1542,6 +1542,21 @@ class NewItemServerTests(unittest.TestCase):
         delivered = threading.Condition()
         copies: list[tuple[str, str]] = []
 
+        # Hold the first question refresh after both notices reach the test.
+        release = threading.Event()
+        published: list[str] = []
+        publish = cache.publish_delivery_result
+        self.addCleanup(release.set)
+
+        def refresh(key: str) -> None:
+            if release.wait(TEST_HANG_GUARD_SECS):
+                publish(key)
+                published.append(key)
+
+        def finish_posts() -> None:
+            release.set()
+            server.finish_new_item_posts()
+
         def capture(recipient: str, _sender: str, message: str, **_options: str) -> None:
             command = message.splitlines()[-1]
             with delivered:
@@ -1565,6 +1580,7 @@ class NewItemServerTests(unittest.TestCase):
               mock.patch.object(server.server.RequestHandlerClass, "log_request"),
               mock.patch.object(change_page, "send_message", side_effect=capture),
               mock.patch.object(for_you, "console_address", return_value=address),
+              mock.patch.object(cache, "publish_delivery_result", refresh),
               mock.patch("platform.system", return_value="Linux")):
             for item_type in REPLY_TYPES:
                 with self.subTest(item_type=item_type):
@@ -1577,6 +1593,9 @@ class NewItemServerTests(unittest.TestCase):
                     self.assertEqual(command_owner, f"session:{owner.current_session}")
                     self.assertIn("List item ", output.getvalue())
                     self.assertTrue(output.getvalue().endswith(f". Reply command goes to {owner.name}, this session.\n"))
+                    if item_type == new_item.ItemType.QUESTION:
+                        finish_posts()
+                        self.assertEqual(len(published), 1)
                     token = self.run_reply_command(command, "The command reply works.")
                     self.assertNotIn(token, output.getvalue())
 
