@@ -424,30 +424,31 @@ def _append_message(item: ListItem, conversation: list_exchange.Conversation,
     return list_records.project_conversation_questions(replace(item, updated=moment, conversation=conversation.append(message)))
 
 
-def _registration_owner(registration: str) -> staff.StaffId | None:
-    if not registration:
-        return None
-    match cast(list[object], json.loads(registration)):
-        case [str(owner), _, _]:
-            return staff_id(owner, "question owner")
-        case _:
-            raise ListError("Invalid List question registration.")
-
-
-def _question_lock(registration: str, *, wait: bool = True) -> AbstractContextManager[None]:
-    owner = _registration_owner(registration)
-    if owner is None:
-        return nullcontext()
+@contextmanager
+def _question_owner_lock(identity: str, owner: staff.StaffId, *, wait: bool = True) -> Generator[None]:
     path = update_registration.outstanding_path_for_owner(owner)
-    # Review takes the owner lock first. A caller with the List lock must never wait for the owner.
-    return update_registration.outstanding_lock(path) if wait else update_registration.outstanding_lock(path, wait=False)
+    with ExitStack() as locks:
+        try:
+            _ = locks.enter_context(update_registration.outstanding_lock(path) if wait else
+                                    update_registration.outstanding_lock(path, wait=False))
+        except BlockingIOError as error:
+            raise record_store.QuestionOwnerLockBusy(
+                f"{identity}: another writer holds the question lock for {owner}. Run the command again."
+            ) from error
+        yield
 
 
-def _item_question_lock(store: record_store.NumberedRecords, identity: str, *,
-                        list_locked: bool = False) -> AbstractContextManager[None]:
+def _question_lock(identity: str, registration: str, *, wait: bool = True) -> AbstractContextManager[None]:
+    if not registration:
+        return nullcontext()
+    owner = update_registration.read_question_metadata(identity, registration).owner
+    return _question_owner_lock(identity, owner, wait=wait)
+
+
+def _item_question_lock(store: record_store.NumberedRecords, identity: str) -> AbstractContextManager[None]:
     """Read only to select the owner lock. The caller reads the item again under both locks."""
     fields, _ = store.read(identity)
-    return _question_lock(fields.get("question_registration", ""), wait=not list_locked)
+    return _question_lock(identity, fields.get("question_registration", ""))
 
 
 def save_question_history(keeper: staff.StaffId, before: ListItem, history: str,
@@ -455,7 +456,7 @@ def save_question_history(keeper: staff.StaffId, before: ListItem, history: str,
                           cancelled: frozenset[str]) -> None:
     """Save a verified import without a new update, notice or read mark."""
     store = item_store(keeper)
-    with _question_lock(before.question_registration), store.locked():
+    with _question_lock(before.id, before.question_registration), store.locked():
         fields, body = store.read(before.id)
         current = list_records.read_item(store, before.id, fields, body)
         if current != before:
@@ -493,7 +494,7 @@ def save_message(
 ) -> SavedMessage | None:
     """Save the conversation before a caller claims delivery."""
     store = item_store(keeper) if locked_store is None else locked_store.records()
-    with (_item_question_lock(store, identity, list_locked=locked_store is not None),
+    with (_item_question_lock(store, identity),
           store.locked() if locked_store is None else nullcontext()):
         item = list_records.load_from_store(store, identity, list_records.kept_zone())
         conversation = message_conversation(item, keeper, source=source)
@@ -1245,7 +1246,7 @@ def rollback_published_changes() -> Generator[None]:
             try:
                 registration = (write.store.parse_text(path.stem, write.saved.decode()).fields.get("question_registration", "")
                                 if write.saved is not None else "")
-                with _question_lock(registration), write.store.locked():
+                with _question_lock(path.stem, registration), write.store.locked():
                     current = _list_record_bytes(path)
                     if current == write.original:
                         continue
@@ -1276,7 +1277,7 @@ def rollback_published_changes() -> Generator[None]:
 def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_producer: staff.StaffId | None = None) -> None:
     if isinstance(store, list_records.UnallocatedQuestions):
         text = _item_record(item)
-        with _question_lock(item.question_registration, wait=False):
+        with _question_lock(item.id, item.question_registration, wait=False):
             store.write(item.id, text.fields, text.body)
         return
     before = _folder_stamp(store.folder())
@@ -1815,10 +1816,11 @@ def _write_projected_list_item(store: record_store.NumberedRecords, identity: st
                                fields: Mapping[str, str], body: str) -> None:
     # A batch edit already holds the List lock. Check the saved owner again before publication.
     registration = fields.get("question_registration", "")
-    with _question_lock(registration, wait=False):
-        if registration and record_store.saved_path_exists(store.path(identity)):
+    metadata = update_registration.read_question_metadata(identity, registration) if registration else None
+    with _question_owner_lock(identity, metadata.owner, wait=False) if metadata else nullcontext():
+        if metadata and record_store.saved_path_exists(store.path(identity)):
             current = store.field(identity, "question_registration")
-            if _registration_owner(current) != _registration_owner(registration):
+            if not current or update_registration.read_question_metadata(identity, current).owner != metadata.owner:
                 raise ListError(f"{identity}: the question owner changed.")
         try:
             store.write(identity, fields, body)
@@ -2409,7 +2411,7 @@ def rename_unit_references(identity: staff.StaffId, old: str, new: str, *, uniqu
         if row.item.owner != old and row.item.unit != old:
             continue
         store = item_store(row.keeper)
-        with _question_lock(row.item.question_registration), store.locked():
+        with _question_lock(row.item.id, row.item.question_registration), store.locked():
             fields, body = store.read(row.item.id)
             updated = fields.copy()
             if unique and fields["owner"] == old:
@@ -3034,7 +3036,7 @@ def _refusal_prompt(item: ListItem) -> tuple[str, str] | None:
         return None
     prompt = _native_prompt(native)
     if item.question_registration:
-        _, _, fields = cast(tuple[str, str, dict[str, object]], json.loads(item.question_registration))
+        fields = update_registration.read_question_metadata(item.id, item.question_registration).fields
         if "permission_refusals" not in fields:
             return None
     elif not update_registration.is_refusal_question_file(prompt.source_key.rsplit("/", 1)[-1]):
@@ -3894,7 +3896,7 @@ def allocate_question(asker: staff.StaffId, members: staff.StaffSnapshot) -> Pat
 def save_registered_reply(record: update_registration.QuestionRecord, origin: NativeQuestionItem,
                           words: str, prompt: str, question_id: str) -> bool | None:
     store = list_records.question_store(record.path)
-    with (update_registration.outstanding_lock(update_registration.outstanding_path_for_owner(record.owner)),
+    with (_question_owner_lock(record.path.stem, record.owner),
           _LockedListStore.hold(store.owner, store=store) as locked):
         item = list_records.load_question_item(record.path)
         conversation = item.conversation
@@ -3924,7 +3926,7 @@ def save_registered_reply(record: update_registration.QuestionRecord, origin: Na
 
 def save_question_registration(record: update_registration.QuestionRecord) -> None:
     keeper = staff.StaffId(record.path.parent.parent.name)
-    with (update_registration.outstanding_lock(update_registration.outstanding_path_for_owner(record.owner)),
+    with (_question_owner_lock(record.path.stem, record.owner),
           _LockedListStore.hold(keeper, store=list_records.question_store(record.path)) as locked):
         store = locked.records()
         item = list_records.load_question_item(record.path)
@@ -4625,7 +4627,7 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
     if store.owner != keeper:
         raise RuntimeError("The List write lock is for another keeper.")
     _ = store.path(identity)
-    with (_item_question_lock(store, identity, list_locked=locked_store is not None),
+    with (_item_question_lock(store, identity),
           store.locked() if locked_store is None else nullcontext()):
         if assigned_to is AllItems.INCLUDED:
             item = list_records.load(keeper, identity)
@@ -7733,7 +7735,7 @@ def _assign_review_keys(store: record_store.NumberedRecords, identity: str, keys
         for row in displaced:
             previous = item_store(row.keeper)
             path = previous.path(row.item.id)
-            _ = changes.enter_context(_question_lock(row.item.question_registration, wait=False))
+            _ = changes.enter_context(_question_lock(row.item.id, row.item.question_registration, wait=False))
             _ = changes.enter_context(_keep_list_projection_on_error(previous, path))
             before = path.read_bytes().decode()
             remaining = _assigned_review_keys(row.item.reviews, row.item.id, assigned)
@@ -7813,7 +7815,7 @@ def remap_change_item_keys(names: change_routing.ListRowRemap,
         store = item_store(row.keeper)
         path = store.path(identity)
         if locks is not None:
-            _ = locks.enter_context(_question_lock(row.item.question_registration, wait=False))
+            _ = locks.enter_context(_question_lock(row.item.id, row.item.question_registration, wait=False))
         with path.open(encoding="utf-8", newline="") as stream:
             before = stream.read()
         note = issues.located_numbered_note(before)

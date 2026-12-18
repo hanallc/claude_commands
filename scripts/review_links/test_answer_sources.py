@@ -1743,12 +1743,14 @@ class AnswerSourceTests(unittest.TestCase):
         path = update_registration.outstanding_path_for_owner(record.owner)
         status = change_page.DeliveryStatus(self.review)
         attempted = Event()
+        owner_requested = Event()
         closer = current_thread()
         lock = update_registration.outstanding_lock
 
         @contextmanager
         def observe(target: Path, *, existing_only: bool = False, wait: bool = True) -> Generator[None]:
             if target == path and current_thread() is not closer:
+                owner_requested.set()
                 attempted.set()
             with lock(target, existing_only=existing_only, wait=wait):
                 yield
@@ -1765,6 +1767,7 @@ class AnswerSourceTests(unittest.TestCase):
             with lock(path):
                 pending = pool.submit(answer)
                 self.assertTrue(attempted.wait(TEST_HANG_GUARD_SECS))
+                self.assertTrue(owner_requested.is_set(), "Review completed without requesting the owner lock.")
                 _ = the_list.close(KEEPER.id, record.path.stem, "Resolved.", source=OWNER.name,
                                    assigned_to=the_list.ListCloseCaller(OWNER, False))
             pending.result(timeout=TEST_HANG_GUARD_SECS)
@@ -1772,6 +1775,57 @@ class AnswerSourceTests(unittest.TestCase):
         self.assertEqual((row.state, row.closing_words), (list_records.ItemState.CLOSED, "Resolved."))
         assert row.conversation is not None
         self.assertEqual(row.conversation.replies()[row.conversation.first].words, "Plan A.")
+
+    def test_link_during_staff_question_close_releases_the_destination(self) -> None:
+        record = self.registered_staff_question()
+        identity = record.path.stem
+        original = update_registration.filed_staff_question_lock
+        key = "review-during-close"
+
+        @contextmanager
+        def link_during_close(owner: staff.StaffId, filename: str) -> Generator[None]:
+            with original(owner, filename):
+                linking = pool.submit(the_list.link, KEEPER.id, identity, (key,), source="test")
+                with self.assertRaises(BlockingIOError) as busy:
+                    _ = linking.result(timeout=5)
+                self.assertEqual(str(busy.exception),
+                                 f"{identity}: another writer holds the question lock for {owner}. Run the command again.")
+                yield
+
+        with (ThreadPoolExecutor(1) as pool,
+              patch.object(update_registration, "filed_staff_question_lock", side_effect=link_during_close) as closing):
+            item = the_list.close(KEEPER.id, identity, "Resolved.", source=OWNER.name,
+                                  assigned_to=the_list.ListCloseCaller(OWNER, False))
+        closing.assert_called_once()
+        self.assertEqual(item.closing_words, "Resolved.")
+        self.assertNotIn(key, list_records.load_question_item(record.path).reviews)
+
+    def test_damaged_registration_names_the_list_item(self) -> None:
+        record = self.registered_staff_question()
+        store = list_records.question_store(record.path)
+        identity = record.path.stem
+        fields, body = store.read(identity)
+        fields["question_registration"] = json.dumps(["bad/owner", "open", {"since": FILED}])
+        store.write(identity, fields, body)
+        with self.assertRaises(list_records.ListError) as failure:
+            _ = the_list.link(KEEPER.id, identity, ("review",), source="test")
+        self.assertEqual(str(failure.exception), f"{identity}: invalid List question registration.")
+
+    def test_busy_question_owner_prevents_evidence_write_and_names_both_records(self) -> None:
+        record = self.registered_staff_question()
+        identity = record.path.stem
+        before = record.path.read_bytes()
+        path = update_registration.outstanding_path_for_owner(record.owner)
+        with ThreadPoolExecutor(1) as pool:
+            with update_registration.outstanding_lock(path):
+                writing = pool.submit(the_list.refresh_evidence, KEEPER.id, identity, "New evidence.")
+                with self.assertRaises(record_store.QuestionOwnerLockBusy) as busy:
+                    _ = writing.result(timeout=5)
+        self.assertEqual(str(busy.exception),
+                         f"{identity}: another writer holds the question lock for {record.owner}. Run the command again.")
+        self.assertEqual(record.path.read_bytes(), before)
+        saved = the_list.refresh_evidence(KEEPER.id, identity, "New evidence.")
+        self.assertEqual(saved.evidence, "New evidence.")
 
     def test_registered_close(self) -> None:
         from scripts.lib.file_lock import wait_limit
