@@ -7628,7 +7628,10 @@ class AdmissionServer:
                 if isinstance(eligibility, placement.AllowedHost) and lane_status is mac_test.LaneClaimStatus.HELD:
                     eligibility = placement.TemporaryExclusion("busy")
                 if mac_test.run_is_kept(claim.record) or claim.record.get("cleanup_pending"):
-                    if isinstance(diagnostic, placement.NoProviderDiagnostic):
+                    # A kept claim names the busy cause only when it holds the lane; the next run takes over
+                    # a recoverable one, so it does not keep the Mac busy (L3116, the cargo-liner install).
+                    if (isinstance(diagnostic, placement.NoProviderDiagnostic)
+                            and lane_status is mac_test.LaneClaimStatus.HELD):
                         diagnostic = placement.BusyProviderDiagnostic(
                             destination.target, claim.record["what"] + " (kept for cleanup)", claim.record["since"])
                     continue
@@ -8266,12 +8269,19 @@ done
             and isinstance(attempt.provider, placement.ProviderClaimReference)
             and attempt.provider.provider == destination.provider and attempt.provider.target == destination.target
             and scopes_overlap(attempt.provider.scope, destination.scope, mac=destination.provider == "mac"))
-        taker_open = any(saved.assignment.episode != episode and isinstance(saved.state, placement.CurrentAssignment)
-                         and same_remote_resource(saved.assignment.destination, destination)
-                         for saved in self.assignments.values())
+        open_steps = tuple(saved for saved in self.assignments.values()
+                           if saved.assignment.episode != episode and isinstance(saved.state, placement.CurrentAssignment)
+                           and same_remote_resource(saved.assignment.destination, destination))
+
+        def taker_open(claim: placement.ProviderClaimReference) -> bool:
+            # The ended step that left the claim is not a taker: it cannot take over its own cleanup (L3119).
+            # A step of another repository does not take over the claim, so it does not hold the claim (L3119).
+            return any(scopes_overlap(saved.assignment.destination.scope, claim.scope, mac=destination.provider == "mac")
+                       and not self._left_claim(saved, claim) for saved in open_steps)
+
         if any(scopes_overlap(claim.reference.scope, destination.scope, mac=destination.provider == "mac")
                 and (isinstance(claim, placement.RetainedCleanupClaim)
-                     and (claim.owner is placement.CleanupOwner.LIVE or taker_open
+                     and (claim.owner is placement.CleanupOwner.LIVE or taker_open(claim.reference)
                           or self._observed_claim_process(evidence, claim.reference))
                      or any(claim.reference == item[0] for item in retained))
                 for claim in (*evidence.cleanup_claims, *evidence.claims)):
@@ -8279,6 +8289,11 @@ done
         if evidence.observed_at < max((item[1] for item in retained), default=float("-inf")):
             return placement.EvidenceNeeded("provider evidence predates the retained claim report")
         return allowed
+
+    def _left_claim(self, saved: records.SavedPlacementAssignment, claim: placement.ProviderClaimReference) -> bool:
+        """True when the step held this claim, and its holder and its owner ended: the claim is left for cleanup."""
+        return (saved.provider == claim and self._ended_claim_holder(saved)
+                and not self._placement_owner_live(saved.assignment.owner))
 
     @staticmethod
     def _observed_claim_process(evidence: placement.FreshHostEvidence, claim: placement.ProviderClaimReference) -> bool:

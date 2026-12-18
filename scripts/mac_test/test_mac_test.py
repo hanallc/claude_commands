@@ -3918,6 +3918,31 @@ fi
         self.assertIn("nothing ran on the Mac for 15 minutes", output)
         check.assert_called_once()
 
+    def test_a_missing_fence_of_an_ended_owner_releases_the_claim_while_the_mac_is_active(self) -> None:
+        # The Dec 18 state (L3119): the owner ended, its start fence was missing, and other runs kept the Mac active.
+        path, fence = self.saved_mirror_claim(claim_id="3285932d10125a23958c23c6f124f144", pid=149058,
+                                              what="clippy cargo-berth")
+        fence.parent.mkdir(parents=True)
+        _ = write_config_fixture(self.root / "mac_test.conf",
+                                  "host=config-mac\nclaim_idle_minutes=15\nclaim_poll_seconds=60\nkept_run_cleanup_minutes=30\n")
+        times = [self.now, self.now + timedelta(minutes=29), self.now + timedelta(minutes=31)]
+        kept: list[bool] = []
+
+        def next_pass(_seconds: float) -> None:
+            kept.append(path.exists())
+            if len(times) == 1:
+                raise ClaimPassEnded
+            _ = times.pop(0)
+
+        output = io.StringIO()
+        with self.watch_mirror(mac_test.MacActive(2, 2)), \
+             mock.patch.object(mac_test, "utc_now", side_effect=lambda: times[0]), \
+             mock.patch.object(time, "sleep", side_effect=next_pass), redirect_stdout(output):
+            self.assertEqual(mac_test.command_watch_claim(self.paths, mac_test.read_config()), 0)
+        self.assertEqual(kept, [True, True])
+        self.assertFalse(path.exists())
+        self.assertIn("its run ended and left nothing on the Mac for 30 minutes", output.getvalue())
+
     def test_kept_claim_releases_only_after_confirmed_boot_change_and_exact_cleanup(self) -> None:
         from scripts.mac_test import eligibility
         from scripts.mac_test.offload_test_commands import install_saved_folder_recovery

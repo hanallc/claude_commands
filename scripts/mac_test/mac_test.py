@@ -11,7 +11,7 @@ import argparse
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from copy import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 import fcntl
@@ -1623,11 +1623,12 @@ def claim_host(run: RunRecord, config: MacTestConfig) -> str:
 
 @dataclass
 class KeptFenceHolds:
-    """When the watcher first saw each kept claim's start fence held after its owner ended.
+    """When the watcher first saw each kept claim's start fence held, or missing, after its owner ended.
 
     The watcher keeps these times in memory, so a watcher restart starts each wait again.
     """
     first_seen: dict[tuple[claim_state.ClaimIdentity, int, str, str], datetime]
+    fence_missing_since: dict[tuple[claim_state.ClaimIdentity, int, str, str], datetime] = field(default_factory=dict)
 
 
 def claim_watch_pass(paths: StatePaths, config: MacTestConfig, holds: KeptFenceHolds | None = None) -> bool:
@@ -1838,12 +1839,23 @@ def apply_claim_activity(
         idle_release = (isinstance(activity, MacIdle) and claim_idle_expired(current, claim.path, config, now)
                         and ("remote_host" not in current or release_remote))
     mirror_ended = False
+    owner_gone = False
     if check_mirror:
+        owner = claim_owner(current)
+        missing_since = holds.fence_missing_since.get(owner)
+        # The start fence of an ended owner stays missing: no start can come, so the claim is released
+        # also while other runs use the Mac (L3119).
+        owner_gone = (missing_since is not None
+                      and now - missing_since >= timedelta(minutes=config.kept_run_cleanup_minutes))
         try:
             result = release_exact_claims(paths, current["pid"], claim_state.claim_identity(current), "",
-                                          watched_claim=claim, watched_idle=idle_release, restart=restart)
+                                          watched_claim=claim, watched_idle=idle_release or owner_gone, restart=restart)
         except (OSError, ValueError) as error:
             result = ClaimReleaseRefused(str(error))
+        if isinstance(result, ClaimReleaseRefused) and result.fence_missing:
+            _ = holds.fence_missing_since.setdefault(owner, now)
+        else:
+            _ = holds.fence_missing_since.pop(owner, None)
         if isinstance(result, ClaimReleaseRefused):
             if restarted:
                 print(f"Mac claim restart cleanup kept the claim: {result.reason}", flush=True)
@@ -1874,6 +1886,8 @@ def apply_claim_activity(
         quoted_host = "'" + current["remote_host"].replace("'", "'\"'\"'") + "'"
         remote_argument = f" --remote {quoted_host}"
     reason = ("the Mac restarted" if restarted else "the run left its mirror" if mirror_ended
+              else f"its run ended and left nothing on the Mac for {config.kept_run_cleanup_minutes:g} minutes"
+              if owner_gone and not idle_release
               else f"nothing ran on the Mac for {config.claim_idle_minutes:g} minutes")
     text = (
         f'Your Mac claim "{current["what"]}" '

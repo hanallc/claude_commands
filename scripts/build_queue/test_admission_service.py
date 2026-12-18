@@ -5238,8 +5238,8 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 (paths.claims / "newer.json").unlink()
                 kept_evidence = fixture.server.read_provider_evidence(key)
             assert isinstance(kept_evidence, placement.FreshHostEvidence)
-            self.assertEqual(kept_evidence.provider_diagnostic,
-                placement.BusyProviderDiagnostic(destination.target, "dead check (kept for cleanup)", kept["since"]))
+            # A recoverable kept claim does not hold the lane, so it is not the busy cause (L3116).
+            self.assertEqual(kept_evidence.provider_diagnostic, placement.NO_PROVIDER_DIAGNOSTIC)
             assert isinstance(evidence, placement.FreshHostEvidence)
             self.assertEqual(evidence.provider_diagnostic,
                 placement.BusyProviderDiagnostic(destination.target, live["what"], live["since"]))
@@ -5296,6 +5296,8 @@ class LocalHoldPlacementTests(unittest.TestCase):
             request, destination, evidence = self.kept_claim_evidence(fixture, process_identity.Gone())
             claim, = evidence.cleanup_claims
             self.assertIs(claim.owner, placement.CleanupOwner.ENDED)
+            self.assertEqual(evidence.provider_diagnostic, placement.NO_PROVIDER_DIAGNOSTIC,
+                             "a claim that the next step takes over is not named as the busy cause (L3116)")
             server = fixture.server
             self.assertEqual(server.retained_claim_eligibility(request.episode, destination, evidence, placement.AllowedHost()),
                              placement.AllowedHost())
@@ -5305,12 +5307,43 @@ class LocalHoldPlacementTests(unittest.TestCase):
             self.assertEqual(server.retained_claim_eligibility("taker", destination, evidence, placement.AllowedHost()),
                              placement.AllowedHost())
 
+    def test_a_kept_claim_left_by_its_ended_step_lets_one_step_take_over_its_cleanup(self) -> None:
+        # The Dec 18 state (L3119): the open assignment of the ended step counted as the taker of its own claim.
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            request, destination, evidence = self.kept_claim_evidence(fixture, process_identity.Gone())
+            claim, = evidence.cleanup_claims
+            ended = fixture.proc.spawn()
+            fixture.proc.kill(ended)
+            key = self.open_assignment(fixture, request, claim.reference.episode, destination)
+            saved = server.assignments[key]
+            server.assignments[key] = replace(saved,
+                assignment=replace(saved.assignment, owner=placement.SubmittingOwner(server.host, ended.pid, ended.start_time)),
+                permission=placement.PermissionConsumed(fixture.clock.now()), provider=claim.reference,
+                holder=placement.ClaimHolderIdentity(server.host, ended.pid, ended.start_time))
+            self.assertEqual(server.retained_claim_eligibility(request.episode, destination, evidence, placement.AllowedHost()),
+                             placement.AllowedHost())
+
+    def test_a_kept_claim_waits_only_for_a_step_of_its_own_repository(self) -> None:
+        from scripts.mac_test import claim_state
+
+        # Other runs on the Mac do not take over the claim, so they do not hold it (L3119).
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            request, destination, evidence = self.kept_claim_evidence(fixture, process_identity.Gone())
+            other = replace(destination, scope=claim_state.RepositoryScope("other", "https://fixture.invalid/team/other"))
+            _ = self.open_assignment(fixture, request, "other-repository", other)
+            self.assertEqual(server.retained_claim_eligibility(request.episode, destination, evidence, placement.AllowedHost()),
+                             placement.AllowedHost())
+
     def test_a_kept_claim_with_a_live_owner_is_busy(self) -> None:
         for owner in (process_identity.Started("owner-start"), process_identity.Unreadable("no proc entry")):
             with self.subTest(owner=owner), AdmissionFixture() as fixture:
                 request, destination, evidence = self.kept_claim_evidence(fixture, owner)
                 claim, = evidence.cleanup_claims
                 self.assertIs(claim.owner, placement.CleanupOwner.LIVE)
+                self.assertEqual(evidence.provider_diagnostic, placement.BusyProviderDiagnostic(
+                    destination.target, "kept check (kept for cleanup)", "2026-11-29T09:46:00+00:00"))
                 self.assertEqual(
                     fixture.server.retained_claim_eligibility(request.episode, destination, evidence, placement.AllowedHost()),
                     placement.TemporaryExclusion("busy"))
