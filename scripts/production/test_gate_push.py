@@ -234,7 +234,7 @@ class MergeGateCheckpointTests(MergeGateCheckpointFixture):
                      "--previous-checkpoint", self.base, "--unit", "fixture", "--phase", "l2",
                      "--body", "Fixture checkpoint gate.",
                      "--main-repo", str(self.main),
-                     "--ssh", str(self.bin / "ssh"), "--production", "quiet"]
+                     "--production", "quiet"]
         output = io.StringIO()
         with mock.patch.dict(os.environ, self.environment, clear=True), mock.patch.object(
             gate, "notify_style", side_effect=malformed_notification,

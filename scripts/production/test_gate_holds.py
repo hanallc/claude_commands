@@ -79,7 +79,7 @@ class MergeGateHoldTests(TemporaryHoldTest):
                      "--previous-checkpoint", self.gate.base, "--unit", "fixture",
                      "--phase", "l3",
                      "--production", "quiet",
-                          "--main-repo", str(self.gate.main), "--ssh", str(self.gate.bin / "ssh")]
+                     "--main-repo", str(self.gate.main)]
         for mode in ([], ["--tests-only"], ["--promote-only"]):
             with self.subTest(mode=mode):
                 os.environ["GATE_PASSED_DIR"] = str(self.gate.state / ("passes-" + "-".join(mode)))
@@ -113,7 +113,7 @@ class MergeGateHoldTests(TemporaryHoldTest):
                 self.assertEqual(recorded[0]["event"], "release")
                 if mode == ["--promote-only"]:
                     self.assertEqual(len(recorded), 1)
-                    self.assertEqual(len([call for call in self.gate.calls() if call["tool"] == "ssh"]), 1)
+                    self.assertFalse(any(call["tool"] == "ssh" for call in self.gate.calls()))
                 else:
                     self.assertEqual(len([event for event in recorded if event["event"] == "finish"]), self.gate.module_count)
 
