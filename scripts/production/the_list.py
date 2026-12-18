@@ -431,10 +431,8 @@ def _question_owner_lock(identity: str, owner: staff.StaffId, *, wait: bool = Tr
         try:
             _ = locks.enter_context(update_registration.outstanding_lock(path) if wait else
                                     update_registration.outstanding_lock(path, wait=False))
-        except BlockingIOError as error:
-            raise record_store.QuestionOwnerLockBusy(
-                f"{identity}: another writer holds the question lock for {owner}. Run the command again."
-            ) from error
+        except record_store.QuestionOwnerLockBusy as error:
+            raise record_store.QuestionOwnerLockBusy(f"{identity}: {error}") from error
         yield
 
 

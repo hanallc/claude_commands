@@ -2650,7 +2650,15 @@ def outstanding_lock(outstanding: Path, *, existing_only: bool = False, wait: bo
         return
     with stream as lock:
         wait = wait and not record_store.holds_list_lock()
-        fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError as error:
+            if wait:
+                raise
+            owner = outstanding.parent.name if outstanding.name == "question-numbers" else outstanding.stem
+            raise record_store.QuestionOwnerLockBusy(
+                f"another writer holds the question lock for {owner}. Run the command again."
+            ) from error
         token = _held_outstanding_locks.set(held | {path})
         try:
             yield

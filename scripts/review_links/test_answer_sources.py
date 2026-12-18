@@ -1743,31 +1743,27 @@ class AnswerSourceTests(unittest.TestCase):
         path = update_registration.outstanding_path_for_owner(record.owner)
         status = change_page.DeliveryStatus(self.review)
         attempted = Event()
-        owner_requested = Event()
         closer = current_thread()
         lock = update_registration.outstanding_lock
 
         @contextmanager
         def observe(target: Path, *, existing_only: bool = False, wait: bool = True) -> Generator[None]:
             if target == path and current_thread() is not closer:
-                owner_requested.set()
                 attempted.set()
             with lock(target, existing_only=existing_only, wait=wait):
                 yield
 
         def answer() -> None:
-            try:
-                saved = review_actions.list_question_action(record, "answer", "Plan A.", status, OWNER.id,
-                                                            request="answer", verify_revision=lambda: None)
-                self.assertIsNotNone(saved)
-            finally:
-                attempted.set()
+            saved = review_actions.list_question_action(record, "answer", "Plan A.", status, OWNER.id,
+                                                        request="answer", verify_revision=lambda: None)
+            self.assertIsNotNone(saved)
 
         with patch.object(update_registration, "outstanding_lock", observe), ThreadPoolExecutor(1) as pool:
             with lock(path):
                 pending = pool.submit(answer)
+                pending.add_done_callback(lambda _: attempted.set())
                 self.assertTrue(attempted.wait(TEST_HANG_GUARD_SECS))
-                self.assertTrue(owner_requested.is_set(), "Review completed without requesting the owner lock.")
+                self.assertFalse(pending.done(), "Review finished while the closer held the owner lock.")
                 _ = the_list.close(KEEPER.id, record.path.stem, "Resolved.", source=OWNER.name,
                                    assigned_to=the_list.ListCloseCaller(OWNER, False))
             pending.result(timeout=TEST_HANG_GUARD_SECS)
@@ -1787,7 +1783,7 @@ class AnswerSourceTests(unittest.TestCase):
             with original(owner, filename):
                 linking = pool.submit(the_list.link, KEEPER.id, identity, (key,), source="test")
                 with self.assertRaises(BlockingIOError) as busy:
-                    _ = linking.result(timeout=5)
+                    _ = linking.result(timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(str(busy.exception),
                                  f"{identity}: another writer holds the question lock for {owner}. Run the command again.")
                 yield
@@ -1811,7 +1807,22 @@ class AnswerSourceTests(unittest.TestCase):
             _ = the_list.link(KEEPER.id, identity, ("review",), source="test")
         self.assertEqual(str(failure.exception), f"{identity}: invalid List question registration.")
 
-    def test_busy_question_owner_prevents_evidence_write_and_names_both_records(self) -> None:
+    def test_direct_owner_lock_request_under_the_list_lock_names_the_busy_owner(self) -> None:
+        path = update_registration.outstanding_path_for_owner(OWNER.id)
+
+        def request_owner() -> None:
+            with list_records.item_store(KEEPER.id).locked(), update_registration.outstanding_lock(path):
+                self.fail("The second writer acquired the busy owner lock.")
+
+        with ThreadPoolExecutor(1) as pool:
+            with update_registration.outstanding_lock(path):
+                request = pool.submit(request_owner)
+                with self.assertRaises(record_store.QuestionOwnerLockBusy) as busy:
+                    request.result(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(str(busy.exception),
+                         f"another writer holds the question lock for {OWNER.id}. Run the command again.")
+
+    def test_busy_question_owner_prevents_evidence_write_and_names_the_item_and_its_owner(self) -> None:
         record = self.registered_staff_question()
         identity = record.path.stem
         before = record.path.read_bytes()
@@ -1820,7 +1831,7 @@ class AnswerSourceTests(unittest.TestCase):
             with update_registration.outstanding_lock(path):
                 writing = pool.submit(the_list.refresh_evidence, KEEPER.id, identity, "New evidence.")
                 with self.assertRaises(record_store.QuestionOwnerLockBusy) as busy:
-                    _ = writing.result(timeout=5)
+                    _ = writing.result(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(str(busy.exception),
                          f"{identity}: another writer holds the question lock for {record.owner}. Run the command again.")
         self.assertEqual(record.path.read_bytes(), before)
