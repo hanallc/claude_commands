@@ -305,6 +305,47 @@ class ReviewPageTests(ReviewPageFixture):
             second.result(timeout=TEST_HANG_GUARD_SECS)
         self.assertIs(list_records.load(keeper, item.id).state, list_records.ItemState.CLOSED)
 
+    def test_for_you_closes_a_refusal_after_a_reply_during_the_lock_wait(self) -> None:
+        question = self.file_refusal(self.fixture.unit)
+        linked = the_list.refusal_studio_item(question)
+        assert linked is not None
+        destination, item = linked
+        keeper = destination.keeper
+        saved = the_list.save_message(keeper, item.id, sender=list_exchange.Nate.USER,
+            action=list_exchange.ConversationAction.ASK, words="Which file?", request="ask-file", recipient=question.owner)
+        assert saved is not None
+        path = question_record.lock_path(list_records.item_store(keeper).path(item.id), saved.message.id)
+        waiting = threading.Event()
+
+        @contextmanager
+        def acquire(target: Path, *, wait: bool = True) -> Generator[file_lock.LockResult]:
+            if target == path:
+                with file_lock.exclusive(path, wait=False) as probe:
+                    self.assertEqual(probe, file_lock.LockResult.BUSY)
+                waiting.set()
+            with file_lock.exclusive(target, wait=wait) as lock:
+                yield lock
+
+        def card() -> None:
+            with file_lock.wait_limit(TEST_HANG_GUARD_SECS):
+                the_list.close_refusal_from_for_you(question.owner, question.source_name or question.path.name,
+                                                   update_registration.staff_question_exchange_id(question.item))
+
+        with patch.object(the_list, "exclusive", acquire), ThreadPoolExecutor(1) as pool:
+            with file_lock.exclusive(path):
+                close = pool.submit(card)
+                self.assertTrue(waiting.wait(TEST_HANG_GUARD_SECS))
+                reply = the_list.save_message(keeper, item.id, sender=question.owner,
+                    action=list_exchange.ConversationAction.REPLY, words="The archive.", request="reply-file",
+                    reply_to=saved.message.id)
+                assert reply is not None
+                self.assertIsNot(reply.item.state, list_records.ItemState.CLOSED)
+            close.result(timeout=TEST_HANG_GUARD_SECS)
+        current = list_records.load(keeper, item.id)
+        self.assertIs(current.state, list_records.ItemState.CLOSED)
+        assert current.conversation is not None
+        self.assertIn(reply.message, current.conversation.messages)
+
     def test_studio_can_close_a_refusal_after_later_expires(self) -> None:
         question = self.file_refusal(self.fixture.unit)
         key = review_items.question_record_key(question)

@@ -3184,6 +3184,7 @@ def close_refusal_from_for_you(owner: staff.StaffId, filename: str, episode: str
 
     before = read_refusal()
     saved = refusal_studio_item(before, require_receipt=False) if before.status != "closed" else None
+    destination = saved[0] if saved is not None else None
     guarded = open_question_ids(saved[1]) if saved is not None else frozenset[str]()
     with ExitStack() as locks:
         if saved is not None:
@@ -3193,11 +3194,12 @@ def close_refusal_from_for_you(owner: staff.StaffId, filename: str, episode: str
         record = read_refusal()
         if record.status == "closed":
             return
-        if record != before or refusal_studio_item(record, require_receipt=False) != saved:
+        current = refusal_studio_item(record, require_receipt=False)
+        if (current[0] if current is not None else None) != destination:
             raise ListError("The refusal question changed. Refresh For you.")
         prompt = (update_registration.staff_question_source_key(record), episode)
-        if saved is not None and saved[1].state is not ItemState.CLOSED and _refusal_prompt(saved[1]) == prompt:
-            _ = close(saved[0].keeper, saved[1].id, "Closed in For you.", source=PAGE_SOURCE, guarded=guarded)
+        if current is not None and current[1].state is not ItemState.CLOSED and _refusal_prompt(current[1]) == prompt:
+            _ = close(current[0].keeper, current[1].id, "Closed in For you.", source=PAGE_SOURCE, guarded=guarded)
             return
         try:
             with update_registration.save_studio_refusal_end(record, now(), PAGE_SOURCE):
