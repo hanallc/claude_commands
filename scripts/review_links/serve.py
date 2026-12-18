@@ -5452,7 +5452,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.json_response(200, result)
                 return
             carries_words = bool(new_item_dialog.optional_feedback(fields.get("words", [""])[0]))
-            with server.list_store_access():
+            with server.list_store_access(), server.staff_save_scope():
                 go_id, current = list_page.save_go(server.root, server.store_folder, body, client,
                                                    review_records=server.list_review_records())
         except ValueError as error:
@@ -5484,7 +5484,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if not 0 < length <= 100000:
                 raise ValueError("invalid List No size")
             body = self.rfile.read(length).decode("utf-8")
-            with server.list_store_access():
+            with server.list_store_access(), server.staff_save_scope():
                 closed = list_page.save_go_no(server.root, body)
         except ValueError as error:
             self.browser_failure(400, str(error), error)
@@ -6477,6 +6477,12 @@ class ReviewLinksServer(ThreadingHTTPServer):
             if isinstance(attempt.result, staff.StaffSnapshot):
                 return staff.supplied_snapshot(attempt.result)
             return nullcontext()
+
+    def staff_save_scope(self) -> AbstractContextManager[None]:
+        """Read staff from its authority once for a save, so its steps share one fresh read."""
+        if staff.is_owner():
+            return nullcontext()
+        return staff.supplied_snapshot(staff.authority_snapshot())
 
     def clear_staff_snapshot(self) -> None:
         with self._staff_snapshot_lock:

@@ -35,6 +35,8 @@ from scripts.lib import atomic_file, conf, process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.review_links.review_links_test_support import setUpModule as setUpModule, ReviewLinksServerFixture
 
+AUTHORITY_SNAPSHOT_READ = staff.snapshot
+
 
 class ReviewLinksServerTests(ReviewLinksServerFixture):
     def test_list_go_writes_the_ledger_sends_the_go_and_closes_the_ask(self) -> None:
@@ -70,6 +72,35 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         again, reply = self.post(go_ledger.GO_PATH, body)
         self.assertEqual((again, json.loads(reply)["reason"]), (400, "This ask is no longer open."))
         self.assertEqual(len(self.go_ledger_records()), 1)
+
+    def test_list_go_reads_remote_staff_once_before_the_reply(self) -> None:
+        morty, unit, _, _, body = self.go_fixture()
+        members = staff.StaffSnapshot((morty, unit))
+        reads: list[str] = []
+        at_reply: list[int] = []
+        save = list_page.save_go
+
+        def read() -> staff.StaffSnapshot:
+            reads.append("read")
+            return members
+
+        def counted_save(root: Path, ledger: Path, body: str, client: str, *,
+                         review_records: list_page.ImmediateReviewRecords
+                         ) -> tuple[str, list_page.SavedActionState | None]:
+            saved = save(root, ledger, body, client, review_records=review_records)
+            at_reply.append(len(reads))
+            return saved
+
+        with (patch.object(staff, "snapshot", AUTHORITY_SNAPSHOT_READ),
+              patch.object(staff, "is_owner", return_value=False),
+              patch.object(staff, "authority_snapshot", side_effect=read),
+              patch.object(list_page, "save_go", side_effect=counted_save)):
+            self.server.clear_staff_snapshot()
+            with self.server.staff_read_scope():
+                self.assertEqual(reads, ["read"])
+            code, reply, _ = self.post_go(body)
+        self.assertEqual(code, 200, reply)
+        self.assertEqual(at_reply, [2])
 
     def test_list_go_copies_the_console_owner_and_names_the_missing_duty(self) -> None:
         morty, unit, _, _, body = self.go_fixture()
