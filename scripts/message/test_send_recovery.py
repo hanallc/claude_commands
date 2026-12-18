@@ -392,7 +392,8 @@ class SendTests(SendFixture):
         delivered, = self.relayed
         self.assertIn("Newer report due at the old relay limit.", delivered.text)
         self.assertEqual(review_hold.reserved_batch(key), batch)
-        self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "sent")
+        with mock.patch.object(send, "now", return_value=due + timedelta(seconds=review_hold.batch_retry_seconds())):
+            self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "sent")
         self.assertEqual(self.relayed[-1].key, batch.receipt)
         self.assertFalse(review_hold.has_producer_batch(key))
 
@@ -973,7 +974,7 @@ class SendTests(SendFixture):
         self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "skipped")
 
     def test_director_group_keeps_an_uncertain_reservation(self) -> None:
-        _ = self.director_batch()
+        at = self.director_batch()
         self.assertEqual(self.send_director("Report with an unknown result.").outcome, "kept")
         self.outcome = send.UncertainRelayDelivery("failed", "fixture lost reply")
         result = send.release_director_batch("recipient", force=True)
@@ -985,7 +986,10 @@ class SendTests(SendFixture):
         self.assertFalse(send.once_accepted(reservation.receipt))
         self.assertEqual([row["outcome"] for row in self.log() if row.get("key") == reservation.receipt], ["kept"])
         self.outcome = send.Result("sent", "fixture delivered")
-        retry = send.release_director_batch("recipient", force=True)
+        self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "kept")
+        self.assertEqual(len(self.relayed), 1)
+        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=review_hold.batch_retry_seconds())):
+            retry = send.release_director_batch("recipient", force=True)
         self.assertEqual(retry.outcome, "sent", retry.detail)
         self.assertEqual([message.key for message in self.relayed], [reservation.receipt] * 2)
         self.assertEqual(self.relayed[0].text, self.relayed[1].text)

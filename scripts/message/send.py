@@ -9494,9 +9494,9 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
         with review_hold.try_director_release_locks():
             report_overdue_messages(review_hold.BatchRecipientKey.director(session))
         return DirectorBatchLockBusy("kept", str(error))
-    except OSError as error:
+    except (TimeoutError, ConnectionError, BlockingIOError) as error:
         return Result("kept", str(error))
-    except (ValueError, TypeError, KeyError, AttributeError, staff.StaffRefused) as error:
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, staff.StaffRefused) as error:
         return Result("failed", str(error))
 
 
@@ -9888,7 +9888,8 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
     if not entries:
         return 0
     if not isinstance(sessions.session_liveness(kept_session(member)), sessions.LiveSessionProcess):
-        print(f"deliver-kept: {kept_owner(member)}: the session is not live", file=sys.stderr)
+        reason = "the director's session is not live" if isinstance(member, staff.StaffRow) else "the session is not live"
+        print(f"deliver-kept: {kept_owner(member)}: {reason}", file=sys.stderr)
         return EXIT["failed"]
     entry: QueuedMessage = entries[0]
     if len(entries) > 1:
@@ -10025,7 +10026,7 @@ def _send_kept(entry: QueuedMessage, receipt: str) -> Result:
                                    kept_batch_text=entry.get("review_batch", False),
                                    kept_entry=entry,
                                    delivery_id=receipt))
-    if isinstance(result, CheckedRelayRejection):
+    if isinstance(result, CheckedRelayRejection) and not result.detail.startswith(BEFORE_ACCEPTANCE):
         return result._replace(detail=BEFORE_ACCEPTANCE + result.detail)
     return result
 
@@ -10648,7 +10649,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
 
     def queue_claude(queued: Message, result: Result, mailbox: ClaudeMailbox, order: QueueOrder | LegacyQueueOrder) -> None:
         kept = result.outcome == "kept"
-        enqueue(replace(queued, review_queue_recipient=stable.value), result.detail, started,
+        enqueue(replace(queued, to=stable_mailbox_key(mailbox), review_queue_recipient=stable.value), result.detail, started,
                 order=order, membership=membership, mailbox=mailbox, kept_after_busy=kept)
         _save_transport_proof(queued.acceptance, "rejected")
         if kept:
