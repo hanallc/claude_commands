@@ -579,6 +579,8 @@ PAGE_SAVE_REPORT_PATH = "/console/page-save-report"
 # the server waits in this browser and goes at the next page load. A later good save clears the fault.
 PAGE_SAVE_SCRIPT = ("const pageSaveReportPath=" + json.dumps(PAGE_SAVE_REPORT_PATH) + r''';
 const pageSaveReports='console-page-save-reports';
+// A page can wrap fetch for its own requests, so the fault report keeps the browser's own fetch.
+const pageSaveFetch=window.fetch.bind(window);
 class PageSaveRefusal extends Error{}
 function pendingPageSaves(){
  try{const saved=JSON.parse(localStorage.getItem(pageSaveReports) || '{}');return saved && typeof saved==='object' ? saved : {};}
@@ -594,7 +596,7 @@ async function pageSaveReply(response){
 }
 async function reportPageSave(page,report){
  keepPageSaves({...pendingPageSaves(),[page]:report});
- const response=await fetch(pageSaveReportPath,{method:'POST',signal:AbortSignal.timeout(10000),
+ const response=await pageSaveFetch(pageSaveReportPath,{method:'POST',signal:AbortSignal.timeout(10000),
   body:new URLSearchParams({page,outcome:report.outcome,reason:report.reason,attempt:report.attempt})});
  const reply=await response.json();
  if(!response.ok) throw new Error(reply?.reason || 'HTTP '+response.status);

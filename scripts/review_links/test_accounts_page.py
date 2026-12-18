@@ -603,7 +603,9 @@ class MovesBoardTests(unittest.TestCase):
 
 MENU_SETUP = '''<script>
 let reads=0;const saves=[];const realFetch=fetch;let freshPage=FRESH_PAGE;
-window.fetch=(path,options)=>options?.method==='POST' ? new Promise((resolve,reject)=>saves.push({options,resolve,reject}))
+// A save fault report is not a page save: it answers with no notice.
+window.fetch=(path,options)=>path===''' + json.dumps(page_frame.PAGE_SAVE_REPORT_PATH) + ''' ? Promise.resolve({ok:true,json:async()=>({})})
+ : options?.method==='POST' ? new Promise((resolve,reject)=>saves.push({options,resolve,reject}))
  : (reads++,Promise.resolve({ok:true,text:async()=>freshPage}));
 </script>'''
 
@@ -2853,11 +2855,11 @@ window.fetch=(url,options)=>{
    'the second request names the account and off');
   requests[1].reply({ok:true,json:async()=>({state:'saved'})});await paint();
   check(!on.disabled && on.getAttribute('aria-checked')==='false','success keeps the requested state');
-  requests[0].reply({ok:false,json:async()=>({reason:'fixture failure',credit_use:true})});await paint();
+  requests[0].reply({ok:false,status:503,json:async()=>({reason:'fixture failure',credit_use:true})});await paint();
   check(!off.disabled && off.getAttribute('aria-checked')==='true','failure shows the live state');
-  check(!status.hidden && status.textContent==='codex1: fixture failure','the page shows the save error');
+  check(!status.hidden && status.textContent.startsWith('codex1: Not saved: fixture failure'),'the page shows the save error');
   off.click();
-  requests[2].reply({ok:false,json:async()=>({reason:'no live state'})});await paint();
+  requests[2].reply({ok:false,status:503,json:async()=>({reason:'no live state'})});await paint();
   check(!off.disabled && off.getAttribute('aria-checked')==='true','the switch keeps the previous state without a live state');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -2933,7 +2935,7 @@ window.fetch=(url,options)=>{
   check(draft.textContent==='950k' && plus.disabled,'Stop at 950k.');
   await save(button);
   check(draft.textContent==='251k' && saved.dataset.contextValue==='283800','Restore the last value after a failure.');
-  check(document.querySelector('[data-color-save-error]').textContent==='Fixture write failed.','Show the write error.');
+  check(document.querySelector('[data-color-save-error]').textContent.startsWith('Not saved: Fixture write failed.'),'Show the write error.');
   await save(button);
   check(saved.isConnected && saved.dataset.contextValue==='284000','Update the same page after Save.');
   check(draft.nextElementSibling.textContent==='Saves 284,000 so the session compacts at 251,000','Show the saved window.');
@@ -7088,7 +7090,7 @@ const row=(member,profile,account,source,revision)=>({
  member_id:member.id,name:member.name,actual_profile:member.profile,desired_profile:profile,
  actual_account:member.account,desired_account:account,eligible:true,reason:'',source,revision,
 });
-const data=(value,ok=true)=>({ok,json:async()=>value});
+const data=(value,ok=true)=>({ok,status:ok ? 200 : 400,json:async()=>value});
 window.fetch=async(path,options)=>{
  if(path===location.pathname+'?view=move-data'){
   const refreshed=new DOMParser().parseFromString(freshPage,'text/html');
@@ -7840,8 +7842,10 @@ Object.defineProperty(document,'visibilityState',{get:()=>visible});
 window.requestAnimationFrame=run=>setTimeout(()=>run(performance.now()),0);
 window.setInterval=(load,ms)=>{intervals.set(++nextTimer,{load,ms});return nextTimer;};
 window.clearInterval=id=>intervals.delete(id);
-window.fetch=async()=>{calls++;return {ok:true,text:async()=>FRESH_PAGE};};
-</script>'''.replace("FRESH_PAGE", json.dumps(fresh).replace("</", "<\\/"))
+// A save fault report is not a page read.
+window.fetch=async path=>{if(path===PAGE_SAVE_REPORT) return {ok:true,json:async()=>({})};calls++;return {ok:true,text:async()=>FRESH_PAGE};};
+</script>'''.replace("FRESH_PAGE", json.dumps(fresh).replace("</", "<\\/")).replace(
+            "PAGE_SAVE_REPORT", json.dumps(page_frame.PAGE_SAVE_REPORT_PATH))
         probe = '''<script>
 (async()=>{
  const failures=[], check=(ok,label)=>{if(!ok) failures.push(label);};
@@ -7991,7 +7995,7 @@ window.fetch=async()=>{calls++;return {ok:true,text:async()=>FRESH_PAGE};};
    'a failed save restores the account colors while its dialog remains open');
   check(popup.open && picker.value==='#af875f' && preview.style.background===originalSwatch && picker.checkValidity() &&
    !action('try').disabled && !action('save').disabled,'a failed save restores the reopened picker and its usable controls');
-  check(line().textContent.includes('claude1: reopened save failed') && !line().querySelector('[data-color-save-error]').hidden,
+  check(line().textContent.includes('claude1: Not saved: reopened save failed') && !line().querySelector('[data-color-save-error]').hidden,
    'a failed reopened save reports its error in the page status');
   check(swatch.isConnected && state()==='Paused','the reopened dialog keeps refresh paused after a failed save');
   pick('#234567');action('try').click();
@@ -8034,7 +8038,7 @@ window.fetch=async()=>{calls++;return {ok:true,text:async()=>FRESH_PAGE};};
    'a failed POST restores its own name, swatch, and saved color');
   check(otherLabel.style.color==='rgb(254, 220, 186)' && other.dataset.savedColor==='#fedcba',
    'a failed earlier save preserves the other successful color');
-  check(line().textContent.includes('claude1: tune: cannot publish') && !line().querySelector('[data-color-save-error]').hidden,
+  check(line().textContent.includes('claude1: Not saved: tune: cannot publish') && !line().querySelector('[data-color-save-error]').hidden,
    'the page status line reports the save error');
   action('cancel').click();
   other.click();picker.value='#010203';action('save').click();
@@ -8043,7 +8047,7 @@ window.fetch=async()=>{calls++;return {ok:true,text:async()=>FRESH_PAGE};};
   check(other.dataset.savedColor==='#fedcba' && otherLabel.style.color==='rgb(254, 220, 186)' &&
    other.style.background==='rgb(254, 220, 186)','a network failure restores the second account prior colors');
   check(label().style.color==='rgb(171, 205, 239)' && swatch.isConnected,'a network failure preserves another pending color and the refresh hold');
-  check(line().textContent.includes('claude2: network unavailable'),'the page status line reports network errors');
+  check(line().textContent.includes('claude2: Not saved: network unavailable'),'the page status line reports network errors');
   swatch.click();
   saves[3].resolve({ok:true,json:async()=>({state:'saved'})});await flush();
   check(popup.open && swatch.dataset.savedColor==='#abcdef' && swatch.isConnected,'success keeps a newly opened chooser intact');
@@ -8086,7 +8090,7 @@ window.fetch=async()=>{calls++;return {ok:true,text:async()=>FRESH_PAGE};};
   check(roleForm.get('key')==='role.unit-director' && roleForm.get('value')==='#405060','Save posts the role key');
   saves[7].resolve({ok:false,json:async()=>({reason:'role save failed'})});await flush();
   check(roles.every(button=>button.dataset.savedColor==='#d7af00' && button.style.background==='rgb(215, 175, 0)') &&
-   roleWords.every(word=>word.style.color==='rgb(215, 175, 0)') && line().textContent.includes('units: role save failed'),
+   roleWords.every(word=>word.style.color==='rgb(215, 175, 0)') && line().textContent.includes('units: Not saved: role save failed'),
    'a failed role save restores every units color and names the role');
   window.fetch=pageFetch;calls=0;
   timer().load();await flush();
