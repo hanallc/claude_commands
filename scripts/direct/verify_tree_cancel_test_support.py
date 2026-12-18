@@ -259,7 +259,11 @@ if sys.argv[1] == "launch-command":
         os.dup2(log.fileno(), 1)
         os.dup2(log.fileno(), 2)
 
-with (patch.object(detached_runs, "_send_result"),
+def deliver_result(path: Path) -> int:
+    return detached_runs.main(["deliver", str(path)])
+
+with (patch.object(detached_runs, "deliver", return_value="private fixture"),
+      patch.object(detached_runs, "deliver_in_fresh_process", side_effect=deliver_result),
       patch.object(detached_runs.staff, "local_snapshot", return_value=detached_runs.staff.StaffSnapshot(()))):
     raise SystemExit(detached_runs.main(sys.argv[1:]))
 """
