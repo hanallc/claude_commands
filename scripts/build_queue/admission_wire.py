@@ -473,6 +473,7 @@ class MachinePermission:
 
     The next run of the member takes the permission before `until`. Later steps of that run keep the pin until the run ends.
     A run or step that was in line at the grant never takes it: `older` names their run keys and episodes (L2602 part b).
+    `pinned` names the run that the permission pinned before its assignment: it keeps the permission past `until`.
     """
     member_id: str
     member: str
@@ -482,6 +483,7 @@ class MachinePermission:
     until: float
     run: RunIdentity | NoRun = NO_RUN
     older: tuple[str, ...] = ()
+    pinned: RunIdentity | NoRun = NO_RUN
 
 
 @dataclass(frozen=True)
