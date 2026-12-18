@@ -237,7 +237,8 @@ Send skips malformed complete lines. It waits for a final line without a newline
 A complete scan with no receipt permits another copy until `delivery_copy_limit` in `config/send.conf` (default 3).
 A failed or refused release keeps the group for another attempt. Send delivers new urgent messages separately.
 Neither refusals nor incomplete scans count as stalls.
-A pending relay that cannot start a check counts as a stall. A new copy resets the stall count.
+Send counts a stall only when it completes the check for every pending attempt and finds no receipt.
+A new copy resets the stall count.
 Send checks again after `director_batch_retry_seconds` (default 30). Other groups can proceed.
 Send archives the group after the final complete miss or when the stall count reaches `delivery_copy_limit`.
 
