@@ -46,11 +46,8 @@ class FastTrackTests(FastTrackFixture):
         self.assertEqual(result.stderr, "fast-track: No eligible gate target. The queue is closed.\n")
 
     @process_boundary
-    def test_the_queue_wait_does_not_count_in_the_check_limit(self) -> None:
-        # List 3065: only the gate run counts in the limit.
-        limit = 8
-        self.settings["check_time_limit_seconds"] = limit
-        self.save_config()
+    def test_a_held_placement_is_not_cancelled(self) -> None:
+        # List 3065: the wait in the build line has no fast-track limit. CheckLimitClockTests proves the limit start.
         hold = self.control / "hold-placement"
         hold.touch()
         waiting = self.control / "waiting-episode"
@@ -58,7 +55,6 @@ class FastTrackTests(FastTrackFixture):
         def release() -> None:
             while not waiting.exists():
                 time.sleep(0.05)
-            time.sleep(limit + 1)
             hold.unlink()
 
         releaser = threading.Thread(target=release, daemon=True)

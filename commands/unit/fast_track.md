@@ -34,6 +34,7 @@ The command applies and commits the patch in a shared clone of origin/main.
 It submits the matching test modules and changed Python imports in one `copies.py run` on that commit.
 The queue selects an eligible machine.
 The tests and imports share the `check_time_limit_seconds` limit for each attempt. The wait in the build line does not count.
+The wait in the build line has no limit, so run the command in the background.
 The AWS run uses the standard test time limits and cost records.
 A failed check leaves the worktree edits in place and publishes nothing.
 The nightly run checks types.
