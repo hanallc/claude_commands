@@ -604,6 +604,7 @@ class RecipientBatchState:
     director_owner: StaffId | NoDirectorBatchOwner = NoDirectorBatchOwner.UNSAVED
     merged_sources: tuple[str, ...] = ()
     open_timer: ScheduledProducerTimer | NoScheduledProducerTimer = NoScheduledProducerTimer.UNSCHEDULED
+    missing_producer_reports: tuple[str, ...] = ()
 
     @property
     def committed(self) -> tuple[ReviewMessage, ...]:
@@ -781,7 +782,8 @@ def _decode_state(path: Path, value: dict[str, object]) -> RecipientBatchState:
                               if isinstance(pid, int) and isinstance(started, str)
                               else NoDirectorBatchGeneration.UNPROVED,
                               StaffId(owner) if isinstance(owner, str) and owner else NoDirectorBatchOwner.UNSAVED,
-                              tuple(cast(list[str], value.get("merged_sources", []))), read_timer("open_timer"))
+                              tuple(cast(list[str], value.get("merged_sources", []))), read_timer("open_timer"),
+                              tuple(cast(list[str], value.get("missing_producer_reports", []))))
 
 
 def read_review_messages(value: object) -> tuple[ReviewMessage, ...]:
@@ -827,6 +829,8 @@ def _write_state(path: Path, state: RecipientBatchState) -> None:
         record["generation"] = asdict(state.generation)
     if not isinstance(state.director_owner, NoDirectorBatchOwner):
         record["director_owner"] = state.director_owner
+    if state.missing_producer_reports:
+        record["missing_producer_reports"] = state.missing_producer_reports
     if state.merged_sources:
         record["merged_sources"] = list(state.merged_sources)
     write_text_atomic(path, json.dumps(record), new_file_mode=0o600)
@@ -2053,6 +2057,25 @@ def has_producer_batch(key: BatchRecipientKey) -> bool:
         return False
     with _locked(path):
         return bool(_read_state(path).saved)
+
+
+def claim_missing_producer_reports(key: BatchRecipientKey) -> tuple[str, ...]:
+    """The first message identifies the group before and after reservation."""
+    path = key.state_path
+    if not path.exists():
+        return ()
+    with _locked(path):
+        record = _read_batch_record(path)
+        state = _decode_state(path, record)
+        groups = (state.messages, *(batch.messages for batch in state.reservations),
+                  *(transfer.messages for transfer in state.paused))
+        current = tuple(_identify_review_messages(path, group[:1])[0].message_id for group in groups if group)
+        new = tuple(identity for identity in current if identity not in state.missing_producer_reports)
+        if new:
+            # Preserve the file format for legacy groups.
+            record["missing_producer_reports"] = current
+            write_text_atomic(path, json.dumps(record), new_file_mode=0o600)
+        return new
 
 
 def has_saved_review(key: BatchRecipientKey) -> bool:
