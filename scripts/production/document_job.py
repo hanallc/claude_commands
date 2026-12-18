@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from dataclasses import replace
@@ -72,8 +73,7 @@ def document_job_launch_options(job: astra_work.DocumentJob, folder: Path, *,
     return environment, arguments
 
 
-def check_plan_writer(home: Path, checkout: Path, arguments: list[str]) -> None:
-    """Codex merges server settings. Refuse an inherited server before launch."""
+def _enabled_servers(home: Path, checkout: Path, arguments: list[str]) -> list[str]:
     from scripts.lib.agent_program import resolve_program
 
     try:
@@ -83,11 +83,44 @@ def check_plan_writer(home: Path, checkout: Path, arguments: list[str]) -> None:
         servers = cast(object, json.loads(result.stdout))
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         raise ValueError("Codex could not verify the plan writer.") from error
-    match servers:
-        case [{"name": "plan_write", "enabled": True}]:
-            return
-        case _:
-            raise ValueError("The Codex account must enable only the plan_write server.")
+    if not isinstance(servers, list):
+        raise ValueError("Codex could not verify the plan writer.")
+    enabled: list[str] = []
+    for server in cast(list[object], servers):
+        match server:
+            case {"name": str(name), "enabled": True}:
+                enabled.append(name)
+            case {"enabled": False}:
+                continue
+            case _:
+                raise ValueError("Codex could not verify the plan writer.")
+    return enabled
+
+
+def _disable_server(name: str) -> str:
+    key = name
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+        key = json.dumps(name, ensure_ascii=False).replace("\x7f", r"\u007f")
+    return f"mcp_servers.{key}.enabled=false"
+
+
+def check_plan_writer(home: Path, checkout: Path, arguments: list[str]) -> None:
+    """Disable inherited servers for this launch and verify the final server list."""
+    for name in _enabled_servers(home, checkout, arguments):
+        if name != plan_write.SERVER_NAME:
+            arguments.extend(("-c", _disable_server(name)))
+    if _enabled_servers(home, checkout, arguments) != [plan_write.SERVER_NAME]:
+        raise ValueError("The Codex account must enable only the plan_write server.")
+
+
+def _server_disable(setting: str) -> bool:
+    key = setting.removeprefix("mcp_servers.").removesuffix(".enabled=false")
+    if key.startswith('"'):
+        try:
+            key = cast(str, json.loads(key))
+        except ValueError:
+            return False
+    return key != plan_write.SERVER_NAME and setting == _disable_server(key)
 
 
 def _document_job_launch(job: astra_work.DocumentJob, folder: Path,
@@ -157,8 +190,11 @@ def verify_document_job_policy(job: astra_work.DocumentJob, folder: Path, accoun
             raise ValueError("The native client did not select the saved document job context.")
         if job.brief.role == "designer":
             writer = plan_write.codex_config(folder)
-            servers = [arg for arg in arguments if arg.removeprefix("--config=").removeprefix("-c").lstrip().startswith("mcp_servers")]
-            if servers != [writer] or ("-c", writer) not in zip(arguments, arguments[1:]):
+            servers = [arg for arg in arguments
+                       if arg.removeprefix("--config=").removeprefix("-c").lstrip(" =").startswith(
+                           ("mcp_servers", '"mcp_servers"', "'mcp_servers'"))]
+            if (servers.count(writer) != 1 or ("-c", writer) not in zip(arguments, arguments[1:])
+                    or any(not _server_disable(arg) for arg in servers if arg != writer)):
                 raise ValueError("The designer requires only the plan_write server for this job.")
         elif "mcp_servers={}" not in arguments:
             raise ValueError("The native document job has MCP servers enabled.")

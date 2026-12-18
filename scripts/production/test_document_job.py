@@ -632,6 +632,17 @@ class DocumentJobCleanupTests(StaffTestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(plan.read_text(), "Original plan\n")
 
+    def test_designer_refuses_an_inherited_server_that_stays_enabled(self) -> None:
+        codex = self.root / "bin" / "codex"
+        _ = codex.write_text("""#!/usr/bin/env python3
+print('[{"name":"plan_write","enabled":true},{"name":"other.tools","enabled":true}]')
+""")
+        codex.chmod(0o700)
+        arguments = ["-c", plan_write.codex_config(self.root)]
+        with self.assertRaisesRegex(ValueError, "must enable only the plan_write server"):
+            document_job.check_plan_writer(self.root, self.root, arguments)
+        self.assertEqual(arguments[-2:], ["-c", 'mcp_servers."other.tools".enabled=false'])
+
     def test_assign_dispatches_both_document_roles_from_each_test_parent(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}"
         producer = fixture_member("test_producer", name=f"{prefix}-producer")
@@ -656,6 +667,16 @@ class DocumentJobCleanupTests(StaffTestCase):
                                     "session_id": ""}
         clients: list[herdr.ForegroundLaunch] = []
         verify_policy = document_job.verify_document_job_policy
+        codex = self.root / "bin" / "codex"
+        _ = codex.write_text("""#!/usr/bin/env python3
+import json
+import sys
+
+assert sys.argv[-3:] == ["mcp", "list", "--json"]
+enabled = "mcp_servers.fixture-tools.enabled=false" not in sys.argv
+print(json.dumps([{"name": "fixture-tools", "enabled": enabled}, {"name": "plan_write", "enabled": True}]))
+""")
+        codex.chmod(0o700)
 
         def account(settings: models_registry.LaunchSettings) -> member_launch.ConfiguredLaunch:
             return member_launch.ConfiguredLaunch(NumberedAccountLabel(settings.kind, 1),
@@ -686,9 +707,15 @@ class DocumentJobCleanupTests(StaffTestCase):
                     verify_policy(current, folder, prepared.env["CODEX_HOME"], prepared.env, unsafe)
                 if current.brief.role == "designer":
                     writer = plan_write.codex_config(folder)
-                    self.assertEqual([arg for arg in options if arg.startswith("mcp_servers")], [writer])
+                    disable = "mcp_servers.fixture-tools.enabled=false"
+                    self.assertEqual([arg for arg in options if arg.startswith("mcp_servers")], [writer, disable])
+                    self.assertEqual(options[options.index(disable) - 1], "-c")
+                    verify_policy(current, folder, prepared.env["CODEX_HOME"], prepared.env,
+                                  [*options, "-c", 'mcp_servers."other.tools".enabled=false'])
                     index = options.index(writer)
                     for invalid in ([*options[:index], "mcp_servers={}", *options[index + 1:]],
+                                    [*options, "-c", "mcp_servers.x.enabled=true"],
+                                    [*options, "-c", "mcp_servers.plan_write.enabled=false"],
                                     [*options, "-c", 'mcp_servers.extra={command="other"}'],
                                     [*options[:index], plan_write.codex_config(folder.parent), *options[index + 1:]]):
                         with self.assertRaisesRegex(ValueError, "plan_write"):
@@ -761,7 +788,6 @@ class DocumentJobCleanupTests(StaffTestCase):
               patch.object(member_launch, "document_job_account", side_effect=account),
               patch.object(accounts, "configured_launch_account", side_effect=selected_account),
               patch.object(codex_hooks, "document_job_hooks", side_effect=job_hooks),
-              patch.object(document_job, "check_plan_writer"),
               patch.object(document_job, "verify_document_job_policy", wraps=verify_policy) as policy,
               patch.object(herdr, "prepare_agent_environment", side_effect=prepare),
               patch.object(herdr, "shared_session", return_value="fixture-herdr"),
