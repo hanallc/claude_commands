@@ -450,6 +450,7 @@ class SendTests(SendFixture):
                     self.assertEqual(send.release_director_batch(session, force=True).outcome, "skipped")
                 archive, = key.state_path.with_suffix(".undeliverable").iterdir()
                 self.assertIn(body, archive.read_text())
+                self.assertEqual([row["outcome"] for row in self.log() if row["key"] == reserved.receipt], ["kept"])
                 notice, = self.relayed[initial:]
                 self.assertIn("Your grouped message is undeliverable.", notice.text)
                 self.assertEqual(notice.to, f"uds:{self.root / 'fixture.sock'}")
