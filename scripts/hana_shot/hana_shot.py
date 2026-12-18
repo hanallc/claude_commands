@@ -43,7 +43,7 @@ from xml.parsers.expat import ExpatError
 
 from scripts.alerts import switch
 from scripts.lib import build_folders
-from scripts.lib import cancellation, conf, process_group, process_start, scratch
+from scripts.lib import cancellation, conf, process_group, process_start, process_stop, scratch
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.process_failure import failure_detail
 from scripts.notify import push_texts
@@ -2826,7 +2826,8 @@ def launch(port: int, worktree: str | None, binary: str | None, purpose: str = "
         try:
             with log.open("wb") as handle:
                 process = subprocess.Popen(
-                    command, cwd=root, stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT,
+                    [*process_stop.own_scope_prefix(), *command], cwd=root,
+                    stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT,
                     start_new_session=True,
                 )
             state: LaunchState = {

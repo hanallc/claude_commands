@@ -32,7 +32,7 @@ import zlib
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.buildlog import store
 from scripts.hana_shot import hana_shot
-from scripts.lib import conf, process_group, process_start
+from scripts.lib import conf, process_group, process_start, process_stop
 from scripts.lib import scratch as scratch_folders
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -1118,6 +1118,7 @@ class LaunchBuildWarningTests(BuildLogIsolatedTest):
         state_path = self.root / "launch.json"
 
         with (
+            mock.patch.object(process_stop, "user_scope_available", return_value=False),
             mock.patch.object(session, "wait_for_mac", side_effect=lambda: rebuilt.replace(self.executable)) as mac_wait,
             mock.patch.object(hana_shot, "port_answers", return_value=False),
             mock.patch.object(hana_shot, "wait_ready"),
@@ -1238,6 +1239,21 @@ class LaunchRecordRecoveryTests(HanaShotTest):
         ):
             state, _ = hana_shot.launch(self.port, str(self.root), str(self.executable), purpose=LAUNCH_RECORDING_PURPOSE, owner=owner)
         return state
+
+    def test_launch_from_a_detached_slice_starts_the_scope_before_direnv(self) -> None:
+        self.stop_fake_listener()
+        (self.root / ".envrc").touch()
+        with (
+            mock.patch.dict(os.environ, {process_stop.DETACHED_SLICE_ENV: "builds-detached-test.slice"}),
+            mock.patch.object(process_stop, "user_scope_available", return_value=True),
+            mock.patch.object(shutil, "which", return_value="/fake/direnv"),
+        ):
+            state = self.launch_without_starting_hana(owner="fixture")
+            prefix = process_stop.own_scope_prefix()
+        self.assertIn("--scope", prefix)
+        expected = [*prefix, "/fake/direnv", "exec", str(self.root.resolve()), "env"]
+        self.assertEqual(self.launch_command[:len(expected)], expected)
+        self.assertEqual(state["pid"], 424242)
 
     def test_explicit_launch_owner_takes_precedence_over_the_callers_unit(self) -> None:
         self.stop_fake_listener()
