@@ -2864,7 +2864,7 @@ def start_batch_submission(state: KeyState, pid: int, started: str) -> None:
 
 def mark_batch_submitting(key: str, codex: CodexBatchReceiptTarget | None = None) -> None:
     pid = os.getpid()
-    owner = process_start.process_start(pid)
+    owner = owner_start(pid)
     if not isinstance(owner, process_start.Started):
         raise ValueError("the batch owner lifetime is unknown")
     with key_states(require_readable=True) as states:
@@ -3428,7 +3428,7 @@ def _reserve_claude_delivery(message: Message, at: datetime, limit: float, entry
         state = states.get(message.key, {"last": {}})
         result = postmaster_claim(states, message.key, message.to, text=message.text, review_delivery=message.review_delivery)
         if isinstance(result, ClaimGranted) and entry_id:
-            owner = process_start.process_start(os.getpid())
+            owner = owner_start(os.getpid())
             if not isinstance(owner, process_start.Started):
                 return RepeatPending("postmaster owner lifetime is unknown; not yet accepted")
             states[message.key] = state
@@ -3702,12 +3702,27 @@ def complete_postmaster_fallback(message: Message, recipient: StableRecipient, e
         return not newer
 
 
+OWN_PROCESS_START: dict[int, process_start.Started] = {}
+
+
+def owner_start(pid: int) -> process_start.ProcessStart:
+    """Keep only a confirmed start for this process. A child has a different PID."""
+    if pid != os.getpid():
+        return process_start.process_start(pid)
+    if pid in OWN_PROCESS_START:
+        return OWN_PROCESS_START[pid]
+    observed = process_start.process_start(pid)
+    if isinstance(observed, process_start.Started):
+        OWN_PROCESS_START[pid] = observed
+    return observed
+
+
 def _owner_released(record: Mapping[str, object]) -> bool:
     """Reclaim only a gone process or a confirmed replacement."""
     pid = record.get("owner_pid")
     if not isinstance(pid, int) or isinstance(pid, bool):
         return False
-    observed = process_start.process_start(pid)
+    observed = owner_start(pid)
     if isinstance(observed, (process_start.Gone, process_start.Zombie)):
         return True
     saved = record.get("owner_start")
@@ -3721,7 +3736,7 @@ def _owns_attempt(record: Mapping[str, object]) -> bool:
         return True
     if record["owner_pid"] != os.getpid():
         return False
-    observed = process_start.process_start(os.getpid())
+    observed = owner_start(os.getpid())
     return isinstance(observed, process_start.Started) and observed.start == record.get("owner_start")
 
 
@@ -3853,7 +3868,7 @@ def claim(message: Message, recipient: StableRecipient, repeat: timedelta | None
                 and (previous is None or previous["started"] != accepted_before)):
             attempt["accepted_before"] = accepted_before
         if emergency or (not message.once_per_key and codex_pane_attempt is None):
-            owner = process_start.process_start(os.getpid())
+            owner = owner_start(os.getpid())
             if isinstance(owner, process_start.Started):
                 attempt.update(owner_pid=os.getpid(), owner_start=owner.start)
             elif emergency:

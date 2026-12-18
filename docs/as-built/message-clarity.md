@@ -253,7 +253,8 @@ If the wait expires, Send checks the key again before it queues a kept message.
 The kept message names the recipient's staff ID and retains its key.
 While one copy waits, Send returns `pending: one copy waits` only for the same key, recipient and text.
 For a regular key, new text replaces the waiting text in a queue or an open producer batch.
-In an open pause file, new text replaces the matching direct or queued report. Sealed entries stay unchanged.
+In an open pause file, the last entry for the key and recipient replaces the earlier entry.
+A late transfer from the queue can replace a newer direct update with older text. Sealed entries stay unchanged.
 Send delivers an urgent producer update immediately when the transport permits it.
 A reserved batch can keep the earlier text after a failed release.
 Send automatically retries each kept Claude message for the staff member or the original conversation, including messages with a once-only key.

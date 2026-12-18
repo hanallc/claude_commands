@@ -1054,7 +1054,8 @@ class SendTests(SendFixture):
                 with stop_once(send, "user", when="before"), self.assertRaises(InjectedStop):
                     _ = send.send(options)
                 observed = process_start.process_start(os.getpid()) if state == "live" else process_start.Unreadable("fixture")
-                with (mock.patch.object(process_start, "process_start", return_value=observed),
+                with (mock.patch.object(send, "OWN_PROCESS_START", {}),
+                      mock.patch.object(process_start, "process_start", return_value=observed),
                       mock.patch.object(send, "run", return_value=(0, "pushover: sent\n", "")) as delivery):
                     result = self.emergency_at(started + timedelta(days=1), "--key", key)
                 self.assertEqual(result.outcome, "pending", result.detail)
