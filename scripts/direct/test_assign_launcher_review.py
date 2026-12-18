@@ -28,6 +28,7 @@ from scripts.direct.assign_launcher_test_support import (
 from scripts.lib import build_folders, unit_runs
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.git_test_support import commit_repository, write_fixture_git_config
+from scripts.usage import agents_log
 from scripts.lint import style_review
 from scripts.lint.memory_test_support import write_config_fixture
 
@@ -104,7 +105,8 @@ class PaneAstraReviewTests(unittest.TestCase):
         self.addCleanup(self.command_case.doCleanups)
         root = self.command_case.fixture.root
         test_worker.PaneCommandRouter().setup(self, root)
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CODEX_HOME": str(root / "codex")})))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CODEX_HOME": str(root / "codex"),
+                                                                   "USAGE_STATE_DIR": str(root / "usage")})))
         super().setUp()
         _ = self.enterContext(assignment_environment(bytecode_setting))
         _ = self.enterContext(patch.object(unit_runs, "ASTRA_RUN_ROOT", self.command_case.fixture.root))
@@ -357,6 +359,20 @@ class PaneAstraReviewTests(unittest.TestCase):
         else:
             self.assertEqual(status, "error")
             self.assertIn("no DONE", self.command_case.agent.notices[-1])
+
+    def test_managed_review_records_one_assignment_for_two_dispatches(self) -> None:
+        reviewer = self.command_case.opened("astra-reviewer", "astra-reviewer")
+        path = self.command_case.fixture.root / "usage" / "agents.jsonl"
+        with patch.object(worker, "dispatch", return_value=worker.DispatchSubmission.SUBMITTED) as dispatch:
+            for run in ("first-review", "second-review"):
+                result = self.run_review(run)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                started = cast(worker_panes.OpenWorker, dispatch.call_args.kwargs["started"])
+                self.assertEqual(started.row.current_session, reviewer.row.current_session)
+                log = agents_log.assignments(path)
+                entries = log.assignments[reviewer.row.current_session]
+                self.assertEqual([(entry.role, entry.lens) for entry in entries], [("review", None)])
+            self.assertEqual(dispatch.call_count, 2)
 
     def test_pane_reviewer_writes_the_reply_and_ends_its_row(self) -> None:
         self.assert_review_lifetime(False)
