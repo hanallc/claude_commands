@@ -1641,10 +1641,7 @@ def _deliver_answer(directory: Path, identity: str, key: str, *, draft: _AnswerD
     outbound = ImageAnswerDelivery(attempt["message"], routes=routes, redirected=attempt.get("redirected", {}),
                                    prior_waits=attempt.get("waits", {}))
     if remaining:
-        settings = conf.read("review_links")
-        failures = change_page.send_with_retries(
-            SENDER, remaining, lambda: outbound, 1 if recovering else settings.whole("delivery_tries"),
-            settings.number("delivery_pause_seconds"), key=delivery_key, pending_recipients=pending)
+        failures = change_page.send_once(SENDER, remaining, outbound, key=delivery_key, pending_recipients=pending)
     failed = {failure.recipient for failure in failures}
     with file_lock.exclusive(lock):
         current = image_store.read_answers(directory, identity)

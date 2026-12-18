@@ -101,7 +101,7 @@ class ReviewRepairsTests(unittest.TestCase):
                 self.assertEqual(item.state,review_items.ReviewState.DONE)
                 self.assertTrue(any('Keep these words.' in entry.words for entry in item.log))
 
-    def test_investigation_feedback_uses_the_shared_retry_and_showrunner_alert(self) -> None:
+    def test_investigation_feedback_sends_once_and_alerts_the_showrunner(self) -> None:
         producer = fixture_member("producer", name="bob")
         runner = staff.snapshot().by_path("page-owner")
         assert runner is not None
@@ -126,9 +126,8 @@ class ReviewRepairsTests(unittest.TestCase):
         with patch.object(change_page,'send_to_staff',side_effect=send):
             assert isinstance(delivery, change_page.MessageDelivery)
             change_page.deliver(delivery,self.case.status)
-        self.assertEqual(len(calls),4)
-        self.assertEqual(targets, [producer.id] * 3 + [runner.id])
-        self.assertEqual(len(set(keys[:3])), 1)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(targets, [producer.id, runner.id])
         self.assertNotEqual(keys[0], keys[-1])
         self.assertIn('Check the next report.',calls[-1])
         self.assertIn('Last error: fixture send failed',calls[-1])

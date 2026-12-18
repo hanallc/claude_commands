@@ -55,7 +55,7 @@ class ProducerQuestionTests(RegistrationFixture):
         config = self.root / "config"
         _ = copy_config_fixture(Path(__file__).parents[2] / 'config', config)
         settings = config / "review_links.conf"
-        _ = write_config_fixture(settings, "delivery_pause_seconds=0\ndelivery_tries=3\n")
+        _ = write_config_fixture(settings)
         self.env.update({"CLAUDE_CODE_SESSION_ID": self.producer.current_session, "CODEX_THREAD_ID": "",
                          "CHANGE_REVIEW_DIR": str(self.root / "reviews"), "REVIEW_LINKS_ROOT": str(self.root / "links"),
                          "CONF_DIR": str(config)})
@@ -204,7 +204,7 @@ class ProducerQuestionTests(RegistrationFixture):
         _ = staff.rename(self.producer.id, "renamed-dwight")
         self.assertEqual([question.tab for question in change_browser.prepare(browser, status).questions], ["renamed-dwight"])
 
-    def test_producer_answers_retry_the_current_session_and_recover_after_restart(self) -> None:
+    def test_producer_answers_use_the_current_session_and_recover_after_restart(self) -> None:
         for recovery in (False, True):
             with self.subTest(recovery=recovery):
                 title = f"Project choice {recovery}"
@@ -227,15 +227,13 @@ class ProducerQuestionTests(RegistrationFixture):
                     del name
                     self.assertEqual((key, recipient_key), (delivery_key, self.producer.id))
                     calls.append((recipient, message))
-                    if len(calls) == 1:
-                        raise RuntimeError("fixture sender unavailable")
 
                 with mock.patch.object(change_page, "send_message", side_effect=sender):
                     if recovery:
                         change_page.recover_question_answers(change_page.DeliveryStatus(self.root / "links"))
                     else:
                         change_page.deliver(delivery, status)
-                self.assertEqual([recipient for recipient, _ in calls], [f"session:{replacement}"] * 2)
+                self.assertEqual([recipient for recipient, _ in calls], [f"session:{replacement}"])
                 self.assertTrue(all("Choose the first project." in message for _, message in calls))
                 self.assertEqual(status.slots(delivery.page, delivery.row).intents(), ())
                 self.assertEqual(registration.question_records_for_document(self.producer, registration.QuestionStaff.read())[-1].status,
@@ -267,10 +265,9 @@ class ProducerQuestionTests(RegistrationFixture):
 
         with mock.patch.object(change_page, "send_message", side_effect=sender):
             change_page.deliver(delivery, status)
-        self.assertEqual(len(calls), 4)
-        self.assertEqual(len(set(keys[:3])), 1)
+        self.assertEqual(len(calls), 2)
         self.assertNotEqual(keys[0], keys[-1])
-        self.assertIn("Tries: 3", calls[-1])
+        self.assertIn("Tries: 1", calls[-1])
         self.assertIn("Choose the first project.", calls[-1])
 
 

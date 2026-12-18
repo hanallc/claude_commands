@@ -1877,7 +1877,6 @@ class NewItemServerTests(unittest.TestCase):
         case.setUp()
         keeper = MORTY
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\n")
-        _ = write_config_fixture(conf.path("review_links"), "delivery_pause_seconds=0\n")
         _ = conf.path("producer_map").write_text("# Use the List producer.\n", encoding="utf-8")
         request = test_review_submissions.request(new_item_dialog.SubmissionKind.BUG)
         with investigation.file_for_list(investigation.InvestigationPurpose.BUG_REPORT):
@@ -1932,7 +1931,6 @@ class NewItemServerTests(unittest.TestCase):
         case = test_review_submissions.ReviewSubmissionTests()
         self.addCleanup(case.doCleanups)
         case.setUp()
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         request = test_review_submissions.request(new_item_dialog.SubmissionKind.BUG)
         with investigation.file_for_list(investigation.InvestigationPurpose.BUG_REPORT):
             saved = review_submissions.submit(request)
@@ -1978,7 +1976,6 @@ class NewItemServerTests(unittest.TestCase):
         case = test_review_submissions.ReviewSubmissionTests()
         self.addCleanup(case.doCleanups)
         case.setUp()
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=3\ndelivery_pause_seconds=0\n")
         request = test_review_submissions.request(new_item_dialog.SubmissionKind.BUG)
         with investigation.file_for_list(investigation.InvestigationPurpose.BUG_REPORT):
             saved = review_submissions.submit(request)

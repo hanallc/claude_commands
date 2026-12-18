@@ -113,7 +113,6 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         member = fixture_member("test_producer", name=f"i1716-{uuid4().hex[:8]}-4-list-owner")
         member = staff.publish_owner(member, member.current_session, "claude", "natedev", started_at=datetime.now(timezone.utc))
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={member.id}\n")
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         item = the_list.add(member.id, "Keep a record of this decision", owner=member.id, source="fixture author", changes={})
         request, token = list_page.signed_item_request(list_page.ListRecord(member.id, item), list_page.form_secret(self.root))
         body = urlencode({"keeper": member.id, "id": item.id, "request": request, "token": token,
@@ -141,7 +140,6 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                   "action": "park", "until": "delivered", "words": "Keep the notes."}
         started = threading.Event()
         release = threading.Event()
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
 
         def fail_first(_owner: staff.StaffId, _sender: str, _message: str, **_options: str) -> None:
             started.set()
@@ -440,7 +438,6 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
 
     def test_list_go_logs_a_failed_send_once_and_server_start_sends_only_unsent(self) -> None:
         morty, unit, item, _ask, body = self.go_fixture()
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=3\n")
         runner = staff.StaffRow(staff.StaffId("fixture-runner"), "showrunner", "devtools", staff.StaffRoot(),
                                 current_session=staff.StaffId("fixture-runner-session"))
         unit = replace(unit, parent=staff.ReportsTo(runner.id))
@@ -454,7 +451,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         code, _reply, delivery = self.post_go(body, send_error=unit_offline)
         self.assertEqual(code, 200)
         self.assertEqual(sorted(cast(str, sent_call.args[0]) for sent_call in delivery.call_args_list),
-                         sorted([unit.id] * 3 + [morty.id, runner.id]))
+                         sorted([unit.id, morty.id, runner.id]))
         alert, = (sent_call for sent_call in delivery.call_args_list if sent_call.args[0] == runner.id)
         self.assertIn("List Go needs attention", cast(str, alert.args[2]))
         entry, = self.go_ledger_records()
@@ -474,9 +471,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         waiting = go_ledger.record(self.root, ask=open_ask, item=f"{morty.id}/{item.id}", recipients=(unit.id, morty.id),
                                    client="192.0.2.9", page="page", moment=the_list.now())
         self.assertEqual(go_ledger.unsent(self.root), tuple(sorted((go_id, waiting["go_id"]))))
-        self.assertEqual(self.restart_and_recover_goes(unit_offline), [unit.id] * 3, "no new alert to the showrunner")
+        self.assertEqual(self.restart_and_recover_goes(unit_offline), [unit.id], "no new alert to the showrunner")
         original = cast(str, delivery.call_args_list[0].args[2])
-        self.assertEqual(retried_messages, [original.replace("Studio:", "List page:", 1)] * 3)
+        self.assertEqual(retried_messages, [original.replace("Studio:", "List page:", 1)])
         self.assertEqual(not_delivered(), [list_records.GoNotDelivered(closed, unit.id)])
         self.assertEqual(go_ledger.unsent(self.root), (go_id,), "no ask holds the waiting go id, so the start removed it")
         self.assertTrue(list_records.load(morty.id, item.id).asks[1].is_open)

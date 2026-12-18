@@ -648,7 +648,7 @@ currentCard().querySelector('[data-refusal-answer="Keep it"]').click();
     def test_saved_answer_warning_stays_visible_until_delivery_retry_succeeds(self) -> None:
         unit, draft = self.refusal_draft()
         question = update_registration.file_refusal_question(unit, NOW, draft)
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\npage_refresh_seconds=5\n")
+        _ = write_config_fixture(conf.path("review_links"), "page_refresh_seconds=5\n")
         with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
                                       "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
               patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
