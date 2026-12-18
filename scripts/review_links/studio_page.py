@@ -265,14 +265,14 @@ box-shadow:0 8px 16px rgb(0 0 0/.42),0 1px 3px rgb(0 0 0/.4);cursor:grabbing;poi
 }
 /* The top layer keeps the picture outside the scroll boxes and the frozen header. */
 :is(.studio-tabs,.org-producer) img.studio-preview{
- --radius:calc(var(--picture-width) * 1.25);
- position:fixed;inset:auto;margin:0;padding:0;border:0;border-radius:50%;pointer-events:none;
- width:calc(2 * var(--radius));height:calc(2 * var(--radius));translate:-50% -50%;
- left:clamp(var(--radius),var(--picture-x),100vw - var(--radius));
- top:clamp(var(--radius),var(--picture-y),100vh - var(--radius))}
+ --zoom:2.5;--half:calc(var(--picture-width) * var(--zoom) / 2);
+ position:fixed;inset:auto;margin:0;padding:0;border:0;pointer-events:none;
+ width:var(--picture-width);height:var(--picture-width);translate:-50% -50%;scale:var(--zoom);
+ left:clamp(var(--half),var(--picture-x),100vw - var(--half));
+ top:clamp(var(--half),var(--picture-y),100vh - var(--half))}
 @media(prefers-reduced-motion:no-preference){
- .studio-preview:popover-open{transition:scale 150ms ease-out;scale:1}
- @starting-style{.studio-preview:popover-open{scale:.4}}
+ .studio-preview:popover-open{transition:scale 150ms ease-out}
+ @starting-style{:is(.studio-tabs,.org-producer) img.studio-preview:popover-open{scale:1}}
 }
 </style>'''
 
@@ -312,6 +312,9 @@ document.addEventListener('pointerover',event=>{
  preview.popover='manual';
  preview.sizes='256px';
  preview.srcset=picture.srcset;
+ // The tab button clips the picture at the inner edge of its border.
+ const frame=getComputedStyle(trigger);
+ preview.style.borderRadius='calc('+frame.borderTopLeftRadius+' - '+frame.borderLeftWidth+')';
  preview.style.setProperty('--picture-width',box.width+'px');
  preview.style.setProperty('--picture-x',box.left+box.width/2+'px');
  preview.style.setProperty('--picture-y',box.top+box.height/2+'px');

@@ -121,6 +121,9 @@ const box=preview.getBoundingClientRect(), size=picture.getBoundingClientRect().
 if(box.width!==size*2.5 || box.height!==box.width) return 'wrong size';
 if(!preview.currentSrc.endsWith('-256.webp')) return preview.currentSrc;
 preview.style.pointerEvents='auto';
+const corner=document.elementFromPoint(box.x+box.width/10,box.y+box.height/10)===preview;
+if(corner!==picture.matches('.studio-tabs img')) return 'wrong shape';
+if(document.elementFromPoint(box.x+2,box.y+2)===preview) return 'square corner';
 const visible=document.elementFromPoint(box.right-2,box.y+box.height/2)===preview &&
               document.elementFromPoint(box.x+box.width/2,box.bottom-2)===preview;
 preview.style.pointerEvents='';
