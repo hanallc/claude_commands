@@ -12,6 +12,7 @@ from scripts.build_queue import admission_wire as status_wire, placement, execut
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, NotVerifyCall, StepJob, VerifyCall
 from scripts.build_hold.owning_session import OwningSession
 from scripts.build_queue.admission_test_support import AdmissionFixture, GIB, only_admitted
+from scripts.build_targets.exempt_test_support import EXEMPT_LINE, EXEMPT_NAME, exempt_staff
 from scripts.build_queue.placement_test_support import (PlacementFixture, adopt_assignment, assignment_for,
     consume_permission, placement_request, publish_candidate)
 from scripts.mac_test.claim_state import WholeMacScope
@@ -23,7 +24,7 @@ REPLACED = wire.Refused(status_wire.REPLACED_REASON)
 WITHDRAWN = wire.Refused(status_wire.WITHDRAWN_REASON)
 
 
-def place_rules(fixture: AdmissionFixture, *, max_times: int = 1, minutes: int = 30, exempt: str = "") -> None:
+def place_rules(fixture: AdmissionFixture, *, max_times: int = 1, minutes: int = 30, exempt: bool = False) -> None:
     """Write this test's own rule values into the private admission configuration."""
     path = fixture.root / "build_admission.conf"
     lines = [f"# whole: 0..\nreplace_after_fail.max_times={max_times}",
@@ -31,7 +32,7 @@ def place_rules(fixture: AdmissionFixture, *, max_times: int = 1, minutes: int =
     registry = fixture.root / "build_targets.conf"
     lanes = "\nlanes.natedev.other=99\n"
     if exempt:
-        lanes += f"lanes.natedev.fixture=9\nlanes.exempt_unit={exempt}\n"
+        lanes += f"lanes.natedev.fixture=9\n{EXEMPT_LINE}"
     _ = registry.write_text(registry.read_text() + lanes)
     _ = path.write_text(path.read_text() + "\n".join(lines) + "\n")
     fixture.restart()
@@ -154,10 +155,10 @@ class WaitingRunTests(unittest.TestCase):
 
     def test_another_unit_another_repository_or_the_exempt_unit_replaces_no_run(self) -> None:
         cases = {"another unit": ("other", "fixture", UNIT), "another repository": (UNIT, "other", UNIT),
-                 "exempt unit": ("natemerge", "fixture", "natemerge")}
+                 "exempt unit": (EXEMPT_NAME, "fixture", EXEMPT_NAME)}
         for name, (unit, repository, first_unit) in cases.items():
-            with self.subTest(name), AdmissionFixture() as fixture:
-                place_rules(fixture, exempt="natemerge")
+            with self.subTest(name), exempt_staff(), AdmissionFixture() as fixture:
+                place_rules(fixture, exempt=True)
                 old_run = fixture.run_owner()
                 old = unit_request(fixture, old_run, unit=first_unit)
                 wait_in_line(fixture, old)

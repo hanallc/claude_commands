@@ -1,10 +1,6 @@
 # Fresh designer and reviewer jobs
 
-A test producer, showrunner, or unit director can start a fresh job for a document.
-A live caller can start a fresh job when its host and the staff authority read `new_open=false`.
-The setting `new_open.<host>` overrides `new_open` on that host.
-If either host keeps held roles, the fresh job command refuses new live requests.
-In that case, `/astra_review` uses a held reviewer when one exists or uses its legacy launch route.
+Producers, showrunners and unit directors start a fresh job. This includes test callers.
 The caller can start a job with or without an open unit phase.
 A call for a designer or a reviewer asks for a high end design or a high end review.
 Use `worker.review` for the normal code review of a unit.
@@ -31,7 +27,12 @@ The native client uses the selected account home.
 Explicit `/astra_review` uses Codex `gpt-6-astra` at `xhigh`.
 
 A designer can edit only the canonical plan paths in the saved job.
+A Codex designer reads the checkout through its read-only shell.
+The designer uses `edit_plan` and `write_plan` to edit only its listed plan files.
 A reviewer has read-only access.
+Codex keeps only `plan_write` for designers and `host_diagnostics` for reviewers.
+Each role’s server runs its tools without approval because a document job cannot approve tool calls.
+At launch, both roles disable all other MCP servers in the account for that job.
 The launcher checks the native permissions before it delivers the brief.
 
 ## Retry and recover a result
@@ -46,7 +47,8 @@ The job checks the content of each input on retry.
 One open designer job can hold each canonical plan path.
 When a turn ends without the completion marker, the job sends one reminder.
 The job records an interruption if the transcript stays idle and the job has no final reply.
-Set `document_job_idle_limit_minutes` in `config/design_roles.conf` to change the idle limit.
+An account move restarts the saved brief on the new account.
+Set `document_job_idle_limit_minutes` in `config/production.conf` to change the idle limit.
 The receipt folder keeps the outcome, transcript, and numeric usage receipt.
 The account home keeps the native transcript.
 Use a new request ID to authorize another job from the saved documents.

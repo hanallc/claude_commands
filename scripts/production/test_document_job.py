@@ -11,22 +11,25 @@ from typing import Literal, cast
 from unittest.mock import patch
 from uuid import uuid4
 
-from scripts.astra import astra_review, astra_work, design_roles
-from scripts.accounts import accounts, role_map
-from scripts.agents import member_launch, remote
+from scripts.astra import astra_review, astra_work, host_diagnostics
+from scripts.accounts import accounts, pane_moves, role_map
+from scripts.agents import member_launch, remote, stop_results, stop_resume
 from scripts.direct import assign
 from scripts.herdr import pane_reader, herdr, turn_end, worker_panes
 from scripts.hooks import codex_hooks
 from scripts.lib import models_registry, process_start
+from scripts.lib.agent_program import resolve_program
 from scripts.lib.script_envelope import script_prompt
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import session_records
-from scripts.production import document_job, staff, worker_admission
+from scripts.production import document_job, plan_write, staff, worker_admission
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker
 from scripts.usage import collect
 from scripts.usage.collect_test_support import CollectorFixture
+from scripts.whoami import quota_state
 from scripts.whoami.note_file import NumberedAccountLabel
 
 class DocumentJobCleanupTests(StaffTestCase):
@@ -44,129 +47,89 @@ class DocumentJobCleanupTests(StaffTestCase):
             with self.subTest(kind=rejected.kind), self.assertRaises(worker_admission.AdmissionRefused):
                 _ = document_job.verified_document_job_caller(record, rejected.current_session)
 
-    def test_assign_refuses_live_fresh_review_when_either_host_keeps_held_roles(self) -> None:
-        caller = fixture_member("producer", name="assign-closed-review-caller")
-        configuration = Path(os.environ["CONF_DIR"]) / "design_roles.conf"
-        document = self.root / "draft.md"
-        prompt = self.root / "brief.md"
-        _ = document.write_text("# Draft\n")
-        _ = prompt.write_text("Review the draft.\n")
-        args = ["--role", "reviewer", "--request-id", "closed-review", "--cwd", str(self.root),
-                "--prompt", str(prompt), "--document", document.name]
-        environment = {**os.environ, "CODEX_THREAD_ID": caller.current_session, "CLAUDE_CODE_SESSION_ID": ""}
-        identity = astra_work.document_job_id(caller.id, "closed-review")
-
-        for local in ("true", "false"):
-            with self.subTest(local=local):
-                _ = write_config_fixture(configuration, f"new_open={local}\n")
-                refusal = staff.DocumentJobsClosed(f"The staff authority uses held design roles. {staff.HELD_DESIGN_HELP}")
-                with (patch.object(assign, "require_live_director"),
-                      patch.object(design_roles, "held_document") as lookup,
-                      patch.object(design_roles, "resume") as held,
-                      patch.object(staff, "reserve_document_job_host", side_effect=refusal) as reserve,
-                      patch.object(document_job, "open_document_job") as fresh):
-                    for _ in range(2):
-                        result = invoke_cli(assign, assign.main, args, environment, self.root)
-                        self.assertEqual((result.returncode, result.stdout), (2, ""))
-                        self.assertIn("uses held design roles", result.stderr)
-                        self.assertIn("design_roles.py list", result.stderr)
-                self.assertEqual(reserve.call_count, 2 if local == "false" else 0)
-                lookup.assert_not_called()
-                held.assert_not_called()
-                fresh.assert_not_called()
-                self.assertFalse(astra_work.job_folder(identity).exists())
-
-    def test_cutover_admits_live_callers_and_keeps_their_job_rows_live(self) -> None:
+    def test_document_job_caller_kind_admits_live_callers_and_keeps_their_job_rows_live(self) -> None:
         showrunner = fixture_member("showrunner", name="document-cutover-showrunner")
         director = fixture_member("unit", name="document-cutover-director", parent=showrunner.id)
         producer = fixture_member("producer", name="document-cutover-producer")
         test_caller = fixture_member("test_showrunner", name="i1716-document-cutover-showrunner")
         ordinary_worker = fixture_worker("document-cutover-worker", director.id)
         test_worker = fixture_worker("i1716-document-cutover-worker", test_caller.id)
-        configuration = Path(os.environ["CONF_DIR"]) / "design_roles.conf"
         started = datetime.now(timezone.utc)
         proof = staff.NativeOwnerStart("codex", "natedev", started)
         home = self.root / "native"
         home.mkdir()
 
-        for new_open in ("true", "false"):
-            for caller in (producer, showrunner, director, test_caller, ordinary_worker, test_worker):
-                with self.subTest(new_open=new_open, caller=caller.kind):
-                    _ = write_config_fixture(configuration, f"new_open={new_open}\n")
-                    brief = astra_work.DocumentBrief(caller.id, new_open, "reviewer", "", str(self.root),
-                                                    "Review the plan.", (), ())
-                    job_id = astra_work.document_job_id(caller.id, brief.request_id)
-                    folder = astra_work.job_folder(job_id)
-                    native = staff.native_id(fixture_runtime_id(f"job-{job_id}"))
-                    admitted = caller == test_caller or new_open == "false" and caller in (producer, showrunner, director)
-                    self.assertEqual(astra_review.fresh_review_route(caller), caller if admitted else None)
-                    if not admitted:
-                        with self.assertRaises(staff.StaffRefused):
-                            _ = staff.reserve_document_job_host(caller, job_id, brief.digest, "natedev")
-                        with self.assertRaises(staff.StaffRefused):
-                            _ = staff.publish_document_job(caller, native, "cutover-job", staff.SessionHome(home),
-                                                           proof, job_id, "reviewer")
-                        continue
+        for caller in (producer, showrunner, director, test_caller, ordinary_worker, test_worker):
+            with self.subTest(caller=caller.kind):
+                brief = astra_work.DocumentBrief(caller.id, "review", "reviewer", "", str(self.root),
+                                                 "Review the plan.", (), ())
+                job_id = astra_work.document_job_id(caller.id, brief.request_id)
+                folder = astra_work.job_folder(job_id)
+                native = staff.native_id(fixture_runtime_id(f"job-{job_id}"))
+                admitted = caller in (test_caller, producer, showrunner, director)
+                self.assertEqual(astra_review.fresh_review_route(caller), caller if admitted else None)
+                if not admitted:
+                    with self.assertRaises(staff.StaffRefused):
+                        _ = staff.reserve_document_job_host(caller, job_id, brief.digest, "natedev")
+                    with self.assertRaises(staff.StaffRefused):
+                        _ = staff.publish_document_job(caller, native, "cutover-job", staff.SessionHome(home),
+                                                       proof, job_id, "reviewer")
+                    continue
 
-                    self.assertEqual(staff.reserve_document_job_host(caller, job_id, brief.digest, "natedev"), "natedev")
-                    job = astra_work.reserve_document_job(folder, brief, astra_work.JobProfile("codex", "fixture", "high", "", "codex1"))
-                    row = staff.publish_document_job(caller, native, job.name, staff.SessionHome(home),
-                                                     proof, job_id, "reviewer")
-                    self.assertEqual(staff.publish_document_job(caller, native, job.name, staff.SessionHome(home),
-                                                                proof, job_id, "reviewer"), row)
-                    active = staff.resolve_document_job(staff.snapshot(), native)
-                    assert isinstance(active, staff.ActiveDocumentJob)
-                    self.assertEqual(active.owner.row, row)
-                    self.assertEqual(row.kind, "test_worker" if caller == test_caller else "worker")
-                    self.assertEqual(active.binding, staff.DocumentJobBinding(job_id, "reviewer", 1,
-                                                                               live_worker=caller != test_caller))
-                    self.assertEqual(staff.bind_document_job(active.owner, job_id, "reviewer"), active)
-                    if caller != test_caller:
-                        with self.assertRaisesRegex(staff.StaffRefused, "no active owner proof"):
-                            _ = staff.reserve_delivery(active.owner, "unexpected delivery")
-                        replacement = staff.native_id(fixture_runtime_id(f"{job.name}-other"))
-                        with self.assertRaisesRegex(staff.StaffRefused, "already has a native owner"):
-                            _ = staff.ensure_worker(replacement, job.name, caller.id)
-                        self.assertNotIn("pending_deliveries", row.to_json())
-                        self.assertNotIn("owner_receipts", row.to_json())
-                    self.assertFalse(staff.retire_document_job(native, "another-job"))
+                self.assertEqual(staff.reserve_document_job_host(caller, job_id, brief.digest, "natedev"), "natedev")
+                job = astra_work.reserve_document_job(folder, brief, astra_work.JobProfile("codex", "fixture", "high", "", "codex1"))
+                row = staff.publish_document_job(caller, native, job.name, staff.SessionHome(home),
+                                                 proof, job_id, "reviewer")
+                self.assertEqual(staff.publish_document_job(caller, native, job.name, staff.SessionHome(home),
+                                                            proof, job_id, "reviewer"), row)
+                active = staff.resolve_document_job(staff.snapshot(), native)
+                assert isinstance(active, staff.ActiveDocumentJob)
+                self.assertEqual(active.owner.row, row)
+                self.assertEqual(row.kind, "test_worker" if caller == test_caller else "worker")
+                self.assertEqual(active.binding, staff.DocumentJobBinding(job_id, "reviewer", 1,
+                                                                           live_worker=caller != test_caller))
+                self.assertEqual(staff.bind_document_job(active.owner, job_id, "reviewer"), active)
+                if caller != test_caller:
+                    with self.assertRaisesRegex(staff.StaffRefused, "no active owner proof"):
+                        _ = staff.reserve_delivery(active.owner, "unexpected delivery")
+                    replacement = staff.native_id(fixture_runtime_id(f"{job.name}-other"))
+                    with self.assertRaisesRegex(staff.StaffRefused, "already has a native owner"):
+                        _ = staff.ensure_worker(replacement, job.name, caller.id)
+                    self.assertNotIn("pending_deliveries", row.to_json())
+                    self.assertNotIn("owner_receipts", row.to_json())
+                self.assertFalse(staff.retire_document_job(native, "another-job"))
 
-                    launch = astra_work.JobLaunchProved("natedev", started.isoformat(), "fixture-herdr",
-                                                       str(home), native, "w1:p1", "fixture-terminal", "", pid=123)
-                    astra_work.write_document_job(folder, replace(job, launch=launch))
-                    notice = f"document-job:{job_id}"
-                    pending = folder.parent / "pending" / job_id
-                    pending.parent.mkdir(exist_ok=True)
-                    _ = pending.write_text(str(folder) + "\n")
-                    reply = f"The review is complete.\nDONE {job_id}"
-                    sent = subprocess.CompletedProcess([], 0, "SENT: fixture\n", "")
-                    if caller == producer:
-                        _ = write_config_fixture(configuration, "new_open=true\n")
-                        self.assertIsNone(astra_review.fresh_review_route(caller))
-                    with (patch.dict(os.environ, {"USAGE_STATE_DIR": str(self.root / "usage"),
-                                                 member_launch.DOCUMENT_JOB_ENV: str(folder)}),
-                          patch.object(pane_reader.HerdrReader, "pane_row", return_value=pane_reader.NoPane(launch.pane)),
-                          patch.object(process_start, "process_start", return_value=process_start.Gone()),
-                          patch.object(subprocess, "run", return_value=sent) as relay):
-                        self.assertEqual(turn_end.handle(turn_end.WorkerEvent(native, reply=reply)), turn_end.TurnOutcome.DONE)
-                        document_job.retry_document_jobs()
-                    relay.assert_called_once()
-                    command = cast(list[str], relay.call_args.args[0])
-                    self.assertEqual(command[command.index("--to") + 1], caller.id)
-                    self.assertEqual(command[command.index("--key") + 1], notice)
-                    self.assertIn("--once-per-key", command)
-                    self.assertNotIn("--delivery-id", command)
-                    self.assertEqual(staff.document_job_reply(caller.id, job_id), staff.DocumentJobReply("completed", reply))
-                    self.assertEqual(astra_work.read_document_job(folder).outcome,
-                                     astra_work.DocumentJobOutcome("completed", reply, notice, accepted=True, cleaned=True))
-                    self.assertFalse(pending.exists())
-                    final = staff.snapshot()
-                    self.assertIsNone(final.by_id(native))
-                    self.assertEqual(final.by_id(caller.id), caller)
+                launch = astra_work.JobLaunchProved("natedev", started.isoformat(), "fixture-herdr",
+                                                   str(home), native, "w1:p1", "fixture-terminal", "", pid=123)
+                astra_work.write_document_job(folder, replace(job, launch=launch))
+                notice = f"document-job:{job_id}"
+                pending = folder.parent / "pending" / job_id
+                pending.parent.mkdir(exist_ok=True)
+                _ = pending.write_text(str(folder) + "\n")
+                reply = f"The review is complete.\nDONE {job_id}"
+                sent = subprocess.CompletedProcess([], 0, "SENT: fixture\n", "")
+                with (patch.dict(os.environ, {"USAGE_STATE_DIR": str(self.root / "usage"),
+                                             member_launch.DOCUMENT_JOB_ENV: str(folder)}),
+                      patch.object(pane_reader.HerdrReader, "pane_row", return_value=pane_reader.NoPane(launch.pane)),
+                      patch.object(process_start, "process_start", return_value=process_start.Gone()),
+                      patch.object(subprocess, "run", return_value=sent) as relay):
+                    self.assertEqual(turn_end.handle(turn_end.WorkerEvent(native, reply=reply)), turn_end.TurnOutcome.DONE)
+                    document_job.retry_document_jobs()
+                relay.assert_called_once()
+                command = cast(list[str], relay.call_args.args[0])
+                self.assertEqual(command[command.index("--to") + 1], caller.id)
+                self.assertEqual(command[command.index("--key") + 1], notice)
+                self.assertIn("--once-per-key", command)
+                self.assertNotIn("--delivery-id", command)
+                self.assertEqual(staff.document_job_reply(caller.id, job_id), staff.DocumentJobReply("completed", reply))
+                self.assertEqual(astra_work.read_document_job(folder).outcome,
+                                 astra_work.DocumentJobOutcome("completed", reply, notice, accepted=True, cleaned=True))
+                self.assertFalse(pending.exists())
+                final = staff.snapshot()
+                self.assertIsNone(final.by_id(native))
+                self.assertEqual(final.by_id(caller.id), caller)
 
-    def test_rollback_recovers_a_live_job_startup_interruption(self) -> None:
-        configuration = Path(os.environ["CONF_DIR"]) / "design_roles.conf"
-        _ = write_config_fixture(configuration, "new_open=false\n")
+    def test_retry_recovers_a_live_job_startup_interruption(self) -> None:
         caller = fixture_member("producer", name="document-cutover-startup")
         brief = astra_work.DocumentBrief(caller.id, "startup", "reviewer", "", str(self.root), "Review the plan.", (), ())
         job_id = astra_work.document_job_id(caller.id, brief.request_id)
@@ -180,7 +143,6 @@ class DocumentJobCleanupTests(StaffTestCase):
         pending.parent.mkdir()
         _ = pending.write_text(str(folder) + "\n")
 
-        _ = write_config_fixture(configuration, "new_open=true\n")
         reply = staff.DocumentJobReply("interrupted", "The document job pane closed during startup.")
         self.assertFalse(staff.publish_document_job_reply(caller.id, staff.DocumentJobStartupExit("mac", brief.digest),
                                                          job_id, reply))
@@ -200,6 +162,71 @@ class DocumentJobCleanupTests(StaffTestCase):
             "interrupted", reply.text, f"document-job:{job_id}", accepted=True, cleaned=True))
         self.assertFalse(pending.exists())
 
+    def test_missing_caller_ends_pending_recovery_once(self) -> None:
+        caller = fixture_runtime_id("missing-document-caller")
+        brief = astra_work.DocumentBrief(caller, "missing", "reviewer", "", str(self.root), "Review.", (), ())
+        folder = astra_work.job_folder(astra_work.document_job_id(caller, brief.request_id))
+        job = astra_work.reserve_document_job(folder, brief, astra_work.JobProfile("codex", "fixture", "high", "", "codex1"))
+        launch = astra_work.JobLaunchUnproved("natedev", datetime.now(timezone.utc).isoformat(), "fixture", str(self.root))
+        astra_work.write_document_job(folder, replace(job, launch=launch))
+        pending = folder.parent / "pending" / job.id
+        pending.parent.mkdir(exist_ok=True)
+        _ = pending.write_text(str(folder))
+        pane = {"label": job.name, "pane_id": "w1:p1", "terminal_id": "terminal"}
+        with (patch.dict(os.environ, {"USAGE_STATE_DIR": str(self.root / "usage")}),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())),
+              patch.object(pane_reader.HerdrReader, "panes", return_value=[pane]),
+              patch.object(herdr.Herdr, "close_terminal_pane", side_effect=[False, True]) as close,
+              patch.object(document_job, "_deliver_document_job_notice") as notify):
+            document_job.retry_document_jobs()
+            self.assertTrue(pending.exists())
+            document_job.retry_document_jobs()
+            document_job.retry_document_jobs()
+            self.assertEqual(close.call_count, 2)
+            notify.assert_not_called()
+        self.assertFalse(pending.exists())
+        outcome = astra_work.read_document_job(folder).outcome
+        assert isinstance(outcome, astra_work.DocumentJobOutcome)
+        self.assertEqual(outcome.status, "interrupted")
+        self.assertEqual(outcome.reply, "The document job caller no longer exists.")
+        self.assertTrue(outcome.cleaned)
+
+    def test_missing_caller_cleanup_preserves_the_transcript_and_retires_the_worker(self) -> None:
+        caller = fixture_member("producer", name="missing-caller")
+        brief = astra_work.DocumentBrief(caller.id, "cleanup", "reviewer", "", str(self.root), "Review.", (), ())
+        folder = astra_work.job_folder(astra_work.document_job_id(caller.id, brief.request_id))
+        job = astra_work.reserve_document_job(folder, brief, astra_work.JobProfile("claude", "opus", "high", "", "claude1"))
+        now = datetime.now(timezone.utc)
+        native = staff.native_id(fixture_runtime_id(job.name))
+        _ = staff.reserve_document_job_host(caller, job.id, brief.digest, "natedev")
+        row = staff.publish_document_job(caller, native, job.name, staff.SessionHome(self.root),
+            staff.NativeOwnerStart("claude", "natedev", now), job.id, "reviewer")
+        launch = astra_work.JobLaunchProved("natedev", now.isoformat(), "fixture", str(self.root), native,
+                                           "w1:p1", "terminal", str(self.root), 123)
+        astra_work.write_document_job(folder, replace(job, launch=launch))
+        source = self.root / f"{native}.jsonl"
+        _ = source.write_text("{}\n")
+        pending = folder.parent / "pending" / job.id
+        pending.parent.mkdir(exist_ok=True)
+        _ = pending.write_text(str(folder))
+
+        def close(pane: str, terminal: str) -> bool:
+            self.assertEqual((pane, terminal), (launch.pane, launch.terminal))
+            self.assertTrue(pending.exists())
+            self.assertEqual((folder / "transcript" / source.name).read_text(), source.read_text())
+            source.unlink()
+            return True
+
+        with (patch.dict(os.environ, {"USAGE_STATE_DIR": str(self.root / "usage")}),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((row,))),
+              patch.object(pane_reader.HerdrReader, "pane_row", return_value={"terminal_id": launch.terminal}),
+              patch.object(herdr.Herdr, "close_terminal_pane", side_effect=close) as closed,
+              patch.object(process_start, "process_start", return_value=process_start.Gone())):
+            document_job.retry_document_jobs()
+        closed.assert_called_once()
+        self.assertIsNone(staff.snapshot().by_id(row.id))
+        self.assertFalse(pending.exists())
+
     def test_one_nudge_and_timeout_save_the_reply_before_the_pane_closes(self) -> None:
         parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
         brief = astra_work.DocumentBrief(parent.id, "nudge", "reviewer", "",
@@ -214,7 +241,7 @@ class DocumentJobCleanupTests(StaffTestCase):
         _ = staff.reserve_document_job_host(parent, job.id, brief.digest, "natedev")
         _ = staff.publish_document_job(parent, staff.native_id(native), job.name, staff.SessionHome(home),
             staff.NativeOwnerStart("claude", "natedev", begun), job.id, "reviewer")
-        config = Path(os.environ["CONF_DIR"]) / "design_roles.conf"
+        config = Path(os.environ["CONF_DIR"]) / "production.conf"
         _ = write_config_fixture(config, "document_job_idle_limit_minutes=2\n")
         launch = astra_work.JobLaunchProved("natedev", begun.isoformat(), "fixture-herdr", str(home), native,
                                            "w1:p1", "fixture-terminal", str(home), 123, "original-start")
@@ -278,7 +305,7 @@ class DocumentJobCleanupTests(StaffTestCase):
         with patch.object(herdr, "launch_prepared_agent", side_effect=AssertionError("ordinary client started")):
             result = worker_panes.start_or_resume(parent.id, staff.WorkerName.parse(name), "review")
         self.assertEqual(result, worker_panes.AdmissionRefused("A document job cannot resume as an ordinary worker.\n" +
-            "Run `/astra_review --retry <run folder>` or repeat the original `assign.sh` command with the same request ID."))
+            "Run `/astra_review --retry <run folder>` or repeat the original `assign.sh` request with the same request ID."))
 
     def test_native_start_then_exit_interrupts_without_a_second_start(self) -> None:
         parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
@@ -452,17 +479,45 @@ class DocumentJobCleanupTests(StaffTestCase):
         self.assertIsInstance(usage.capture, collect.UnmeasuredJobInterval)
         self.assertTrue(home.exists())
 
-    def test_live_native_job_retries_after_rollback_and_account_rotation(self) -> None:
+    def test_live_native_job_retries_after_account_rotation(self) -> None:
         self.check_native_job_dispatch_retries(test_caller=False)
 
     def test_native_job_retry_sequence_on_test_accounts(self) -> None:
         self.check_native_job_dispatch_retries(test_caller=True)
 
-    def check_native_job_dispatch_retries(self, *, test_caller: bool) -> None:
+    def test_account_move_restarts_the_open_job_on_the_new_account(self) -> None:
+        self.check_native_job_dispatch_retries(test_caller=False, move="immediate")
+
+    def test_retry_proves_the_moved_client(self) -> None:
+        self.check_native_job_dispatch_retries(test_caller=False, move="unproved")
+
+    def test_retry_restarts_a_move_that_was_not_sent(self) -> None:
+        self.check_native_job_dispatch_retries(test_caller=False, move="not_sent")
+
+    def test_second_move_after_an_unproved_restart(self) -> None:
+        self.check_native_job_dispatch_retries(test_caller=False, move="second")
+
+    def install_codex_servers(self) -> None:
+        codex = self.root / "bin" / "codex"
+        _ = codex.write_text("""#!/usr/bin/env python3
+import json
+import sys
+
+assert sys.argv[-3:] == ["mcp", "list", "--json"]
+servers = [{"name": name, "enabled": f"mcp_servers.{name}.enabled=false" not in sys.argv}
+           for name in ("fixture-tools", "fixture-search")]
+for name in ("host_diagnostics", "plan_write"):
+    if any(arg.startswith("mcp_servers." + name + "={") for arg in sys.argv):
+        servers.append({"name": name, "enabled": True})
+print(json.dumps(servers))
+""")
+        codex.chmod(0o700)
+
+    def check_native_job_dispatch_retries(self, *, test_caller: bool, move: str = "") -> None:
+        self.install_codex_servers()
         parent = (fixture_member("test_showrunner", name="i1716-document-job-review") if test_caller else
                   fixture_member("showrunner", name="document-job-review"))
         config = Path(os.environ["CONF_DIR"])
-        configuration = config / "design_roles.conf"
         routes = role_map.RoleMap(role_map.StoredGroupSelections(showrunners="claude1"), "codex1",
                                   test=role_map.TestAccounts(claude="claude9", codex="codex9"))
         _ = write_config_fixture(config / "direct.conf", "worker_split_ratio=0.5\npane_agent_start_seconds=1\n")
@@ -479,7 +534,6 @@ class DocumentJobCleanupTests(StaffTestCase):
                        "CLAUDE_CODE_SESSION_ID": "", "USAGE_STATE_DIR": str(self.root / "usage")}
         for family, role in (("claude", "designer"), ("codex", "reviewer")):
             with self.subTest(family=family):
-                _ = write_config_fixture(configuration, f"new_open={'true' if test_caller else 'false'}\n")
                 _ = plan.write_text("# Private plan\n")
                 request = [*args, "--role", role, "--request-id", f"fixture-{role}"]
                 if role == "designer":
@@ -489,7 +543,7 @@ class DocumentJobCleanupTests(StaffTestCase):
                 folder = astra_work.job_folder(identity)
                 home = self.root / f"{family}-account"
                 home.mkdir()
-                store = home / "actual-client-store"
+                store = home / ("sessions" if family == "codex" else "projects") / "actual-client-store"
                 source = store / (f"rollout-{native}.jsonl" if family == "codex" else f"{native}.jsonl")
                 label = f"{family}{9 if test_caller else 1}"
                 account = (accounts.NamedAccount(label, home) if family == "claude"
@@ -502,17 +556,23 @@ class DocumentJobCleanupTests(StaffTestCase):
                 launched: list[herdr.ForegroundLaunch] = []
                 failures = {"start": family == "claude", "prompt": family == "codex"}
 
-                def native_start(_session: str, destination: herdr.SplitPane, prepared: herdr.PreparedAgentEnvironment,
+                def native_start(_session: str, destination: herdr.SplitPane | herdr.ExistingPane, prepared: herdr.PreparedAgentEnvironment,
                                  kind: str, options: list[str], *_args: object, **_kwargs: object) -> herdr.AgentLaunched:
                     self.assertEqual(kind, family)
-                    self.assertEqual(destination.label, pane.get("label"))
-                    if failures.pop("start", False):
+                    if isinstance(destination, herdr.SplitPane):
+                        self.assertEqual(destination.label, pane.get("label"))
+                    else:
+                        self.assertEqual(destination, herdr.ExistingPane("w1:p1", "fixture-terminal"))
+                    if failures.pop("start", False) or failures.pop("not_sent", False):
                         return herdr.AgentLaunched("", herdr.ClaudeTrustNotWritten("fixture trust write failed"))
                     if kind == "codex":
-                        self.assertIn("shell_tool", options)
-                        self.assertIn("unified_exec", options)
+                        self.assertNotIn("shell_tool", options)
+                        self.assertNotIn("unified_exec", options)
+                        self.assertEqual(options[options.index("--sandbox") + 1], "read-only")
                     agent = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(native), "fixture-start", prepared.env)
                     launched.append(herdr.ForegroundLaunch(agent, 123, str(prepared.directory), options))
+                    if failures.pop("unproved", False):
+                        return herdr.AgentLaunched(pane["pane_id"], herdr.PromptNotSubmitted("Startup unconfirmed."))
                     return herdr.AgentLaunched(pane["pane_id"], herdr.PromptSubmissionNotRequired())
 
                 def native_prompt(_pane: str, text: str, *, target: str, on_submission: herdr.TrackedPromptSubmission) -> None:
@@ -526,7 +586,7 @@ class DocumentJobCleanupTests(StaffTestCase):
                         _ = plan.write_text("# The fixture edited the plan\n")
 
                 def write_transcript(text: str) -> None:
-                    store.mkdir()
+                    store.mkdir(parents=True)
                     at = datetime.now(timezone.utc).isoformat()
                     if family == "claude":
                         records = [{"type": "user", "message": {"content": text}},
@@ -591,7 +651,78 @@ class DocumentJobCleanupTests(StaffTestCase):
                     self.assertEqual(bound.is_live_document_worker, not test_caller)
                     self.assertEqual(bool(read_test_routes.call_count), test_caller)
                     self.assertEqual(bound.home, staff.SessionHome(home))
-                    _ = write_config_fixture(configuration, "new_open=true\n")
+                    if test_caller:
+                        refused = pane_moves.move_worker(bound, staff.snapshot(), f"{family}1", "Move now.", folder)
+                        self.assertEqual(refused, accounts.SessionMoveRefused(bound.id,
+                            "The destination must be the current test account. Select that account and repeat the move."))
+                    record = staff.snapshot()
+                    active = staff.resolve_document_job(record, native)
+                    assert isinstance(active, staff.ActiveDocumentJob)
+                    if move == "immediate":
+                        with patch.object(stop_resume, "_stop", return_value=stop_results.SessionNotFound(native)):
+                            with self.assertRaises(ValueError) as error:
+                                stop_resume.stop_document_client(active)
+                            self.assertEqual(str(error.exception), f"The document client is missing. {staff.DOCUMENT_JOB_STAFF_HELP}")
+                        missing = pane_moves.move_worker(bound, staff.StaffSnapshot((bound,)), label, "Move now.", folder)
+                        self.assertEqual(missing, accounts.SessionMoveRefused(bound.id,
+                            f"The document job caller is missing. {staff.DOCUMENT_JOB_STAFF_HELP}"))
+                        invalid = pane_moves.move_worker(bound, record, "", "Move now.", folder)
+                        self.assertEqual(invalid, accounts.SessionMoveRefused(bound.id,
+                            "The document job pointer or destination is invalid. Check the saved job folder and select a numbered account."))
+                        with patch.object(pane_reader.HerdrReader, "pane_row", return_value=pane_reader.NoPane("w1:p1")):
+                            changed = pane_moves.move_worker(bound, record, f"{family}2", "Move now.", folder)
+                        self.assertEqual(changed, accounts.SessionMoveRefused(bound.id,
+                            f"The document job terminal changed before the move. {staff.DOCUMENT_JOB_STAFF_HELP}"))
+                    if move:
+                        native = fixture_runtime_id(f"{identity}-moved")
+                        home = self.root / f"{family}-destination"
+                        home.mkdir()
+                        label = f"{family}2"
+                        select_account.return_value = (accounts.NamedAccount(label, home) if family == "claude"
+                                                       else accounts.CodexWorkersAccount(label, home))
+                        failures["unproved"] = move in ("unproved", "second")
+                        failures["not_sent"] = move == "not_sent"
+                        with (patch.dict(os.environ, environment),
+                              patch.object(quota_state, "no_worker_mode", return_value=True) as quota,
+                              patch.object(worker_panes, "start_hold") as hold,
+                              patch.object(stop_resume, "stop_document_client") as stop):
+                            result = pane_moves.move_worker(bound, staff.snapshot(), label, "Move now.", folder)
+                            stop.assert_called_once()
+                            if move != "immediate":
+                                self.assertEqual(result, accounts.SessionMoveRefused(bound.id,
+                                    "The document job did not restart on the destination account. Repeat the move to retry the restart."))
+                                self.assertTrue(pointer.exists())
+                                self.assertEqual(len(submitted), 1)
+                                if move == "second":
+                                    label = f"{family}3"
+                                    native = fixture_runtime_id(f"{identity}-second")
+                                    home = self.root / f"{family}-second"
+                                    home.mkdir()
+                                    select_account.return_value = (accounts.NamedAccount(label, home) if family == "claude"
+                                                                   else accounts.CodexWorkersAccount(label, home))
+                                    result = pane_moves.move_worker(bound, staff.snapshot(), label, "Move again.", folder)
+                                    self.assertEqual(stop.call_count, 2)
+                                else:
+                                    document_job.retry_document_jobs()
+                                    stop.assert_called_once()
+                            if move in ("immediate", "second"):
+                                self.assertEqual(result, stop_results.ClaudeUp(bound.id, "w1:p1", label))
+                            quota.assert_not_called()
+                            hold.assert_not_called()
+                        if move == "immediate":
+                            stale = document_job.DocumentJobMove(active, label, stop_resume.stop_document_client)
+                            with self.assertRaises(ValueError) as error:
+                                _ = document_job.move_document_job(stale, parent)
+                            self.assertEqual(str(error.exception), f"The document job changed before the move. {staff.DOCUMENT_JOB_STAFF_HELP}")
+                        self.assertEqual(len(launched), 3 if move == "second" else 2)
+                        moved = astra_work.read_document_job(folder)
+                        self.assertIsInstance(moved.outcome, astra_work.JobStillRunning)
+                        self.assertEqual(moved.profile.account, label)
+                        self.assertIsInstance(staff.resolve_document_job(staff.snapshot(), native), staff.ActiveDocumentJob)
+                        self.assertEqual(submitted, [submitted[0], submitted[0]])
+                        self.assertTrue(pointer.exists())
+                        pointer.unlink()
+                        continue
                     write_transcript(submitted[0])
                     for file in (prompt, paths) if role == "designer" else (plan, prompt):
                         original = file.read_bytes()
@@ -641,6 +772,54 @@ class DocumentJobCleanupTests(StaffTestCase):
                 self.assertTrue(source.is_file())
                 self.assertEqual((folder / "transcript" / source.name).read_bytes(), source.read_bytes())
 
+    def test_codex_read_only_sandbox_allows_a_shell_read_and_refuses_a_write(self) -> None:
+        try:
+            codex = resolve_program("codex")
+        except FileNotFoundError:
+            self.skipTest("This host has no Codex sandbox.")
+        plan = self.root / "plan.md"
+        _ = plan.write_text("Original plan\n")
+        result = subprocess.run(
+            [codex, "sandbox", "-c", 'sandbox_mode="read-only"', "--", "sh", "-c",
+             "cat plan.md && echo changed > plan.md"],
+            cwd=self.root, env={**os.environ, "CODEX_HOME": str(self.root)}, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS,
+        )
+        self.assertEqual(result.stdout, "Original plan\n", result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(plan.read_text(), "Original plan\n")
+
+    def test_codex_server_list_failures(self) -> None:
+        self.install_codex_servers()
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "direct.conf", "pane_agent_start_seconds=7\n")
+        failure = "Codex could not read the MCP server list."
+        invalid = "Its output was not a JSON server list."
+        for result, cause in (
+            (subprocess.TimeoutExpired("codex", 7), "It took longer than 7 seconds."),
+            (subprocess.CompletedProcess(["codex"], 2, "", "first\nlast\n"), "It exited with status 2: last."),
+            (subprocess.CompletedProcess(["codex"], 0, "bad"), invalid),
+            (subprocess.CompletedProcess(["codex"], 0, "{}"), invalid),
+            (subprocess.CompletedProcess(["codex"], 0, "[{}]"), invalid),
+        ):
+            with patch.object(subprocess, "run", side_effect=[result]) as run:
+                with self.assertRaises(ValueError) as caught:
+                    document_job.restrict_servers(self.root, self.root, [], plan_write.SERVER_NAME)
+                self.assertEqual(str(caught.exception), f"{failure} {cause}")
+                self.assertEqual(run.call_args.kwargs["timeout"], 7)
+
+    def test_designer_refuses_an_inherited_server_that_stays_enabled(self) -> None:
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "direct.conf", "pane_agent_start_seconds=7\n")
+        codex = self.root / "bin" / "codex"
+        _ = codex.write_text("""#!/usr/bin/env python3
+print('[{"name":"plan_write","enabled":true},{"name":"other.tools","enabled":true}]')
+""")
+        codex.chmod(0o700)
+        arguments = ["-c", plan_write.codex_config(self.root)]
+        with self.assertRaises(ValueError) as caught:
+            document_job.restrict_servers(self.root, self.root, arguments, plan_write.SERVER_NAME)
+        self.assertEqual(str(caught.exception), "The Codex account must enable only the plan_write server. "
+                         + "Still on: other.tools. Remove them from the account config.toml.")
+        self.assertEqual(arguments[-2:], ["-c", 'mcp_servers."other.tools".enabled=false'])
+
     def test_assign_dispatches_both_document_roles_from_each_test_parent(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}"
         producer = fixture_member("test_producer", name=f"{prefix}-producer")
@@ -664,6 +843,8 @@ class DocumentJobCleanupTests(StaffTestCase):
         pane: pane_reader.PaneIdentity = {"pane_id": "w1:p1", "workspace_id": "w1", "terminal_id": "fixture-terminal",
                                     "session_id": ""}
         clients: list[herdr.ForegroundLaunch] = []
+        verify_policy = document_job.verify_document_job_policy
+        self.install_codex_servers()
 
         def account(settings: models_registry.LaunchSettings) -> member_launch.ConfiguredLaunch:
             return member_launch.ConfiguredLaunch(NumberedAccountLabel(settings.kind, 1),
@@ -683,8 +864,47 @@ class DocumentJobCleanupTests(StaffTestCase):
             agent = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(native), "fixture-start", prepared.env)
             clients.append(herdr.ForegroundLaunch(agent, 123, str(prepared.directory), options))
             if family == "codex":
-                self.assertIn("shell_tool", options)
-                self.assertIn("unified_exec", options)
+                self.assertNotIn("shell_tool", options)
+                self.assertNotIn("unified_exec", options)
+                sandbox = options.index("--sandbox") + 1
+                self.assertEqual(options[sandbox], "read-only")
+                self.assertEqual(options[options.index("--ask-for-approval") + 1], "never")
+                unsafe = options.copy()
+                unsafe[sandbox] = "workspace-write"
+                with self.assertRaises(ValueError) as caught:
+                    verify_policy(current, folder, prepared.env["CODEX_HOME"], prepared.env, unsafe)
+                self.assertEqual(str(caught.exception), "The native client did not select the required --sandbox.")
+                for key in ("approval_policy", "approvals_reviewer", "default_tools_approval_mode"):
+                    override = f'{key}="approve"'
+                    for flags in (["-c", override], ["--config", override], [f"-c{override}"], [f'--config="{key}"="approve"']):
+                        with self.assertRaises(ValueError) as caught:
+                            verify_policy(current, folder, prepared.env["CODEX_HOME"], prepared.env, [*options, *flags])
+                        self.assertEqual(str(caught.exception), f"The Codex document job cannot set {key} globally.")
+                if current.brief.role == "designer":
+                    name, setting = plan_write.SERVER_NAME, plan_write.codex_config(folder)
+                else:
+                    name, setting = host_diagnostics.SERVER_NAME, host_diagnostics.codex_config()
+                expected = [setting, "mcp_servers.fixture-tools.enabled=false", "mcp_servers.fixture-search.enabled=false"]
+                self.assertEqual([arg for arg in options if arg.startswith("mcp_servers")], expected)
+                for entry in expected:
+                    self.assertEqual(options[options.index(entry) - 1], "-c")
+                verify_policy(current, folder, prepared.env["CODEX_HOME"], prepared.env,
+                              [*options, "-c", 'mcp_servers."other.tools".enabled=false'])
+                index = options.index(setting)
+                without_approval = setting.replace(',default_tools_approval_mode="approve"', "")
+                for invalid in (options[:index - 1] + options[index + 1:],
+                                [*options[:index], without_approval, *options[index + 1:]],
+                                [*options, "-c", setting],
+                                [*options, "-c", 'mcp_servers.other.default_tools_approval_mode="approve"'],
+                                [*options, "-c", "mcp_servers={}"],
+                                [*options, "-c", "mcp_servers.x.enabled=true"],
+                                [*options, "-c", f"mcp_servers.{name}.enabled=false"],
+                                [*options, "-c", 'mcp_servers.extra={command="other"}'],
+                                [*options[:index], plan_write.codex_config(folder.parent), *options[index + 1:]]):
+                    with self.assertRaises(ValueError) as caught:
+                        verify_policy(current, folder, prepared.env["CODEX_HOME"], prepared.env, invalid)
+                    self.assertEqual(str(caught.exception),
+                                     f"The {current.brief.role} requires only the {name} server for this job.")
                 context = (folder / "context.md").read_text()
                 self.assertIn(large_brief, context)
                 self.assertIn(large_document, context)
@@ -718,7 +938,7 @@ class DocumentJobCleanupTests(StaffTestCase):
             else:
                 self.assertIn(str(full_brief), text)
             home = self.root / f"{job.profile.family}-account"
-            store = home / job.id
+            store = home / ("sessions" if job.profile.family == "codex" else "projects") / job.id
             store.mkdir(parents=True)
             name = f"rollout-{target}.jsonl" if job.profile.family == "codex" else f"{target}.jsonl"
             reply = f"The fixture completed.\nDONE {job.id}"
@@ -753,7 +973,7 @@ class DocumentJobCleanupTests(StaffTestCase):
               patch.object(member_launch, "document_job_account", side_effect=account),
               patch.object(accounts, "configured_launch_account", side_effect=selected_account),
               patch.object(codex_hooks, "document_job_hooks", side_effect=job_hooks),
-              patch.object(document_job, "verify_document_job_policy", wraps=document_job.verify_document_job_policy) as policy,
+              patch.object(document_job, "verify_document_job_policy", wraps=verify_policy) as policy,
               patch.object(herdr, "prepare_agent_environment", side_effect=prepare),
               patch.object(herdr, "shared_session", return_value="fixture-herdr"),
               patch.object(pane_reader, "herdr_binary", return_value="fixture-herdr"),
@@ -934,6 +1154,51 @@ class DocumentJobCleanupTests(StaffTestCase):
         self.assertEqual(plan.read_text(), "# Caller plan\n")
         self.assertEqual(unrelated.read_text(), "Ordinary worker session.\n")
 
+    def test_brief_proves_through_a_linked_transcript_folder(self) -> None:
+        parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
+        stores: tuple[tuple[staff.NativeFamily, str], ...] = (("codex", "sessions"), ("claude", "projects"))
+        for family, folder_name in stores:
+            with self.subTest(family=family):
+                brief = astra_work.DocumentBrief(parent.id, f"linked-{family}", "reviewer", "",
+                                                str(self.root), "Read the plan.", (), ())
+                folder = astra_work.job_folder(astra_work.document_job_id(brief.caller, brief.request_id))
+                profile = astra_work.JobProfile(family, "fixture", "high", "", f"{family}2")
+                job = astra_work.reserve_document_job(folder, brief, profile)
+                native = fixture_runtime_id(job.name)
+                shared = self.root / f"shared-{folder_name}"
+                home = self.root / f"{family}2"
+                home.mkdir()
+                (home / folder_name).symlink_to(shared, target_is_directory=True)
+                reply = f"The fixture reviewed the plan.\nDONE {job.id}"
+                _ = (folder / "brief.md").write_text(brief.prompt)
+                if family == "codex":
+                    source = shared / "2026" / "12" / "17" / f"rollout-2026-12-17T09-15-16-{native}.jsonl"
+                    _ = CollectorFixture().write_codex_session(source, native)
+                    records = source.read_text().splitlines()
+                    for event in ({"type": "task_started"}, {"type": "user_message", "message": brief.prompt},
+                                  {"type": "agent_message", "message": reply}, {"type": "task_complete"}):
+                        records.append(json.dumps({"type": "event_msg", "payload": event}))
+                else:
+                    source = shared / "-fixture-checkout" / f"{native}.jsonl"
+                    source.parent.mkdir(parents=True)
+                    archive = source.parent / "archive"
+                    archive.mkdir()
+                    _ = (archive / source.name).write_text("{}\n")
+                    records = [json.dumps({"type": "user", "sessionId": native,
+                                           "message": {"role": "user", "content": brief.prompt}}),
+                               json.dumps({"type": "assistant", "sessionId": native,
+                                           "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]}})]
+                _ = source.write_text("\n".join(records) + "\n")
+                submitting = astra_work.JobBriefSubmitting(remote.local_machine(), "2026-12-17T14:15:13+00:00", "fixture-herdr",
+                                                           str(home), native, "w1:p1", "fixture-terminal", "", 123)
+                astra_work.write_document_job(folder, replace(job, launch=submitting))
+
+                proved = document_job.document_job_at_stop(folder)
+
+                assert isinstance(proved.launch, astra_work.JobLaunchProved)
+                self.assertEqual(proved.launch.session_store, str(source.parent))
+                self.assertEqual(document_job.document_job_reply(folder, proved, native, str(source)), reply)
+
     def test_completed_job_with_no_log_or_a_missing_turn_records_unmeasured_usage(self) -> None:
         parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
         for partial_log in (False, True):
@@ -956,7 +1221,7 @@ class DocumentJobCleanupTests(StaffTestCase):
                 reply = f"DONE {job.id}"
                 if partial_log:
                     _ = (folder / "brief.md").write_text(brief.prompt)
-                    source = home / f"rollout-{native}.jsonl"
+                    source = home / "sessions" / f"rollout-{native}.jsonl"
                     _ = CollectorFixture().write_codex_session(source, native)
                     records = source.read_text().splitlines()
                     records.insert(1, json.dumps({"type": "event_msg", "payload": {"type": "task_started"}}))

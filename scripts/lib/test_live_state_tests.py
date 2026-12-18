@@ -404,7 +404,7 @@ class Tests(TestCase):
             "from tempfile import TemporaryDirectory\n"
             "from unittest import TestCase\n"
             "from unittest.mock import patch\n"
-            "from scripts.astra import astra_roles, design_roles\n"
+            "from scripts.production import record_store, showrunner_state\n"
             "from scripts.lib import conf\n"
             "class Example(TestCase):\n"
             "    def restore(self):\n"
@@ -415,21 +415,20 @@ class Tests(TestCase):
             "    def setUp(self):\n"
             "        self.restore()\n"
             "        self.enterContext(patch.dict(os.environ, {'CONF_DIR': str(self.root / 'config')}))\n"
-            "        os.environ['DESIGN_ROLES_STATE'] = str(self.root / 'roles')\n"
+            "        os.environ['SHOWRUNNER_STATE_DIR'] = str(self.root / 'roles')\n"
             "    def test_roots(self):\n"
             "        conf.read('production')\n"
-            "        (design_roles.state_root() / 'role.json').read_bytes()\n"
-            "        (astra_roles.state_root() / 'role.json').read_bytes()\n"
+            "        (showrunner_state.state_root() / 'role.json').read_bytes()\n"
+            "        (record_store.state_root() / 'role.json').read_bytes()\n"
         )
-        finding, = self.findings(source)
-        self.assertEqual((finding.line, finding.access), (21, check.Access.STATE))
+        self.assertEqual(self.findings(source), [])
         live = source.replace("Path(self.enterContext(TemporaryDirectory())) / 'new'", "Path('/home/operator')")
         self.assertEqual([(item.line, item.access) for item in self.findings(live)],
                          [(19, check.Access.CONFIG), (20, check.Access.STATE), (21, check.Access.STATE)])
         replaced = source.replace(
             "        conf.read('production')",
             "        os.environ['CONF_DIR'] = '/etc'\n"
-            + "        os.environ['DESIGN_ROLES_STATE'] = '/home/operator/roles'\n"
+            + "        os.environ['SHOWRUNNER_STATE_DIR'] = '/home/operator/roles'\n"
             + "        conf.read('production')",
         )
         self.assertEqual([(item.line, item.access) for item in self.findings(replaced)],
@@ -442,7 +441,7 @@ class Tests(TestCase):
             "from tempfile import TemporaryDirectory\n"
             "from unittest.mock import patch\n"
             "from scripts.accounts import refusal_watch\n"
-            "from scripts.astra import astra_roles\n"
+            "from scripts.production import record_store\n"
             "from scripts.lib import conf\n"
             "def test_roots():\n"
             "    with TemporaryDirectory() as temporary:\n"
@@ -451,7 +450,7 @@ class Tests(TestCase):
                     "REFUSAL_WATCH_STATE_DIR=str(root)):\n"
             "            conf.read(Path('/etc/production.conf'))\n"
             "            refusal_watch.state_root().iterdir()\n"
-            "            astra_roles.state_root().iterdir()\n"
+            "            record_store.state_root().iterdir()\n"
             "            os.environ.update(CHANGED='fixture', CONF_DIR='/etc')\n"
             "            conf.read('production')\n"
         )

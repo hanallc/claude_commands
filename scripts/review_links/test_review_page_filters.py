@@ -129,7 +129,7 @@ class ReviewPageTests(ReviewPageFixture):
                                      [('Unit', unit.name), ('Showrunner', lead.name), ('Producer', producer.name)])
 
     def test_for_you_owner_leaves_service_keys_and_combined_rebuild_labels_unresolved(self) -> None:
-        cases: tuple[tuple[Literal['action', 'rebuild'], str], ...] = (('action', 'aws-unit'), ('rebuild', 'alice, bob'))
+        cases: tuple[tuple[Literal['action', 'rebuild'], str], ...] = (('action', PRICE_READ_REQUESTER), ('rebuild', 'alice, bob'))
         for kind, label in cases:
             with self.subTest(kind=kind):
                 member = replace(self.fixture.unit, name=label)
@@ -498,6 +498,53 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
         self.assertFalse(any(value.startswith(key+'/') for value in
                              review_page.waiting_items(console.NewsRequest(self.root))))
 
+    def test_restart_keeps_the_refusal_when_the_result_write_fails(self) -> None:
+        key = "page-owner/C1"
+        delivery, _ = review_page.submit(self.root, self.body(key, "question", "Which check passed?"), self.status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        with (patch.object(change_page, "send_to_staff", side_effect=change_page.FinalSendFailure("Offline")) as send,
+              patch.object(change_page, "alert_delivery_failures") as alert,
+              patch.object(self.status, "record_result_locked", side_effect=OSError("Disk full")),
+              redirect_stderr(io.StringIO()) as errors):
+            change_page.deliver(delivery, self.status)
+            change_page.recover_pending(change_page.DeliveryStatus(self.root))
+            change_page.recover_pending(change_page.DeliveryStatus(self.root))
+        send.assert_called_once()
+        alert.assert_called_once()
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertIn("Offline", errors.getvalue())
+        self.assertIn("Disk full", errors.getvalue())
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertIn("Question not delivered.", snapshot.body(key).decode())
+        self.assertEqual(snapshot.records[key].actions, ("question",))
+
+    def test_review_allows_one_new_change_ask_after_refusal(self) -> None:
+        key = "page-owner/C1"
+        words = "Which check passed?"
+        first, _ = review_page.submit(self.root, self.body(key, "question", words), self.status)
+        assert isinstance(first, change_page.MessageDelivery)
+        with (patch.object(change_page, "send_to_staff", side_effect=[change_page.FinalSendFailure("Offline"), None]),
+              redirect_stderr(io.StringIO())):
+            self.assertIsInstance(change_page.deliver_with_outcome(first, self.status), change_page.FailedDelivery)
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertEqual(snapshot.records[key].state, review_items.ReviewState.OPEN)
+        self.assertEqual(snapshot.records[key].actions, ("question",))
+        card = snapshot.body(key).decode()
+        self.assertIn("Question not delivered.", card)
+        self.assertIn('value="question"', card)
+        self.assertNotIn('value="later"', card)
+        fresh = self.card_body(snapshot, key, "question", words)
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send:
+            second, _ = review_page.submit(self.root, fresh, self.status, snapshot=snapshot)
+            assert isinstance(second, change_page.MessageDelivery)
+            self.assertNotEqual(first.attempt, second.attempt)
+            change_page.deliver(second, self.status)
+            change_page.recover_pending(change_page.DeliveryStatus(self.root))
+        send.assert_called_once()
+        current = review_page.build_snapshot(self.root)
+        self.assertEqual(current.records[key].state, review_items.ReviewState.WAITING)
+        self.assertNotIn('value="question"', current.body(key).decode())
+
     def test_validating_question_keeps_the_handoff_and_returns_the_answer(self) -> None:
         _ = self.enterContext(patch.object(the_list, "file_exchanges", side_effect=OSError("The List save failed.")))
         key = 'page-owner/C1'
@@ -521,25 +568,10 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
         fields = self.card_body(current, key, 'question', question)
         sent = cache.save(fields, self.status)
         self.assertEqual(sent.answer, 'question saved')
-        with patch.object(change_page, 'send_message', side_effect=RuntimeError('The recipient is offline.')):
-            self.deliver_review_message(sent.delivery, self.status)
-        self.assertEqual(self.fixture.messages, [])
+        self.deliver_review_message(sent.delivery, self.status)
         reopened_status = change_page.DeliveryStatus(self.root)
-        unsent = reopened_status.slots(check.page, check.row).question
-        assert isinstance(unsent, change_page.OpenQuestion)
-        self.assertIsInstance(unsent.delivery, change_page.DeliveryIntent)
-        self.assertEqual(cache.save(self.card_body(cache.get(), key, 'question', question), self.status).answer,
-                         'question saved')
-        capture = self.fixture.capture_message
-
-        def reject_alert(recipient: str, sender: str, message: str, **_options: str) -> None:
-            if 'delivery needs attention' in message:
-                raise RuntimeError('The alert recipient is offline.')
-            capture(recipient, sender, message)
-
-        with patch.object(change_page, 'send_message', new=reject_alert):
-            change_page.recover_pending(reopened_status)
-            change_page.recover_pending(reopened_status)
+        change_page.recover_pending(reopened_status)
+        change_page.recover_pending(reopened_status)
         self.assertEqual(len(self.fixture.messages), 1)
         target, _, message = self.fixture.messages[0]
         self.assertEqual(target, 'page-owner')
@@ -3142,7 +3174,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
     def test_ask_question_and_one_owner_answer_command_for_each_type(self) -> None:
         decisions = self.decisions()
         question = self.question()
-        ready = self.investigation()
+        ready = self.legacy_investigation()
         keys = (question,'page-owner/C1',f'investigation/{ready.owner}/{ready.id}',*decisions)
         for key in keys:
             with self.subTest(key=key):
@@ -3528,10 +3560,15 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
 
                 with patch.object(change_page, 'send_to_staff', new=reject_feedback):
                     with patch.object(atomic_file, 'write_bytes_atomic', new=fail_completion):
-                        change_page.recover_pending(change_page.DeliveryStatus(self.root))
+                        if action == "question":
+                            change_page.deliver(delivery, self.status)
+                        else:
+                            change_page.recover_pending(change_page.DeliveryStatus(self.root))
                     sends_before_recovery = original_sends
                     self.assertGreater(sends_before_recovery, 0)
-                    self.assertFalse(any(words in message for _, _, message in self.fixture.messages))
+                    self.assertEqual(any(words in message for _, _, message in self.fixture.messages), action == "question")
+                    if action == "question":
+                        self.assertEqual(sends_before_recovery, 1)
                     change_page.recover_pending(change_page.DeliveryStatus(self.root))
                     change_page.recover_pending(change_page.DeliveryStatus(self.root))
                 self.assertEqual(original_sends, sends_before_recovery)
@@ -3578,7 +3615,10 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
 
                 with patch.object(change_page, "send_message", new=relay):
                     with patch.object(atomic_file, "write_bytes_atomic", new=stop):
-                        change_page.recover_pending(change_page.DeliveryStatus(self.root))
+                        if case == "response":
+                            change_page.deliver(delivery, self.status)
+                        else:
+                            change_page.recover_pending(change_page.DeliveryStatus(self.root))
                     if case in ("investigation", "response"):
                         verdict = self.status.slots(delivery.page, delivery.row).verdict
                         assert isinstance(verdict, change_page.DeliveryIntent)
@@ -3595,7 +3635,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                                 self.assertEqual(replayed.attempt, delivery.attempt)
                     change_page.recover_pending(change_page.DeliveryStatus(self.root))
                 send_key = change_page.review_delivery_key(delivery.page.review_list, delivery.row, delivery.attempt)
-                self.assertEqual(seen, [send_key] * 2)
+                self.assertEqual(seen, [send_key] if case == "response" else [send_key] * 2)
                 if case == "investigation":
                     self.assertEqual(sum(words in message for message in sent.values()), 1)
                 self.assertIsInstance(self.status.slots(delivery.page, delivery.row).verdict, change_page.NoDelivery)
@@ -3635,6 +3675,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                     change_page.recover_pending(self.status)
                     change_page.recover_pending(self.status)
                     self.assertEqual(len(self.fixture.messages), 1)
+                    self.assertIn(change_page.UNSENT_QUESTION, self.fixture.messages[0][2])
                     self.assertIn(words, self.fixture.messages[0][2])
                     self.assertEqual(self.status.slots(check.page, row).question,
                                      replace(pending, delivery=change_page.NoDelivery()))
@@ -3655,7 +3696,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
 
                 with (patch.object(atomic_file, 'write_bytes_atomic', new=fail_result),
                       patch.object(atomic_file, 'write_text_atomic', new=fail_receipt)):
-                    change_page.recover_pending(change_page.DeliveryStatus(self.root))
+                    change_page.deliver(delivery, self.status)
                 self.assertEqual(len(self.fixture.messages), 1)
                 self.assertEqual(self.status.slots(delivery.page, row).question, pending)
                 self.assertEqual(receipt.exists(), failed_write != 'receipt and slots')

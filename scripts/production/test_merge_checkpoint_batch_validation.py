@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import redirect_stdout
+from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 from typing import final
@@ -20,6 +21,7 @@ from scripts.production.checkpoint_run_test_support import (
     GROUP_GATE, GROUP_MAIN, GROUP_X, GROUP_Y, GroupGateCall, MergeGroupBatchFixture, setUpModule as setUpModule,
 )
 from scripts.production.merge_checkpoint_test_support import STUB, invoke_checkpoint
+from scripts.production.production_doc import Production
 
 
 @final
@@ -406,7 +408,8 @@ if not changed.exists():
         def wake(production: str, branch: str, group_id: str, tip: str) -> None:
             wakes.append((production, branch, group_id, tip))
 
-        with self.gate(lambda _: self.red()), patch.object(land_queue, "wake_published", side_effect=wake):
+        with (self.gate(lambda _: self.red()), patch.object(land_queue, "wake_published", side_effect=wake),
+              patch.object(merge_checkpoint, "send_showrunner_message") as notice):
             result = self.batch(alpha, beta)
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -416,6 +419,10 @@ if not changed.exists():
         self.assertEqual({member.published_tip for member in group.members}, {tip})
         self.assertEqual(wakes, [(group.pinned.production, group.pinned.merge_branch, group.group_id, tip)])
         self.assertEqual(self.origin_tip(), self.start)
+        lines = [f"Published to production at {tip}."]
+        lines.extend(f"{member.row.unit} phase 2, row {member.title}, merge {member.completion_receipt}"
+                     for member in group.members)
+        notice.assert_called_once_with("example", "example", "\n".join(lines), "publish notice for example", urgent=True)
         self.assertCountEqual([line for line in result.stdout.splitlines() if line.startswith("send ")], [
             f"send {member.row.unit}: phase 2 published to production as {member.completion_receipt}, not on main; "
             + "wait for the on-main notice before the next step" for member in group.members
@@ -431,6 +438,74 @@ if not changed.exists():
         self.assertCountEqual([line for line in output.getvalue().splitlines() if line.startswith("send ")], [
             f"send {row.unit}: phase 2 on main {tip}; continue with the next step" for row in (alpha, beta)
         ])
+
+    def test_each_owner_gets_one_urgent_notice_after_promotion_even_if_the_group_resumes(self) -> None:
+        rows = self.row("alpha", 1), self.row("beta", 2), self.row("gamma", 3)
+        notices: list[tuple[str, str, bool]] = []
+
+        def parent(request: merge_checkpoint.MergeRequest) -> Production:
+            production = request.production
+            if isinstance(production, merge_checkpoint.GateProduction):
+                production = production.showrunner
+            if request.unit.name == "beta":
+                return replace(production, owner=replace(production.owner, name="familyplan"))
+            return production
+
+        def send(recipient: str, _sender: str, message: str, _failure_label: str, *, urgent: bool = False) -> bool:
+            self.assertIs(self.group().step, merge_group_record.Step.PROMOTED)
+            notices.append((recipient, message, urgent))
+            return True
+
+        with (self.gate(lambda _: self.red()),
+              patch.object(merge_checkpoint.MergeRequest, "parent_production", property(parent)),
+              patch.object(merge_checkpoint, "send_showrunner_message", side_effect=send)):
+            with patch.object(land_queue, "wake_published", side_effect=OSError("stop after promotion")):
+                stopped = self.batch(*rows)
+            self.assertEqual(stopped.returncode, 1, self.last_batch_output)
+            self.assertIs(self.group().step, merge_group_record.Step.PROMOTED)
+            self.assertEqual(len(notices), 2)
+            tip = self.origin_tip()
+            folder = self.checkout / ".git/checkpoint-completed" / tip
+            self.assertCountEqual([path.read_text() for path in folder.glob("owner-notice-*")],
+                                  [message + "\n" for _, message, _ in notices])
+            resumed = self.batch(*rows, approve=False)
+
+        self.assertEqual(resumed.returncode, 0, self.last_batch_output)
+        members = self.group().members
+        self.assertEqual(len(members), 3)
+        for owner, units in (("example", {"alpha", "gamma"}), ("familyplan", {"beta"})):
+            lines = [f"On main at {tip}."]
+            lines.extend(f"{member.row.unit} phase 2, row {member.title}, merge {member.completion_receipt}"
+                         for member in members if member.row.unit in units)
+            self.assertIn((owner, "\n".join(lines), True), notices)
+        self.assertEqual(len(notices), 2)
+
+    def test_a_held_promotion_sends_no_owner_notice(self) -> None:
+        alpha = self.row("alpha", 1)
+        hold = checkpoint_gate.Stop("promote", "held", "main moved", "retry")
+        with (self.gate(lambda _: self.red()), patch.object(merge_checkpoint, "promote", side_effect=hold) as promote,
+              patch.object(merge_checkpoint, "send_showrunner_message") as notice):
+            result = self.batch(alpha)
+        self.assertEqual(result.returncode, 1, self.last_batch_output)
+        promote.assert_called_once()
+        notice.assert_not_called()
+        self.assertEqual(self.origin_tip(), self.start)
+
+    def test_a_failed_owner_notice_leaves_no_receipt_and_the_group_finishes(self) -> None:
+        alpha = self.row("alpha", 1)
+        self.executable(self.bin / "send.py", STUB + """
+print("sender unavailable", file=sys.stderr)
+raise SystemExit(1)
+""")
+        self.env["MERGE_CHECKPOINT_SEND"] = str(self.bin / "send.py")
+        with self.gate(lambda _: self.red()), patch.object(merge_checkpoint, "child_runner", return_value="session:test"):
+            result = self.batch(alpha)
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.assertIn("publish notice for example: send.py: stderr: sender unavailable", self.last_batch_output)
+        self.outcomes(alpha=merge_bisect.Outcome.MERGED)
+        self.assertEqual(len(self.events("send.py")), 1)
+        folder = self.checkout / ".git/checkpoint-completed" / self.origin_tip()
+        self.assertEqual(list(folder.glob("owner-notice-*")), [])
 
     def test_a_push_with_no_connection_keeps_the_group_open_for_run_group(self) -> None:
         # List 2831 (Dec 14): a DNS fault failed a group push, and the stop told the units the showrunner would inspect it.

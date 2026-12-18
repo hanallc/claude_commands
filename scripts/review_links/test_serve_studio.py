@@ -2144,7 +2144,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         _, case, cache = self.review_save_fault_fixture()
         form = case.card_body(cache.get(), 'page-owner/C1', 'works', 'Keep the words.')
         stale = re.sub(r'revision=[^&]+', 'revision=old', form)
-        _ = write_config_fixture(conf.path("accounts"), "fault_bug.repeat_minutes=2\n")
+        _ = write_config_fixture(conf.path("review_links"), "save_fault.repeat_minutes=2\n")
         with patch.object(review_save_bug, "datetime", wraps=datetime) as clock:
             for minute in (0, 1, 2):
                 clock.now = Mock(return_value=datetime(2026, 6, 3, 12, tzinfo=timezone.utc) + timedelta(minutes=minute))
@@ -4117,14 +4117,14 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             self.assertEqual(status, 200, reply)
             self.assertNotIn(b"send_failure", reply)
             self.assertEqual(case.status.request_attempts, {})
-            self.assertTrue(case.status.has_deferred_questions())
-            change_page.recover_deferred_questions(case.status)
-            change_page.recover_deferred_questions(case.status)
+            self.assertTrue(case.status.has_deferred_studio_notices())
+            change_page.recover_deferred_studio_notices(case.status)
+            change_page.recover_deferred_studio_notices(case.status)
         first, retry = send.call_args_list
         self.assertEqual(first, retry)
         self.assertEqual(retry.args[0], row.item.owner)
         self.assertIn(words, cast(str, retry.args[2]))
-        self.assertFalse(case.status.has_deferred_questions())
+        self.assertFalse(case.status.has_deferred_studio_notices())
 
 
 if __name__ == "__main__":

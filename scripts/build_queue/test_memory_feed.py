@@ -1304,8 +1304,8 @@ document.getElementById("result").textContent =
                       eligibility=placement.TemporaryExclusion("daily_limit"))
         page = self.placement_wait_page("/fixture/claude_commands", (local, guest, aws))
         row, = page["waiters"]
-        self.assertIn("claude-aws: the daily spending limit is reached", row.get("candidate_reasons", ""))
-        self.assertIn("aws: the daily spending limit is reached", row.get("because", ""))
+        self.assertIn("claude-aws: the daily spending limit has no room for this gate now", row.get("candidate_reasons", ""))
+        self.assertIn("aws: the daily spending limit has no room for this gate now", row.get("because", ""))
 
     def test_running_gate_reasons_use_saved_eligibility_and_the_actual_machine(self) -> None:
         local, guest, scaler = gate_candidates(placement.AllowedHost())
@@ -1328,7 +1328,7 @@ document.getElementById("result").textContent =
             page = memory_feed.reading()
         assert isinstance(step.run, LiveBuildRun)
         row = next(row for row in page["walk"] if row["pid"] == step.run.pid)
-        self.assertEqual(row.get("because"), "mac-linux: the target is busy · aws: the daily spending limit is reached")
+        self.assertEqual(row.get("because"), "mac-linux: the target is busy · aws: the daily spending limit has no room for this gate now")
         cloud_rows = [row for row in (*page["walk"], *page["waiters"]) if row.get("kind") == "cloud"]
         self.assertEqual(len(cloud_rows), 2)
         for cloud in cloud_rows:
@@ -1389,8 +1389,8 @@ document.getElementById("result").textContent =
     def test_gate_wait_row_gives_one_reason_for_each_refused_target(self) -> None:
         aws = placement.TemporaryExclusion("daily_limit")
         for guest, because in ((placement.TemporaryExclusion("busy"),
-                                "mac-linux: the target is busy · aws: the daily spending limit is reached"),
-                               (placement.AllowedHost(), "aws: the daily spending limit is reached")):
+                                "mac-linux: the target is busy · aws: the daily spending limit has no room for this gate now"),
+                               (placement.AllowedHost(), "aws: the daily spending limit has no room for this gate now")):
             with self.subTest(guest=guest):
                 candidates = tuple(replace(candidate, eligibility=aws) if candidate.destination.target == "hana-gpu"
                                    else candidate for candidate in gate_candidates(guest))

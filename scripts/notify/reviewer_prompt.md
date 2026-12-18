@@ -18,6 +18,8 @@ Judge the draft against the Console text standard above. Apply the rules that fi
 
 Read the title and the point first. Determine why the text exists and what happens after each choice. For a reply or an answer, determine what the reader learns and whether an action follows.
 
+For an image caption, each line must say what Nate does and sees on the screen. Use words he understands without the work history.
+
 ### Verdict JSON
 
 Return only the verdict JSON. Keep the title empty and the action null. Use `send` with the original body when the draft passes. Use `rewrite` for a wording problem. Use `ask` for missing facts, with up to three questions for the writer. Keep questions empty on other verdicts.

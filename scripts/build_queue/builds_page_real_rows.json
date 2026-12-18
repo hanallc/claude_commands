@@ -360,7 +360,7 @@
    "targets": [
     "natedev"
    ],
-   "because": "mac-linux: the target is busy · aws: the daily spending limit is reached",
+   "because": "mac-linux: the target is busy · aws: the daily spending limit has no room for this gate now",
    "mac_text": "",
    "call": "gate.py --checkout . --tests-only",
    "about": "Runs every test module",

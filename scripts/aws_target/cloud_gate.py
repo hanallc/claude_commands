@@ -381,6 +381,10 @@ def fill_launch_time(path: Path, launch: dict[str, object], launch_time: str) ->
         launch['launched_at'] = launched_at
 
 
+def _is_full_gate(gate_job: StepJob | GateJobNotRecorded, mode: str) -> bool:
+    return run_cost.is_full_gate_step(gate_job.step) if isinstance(gate_job, StepJob) else mode == 'gate'
+
+
 def saved_gate_job(record: dict[str, object]) -> StepJob | GateJobNotRecorded:
     """Read the saved job for an attempt."""
     try:
@@ -881,8 +885,44 @@ def slow_module_seconds(modules: Sequence[str], vcpus: int) -> dict[str, float]:
     return {module: wall for module, (wall,) in zip(modules, rows, strict=True) if wall is not None}
 
 
-def module_run_estimate(seconds: Sequence[float], vcpus: int, factor: float) -> float:
-    estimate_s = max(max(seconds), sum(seconds) / vcpus) if seconds else 0.0
+def _full_gate_seconds(vcpus: int, affected: dict[str, float]) -> float:
+    """Measure whole AWS test runs. Exclude type checks alone and results from earlier boxes."""
+    count = conf.read_or_repository('test_times').whole('slowest.claude_commands.runs')
+    try:
+        with closing(sqlite3.connect(buildlog_index.read_only_path_uri(buildlog_index.index_path()), uri=True)) as connection:
+            rows = cast(list[tuple[str, float]], connection.execute("""
+                SELECT r.id, r.wall_s FROM gate_runs AS r
+                WHERE r.vcpus = ? AND r.max_jobs = ? AND r.status = 0 AND r.aborted = 0
+                  AND r.selection = 'full' AND r.step = 'gate' AND r.wall_s > 0 AND r.modules_run > 0
+                  AND r.src LIKE ?
+                  AND EXISTS (SELECT 1 FROM gate_modules WHERE run_id = r.id AND suite != 'types')
+                  AND NOT EXISTS (SELECT 1 FROM gate_modules WHERE run_id = r.id AND module_started_at IS NULL)
+                ORDER BY r.started_at DESC, r.id DESC LIMIT ?
+            """, (vcpus, vcpus, f'{store.CLOUD_GATE_PLACE}/%', count)).fetchall())
+            if not rows:
+                return 0.0
+            duration = median(wall for _, wall in rows)
+            if not affected:
+                return duration
+            modules = cast(list[tuple[str]], connection.execute("""
+                SELECT DISTINCT 'scripts/' || suite || '/' || module FROM gate_modules
+                WHERE run_id IN (SELECT value FROM json_each(?))
+            """, (json.dumps([run for run, _ in rows]),)).fetchall())
+    except (OSError, sqlite3.Error):
+        return 0.0
+    # Include new selected modules in both totals. Use the same peak history for both groups.
+    omitted = [module for module, in modules if module not in affected]
+    if len(omitted) == len(modules):
+        return 0.0
+    other = slow_module_seconds(omitted, vcpus)
+    if len(other) != len(omitted):
+        return 0.0
+    selected_s = sum(affected.values())
+    return duration * selected_s / (selected_s + sum(other.values()))
+
+
+def module_run_estimate(seconds: Sequence[float], vcpus: int, factor: float, *, full_run_s: float = 0.0) -> float:
+    estimate_s = max(max(seconds), full_run_s or sum(seconds) / vcpus) if seconds else 0.0
     return estimate_s * factor
 
 
@@ -1490,7 +1530,7 @@ class GateWorker:
         else:
             row.update({'availability_zone': zone, 'error_code': error_code, 'reason': reason})
         if launch is not None:
-            row.update({key: launch[key] for key in ('cheapest_zone', 'skipped_capacity_pauses') if key in launch})
+            row.update({key: launch[key] for key in ('cheapest_zone', 'skipped_capacity_pauses', 'dropped_offers') if key in launch})
         if launched_at is not None:
             row['launched_at'] = launched_at
         if result == 'launched':
@@ -1617,7 +1657,7 @@ class GateWorker:
                     print(f'Cloud gate tries {variant.instance_type} in {variant.zone} last during the capacity pause.',
                           flush=True)
             return ranked
-        full_run = run_cost.is_full_gate_step(gate_job.step) if isinstance(gate_job, StepJob) else mode == 'gate'
+        full_run = _is_full_gate(gate_job, mode)
         min_runs = values.whole('min_runs_per_instance_type') if full_run and not outside_daily_limit else 0
         type_runs = Counter(placement.finished_runs)
         def capacity_order(variant: GateLaunchVariant) -> tuple[bool, bool, bool, bool]:
@@ -1769,8 +1809,10 @@ class GateWorker:
         deferred_spot_variants: list[GateLaunchVariant] = []
         launch_placements: dict[GateLaunchVariant, dict[str, object]] = {}
         saved_placement = request.get(GATE_PLACEMENT)
+        gate_job = saved_gate_job(request)
         eligible = self.rank_variants(candidates, history_mode, live_prices, request_expiry=expires,
-            live_policy=offer_policy, deferred_spot_variants=deferred_spot_variants, launch_placements=launch_placements,
+            gate_job=gate_job, live_policy=offer_policy, deferred_spot_variants=deferred_spot_variants,
+            launch_placements=launch_placements,
             dropped_offers=self.dropped_offer_evidence,
             placement=None if saved_placement is None else run_cost.GatePlacement.from_payload(ledger.mapping(saved_placement)))
         if not eligible:
@@ -1826,6 +1868,13 @@ class GateWorker:
         can_split = (len(modules) > 1 and not request.get('imports')
                      and not request.get('deadline_part') and not request.get('retry_launch'))
         slow_history = cache(partial(slow_module_seconds, modules))
+        full_run = _is_full_gate(gate_job, history_mode)
+        affected = (gate_job.step if isinstance(gate_job, StepJob) else history_mode) == gate_routes.SuiteMode.TARGETED.value
+
+        @cache
+        def full_history(vcpus: int) -> float:
+            return _full_gate_seconds(vcpus, slow_history(vcpus) if affected else {})
+
         def place(estimate_factor: float) -> str | CloudDeclined | None:
             with_headroom = estimate_factor > 1.0
             fallback_variants: list[tuple[int, bool]] = []
@@ -1912,7 +1961,16 @@ class GateWorker:
                 history_run_s = seconds / factor if factor else 0.0
                 missing_s = min(history_run_s, history_run_s * vcpus / len(modules)) if modules else 0.0
                 times = {module: slow.get(module, missing_s) for module in modules} if slow or missing_s else {}
-                expected_run_s = module_run_estimate(list(times.values()), vcpus, estimate_factor) if slow else history_run_s
+                full_run_s = 0.0
+                if ((full_run or affected) and not request.get('split')
+                        and not request.get('deadline_part') and slow and len(slow) == len(modules)):
+                    full_run_s = full_history(vcpus)
+                    if self.clock() >= expires:
+                        skipped_for_time = True
+                        record_deadline(variants[offset:launch_end])
+                        break
+                expected_run_s = (module_run_estimate(list(times.values()), vcpus, estimate_factor, full_run_s=full_run_s)
+                                  if slow else history_run_s)
                 reserve_s = 0.0
                 if expected_run_s:
                     reserve_s = self.api.timeout_s + values.number('result_margin_s')

@@ -251,6 +251,47 @@ Send checks the transcript outside the message state lock and confirms only the 
 The conversation lock for a staff recipient waits at most the delivery timeout.
 If the wait expires, Send checks the key again before it queues a kept message.
 The kept message names the recipient's staff ID and retains its key.
+Send checks the key, recipient and text of a saved copy in a queue or batch.
+During a pause, Send checks only the latest saved text for that key and recipient in the current pause.
+For a match, even without a repeat window, Send returns `SKIPPED: one copy waits` with exit 0 and the saved wait.
+The first sender still owns an active send. A retry returns `PENDING` with exit 5.
+For a regular key, Send skips changed text inside the repeat window and keeps the first queued text.
+After the window expires or without a window, the latest text replaces the queued text.
+A producer batch skips changed text for a saved key.
+During a pause, Send skips changed text inside the repeat window and keeps both messages outside the window.
+Send automatically retries each kept Claude message for the staff member or the original conversation, including messages with a once-only key.
+Send retries a valid native address after a temporary lookup or socket error.
+A known staff member keeps the timer while offline.
+Send requires at least three absence checks over `session_batch_minutes` before it reports a missing recipient.
+Each check requires complete staff data, both machine rosters and no live session.
+An incomplete read or an unreachable peer resets the observation window.
+Send checks the original peer address after SSH recovers. The peer reports socket errors separately from absence.
+An incomplete staff read cannot consume a notice attempt for a missing row.
+When a complete read shows no staff row and an older message has no session ID, Send stops the timer.
+Send queues one notice and keeps the body for the next start.
+When SSH stays unavailable for the observation window, Send also stops retries for a removed staff row.
+It reports the missing staff record without claiming that the session ended.
+Send checks each message in a removed staff mailbox in turn.
+Send queues each notice once and retries it up to `delivery_copy_limit` times.
+A missing socket or EACCES also limits attempts to `delivery_copy_limit`.
+After that limit, the recipient can read the original message from the queue. Send queues one notice about the socket.
+When a staff row disappears, Send forwards the message to the saved director of a worker or unit.
+Otherwise, Send notifies the sender once with the summary or first line.
+Send keeps the body for a native session that resumes with the same ID after the observation window.
+A staff member can also read the saved body after a change of session.
+The retry timer transfers each parked peer message within the delivery timeout.
+Normal remote sends do not wait for these transfers. The peer saves each message for its normal queue reader.
+The sender removes the local copy only after the peer confirms storage.
+The peer removes the counter after acceptance or the last permitted copy. It removes the lock after each attempt.
+The peer retains up to `send_repeat_guard.max_keys` recent results to answer retries after a lost SSH reply.
+Each scan tries all marked mailboxes. A saved deadline sets the next wake time.
+Send retries a kept message when the conversation lock opens or the recipient ends a turn.
+If Send misses the event, a timer retries after 1, 2 and 4 minutes, up to the batch interval.
+An idle Codex thread needs no new turn for the timer to submit the queued message.
+Only submitted copies count toward `delivery_copy_limit` for each message and recipient.
+Send forwards a stopped or closed worker's message to its director on the first retry.
+At the limit, Send warns the director once or keeps the message as delivered-unconfirmed.
+Send records a director group as possibly delivered at the limit.
 A worker pass notice settles when Send returns `queued`.
 The send then writes a mark beside the lock file and starts `send.py deliver-kept STAFF_ID`.
 Each holder checks the mark after it releases the conversation lock.
@@ -685,7 +726,7 @@ New escalate holds retain their registered template and values.
   - `fingerprint(entry)` is the sha256 over the templates and every example's values and filled text.
   - An example stores no agent name (List 3021). Each value that names an agent (session, unit, producer, owner, agent, holder, an agent sender, a tab name) holds the marker `push_texts.SAMPLE_AGENT`. The fingerprint covers the marker, so a new duty holder or a rename ends no approval.
     `push_samples.example_values(example)` puts in the current name of the `sample-alert-message-agent` duty holder. `review.py texts`, `texts --ask` and `show` use it.
-    With no holder, `show` and `texts --ask` exit 2 with: "No showrunner holds sample-alert-message-agent, so the examples have no agent name. Run: agents duty move sample-alert-message-agent --to <showrunner>".
+    With no holder, `show`, `texts` and `texts --ask` exit 2 before any review with: "No showrunner holds sample-alert-message-agent, so the examples have no agent name. Run: agents duty move sample-alert-message-agent --to <showrunner>".
   - `listing(entries)` gives one line per entry, sorted by id: the id in one column, then its purpose. `shown(entry)` gives the entry's purpose, its template with the `{placeholders}` (Title, Session, Action, body, as the phone lays them out) and its first example filled through `render_entry`. `review.py list` and `review.py show <id>` print them with no network and no reviewer; an unknown id prints `No template named <id>.` and the list, and exits 1. `/nate`, `/nate help` and `/nate usage` print the `adhoc`, `silence` and `show` lines and then `review.py list`; `/nate show <id>` prints `review.py show <id>` (user request, 2026-10-21).
   - `REVIEWED_FILE` and `catalog()`, which loads `push_catalog.ENTRIES` and checks for unique ids and named examples.
 - `scripts/notify/push_catalog.py` holds every fixed phone text, from scripts and from nixos, each with realistic examples. A comment says where the examples come from. Entry ids include `shutdown.*`, `quota.*`, `rust.*`, `sweep.disk_floor` and `nixos.{disk_low,gpu_stopped,ups_battery,ups_shutdown}`.

@@ -26,6 +26,7 @@ class OffloadCommandTests(MacCommandFixture):
 
         self.assertEqual(result.returncode, 0, result.stdout)
         checkout = Path((self.stub_directory / "checkout-path").read_text())
+        self.assertEqual((checkout / "source.txt").read_bytes(), (self.repository / "source.txt").read_bytes())
         self.assertEqual((self.state_directory / "fetched/fixed-holder/report/result.txt").read_text(),
                          "fixture result\n")
         self.assertFalse((checkout / "target/debug/deps/old-build").exists(), result.stdout)

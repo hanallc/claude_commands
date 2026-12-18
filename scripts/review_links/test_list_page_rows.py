@@ -399,6 +399,27 @@ class ListPageTests(ListPageFixture):
 """, add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_saved_tell_shows_and_clears_who_has_the_words(self) -> None:
+        # List 680: the save result puts the note in the State cell, and an empty note removes it.
+        self.browser_action_sequence(r'''
+ const words=form.elements.words;
+ const note=()=>row.querySelector('[data-words-note]');
+ const send=async html=>{
+  words.value='Start the work.';words.dispatchEvent(new Event('input'));submit('tell');
+  finishPost({item_state:'Working',unread:'false',reply_chip:'answering',words_note_html:html});await flush();
+ };
+ await send('<small data-words-note>morty has your words since <time>09:41</time></small>');
+ check(note()?.getClientRects().length && note().textContent==='morty has your words since 09:41' &&
+  row.querySelector('td[data-label="State"]').contains(note()) && row.dataset.replyChip==='answering',
+  'The State cell names who has the words and since when.');
+ await send('<small data-words-note>morty has your words since <time>09:45</time></small>');
+ check(row.querySelectorAll('[data-words-note]').length===1 && note().textContent.endsWith('09:45'),
+  'A later Tell replaces the note.');
+ await send('');
+ check(!note(),'An empty note removes it.');
+''', reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_list_save_keeps_later_edits_and_ignores_a_response_after_reopen(self) -> None:
         self.browser_action_sequence(r'''
  const view=document.querySelector('[data-record-inline-view]');
@@ -1000,16 +1021,18 @@ class ListPageTests(ListPageFixture):
         self.assertNotIn(unknown, the_list.answerable_asks(opened, members))
         with patch.object(list_page, "counts_strip", return_value=""):
             markup = self.render_card_fixture(self.root / "reviews").decode()
-        self.assertEqual(markup.count("data-ask="), 1)
+        # List 678: an open Go request shows in the Studio Go box, not in the row.
+        self.assertEqual((markup.count("data-ask="), markup.count("data-go-card="), markup.count('id="go-requests"')), (0, 1, 1))
         self.assertIn("natemerge, the merge director of sdlc", text(without_role_colors(markup)))
-        self.assertRegex(markup, r'Pressing Go sends your go to <span[^>]*data-color-text="role.unit-director"[^>]*>natemerge</span>\.')
+        self.assertRegex(markup, r'Go sends your go to <span[^>]*data-color-text="role.unit-director"[^>]*>natemerge</span>\.')
         sent = "Go sent to natemerge. This log shows when natemerge starts and when it is done."
-        # The open Go box holds the line only in its template; the page shows it after the Go.
-        self.assertEqual((markup.count("<template data-go-sent>"), markup.count('class="list-go-sent"')), (1, 1))
+        # The card holds the Go and No lines only in its templates; the page shows one after the click.
+        self.assertEqual((markup.count('<template data-go-done="go">'), markup.count('class="list-go-sent"')), (1, 2))
         _ = the_list.give_go(MORTY.id, item.id, ask.ask_id, "0" * 32, source="nate")
         with patch.object(list_page, "counts_strip", return_value=""):
             markup = self.render_card_fixture(self.root / "reviews").decode()
         self.assertNotIn("data-ask=", markup)
+        self.assertNotIn('id="go-requests"', markup)
         self.assertIn("Go — nate: Merge needsme to main. → natemerge", text(without_role_colors(markup)))
         # List 1059: a given Go names where it went until the target starts it; then the log says it runs.
         self.assertEqual(text(without_role_colors(markup)).count(sent), 1)
@@ -1035,10 +1058,10 @@ class ListPageTests(ListPageFixture):
         entry = go_ledger.record(root, ask=ask, item=f"{MORTY.id}/{item.id}", recipients=(OWNER.id,),
                                  client="192.0.2.2", page="/console/list.html", moment=the_list.now())
         with patch.object(list_page, "counts_strip", return_value=""):
-            self.assertIn('data-ask="A1"', self.render_card_fixture(root).decode())
+            self.assertIn('data-go-card="A1"', self.render_card_fixture(root).decode())
             the_list.withdraw_ask(MORTY.id, item.id, ask.ask_id, "The merge is complete.", caller=MORTY)
             markup = self.render_card_fixture(root).decode()
-        self.assertNotIn('data-ask="A1"', markup)
+        self.assertNotIn('data-go-card="A1"', markup)
         self.assertIn("Ask A1 withdrawn", markup)
         self.assertIn("The merge is complete.", markup)
         with self.assertRaisesRegex(list_records.ListError, "This ask is no longer open"):
@@ -1060,8 +1083,50 @@ class ListPageTests(ListPageFixture):
                                config=False, requester=MORTY.id, source="morty")
         with patch.object(list_page, "counts_strip", return_value=""):
             markup = self.render_card_fixture(self.root / "reviews").decode()
-        self.assertIn(f'data-ask="{ask.ask_id}"', markup)
+        self.assertIn(f'data-go-card="{ask.ask_id}"', markup)
         self.assertIn("alpha-copy, a standalone session", re.sub(r"<[^>]+>", "", without_role_colors(markup)))
+
+    def test_go_requests_show_in_the_studio_box_and_no_closes_one(self) -> None:
+        # List 678: open Go requests show oldest first in a box above the filters. Needs me does not count them.
+        newer = self.add("Merge the needsme unit", number=1)
+        older = self.add("Push the test branch", number=2)
+        first = the_list.add_ask(MORTY.id, older.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Push the branch.",
+                                 why="The safety check refused the push.", config=False, requester=MORTY.id, source="morty",
+                                 details=list_records.GoRequestDetails(OTHER.id, "One test speed change."))
+        with patch.object(the_list, "now", return_value=the_list.now() + timedelta(minutes=5)):
+            _ = the_list.add_ask(MORTY.id, newer.id, kind=list_records.AskKind.GO, target=OWNER.id,
+                                 what="Merge needsme to main.", why="The merge needs nate's go.", config=False,
+                                 requester=MORTY.id, source="morty")
+        approval = the_list.add_ask(MORTY.id, newer.id, kind=list_records.AskKind.APPROVAL, target=OWNER.id,
+                                    what="Publish the key.", why="It needs nate.", config=False, requester=MORTY.id,
+                                    source="morty")
+        self.assertEqual(the_list.needs_me_asks(list_records.load(MORTY.id, newer.id), staff.snapshot()), (approval,))
+        root = self.root / "reviews"
+        with patch.object(list_page, "counts_strip", return_value=""):
+            markup = self.render_card_fixture(root).decode()
+        box = markup[markup.index('<h2 id="go-box-heading"'):markup.index("<div data-record-filters>")]
+        text = " ".join(re.sub(r"<[^>]+>", " ", box).split())
+        self.assertTrue(text.startswith("Waiting for your Go 2 oldest first · work stops until you answer Push the branch."), text)
+        self.assertLess(text.index("Push the branch."), text.index("Merge needsme to main."))
+        for words in ("Stops One test speed change.", "waits 0 min", "Item 2 · Push the test branch"):
+            self.assertIn(words, text)
+        self.assertEqual((text.count("Ask a question"), box.count('data-go-box-form="no"')), (2, 2))
+        self.assertEqual(markup.count('data-ask="'), 1)
+        self.assertIn(list_page.GO_SHOW_NOTE, markup)
+        token = list_page.signed_token(list_page.form_secret(root), MORTY.id, older.id, go_ledger.token_prefix(first.ask_id))
+        body = urlencode({"keeper": MORTY.id, "id": older.id, "ask": first.ask_id, "token": token, "page": "/console/"})
+        closed = list_page.save_go_no(root, body)
+        self.assertIs(closed.ask.state, list_records.GoState.CLOSED_NO)
+        with self.assertRaisesRegex(ValueError, "no longer open"):
+            _ = list_page.save_go_no(root, body)
+        with patch.object(change_page, "send_to_staff") as delivery:
+            list_page.deliver_go_no(closed)
+        self.assertEqual(delivery.call_args.args[0], OTHER.id)
+        self.assertIn("Drop this step.", cast(str, delivery.call_args.args[2]))
+        with patch.object(list_page, "counts_strip", return_value=""):
+            markup = self.render_card_fixture(root).decode()
+        box = markup[markup.index('<h2 id="go-box-heading"'):markup.index("<div data-record-filters>")]
+        self.assertEqual((box.count("data-go-card="), "Push the branch." in box), (1, False))
 
     def test_assigned_producer_receives_and_answers_a_legacy_list_question(self) -> None:
         status = change_page.DeliveryStatus(self.root / "reviews")
@@ -1098,7 +1163,10 @@ class ListPageTests(ListPageFixture):
                         change_page.recover_review_messages(status)
                     else:
                         list_page.deliver(asked)
-                with self.subTest(check="delivery"):
+                if recover:
+                    send.assert_not_called()
+                    self.assertIs(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.FAILED)
+                else:
                     send.assert_called_once_with(DWIGHT.id, claimed.message, claimed.message_id)
                     self.assertIs(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.SENT)
                 command = claimed.message.split("Answer with this command: ", 1)[1].splitlines()[0]
@@ -1115,7 +1183,7 @@ class ListPageTests(ListPageFixture):
                 self.assertEqual(answered.log[-1].source, DWIGHT.name)
                 self.assertEqual(answered.unread_since, NOW)
 
-    def test_restart_recovers_an_old_question_through_mortys_list_link(self) -> None:
+    def test_restart_fails_an_old_unsent_question_through_mortys_list_link(self) -> None:
         status = change_page.DeliveryStatus(self.root / "reviews")
         folder = list_records.folder(MORTY.id)
         linked = list_records.folder(OTHER.id)
@@ -1143,8 +1211,8 @@ class ListPageTests(ListPageFixture):
 
         with patch.object(change_page, "send_question", return_value=question_outcome()) as send:
             change_page.recover_review_messages(change_page.DeliveryStatus(status.root))
-        send.assert_called_once_with(DWIGHT.id, claimed.message, claimed.message_id)
-        self.assertIs(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.SENT)
+        send.assert_not_called()
+        self.assertIs(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.FAILED)
 
     def test_item_action_notices_go_to_the_keeper_when_the_producer_differs(self) -> None:
         root = self.root / "reviews"

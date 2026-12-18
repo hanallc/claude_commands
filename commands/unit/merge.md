@@ -66,7 +66,7 @@ Accept checkpoint notices only within the named production's authorization rules
 Record the source order, production, unit, phase, exact checkpoint hash, destination, priority, and required gates before dispatch.
 Apply the order showrunner's judgments under <MergeCheckpoint/> before execution.
 Only the showrunner of the named production authorizes its order.
-For sdlc, natedev, and builds, execute only an explicit showrunner land order; a unit notice only supplies queue information.
+For each production that this merge unit serves, execute only an explicit showrunner land order; a unit notice only supplies queue information.
 For hana, follow the showrunner's checkpoint order, holds, gate scope, and publication instructions.
 Return conflicts to the owning unit through the order's showrunner.
 Request a new exact hash after the unit resolves a conflict.
@@ -138,8 +138,8 @@ Other <WorkerRuns/> cancellation rules apply after rollout.
 
 | Command class | Worker destination |
 | --- | --- |
-| sdlc `land.sh`, `land_mac_ok.sh`, `queue_runner.sh` | Retained merge worker |
-| `merge_checkpoint.py --production sdlc` | Merge worker |
+| `land.sh`, `land_mac_ok.sh`, `queue_runner.sh` | Retained merge worker |
+| `merge_checkpoint.py --production <production>` | Merge worker |
 | `gate.py --checkout . --tests-only` | Gate worker |
 | Hana gate scripts through `copies.py run --repo <integration> --commit <sha>` | Gate worker at the recorded commit |
 | `verify.sh check`, `test`, `lint` | Gate worker |
@@ -188,7 +188,7 @@ The nightly run checks types.
 Require the reply to name the tested commit, commands, exit codes, and logs.
 Do not transfer a green result to a later tree without the production's existing proof rules.
 Return failures to the owning unit and showrunner with the failed command and evidence.
-For sdlc, the production's merge tests replace CI, smoke, and Mac-run steps.
+For the `~/.claude` repository, the production's merge tests replace CI, smoke, and Mac-run steps.
 </MergeGates>
 
 ## Bumps
@@ -250,7 +250,9 @@ Use `land_queue.py resume-group <id>` to request more runs after a search limit 
 ## Reporting
 
 <MergeReporting>
-Report to the order's showrunner: production, unit, phase, checkpoint, result, resulting tip, destination, and evidence paths.
+After successful promotion, the queue sends each owner showrunner an urgent notice with the main tip and row merge hashes.
+Without promotion, the notice names the branch and its tip.
+Report the production, unit, phase, checkpoint, result, tip, destination, and evidence paths to the order's showrunner.
 Include worker and dispatch identities, gate receipts, build artifacts, active holds, and the next authorized order when relevant.
 Use the production's existing reporting schedule.
 Route user reports through the order's showrunner.

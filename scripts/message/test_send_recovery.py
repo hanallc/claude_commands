@@ -169,26 +169,9 @@ class SendTests(SendFixture):
         self.assertFalse(send.queue_path(address).exists())
 
     def test_saved_director_expiry_blocks_recovery_after_an_archive_write_fails(self) -> None:
-        at = self.director_batch()
-        key, batch, _ = self.pending_director_group(at)
-        archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
-        address = send.staff_queue_key(self.staff_rows["recipient"].id)
-
-        def write(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
-            if path == archive:
-                entry = send.Message(address, "send.py", "Grouped messages", "Original report.", batch.receipt,
-                                     sent_header="", once_per_key=True, review_batch=True)
-                send.enqueue(entry, "Fixture queue entry", at, director_group=True)
-                raise OSError(errno.EIO, "Archive write failed")
-            write_text_atomic(path, text, new_file_mode=new_file_mode)
-
-        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
-              mock.patch.object(send, "write_atomic", side_effect=write)):
-            result = send.release_director_batch("recipient", force=True)
-        self.assertIn("Archive write failed", result.detail)
-        self.assertFalse(archive.exists())
+        at, key, batch, archive, address = self.prepare_expired_director_queue()
+        archive.unlink()
         self.assertEqual(review_hold.reserved_batch(key), batch)
-        self.assertEqual(self.relayed, [])
         self.check_expired_director_recovery(batch.receipt, address, at)
 
     def test_director_group_settles_a_receipt_before_reading_a_malformed_queue(self) -> None:
@@ -248,7 +231,7 @@ class SendTests(SendFixture):
         _ = archive.write_text(json.dumps(record), encoding="utf-8")
         self.assertFalse(send.recover_once(receipt))
 
-    def test_director_group_uses_the_scan_timeout_for_its_report(self) -> None:
+    def test_director_group_uses_one_scan_timeout_without_a_report(self) -> None:
         at = self.director_batch()
         key, batch, _ = self.pending_director_group(at)
         archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
@@ -263,14 +246,12 @@ class SendTests(SendFixture):
               redirect_stderr(io.StringIO())):
             result = send.release_director_batch("recipient", force=True)
         read_timeout.assert_called_once()
-        self.assertIn(f"Group {batch.id} is undeliverable.", result.detail)
-        self.assertEqual([entry["detail"] for entry in self.log() if entry.get("key") == batch.receipt],
-                         [result.detail])
-        notice, = self.relayed
-        self.assertIn(str(archive), notice.text)
-        self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
+        self.assertEqual(result.outcome, "kept")
+        self.assertEqual(review_hold.reserved_batch(key), batch)
+        self.assertFalse(archive.exists())
+        self.assertEqual(self.relayed, [])
 
-    def test_director_group_skips_a_malformed_legacy_sender_id(self) -> None:
+    def test_permanent_failure_retains_the_group_with_a_malformed_legacy_sender_id(self) -> None:
         at = self.director_batch()
         key = review_hold.BatchRecipientKey.director("recipient")
         self.session("second-sender", "Second sender")
@@ -281,64 +262,47 @@ class SendTests(SendFixture):
             urgent=False, wait=review_hold.BatchWait.DIRECTOR,
             generation=review_hold.director_batch_generation(key), director_owner=review_hold.director_batch_owner(key))
         _, batch, _ = self.pending_director_group(at)
-        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
+        with (mock.patch.object(send, "director_batch_receipt", return_value=send.DirectorBatchUndeliverable(
+                  "failed", "The original director process has exited.")),
+              mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
               redirect_stderr(io.StringIO())):
             result = send.release_director_batch("recipient", force=True)
         self.assertIn(f"Group {batch.id} is undeliverable.", result.detail)
         self.assertEqual([notice.key for notice in self.relayed],
                          [f"{batch.receipt}:undeliverable:staff:{sender}" for sender in ("fixture", "second-sender")])
-        self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
+        self.assertEqual(review_hold.reserved_batch(key), batch)
 
     def test_director_group_skips_the_report_if_archive_sync_fails_after_replacement(self) -> None:
-        at = self.director_batch()
-        key, batch, _ = self.pending_director_group(at)
-        archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
-        sync_folder = atomic_file.sync_folder
+        at, key, batch, archive, address = self.prepare_expired_director_queue()
+        sync = atomic_file.sync_folder
 
-        def sync(folder: Path) -> None:
-            if folder == archive.parent and archive.is_file():
-                raise OSError(errno.EIO, "Fixture archive directory sync failed")
-            sync_folder(folder)
+        def fail_sync(path: Path) -> None:
+            if path == archive.parent:
+                raise OSError(errno.EIO, "Fixture archive sync failed")
+            sync(path)
 
         with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
               redirect_stderr(io.StringIO()) as errors):
-            with mock.patch.object(atomic_file, "sync_folder", side_effect=sync):
+            with mock.patch.object(send, "sync_folder", side_effect=fail_sync):
                 result = send.release_director_batch("recipient", force=True)
-            self.assertIn("new content visible; durability unconfirmed", result.detail)
-            saved = send.as_dict(send.loads(archive.read_text()))
-            self.assertIs(saved.get("relay_limit_reached"), True)
-            self.assertNotIn("reported", saved)
+            self.assertIn("Fixture archive sync failed", result.detail)
             self.assertEqual(review_hold.reserved_batch(key), batch)
-            retry = send.release_director_batch("recipient", force=True)
-        self.assertEqual(retry.detail, "the archived group is settled")
-        self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
+            self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "kept")
+            self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "skipped")
+        self.assertIn("Original report.", send.pending(address))
         self.assertEqual(errors.getvalue(), "")
         self.assertEqual(self.relayed, [])
-        self.assertFalse(any(entry.get("key") == batch.receipt for entry in self.log()))
 
-    def test_director_group_settles_after_a_notice_uses_the_deadline(self) -> None:
+    def test_director_group_does_not_attempt_a_notice_after_expiry(self) -> None:
         at = self.director_batch()
         key, batch, _ = self.pending_director_group(at)
-        real_monotonic = time.monotonic
-        elapsed = 0.0
-        send_notice = send.send
-
-        def notify(options: send.Options) -> send.Result:
-            nonlocal elapsed
-            result = send_notice(options)
-            elapsed += operation_deadline.remaining() + 0.01
-            return result
-
         with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
-              mock.patch.object(time, "monotonic", side_effect=lambda: real_monotonic() + elapsed),
-              mock.patch.object(send, "send", side_effect=notify) as notice,
-              operation_deadline.within(real_monotonic() + 40)):
+              mock.patch.object(send, "send", side_effect=TimeoutError) as notice,
+              operation_deadline.within(time.monotonic() + 40)):
             result = send.release_director_batch("recipient", force=True)
-        notice.assert_called_once()
-        self.assertIn(f"Group {batch.id} is undeliverable.", result.detail)
-        self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
-        delivered, = self.relayed
-        self.assertEqual(delivered.key, f"{batch.receipt}:undeliverable:staff:fixture")
+        notice.assert_not_called()
+        self.assertEqual(result.outcome, "kept")
+        self.assertEqual(review_hold.reserved_batch(key), batch)
 
     def test_director_group_notifies_the_second_sender_after_the_first_notice_fails(self) -> None:
         at = self.director_batch()
@@ -356,44 +320,31 @@ class SendTests(SendFixture):
                 first_failure()
             return send_notice(options)
 
-        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
+        with (mock.patch.object(send, "director_batch_receipt", return_value=send.DirectorBatchUndeliverable(
+                  "failed", "The original director process has exited.")),
+              mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
               mock.patch.object(send, "send", side_effect=notify)):
             result = send.release_director_batch("recipient", force=True)
         first_failure.assert_called_once()
-        self.assertIn(f"Group {batch.id} is undeliverable.", result.detail)
+        self.assertIn("Fixture notice lock failed", result.detail)
         self.assertEqual([notice.key for notice in self.relayed], [second])
-        self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
+        self.assertEqual(review_hold.reserved_batch(key), batch)
+        _ = send.release_director_batch("recipient", force=True)
+        self.assertEqual([notice.key for notice in self.relayed], [second, first])
+        self.assertFalse(review_hold.has_producer_batch(key))
 
-    def test_director_group_timer_clears_the_expired_queue_and_does_not_repeat_the_report(self) -> None:
-        at = self.director_batch()
-        key, batch, _ = self.pending_director_group(at, owner_alive=True, ready=True)
-        self.assertEqual(self.send_director("Next report.").outcome, "kept")
+    def test_director_group_timer_recovers_a_legacy_expiry_without_a_report(self) -> None:
+        at, key, batch, archive, address = self.prepare_expired_director_queue()
         timers = FakeProducerTimers(self.root)
-        archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
-        address = send.staff_queue_key(self.staff_rows["recipient"].id)
-        queue = send.queue_path(address)
-
-        def write(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
-            write_text_atomic(path, text, new_file_mode=new_file_mode)
-            if path == archive:
-                entry = send.Message(address, "send.py", "Grouped messages", "Original report.", batch.receipt,
-                                     sent_header="", once_per_key=True, review_batch=True)
-                send.enqueue(entry, "Fixture queued the group during archive creation", at, director_group=True)
-
-        with (mock.patch.object(send, "write_atomic", side_effect=write),
-              mock.patch.object(send, "now", return_value=at + timedelta(seconds=40))):
-            self.assertEqual(send.main(timers.active_callbacks()[-1].callback), send.EXIT["failed"])
-        self.assertFalse(queue.exists())
-        reports = [entry for entry in self.log() if entry.get("key") == batch.receipt]
-        self.assertEqual(len(reports), 1)
-        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=1000)),
-              redirect_stderr(io.StringIO()) as errors):
-            self.assertEqual(send.main(timers.active_callbacks()[-1].callback), 0)
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(send.main(timers.active_callbacks()[-1].callback), send.EXIT["kept"])
+            self.assertFalse(archive.exists())
+            self.assertEqual(review_hold.reserved_batch(key), batch)
+            self.assertEqual(send.main(timers.active_callbacks()[-1].callback), send.EXIT["skipped"])
+        self.assertIn("Original report.", send.pending(address))
         self.assertEqual(errors.getvalue(), "")
-        self.assertEqual([entry for entry in self.log() if entry.get("key") == batch.receipt], reports)
-        notice, delivered = self.relayed
-        self.assertIn("Your grouped message is undeliverable.", notice.text)
-        self.assertIn("Next report.", delivered.text)
+        self.assertEqual(self.relayed, [])
         self.assertFalse(review_hold.has_producer_batch(key))
 
     def test_director_group_expires_a_ready_claim_and_sends_the_next_group(self) -> None:
@@ -403,14 +354,10 @@ class SendTests(SendFixture):
         timers = FakeProducerTimers(self.root)
         with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=40)),
               redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
-            self.assertEqual(send.main(timers.active_callbacks()[-1].callback), send.EXIT["failed"], output.getvalue())
-        archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
-        self.assertTrue(archive.is_file())
-        self.assertIn(batch.id, errors.getvalue())
-        report, = [entry for entry in self.log() if entry.get("key") == batch.receipt]
-        self.assertEqual(report["detail"], errors.getvalue().strip())
-        notice, = self.relayed
-        self.assertIn("Your grouped message is undeliverable.", notice.text)
+            self.assertEqual(send.main(timers.active_callbacks()[-1].callback), send.EXIT["kept"], output.getvalue())
+        self.assertEqual(review_hold.reserved_batch(key), batch)
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(self.relayed, [])
         late = send.DirectRelayClaim(batch.receipt, "session:recipient", text.removeprefix("Batch receipt: "))
         write = mock.Mock(side_effect=AssertionError("the expired owner started a write"))
         with self.assertRaisesRegex(ValueError, "the relay no longer owns the key"):
@@ -419,12 +366,14 @@ class SendTests(SendFixture):
         with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=1000)),
               redirect_stdout(io.StringIO()) as output):
             self.assertEqual(send.main(timers.active_callbacks()[-1].callback), 0, output.getvalue())
-        delivered, = self.relayed[1:]
+        original, delivered = self.relayed
+        self.assertEqual(original.key, batch.receipt)
+        self.assertIn("Original report.", original.text)
         self.assertNotEqual(delivered.key, batch.receipt)
         self.assertIn("Next report.", delivered.text)
         self.assertFalse(review_hold.has_producer_batch(key))
 
-    def test_newer_group_timer_sends_after_archiving_the_older_group(self) -> None:
+    def test_newer_group_timer_sends_while_the_older_group_waits_for_retry(self) -> None:
         at = self.director_batch()
         key, batch, _ = self.pending_director_group(at, owner_alive=True, ready=True)
         due = at + timedelta(minutes=15)
@@ -437,14 +386,14 @@ class SendTests(SendFixture):
 
         with (mock.patch.object(send, "now", return_value=due),
               redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO())):
-            self.assertEqual(send.main(timer.callback), send.EXIT["failed"])
-            self.assertIn(f"Group {batch.id} is undeliverable.", output.getvalue())
+            self.assertEqual(send.main(timer.callback), send.EXIT["kept"])
+            self.assertNotIn("undeliverable", output.getvalue())
             self.assertEqual(send.main(timer.callback), send.EXIT["skipped"])
-        archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
-        self.assertTrue(archive.is_file())
-        notice, delivered = self.relayed
-        self.assertIn("Your grouped message is undeliverable.", notice.text)
+        delivered, = self.relayed
         self.assertIn("Newer report due at the old relay limit.", delivered.text)
+        self.assertEqual(review_hold.reserved_batch(key), batch)
+        self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "sent")
+        self.assertEqual(self.relayed[-1].key, batch.receipt)
         self.assertFalse(review_hold.has_producer_batch(key))
 
     def test_director_group_settles_when_the_message_log_is_unwritable(self) -> None:
@@ -475,7 +424,7 @@ class SendTests(SendFixture):
                                                                   log_written=True, stderr_written=False)
         write.assert_called_once()
 
-    def test_the_session_start_hook_records_an_undeliverable_group_in_the_message_log(self) -> None:
+    def test_the_session_start_hook_keeps_an_unconfirmed_group(self) -> None:
         at = self.director_batch()
         key, batch, _ = self.pending_director_group(at)
         self.staff_rows["recipient"] = replace(self.staff_rows["recipient"], current_session=staff.StaffId("resumed"))
@@ -492,16 +441,10 @@ class SendTests(SendFixture):
               open(os.devnull, "w") as discarded, redirect_stdout(discarded), redirect_stderr(discarded)):
             _ = shutdown.main(command[2:])
         archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
-        self.assertTrue(archive.is_file())
-        reports = [entry for entry in self.log() if entry.get("key") == batch.receipt]
-        self.assertEqual(len(reports), 1)
-        report, = reports
-        self.assertEqual(report["outcome"], "failed")
-        self.assertIn(batch.id, str(report["detail"]))
-        self.assertIn(str(archive), str(report["detail"]))
-        self.assertFalse(review_hold.has_producer_batch(key))
-        notice, = self.relayed
-        self.assertIn("Your grouped message is undeliverable.", notice.text)
+        self.assertFalse(archive.exists())
+        self.assertEqual(review_hold.reserved_batch(key), batch)
+        self.assertEqual(self.relayed, [])
+        self.assertFalse(any(entry.get("key") == batch.receipt for entry in self.log()))
 
     def test_director_group_releases_once_with_each_sender_and_time(self) -> None:
         at = self.director_batch()
@@ -1034,16 +977,39 @@ class SendTests(SendFixture):
         self.assertEqual(self.send_director("Report with an unknown result.").outcome, "kept")
         self.outcome = send.UncertainRelayDelivery("failed", "fixture lost reply")
         result = send.release_director_batch("recipient", force=True)
-        self.assertEqual(result.outcome, "failed", result.detail)
+        self.assertEqual(result.outcome, "kept", result.detail)
         key = review_hold.BatchRecipientKey.director("recipient")
         reservation = review_hold.reserved_batch(key)
-        self.assertIsInstance(reservation, review_hold.ReservedMessageBatch)
-        self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "pending")
-        self.assertEqual(review_hold.reserved_batch(key), reservation)
-        self.assertEqual(len(self.relayed), 1)
-        self.assertEqual(send.release_director_batch("recipient", stopped=True).outcome, "pending")
-        self.assertEqual(review_hold.reserved_batch(key), reservation)
-        self.assertFalse(send.queue_path("session-recipient").exists())
+        assert isinstance(reservation, review_hold.ReservedMessageBatch)
+        self.assertFalse(key.state_path.with_suffix(".undeliverable").exists())
+        self.assertFalse(send.once_accepted(reservation.receipt))
+        self.assertEqual([row["outcome"] for row in self.log() if row.get("key") == reservation.receipt], ["kept"])
+        self.outcome = send.Result("sent", "fixture delivered")
+        retry = send.release_director_batch("recipient", force=True)
+        self.assertEqual(retry.outcome, "sent", retry.detail)
+        self.assertEqual([message.key for message in self.relayed], [reservation.receipt] * 2)
+        self.assertEqual(self.relayed[0].text, self.relayed[1].text)
+        self.assertFalse(review_hold.has_producer_batch(key))
+        self.assertTrue(send.once_accepted(reservation.receipt))
+
+    def test_retired_directors_group_reaches_the_supervisor_after_expiry(self) -> None:
+        at = self.director_batch()
+        self.session("supervisor", "Supervisor", listen=True)
+        supervisor = replace(self.staff_rows["supervisor"], kind="showrunner", unit_type=staff.NotUnit())
+        self.staff_rows["supervisor"] = supervisor
+        key, batch, _ = self.pending_director_group(at)
+        retired = replace(self.staff_rows.pop("recipient"), parent=staff.ReportsTo(supervisor.id))
+        with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=41)),
+              mock.patch.object(send, "director_generation_ended", return_value=True)):
+            first = send.release_director_batch("recipient", force=True, retired=retired)
+            self.assertEqual(first.outcome, "kept", first.detail)
+            self.assertEqual(review_hold.reserved_batch(key), batch)
+            result = send.release_director_batch("recipient", force=True, retired=retired)
+        self.assertEqual(result.outcome, "sent", result.detail)
+        delivered, = self.relayed
+        self.assertEqual(delivered.to, f"uds:{self.root / 'supervisor.sock'}")
+        self.assertIn("Original report.", delivered.text)
+        self.assertFalse(review_hold.has_producer_batch(key))
 
     def test_director_group_delivers_a_newer_batch_while_the_oldest_receipt_is_unconfirmed(self) -> None:
         at = self.director_batch()

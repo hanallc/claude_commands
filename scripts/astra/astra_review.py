@@ -17,9 +17,9 @@ except FileNotFoundError:
     pass
 
 import os
+import shlex
 import subprocess
 import sys
-import time
 from tempfile import mkdtemp
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
@@ -30,14 +30,12 @@ from pathlib import Path
 from threading import Lock
 from typing import cast
 
-from scripts.astra import astra_work, design_roles  # noqa: E402
+from scripts.astra import astra_work  # noqa: E402
 from scripts.herdr import herdr, herdr_types, pane_launch, worker_panes
 from scripts.lib import file_lock, unit_runs
 from scripts.agents import remote
 from scripts.production import staff, worker
-from scripts.production.development_roles import (
-    base_kind, document_job_admits, document_job_caller_kind, is_test_kind, live_document_jobs_enabled,
-)
+from scripts.production.development_roles import base_kind, document_job_caller_kind
 from scripts.direct import progress_history, recorder_state
 from scripts.lib.atomic_file import write_text_atomic
 
@@ -173,35 +171,20 @@ def read_review_caller() -> staff.StaffRow | ReviewCaller | ReviewCallerReadFail
 
 
 def fresh_review_route(caller: staff.StaffRow | ReviewCaller | ReviewCallerReadFailed) -> staff.StaffRow | None:
-    if isinstance(caller, staff.StaffRow) and document_job_admits(caller.kind):
+    if isinstance(caller, staff.StaffRow) and document_job_caller_kind(caller.kind):
         return caller
     return None
 
 
-def read_cutover_review_caller() -> staff.StaffRow | ReviewCaller | ReviewCallerReadFailed:
-    """Check local test membership before reading the live setting."""
-    try:
-        native = staff.runtime_id()
-        local = staff.local_snapshot().by_current_session(native) if native else None
-    except (OSError, ValueError, staff.StaffRefused):
-        local = None
-    if local is not None and is_test_kind(local.kind) and document_job_caller_kind(local.kind):
-        return local
-    return read_review_caller() if live_document_jobs_enabled() else ReviewCaller.UNREAD
-
-
 def fresh_review(folder: Path, prompt: str, cwd: Path, caller: staff.StaffRow,
-                 *, documents: tuple[Path, ...] = ()) -> int | None:
+                 *, documents: tuple[Path, ...] = ()) -> int:
     """Start the explicit read-only Astra profile and report its receipt folder."""
     from scripts.production import document_job
 
     revisions = tuple(astra_work.job_input_revision(cwd, folder, str(document)) for document in documents)
     brief = astra_work.DocumentBrief(caller.id, str(folder), "reviewer", "", str(cwd), prompt, revisions, ())
     identity = astra_work.document_job_id(caller.id, str(folder))
-    try:
-        _ = staff.reserve_document_job_host(caller, identity, brief.digest, remote.local_machine())
-    except staff.DocumentJobsClosed:
-        return None
+    _ = staff.reserve_document_job_host(caller, identity, brief.digest, remote.local_machine())
     print(f"Review run {folder}", flush=True)
     job = document_job.open_document_job(folder, brief, caller, explicit_astra=True)
     if isinstance(job.outcome, astra_work.DocumentJobOutcome):
@@ -274,9 +257,8 @@ def run_review(review: Path, prompt: str, log: Path, *, cwd: Path | None = None,
             evidence = prepare_evidence()
             fresh_prompt = evidence.prompt
             documents += evidence.documents
-        result = fresh_review(folder, fresh_prompt, (cwd or Path.cwd()).resolve(), route, documents=documents)
-        if result is not None:
-            return result
+        with staff_open_lock:
+            return fresh_review(folder, fresh_prompt, (cwd or Path.cwd()).resolve(), route, documents=documents)
     target = "consultation-pane"
     if (isinstance(caller, staff.StaffRow) and base_kind(caller.kind) in ("unit", "showrunner")
             and isinstance(worker_panes.enrolled_worker_owner(caller), worker_panes.OrdinaryWorkerOwner)):
@@ -287,7 +269,13 @@ def run_review(review: Path, prompt: str, log: Path, *, cwd: Path | None = None,
         return _managed_review(review, log, target, cwd if cwd is not None else Path.cwd(), dispatch_lock)
 
 
-submitted_review = design_roles.submitted_review
+def submitted_review(reply: Path, run: Path) -> None:
+    root = Path(__file__).resolve().parents[2]
+    command = [str(root / "scripts/lib/py"), str(root / "scripts/astra/astra_review.py"), "--read", str(reply),
+               "--run-directory", str(run)]
+    print(f"Submitted: {reply}")
+    print("End this turn. Read the review after the hook reports completion.")
+    print(shlex.join(command))
 
 
 def read_review(reply: Path, run: Path) -> int:
@@ -308,36 +296,6 @@ def read_review(reply: Path, run: Path) -> int:
     print(result.text.strip())
     print(f"\nSaved: {reply}")
     return 0
-
-
-def held_review(design: design_roles.HeldDesign, focus: str, work: astra_work.PhaseWork | astra_work.StandaloneWork) -> int:
-    reviewer = next(instance for instance in design.roles if instance.role == "reviewer")
-    if not isinstance(reviewer.lifecycle, (design_roles.RoleOpen, design_roles.RolePausedForMove)):
-        print(f"astra_review: held reviewer unavailable: {type(reviewer.lifecycle).__name__}", file=sys.stderr)
-        return 1
-    if isinstance(work, astra_work.PhaseWork):
-        if (not isinstance(design.binding, design_roles.DesignBoundToPhase)
-                or Path(design.binding.run_directory) != Path(work.run_directory)
-                or design.binding.phase != work.phase_id):
-            print("astra_review: held reviewer needs an idle rebind to the supplied phase", file=sys.stderr)
-            return 1
-    folder = design_roles.design_directory(design.placement.design_id)
-    request = folder / f"review-request-{os.getpid()}-{time.time_ns()}.txt"
-    try:
-        if isinstance(work, astra_work.StandaloneWork) and isinstance(design.binding, design_roles.DesignBoundToPhase):
-            _ = astra_work.phase_work(design.binding.run_directory, design.binding.phase)
-        write_text_atomic(request, f"Review {design.document}.\nFocus: {focus}\n")
-        submitted = design_roles.resume(design.placement.design_id + "/reviewer", request)
-        submitted_review(submitted.reply, submitted.run)
-        return 0
-    except recorder_state.OldRecorderState as error:
-        print(error, file=sys.stderr)
-        return 1
-    except (OSError, ValueError) as error:
-        print(f"astra_review: held reviewer busy or unavailable: {str(error).replace(chr(10), ' ')}", file=sys.stderr)
-        return 1
-    finally:
-        request.unlink(missing_ok=True)
 
 
 def main(arguments: list[str]) -> int:
@@ -381,28 +339,19 @@ def main(arguments: list[str]) -> int:
         print(f"astra_review: no document at {arguments[0]}", file=sys.stderr)
         return 2
     focus = " ".join(arguments[1:]).strip()
-    caller = read_cutover_review_caller() if os.environ.get("HERDR_PANE_ID") else ReviewCaller.UNREAD
-    if isinstance(caller, staff.StaffRow) and document_job_caller_kind(caller.kind):
+    caller = read_review_caller() if os.environ.get("HERDR_PANE_ID") else ReviewCaller.UNREAD
+    if (route := fresh_review_route(caller)) is not None:
         try:
             root = unit_runs.ASTRA_RUN_ROOT.resolve()
             root.mkdir(mode=0o700, parents=True, exist_ok=True)
             folder = Path(mkdtemp(prefix="consultation-", dir=root))
             checkout = Path.cwd().resolve() if document.is_relative_to(Path.cwd().resolve()) else document.parent
             prompt = review_assignment_prompt(folder, document, focus, work)
-            result = fresh_review(folder, prompt, checkout, caller, documents=(document,))
-            if result is not None:
-                return 0 if result is worker.DispatchSubmission.SUBMITTED else result
-            folder.rmdir()
+            result = fresh_review(folder, prompt, checkout, route, documents=(document,))
+            return 0 if result is worker.DispatchSubmission.SUBMITTED else result
         except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
             print(f"astra_review: {error}", file=sys.stderr)
             return 1
-    try:
-        held = design_roles.held_document(document)
-    except (OSError, ValueError) as error:
-        print(f"astra_review: held reviewer unavailable: {error}", file=sys.stderr)
-        return 1
-    if isinstance(held, design_roles.HeldDesign):
-        return held_review(held, focus, work)
     label = workers_label()
     if not isinstance(label, str):
         said = tail(label.stderr or label.stdout)

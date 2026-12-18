@@ -1,4 +1,4 @@
-"""The session root in the one unused-folder sweep (List 2828, bob's rule set m2196).
+"""The session root in the one unused-folder sweep (List 2828, the producer's rule set m2196).
 
 A session folder is <session root>/<folder> (scripts/lib/session_folder.py). The sweep does not read a dot name,
 claude-<uid> (tmp_sweep) or run (unit_runs). An unreadable folder is skipped.
@@ -28,7 +28,7 @@ stamp (finished_output.form_last_used, as on /build). No rule reads ctime. Large
 
 Session rows stay report rows until the session proof record exists, as the Mac rows wait for the macOS
 sandbox proof (scripts/lib/removal_proof.py). Run `removal_proof.py prove session <list> <list> <list>` after the
-tests are on main and testcut passed three report runs in a row. With the record and
+tests are on main and three report runs in a row passed. With the record and
 removal.mode=remove, removal holds the folder lock, checks each rule again, and removes through
 removal_guard.check_session.
 """

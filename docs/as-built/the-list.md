@@ -6,6 +6,14 @@ The owner is a showrunner, a unit or a producer (List 1114).
 A unit or showrunner can use `the_list.py update` on its own item (List 1674).
 It can change only the latest status, next step and ETA.
 The List checks the saved owner under the write lock and names the caller in the log.
+
+Writers take the question owner lock first, then the destination lock, then the List lock.
+A writer that already holds the destination lock tries the owner lock without waiting.
+A List message save takes its question locks before the owner lock.
+A writer that holds an owner lock tries a question lock without waiting.
+A writer with only the List lock takes the owner lock second, also without waiting.
+If the owner lock is busy, the error names the item and owner and asks the caller to retry.
+
 If the configured List folder has no such item, an owner update uses a unique legacy folder that holds it.
 The owner update counts links to the same folder once.
 It reads and saves the item with the physical folder's keeper.
@@ -34,6 +42,8 @@ The shared Console text check allows one model refusal per draft. Use the feedba
 The fixed text rules and length limits apply on each call. A successful save clears the refusal.
 Review answers use the saved item and exchange as the draft identity.
 Image captions, change text, nightly candidates, and For You decision text also use the shared check.
+The image caption check covers the title, Look for lines, picture names, and all three review answers together.
+Only the linked List number can appear in the caption.
 The List commands save the unit name when `add` or `update` receives a known unit staff ID.
 The List keeps any other unit text as written.
 Studio and List show the staff name for a stored unit ID when the staff snapshot has that row.
@@ -70,9 +80,15 @@ The item shows when it entered its current state.
 
 Studio reuses each producer's availability check for `list.producer_availability_seconds`.
 A session change requires a new check.
+A question on a linked work card uses the same conversation as a question on the List item.
+The List saves the words and the recipient before delivery.
+The recipient uses `the_list.py answer` with the item, keeper and question ID.
+The conversation gives the recipient the turn until the reply arrives.
+An open question on another card can keep the turn with its recipient.
+
 Ask checks live availability before it saves a new question.
-It uses the producer when available and the List keeper otherwise.
-Ask a follow-up sends to the item owner. If the owner is unavailable, it sends to the List keeper.
+It uses the producer when available and the List producer otherwise.
+Ask a follow-up sends to the item owner. If the owner is unavailable, it sends to the List producer.
 Mark read with words and Tell use the same recipient in the same box.
 A question stays Working while it waits for the reply.
 The saved recipient can answer from the List command.
@@ -164,6 +180,7 @@ An Enhancement title states the new ability. Put results and details in the stat
 The List checks new and changed titles against `max_chars.title`. The default limit is 200 characters.
 New item checks the first line with words before it creates a Review record.
 A List item from Review uses at most 120 characters from that line.
+The New item message asks the producer to replace that title with a short summary title. A Scheduled item keeps its instruction.
 A Scheduled item uses the instruction as its title.
 
 | Type | Bad title | Good title |
@@ -201,7 +218,7 @@ The item stores the Q number and the first message together.
 If the system cannot assign a Q number, the refusal command reports the error and stops.
 The refusal stays pending. Retry the command after you correct the error.
 The owner index at `list-question-links/<owner>/Q<number>` contains the store owner and filename.
-Without a List keeper, Review saves the List item in the recipient’s `unallocated-list` folder under its Q number.
+Without a List producer, Review saves the List item in the recipient’s `unallocated-list` folder under its Q number.
 The same writer records replies there. Review gives no public List receipt while the keeper is absent.
 When the keeper returns, recovery publishes the conversation under one reserved List number and updates the Q number link.
 A retry keeps public messages and adds missing private messages.
@@ -241,7 +258,8 @@ An interrupted command with the same words resumes the filing until it prints th
 `investigation.py remove --id I<n>` removes the entry from Review and keeps its native record as List evidence.
 The owner or a parent in the staff chain can remove it. A parent supplies `--owner <staff ID>`.
 
-The List stores `nate`, `dwight`, or the fixed staff ID of the requester.
+The List stores `nate`, the fixed staff ID of the requester, or a filing session that has no staff row. It stores no name.
+The reader refuses a name, and the refusal names the record, the value and `repair_list_requesters.py --write`.
 Studio shows the staff name as plain text. The Added log records the same requester.
 `the_list.py add` uses the staff member in the exported session as the default requester.
 It refuses an exported session that has no current staff owner.
@@ -342,7 +360,7 @@ It writes `<holder>.md` for each showrunner or producer that owns open items.
 It writes `producers.md`: each open item whose producer field disagrees with `producer_map.producer_for` of the owner after the move.
 Each holder corrects its Owner and State cells. morty settles the producer rows.
 
-`owner_move.py --write <folder> --backup <file>` applies the corrected lists, except `producers.md`, as the List keeper.
+`owner_move.py --write <folder> --backup <file>` applies the corrected lists, except `producers.md`, as the List producer.
 - It checks every row first. One bad owner or state refuses the write, and no record changes.
 - Before the first change, it saves the owner, state and work group of each row, and the queue order of each owner, to the new backup file. A file that exists refuses the write.
 - `owner_move.py --restore <file>` puts back each owner and queue order. It puts back a state only when the item is still Queued; the result names each other row.
@@ -384,10 +402,11 @@ Only `done` and `refused` store `result` and `result_at`.
 ### Commands and callers
 
 - `the_list.py ask <item> --kind go --target <staff id> --what <step> --why <reason> --team <staff id> --stops <line> [--command <line>]` opens a Go request.
-  The List keeper, the item producer, or the named team that owns the item can open it.
-  The CLI reads the List keeper from `page.list.owner`.
+  The List producer, the item producer, or the named team that owns the item can open it.
+  The CLI reads the List producer from `page.list.owner`.
   The existing Go command form without the three new flags still works for producers.
-- The existing Go button calls `give_go` to save the grant. Approval uses the existing Approved button.
+- The Go button in the Studio Go box calls `give_go` to save the grant. Approval uses the Approved button in the row.
+- The No button in the Studio Go box calls `close_go_no`. The server tells the team to drop the step.
 - `undo_go` reopens the request with the current grant ID during the first 10 seconds.
   Undo clears the grant ID. A check of that ID then fails.
 - `go_check.py <go id>` verifies the target and uses the grant once.

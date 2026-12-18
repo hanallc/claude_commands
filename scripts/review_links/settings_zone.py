@@ -220,8 +220,8 @@ SCRIPT = r'''
   try{
    const started=performance.now();
    const response=await fetch(form.action,{method:'POST',body});
-   const result=await response.json();
-   if(!response.ok) throw new Error(result.reason || 'The time zone could not be saved.');
+   const result=await pageSaveReply(response);
+   noteSaveSuccess('Settings');
    toast?.close();
    select(result.zone,result.label);
    const transit=Math.max(0,(performance.now()-started)/1000-result.processing_seconds);
@@ -236,7 +236,7 @@ SCRIPT = r'''
    }).catch(failure=>{
     if(toast===saved) showActionFailure(error,failure.message);
    });
-  }catch(failure){showActionFailure(error,failure.message || 'The time zone could not be saved.');}
+  }catch(failure){showSaveFailure(error,'Settings',failure);}
   finally{saving=false;}
  }
  form.addEventListener('submit',event=>event.preventDefault());

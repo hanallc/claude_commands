@@ -2130,7 +2130,7 @@ print('two homes isolated; recorder lock retained; caller restored')
 
     def forwarded_supplier_wait(self, name: str, body: str = "The checkpoint is merged.", *,
                                 open_phases: Literal[0, 1, 2] = 1,
-                                showrunner_wait: bool = False) -> tuple[Path, Path, str]:
+                                showrunner_wait: bool = False, supplier: str = "uds:/supplier.sock") -> tuple[Path, Path, str]:
         session = (self.covered_wait_phase(name, unit_owned=showrunner_wait) if open_phases else
                    self.start_run(name, 1000, unit_owned=showrunner_wait))
         if open_phases == 2:
@@ -2145,7 +2145,6 @@ print('two homes isolated; recorder lock retained; caller restored')
             "name": "postmaster", "sessionId": postmaster.current_session, "formerNames": [],
             "messagingSocketPath": "/fixture/postmaster/socket",
         }]
-        supplier = "uds:/supplier.sock"
         if showrunner_wait:
             showrunner = fixture_member("showrunner", name="reservation")
             live_sessions.append({"name": showrunner.name, "sessionId": showrunner.current_session,
@@ -2200,6 +2199,91 @@ print('two homes isolated; recorder lock retained; caller restored')
                  wait("WaitingForMemoryOrSlot", 160, 180), wait("WaitingForUser", 100, 200, "other")]
         # Spans 100-150 and 190-200 lie in the phase; the memory wait and the other phase do not count.
         self.assertEqual(progress_history._paused_seconds(waits, "phase", 100, 200, 400), 60)  # pyright: ignore[reportPrivateUsage]
+
+    def claude_notice(self, envelope: str) -> str:
+        return (f"Another Claude session sent a message:\n{envelope}\n\n"
+                + "This came from another Claude session — not typed by your user, ... permission laundering.")
+
+    def relay_prompt(self, body: str, sender: str = "send.py in linus") -> str:
+        return self.claude_notice(
+            f'<cross-session-message from="uds:/run/user/1000/cc-socks/3379459.sock" from-name="relay/{sender}" from-mode="prompting">\n'
+            + body + "\n</cross-session-message>")
+
+    def assert_supplier_finished(self, name: str, session: Path, prompt: str, owner: str = "director") -> None:
+        progress_history.finish_turn_wait(session, owner, source="PEER", prompt=prompt)
+        started, finished = [event for event in self.read_events(name) if str(event["event_type"]).startswith("wait_")]
+        self.assertEqual(finished["wait_id"], started["wait_id"])
+        self.assertEqual(finished["wait_end"], {"state": "Finished", "at": finished["timestamp"], "epoch": 1030})
+        self.assertFalse((session / "turn_wait.json").exists())
+
+    def test_claude_relay_uses_the_native_sender(self) -> None:
+        name = "claude-relay"
+        session, _, _ = self.forwarded_supplier_wait(name, showrunner_wait=True)
+        supplier = fixture_member("showrunner", name="reservation")
+        other = fixture_member("producer", name="postmaster")
+        body = (f"URGENT: linus to efficiency: List 2168: go. ...\nSender native id: session:{supplier.current_session}\n"
+                + "Shown sender: linus · showrunner\nSent: 02:14 +07")
+        wrong = body.replace(supplier.current_session, other.current_session)
+        self.assert_forwarded_supplier_wait_stays_open(name, session, self.relay_prompt(wrong + "\n" + body))
+        self.assert_forwarded_supplier_wait_stays_open(name, session, self.relay_prompt("linus · showrunner"))
+        self.assert_supplier_finished(name, session, self.relay_prompt(body))
+
+    def test_grouped_reply_uses_each_numbered_sender(self) -> None:
+        name = "grouped-relay"
+        session, _, _ = self.forwarded_supplier_wait(name, showrunner_wait=True)
+        supplier = fixture_member("showrunner", name="reservation")
+        body = ("Grouped messages\nSender native id: unavailable\nShown sender: send.py\nSent: 02:14 +07\n\n"
+                + "1. linus\n   Sent: 02:12 +07\n   Sender native id: unavailable\n   Waiting.\n\n"
+                + f"2. linus\n   Sent: 02:13 +07\n   Sender native id: session:{supplier.current_session}\n   Go.")
+        self.assert_supplier_finished(name, session, self.relay_prompt(body, "send.py"))
+
+    def test_kept_reply_uses_each_queued_sender(self) -> None:
+        name = "kept-relay"
+        session, _, _ = self.forwarded_supplier_wait(name, showrunner_wait=True)
+        supplier = fixture_member("showrunner", name="reservation")
+        body = ("2 kept messages\nSender native id: unavailable\nSent: 02:14 +07\n\n"
+                + "Queued message 1 of 2, from other at 2026-12-05T02:11:00+07:00:\nSender native id: unavailable\nWait.\n\n"
+                + "Queued message 2 of 2, from linus at 2026-12-05T02:12:00+07:00:\n"
+                + f"Sender native id: session:{supplier.current_session}\nSent: 02:12 +07\nGo.")
+        self.assert_supplier_finished(name, session, self.relay_prompt(body, "send.py"))
+
+    def test_kept_reply_includes_a_queued_director_group(self) -> None:
+        name = "kept-group"
+        session, _, _ = self.forwarded_supplier_wait(name, showrunner_wait=True)
+        supplier = fixture_member("showrunner", name="reservation")
+        body = ("2 kept messages\nSender native id: unavailable\nSent: 02:14 +07\n\n"
+                + "Queued message 1 of 2, from send.py at 2026-12-05T02:12:00+07:00:\n"
+                + "Sender native id: unavailable\nSent: 02:12 +07\nGrouped messages\n\n"
+                + "1. other\n   Sent: 02:10 +07\n   Sender native id: unavailable\n   Wait.\n\n"
+                + f"2. linus\n   Sent: 02:11 +07\n   Sender native id: session:{supplier.current_session}\n   Go.\n\n"
+                + "Queued message 2 of 2, from other at 2026-12-05T02:13:00+07:00:\n"
+                + "Sender native id: unavailable\nSent: 02:13 +07\nMore news.")
+        self.assert_supplier_finished(name, session, self.relay_prompt(body, "send.py"))
+
+    def test_named_codex_supplier_uses_a_thread_id(self) -> None:
+        name = "named-codex"
+        supplier = fixture_member("showrunner", name="codex-director", backend=staff.CodexBackend(self.root / ".codex"))
+        session, _, _ = self.forwarded_supplier_wait(name, supplier=supplier.name)
+        body = f"Go.\nSender native id: codex:{supplier.current_session}\nSent: 02:14 +07"
+        self.assert_supplier_finished(name, session, self.relay_prompt(body))
+
+    def test_claude_notice_preserves_postmaster_proof(self) -> None:
+        name = "claude-postmaster"
+        session, _, prompt = self.forwarded_supplier_wait(name, showrunner_wait=True)
+        self.assert_forwarded_supplier_wait_stays_open(name, session, self.claude_notice(prompt.replace("merged", "held")))
+        self.assert_supplier_finished(name, session, self.claude_notice(prompt))
+
+    def test_resumed_director_receives_a_bare_codex_prompt(self) -> None:
+        name = "resumed-supplier"
+        session, _, _ = self.forwarded_supplier_wait(name, showrunner_wait=True)
+        supplier = fixture_member("showrunner", name="reservation")
+        director, = staff.active(staff.snapshot(), "unit")
+        resumed = replace(director, current_session=staff.native_id(fixture_runtime_id("resumed-director")))
+        prompt = f"Go.\nSender native id: session:{supplier.current_session}\nSent: 02:14 +07"
+        with staff.supplied_snapshot(staff.StaffSnapshot((supplier, resumed))):
+            progress_history.finish_turn_wait(session, supplier.current_session, source="PEER", prompt=prompt)
+            self.assertTrue((session / "turn_wait.json").exists())
+            self.assert_supplier_finished(name, session, prompt, resumed.current_session)
 
     def test_pending_forward_preserves_body_whitespace_and_ignores_the_record_counter(self) -> None:
         name = "pending-exact-body"
@@ -5200,7 +5284,7 @@ with patch.object(fcntl, "flock", admission):
                 worker_name=slot, worker_id=staff.StaffId(fixture_runtime_id("hook-" + slot)),
                 launcher_command=["assign.sh", "--role", slot], prompt=prompt, kind=slot, lens="")
         delivery = pass_recorder.DispatchDelivery("The exact prompt.", instances["impl"], str(self.root / "reply.txt"),
-            actions=pass_recorder.CompletionActions(summary_file=str(self.root / "summary.txt"), held_role="held-reviewer",
+            actions=pass_recorder.CompletionActions(summary_file=str(self.root / "summary.txt"),
                 finish_phase="3", finish_run=True))
         progress_history.save_dispatch_delivery(run, instances["impl"], delivery)
         before = self.pass_slots(run)["test"]

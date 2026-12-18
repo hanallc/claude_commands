@@ -63,8 +63,7 @@ from scripts.agents import remote as remote  # noqa: E402
 from scripts.message.sessions import RegistryRead, SessionRecord, messaging_socket_exists  # noqa: E402
 
 Kind = Literal["claude", "codex"]
-Role = Literal["showrunner", "unit director", "worker", "producer", "session", "freestanding",
-               "astra-designer", "astra-reviewer"] | TestKind
+Role = Literal["showrunner", "unit director", "worker", "producer", "session", "freestanding"] | TestKind
 WorkerRole = staff.WorkerRole
 KNOWN_SLOT_ROLES = frozenset(staff.WORKER_ROLES)
 MESSAGEABLE_WORKER_STATUSES = frozenset(("running", "waiting_capacity"))
@@ -230,13 +229,7 @@ class NotAWorker:
     """This session is not assigned to a worker."""
 
 
-@dataclass(frozen=True)
-class HeldDesignRole:
-    role: Literal["designer", "reviewer"]
-    run: str
-
-
-Assignment = WorkerAssignment | HeldDesignRole | NotAWorker
+Assignment = WorkerAssignment | NotAWorker
 
 
 @dataclass(frozen=True)
@@ -399,8 +392,6 @@ def shown_name(entry: RosterEntry) -> ShownName:
         unit = ""
     elif entry.role == "unit director":
         job = ShownJob("unit_director", Unqualified())
-    elif entry.role in ("astra-designer", "astra-reviewer"):
-        job = ShownJob("designer" if entry.role == "astra-designer" else "design_reviewer", Unqualified())
     elif entry.role == "worker" and isinstance(entry.assignment, WorkerAssignment):
         assignment = entry.assignment
         record = str(Path(assignment.session_dir) / "board.log") if assignment.session_dir else entry.name
@@ -453,7 +444,7 @@ def unit_labels(entries: Iterable[RosterEntry]) -> dict[str, UnitLabels]:
 TaggedSnapshotState = (MessageReach | ShowrunnerRelationship | DirectorRelationship | NotAWorker
                        | CodexThread | NoCodexThread | ClaudeSession | NoClaudeSession | AccountAttribution
                        | RegistryName | NoRegistryName)
-SnapshotState = TaggedSnapshotState | WorkerAssignment | HeldDesignRole
+SnapshotState = TaggedSnapshotState | WorkerAssignment
 _SNAPSHOT_STATES: tuple[type[TaggedSnapshotState], ...] = (
     Messageable, CannotReceiveMessages, UnderShowrunner, RunsProduction,
     ProductionWithoutRunningShowrunner, NoShowrunner, UnderDirector, DirectsUnit,
@@ -491,9 +482,6 @@ def _tagged_state(state: TaggedSnapshotState) -> dict[str, str]:
 def _assignment_snapshot(assignment: Assignment) -> dict[str, object]:
     if isinstance(assignment, NotAWorker):
         return {"tag": "NotAWorker"}
-    if isinstance(assignment, HeldDesignRole):
-        return {"tag": "HeldDesignRole", "slot_role": "astra-" + assignment.role,
-                "session_dir": assignment.run}
     role = assignment.role
     encoded_role: object = role if isinstance(role, str) else {
         "tag": type(role).__name__, **cast(dict[str, str], asdict(role))}
@@ -542,17 +530,6 @@ def _decode_state(value: object) -> SnapshotState:
     values = _snapshot_object(value)
     tag = _snapshot_string(values, "tag")
     assignment_fields = {"tag", "slot_role", "session_dir"}
-    # Older snapshots used the short WorkerAssignment form for held roles.
-    legacy_held_role = (tag == "WorkerAssignment" and values.keys() == assignment_fields
-                        and values.get("slot_role") in ("astra-designer", "astra-reviewer"))
-    if tag == "HeldDesignRole" or legacy_held_role:
-        if values.keys() != assignment_fields:
-            raise ValueError("invalid fields for snapshot held design role")
-        label = _snapshot_string(values, "slot_role")
-        if label not in ("astra-designer", "astra-reviewer"):
-            raise ValueError("invalid snapshot held design role")
-        return HeldDesignRole("designer" if label == "astra-designer" else "reviewer",
-                              _snapshot_string(values, "session_dir"))
     if tag == "WorkerAssignment":
         if not assignment_fields <= values.keys() or values.keys() - assignment_fields - {"role", "slot"}:
             raise ValueError("invalid fields for snapshot worker assignment")
@@ -621,8 +598,7 @@ def _decode_entry(value: object) -> RosterEntry:
     if isinstance(attributed, AccountLabel):
         attributed = AccountLabel(note_file.canonical_label(attributed.label))
     role = _snapshot_string(values, "role")
-    if (role not in ("showrunner", "unit director", "worker", "producer", "session", "freestanding",
-                         "astra-designer", "astra-reviewer")
+    if (role not in ("showrunner", "unit director", "worker", "producer", "session", "freestanding")
             and role not in TEST_KINDS):
         raise ValueError(f"unknown snapshot organizational role {role}")
     test_role = values.get("test_role", False)
@@ -792,14 +768,10 @@ def _director_address(entry: RosterEntry) -> str:
 
 
 def _slot_role_for(entry: RosterEntry) -> str:
-    if isinstance(entry.assignment, HeldDesignRole):
-        return "astra-" + entry.assignment.role
     return entry.assignment.slot_role if isinstance(entry.assignment, WorkerAssignment) else ""
 
 
 def _session_dir(entry: RosterEntry) -> str:
-    if isinstance(entry.assignment, HeldDesignRole):
-        return entry.assignment.run
     return entry.assignment.session_dir if isinstance(entry.assignment, WorkerAssignment) else ""
 
 
@@ -941,28 +913,6 @@ def _worker_assignment(run: Path | str, slot: str, record: Mapping[str, object],
     return WorkerAssignment(member.role.value, str(run), member.role.value, slot)
 
 
-def _held_location(parent: staff.StaffRow, membership: staff.StaffSnapshot,
-                   claude: Mapping[str, RosterEntry]) -> tuple[ShowrunnerRelationship, DirectorRelationship]:
-    """Read helper relationships from its staff parent."""
-    session = claude.get(parent.current_session)
-    director: DirectorRelationship = NoDirector()
-    runner = parent
-    if parent.kind == "unit":
-        director = UnderDirector(parent.name, session.name if session else parent.name,
-                                 native_session_address(session) if session else "")
-        parent_runner = membership.parent_of(parent)
-        if parent_runner is None or parent_runner.kind != "showrunner":
-            raise ValueError("design worker has no showrunner staff parent")
-        runner = parent_runner
-    elif parent.kind != "showrunner":
-        raise ValueError("design worker parent is not a unit or showrunner")
-    runner_session = claude.get(runner.current_session)
-    showrunner: ShowrunnerRelationship = (
-        UnderShowrunner(runner.name, runner_session.name, native_session_address(runner_session))
-        if runner_session else ProductionWithoutRunningShowrunner(runner.name))
-    return showrunner, director
-
-
 def unit_worker_title(production: str, unit: str, job: JobKey, ordinal: int, address: str) -> str:
     """Render a unit worker's title from its ledger placement; a second holder of a job gets a number."""
     qualifier: JobQualifier = JobNumber(ordinal) if ordinal > 1 else Unqualified()
@@ -976,34 +926,6 @@ def worker_title(session_dir: str, name: str, record: Mapping[str, object]) -> s
 def worker_shown_name(session_dir: str, name: str, record: Mapping[str, object]) -> ShownName:
     """Build a thread title with the same production and unit lookup as the roster."""
     run = Path(session_dir)
-    if design_id := _as_string(record.get("held_design_id")):
-        from scripts.astra import design_roles
-
-        held_role = record.get("held_role")
-        try:
-            design = design_roles.read_design(design_id)
-        except (OSError, UnicodeError, ValueError, TypeError):
-            return ShownName(NoProduction(), NoUnit(), JobUnassigned("design unreadable"), name)
-        if held_role not in ("designer", "reviewer"):
-            return ShownName(NoProduction(), NoUnit(), JobUnassigned("held role unreadable"), name)
-        try:
-            membership = staff.snapshot()
-            if published_id := _as_string(record.get("staff_id")):
-                worker = membership.by_id(staff.StaffId(published_id))
-                parent = membership.parent_of(worker) if worker is not None else None
-                if worker is None or worker.kind != "worker" or parent is None:
-                    raise ValueError("design worker parent is unavailable")
-            else:
-                parent = design_roles.worker_parent(design, held_role, membership)
-            showrunner, director = _held_location(parent, membership, {})
-        except (OSError, ValueError):
-            return ShownName(NoProduction(), NoUnit(), JobUnassigned("design worker parent unavailable"), name)
-        instance = next(instance for instance in design.roles if instance.role == held_role)
-        name = design_roles.instance_name(instance, membership)
-        return shown_name(RosterEntry(
-            machine="", kind="codex", role="astra-designer" if held_role == "designer" else "astra-reviewer",
-            name=name, status="", reach=Messageable(name), cwd=design_roles.design_repository(design, membership),
-            showrunner=showrunner, director=director, assignment=HeldDesignRole(held_role, session_dir)))
     showrunner: ShowrunnerRelationship = NoShowrunner()
     director: DirectorRelationship = NoDirector()
     problems: list[str] = []
@@ -1416,46 +1338,6 @@ def _unit_workers(
     return entries, worker_threads
 
 
-def _durable_roles(machine: str, claude: Mapping[str, RosterEntry], warnings: list[str], *,
-                   membership: staff.StaffSnapshot) -> tuple[list[RosterEntry], set[str]]:
-    from scripts.astra import design_roles
-
-    entries: list[RosterEntry] = []
-    threads: set[str] = set()
-    for path in sorted(design_roles.state_root().glob('*/design.json')):
-        try:
-            with staff.supplied_snapshot(membership):
-                design = design_roles.read_design(path.parent.name)
-            for instance in design.roles:
-                if isinstance(instance.lifecycle, (design_roles.RoleNotOpened, design_roles.RoleEnded)):
-                    continue
-                member = membership.by_id(instance.lifecycle.staff_id)
-                if member is None and isinstance(instance.lifecycle, design_roles.RoleWorkerPublished):
-                    continue
-                parent = design_roles.worker_parent(design, instance.role, membership)
-                showrunner, director = _held_location(parent, membership, claude)
-                evidence = session_staff.worker_backend(membership, member.id) if member is not None else session_staff.WorkerBackendUnavailable("worker is absent")
-                thread = (member.current_session if member is not None and isinstance(evidence, session_staff.RecordedWorker)
-                          and isinstance(evidence.backend, staff.CodexBackend) else "")
-                if not thread:
-                    print(f"anomaly: {design_roles.instance_name(instance, membership)}: held role has no Codex backend", file=sys.stderr)
-                    continue
-                if thread in threads:
-                    continue
-                threads.add(thread)
-                status = type(instance.lifecycle).__name__
-                entries.append(RosterEntry(machine=machine, kind='codex',
-                    role='astra-designer' if instance.role == 'designer' else 'astra-reviewer',
-                    name=design_roles.instance_name(instance, membership), status=status, reach=CannotReceiveMessages(
-                        'held role; add pending messages through design_roles.py'),
-                    cwd=design_roles.design_repository(design, membership), showrunner=showrunner, director=director,
-                    assignment=HeldDesignRole(instance.role, str(path.parent)), thread=CodexThread(thread),
-                    account=AccountUnread('serving home not read')))
-        except (OSError, ValueError, TypeError) as error:
-            _problem(warnings, 'durable role ' + str(path), error)
-    return entries, threads
-
-
 def _herdr_codex_panes(machine: str, productions: Iterable[str] = (), *,
                        worker_threads: Iterable[str] = (), membership: staff.StaffSnapshot | None = None,
                        participants: AllRosterSessions | MessageParticipants = ALL_ROSTER_SESSIONS) -> Roster:
@@ -1597,11 +1479,10 @@ def _read_local_roster(environment: Mapping[str, str], *, membership: staff.Staf
         machine, runs, claude, production_places, problems,
         home_state=home_state, membership=membership, records=records, participants=participants
     )
-    durable_roles, durable_threads = _durable_roles(machine, claude, warnings, membership=membership)
-    unit_workers = [entry for entry in unit_workers
-                    if not isinstance(entry.thread, CodexThread) or entry.thread.thread_id not in durable_threads]
-    unit_workers.extend(durable_roles)
-    worker_threads.update(durable_threads)
+    interactive = _herdr_codex_panes(machine, (runner["name"] for runner in registered),
+                                    worker_threads=worker_threads, membership=membership, participants=participants)
+    # Send uses the foreground pane when the daemon also lists its thread.
+    pane_threads = {entry.thread.thread_id for entry in interactive.entries if isinstance(entry.thread, CodexThread)}
     codex_sessions: list[RosterEntry] = []
     for result in codex_daemon.read_daemons(environment):
         owner, daemon = result.owner, result.sessions
@@ -1625,11 +1506,9 @@ def _read_local_roster(environment: Mapping[str, str], *, membership: staff.Staf
                 daemon=owner,
             )
             for session in daemon
-            if session.thread_id not in worker_threads
+            if session.thread_id not in worker_threads and session.thread_id not in pane_threads
             and (isinstance(participants, AllRosterSessions) or session.thread_id in participants.native_ids)
         )
-    interactive = _herdr_codex_panes(machine, (runner["name"] for runner in registered),
-                                    worker_threads=worker_threads, membership=membership, participants=participants)
     problems.extend(interactive.problems)
     excluded = diagnostics.excluded_sessions
     claude = {key: entry for key, entry in claude.items() if key not in worker_threads}

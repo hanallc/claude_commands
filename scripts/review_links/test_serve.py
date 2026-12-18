@@ -50,7 +50,7 @@ from scripts.review_links import (
     console_tune, page_frame, review_link, studio_cache, accounts_page, change_page, console, image_store, images,
     list_page, refusal_answer_index, review_page, send_hold, serve, settings_page, studio_page,
 )
-from scripts.lib import atomic_file, conf, file_lock, models_registry, scratch, user_zone
+from scripts.lib import atomic_file, conf, file_lock, models_registry, scratch, tune, user_zone
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.maintenance.schedule import IntervalHistory, locked_history
 from scripts.whoami import agent_accounts, run_out, usage_store
@@ -126,7 +126,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     self.assertEqual(reply.status, 200)
                     payload = cast(dict[str, object], json.loads(reply.body))
                     self.assertEqual({key: value for key, value in payload.items() if key != "alerts"}, {
-                        "available": True, "count": 0, "entries": [],
+                        "available": True, "count": 0, "entries": [], "go_count": 0,
                         "accounts_quota": {"level": "none", "name": ""},
                     })
                     form = urlencode({"quota_account": "codex1", "quota_level": "urgent",
@@ -2156,7 +2156,8 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             self.assertEqual((status, json.loads(body)), (503, {"reason": "The setting stays live.", "live_value": "1.50"}))
             publish.assert_called_once_with((*console_tune.TUNE, document, key, "1.50",
                 "--why", "The user confirmed the change with Go on the AWS Machines page.",
-                "--user-words", f"{key} set to 1.50 with Go on the AWS Machines page"),
+                "--user-words", f"{key} set to 1.50 with Go on the AWS Machines page",
+                "--changed-by", tune.ON_THE_CONSOLE),
                 capture_output=True, text=True, check=False)
             publish.side_effect = None
             publish.return_value = subprocess.CompletedProcess(["tune"], 0)
@@ -4033,7 +4034,7 @@ class ReviewLinksConfigTests(unittest.TestCase):
         values = settings.values()
         self.assertEqual(settings.text("unrouted_alert_recipient"), values["unrouted_alert_recipient"])
         for key in ("delivery_tries", "server_port", "snapshot_allocation_tries",
-                    "card_fade_out_ms", "card_fade_in_ms"):
+                    "card_fade_out_ms", "card_fade_in_ms", "save_fault.repeat_minutes"):
             with self.subTest(key=key):
                 self.assertEqual(settings.whole(key), int(values[key]))
         for key in ("page_refresh_seconds", "delivery_pause_seconds", "unrouted_alert_retry_seconds",

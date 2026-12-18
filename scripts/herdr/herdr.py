@@ -753,6 +753,14 @@ VISIBLE_SCREEN_LINES = 40
 
 _SGR = re.compile(r"\x1b\[([0-9;:]*)m")
 _ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_CODEX_PLACEHOLDERS = ("Ask Codex to do anything", "Ask a follow-up question")
+
+
+def _codex_placeholder(text: str) -> bool:
+    if not text.endswith("…"):
+        return text in _CODEX_PLACEHOLDERS
+    prefix = text[:-1]
+    return bool(prefix) and any(len(prefix) < len(hint) and hint.startswith(prefix) for hint in _CODEX_PLACEHOLDERS)
 
 
 def plain_screen(screen: str) -> str:
@@ -817,6 +825,13 @@ def _composer_region(screen: str, *, codex: bool = False,
                         or any(line.rstrip().endswith(("↑", "↓")) for line in lines[index:end])
                         or any(line.strip() and not line.startswith("  ") for line in lines[end:])):
                     break
+                # Codex can render only the ellipsis in normal intensity.
+                if end == index + 1:
+                    visible = lines[index][marker.end():].rstrip()
+                    if _codex_placeholder(visible):
+                        return ComposerRegion(end, ComposerInput(""))
+                    if visible == "…":
+                        return ComposerRegion(end, ComposerInput(visible))
                 draft = "\n".join((typed[index][marker.end():], *typed[index + 1:end])).rstrip("\xa0")
                 return ComposerRegion(end, ComposerInput(draft))
         return NoComposer()
@@ -1897,7 +1912,8 @@ class Herdr(pane_reader.HerdrReader):
             prefix, suffix = shlex.quote(exit_marker[:10]), shlex.quote(exit_marker[10:])
             line = rf"if {line}; then :; fi; printf '\n%s%s\n' {prefix} {suffix}"
             ended = shlex.join(_pane_end_command(self.session, pane, terminal))
-            line += f"; ({ended} >/dev/null 2>&1 </dev/null &)"
+            # The helper must leave the worktree before retirement checks for processes there.
+            line += f"; (cd / && {ended} >/dev/null 2>&1 </dev/null &)"
         if isinstance(command, AgentLaunchCommand) and pane_reader.platform() == "linux":
             apply = shlex.join(_agent_scope_helper("apply-current"))
             line = f"{apply} || :; {line}"
@@ -4308,11 +4324,11 @@ def check_target(target: str | AgentProcessIdentity, *, action: Literal["signal"
             if opening:
                 readiness = client.readiness(place.pane)
                 return readiness["interactive_ready"] and readiness["agent_status"].idle
-            test_codex = isinstance(observed, CodexPaneSession) and _test_session_kind(observed.session_id)
-            composer = client.composer(place.pane, codex=True) if test_codex else client.composer(place.pane)
+            composer = (client.composer(place.pane, codex=True) if isinstance(observed, CodexPaneSession)
+                        else client.composer(place.pane))
             if isinstance(composer, ComposerInput) and composer.text.strip() and not composer.contains(text):
                 detail = f"would overwrite unsaved input in session {target}"
-                if test_codex:
+                if isinstance(observed, CodexPaneSession) and _test_session_kind(observed.session_id):
                     raise CodexInputOccupied(detail, "wrong_target")
                 raise HerdrFailure(detail, "wrong_target")
         return True

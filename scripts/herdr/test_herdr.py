@@ -2347,6 +2347,24 @@ class PromptSubmissionTests(unittest.TestCase):
             current_session=staff.StaffId(self.transcript.session_id),
         )
 
+    def test_codex_placeholder_must_fill_the_composer(self) -> None:
+        for full, prefix in (("Ask Codex to do anything", "Ask Codex to do any"),
+                             ("Ask a follow-up question", "Ask a follow-up ques")):
+            for hint in (full, f"\x1b[2m{full}\x1b[0m", f"\x1b[2m{prefix}…\x1b[0m",
+                         f"\x1b[2m{prefix}\x1b[0m…", f"{prefix}…"):
+                with self.subTest(hint=hint):
+                    self.screen = f"↓ Back to bottom\n\n› {hint}\n\n  model"
+                    self.assertEqual(self.client.composer("destination:p1", codex=True), herdr.ComposerInput(""))
+        self.screen = "↓ Back to bottom\n\n› \x1b[2m…\x1b[0m\n\n  model"
+        self.assertEqual(self.client.composer("destination:p1", codex=True), herdr.ComposerInput("…"))
+        for draft in ("…", "Ask Codex", "Ask Codex to do anything else", "Ask Codex…\n   keep this",
+                      "Ask a follow-up", "Ask a follow-up question…", "Ask a follow-up question now",
+                      "Ask a follow-up ques…\n   keep this"):
+            with self.subTest(draft=draft):
+                self.screen = f"↓ Back to bottom\n\n› {draft}\n\n  model"
+                self.assertEqual(self.client.composer("destination:p1", codex=True),
+                                 herdr.ComposerInput(draft.replace("\n   ", "\n")))
+
     def test_codex_opening_retains_an_indented_draft_after_a_blank_row(self) -> None:
         pane = "destination:p1"
         self.screen = "› \n   \n   unsent Codex text\n\n  model"
@@ -2359,7 +2377,7 @@ class PromptSubmissionTests(unittest.TestCase):
         assert isinstance(state, herdr.PromptInputNotReady)
         self.assertEqual(state.reason, "destination composer holds a draft")
 
-    def test_codex_key_guard_retains_an_unsent_draft_only_for_a_test_worker(self) -> None:
+    def test_codex_key_guard_retains_an_unsent_draft_for_regular_and_test_workers(self) -> None:
         pane = "destination:p1"
         self.screen = "› unsent Codex text\n\n  model"
         info = {"shell_pid": 23455, "foreground_process_group_id": 23456,
@@ -2370,7 +2388,10 @@ class PromptSubmissionTests(unittest.TestCase):
         with (patch.object(self.client, "result", return_value={"process_info": info}),
               patch.object(pane_reader, "native_process", return_value=native),
               patch.object(staff, "local_by_current_session", return_value=self.codex_worker_row("worker")) as member):
-            self.assertTrue(herdr.check_target(self.transcript.session_id, action="keys", place=place, client=self.client))
+            with self.assertRaisesRegex(herdr_types.HerdrFailure, "would overwrite unsaved input") as failure:
+                _ = herdr.check_target(self.transcript.session_id, action="keys", place=place, client=self.client)
+            self.assertIs(type(failure.exception), herdr_types.HerdrFailure)
+            self.assertEqual(failure.exception.code, "wrong_target")
             member.return_value = self.codex_worker_row("test_worker")
             with self.assertRaisesRegex(herdr.CodexInputOccupied, "would overwrite unsaved input"):
                 _ = herdr.check_target(self.transcript.session_id, action="keys", place=place, client=self.client)
@@ -4687,7 +4708,7 @@ with open({str(published)!r}, 'w') as output:
             client.run_in_pane("worker", ["codex", "resume", "thread"], terminal="terminal-one",
                                exit_marker="herdr-exit-0123456789")
         line = cast(str, run.call_args.args[3])
-        command, separator, ended = line.rpartition("; (")
+        command, separator, ended = line.rpartition("; (cd / && ")
         self.assertTrue(separator)
         self.assertIn("printf", command)
         hook, redirect = ended.split(" >/dev/null", 1)

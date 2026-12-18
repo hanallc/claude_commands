@@ -865,6 +865,9 @@ def policy_label(key: str) -> str:
 
 
 def wait_words(reason: records.WaitingStepReason | wire.CloudSlotWait) -> WaitWords:
+    if isinstance(reason, placement.AllTargetsExcluded):
+        detail = reason.text()
+        return WaitWords(f"1 run waits · {detail}", "{count} runs wait · " + detail)
     if isinstance(reason, records.RunLimitWait):
         name = policy_label(reason.repository)
         machine = clean_label(reason.machine)

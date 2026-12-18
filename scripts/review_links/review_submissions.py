@@ -37,7 +37,7 @@ from scripts.production.issues import Issue
 from scripts.production.production_doc import WRAPPED, Refusal
 from scripts.production.record_store import SubmissionConflict as SubmissionConflict, SubmissionError as SubmissionError
 from scripts.review_links import (
-    delivery_stops, image_store, list_draft, new_item_dialog, page_frame, reply_proofs, reply_tokens, review_events,
+    delivery_stops, image_store, list_draft, new_item_dialog, page_frame, question_record, reply_proofs, reply_tokens, review_events,
     review_later, review_link,
 )
 from scripts.review_links.new_item_dialog import (
@@ -2187,6 +2187,20 @@ def _locked_legacy_list_target(folder: Path, members: staff.StaffSnapshot | None
             yield item
 
 
+def filed_list_submission(draft_id: str, recipient: staff.StaffId) -> SavedSubmission | None:
+    """Read the native item for a published draft receipt without repairing or claiming the draft."""
+    folder = _request_folder(draft_id)
+    filing = _draft_filing(folder, repair_index=False)
+    if not isinstance(filing, FiledDraft):
+        return None
+    receipt = filing.destination
+    if (not isinstance(receipt, NativeSubmissionDestination) or receipt.recipient_id != recipient
+            or _request_folder(receipt.request_id) != folder):
+        return None
+    located = locate_native_submission(receipt.address, receipt, search_stores=False)
+    return located.saved() if isinstance(located, LocatedSubmission) else None
+
+
 def _is_earlier_native_draft(folder: Path, destination: NativeSubmissionDestination) -> bool:
     return not destination.request_id.startswith(folder.name + "-")
 
@@ -3290,7 +3304,8 @@ def answer(key: str, words: str, reply_token: str, *, members: staff.StaffSnapsh
                 save = proposal_issue.prepare_submission_reply(path, scoped, words, reply_token, owner=owner)
             case SubmissionKind.BUG | SubmissionKind.INVESTIGATION:
                 save = investigation.prepare_submission_reply(path, scoped, words, reply_token, owner=owner)
-        with scoped_submission(scoped, members=members) as current:
+        reference = reply_tokens.exchange_id(reply_tokens.digest(reply_tokens.RawReplyToken(reply_token)))
+        with exclusive(question_record.lock_path(path, reference)), scoped_submission(scoped, members=members) as current:
             if (current.destination.path, current.destination.owner) != (path, owner):
                 raise SubmissionError("The selected item changed.")
             changed = save()

@@ -69,9 +69,14 @@ class QueueFailed:
     reason: str
 
 
+class QueueDisconnected(QueueFailed):
+    """The connection ended without a response from the daemon."""
+
+
 @dataclass(frozen=True)
 class QueueTimedOut:
     seconds: float
+    submitted: bool = False
 
 
 @dataclass(frozen=True)
@@ -173,11 +178,13 @@ class _WebSocket:
             response = bytearray()
             while not response.endswith(b"\r\n\r\n"):
                 if len(response) >= 64 * 1024:
-                    raise ConnectionError("WebSocket handshake was too large")
+                    raise ValueError("WebSocket handshake was too large")
                 response.extend(self._receive_exact(1))
             first_line = bytes(response).split(b"\r\n", 1)[0]
             if not first_line.startswith(b"HTTP/1.1 101 "):
                 detail = first_line.decode("utf-8", errors="replace")
+                if first_line.split()[1:2] in ([b"400"], [b"401"], [b"403"], [b"404"]):
+                    raise ValueError(f"WebSocket upgrade was refused: {detail}")
                 raise ConnectionError(f"WebSocket upgrade was refused: {detail}")
         except BaseException:
             self._socket.close()
@@ -194,8 +201,8 @@ class _WebSocket:
         if before_write is not None:
             before_write()
             self._prepare_operation()
-        self.writes += 1
         self._socket.sendall(payload)
+        self.writes += 1
         _ = self._deadline.remaining_seconds()
 
     def _receive_exact(self, size: int) -> bytes:
@@ -251,12 +258,8 @@ class _WebSocket:
 
 
 @final
-class _RequestRejected(ConnectionError):
-    """The daemon returned a JSON-RPC error for this request."""
-
-    def __init__(self, detail: str, code: object) -> None:
-        super().__init__(detail)
-        self.refused_before_queue = code in (-32600, -32601, -32602)
+class _RequestRejected(ValueError):
+    """The daemon refused the JSON-RPC request."""
 
 
 @final
@@ -292,7 +295,7 @@ class _DaemonClient:
             error = _as_dict(response.get("error"))
             if error:
                 reason = _as_string(error.get("message")) or "unknown JSON-RPC error"
-                raise _RequestRejected(f"{method}: {reason}", error.get("code"))
+                raise _RequestRejected(f"{method}: {reason}")
             result = response.get("result")
             if not isinstance(result, dict):
                 raise ValueError(f"{method}: response has no result object")
@@ -408,13 +411,16 @@ def _queue_socket(socket_path: Path, thread_id: str, text: str, timeout: float,
     except (OSError, ValueError) as error:
         submitted = before_queue is not None and client is not None and client.writes > before_queue
         if isinstance(error, TimeoutError):
-            if message_id and submitted:
-                return QueueUnconfirmed(f"Codex queue acceptance is unconfirmed after {timeout:g} s")
-            return QueueTimedOut(timeout)
+            return QueueTimedOut(timeout, submitted=submitted)
         reason = str(error).splitlines()[0] if str(error).splitlines() else type(error).__name__
-        refused = isinstance(error, _RequestRejected) and (before_request is None or error.refused_before_queue)
-        if message_id and submitted and not refused:
+        if isinstance(error, _RequestRejected):
+            if any(word in reason.lower() for word in ("busy", "try again", "temporarily unavailable", "overloaded")):
+                return QueueDisconnected(reason)
+            return QueueFailed(reason)
+        if submitted:
             return QueueUnconfirmed(reason)
+        if isinstance(error, OSError):
+            return QueueDisconnected(reason)
         return QueueFailed(reason)
     finally:
         if client is not None:

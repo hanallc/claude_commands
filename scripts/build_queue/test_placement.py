@@ -839,7 +839,7 @@ class AwsGatePlacementTests(unittest.TestCase):
             reply, = fixture.server.handle_request(request)
             assert isinstance(reply, wire.PlacementWait), reply
             reasons = memory_feed.gate_target_reasons(targets, reply.eligibility, targets.names)
-            self.assertIn("aws: the daily spending limit is reached", reasons)
+            self.assertIn("aws: the daily spending limit has no room for this gate now", reasons)
             self.assertIn(f"natedev: {AWS_FIRST_REASON}", reasons)
 
     def test_a_cost_file_change_waits_for_a_new_check_and_never_excludes_aws(self) -> None:
@@ -2777,6 +2777,25 @@ class PlacementTests(unittest.TestCase):
                     self.assertEqual(running.placement_candidates, (
                         placement.CandidateEligibility(guest.destination, placement.TemporaryExclusion("the guest is off")),
                         placement.CandidateEligibility(local_candidate(fixture).destination, ALLOWED_HOST)))
+
+    def test_one_allowed_candidate_keeps_the_local_admission_reason(self) -> None:
+        with PlacementFixture() as fixture:
+            _ = only_admitted(fixture.server.handle_request(fixture.request(need=GIB)))
+            fixture.allow_next_start()
+            fixture.hold_starts()
+            step = placement_request(fixture)
+            _ = publish_candidate(fixture, step, placement.TemporaryExclusion("busy"))
+            candidates = (local_candidate(fixture), *step.constraints.candidates)
+            request = replace(step, constraints=replace(step.constraints, candidates=candidates))
+            reply, = fixture.connect(request).replies()
+            assert isinstance(reply, wire.PlacementWait), reply
+            assert isinstance(reply.wait, wire.Wait), reply.wait
+            self.assertIsInstance(reply.eligibility[0].eligibility, placement.AllowedHost)
+            self.assertIsNone(placement.all_targets_excluded(reply.eligibility))
+            view, = fixture.connect(wire.ViewRequest()).replies()
+            assert isinstance(view, wire.ViewReply), view
+            row, = view.reading.view.waiting
+            self.assertIsInstance(limits_view.waiting_cause(row), records.MemoryPressure)
 
     def test_a_placement_wait_row_waits_for_a_machine_choice_not_a_reading(self) -> None:
         with PlacementFixture() as fixture:
@@ -5231,6 +5250,26 @@ class PlacementTests(unittest.TestCase):
             replacement = assignment_for(fixture, request)
             self.assertNotIn(replacement.attempt, attempts)
             self.assertEqual(replacement.episode, request.episode)
+
+    def test_a_guest_probe_that_read_a_decline_keeps_a_newer_available_reading(self) -> None:
+        with (PlacementFixture() as fixture, mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)):
+            request = mac_linux_and_natedev_request(fixture, natedev=False)
+            key = fixture.server.host_evidence_key(request, request.constraints.candidates[0].destination)
+            _ = fixture.server.handle_request(request)
+            worker = fixture.server.host_readers[key].worker
+            assert isinstance(worker, ManualEvidenceWorker)
+            declined = publish_candidate(fixture, request, placement.TemporaryExclusion(MAC_LINUX_NO_ANSWER))
+            fixture.clock.advance(1)
+            newer: list[placement.HostEvidence] = []
+
+            def read_decline_then_publish(_key: placement.HostEvidenceKey) -> placement.HostEvidence:
+                # A slow probe read the decline; a newer reading arrives before the probe ends.
+                newer.append(publish_candidate(fixture, request))
+                return declined
+
+            fixture.server.host_probe = read_decline_then_publish
+            self.assertEqual(worker.probe_next(), key)
+            self.assertEqual(worker.evidence(key), newer[0])
 
     def test_settings_refusals_retry_after_the_provider_settings_change(self) -> None:
         for reason in ("off", "repo", "command"):

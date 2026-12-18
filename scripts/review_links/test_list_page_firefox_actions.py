@@ -290,7 +290,7 @@ class ListPageFirefoxTests(ListPageFixture):
         parked = self.add("Park the item", number=1)
         asked = self.add("Approve the check", number=2)
         for what in ("Run the first check.", "Run the second check."):
-            _ = the_list.add_ask(MORTY.id, asked.id, kind=list_records.AskKind.GO, target=OWNER.id, what=what,
+            _ = the_list.add_ask(MORTY.id, asked.id, kind=list_records.AskKind.APPROVAL, target=OWNER.id, what=what,
                                  why="The check needs approval.", config=False, requester=MORTY.id, source="morty")
         root = self.root / "reviews"
         results: list[list[str]] = []

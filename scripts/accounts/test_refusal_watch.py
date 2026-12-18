@@ -74,10 +74,6 @@ else:
     pane_record = import_module("scripts.agents.pane_record")
 
 
-def setUpModule() -> None:
-    _ = unittest.enterModuleContext(patch.object(accounts, "_start_session_counts_fetch", return_value=True))
-
-
 @contextmanager
 def observe_whole_reads() -> Generator[Mock]:
     """Record settings reads with the existing file and key evidence."""
@@ -4015,6 +4011,7 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertIsInstance(refusal_watch.session_refusal("probe"), refusal_watch.NoSessionRefusal)
         self.assertIsInstance(refusal_watch.session_refusal("other"), refusal_watch.NoSessionRefusal)
         with staff_test_support.isolated_staff_file(self.home / "proof-staff.json", {}):
+            _ = staff_test_support.fixture_list_producer()
             member = staff_test_support.fixture_member("producer", name="old-probe")
             owner = self.owner(str(member.current_session))
             owner["name"] = "old-probe"

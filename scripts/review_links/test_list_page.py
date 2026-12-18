@@ -25,7 +25,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree
 from scripts.production import (
-    list_destination, list_records, change_record_alert, change_review, change_routing, list_exchange, record_store,
+    investigation, list_destination, list_records, change_record_alert, change_review, change_routing, list_exchange, record_store,
     showrunners, staff, the_list, update_registration,
 )
 from scripts.agents.remote import local_machine
@@ -53,6 +53,22 @@ from scripts.worktree import worktree_records, worktrees
 
 
 class ListPageTests(ListPageFixture):
+    def test_late_chip_counts_and_filters_working_items(self) -> None:
+        first = self.add("First")
+        second = self.add("Second")
+        _ = self.add("Later")
+        _ = self.add("New item", list_records.ItemState.NEW)
+        _ = the_list.update(MORTY.id, first.id, {"eta": NOW - timedelta(minutes=1)}, source="morty")
+        _ = the_list.update(MORTY.id, second.id, {"eta": list_records.EtaStatus.NO_ETA_YET}, source="morty")
+        page = without_scripts(list_page.render(self.root / "reviews", include_counts=False, query="show=late").decode())
+        self.assertRegex(page, r'data-filter-value="late" aria-pressed="true" data-filter-count="2"')
+        self.assertRegex(page, r'data-filter-value="working"[^>]*data-filter-count="3"')
+        rows = re.finditer(r'<tbody data-list-item[^>]*data-number="(\d+)"([^>]*)>(.*?)</tbody>', page, re.S)
+        visible = {int(row[1]): row[3] for row in rows if " hidden" not in row[2]}
+        self.assertEqual(set(visible), {first.number, second.number})
+        self.assertIn("Late: the ETA passed", visible[first.number])
+        self.assertIn("Late: no ETA", visible[second.number])
+
     def refusal_question_fixture(self) -> tuple[update_registration.QuestionRecord, list_records.ListItem]:
         folder = record_store.default_question_folder(MORTY.id)
         record = update_registration.QuestionRecord(folder / f"question-{DWIGHT.id}-refusal-{uuid4().hex}.md",
@@ -2304,6 +2320,36 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
 """)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_record_overlay_uses_the_open_row_and_returns_to_the_link(self) -> None:
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        item = self.add("Check the investigation", number=1)
+        _ = the_list.link(MORTY.id, item.id, (review_items.investigation_record_key(review),), source="morty")
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin)
+            self.studio_review_check(r"""
+ const detail=await openRow(row(1));
+ await until(()=>detail.querySelector('[data-list-review-card]'));
+ const link=detail.querySelector('[data-list-review-card]');
+ link.focus();
+ const place=location.href,top=scrollY;
+ for(const action of ['Back','Escape','Close']){
+  const doc=await open(link);
+  check(doc.querySelector('.list-table .list-row.open .list-toggle[aria-expanded=true]') &&
+   doc.querySelector('[data-record-inline-detail] .review-panel'),'The record uses the open item layout.');
+  check(doc.querySelector('.review-waiting-why')?.textContent.includes('Work continues.'),'The record keeps its waiting reason.');
+  check(doc.querySelector('[data-review-form] [name=feedback]') && doc.querySelector('[data-later-toggle]'),
+   'The record keeps its feedback field and Later button.');
+  const returned=new Promise(resolve=>addEventListener('popstate',resolve,{once:true}));
+  if(action==='Back') history.back();
+  else if(action==='Escape') doc.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',cancelable:true}));
+  else close();
+  await returned;
+  check(!dialog.open && document.activeElement===link && recordIsOpen(row(1)) &&
+   location.href===place && scrollY===top,action+' returns to the same place.');
+ }
+""")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_linked_overlay_replaces_the_item_and_escape_restores_focus(self) -> None:
         source = self.linked_overlay_fixture()
         with self.studio_review_server() as origin:
@@ -2314,7 +2360,7 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
  const link=recordDetails(original).querySelector('[data-sequence-number="2"] [data-list-linked-card]');
  link.scrollIntoView({block:'center',behavior:'instant'});
  await paint();
- const place=location.href,top=scrollY,historySize=history.length,searchWords=search.value;
+ const place=location.href,top=scrollY,searchWords=search.value;
  const show=document.querySelector('[data-filter-row="show"] [aria-pressed="true"]');
  const openingForm=recordDetails(original).querySelector('[data-feedback-form]');
  const fetchPage=window.fetch;
@@ -2329,6 +2375,10 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
  link.focus({preventScroll:true});link.click();
  const opened=()=>dialog.querySelector('[data-list-item]');
  check(dialog.open && opened()?.dataset.number==='2','The link opens the item in the shared window.');
+ check(opened().querySelector('.list-row.open') && recordDetails(opened()).matches('[data-record-inline-detail]'),
+  'The related item uses the open item layout.');
+ check(getComputedStyle(dialog,'::backdrop').backgroundColor==='rgba(255, 255, 255, 0.08)',
+  'The light backdrop keeps the list visible.');
  check(row(2).hidden && !recordIsOpen(row(2)),'The overlay can open a row outside the filter.');
  await readyDetail(opened());
  check(recordDetails(opened()).querySelector('[data-feedback-form]').elements.id.value==='L2',
@@ -2338,10 +2388,17 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
   'The second link replaces the item in the same window.');
  await readyDetail(opened());
  check(snapshotReads===0 && detailReads.join()==='L2,L1','Each open reads only its own detail.');
+ const returned=new Promise(resolve=>addEventListener('popstate',resolve,{once:true}));
  dialog.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+ await returned;
  check(!dialog.open && !opened(),'Escape closes the window without a back step.');
  check(document.activeElement===link && recordIsOpen(original),'Escape returns focus to the first link.');
- check(location.href===place && history.length===historySize,'The URL and history stay the same.');
+ check(location.href===place && recordIsOpen(original),'Escape restores the original history entry.');
+ link.click();
+ await readyDetail(opened());
+ history.back();
+ await until(()=>!dialog.open);
+ check(document.activeElement===link && location.href===place,'Back returns to the first link.');
  check(top>0 && scrollY===top && search.value===searchWords && searchWords==='Studio result' &&
   show.getAttribute('aria-pressed')==='true','Scroll and filters stay the same.');
  check(openingForm.isConnected,'The original form stays in place.');
@@ -3852,7 +3909,8 @@ window.fetch=()=>new Promise(resolve=>{
                                  producer=item.producer, unit=item.unit, source='nate', reservation=destination),
                              destination)
             change_review.record_review_log(page.review_list, 'C1', f'moved to List item {item.number}', page.production)
-            self.ask_first_linked_change_question()
+            self.seed_linked_change_question(page, status)
+            self.check_studio_linked_changes("await openRow(row(1)); await openChange(1);")
             _ = the_list.close(MORTY.id, item.id, 'Removed.', source=list_records.PAGE_SOURCE)
 
             reply = 'The window stays open.'
@@ -3881,7 +3939,7 @@ window.fetch=()=>new Promise(resolve=>{
             assert isinstance(report.report, list_records.ListReport)
             self.assertEqual(report.report.evidence_key, 'sdlc/C2')
 
-            self.save_linked_change_request(item, status, 'C2', 'question', 'Does the window stay open?')
+            self.seed_old_change_ask(page, status, 'C2', 'Does the window stay open?')
             request = status.slots(page, 'C2').question
             assert isinstance(request, change_page.OpenQuestion)
             _ = list_page.submit(status.root, urlencode(self.fields(original, 'remove')), status)
@@ -3904,7 +3962,7 @@ window.fetch=()=>new Promise(resolve=>{
             result = change_review.save_verdict(page.review_list, 'C1', 'not works: The window closes.',
                                                 page.production, validation_id=validation.attempt)
             self.assertIsInstance(result, change_review.VerdictSaved)
-            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the window stay open?')
+            self.seed_old_change_ask(page, status, 'C1', 'Does the window stay open?')
             self.answer_linked_change(page, status, 'C1', reply)
             saved = list_records.load(MORTY.id, item.id)
             _ = list_page.submit(status.root, urlencode(self.rendered_list_read(saved, status)), status)
@@ -3933,7 +3991,7 @@ window.fetch=()=>new Promise(resolve=>{
                 yield result
 
         with patch.object(change_review, '_commit'):
-            self.save_linked_change_request(item, status, 'C1', 'question', 'Does the window stay open?')
+            self.seed_old_change_ask(page, status, 'C1', 'Does the window stay open?')
             self.answer_linked_change(page, status, 'C1', 'The window stays open.')
             saved = list_records.load(MORTY.id, item.id)
             fields = self.rendered_list_read(saved, status)
@@ -3970,7 +4028,7 @@ window.fetch=()=>new Promise(resolve=>{
  check(!row(1).querySelector('[data-new-answer]'),'The item has no New answer mark.');
 """)
             self.assertEqual(console.news(status.root, pages, 'review'), ())
-            self.answer_linked_change(page, status, 'C1', reply)
+            self.reply_to_work_question(item, 'C1', reply)
             self.assertEqual(console.news(status.root, pages, 'review'), ('studio',))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -3998,9 +4056,9 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_change_second_question_keeps_the_previous_answer_unread(self) -> None:
-        with self.studio_linked_changes_fixture() as (_, page, status, _deliveries):
+        with self.studio_linked_changes_fixture() as (item, _page, _status, _deliveries):
             self.ask_first_linked_change_question()
-            self.answer_linked_change(page, status, 'C1', 'The window stays open.')
+            self.reply_to_work_question(item, 'C1', 'The window stays open.')
             self.check_studio_linked_changes(r"""
  turn();
  await ready(()=>change(1).querySelector('.question-unread'),'the unread answer');
@@ -4009,14 +4067,16 @@ window.fetch=()=>new Promise(resolve=>{
              'the second question');
  check(change(1).querySelector('summary [data-new-answer]'),'The change keeps its New answer mark.');
  check(row(1).querySelector('.list-row [data-new-answer]'),'The item keeps its New answer mark.');
- check(answerChip().dataset.filterCount==='1','The item stays in Answers.');
+ check(document.getElementById('filter-show-answered').dataset.filterCount==='0' &&
+       document.getElementById('filter-show-answering').dataset.filterCount==='1',
+       'Only Answering includes the open follow-up.');
  const exchange=change(1).querySelector('[data-change-exchange]').textContent;
  const first=exchange.indexOf('Does the window stay open?');
  const answer=exchange.indexOf('The window stays open.');
  const second=exchange.indexOf('Does this also work on Images?');
  check(first>=0 && first<answer && answer<second,'The first answer appears between the two questions.');
 """)
-            self.answer_linked_change(page, status, 'C1', 'It also works on Images.')
+            self.reply_to_work_question(item, 'C1', 'It also works on Images.')
             self.check_studio_linked_changes(r"""
  turn();
  const exchange=()=>change(1).querySelector('[data-change-exchange]')?.textContent;
@@ -4030,7 +4090,7 @@ window.fetch=()=>new Promise(resolve=>{
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_change_follow_up_keeps_a_question_saved_only_in_its_slot(self) -> None:
-        with self.studio_linked_changes_fixture() as (_, page, status, _deliveries):
+        with self.studio_linked_changes_fixture() as (item, page, status, _deliveries):
             legacy_id = 'legacy-question'
             stamp = NOW - timedelta(minutes=2)
             with status.locked():
@@ -4050,7 +4110,7 @@ window.fetch=()=>new Promise(resolve=>{
 """)
             saved_log = change_page.answer_row(replace(page, rows=('C1',)), 'C1')['Review log']
             self.assertIn('question: Which layout fits?', saved_log)
-            self.answer_linked_change(page, status, 'C1', 'The Images view uses it.')
+            self.reply_to_work_question(item, 'C1', 'The Images view uses it.')
             self.check_studio_linked_changes(r"""
  turn();
  const exchange=()=>change(1).querySelector('[data-change-exchange]');
@@ -4101,8 +4161,8 @@ window.fetch=()=>new Promise(resolve=>{
  thumb(1,'not works').click();
  await ready(()=>thumb(1,'not works').getAttribute('aria-pressed')==='true','Does not work during a question');
 """)
-            self.assertIsInstance(status.slots(page, 'C1').question, change_page.OpenQuestion)
-            self.answer_linked_change(page, status, 'C1', 'The window stays open.')
+            self.assertIsNone(self.open_work_question(item, 'C1').answer)
+            self.reply_to_work_question(item, 'C1', 'The window stays open.')
             self.check_studio_linked_changes(r"""
  await openChange(2);
  press(2,'validate','Please check the recipient hint.');
@@ -4119,8 +4179,8 @@ window.fetch=()=>new Promise(resolve=>{
  check(!change(2).querySelector('.change-check-pending'),'The verdict ends the check.');
  check(!change(2).querySelector('details').open,'The change stays collapsed.');
 """)
-            self.assertIsInstance(status.slots(page, 'C2').question, change_page.OpenQuestion)
-            self.answer_linked_change(page, status, 'C2', 'It works on phones.')
+            self.assertIsNone(self.open_work_question(item, 'C2').answer)
+            self.reply_to_work_question(item, 'C2', 'It works on phones.')
             self.assertFalse(status.slots(page, 'C2').validation_requested)
             self.assertIs(list_records.load(MORTY.id, item.id).state, list_records.ItemState.WORKING)
             check = next(delivery for delivery in deliveries if delivery.row == 'C2')
@@ -4155,7 +4215,8 @@ window.fetch=()=>new Promise(resolve=>{
     def test_answered_question_marks_its_linked_change_answer_read(self) -> None:
         item = self.answered_list_question()
         with self.studio_linked_changes_fixture(item) as (_, page, status, _deliveries):
-            self.ask_first_linked_change_question()
+            self.seed_linked_change_question(page, status)
+            self.check_studio_linked_changes("await openRow(row(1)); await openChange(1);")
             self.answer_linked_change(page, status, 'C1', 'The window stays open.')
             self.check_studio_linked_changes(r"""
  await openRow(row(1));
@@ -4173,7 +4234,8 @@ window.fetch=()=>new Promise(resolve=>{
     def test_answered_question_refuses_read_when_a_linked_answer_arrives(self) -> None:
         item = self.answered_list_question()
         with self.studio_linked_changes_fixture(item) as (_, page, status, _deliveries):
-            self.ask_first_linked_change_question()
+            self.seed_linked_change_question(page, status)
+            self.check_studio_linked_changes("await openRow(row(1)); await openChange(1);")
             item = list_records.load(MORTY.id, item.id)
             stale = self.rendered_list_read(item, status)
             self.answer_linked_change(page, status, 'C1', 'The window stays open.')

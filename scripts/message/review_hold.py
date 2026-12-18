@@ -1035,13 +1035,43 @@ def mark_kept(identity: StaffId) -> None:
     path.touch()
 
 
+def request_kept_delivery(identity: StaffId) -> None:
+    """The sender starts delivery when it releases its own pause lock."""
+    mark_kept(identity)
+    if (os.getpid(), get_ident(), _pause_lock_path(identity)) not in _pause_locks.get():
+        start_kept_delivery(identity)
+
+
 def clear_kept_mark(identity: StaffId) -> None:
     kept_marker(identity).unlink(missing_ok=True)
 
 
+def kept_command(identity: StaffId) -> list[str]:
+    return [sys.executable, str(Path(__file__).resolve().with_name("send.py")), "deliver-kept", identity]
+
+
 def start_kept_delivery(identity: StaffId) -> None:
-    send = Path(__file__).resolve().with_name("send.py")
-    _start_release([sys.executable, str(send), "deliver-kept", identity])
+    _start_release(kept_command(identity))
+
+
+def wake_kept_at_turn_end(address: str) -> None:
+    """Wake the native mailbox and the staff mailbox without delaying the hook for delivery."""
+    from scripts.production import staff
+
+    native = staff.StaffId(address)
+    if kept_marker(native).exists():
+        start_kept_delivery(native)
+    with suppress(OSError, staff.StaffUnreadable, staff.StaffRefused):
+        row = staff.local_by_current_session(address.partition(":")[2])
+        if row is not None and kept_marker(row.id).exists():
+            start_kept_delivery(row.id)
+
+
+def mark_native_waiter(lock_id: StaffId, identity: StaffId) -> None:
+    """A native mailbox can wait for the lock of its staff member."""
+    folder = _director_release_marks(lock_id)
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    (folder / ("kept-" + quote(identity, safe=""))).touch()
 
 
 def _director_release_marks(identity: StaffId) -> Path:
@@ -1103,6 +1133,12 @@ def _after_pause_lock_release(identity: StaffId) -> None:
             _start_release(_release_command(key))
     if kept_marker(identity).exists():
         start_kept_delivery(identity)
+    for mark in _director_release_marks(identity).glob("kept-*"):
+        with suppress(OSError):
+            mark.unlink()
+            native = cast("StaffId", unquote(mark.name.removeprefix("kept-")))
+            if kept_marker(native).exists():
+                start_kept_delivery(native)
 
 
 class NoDirectorPause:
@@ -1556,6 +1592,17 @@ def timer_gate(command: list[str]) -> list[str]:
     return [perl, "-e", _TIMER_GATE, str(path.parent), str(path), payload, *command]
 
 
+def arm_kept_timer(identity: StaffId, deadline: float) -> bool:
+    """Wake the release inbox once. The next result determines the next deadline."""
+    command = [*kept_command(identity), "timer"]
+    invocation, environment = _timer_invocation(timer_gate(command))
+    unit = "message-kept-" + hashlib.sha256(f"{release_inbox()}:{identity}:{deadline}".encode()).hexdigest()[:32]
+    return _run_timer(["systemd-run", "--user", "--collect", f"--unit={unit}",
+                       f"--on-active={max(0.001, deadline - time()):.6f}s",
+                       "--timer-property=AccuracySec=1ms", *environment, *invocation],
+                      report_failure=False) or _timer_active(unit)
+
+
 def wait_for_release_turn(key: BatchRecipientKey) -> bool:
     """Wait for one conversation at a time without the message lock."""
     identity = key.value
@@ -1959,12 +2006,12 @@ def stop_producer_timer(unit: str) -> None:
     _ = _stop_timer(unit)
 
 
-def producer_key_is_saved(key: BatchRecipientKey, message_key: str) -> bool:
+def producer_key_is_saved(key: BatchRecipientKey, message_key: str, text: str | None = None) -> bool:
     path = key.state_path
     if not path.exists():
         return False
     with _locked(path):
-        return any(item.key == message_key for item in _read_state(path).saved)
+        return any(item.key == message_key and (text is None or item.text == text) for item in _read_state(path).saved)
 
 
 def typing_recent(key: BatchRecipientKey, at: float) -> bool:

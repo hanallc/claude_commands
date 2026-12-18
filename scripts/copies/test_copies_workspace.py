@@ -18,6 +18,7 @@ from unittest import mock
 from scripts.buildlog import record
 from scripts.copies import remote_copy_records
 from scripts.copies import copies
+from scripts.copies.copies_test_support import activate_fixture_receive
 from scripts.copies.workspace_test_support import registered_workspace
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.accounts import accounts
@@ -322,7 +323,8 @@ with patch.object(subprocess, 'run', pause_clone):
         self.assertTrue(errors.getvalue().startswith("accounts: anomaly:"))
 
     def test_mirror_receiver_names_the_check_that_refused_it(self) -> None:
-        tree = self.base / "mirrors" / "hana"
+        _ = activate_fixture_receive(self.base)
+        tree = self.base / "scratch/mirrors/hana"
         tree.mkdir(parents=True)
         _ = (tree / floor_claims.MIRROR_SESSION).write_text("reader\n")
         receive = ("mirror-receive", "--path", str(tree), "--owner", "verify",
@@ -340,7 +342,8 @@ with patch.object(subprocess, 'run', pause_clone):
         self.assertIn("busy; held by an unreadable holder (mirror process check)", refused.stderr)
 
     def test_mirror_receiver_refusal_names_each_process_and_its_use(self) -> None:
-        tree = self.base / "mirrors" / "hana"
+        _ = activate_fixture_receive(self.base)
+        tree = self.base / "scratch/mirrors/hana"
         tree.mkdir(parents=True)
         _ = (tree / floor_claims.MIRROR_SESSION).write_text("reader\n")
         with subprocess.Popen(["cat"], cwd=tree, stdin=subprocess.PIPE) as child:
@@ -362,7 +365,8 @@ with patch.object(subprocess, 'run', pause_clone):
         self.assertNotIn("session reader", refused.stderr)
 
     def test_invalid_mirror_record_still_reports_the_writer(self) -> None:
-        tree = self.base / "mirrors" / "hana"
+        _ = activate_fixture_receive(self.base)
+        tree = self.base / "scratch/mirrors/hana"
         tree.mkdir(parents=True)
         _ = (tree / floor_claims.MIRROR_RECORD).write_text("[]")
         pid = os.getpid() + 1

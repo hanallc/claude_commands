@@ -84,8 +84,8 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
         ExceptionLifetime.PERMANENT,
     ),
     ReaderException(
-        "scripts/astra/design_roles.py", ("designer.md",),
-        "Read config/design_roles/designer.md as data.", ExceptionLifetime.PERMANENT,
+        "scripts/production/document_job.py", ("designer.md",),
+        "Read config/designer.md as data.", ExceptionLifetime.PERMANENT,
     ),
     ReaderException(
         "scripts/direct/pass_record.py", ("direct.conf",),
@@ -143,8 +143,8 @@ VARIABLE_EXCEPTIONS: tuple[VariableException, ...] = (
 
 LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...] = (
     InternalLiteral(
-        "scripts/agents/detached_runs.py", "LIVE_RUN_LIMIT_REACHED",
-        "The detached runner returns this status when it reaches the live run limit.",
+        "scripts/production/fast_track.py", "CHECK_LIMIT_STATUS",
+        "The check-gate child and its fast-track parent share this exit status for the time limit.",
     ),
     InternalLiteral(
         "scripts/agents/pane_record.py", "ANCESTOR_LIMIT",
@@ -281,6 +281,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     ExternalLiteral(
         "scripts/message/send.py", "CLAUDE_RELAY_MAX_BYTES",
         "Claude Code caps relay requests at one Mi UTF-16 code units.",
+    ),
+    ExternalLiteral(
+        "scripts/message/send.py", "SEND_MESSAGE_SUMMARY_LIMIT",
+        "Claude Code measures the SendMessage summary limit in UTF-16 code units.",
     ),
     ExternalLiteral(
         "scripts/notify/phone_footer.py", "MESSAGE_MAX",
@@ -491,8 +495,6 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
             "model.claude-opus-5-5",
             "model.gpt-6.2-astra",
             "model.gpt-6.2-sol",
-            "role.astra-designer",
-            "role.astra-reviewer",
             "role.unit-director",
         )),
     )

@@ -22,7 +22,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import process_table, sessions
 from scripts.production import session_staff as labels, staff, staff_sources
 from scripts.production.production_doc import Refusal
-from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, fixture_session, unit_membership
+from scripts.production.staff_test_support import fixture_list_producer, StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, fixture_session, unit_membership
 from scripts.herdr import pane_reader, herdr, launch_records, pane_launch
 from scripts.herdr.test_herdr import codex_foreground_cases
 
@@ -49,6 +49,7 @@ class StatusDiscoveryTests(StaffTestCase):
                          labels.MemberFound(test_unit))
 
     def test_rename_to_an_unprefixed_name_preserves_pending_deliveries(self) -> None:
+        _ = fixture_list_producer()
         prefix = f"i1716-{uuid4().hex[:8]}-1"
         producer = fixture_member("test_producer", name=f"{prefix}-producer")
         _ = staff.publish_owner(producer, producer.current_session, "codex", remote.local_machine(),

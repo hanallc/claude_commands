@@ -34,7 +34,7 @@ from scripts.production import staff, staff_test_support, unit_config, add_unit,
 from scripts.production.cli_fixture import ImmutableGitSeed
 from scripts.production.production_doc import read_production
 from scripts.production.staff import StaffId
-from scripts.production.staff_test_support import fixture_member, StaffTestCase, fixture_runtime_id
+from scripts.production.staff_test_support import fixture_list_producer, fixture_member, StaffTestCase, fixture_runtime_id
 from scripts.agents import (
     shutdown, remote, stop_resume, restart, pane_record, producer_lifecycle, producer_transfer,
 )
@@ -622,6 +622,7 @@ STOP_SESSION = stop_resume.stop
 
 class NamedModelCommandTests(StaffTestCase):
     def test_a_live_role_or_profile_refuses_a_named_model_edit(self) -> None:
+        _ = fixture_list_producer()
         row = fixture_member("producer", name="fixture-i1716-model-5-producer")
         name = "i1716-model-live-producer"
         _ = staff.rename(row.id, name)
@@ -640,7 +641,8 @@ class NamedModelCommandTests(StaffTestCase):
 
 class RetiredTestStateTests(StaffTestCase):
     def test_retiring_a_test_producer_removes_its_override_and_pins(self) -> None:
-        _ = fixture_member("producer", name="morty")
+        keeper = fixture_member("producer", name="morty")
+        _ = self.enterContext(mock.patch.object(staff, "list_keeper_id", return_value=keeper.id))
         folder = self.root / "retiring-producer"
         folder.mkdir()
         (folder / "handoff.md").touch()
@@ -661,7 +663,7 @@ class RetiredTestStateTests(StaffTestCase):
         with (mock.patch.object(producer_lifecycle, "_machinery_stop"),
               mock.patch.object(staff, "require_stopped"),
               mock.patch.object(producer_lifecycle, "_require_local"),
-              mock.patch.object(producer_lifecycle, "_protect_morty")):
+              mock.patch.object(producer_lifecycle, "_protect_list_producer")):
             self.check_cleanup(member, ["retire", member.name], retry=True)
         self.assertIsNone(staff.authority_snapshot().by_id(member.id))
 

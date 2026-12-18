@@ -11,7 +11,7 @@
 - **Layout:** `scripts/message/` (delivery and the morty mark), `scripts/production/` (staff record and units table),
   `scripts/agents/` (session verbs), `scripts/lib/` (transcripts), `commands/` (operator commands), `docs/as-built/`.
 - **Key files:**
-  - `scripts/message/morty_identity.py` — the native id on the producer row named `morty`.
+  - `scripts/message/list_keeper_identity.py` — the native id on the List producer's row (`staff.list_keeper_id()`).
   - `scripts/message/send.py` — stamps each message with the sender native id.
   - `scripts/production/staff_sources.py` — the units table drops morty's process from its anomaly lines.
   - `scripts/production/staff.py` — the staff record; `update_current_session`, `set_home`, `ensure`.
@@ -35,11 +35,11 @@
 
 #### Work Order
 
-**Goal:** Morty's identity comes from the producer row named `morty`; `MORTY_NATIVE_ID` and the authority mark are gone.
+**Goal:** The identity of the List producer comes from its staff row, found by `staff.list_keeper_id()`; `MORTY_NATIVE_ID` and the authority mark are gone.
 
 **Spec:**
-- `morty_identity.holder()` reads the one producer row named `morty` from `staff.snapshot()` and returns `MortyHolder(native)`.
-  It returns `NoMortyHolder()` when the record is unreadable or absent, or when the row count is not one.
+- `list_keeper_identity.holder()` reads the List producer's row by `staff.list_keeper_id()` from `staff.snapshot()` and returns `KeeperHolder(native)`.
+  It returns `NoKeeperHolder()` when the record is unreadable or absent, or when no row has that id.
 - `send.py` generates no `Authority: morty (speaks for the user)` line (user, 2026-11-13). The first form of this phase
   made the mark follow the staff row; the user then removed the mark. `Sender native id` and `Shown sender` stay.
 - `send.py` has no stderr note for a `--from morty` sender and quotes only caller lines that start with `Sender native id:`.
@@ -51,11 +51,11 @@
 - Update the as-built documents and `commands/showrunner/units.md` in the same commit.
 
 **Files:**
-- `scripts/message/morty_identity.py` — staff read in place of the config read.
+- `scripts/message/list_keeper_identity.py` — one staff read by the staff ID that `staff.list_keeper_id()` reads from config.
 - `scripts/message/send.py` — docstring, `_native_address_matches`, the sender stamp lines.
 - `scripts/production/session_staff.py`, `scripts/production/staff_sources.py` — one `holder()` read for each report.
 - `config/send.conf` — remove the key.
-- `scripts/message/test_send.py`, `scripts/message/test_morty_identity.py`, `scripts/production/test_session_staff.py` — staff fixtures.
+- `scripts/message/test_send.py`, `scripts/message/test_list_keeper_identity.py`, `scripts/production/test_session_staff.py` — staff fixtures.
 - `docs/as-built/message-clarity.md`, `docs/as-built/session-roster.md`, `docs/as-built/showrunner-automation.md`,
   `docs/as-built/staff-accessors.md`, `commands/showrunner/units.md`, `commands/showrunner/produce.md`.
 
@@ -66,7 +66,7 @@
 
 **Constraints from prior phases:** none.
 
-**Acceptance gate:** `test_morty_identity.py`, `test_send.py`, `test_session_staff.py`, `test_staff_sources.py` and `test_staff_accessors.py` pass.
+**Acceptance gate:** `test_list_keeper_identity.py`, `test_send.py`, `test_session_staff.py`, `test_staff_sources.py` and `test_staff_accessors.py` pass.
 The checkpoint gate passes. basedpyright reports zero errors and zero warnings. No file outside this plan names `MORTY_NATIVE_ID`.
 
 ### Phase 2 — Catch-up reader for the earlier conversation  · status: done

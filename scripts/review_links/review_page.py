@@ -2603,7 +2603,7 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
             closes.append(assignment)
     later = ''
     if (linked is None and (inline or not studio_answer) and item.state not in (ReviewState.DONE, ReviewState.VALIDATING)
-            and item.type not in (ReviewType.RESPONSE, ReviewType.FOR_YOU) and not waiting_change(item)
+            and item.type not in (ReviewType.RESPONSE, ReviewType.FOR_YOU) and not waiting_change(item) and not item.retry_change_ask()
             and not (item.type == ReviewType.QUESTION and (closes or returns))):
         # List 2412: a question has no Later; nate answers it at once. An unowned question keeps its only action.
         later = record_table.park_control('Later', field='later', action='outcome', value='later')
@@ -3122,6 +3122,15 @@ def linked_change_exchange(item: ReviewItem, source: review_items.ChangeSource, 
                                     staff.StaffId(feedback_reply.who)))
         else:
             body.append(answer_html(feedback.answer, source.answered_at, source.answered_by))
+    if (target := inputs.linked_change) is not None:
+        authors = dict(target.answerers)
+        for saved in target.questions:
+            body.append('<h3>Question from nate</h3>' + time(datetime.fromisoformat(saved.asked_at))
+                        + change_browser.answer_html(saved.words))
+            if saved.answer is not None:
+                body.append(answer_html(saved.answer.text, datetime.fromisoformat(saved.answer.answered_at),
+                                        authors.get(saved.question_id, saved.recipient_id(target.keeper)),
+                                        unread=saved.question_id in target.unread_questions))
     return '<section class="page-question" data-change-exchange>' + ''.join(body) + '</section>' if body else ''
 
 
@@ -3344,11 +3353,16 @@ def render_card(snapshot: ReviewSnapshot, entry: ReviewIndexEntry, body: str, *,
                            'requestTimeoutSeconds': snapshot.request_timeout_seconds,
                            'typingQuietSeconds': page_frame.typing_quiet_seconds()})
     studio_card = surface is not CardSurface.REVIEW
+    overlay = ('<template data-record-overlay><article class="review-box list-table">'
+               + '<div class="review-box-scroll" role="region" aria-label="Review details" tabindex="0">'
+               + '<table aria-label="Review">' + CARD_COLUMNS + '</table></div></article>'
+               + icon(ReviewType(entry['type'])) + '</template>' + record_table.render_inline_detail()
+               + '<style>' + record_table.ITEM_VIEW_STYLE + '</style>')
     action_path = f' data-action-path="{PAGE_PATH}"' if studio_card else ''
     report = ' data-studio-report' if surface is CardSurface.STUDIO_REPORT else ''
     content = (f'<div data-review-card {snapshot.card_motion.attributes()}{action_path}{report}></div>'
                + record_table.STYLE + record_table.DATE_TIME_STYLE + STYLE + CARD_VIEW_STYLE
-               + '<template data-card-body>' + body + '</template>' + page_frame.LIST_ITEM_DIALOG
+               + overlay + '<template data-card-body>' + body + '</template>' + page_frame.LIST_ITEM_DIALOG
                + '<div data-card-settings hidden>' + html.escape(settings) + '</div>'
                + '<script>' + record_table.DATE_TIME_SCRIPT + page_frame.MOTION_SCRIPT
                + page_frame.CARD_SUBMIT_SCRIPT + page_frame.SAVE_TIMEOUT_SCRIPT + page_frame.TYPING_QUIET_SCRIPT
@@ -3731,7 +3745,7 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
         return acknowledge_answer(root, item, validate, exact_copy=selected is not None)
     if item.type == ReviewType.RESPONSE:
         return submit_response(item, outcome, words, status, validate, reserve_response_delivery, request=request)
-    if waiting_change(item) or (item.state == ReviewState.VALIDATING and outcome != 'question'):
+    if waiting_change(item) or ((item.state == ReviewState.VALIDATING or item.retry_change_ask()) and outcome != 'question'):
         raise change_page.ChangeHandoffRefused(change_page.WITH_SHOWRUNNER)
     if outcome == 'later':
         until = fields.get('later', [''])[0]
@@ -3751,10 +3765,11 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
     if isinstance(source, review_items.InvestigationSource):
         delivery, answer = review_actions.investigation_action(
             item, outcome, words, status, verify_revision=validate, feedback_revision=revision,
-            exact_copy=selected is not None)
+            question_request=request, exact_copy=selected is not None)
     else:
         delivery, answer = review_actions.decision_action(
-            item, outcome, words, status, assignee=assignee, verify_revision=validate, feedback_revision=revision)
+            item, outcome, words, status, assignee=assignee, verify_revision=validate, feedback_revision=revision,
+            question_request=request)
     return ReviewActionSave(delivery, 'feedback sent' if outcome == 'feedback' else answer,
                             words_saved=bool(words.strip()))
 
@@ -3971,7 +3986,13 @@ CARD_VIEW_STYLE = '''<style>
 .review-box{position:relative;box-sizing:border-box;display:flex;flex-direction:column;max-height:calc(100dvh - var(--send-undo-space,0px));padding:24px;background:var(--card)}
 .review-box-header{flex:none}
 .review-box-header h1{margin:0 0 8px;padding-right:84px;font-size:24px;white-space:pre-line;overflow-wrap:anywhere}
-:root[data-list-review-frame] .review-box-header h1{padding-right:0}
+.review-box.list-table{padding:0;border:0;border-radius:0;background:var(--hover)}
+.review-box.list-table .review-box-footer{margin:0;padding:12px 20px 16px;box-shadow:inset 3px 0 0 var(--accent)}
+.review-box.list-table tbody{margin:0;overflow:visible;border:0}
+.review-box.list-table .review-title{white-space:pre-line}
+.review-box.list-table:not([data-whole-scroll]) .list-row.open{position:sticky;top:0;z-index:1;background:var(--hover)}
+.review-box.list-table .review-source{padding-bottom:16px}
+@media(max-width:960px){.review-box.list-table .list-row td:last-child::before{content:'Age: '}}
 .review-box-meta{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;color:var(--ink-3);font-size:13px}
 .review-box-scroll{min-height:var(--review-body-min,0px);overflow:auto;scrollbar-gutter:stable}
 :is(.review-box,.review-box-scroll){scrollbar-width:thin;
@@ -4151,7 +4172,7 @@ function reviewCardSummary(entry,titleLimit,icon){
   owner:entry.owner,sourceOwner:entry.sourceOwner,sourceName:entry.sourceName,state:entry.state,type:entry.type,
   order:entry.order,updated:entry.updated,unreadAnswer:entry.unreadAnswer,parked:'false',
   sortValues:JSON.stringify(entrySortValues(entry))});
- const first=entry.title.split(/\r?\n/)[0],short=first.slice(0,titleLimit);
+ const short=titleLimit===null ? entry.title : entry.title.split(/\r?\n/)[0].slice(0,titleLimit);
  const stamp=entry.filed ? reviewAge(entry.filed*1000) : '';
  const typeLabel=entry.type==='for-you' ? 'For you' : entry.type[0].toUpperCase()+entry.type.slice(1);
  const stateLabel=reviewShownState(entry);
@@ -4594,19 +4615,21 @@ function report(text){
 }
 const motion=createCardMotion(()=>card);
 const boxFrame=frame?.closest('[data-list-review-dialog]') ? frame : null;
-document.documentElement.toggleAttribute('data-list-review-frame',Boolean(boxFrame));
 function fitReviewBox(){
  const box=card.firstElementChild;
  const header=box.querySelector('.review-box-header'),footer=box.querySelector('.review-box-footer');
- const detail=box.querySelector('[data-review-detail]'),menu=footer?.querySelector('[data-later-menu]');
+ const menu=footer?.querySelector('[data-later-menu]');
  const style=getComputedStyle(box),oldMin=box.style.getPropertyValue('--review-body-min');
- const minBody=footer ? Math.max(96,menu?.offsetHeight || 0) : 0;
- const fixedHeight=parseFloat(style.paddingTop)+header.getBoundingClientRect().height+parseFloat(style.paddingBottom)
+ const summary=box.querySelector('.list-row.open')?.getBoundingClientRect().height ?? 0;
+ const minBody=footer ? Math.max(summary+96,(menu?.offsetHeight || 0)+6) : 0;
+ const fixedHeight=parseFloat(style.paddingTop)+(header?.getBoundingClientRect().height ?? 0)+parseFloat(style.paddingBottom)
   +(footer ? parseFloat(getComputedStyle(footer).marginTop)+footer.getBoundingClientRect().height : 0);
  const min=minBody+'px';
  box.style.setProperty('--review-body-min',min);
- const height=Math.ceil(fixedHeight+Math.max(minBody,detail.getBoundingClientRect().height));
- boxFrame?.style.setProperty('--review-card-height',height+'px');
+ if(boxFrame){
+  const height=box.querySelector('table').getBoundingClientRect().height;
+  boxFrame.style.setProperty('--review-card-height',Math.ceil(fixedHeight+Math.max(minBody,height))+'px');
+ }
  const whole=fixedHeight+minBody>parseFloat(style.maxHeight);
  box.toggleAttribute('data-whole-scroll',whole);
  if(whole && min!==oldMin && menu?.contains(document.activeElement))
@@ -4615,11 +4638,12 @@ function fitReviewBox(){
 const resizeBox=new ResizeObserver(fitReviewBox);
 window.addEventListener('resize',fitReviewBox);
 function showCard(row){
- row.querySelector('.review-box-header').append(updates);
+ if(boxFrame) row.querySelector('[data-record-inline-view]').prepend(updates);
+ else row.querySelector('.review-box-header').append(updates);
  card.replaceChildren(row);
  resizeBox.disconnect();
  resizeBox.observe(row,{box:'border-box'});
- for(const element of row.querySelectorAll('.review-box-header,[data-review-detail],.review-box-footer,[data-later-menu]'))
+ for(const element of row.querySelectorAll('table,.review-box-header,[data-review-detail],.review-box-footer,[data-later-menu]'))
   resizeBox.observe(element,{box:'border-box'});
  fitReviewBox();
 }
@@ -4637,6 +4661,40 @@ async function readCard(){
 }
 function mountCard(page,replaceCard=false){
  const {entry,titleText,zone,later:settings}=JSON.parse(page.querySelector('[data-card-settings]').textContent);
+ const row=boxFrame ? linkedRecord(page,entry) : standaloneRecord(entry);
+ installReviewBody(row,page.querySelector('[data-card-body]').innerHTML);
+ if(boxFrame) recordDetails(row).querySelector('.list-panel')?.classList.add('list-panel-column');
+ const title=plainReviewText(titleText);
+ for(const section of row.querySelectorAll('[data-review-body] > section,[data-review-body] > .change-text > section')){
+  if(!section.querySelector('a[href]') && reviewBodyText(section,true)===title) section.dataset.emptyReviewSection='';
+ }
+ const form=row.querySelector('[data-review-form]');
+ if(!form?.elements.feedback) form?.remove();
+ else{
+  const footer=document.createElement('footer');
+  footer.className='review-box-footer';footer.append(form);row.append(footer);
+ }
+ if(replaceCard){
+  if(form?.elements.feedback) setCardSubmitting(form,true);
+  return motion.switchCard(card.firstElementChild,row,()=>showCard(row)).then(()=>{
+   if(form?.elements.feedback) setCardSubmitting(form,false);
+   return bindCard(row,zone,settings);
+  });
+ }
+ showCard(row);
+ return bindCard(row,zone,settings);
+}
+function linkedRecord(page,entry){
+ const template=page.querySelector('[data-record-overlay]').content;
+ const box=template.firstElementChild.cloneNode(true);
+ const item=reviewCardSummary(entry,null,template.querySelector('.review-icon').outerHTML);
+ box.querySelector('table').append(item);
+ openRecordOverlay(item,()=>boxFrame.closest('dialog').querySelector('[data-close]').click());
+ Object.assign(box.dataset,{listItem:'',key:entry.key,type:entry.type,state:entry.state});
+ box.openDetails=recordDetails(item);
+ return box;
+}
+function standaloneRecord(entry){
  const row=document.createElement('article');
  row.className='review-box';
  Object.assign(row.dataset,{listItem:'',key:entry.key,state:entry.state,type:entry.type});
@@ -4654,25 +4712,7 @@ function mountCard(page,replaceCard=false){
  heading.textContent=entry.title;
  header.prepend(heading);
  row.openDetails=row.querySelector('[data-review-detail]');
- installReviewBody(row,page.querySelector('[data-card-body]').innerHTML);
- const title=plainReviewText(titleText);
- for(const section of row.querySelectorAll('[data-review-body] > section,[data-review-body] > .change-text > section')){
-  if(!section.querySelector('a[href]') && reviewBodyText(section,true)===title) section.dataset.emptyReviewSection='';
- }
- const form=row.querySelector('[data-review-form]');
- if(form?.elements.feedback){
-  const footer=document.createElement('footer');
-  footer.className='review-box-footer';footer.append(form);row.append(footer);
- }else form?.remove();
- if(replaceCard){
-  if(form?.elements.feedback) setCardSubmitting(form,true);
-  return motion.switchCard(card.firstElementChild,row,()=>showCard(row)).then(()=>{
-   if(form?.elements.feedback) setCardSubmitting(form,false);
-   return bindCard(row,zone,settings);
-  });
- }
- showCard(row);
- return bindCard(row,zone,settings);
+ return row;
 }
 function bindCard(row,zone,settings){
  const form=row.querySelector('[data-review-form]'),key=row.dataset.key;

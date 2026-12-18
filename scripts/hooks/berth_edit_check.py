@@ -99,7 +99,7 @@ def _edits(cwd: Path, paths: list[str], *, claude: bool) -> dict[Path, list[str]
 
 def _check_checkout(root: Path, scopes: list[str], session_dir: Path, session_id: str,
                     phases: list[phase_reservation.OpenPhase], owner: staff.StaffRow | None, *,
-                    claude: bool, bound: bool, held: bool) -> EditCheck:
+                    claude: bool, bound: bool) -> EditCheck:
     enrolled = phase_reservation.enrolled_phases(phases, root, session_id)
     missing = phase_reservation.missing_record_phases(enrolled, scopes, root)
     if missing:
@@ -122,10 +122,10 @@ def _check_checkout(root: Path, scopes: list[str], session_dir: Path, session_id
         else:
             key = phase_reservation.phase_berth_session(session_dir, session_id)
             answer = phase_reservation.check(root, phase_scopes, key)
-        if bound and not held and answer.status == phase_reservation.UNCONFIGURED:
+        if bound and answer.status == phase_reservation.UNCONFIGURED:
             continue
         if answer.status in phase_reservation.FAILS_OPEN:
-            if held or bound:
+            if bound:
                 return EditCheck("binding reservation ledger is unreadable")
             ledger_unread |= answer.status == phase_reservation.LEDGER_UNREADABLE
             continue
@@ -171,15 +171,6 @@ def check_edit(fields: dict[str, object], cwd: str = "", paths: list[str] | None
             session_dir = member.run.path
         elif (folder := session_folder.session_folder(member.current_session, cwd)) is not None:
             session_dir = folder / "berth-work"
-    held = os.environ.get("HELD_DESIGN_ID", "")
-    if held:
-        from scripts.astra import design_roles
-
-        try:
-            binding = design_roles.check_patch(held, int(os.environ.get("DESIGN_BINDING_GENERATION", "0")), Path(cwd), paths)
-            session_dir = Path(binding.run_directory)
-        except (OSError, ValueError) as error:
-            return EditCheck(str(error))
     if session_dir is None:
         return EditCheck("the Berth run is missing" if bound else "", native_claude=claude and not bound)
     if not paths:
@@ -198,7 +189,7 @@ def check_edit(fields: dict[str, object], cwd: str = "", paths: list[str] | None
         ledger_unread = False
         for root, scopes in edits.items():
             answer = _check_checkout(root, scopes, session_dir, session_id, phases, owner,
-                                     claude=exact_claude, bound=bound, held=bool(held))
+                                     claude=exact_claude, bound=bound)
             if answer.reason:
                 return answer
             ledger_unread |= answer.ledger_unread

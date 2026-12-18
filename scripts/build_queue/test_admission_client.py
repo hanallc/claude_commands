@@ -36,7 +36,7 @@ from scripts.message.codex_test_support import FakeDaemon, receive_frame, reply,
 from scripts.lib.socket_test_support import OUTAGE_DAEMON_SOCKET_LEAF, short_socket_directory, socket_address
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
-from scripts.production import staff
+from scripts.production import land_runs, staff
 from scripts.build_queue.admission_test_support import BUILD_QUEUE_ADDRESS
 from scripts.production.staff_test_support import fixture_member, fixture_worker, fixture_runtime_id, isolated_staff_file
 from typing import cast, override
@@ -809,7 +809,7 @@ print("placement image", flush=True)
                 "AGENT_NOTES_DIR": str(notes), "ROSTER_CODEX_SOCKET": str(address),
                 "NOTIFIER_SESSIONS_DIR": str(sessions), "NOTIFIER_STATE_DIR": str(root / "notifier"),
                 "ROSTER_RUN_ROOT": str(root / "runs"), "HERDR_PROC": str(root / "proc"),
-                "DESIGN_ROLES_STATE": str(root / "roles"), "XDG_STATE_HOME": str(root / "state"),
+                "XDG_STATE_HOME": str(root / "state"),
                 **config_environment(root / "config")}
             direct_config = root / "config/direct.conf"
             _ = direct_config.write_text(direct_config.read_text())
@@ -5228,6 +5228,11 @@ class ReloadCommandTests(unittest.TestCase):
 
     PRODUCER: staff.StaffRow = staff.StaffRow(staff.StaffId("bob-id"), "producer", "bob", staff.StaffRoot(),
                               current_session=staff.StaffId("bob-session"))
+
+    @override
+    def setUp(self) -> None:
+        # The patched staff snapshot has no merge unit row.
+        _ = self.enterContext(mock.patch.object(land_runs, "merge_unit", return_value=None))
 
     @staticmethod
     def reading(waiting: int, running: int) -> records.QueueRead:

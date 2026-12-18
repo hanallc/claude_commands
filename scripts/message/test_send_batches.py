@@ -230,6 +230,47 @@ class SendTests(SendFixture):
         self.assertEqual(self.continuation_file().read_bytes(), path.read_bytes())
         self.assertIn("URGENT: Read the new review finding.", path.read_text(encoding="utf-8"))
 
+    def test_saved_pause_copy_reports_its_wait_without_a_repeat_window(self) -> None:
+        row = self.pause_recipient()
+        args = ["--here", "--to", "session:recipient", "--from", "images", "--key", "picture"]
+        first = [*args, "--text", "First report."]
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(send.main(first), 0)
+        with redirect_stdout(io.StringIO()) as output:
+            code = send.main(first)
+        self.assertEqual(code, 0)
+        self.assertEqual(output.getvalue().splitlines(), ["SKIPPED: one copy waits", "SEND_HANDOFF: resume"])
+        self.assertTrue(send_result.delivered_or_kept(code, output.getvalue()))
+        self.assertFalse(send_result.delivered_or_kept(0, "SKIPPED: one copy waits"))
+        self.assertFalse(send_result.delivered_or_kept(5, "PENDING: transport active"))
+        with redirect_stdout(io.StringIO()) as skipped:
+            self.assertEqual(send.main([*args, "--repeat-minutes", "30", "--text", "Inside window."]), 0)
+        self.assertTrue(skipped.getvalue().startswith("SKIPPED:"))
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(send.main([*args, "--text", "Second report."]), 0)
+        self.assertEqual(send.send(self.resume_recipient(row)).outcome, "sent")
+        contents = self.continuation_file().read_text()
+        self.assertEqual(contents.count("First report."), 1)
+        self.assertNotIn("Inside window.", contents)
+        self.assertEqual(contents.count("Second report."), 1)
+
+    def test_a_previous_pause_cannot_suppress_the_same_report_in_a_new_pause(self) -> None:
+        row = self.pause_recipient()
+        report = local_options(["--to", "session:recipient", "--key", "status", "--text", "Report ready."])
+        self.assertEqual(send.send(report).outcome, "kept")
+        self.assertEqual(send.send(self.resume_recipient(row)).outcome, "sent")
+        first = self.continuation_file()
+        self.assertEqual(first.read_text().count("Report ready."), 1)
+        assert isinstance(row.paused, staff.Paused)
+        review_hold.PauseFiles(row.id, row.paused.resume_key(row.id)).discard_accepted(directory=send.STATE)
+        second = replace(row, paused=replace(row.paused, since="2026-11-30T21:59:00-05:00"))
+        self.staff_rows["recipient"] = second
+        self.assertEqual(send.send(report).outcome, "kept")
+        self.assertEqual(send.send(report), send.PauseHandoff("skipped", "one copy waits"))
+        self.assertEqual(send.send(self.resume_recipient(second)).outcome, "sent")
+        self.assertNotEqual(self.continuation_file(), first)
+        self.assertEqual(self.continuation_file().read_text().count("Report ready."), 1)
+
     def test_review_send_reports_a_pause_handoff(self) -> None:
         row = self.pause_recipient()
         output = io.StringIO()
@@ -2266,7 +2307,9 @@ class SendTests(SendFixture):
         self.assertEqual(self.log()[-1]["outcome"], "kept")
         with mock.patch.object(send, "now", return_value=at + timedelta(seconds=30)):
             self.assertEqual(self.send_producer("Second update.").outcome, "kept")
-            self.assertEqual(send.send(local_options(args)).outcome, "skipped")
+            self.assertEqual(send.send(local_options(args)), send.BatchHandoff("skipped", "one copy waits"))
+            self.assertEqual(send.send(local_options(args)._replace(repeat_minutes=None)),
+                             send.BatchHandoff("skipped", "one copy waits"))
         self.assertEqual(self.relayed, [])
         self.assertEqual(send.pending("session:recipient"), "")
 
@@ -2395,15 +2438,18 @@ class SendTests(SendFixture):
         self.outcome = send.UncertainRelayDelivery("failed", "fixture lost reply")
         forced = at + timedelta(seconds=10)
         with mock.patch.object(send, "now", return_value=forced):
-            self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "failed")
+            self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "kept")
 
         retry, = timers.active_callbacks()
         self.assertNotEqual(retry.unit, original.unit)
         self.assertIn(f"--on-active={review_hold.batch_retry_seconds():.6f}s", retry.arguments)
+        self.outcome = send.Result("sent", "fixture delivered")
         with mock.patch.object(send, "now", return_value=forced + timedelta(seconds=review_hold.batch_retry_seconds())):
-            self.assertEqual(send.main(retry.callback), send.EXIT["pending"])
-        self.assertEqual(timers.active_callbacks(), [retry])
-        self.assertEqual(len(self.relayed), 1)
+            self.assertEqual(send.main(retry.callback), send.EXIT["sent"])
+        self.assertEqual(timers.active_callbacks(), [])
+        first, second = self.relayed
+        self.assertEqual(first.key, second.key)
+        self.assertEqual(first.text, second.text)
 
     def test_forced_director_release_replaces_a_timer_due_in_10_seconds(self) -> None:
         at = self.director_batch()
@@ -2414,7 +2460,7 @@ class SendTests(SendFixture):
         forced = at + timedelta(minutes=14, seconds=50)
         self.outcome = send.UncertainRelayDelivery("failed", "fixture lost reply")
         with mock.patch.object(send, "now", return_value=forced):
-            self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "failed")
+            self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "kept")
 
         retry, = timers.active_callbacks()
         self.assertNotEqual(retry.unit, original.unit)
@@ -2915,12 +2961,10 @@ class SendTests(SendFixture):
               redirect_stderr(io.StringIO()) as errors):
             result = send.release_director_batch("recipient", force=True)
         scan.assert_not_called()
-        self.assertEqual(result.outcome, "failed", result.detail)
-        archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
-        self.assertTrue(send.read_director_group_archive(archive, batch.id).relay_limit_reached)
-        self.assertEqual(errors.getvalue().splitlines(), [result.detail])
-        notice, = self.relayed
-        self.assertEqual(notice.key, f"{batch.receipt}:undeliverable:staff:fixture")
+        self.assertEqual(result.outcome, "kept", result.detail)
+        self.assertEqual(review_hold.reserved_batch(key), batch)
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(self.relayed, [])
 
     def test_director_group_expires_when_only_the_younger_transcript_has_the_receipt(self) -> None:
         at = self.director_batch()

@@ -26,6 +26,18 @@ from scripts.message.send_test_support import (
 
 
 class SendTests(SendFixture):
+    def test_keyed_claim_and_acceptance_read_the_sender_start_once(self) -> None:
+        at = send.now()
+        key = "claim-owner"
+        message = send.Message("session:one", "Sender", "", "Notice", key)
+        recipient = send.StableRecipient(message.to)
+        with (mock.patch.object(send, "OWN_PROCESS_START", dict[int, process_start.Started]()),
+              mock.patch.object(process_start, "process_start", wraps=process_start.process_start) as read):
+            self.assertIsInstance(send.claim(message, recipient, None, at, delivery_limit=30), send.ClaimGranted)
+            send.accept_sent(key, recipient.value, at)
+            read.assert_called_once_with(os.getpid())
+        self.assertNotIn(recipient.value, send.pending_deliveries(send.read_key_states()[key]))
+
     def test_a_rejected_mailbox_replay_clears_its_claim_and_preserves_author_ids(self) -> None:
         self.check_managed_replay(timeout=False)
 
@@ -123,7 +135,8 @@ class SendTests(SendFixture):
                 queue = send.queue_for(address) if mailbox is native else send.queue_path(address)
                 self.assertTrue(queue.is_file())
                 self.check_director_claim_expires(key, batch, at)
-                self.assertFalse(queue.exists())
+                self.assertEqual(send.read_queue(queue)[0]["key"], batch.receipt)
+                queue.unlink()
 
     def test_director_group_expires_with_a_staff_copy_in_a_former_session_queue(self) -> None:
         at = self.director_batch()
@@ -208,15 +221,12 @@ class SendTests(SendFixture):
               mock.patch.object(send, "director_relay_transcript_received", side_effect=scan) as scanned,
               redirect_stderr(io.StringIO()) as errors):
             result = send.release_director_batch("recipient", force=True)
-            self.assertEqual(result.outcome, "failed", result.detail)
-            self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "skipped")
+            self.assertEqual(result.outcome, "kept", result.detail)
+            self.assertEqual(review_hold.reserved_batch(key), batch)
         scanned.assert_called_once()
-        archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
-        self.assertTrue(send.read_director_group_archive(archive, batch.id).relay_limit_reached)
-        self.assertEqual(errors.getvalue().splitlines(), [result.detail])
-        self.assertEqual([entry["detail"] for entry in self.log() if entry.get("key") == batch.receipt], [result.detail])
-        notice, = self.relayed
-        self.assertEqual(notice.key, f"{batch.receipt}:undeliverable:staff:fixture")
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(self.relayed, [])
+        self.check_stopped_director_claim_retries(key, batch, at)
 
     def test_director_group_expires_with_a_copy_in_an_implicated_queue(self) -> None:
         at = self.director_batch()
@@ -443,21 +453,15 @@ class SendTests(SendFixture):
         archive = key.state_path.with_suffix(".undeliverable") / send.file_name(batch.receipt)
         with (mock.patch.object(send, "now", return_value=at + timedelta(seconds=41)),
               redirect_stderr(io.StringIO()) as errors):
-            with self.assertRaises(RecursionError):
-                _ = send.release_director_batch("recipient", force=True)
-            self.assertTrue(archive.is_file())
-            self.assertTrue(send.read_director_group_archive(archive, batch.id).relay_limit_reached)
-            self.assertTrue(send.read_key_states()[batch.receipt].get("director_relay_expired"))
+            result = send.release_director_batch("recipient", force=True)
+            self.assertEqual(result.outcome, "kept", result.detail)
+            self.assertFalse(archive.exists())
             self.assertEqual(review_hold.reserved_batch(key), batch)
             queue.unlink()
-            result = send.release_director_batch("recipient", force=True)
-            self.assertEqual(result.detail, "the archived group is settled")
-            self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "skipped")
-        report, = errors.getvalue().splitlines()
-        self.assertIn(send.DIRECTOR_RELAY_EXPIRED, report)
-        self.assertEqual([entry["detail"] for entry in self.log() if entry.get("key") == batch.receipt], [report])
-        self.assertFalse(send.once_accepted(batch.receipt))
-        self.assertNotIn(batch.receipt, [delivery.key for delivery in self.relayed])
+            self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "sent")
+        self.assertEqual(errors.getvalue(), "")
+        self.assertTrue(send.once_accepted(batch.receipt))
+        self.assertEqual([delivery.key for delivery in self.relayed], [batch.receipt])
 
 
 if __name__ == "__main__":

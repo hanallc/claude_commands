@@ -878,7 +878,7 @@ def record_ordinary_job(row: records.Waiter, request: wire.AdmitRequest | wire.L
 
 @dataclass(frozen=True)
 class LandingTest:
-    """The gate descends from a live natemerge land."""
+    """The gate descends from a live land of the merge unit."""
 
     land: wire.Owner
 
@@ -905,8 +905,8 @@ def landing_test(request: wire.AdmitRequest | wire.LaunchRequest, proc: Path,
     job = admitted_gate_job(request, proc)
     if not isinstance(job, StepJob) or job.step not in ("test-all", "test-modules", "pre-merge-test"):
         return OrdinaryTest()
-    land = land_runs.natemerge_land(proc, lineage.processes - {owner})
-    if isinstance(land, land_runs.NoNatemergeLand):
+    land = land_runs.merge_land(proc, lineage.processes - {owner})
+    if isinstance(land, land_runs.NoMergeLand):
         return OrdinaryTest()
     return LandingTest(wire.Owner(land.pid, land.start_time))
 
@@ -2190,8 +2190,9 @@ class HostEvidenceWorker:
                     if isinstance(evidence.eligibility, placement.AllowedHost) else GuestProbeResult.NO_ANSWER)
             if self.subscriptions.get(key) is not subscription:
                 return True
-            if guest:
+            if guest and not self._published_since(key, publications):
                 # Record the guest answer before settlement can delay it.
+                # Only a reading published during the probe stops it: a wall clock step must not drop a guest answer.
                 self._publish_evidence(evidence, observed_monotonic)
             read_launch_route = guest and bool(self.guest_outages)
             dispatches = tuple((attempt, probe) for attempt, probe in self.dispatch_probes.items() if probe.key == key)
@@ -2213,7 +2214,7 @@ class HostEvidenceWorker:
             current = self.observations.get(key)
             # A reading published after this probe started is newer, so this probe does not replace it.
             # The count catches a reading with the same clock time as the probe start.
-            superseded = (self.publications.get(key, 0) != publications
+            superseded = (self._published_since(key, publications)
                           or (current is not None and current.observed_at > observed_at))
             repeated = not guest and not dispatches_read and repeated_refusal(current, evidence)
             if not guest and not superseded:
@@ -2235,6 +2236,10 @@ class HostEvidenceWorker:
             except OSError:
                 return False
         return True
+
+    def _published_since(self, key: placement.HostEvidenceKey, publications: int) -> bool:
+        """Return whether a reading was published after the probe read the count. Call it with the lock held."""
+        return self.publications.get(key, 0) != publications
 
     def close(self) -> None:
         with self.lock:
@@ -3229,7 +3234,7 @@ def permission_key(member_id: str, machine: str) -> str:
 
 
 def _step_name(constraints: placement.PlacementConstraints) -> str:
-    """The step name that a later step fact reads: the command words decide a lint step, not the caller's kind (bob 15:01, point 5)."""
+    """The step name that a later step fact reads: the command words decide a lint step, not the caller's kind (producer 15:01, point 5)."""
     if target_config.command_is_lint(constraints.command):
         return "lint"
     kind = constraints.command_kind
@@ -5102,7 +5107,7 @@ class AdmissionServer:
                 continue
             land = waiting.landing.land
             identity = process_lineage.ProcessIdentity(land.pid, land.start_time)
-            if not isinstance(land_runs.natemerge_land(self.proc.path, frozenset({identity})), land_runs.NoNatemergeLand):
+            if not isinstance(land_runs.merge_land(self.proc.path, frozenset({identity})), land_runs.NoMergeLand):
                 continue
             waiting.landing = ORDINARY_TEST
             record_ordinary_job(waiting.row, waiting.request, self.proc.path)
@@ -6208,7 +6213,7 @@ class AdmissionServer:
             candidates = self.placement_eligibility.get(request.episode, ()) if request is not None else ()
             targets = tuple(dict.fromkeys(item.destination.target for item in candidates
                 if item.destination.provider != "local" and not isinstance(item.eligibility, placement.FixedExclusion)))
-            reason = held_reasons.get(owner, records.ReadyForAdmission())
+            reason = held_reasons.get(owner) or placement.all_targets_excluded(candidates) or records.ReadyForAdmission()
             if (request is not None and not isinstance(reason, records.HomeHeld)
                     and self._local_placement_eligibility(request) == placement.TemporaryExclusion("blocked")):
                 holder = self.local_hold_holders.get(request.episode)
@@ -9534,7 +9539,7 @@ done
         cleanup = (not self._placement_owner_live(assignment.owner)
                    or isinstance(report, placement.TerminalAttemptReport)
                    and isinstance(report.path, placement.DispatchPathPending))
-        return f"{status_wire.MAC_ASSIGNMENT_HOLD_PREFIX}{holder} {run}" + (" (cleanup)" if cleanup else "")
+        return f"{placement.MAC_ASSIGNMENT_HOLD_PREFIX}{holder} {run}" + (" (cleanup)" if cleanup else "")
 
     def _earlier_hana_gpu_grant_ids(self, request: wire.PlacementRequest,
                                    evidence: placement.HostEvidence | placement.EvidenceNeeded) -> frozenset[str]:
@@ -10735,7 +10740,7 @@ done
                         self._record_step(assignment, outcome.status if unit is None
                                           else step_unit.granted_status(unit.name, unit.command))
                     elif isinstance(outcome, (placement.AttemptDeclined, placement.PrelaunchRefused)):
-                        # A decline ends an expired pin, the same as a claim failure (bob 16:14, E1 point 7).
+                        # A decline ends an expired pin, the same as a claim failure (producer 16:14, E1 point 7).
                         self._end_failed_pin(assignment, outcome.reason)
                     if unit is not None:
                         step_unit.remove(unit.name)
@@ -10774,9 +10779,9 @@ done
         peer = _peer_pid(connection)
         placing = request if isinstance(request, wire.PlacementRequest) else None
         # A repeat send of the bytes that passed at the first send asks for nothing new: the rule and its
-        # configuration reading run once per episode, and a later configuration change cannot refuse it (bob 22:29, K1, K2).
+        # configuration reading run once per episode, and a later configuration change cannot refuse it (producer 22:29, K1, K2).
         if placing is not None and self._repeat_send(placing, connection):
-            # The repeat passes as the first send did, with the route and candidates that the rule gave it then (bob 00:54, point 2).
+            # The repeat passes as the first send did, with the route and candidates that the rule gave it then (producer 00:54, point 2).
             kept = self.placement_requests[placing.episode]
             return replace(placing, route=kept.route, constraints=replace(
                 placing.constraints, candidates=kept.constraints.candidates, selection=kept.constraints.selection))
@@ -10878,7 +10883,7 @@ done
 
         A Mac copy (copy_watch.py) runs on the Mac the same nextest command as a nextest step of the caller's own run.
         The queue binds the target and the command words, so a copy cannot name another machine or run other tests
-        (bob 00:54, point 5). The queue refuses a copy that it cannot prove, unless a producer sent it.
+        (producer 00:54, point 5). The queue refuses a copy that it cannot prove, unless a producer sent it.
         """
         purpose, run = request.purpose, request.run
         if not isinstance(purpose, placement.SpeculativeCopy):
@@ -10902,7 +10907,7 @@ done
         The command words decide a lint step, as they decide a tree write; the command kind is the caller's claim.
         """
         run = request.run
-        # Only the caller's own run proves a fact: its process must be on the peer's chain (bob 15:01, point 5).
+        # Only the caller's own run proves a fact: its process must be on the peer's chain (producer 15:01, point 5).
         steps = (self.run_steps.get(records.run_owner(run.pid, run.start_time), wire.RunSteps(run)).steps
                  if isinstance(run, wire.RunIdentity) and named_machines.run_on_chain(run, peer, proc=self.proc.path)
                  else ())
@@ -10917,7 +10922,7 @@ done
     def _local_hold_applies(self, peer: int, session: str) -> bool:
         """Check whether a natedev hold in force applies to the peer process, as its lint hold wait read it (List 2602).
 
-        A caller with no staff session, or a peer that is gone, proves nothing (bob 17:00).
+        A caller with no staff session, or a peer that is gone, proves nothing (producer 17:00).
         """
         from scripts.build_hold import build_hold
         from scripts.build_targets import build_targets
@@ -11039,7 +11044,7 @@ done
         if request is None or not isinstance(request.run, wire.RunIdentity):
             return
         now = self.clock.now()
-        # Only a step declined on the permission's own machine ends it (bob 17:00, point 3).
+        # Only a step declined on the permission's own machine ends it (producer 17:00, point 3).
         destination = assignment.destination
         machine = named_machines.local_machine() if destination.provider == "local" else destination.target
         ended = {holder: permission for holder, permission in self.machine_permissions.items()

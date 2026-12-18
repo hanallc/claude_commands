@@ -17,7 +17,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from threading import Event
-from typing import Literal, Self, cast, override
+from typing import Self, cast, override
 from unittest.mock import MagicMock, Mock, patch
 from uuid import uuid4
 
@@ -50,7 +50,6 @@ def set_fixture_test_route(home: Path, *, claude: str, codex: str = "codex2") ->
 
 def setUpModule() -> None:
     install_signal_pid_guard()
-    _ = unittest.enterModuleContext(patch.object(accounts, "_start_session_counts_fetch", return_value=True))
 
 
 class RoleMapReadTime(datetime):
@@ -909,29 +908,6 @@ class RoleMapTests(unittest.TestCase):
             selected = member_account.resume_account("claude", row)
         self.assertEqual(selected, accounts.NamedAccount("claude2", self.home / ".claude2"))
         self.assertEqual([call.args[0] for call in send.call_args_list], [("role-map-read",)])
-
-    def test_document_job_resume_uses_the_test_route(self) -> None:
-        prefix = f"i1716-{uuid4().hex}-1"
-        unit = staff.StaffId(f"{prefix}-unit")
-        design_id = str(uuid4())
-        self.seed(self.home, groups={"units": "claude3"}, workers="codex3")
-        groups = checked_groups_file(self.home / ".local/state/accounts/groups.json")
-        _ = groups.write_text('{"test":{"claude":"claude9","codex":"codex9"}}')
-        for label in ("claude9", "codex9"):
-            _ = (self.home / "notes" / f"{label}.md").write_text(f"---\nlogin: {label}@example.invalid\n---\n")
-        cases: tuple[tuple[Literal["designer", "reviewer"], Literal["claude", "codex"], accounts.AccountSelection], ...] = (
-            ("designer", "claude", accounts.NamedAccount("claude9", self.home / ".claude9")),
-            ("reviewer", "codex", accounts.CodexWorkersAccount("codex9", self.home / ".codex9")),
-        )
-        for document_role, family, expected in cases:
-            with (self.subTest(document_role=document_role, family=family),
-                  patch.object(role_map, "is_role_map_host", return_value=True)):
-                name = f"{prefix}-{document_role}"
-                row = staff.StaffRow(staff.StaffId(name), "test_worker", name, staff.ReportsTo(unit),
-                                     current_session=staff.StaffId(f"{name}-native"),
-                                     home=staff.SessionHome(self.home / f".{family}3"),
-                                     design_claim=staff.DesignWorkerClaim(design_id, document_role))
-                self.assertEqual(member_account.resume_account(family, row), expected)
 
     def test_unreadable_login_home_keeps_reads_and_writes_in_the_process_home(self) -> None:
         self.seed(self.home, groups={"units": "claude3"}, workers="codex3")

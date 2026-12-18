@@ -562,7 +562,16 @@ The AST test checks isolated launches in test files and their support files. Eac
 
 **Offload cleanup tests.** `test_offload_cleanup.py` keeps the real sh/zsh cleanup and selector protocols; the results, leftovers and takeover modules cover the command outcomes. `offload_cleanup_test_support.py` copies a private Git and tool seed at the original paths for each case and creates fresh FIFO descriptors. Ordinary calls reuse the existing in-process CLI helper; claim-owner exit, streaming and timeout cases retain real subprocesses and the two-second timeout assertion.
 
-**Gate suite tests.** `test_gate_suites.py` covers discovery, isolation and reporting; the resources, tripwires, reruns, types, signals and admission modules keep each subject independently runnable. `gate_suites_test_support.py` reuses the committed class seed and private copies, launches Python directly for real module jobs, and uses directory events and process descriptors for fixture barriers and cleanup. Admission arithmetic needs no Git fixture. Signal, process-group, memory-growth and timeout contracts retain real children; the controlled timeout clock and memory-growth pacing are unchanged.
+**Gate suite tests.** `test_gate_suites.py` checks discovery, isolation, deadlines and reporting.
+`test_gate_suites_cloud.py` checks cloud selection and pass publication.
+`test_gate_suites_jobs.py` checks whole-machine, named and nested jobs.
+`merge_gate_suites_test_support.py` gives these three modules a shared tool runtime per class.
+The resources, tripwires, reruns, types, signals and admission modules each run independently.
+`gate_suites_test_support.py` reuses the committed class seed and gives each test a private copy.
+It starts Python directly for module jobs and uses directory events and process descriptors for synchronization and cleanup.
+Admission calculations need no Git fixture.
+Signal, process group, memory growth and timeout tests use real children.
+The tests control the timeout clock and the rate of memory growth.
 
 `discover_test_modules` finds every `scripts/**/test_*.py` file outside `__pycache__`, in path order. The first folder under `scripts/` is its suite; a test file directly under `scripts/` is refused. `test_module_name` keeps the path within the suite in timing keys, results and log lines. Retries keep the original job path, so a nested failure reruns the same file. Job kind is independent of suite name: a test suite named `types` still runs unittests, and the type check has its own job kind. Discovery tests check real regression paths and nested retries.
 
@@ -957,7 +966,7 @@ When all diagnostics reach their authors, the gate assigns the result to the uni
 When the result needs manual assignment, the production owner receives the result ID.
 Record the assignment with `gate.py nightly-assigned --result ID --unit UNIT`.
 The command accepts a unit director of any production.
-`UNIT` accepts the staff ID, a `<production>/<unit>` path, or the name of an sdlc unit.
+`UNIT` accepts the staff ID, a `<production>/<unit>` path, or the name of a unit in the caller's production.
 The command confirms receipt if the original notice has no delivery confirmation.
 An assignment prevents any future push for that result.
 At the deadline, `gate.py nightly-check` sends `nightly.unassigned` once for an unassigned result from the scheduled type check on `main`.
@@ -1315,7 +1324,7 @@ The modules in `scripts/production/` cover these subjects:
    The `_checkout`, `_modules`, `_push` and `_recovery` parts check checkpoints, change review and recovery.
 2. `test_gate_ledger.py`: certified passes.
 3. `test_gate_targeted.py`: affected selection.
-4. `test_gate_suites.py`: jobs, resources, reruns and types.
+4. `test_gate_suites.py` and its parts check discovery, cloud selection, jobs, resources, reruns and types.
 5. `test_gate_promotion.py`: local and Mac promotion.
 6. `test_gate_holds.py`: holds and interruptions.
  `gate_test_support.py` caches one repository seed per class and fixture folder set, then restores a private copy at its original path for each test. Cases declare the folders needed for their contract. The fixture writes test modules in those folders; it does not replace discovery or copy the checkout's suite names. CLI calls run in-process except where signals, child ownership or the executable entry point are under test. The gate discovers all parts through `test_*.py`; the affected-module graph follows their shared-helper imports.
@@ -1503,6 +1512,11 @@ The runner reuses the saved gate result unless the base or gate policy changed.
 It retains the merge lock across this reload.
 A resumed publication checks origin before it retries a push.
 An accepted push resumes at promotion or completion.
+After successful promotion, the queue sends one urgent notice to each owner showrunner for a group part or a claimed bump.
+The notice says `On main at <tip>.` and lists each unit, phase, row label, and merge hash.
+Without a configured promotion, the notice says `Published to <branch> at <tip>.`
+A failed or held promotion sends no notice.
+The queue reserves each notice before delivery so a resumed run skips it. A send failure prints a warning and the run continues.
 A direct push to main reports `merged and pushed as <hash>` and tells the unit to continue.
 When main lacks an integration merge, the notice gives the branch and merge hash.
 The notice tells the unit to wait for the on-main notice.
@@ -1600,7 +1614,7 @@ New files can be selected.
 The command applies the patch with `git apply --3way`.
 It sends the selected test modules and changed Python imports to the queue in one `gate.py --tests-only` call.
 The gate runs the tests and imports from the candidate commit.
-Each attempt uses `check_time_limit_seconds` for the queue wait and the gate run together.
+Each attempt uses `check_time_limit_seconds` for the gate run only. The limit starts when the gate starts, so the wait in the build line does not count.
 At the limit, Fast Track sends SIGTERM to the gate and waits up to `GATE_CLEANUP_SECONDS`.
 If the gate stays active, Fast Track sends SIGKILL to its process group.
 The copy stays reserved until gate recovery finishes.

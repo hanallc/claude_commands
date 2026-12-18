@@ -44,7 +44,7 @@ from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import change_browser, change_page, image_store, new_item_dialog, page_frame, question_record, reply_proofs, reply_tokens, review_actions, review_events, review_items, review_later, review_page, review_submissions as submissions
 
 OWNER = staff.StaffId("builds-staff")
-PRODUCER = staff.StaffId("producer-staff")
+PRODUCER = staff.StaffId("01a00000-0000-7000-8000-0000000000f6")
 PNG = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAHUlEQVQ4y2O0bH/6n4ECwESJ5lEDRg0YNWAwGQAA9/QCxAu8SdgAAAAASUVORK5CYII="
 IMAGE = submissions.PastedImage("image/png", PNG)
 EVIDENCE = submissions.BuildStepEvidence(
@@ -209,6 +209,19 @@ class ReviewSubmissionTests(unittest.TestCase):
                                                         review_items.ReviewState.OPEN))
         self.assertEqual(row.log[-1].words, 'Answer: '+answer)
         self.assertEqual(row.response, submissions.QuestionResponse(payload.words, answer, row.log[-1].time))
+
+    def test_scoped_question_reply_holds_the_exchange_lock(self) -> None:
+        saved = submissions.submit(request(submissions.SubmissionKind.QUESTION))
+        reference = reply_tokens.exchange_id(reply_tokens.digest(reply_tokens.RawReplyToken(saved.reply_token)))
+        path = question_record.lock_path(saved.path, reference)
+
+        def save() -> bool:
+            with file_lock.exclusive(path, wait=False) as lock:
+                self.assertIs(lock, file_lock.LockResult.BUSY)
+            return False
+
+        with patch.object(update_registration, "prepare_submission_reply", return_value=save):
+            self.assertFalse(submissions.answer(saved.key, "Use the desktop layout.", saved.reply_token))
 
     def test_scoped_review_replies_release_recipient_locks_and_recheck_the_record(self) -> None:
         words = "Use the desktop layout."
@@ -437,7 +450,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         folder = submissions.image_folder(filed).parent
         index = folder.with_name(f"r4-{filed.payload_hash}")
         # Use the request ID saved by the former Review writer.
-        legacy_id = "r5-41376d3bac7a559d06f72b25a540463474593b17db0d54ad77023690e4252718-bug-producer-staff"
+        legacy_id = f"r5-41376d3bac7a559d06f72b25a540463474593b17db0d54ad77023690e4252718-bug-{PRODUCER}"
         review_key = save_former_request(filed, legacy_id)
         binding, = index.glob("binding-*")
         recipient = index / f"recipient-{PRODUCER}"
@@ -464,7 +477,7 @@ class ReviewSubmissionTests(unittest.TestCase):
         binding.unlink()
         recipient.unlink(missing_ok=True)
         builds = submissions.submit(replace(formerly_review, page=""))
-        builds_id = "r5-86bc9422c74204b6b770a349ac79fbb0f622ccf40ac75b7001c2cdac8278d81c-bug-producer-staff"
+        builds_id = f"r5-86bc9422c74204b6b770a349ac79fbb0f622ccf40ac75b7001c2cdac8278d81c-bug-{PRODUCER}"
         builds_key = save_former_request(builds, builds_id)
         recipient.unlink()
         _ = (index / "page-review").write_text(legacy_id + "\n")
@@ -487,7 +500,7 @@ class ReviewSubmissionTests(unittest.TestCase):
             list_item = submissions.submit(list_draft)
             list_folder = submissions.image_folder(list_item).parent
             list_index = list_folder.with_name(f"r4-{list_item.payload_hash}")
-            list_id = "r5-7e25ce2b2f5c6649c32ce42a4643e6a342f6f0535dd6ba10a97126ec9537b2ab-bug-producer-staff"
+            list_id = f"r5-7e25ce2b2f5c6649c32ce42a4643e6a342f6f0535dd6ba10a97126ec9537b2ab-bug-{PRODUCER}"
             list_key = save_former_request(list_item, list_id)
             for marker in (".indexed", f"recipient-{PRODUCER}", f"binding-owner-{PRODUCER}"):
                 (list_index / marker).unlink()

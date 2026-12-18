@@ -59,7 +59,7 @@ MIN_CALIBRATION_SAMPLES = 5
 # How long a stretch with no pass or activity open still counts as phase work: the unit
 # director reviews, gates and writes the next prompt between dispatches. Past it the phase
 # waited, and an overnight wait counted in full turned a phase with an hour left into one
-# finishing the next evening (herdr-trial, 2026-10-15).
+# finishing the next evening (a trial unit, 2026-10-15).
 IDLE_GRACE_SECONDS = 30 * 60
 # A worker finished this long ago drops out of the report's worker lines.
 FINISHED_WORKER_SECONDS = 10 * 60
@@ -7548,20 +7548,106 @@ def _read_postmaster_reply_record(path: Path) -> PostmasterReplyRecord:
     return PostmasterReplyRecord.from_fields(fields)
 
 
+def _numbered_replies(content: str) -> Iterable[tuple[str, str]]:
+    header = r"\d+\. [^\n]+\n(?:   Sent: [^\n]+\n)?   Sender native id: ([^\n]+)\n"
+    for item in content.split("\n\n"):
+        match = re.match(header, item)
+        if match:
+            yield match[1], item[match.end():]
+
+
+def _stamped_replies(body: str) -> Iterable[tuple[str, str]]:
+    """Read the transport headers. send.py quotes sender lines in caller text."""
+    preview, _, rest = body.partition("\n")
+    stamp, _, content = rest.partition("\n")
+    if not stamp.startswith("Sender native id: "):
+        return
+    native = stamp.removeprefix("Sender native id: ")
+    if native != "unavailable":
+        yield native, body
+        return
+    title = preview.removeprefix("URGENT: ")
+    if title in ("Grouped messages", "send.py: Grouped messages"):
+        yield from _numbered_replies(content)
+    elif title == "send.py: Kept messages" or re.fullmatch(r"\d+ kept messages", title):
+        header = r"(?:URGENT: )?Queued message \d+ of \d+, from [^\n]+ at [^\n]+:\nSender native id: ([^\n]+)\n"
+        for item in re.split(r"\n\n(?=(?:URGENT: )?Queued message )", content):
+            match = re.match(header, item)
+            if match:
+                text = item[match.end():]
+                first, _, entries = text.partition("\n\n")
+                if match[1] == "unavailable" and first.split("\n")[-1] == "Grouped messages":
+                    yield from _numbered_replies(entries)
+                else:
+                    yield match[1], text
+
+
+def _supplier_native_ids(identity: str) -> tuple[str, ...]:
+    """Resolve a supplier once for all the entries in a batch."""
+    if identity.startswith("uds:/"):
+        from scripts.message import sessions
+
+        return tuple("session:" + record["sessionId"] for record in sessions.live_sessions()
+                     if "uds:" + record["messagingSocketPath"] == identity)
+    if identity.startswith("worker:"):
+        worker = _supplier_address(identity)
+        return (worker.address,) if isinstance(worker, NamedSupplier) else ()
+    if identity.startswith("codex:"):
+        return (identity,)
+    membership = staff.local_snapshot()
+    if identity.startswith("showrunner:"):
+        production = identity.removeprefix("showrunner:")
+        rows = [row for row in staff.active(membership, "showrunner") if row.name == production]
+        if len(rows) != 1:
+            return ()
+        session = rows[0].current_session
+        return ("session:" + session, "codex:" + session)
+    if identity.startswith("session:"):
+        member = membership.by_member_reference(identity.removeprefix("session:"))
+        return (identity,) if member is None else ("session:" + member.current_session,)
+    member = membership.resolve_member_reference(identity)
+    if isinstance(member, staff.StaffRow):
+        return ("session:" + member.current_session, "codex:" + member.current_session)
+    return ()
+
+
+def _stamped_supplier(identity: str, body: str) -> VerifiedSupplierMessage | UnverifiedSupplierMessage:
+    """Match only transport stamps, even after the relay closes."""
+    entries = tuple(_stamped_replies(body))
+    if entries:
+        expected = _supplier_native_ids(identity)
+        for native, text in entries:
+            if native in expected:
+                return VerifiedSupplierMessage(text)
+    return UnverifiedSupplierMessage(SupplierMessageRejection.INVALID_ORIGIN)
+
+
 def _supplier_message(identity: str, prompt: str, owner_session: str) -> VerifiedSupplierMessage | UnverifiedSupplierMessage:
-    """Verify direct origin, or the postmaster's pre-forward origin and target record."""
-    wrapper = re.fullmatch(r'\s*<cross-session-message\b([^>]*)>(.*)</cross-session-message>\s*', prompt, re.DOTALL)
+    """Verify the sender or the postmaster's record of the reply and its targets."""
+    text = prompt.strip()
+    prefix = "Another Claude session sent a message:\n"
+    if text.startswith(prefix):
+        text = text.removeprefix(prefix)
+        envelope, separator, _ = text.rpartition("</cross-session-message>")
+        text = envelope + separator
+    elif not text.startswith("<cross-session-message"):
+        return _stamped_supplier(identity, text)
+    wrapper = re.fullmatch(r'<cross-session-message\b([^>]*)>(.*)</cross-session-message>', text, re.DOTALL)
     if wrapper is None:
         return UnverifiedSupplierMessage(SupplierMessageRejection.INVALID_ORIGIN)
     pairs = cast(list[tuple[str, str]], re.findall(r'([\w-]+)="([^"]*)"', wrapper[1]))
     attributes = dict(pairs)
     if len(pairs) != len(attributes):
         return UnverifiedSupplierMessage(SupplierMessageRejection.INVALID_ORIGIN)
+    body = wrapper[2]
+    origin = attributes.get("from", "")
+    if origin.startswith("uds:/") and attributes.get("from-name", "").startswith("relay/"):
+        reply = _stamped_supplier(identity, body.strip())
+        if isinstance(reply, VerifiedSupplierMessage):
+            return reply
     address = _supplier_address(identity)
     if isinstance(address, NoNamedSupplier):
         return UnverifiedSupplierMessage(SupplierMessageRejection.SUPPLIER_UNAVAILABLE)
-    body = wrapper[2]
-    origin = attributes.get("from", "")
     if origin == address.address:
         return VerifiedSupplierMessage(body.strip())
 
@@ -7724,9 +7810,12 @@ def finish_turn_wait(session_dir: Path, owner_session: str, *, source: str, prom
             marker = pass_recorder.json_object(_read_run_artifact(marker_path)) or {}
         except FileNotFoundError:
             return
-        if marker.get("owner_session") != owner_session:
-            return
         state = _read_state(session_dir)
+        if marker.get("owner_session") != owner_session:
+            # staff_directory resolves the fixed run owner to its current session.
+            director = pass_recorder.object_dict(state.get("main_agent")) or {}
+            if not state.get(unit_runs.OWNER_FIELD) or director.get("session_id") != owner_session:
+                return
         waits = [wait for wait in _turn_waits_for_marker(marker, _waits_by_id(_run_events(state)))
                  if wait.get("event_type") == "wait_started"]
         if not waits:

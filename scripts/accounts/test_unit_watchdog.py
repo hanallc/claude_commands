@@ -512,7 +512,10 @@ class QualifiedRecoveryTests(StaffTestCase):
                     _ = send.send(rejected)
             ambiguous = options._replace(delivery_id=f"{prefix}-ambiguous",
                                          text="Fixture notice unconfirmed on the first host")
-            self.assertEqual(send.send(ambiguous).outcome, "pending")
+            self.assertEqual(send.send(ambiguous).outcome, "kept")
+            self.assertFalse(staff.delivery_recorded(director.id, ambiguous.delivery_id))
+            queued, = send.read_queue(send.queue_for(f"codex:{first.current_session}"))
+            self.assertEqual((queued["key"], queued["text"]), (ambiguous.delivery_id, ambiguous.text))
             busy = options._replace(delivery_id=f"{prefix}-busy-pane", text=pane_notice)
             lock_target = send.Message(f"codex:{first.current_session}", prefix, "", pane_notice, busy.delivery_id)
             with (patch.object(roster, "roster", return_value=visible(first.current_session, "natedev", pane="w1:p1")),
@@ -551,10 +554,9 @@ class QualifiedRecoveryTests(StaffTestCase):
                     self.assertEqual(result.outcome, expected, result.detail)
                     self.assertTrue(staff.delivery_recorded(director.id, saved.delivery_id))
                     self.assertEqual(send.send(saved).outcome, "skipped")
-            unsure = send.send(ambiguous)
-            self.assertEqual(unsure.outcome, "pending")
-            self.assertIn(ambiguous.delivery_id, unsure.detail)
-            self.assertFalse(staff.delivery_recorded(director.id, ambiguous.delivery_id))
+            self.assertEqual(send.send(ambiguous).outcome, "sent")
+            self.assertTrue(staff.delivery_recorded(director.id, ambiguous.delivery_id))
+            self.assertEqual(send.send(ambiguous).outcome, "skipped")
             stale = send.parse(["--to", f"codex:{first.current_session}", "--here", "--skip-closed",
                                 "--from", prefix, "--text", "Fixture notice for the fixed address"])
             with (patch.object(roster, "roster", return_value=visible(successor, "mac")),
@@ -575,7 +577,7 @@ class QualifiedRecoveryTests(StaffTestCase):
             self.assertEqual(send.send(second).outcome, "sent")
             self.assertTrue(staff.delivery_recorded(director.id, dispatch))
             self.assertEqual(send.send(second).outcome, "skipped")
-        self.assertEqual(sent, [first.current_session, first.current_session, successor, successor, successor, successor])
+        self.assertEqual(sent, [first.current_session, first.current_session, successor, successor, successor, successor, successor])
         assert isinstance(replacement.ownership, staff.RecordedOwnership)
         self.assertEqual(forwarded, [("mac", replacement.ownership.generation)] * 6)
         self.assertEqual([command[2] for command in world.commands if command[:2] == ("agent", "prompt")], ["w1:p2"])

@@ -172,9 +172,10 @@ argparse.ArgumentParser.exit = checked_exit
         modules: list[dict[str, object]] = []
         for path in sorted((self.checkout / "scripts").glob("*/test_*.py")):
             config_reads: list[str] = ["fixture_settings"] if path.name == "test_second.py" else []
-            modules.append({"suite": path.parent.name, "module": path.name, "attempt": 1, "config_reads": config_reads})
+            modules.append({"suite": path.parent.name, "module": path.name, "attempt": 1, "content_reads": [], "config_reads": config_reads})
         reads: dict[str, object] = {
             **gate_run(), "kind": "gate_run", "v": 1, "id": "fixture-config-reads", "host": "fixture-host",
+            "sha": self.git(self.checkout, "rev-parse", "HEAD"),
             "started_at": "2100-01-01T00:00:00.000Z", "selection": "full", "aborted": False, "modules": modules}
         self.write(caller_log / "fixture-host/config-reads.jsonl", json.dumps(reads) + "\n")
         self.write(self.checkout / "config/fixture_settings.conf", "value=changed\n")
@@ -287,6 +288,43 @@ argparse.ArgumentParser.exit = checked_exit
 
 
 class SelectionReportTests(unittest.TestCase):
+    def test_placement_retry_keeps_the_first_selection(self) -> None:
+        from scripts.production.test_affected_modules import AffectedModulesTests
+
+        fixture = AffectedModulesTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        repo = fixture.repo
+        fixture.add_test("checks/test_one.py", "VALUE = 1\n")
+        fixture.add_test("checks/test_two.py", "VALUE = 1\n")
+        fixture.certify()
+        fixture.record_configs({"test_one.py": ["limits"]})
+        fixture.write("config/limits.conf", "value=changed\n")
+        _ = fixture.commit()
+        tree = gate.head_test_tree(repo)
+        modules = [(path.parent.name, path) for path in fixture.modules]
+        assignment = repo / ".git/assignment"
+        with (mock.patch.dict(os.environ, {"BUILDLOG_PLACEMENT_FILE": str(assignment),
+                                          "BUILDLOG_PLACEMENT_EPISODE": "fixture"}),
+              mock.patch.object(gate.PassedTreeLedger, "certified_base", return_value=fixture.base),
+              mock.patch.object(gate, "gate_state_dir", return_value=repo / ".git/state"),
+              mock.patch.object(gate, "report_selection")):
+            def attempt() -> tuple[Path, ...]:
+                token = gate.ACTIVE_ROUTED_GATE_TREE.set(gate.RoutedGateTree(repo, tree.tree))
+                try:
+                    selection, _ = gate.select_targeted_modules(repo, tree, modules)
+                    assert isinstance(selection, AffectedSelection), selection
+                    return selection.modules
+                finally:
+                    gate.ACTIVE_ROUTED_GATE_TREE.reset(token)
+
+            first = attempt()
+            self.assertEqual(first, (repo / "scripts/checks/test_one.py",))
+            fixture.record_configs({"test_two.py": ["limits"]})
+            self.assertEqual(attempt(), first)
+            os.environ["BUILDLOG_PLACEMENT_FILE"] = str(assignment.with_name("next"))
+            self.assertEqual(attempt(), (repo / "scripts/checks/test_two.py",))
+
     def test_the_selection_report_names_the_read_record_age(self) -> None:
         newest = datetime.now(UTC) - timedelta(hours=5, minutes=10)
         selection = AffectedSelection(CertifiedBase("a" * 40, "2026-12-01T00:00:00+00:00"), ("x.py",), (),

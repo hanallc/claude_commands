@@ -263,11 +263,6 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_group_signal_that_bash_drops_still_ends_the_step_wait",
          'if b"verify_helper.py" in Path(f"/proc/{child}/cmdline").read_bytes():'),
     )),
-    *kept_sites("scripts/direct/test_verify_mac_copy_ownership.py", Access.PROCESS, Effect.READ,
-                "Find the watcher that started the fixture copy.", (
-        ("test_natedev_finishing_first_stops_the_copy_and_its_result_stands",
-         'status = (Path("/proc") / str(copy) / "status").read_text().splitlines()'),
-    )),
     *kept_sites("scripts/direct/test_verify_token_renew.py", Access.PROCESS, Effect.READ,
                 "Reads the runner parent's PID for a rejected renewal.", (
         ("test_renew_requires_the_matching_holder_pid",
@@ -627,15 +622,17 @@ TARGET_STATE_VARIABLES = frozenset({"BUILD_TARGETS_STATE_DIR", "MAC_TEST_STATE_D
 STAFF_CASES = frozenset({
     "RetireUnitFixture", "StandingCopyFixture",
     "StaffTestCase", "ShutdownTestCase", "ShutdownRepositoryFixture", "RestartTestCase",
-    "WorkerPaneTests", "HeldRolePaneCase", "AddShowrunnerFixture", "AddUnitTestCase",
+    "WorkerPaneTests", "AddShowrunnerFixture", "AddUnitTestCase",
     "AssignClaudeLauncherFixture", "FolderRenameFixture", "ShutdownFolderRenameFixture",
     "UnitRenameFixture", "UnitTransferFixture", "UnitConfigFixture", "ProducerFixture", "ReviewPageTests",
-    "MergeGateFixture", "MergeCheckpointFixture", "LifecycleFixture", "StylePlanFixture",
+    "MergeGateFixture", "MergeCheckpointFixture", "CheckpointMergeFixture", "StallWatchFixture",
+    "LifecycleFixture", "StylePlanFixture",
     "RegistrationFixture", "ReportFixture", "ChangePageTests", "HookAssignmentFixture",
     "ReviewLinksServerFixture", "ReviewPageFixture",
     "ReviewLinksServerTests", "WorkerCommandTests", "ListPageFixture", "SendFixture",
 })
 CONFIG_CASES = frozenset({
+    "StallWatchFixture",
     "RetireUnitFixture", "MemoryFeedFixture", "StandingCopyFixture",
     "AwsSettingsFixture", "CostFixture", "PageCostFixture", "ConfiguredTestCase", "ShutdownRepositoryFixture",
     "WorkerPaneTests", "ChangePageTests", "NixFixture", "CodexZeroEpisodeFixture", "FolderRenameFixture",
@@ -651,7 +648,6 @@ PRIVATE_CASE_PATHS = {
                     ("self.root", "self.home", "self.temporary")),
     "MergeGateFixture": ("self.root",),
     "StaffTestCase": ("self.root",),
-    "HeldRolePaneCase": ("self.panes.root",),
     "WorkerCommandTests": ("self.fixture.root",),
 }
 BINDING_CONTEXTS = frozenset({"enterContext", "enterClassContext", "enterModuleContext", "enter_context", "start"})
@@ -670,7 +666,6 @@ ENV_PATHS = {
     "CONF_DIR": Origin.CONFIG, "STAFF_FILE": Origin.STAFF,
 }
 STATE_ROOT_ENV = {
-    "design_roles.state_root": "DESIGN_ROLES_STATE", "astra_roles.state_root": "ASTRA_ROLES_STATE",
     "record_store.state_root": "SHOWRUNNER_STATE_DIR", "showrunner_state.state_root": "SHOWRUNNER_STATE_DIR",
 }
 ENVIRONMENT_PATH_NAMES = FIXTURE_ENV.keys() | TARGET_STATE_VARIABLES | set(STATE_ROOT_ENV.values())
@@ -922,7 +917,7 @@ def case_fixture(qualified: str, frame: Frame, receiver: str = "self") -> None:
         frame.isolation.covered.update({Access.HOME, Access.TEMPORARY})
     if name == "NixFixture":
         frame.isolation.covered.update({Access.HOME, Access.STATE})
-    if name in {"StaffTestCase", "HeldRolePaneCase", "ChangePageTests", "WorkerCommandTests"}:
+    if name in {"StaffTestCase", "ChangePageTests", "WorkerCommandTests"}:
         frame.isolation.covered.add(Access.HOME)
     if name == "StaffTestCase":
         frame.isolation.patched["ssh"] = frozenset()

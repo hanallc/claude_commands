@@ -2,7 +2,7 @@
 """The one item /next shows from the four lists the user works through, and moving an item to the end.
 
     next_item.py show [--production NAME] [--kind change|proposal|efficiency|question] [--order urgent|oldest|newest] [--all-below]
-    next_item.py show --id C1535|sdlc/C1535 [--production NAME]
+    next_item.py show --id C1535|<list>/C1535 [--production NAME]
     next_item.py move-to-end --kind change|proposal|efficiency|question [--production NAME] [--all-below]
 
 `show` prints the item's kind on the first line, then the item as its list prints it, and pins it

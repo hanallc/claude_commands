@@ -8,13 +8,18 @@ import os
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast, override
 from unittest.mock import patch
 
+from scripts.build_queue import admission_records
+from scripts.build_targets import target_config
+from scripts.build_targets.exempt_test_support import EXEMPT_ID, EXEMPT_NAME, EXEMPT_ROW, exempt_staff
 from scripts.lib.process_start import Started, process_start
-from scripts.production import checkpoint_gate, land_queue, land_runs, merge_checkpoint, merge_group_record, gate
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production import checkpoint_gate, land_queue, land_runs, merge_checkpoint, merge_group_record, gate, staff
 from scripts.production import test_merge_checkpoint_batch as group_tests
 from scripts.production.merge_checkpoint_test_support import configure_test_environment, invoke_checkpoint
 
@@ -160,6 +165,46 @@ class LandRunTests(unittest.TestCase):
         with land_runs.landing([commit], ["alpha 1"]):
             land_runs.record_result(commit=commit, production="sdlc", unit="alpha", phase="1", landed=True)
         self.assertNotIn("group_id", land_runs.last_results()[commit])
+
+
+class MergeUnitTests(unittest.TestCase):
+    def test_the_exempt_unit_resolves_a_staff_id_or_a_unique_name(self) -> None:
+        for value in (EXEMPT_ID, EXEMPT_NAME, ""):
+            with self.subTest(value=value), exempt_staff(), patch.object(target_config, "lane_exempt_staff", return_value=value):
+                self.assertEqual(land_runs.merge_staff_id(), EXEMPT_ID if value else None)
+
+    def test_a_machine_with_no_staff_file_has_no_exempt_unit(self) -> None:
+        with (patch.object(staff, "local_snapshot", side_effect=staff.StaffAbsent("no staff record")),
+              patch.object(target_config, "lane_exempt_staff", return_value=EXEMPT_NAME)):
+            self.assertIsNone(land_runs.merge_staff_id())
+
+    def test_an_exempt_unit_with_no_row_or_an_unreadable_staff_file_is_refused_with_the_key_and_the_command(self) -> None:
+        twin = replace(EXEMPT_ROW, id=staff.StaffId("00000000-0000-4000-8000-0000000000e2"))
+        cases = {"no row": (exempt_staff(), "no staff row has this ID or name"),
+                 "ambiguous": (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((EXEMPT_ROW, twin))),
+                               "more than one staff row has this name"),
+                 "unreadable": (patch.object(staff, "local_snapshot", side_effect=staff.StaffUnreadable("bad record")),
+                                "cannot read the staff file")}
+        for label, (members, reason) in cases.items():
+            value = EXEMPT_NAME if label == "ambiguous" else "fixture-absent"
+            with self.subTest(label), members, patch.object(target_config, "lane_exempt_staff", return_value=value):
+                with self.assertRaises(target_config.ConfigError) as raised:
+                    _ = land_runs.merge_staff_id()
+                self.assertIn(f"build_targets.conf: lanes.exempt_unit={value!r}", str(raised.exception))
+                self.assertIn(reason, str(raised.exception))
+                self.assertIn(land_runs.STAFF_ROWS_COMMAND, str(raised.exception))
+
+    def test_an_exempt_unit_with_no_row_gives_the_admission_configuration_no_exempt_unit_and_a_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as folder, exempt_staff():
+            registry = Path(folder) / "build_targets.conf"
+            _ = write_config_fixture(registry, "lanes.exempt_unit=fixture-absent\n")
+            _ = write_config_fixture(Path(folder) / "build_admission.conf", "")
+            with patch.dict(os.environ, {"CONF_DIR": folder}):
+                config = admission_records.read_memory_config(report=False)
+        self.assertEqual(config.policy.repository_runs.exempt_unit, "")
+        self.assertEqual([entry.diagnostic for entry in config.diagnostics],
+                         [f"warning: {registry}: lanes.exempt_unit='fixture-absent': no staff row has this ID or name."
+                          + f" Run `{land_runs.STAFF_ROWS_COMMAND}` to show the rows."])
 
 
 class GroupLandWriterTests(group_tests.GroupBatchFixture):

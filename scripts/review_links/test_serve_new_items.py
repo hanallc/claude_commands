@@ -12,6 +12,7 @@ import base64
 import hashlib
 import html
 import io
+from itertools import product
 import json
 import gzip
 import os
@@ -336,6 +337,39 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                                  + "the owner of this page." if assignee else "")
                 self.assertEqual({entry["id"] for entry in cast(list[dict[str, str]], fields["assignees"])},
                                  {owner.id, unit.id})
+
+    def test_each_new_item_asks_its_producer_for_a_summary_title(self) -> None:
+        case = self.review_fixture()
+        owner = case.ready_submission_recipient()
+        producer = fixture_member("producer", name="dwight")
+        morty = fixture_member("producer", name="morty")
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\npage.review.owner={owner.id}\n")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        words = "The console page server uses 647 MB after 20 days of run time and it must use much less than that now."
+        kinds: tuple[new_item_dialog.SubmissionKind | new_item_dialog.ListKind, ...] = (
+            new_item_dialog.SubmissionKind.BUG, "enhancement", new_item_dialog.SubmissionKind.INVESTIGATION, "task",
+            new_item_dialog.SubmissionKind.QUESTION, new_item_dialog.SubmissionKind.PROPOSAL)
+        for kind, from_command in product(kinds, (False, True)):
+            with (self.subTest(kind=kind, from_command=from_command), patch.object(self.server, "review_cache", cache),
+                  patch.object(self.server, "delivery_status", case.status), capture_sender("send_message") as send):
+                request = new_item_dialog.NewItemRequest(
+                    "r6-" + uuid4().hex, kind, producer.id, words, new_item_dialog.NoEvidence(), page="list",
+                    page_recipient=new_item_dialog.PageRecipient.PRODUCER, assignment=new_item_dialog.ProducerAssigns())
+                body = cast(dict[str, object], json.loads(self.new_item_body(request)))
+                if from_command:
+                    # /new_item sends the List window fields with a command notice.
+                    body["notice"] = new_item_dialog.SubmissionNotice(kind, from_command=True).fields()
+                reply = self.new_item_http(json.dumps(body).encode(), finished=True)
+                self.assertEqual(reply.status, 200, reply.body)
+                saved = cast(dict[str, str], json.loads(reply.body))
+                row = list_records.load(morty.id, f"L{saved['list_number']}")
+                self.assertEqual(row.producer, producer.id)
+                send.assert_called_once_with(f"session:{producer.current_session}", change_page.SENDER, ANY)
+                message = cast(str, send.call_args.args[2])
+                self.assertIn(the_list.summary_title_request(row.id, row.item_type), message)
+                fix = row.item_type in (list_records.ItemType.BUG, list_records.ItemType.ENHANCEMENT)
+                self.assertEqual('Start with "Fix:"' in message, fix)
 
     def test_new_item_route_files_for_the_producer_and_tracks_its_assignee(self) -> None:
         case = self.review_fixture()
@@ -941,14 +975,15 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(server, "delivery_status", case.status),
               patch.object(change_page, "send_to_staff") as deliver):
             with patch.object(review_actions, "prepare_submission_deliveries", side_effect=OSError("Delivery setup stopped.")):
-                failed = self.new_item_http(body, finished=True)
-            self.assertEqual(failed.status, 503, failed.body)
+                filed = self.new_item_http(body, finished=True)
+            self.assertEqual(filed.status, 200, filed.body)
             original, = investigation.records(owner.id)
             self.assertEqual(the_list.records(owner.id), [])
             deliver.assert_not_called()
             with patch.object(server, "page_captures", serve.PageCaptures(self.root / ".review-link-empty-captures")):
                 retry = self.new_item_http(body, finished=True)
                 self.assertEqual(retry.status, 200, retry.body)
+                self.assertEqual(json.loads(retry.body)["list_number"], json.loads(filed.body)["list_number"])
                 saved = cast(dict[str, str], json.loads(retry.body))
                 self.assertEqual(self.new_item_http(body, finished=True).status, 200)
                 replacement = server.page_captures.start(capture, limit=FIXTURE_CAPTURE_LIMIT)
@@ -1003,7 +1038,7 @@ addEventListener('DOMContentLoaded', async () => {
                       capture_sender("send_message") as send):
                     with patch.object(review_actions, "prepare_submission_deliveries",
                                       side_effect=OSError("Delivery setup stopped.")):
-                        self.assertEqual(self.new_item_http(body, finished=True).status, 503)
+                        self.assertEqual(self.new_item_http(body, finished=True).status, 200 if page == "list" else 503)
                     filed, = (record for record in investigation.records(owner.id) if record.question == draft.words)
                     if old_receipt:
                         folder = self.submission_draft_folder(draft.request_id)

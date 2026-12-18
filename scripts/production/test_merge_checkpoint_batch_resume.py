@@ -54,6 +54,9 @@ signal.pause()
         for dirty in self.batch_cases((False, True)):
             with self.subTest(dirty=dirty):
                 self.stub_checkout_messages()
+                timeout = "27"
+                _ = (self.root / "send.conf").write_text(
+                    f"# range: 0.001..\ndelivery_timeout={timeout}\n# range: 0.001..\ncaller_margin_seconds=6\n")
                 self.promotions = str(self.promote) + " — live checkout"
                 self.production_doc()
                 start = self.git("rev-parse", "HEAD")
@@ -93,7 +96,7 @@ signal.pause()
                                f"(the merged tip is {pushed[:7]}): "
                                "the checkout has local changes. Clear the cause; the next merge moves it.")
                     self.assertEqual(self.events("send.py"), [
-                        ["--to", "session:fake-showrunner", "--from", "example", "--text", message, "--timeout", "10"],
+                        ["--to", "session:fake-showrunner", "--from", "example", "--text", message, "--timeout", timeout],
                     ])
                 else:
                     self.assertEqual(self.git("rev-parse", "HEAD^1"), pushed)

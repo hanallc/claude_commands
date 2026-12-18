@@ -21,6 +21,9 @@ from scripts.production.staff_test_support import isolated_staff_file
 from scripts.production.merge_checkpoint_test_support import MergeCheckpointFixture, configure_test_environment
 
 
+DELIVERY_TIMEOUT = "27"
+
+
 def setUpModule() -> None:
     configure_test_environment()
 
@@ -30,6 +33,8 @@ class MergeCheckpointTests(MergeCheckpointFixture):
     @override
     def setUp(self) -> None:
         super().setUp()
+        _ = (self.root / "send.conf").write_text(
+            f"# range: 0.001..\ndelivery_timeout={DELIVERY_TIMEOUT}\n# range: 0.001..\ncaller_margin_seconds=6\n")
         staff_file = self.root / "staff.json"
         _ = Path(self.env["STAFF_FILE"]).rename(staff_file)
         _ = self.enterContext(isolated_staff_file(staff_file, self.env))
@@ -49,7 +54,7 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertEqual((self.state / "notified-tip").read_text(), merge)
         self.assertEqual(self.events("send.py"), [[
             "--to", "session:fake-child", "--from", "example", "--text",
-            f"hand-off {checkpoint[:7]} merged as {merge[:7]}.", "--timeout", "10",
+            f"hand-off {checkpoint[:7]} merged as {merge[:7]}.", "--timeout", DELIVERY_TIMEOUT,
         ]])
         rows = [cast(dict[str, object], json.loads(line)) for line in (self.state / "events.jsonl").read_text().splitlines()]
         commands = [row["command"] for row in rows]
@@ -292,9 +297,9 @@ class MergeCheckpointTests(MergeCheckpointFixture):
             ["--to", "session:fake-showrunner", "--from", "example", "--text",
              f"showrunner checkout {self.checkout} kept at {before[:7]} (the merged tip is {tip[:7]}): "
              + "the checkout has local changes. Clear the cause; the next merge moves it.",
-             "--timeout", "10"],
+             "--timeout", DELIVERY_TIMEOUT],
             ["--to", "session:fake-child", "--from", "example", "--text",
-             f"hand-off {checkpoint[:7]} merged as {tip[:7]}.", "--timeout", "10"],
+             f"hand-off {checkpoint[:7]} merged as {tip[:7]}.", "--timeout", DELIVERY_TIMEOUT],
         ])
 
     def test_untracked_parent_file_does_not_refuse_a_handoff(self) -> None:

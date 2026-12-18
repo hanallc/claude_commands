@@ -26,9 +26,6 @@ review, gate and report. Every prompt sent to a worker carries them inline per
 - Free text amends or narrows the selected work.
 - `single` and `verbose` are mutually exclusive.
 
-<HeldAstraRoles>
-Read `~/.claude/docs/direct/held_astra_roles.md` in full when the run holds an Astra role.
-</HeldAstraRoles>
 
 After restart, compaction, move, or rename, apply <RestartTakeover/> before new dispatches.
 
@@ -101,7 +98,6 @@ it:
 | <NoWorkerMode/> | `docs/direct/no_worker_mode.md` | — |
 | <WorkerLaunchFailure/> | `docs/direct/launch_failure.md` | — |
 | <AuthorizationContract/> | `docs/direct/authorization.md` | — |
-| <HeldAstraRoles/> | `docs/direct/held_astra_roles.md` | — |
 | <BerthDecisions/> | `docs/direct/berth_decisions.md` | — |
 | <CodexDispatchWait/> | `docs/direct/codex_dispatch_wait.md` | — |
 | <ProductionUnit/> | `docs/production_format.md` | — |
@@ -341,7 +337,7 @@ Applies to implementation, test, fix, and review assignments.
 5. Read the hook message and its reply file when the message resumes the director.
 6. Resolve `question` or `no DONE` under <LongLivedWorkers/> before changing the worker's role.
 
-Submission does not finish a pass or release a held role.
+Submission does not finish a pass.
 The hook records completion and runs the saved completion actions.
 It receives the Codex `Stop` event from `hooks.json` and the Claude `Stop` event from the launch line.
 No launcher shell waits for a worker.
@@ -361,9 +357,7 @@ To limit memory for the detached command, use this scope form.
 systemd-run --user --scope --collect -q -p MemoryMax=<cap> -- <command>
 ```
 
-`start` checks for a live twin before it applies `config/detached_runs.conf` `live_run_limit` to that worker.
-At the limit, exit 4 starts nothing and names the live runs on stderr.
-Wait for a run's result as the next message, or put more files in one run.
+Each successful `start` creates a separate run, even for the same command and files.
 Exit 3 means the caller has no registered worker route; only that exit permits attached execution.
 
 For `herdr`, keep the pane and native session during detached work.
@@ -392,8 +386,8 @@ only to complete a report.
 - For a run in the memory queue, cancel its owning run as above. The queue
   drops dead callers on its next read. It has no separate cancel command;
   `memory_admit.py release` only releases a reservation. A clean queue cancel
-  and one command for all run kinds are not built yet
-  (`docs/plans/sdlc-run-cancel-design.md`); report any run you cannot cancel.
+  and one command for all run kinds are not built yet; report any run you
+  cannot cancel.
 </WorkerRuns>
 
 <WorkerLaunchFailure>

@@ -5,7 +5,6 @@ import contextlib
 import fcntl
 import io
 import json
-from dataclasses import replace
 import os
 import runpy
 import shutil
@@ -22,12 +21,11 @@ from unittest import mock
 from scripts.berth import work_name
 from scripts.direct import phase_reservation  # noqa: E402
 from scripts.direct.test_phase_reservation import isolate_fixture_git, make_fixture_worktree, model_worktree_environment
-from scripts.astra import design_roles  # noqa: E402
 from scripts.production import staff  # noqa: E402
 from scripts.agents import member_launch  # noqa: E402
 from scripts.astra import astra_work  # noqa: E402
 from scripts.production.staff_test_support import (  # noqa: E402
-    fixture_runtime_id, fixture_worker, fixture_unit_location, isolated_staff_file, showrunner_relationship, unit_membership,
+    fixture_runtime_id, fixture_unit_location, isolated_staff_file, showrunner_relationship,
 )
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
@@ -107,9 +105,6 @@ class BerthHookTests(unittest.TestCase):
             "STAFF_FILE": str(self.root / "unit" / "staff.json"),
             "FAKE_BERTH_LOG": str(self.root / "berth.log"),
             "FAKE_BERTH_ANSWER": str(self.root / "answer.json"),
-            "DESIGN_ROLES_STATE": str(self.root / "design-roles"),
-            "DESIGN_OWNERSHIP_STATE": str(self.root / "design-ownership"),
-            "DESIGN_ROLES_HOST": "fixture-host",
             **model_worktree_environment(self.root, self.root / "config"),
             "HERDR_BIN": MISSING_HERDR_BIN,
         }
@@ -194,73 +189,6 @@ class BerthHookTests(unittest.TestCase):
         payload = {"tool_name": tool, "cwd": str(cwd or self.repo), "tool_input": {"command": patch}}
         return subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload), capture_output=True,
                               text=True, check=False, env=self.environment, timeout=TEST_HANG_GUARD_SECS)
-
-    def bind_designer(self, directory: Path, phase: str) -> None:
-        design_id = "00000000-0000-4000-8000-000000000036"
-        binding = design_roles.DesignBoundToPhase(str(directory), phase, str(self.repo), ("src/lib.rs",))
-        parent = unit_membership("demo", "design-unit")
-        parent = staff.set_worktree(parent.id, staff.PresentWorktree("natedev", self.repo), expected=parent.worktree)
-        binding = replace(binding, checkout=design_roles.UnitCheckout(parent.id))
-        thread = fixture_runtime_id("berth-designer")
-        worker = fixture_worker("lasting-designer", parent.id, runtime_id=thread)
-        design = design_roles.HeldDesign(design_roles.DesignPlacement(design_id, "fixture-host", 2), "fixture-repo",
-                                  str(self.repo), str(self.repo / "design.md"), "design",
-                                  "2026-10-21T12:00:00+00:00", binding,
-                                  (design_roles.RoleInstance("designer", "lasting-designer", design_roles.RoleOpen(worker.id)),
-                                   design_roles.RoleInstance("reviewer", "lasting-reviewer", design_roles.RoleNotOpened())),
-                                  checkout=design_roles.UnitCheckout(parent.id))
-        self.environment.update({"HELD_DESIGN_ID": design_id, "DESIGN_BINDING_GENERATION": "2"})
-        with mock.patch.dict(os.environ, self.environment):
-            design_roles._save(design)  # pyright: ignore[reportPrivateUsage]
-        _ = (directory / "phases" / phase / "files").write_text("src/lib.rs\n")
-        _ = (directory / "progress_history_state.json").write_text(json.dumps({
-            "run_id": directory.name, "owner_staff_id": parent.id, "history_file": str(self.root / (directory.name + ".jsonl")),
-            "open_phases": [{"id": phase, "instance_id": "instance-" + phase, "status": "active"}],
-        }))
-
-    def held_hook(self, patch: str) -> str:
-        decide = cast(Callable[[str], int], runpy.run_path(str(HOOK))["decide"])
-        payload = json.dumps({"tool_name": "apply_patch", "cwd": str(self.repo), "tool_input": {"command": patch}})
-        with mock.patch.dict(os.environ, self.environment), \
-                mock.patch.object(staff, "runtime_id", return_value=DIRECTOR), \
-                contextlib.redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(decide(payload), 0)
-        return output.getvalue()
-
-    def test_held_designer_uses_rebound_run_while_old_board_folder_still_exists(self) -> None:
-        current = self.side_run()
-        self.bind_designer(current, "7")
-        self.environment["UNIT_RUN_DIR"] = str(self.session_dir)
-        self.assertEqual(self.held_hook(patch_text("*** Update File: src/lib.rs")), "")
-        self.assertEqual([call["session"] for call in self.berth_calls()], [work_name.legacy_work_name(DIRECTOR, "7")])
-        self.assertEqual(self.state(), AWAITING)
-        state = cast(dict[str, object], json.loads((current / "phases/7" / phase_reservation.STATE_FILE).read_text()))
-        self.assertEqual(state["kind"], "active")
-
-    def test_held_patch_rejects_stale_generation_and_both_unlisted_rename_paths_before_attribution(self) -> None:
-        self.bind_designer(self.session_dir, "15")
-        cases = (
-            ("1", patch_text("*** Update File: src/lib.rs")),
-            ("2", patch_text("*** Update File: src/lib.rs", "*** Move to: src/other.rs")),
-            ("2", patch_text("*** Update File: src/other.rs", "*** Move to: src/lib.rs")),
-            ("2", patch_text("*** Update File: src/lib.rs", "*** Add File: private.md")),
-        )
-        for generation, command in cases:
-            with self.subTest(generation=generation, patch=command):
-                self.environment["DESIGN_BINDING_GENERATION"] = generation
-                refused = cast(dict[str, object], json.loads(self.held_hook(command)))
-                self.assertEqual(cast(dict[str, object], refused["hookSpecificOutput"])["permissionDecision"], "deny")
-                self.assertEqual(self.berth_calls(), [])
-                self.assertEqual(self.state(), AWAITING)
-
-    def test_held_designer_fails_closed_when_the_engine_cannot_read_its_ledger(self) -> None:
-        self.bind_designer(self.session_dir, "15")
-        self.answer(envelope("ledger_unreadable"))
-        refused = cast(dict[str, object], json.loads(self.held_hook(patch_text("*** Update File: src/lib.rs"))))
-        detail = cast(dict[str, object], refused["hookSpecificOutput"])
-        self.assertEqual(detail["permissionDecision"], "deny")
-        self.assertIn("ledger", str(detail["permissionDecisionReason"]))
-        self.assertEqual(self.state(), AWAITING)
 
     def test_a_path_a_sibling_phase_holds_allows_the_edit_and_records_nothing(self) -> None:
         # The engine names the sibling's reservation and leaves this phase's session unmapped.

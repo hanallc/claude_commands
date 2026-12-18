@@ -553,7 +553,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
 
     def list_keeper_item(self, title: str) -> tuple[staff.StaffRow, list_records.ListItem]:
         """Add an item through a morty row that only a patched staff snapshot names."""
-        morty = staff.StaffRow(staff.StaffId("fixture-morty"), "producer", "morty", staff.StaffRoot(),
+        morty = staff.StaffRow(staff.StaffId("01a00000-0000-7000-8000-0000000000f1"), "producer", "morty", staff.StaffRoot(),
                                current_session=staff.StaffId("fixture-morty-session"))
         _ = write_config_fixture(conf.path("console"), f"page.list.owner={morty.id}\n")
         with patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((morty,))):
@@ -806,7 +806,9 @@ class ReviewLinksServerFixture(unittest.TestCase):
               patch.object(staff, "authority_snapshot", read_staff),
               new_item_notice_log(self.root, morty.id) as log, redirect_stdout(output), redirect_stderr(errors)):
             arguments = [kind, unit.name, words, "--session", "another-session"]
-            code = new_item.main(arguments)
+            # A manual retry needs both a lost reply and an unreadable receipt.
+            with patch.object(review_submissions, "filed_list_submission", side_effect=OSError("Receipt unavailable.")):
+                code = new_item.main(arguments)
             self.finish_new_item_posts()
             if fail_retry:
                 self.assertEqual(code, new_item.Outcome.FAILED)
@@ -1101,9 +1103,11 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 # Keep coverage for a filing staged before investigations moved to List reports.
                 _ = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
             with stop:
-                failed = self.new_item_http(body, finished=True)
-            self.assertEqual(failed.status, 503, failed.body)
+                response = self.new_item_http(body, finished=True)
+            self.assertEqual(response.status, 503 if stop_before_row else 200, response.body)
             before = the_list.records(morty.id, include_closed=True)
+            if not stop_before_row:
+                self.assertEqual(json.loads(response.body)["list_number"], before[0].number)
             self.assertEqual(len(before), 0 if stop_before_row else 1)
             self.assertEqual(read_new_item_notices(log), [])
             original, = investigation.records(owner.id)
@@ -1787,12 +1791,19 @@ class ReviewLinksServerFixture(unittest.TestCase):
         assert isinstance(first.page, change_page.UserQuestionPage)
         first_id = first.page.saved.get("question_id", "")
         self.assertTrue(first_id)
-        alert_error = OSError("The alert write failed.") if mode == "new-alert" else None
-        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()) as pending,
-              patch.object(case.status, "record_studio_failure_locked", wraps=case.status.record_studio_failure_locked,
-                           side_effect=alert_error),
+        def send_first(_recipient: staff.StaffId, _sender: str, message: str, **_options: str) -> change_page.DeliveryOutcome:
+            self.assertIn(first_words, message)
+            if mode == "open":
+                return change_page.DeliveryUnconfirmed(held=True)
+            if mode == "new-alert":
+                record = update_registration.read_question_record(first.page.review_list)
+                update_registration.write_question_record(replace(record, status="closed"))
+            raise change_page.FinalSendFailure("The owner is offline.")
+
+        with (patch.object(change_page, "send_to_staff", side_effect=send_first) as pending,
               patch.object(change_page, "studio_alert_targets", return_value=())):
-            self.assertIsInstance(change_page.deliver_with_outcome(first, case.status), change_page.DeliveryUnconfirmed)
+            result = change_page.deliver_with_outcome(first, case.status)
+            self.assertIsInstance(result, change_page.DeliveryUnconfirmed if mode == "open" else change_page.FailedDelivery)
         pending.assert_called_once()
         self.assertIn(first_id, cast(str, pending.call_args.args[2]).splitlines()[-1])
         with patch.object(change_page, "send_to_staff", return_value=None) as sent:
@@ -1809,18 +1820,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
             sent.reset_mock()
             restarted = change_page.DeliveryStatus(case.status.root)
             if mode == "new-alert":
-                def close_during_send(_recipient: staff.StaffId, _sender: str, message: str, **_options: str) -> None:
-                    self.assertIn(first_words, message)
-                    self.assertEqual(message.splitlines()[-1], change_page.reply_command(key, first_id))
-                    record = update_registration.read_question_record(first.page.review_list)
-                    self.assertEqual(record.status, "open")
-                    update_registration.write_question_record(replace(record, status="closed"))
-                    raise RuntimeError("The owner is offline.")
-
-                with patch.object(change_page, "studio_alert_targets", return_value=()):
-                    sent.side_effect = close_during_send
-                    change_page.recover_question_answers(restarted)
-                sent.assert_called_once()
+                change_page.recover_question_answers(restarted)
+                sent.assert_not_called()
                 alert, = restarted.closeout_fields(first.page, first.row).get("pending_alerts", [])
                 self.assertIn(first_words, alert["message"])
                 self.assertIn("This question no longer accepts a reply.", alert["message"])
@@ -1829,28 +1830,19 @@ class ReviewLinksServerFixture(unittest.TestCase):
             if mode == "pending-alert":
                 team = fixture_member("showrunner", name="alert-team")
                 with patch.object(change_page, "studio_alert_targets", return_value=(team.id,)):
-                    sent.side_effect = [None, RuntimeError("The owner is offline.")]
                     change_page.recover_pending(restarted)
-                alert, retry = sent.call_args_list
-                self.assertEqual(alert.args[:2], (team.id, change_page.SENDER))
-                self.assertEqual(alert.kwargs["purpose"], "alert")
-                self.assertEqual(retry.args[:2], (row.item.owner, change_page.SENDER))
-                self.assertEqual(retry.kwargs, pending.call_args.kwargs)
-                for entry in (alert, retry):
-                    message = cast(str, entry.args[2])
-                    self.assertIn(first_words, message)
-                    self.assertIn("This question no longer accepts a reply.", message)
-                    self.assertNotIn("answer-question", message)
+                sent.assert_called_once()
+                self.assertEqual(sent.call_args.args[:2], (team.id, change_page.SENDER))
+                self.assertEqual(sent.call_args.kwargs["purpose"], "alert")
+                message = cast(str, sent.call_args.args[2])
+                self.assertIn(first_words, message)
+                self.assertIn("This question no longer accepts a reply.", message)
+                self.assertNotIn("answer-question", message)
                 return
             change_page.recover_question_answers(restarted)
             change_page.recover_question_answers(restarted)
-        sent.assert_called_once()
-        self.assertEqual(sent.call_args.args[:2], (row.item.owner, change_page.SENDER))
-        self.assertEqual(sent.call_args.kwargs, pending.call_args.kwargs)
-        retry_message = cast(str, sent.call_args.args[2])
-        self.assertIn(first_words, retry_message)
-        self.assertIn("A newer question superseded this question.", retry_message)
-        command = retry_message.splitlines()[-1]
+        sent.assert_not_called()
+        command = cast(str, pending.call_args.args[2]).splitlines()[-1]
         arguments = shlex.split(command)[2:]
         answer = "Yes, it fits."
         arguments[arguments.index("--text") + 1] = answer
@@ -3319,6 +3311,7 @@ class ReviewPageFixture(unittest.TestCase):
 
     def configure_review(self) -> None:
         config = self.fixture.temporary / 'config'
+        _ = write_config_fixture(config / "send.conf")
         _ = write_config_fixture(config / "production.conf", "question_title_max_chars=100\n")
         _ = write_config_fixture(config / "console.conf",
             "page.review.url=python:scripts.review_links.review_page:page_url\n"
@@ -4333,7 +4326,7 @@ STEPS
                     if kind == review_items.ReviewType.QUESTION:
                         key = case.question()
                     elif kind == review_items.ReviewType.INVESTIGATION:
-                        report = case.investigation(wait != 'native')
+                        report = case.investigation(False) if wait == 'native' else case.legacy_investigation()
                         key = f'investigation/{report.owner}/{report.id}'
                     else:
                         proposal, efficiency = case.decisions()
