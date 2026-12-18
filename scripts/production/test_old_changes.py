@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -130,6 +130,41 @@ class MergeItemsTest(unittest.TestCase):
         self.assertEqual([text.before for text in found["8"].values()], [False])
 
 
+class PlannedTest(unittest.TestCase):
+    def test_an_item_with_only_later_merges_and_no_row_gets_a_whole_item_row(self) -> None:
+        # List 2929: add-entries ties a merge to an item only by its item line. A hana merge names its item only in
+        # its subject, so a Dec 11 hana merge left its item with no row.
+        later = replace(_item(done_when="The prompt is centred."), number=2579)
+        proposal = replace(_item(item_type=list_records.ItemType.PROPOSAL), number=2580)
+        merges = {"2579": {"44c2c43612": old_changes.MergeText(False, "Centred prompts", "")},
+                  "2580": {"44c2c43612": old_changes.MergeText(False, "Centred prompts", "")}}
+        with mock.patch.object(the_list, "records", return_value=[later, proposal]), \
+                mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())), \
+                mock.patch.object(old_changes, "merge_items", return_value=merges):
+            plan = old_changes.planned([])
+        self.assertEqual([(row.item, row.merge, row.change) for row in plan.rows],
+                         [("2579", "", "The prompt is centred.")])
+        self.assertEqual(plan.skipped, {"no change: the item was a proposal": 1})
+
+    def test_a_whole_item_row_from_dec_16_on_is_a_normal_row_and_a_never_started_item_gets_its_reason(self) -> None:
+        # morty, List 2929: "before Dec 16, no check" must be true on each row; item 2992 never started.
+        def delivered(number: int, at: datetime) -> list_records.ListItem:
+            change = list_records.ItemChange(at, list_records.FieldChange(
+                "Updated", {"state": list_records.ItemState.DELIVERED}), "unit")
+            return replace(_item(done_when="The page loads."), number=number, log=(change,))
+        early = delivered(2651, datetime(2026, 12, 12, 11, 59, tzinfo=timezone.utc))
+        late = delivered(283, datetime(2026, 12, 16, 13, 30, tzinfo=timezone.utc))
+        never = replace(_item(), number=2992, state=list_records.ItemState.CLOSED, closing_words="Close 2992",
+                        latest_status="Not started, and no work is ordered.")
+        with mock.patch.object(the_list, "records", return_value=[early, late, never]), \
+                mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())), \
+                mock.patch.object(old_changes, "merge_items", return_value={}):
+            plan = old_changes.planned([])
+        self.assertEqual([(row.item, row.finished) for row in plan.rows],
+                         [("283", datetime(2026, 12, 16, 13, 30, tzinfo=timezone.utc)), ("2651", None)])
+        self.assertEqual(plan.skipped, {"no change: the item closed with no work": 1})
+
+
 class WriteRowsTest(unittest.TestCase):
     def test_the_rehearsal_writes_closed_rows_to_the_copy_only(self) -> None:
         with tempfile.TemporaryDirectory() as lists, tempfile.TemporaryDirectory() as copies:
@@ -148,6 +183,21 @@ class WriteRowsTest(unittest.TestCase):
                          {change_review.ChangeVerdictKind.BACKFILL_CLOSED})
         self.assertEqual(sorted(row["Merged"] for row in saved), ["863ad4a4", old_changes.WHOLE_ITEM])
         self.assertEqual(pending, [])
+
+    def test_a_row_with_a_finish_time_goes_to_to_review_with_that_time(self) -> None:
+        with tempfile.TemporaryDirectory() as lists, tempfile.TemporaryDirectory() as copies:
+            path = Path(lists) / f"{change_review.PREFIX}sdlc.md"
+            finished = datetime(2026, 12, 16, 20, 30, tzinfo=timezone.utc)
+            rows = [old_changes.OldChange("283", "", "A hover shows the email.", old_changes.NO_CHECK, "sdlc",
+                                          finished, "01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a")]
+            with mock.patch.object(change_review, "lists_directory", return_value=Path(lists)):
+                rehearsal = change_review.ListRehearsal(Path(copies))
+                _ = old_changes.write_rows(path, rows, Path(lists), date(2026, 12, 17), rehearsal)
+                saved = change_review.review_rows(rehearsal.copy(path))
+                pending = change_review.pending(rehearsal.copy(path))
+        self.assertEqual([row.get("Verdict", "") for row in saved], [""])
+        self.assertEqual([(row["Merged"], row[change_review.ITEM], row[change_review.PRODUCER]) for row in pending],
+                         [(f"2026-12-16 20:30 · {old_changes.WHOLE_ITEM}", "L283", "01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a")])
 
 
 class LinkRowsTest(unittest.TestCase):
@@ -168,6 +218,8 @@ class OnMainCellTest(unittest.TestCase):
         main = change_review.MainReader()
         with mock.patch.object(change_review.MainReader, "on_main", side_effect=AssertionError("read main")):
             self.assertEqual(list_page.on_main_cell(old_changes.WHOLE_ITEM, main), list_page.ON_MAIN)
+            self.assertEqual(list_page.on_main_cell(f"2026-12-16 20:30 · {old_changes.WHOLE_ITEM}", main),
+                             list_page.ON_MAIN)
 
 
 if __name__ == "__main__":
