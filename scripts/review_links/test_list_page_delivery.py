@@ -1394,8 +1394,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 recipient=OWNER.id, supersedes=previous, notify=True)
 
         ask("First?", frozenset())
-        save = the_list._save  # pyright: ignore[reportPrivateUsage]
-        with patch.object(the_list, "_save", wraps=save, side_effect=check):
+        save = the_list.save_item
+        with patch.object(the_list, "save_item", wraps=save, side_effect=check):
             ask("Second?", frozenset({"Q1"}))
             _ = the_list.close(MORTY.id, item.id, "Done", source="nate")
         self.assertEqual(locks, [file_lock.LockResult.BUSY] * 2)
@@ -1420,8 +1420,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                                                          status, replace_wait=True)
             change_page.deliver(second, status)
         fields = self.fields(list_records.load(MORTY.id, item.id), "remove", words="Done")
-        save = the_list._save  # pyright: ignore[reportPrivateUsage]
-        with patch.object(the_list, "_save", wraps=save, side_effect=check):
+        save = the_list.save_item
+        with patch.object(the_list, "save_item", wraps=save, side_effect=check):
             _ = list_page.submit(root, urlencode(fields), status)
         self.assertEqual(locks, [file_lock.LockResult.BUSY] * 2)
 

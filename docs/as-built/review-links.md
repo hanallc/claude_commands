@@ -2774,11 +2774,14 @@ Mockups and Review use this renderer. Studio keeps delivery errors off saved row
 The saved attempt ID names the sender lock.
 List, Mockups, and Review send a question once to each recipient.
 Send, answer, Close and replacement use the same question lock.
+The server stores question locks in the shared showrunner state folder.
+The lock name uses a hash of the full source path and question ID.
 The sender releases the Review and store locks before it calls `send.py`.
 At startup, the server reports each unsent question once. It sends one alert even if the showrunner is the only recipient.
 A repeated Ask during or after a successful send starts no new send.
 A kept or queued copy can arrive after the answer.
 The server sends the refusal alert before it writes the result. It reports the refusal and any write error on one line.
+If Studio sends the alert directly after a journal write fails, the failure line identifies the write error.
 The question reader checks the saved question words and answer command.
 An attempt saved before the `--keeper` flag also matches the same command without the flag.
 A List title edit preserves the delivery state.
@@ -4620,6 +4623,8 @@ An answered question stores `question_id`, `text`, and `answer`.
 The command replaces the open question with the answered question under the delivery lock.
 After a final failure, Change shows the question and the Ask form again. The legacy queue count stays the same.
 In Review, the Change card moves from Waiting to Open. It shows the failure and only the Ask action.
+If the result write fails, Review saves the refusal in the question dispatch record.
+The card still shows the failure after a restart.
 A successful new Ask returns the card to Waiting.
 A new Ask with the same words starts one send. A repeat of a saved List request ID starts no send.
 A fresh question after an answer gets a new ID.

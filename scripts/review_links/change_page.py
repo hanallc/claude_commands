@@ -1107,6 +1107,10 @@ def _finish_unstarted_question(path: Path, error: Exception,
 UNSENT_QUESTION = "The server stopped before it sent the question. Ask again."
 
 
+class StudioAlertWriteError(OSError):
+    """The team received the alert, but the journal write failed."""
+
+
 def _alert_question_failure(status: DeliveryStatus, delivery: MessageDelivery, failures: list[DeliveryFailure],
                             *, studio: bool, owner: staff.StaffId | None = None) -> str:
     """Alert the team before the result write can fail."""
@@ -1122,6 +1126,8 @@ def _alert_question_failure(status: DeliveryStatus, delivery: MessageDelivery, f
             _ = alert_delivery_failures(failures, 1, source=page.review_list, row=delivery.row,
                                         message=delivery.message, recipients=recipients, attempt=delivery.attempt,
                                         question=True)
+    except StudioAlertWriteError as error:
+        reason += f" (alert write failed: {error})"
     except Exception as error:
         reason += f" (alert error: {error})"
     return reason
@@ -1674,9 +1680,10 @@ class DeliveryStatus:
             with self.locked():
                 self.record_studio_failure_locked(delivery, failures, tries, message=message,
                                                   item_owner=item_owner, title=title, question=question)
-        except (OSError, ValueError):
+        except (OSError, ValueError) as error:
             # A question has no later delivery pass. Use the same alert key if the journal fails.
             if question:
+                reached = 0
                 for alert in studio_failure_alerts(delivery, failures, tries, message, item_owner, title, question=True):
                     for route in studio_alert_targets(alert):
                         try:
@@ -1685,7 +1692,10 @@ class DeliveryStatus:
                         except SEND_ERRORS:
                             continue
                         if not isinstance(outcome, DeliveryUnconfirmed):
+                            reached += 1
                             break
+                if reached and reached == len(failures):
+                    raise StudioAlertWriteError(str(error)) from error
             raise
         self.send_pending_alerts(self.closeout_path(delivery.page, delivery.row))
         fields = self.closeout_fields(delivery.page, delivery.row)
@@ -3717,7 +3727,15 @@ def _fail_review_question(status: DeliveryStatus, delivery: MessageDelivery, int
         with status.locked():
             slots = status.slots(page, row)
             if intent in slots.intents() and review_open_question(page, slots, intent) == question:
-                status.record_result_locked(delivery, refusal, (), question_id=question.question_id)
+                try:
+                    status.record_result_locked(delivery, refusal, (), question_id=question.question_id)
+                except (OSError, ValueError) as failure:
+                    reason += f" (result write failed: {failure})"
+                    # Keep the refusal on the card even if the full result write fails.
+                    fields = status.closeout_fields(page, row)
+                    fields["question_dispatch"] = {"attempt": intent.attempt, "state": "failed",
+                                                   "question_id": question.question_id, "error": refusal.last_error}
+                    status.write_closeout(status.closeout_path(page, row), fields)
                 status.finish_intent_locked(delivery, slots, intent)
     except (OSError, ValueError) as failure:
         reason += f" (result write failed: {failure})"

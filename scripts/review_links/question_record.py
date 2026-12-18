@@ -9,14 +9,16 @@ from enum import Enum
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
+from scripts.lib.showrunner_state import state_root
 from scripts.production.staff import StaffId
 
 
 def lock_path(source: Path, question_id: str) -> Path:
     """Use one lock for the send and the answer to this question."""
-    source = source.resolve()
-    key = hashlib.sha256(f"{source.name}/{question_id}".encode()).hexdigest()
-    return source.parent / f".question-{key}.lock"
+    folder = state_root()
+    folder.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha256(f"{source.resolve()}\0{question_id}".encode()).hexdigest()
+    return folder / f".question-{key}.lock"
 
 
 @dataclass(frozen=True)

@@ -498,6 +498,26 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
         self.assertFalse(any(value.startswith(key+'/') for value in
                              review_page.waiting_items(console.NewsRequest(self.root))))
 
+    def test_restart_keeps_the_refusal_when_the_result_write_fails(self) -> None:
+        key = "page-owner/C1"
+        delivery, _ = review_page.submit(self.root, self.body(key, "question", "Which check passed?"), self.status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        with (patch.object(change_page, "send_to_staff", side_effect=change_page.FinalSendFailure("Offline")) as send,
+              patch.object(change_page, "alert_delivery_failures") as alert,
+              patch.object(self.status, "record_result_locked", side_effect=OSError("Disk full")),
+              redirect_stderr(io.StringIO()) as errors):
+            change_page.deliver(delivery, self.status)
+            change_page.recover_pending(change_page.DeliveryStatus(self.root))
+            change_page.recover_pending(change_page.DeliveryStatus(self.root))
+        send.assert_called_once()
+        alert.assert_called_once()
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertIn("Offline", errors.getvalue())
+        self.assertIn("Disk full", errors.getvalue())
+        snapshot = review_page.build_snapshot(self.root)
+        self.assertIn("Question not delivered.", snapshot.body(key).decode())
+        self.assertEqual(snapshot.records[key].actions, ("question",))
+
     def test_review_allows_one_new_change_ask_after_refusal(self) -> None:
         key = "page-owner/C1"
         words = "Which check passed?"

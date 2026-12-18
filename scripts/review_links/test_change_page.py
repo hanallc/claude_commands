@@ -44,7 +44,7 @@ from scripts.review_links.browser_test_support import (
 from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lib import atomic_file, conf, limit_stops, scratch, urgency
+from scripts.lib import atomic_file, conf, file_lock, limit_stops, scratch, urgency
 from scripts.message import review_hold, roster, send, send_result, sessions
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
@@ -5362,19 +5362,30 @@ class ChangePageTests(unittest.TestCase):
             _ = release.wait(TEST_HANG_GUARD_SECS)
             return change_page.DeliveryUnconfirmed(held=True)
 
-        with patch.object(change_page, "send_to_staff", side_effect=send), ThreadPoolExecutor(3) as pool:
+        with patch.object(change_page, "send_to_staff", side_effect=send) as transport, ThreadPoolExecutor(3) as pool:
             job = pool.submit(change_page.deliver, delivery, status)
             try:
                 self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
                 answer = pool.submit(status.answer_question, self.page, "C1", question.question_id, "All groups.")
                 other = pool.submit(status.ask, self.page, "C3", "Which title?")
-                self.assertIsInstance(other.result(timeout=3), change_page.QuestionDelivery)
-                with self.assertRaises(TimeoutError):
-                    _ = answer.result(timeout=0.3)
+                self.assertIsInstance(other.result(timeout=TEST_HANG_GUARD_SECS), change_page.QuestionDelivery)
+                path = question_record.lock_path(delivery.page.review_list, question.question_id)
+                with file_lock.exclusive(path, wait=False) as lock:
+                    self.assertEqual(lock, file_lock.LockResult.BUSY)
+                self.assertFalse(answer.done())
             finally:
                 release.set()
             job.result()
             self.assertTrue(answer.result())
+            transport.assert_called_once()
+            transport.reset_mock()
+            change_page.deliver(delivery, status)
+            # The other question on C3 needs a startup alert.
+            with patch.object(change_page, "alert_delivery_failures") as alert:
+                change_page.recover_pending(change_page.DeliveryStatus(self.root))
+            alert.assert_called_once()
+            self.assertEqual(alert.call_args.kwargs["row"], "C3")
+            transport.assert_not_called()
         self.assertIsInstance(status.slots(self.page, "C1").question, change_page.AnsweredQuestion)
 
     def test_review_question_stops_after_the_relay_exhausts_its_tries(self) -> None:
@@ -5457,6 +5468,31 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(self.messages, [])
         self.assertEqual(restarted.slots(delivery.page, delivery.row).question,
                          replace(pending, delivery=change_page.NoDelivery()))
+
+    def test_question_locks_use_shared_state_and_distinct_sources(self) -> None:
+        source = self.page.review_list
+        path = question_record.lock_path(source, "Q1")
+        self.assertNotEqual(path.parent, source.parent)
+        self.assertTrue(path.is_relative_to(record_store.state_root()))
+        self.assertNotEqual(path, question_record.lock_path(source.parent / "other" / source.name, "Q1"))
+        self.assertNotEqual(path, question_record.lock_path(source, "Q2"))
+
+    def test_studio_reports_the_write_error_after_a_direct_alert(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.submit(self.page, urlencode(self.answer(outcome="question", feedback="Which groups?")), status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        with (patch.object(change_page, "studio_review_delivery", return_value=True),
+              patch.object(change_page, "send_to_staff", side_effect=[OSError("Refused"), change_page.DeliveryConfirmed()]) as sender,
+              patch.object(change_page, "studio_alert_targets", return_value=(duty_alert.Recipient(self.showrunner_id),)),
+              patch.object(status, "record_studio_failure_locked", side_effect=OSError("Disk full")),
+              redirect_stderr(StringIO()) as errors):
+            change_page.deliver(delivery, status)
+        self.assertEqual(sender.call_count, 2)
+        self.assertEqual(sender.call_args.kwargs["purpose"], "alert")
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertIn("Refused", errors.getvalue())
+        self.assertIn("alert write failed: Disk full", errors.getvalue())
+        self.assertNotIn("alert error", errors.getvalue())
 
     def test_studio_refusal_alert_precedes_a_failed_result_write(self) -> None:
         status = change_page.DeliveryStatus(self.root)

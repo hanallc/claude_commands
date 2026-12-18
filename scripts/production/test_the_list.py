@@ -343,7 +343,7 @@ class TheListTests(unittest.TestCase):
         item = self.add("Answer nate")
         asked = question_record.Question("Q1", START.isoformat(), "Why did the run stop?")
         store = list_records.item_store(MORTY.id)
-        the_list._save(store, replace(item, producer=BOB.id, questions=(asked,)))  # pyright: ignore[reportPrivateUsage]
+        the_list.save_item(store, replace(item, producer=BOB.id, questions=(asked,)))
         members = staff.snapshot()
         owner_wait, producer_wait = 10, 15
         _ = self.enterContext(patch.object(the_list, "question_wait_minutes", return_value=(owner_wait, producer_wait)))
@@ -370,7 +370,7 @@ class TheListTests(unittest.TestCase):
                 self.assertEqual(late, expected == both, minutes)
             current = list_records.load(MORTY.id, item.id)
             answered = replace(asked, answer=question_record.Answer("It ran out of disk.", START.isoformat()))
-            the_list._save(store, replace(current, questions=(answered,)))  # pyright: ignore[reportPrivateUsage]
+            the_list.save_item(store, replace(current, questions=(answered,)))
             sent.clear()
             with patch.object(the_list, "now", return_value=START + timedelta(hours=2)):
                 the_list.remind_unanswered_questions(store, members)

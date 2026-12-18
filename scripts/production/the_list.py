@@ -1268,6 +1268,11 @@ def rollback_published_changes() -> Generator[None]:
 
 
 def _save(store: record_store.NumberedRecords, item: ListItem, *, previous_producer: staff.StaffId | None = None) -> None:
+    save_item(store, item, previous_producer=previous_producer)
+
+
+def save_item(store: record_store.NumberedRecords, item: ListItem, *, previous_producer: staff.StaffId | None = None) -> None:
+    """Save the item while the caller holds the store lock."""
     if isinstance(store, list_records.UnallocatedQuestions):
         text = _item_record(item)
         store.write(item.id, text.fields, text.body)
