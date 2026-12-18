@@ -124,7 +124,9 @@ class HanaGpuPlacementTests(CostFixture):
                                  gpu_size_trial.HanaGpuRequest(arguments, sizes))
         routed = build_targets.fixed_placement_constraints(
             self.root, self.package, 'test', self.command, self.assignment.session, self.assignment.source_key)
-        self.assertEqual([item.destination.target for item in routed.candidates], ['natedev'])
+        # A routed Hana test also gets the AWS place, last in the order (List 132).
+        self.assertEqual([(item.destination.target, item.eligibility) for item in routed.candidates],
+                         [('natedev', placement.AllowedHost()), ('hana-gpu', placement.AllowedHost())])
         for flag in ('--manifest-path', '--config', '--target-dir', '--fix'):
             with self.subTest(flag=flag):
                 option = flag if flag == '--fix' else flag + '=fixture'
