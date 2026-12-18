@@ -2000,6 +2000,50 @@ class SendTests(SendFixture):
         self.assertEqual([row["outcome"] for row in rows], ["kept"] * (refused.call_count + 1))
         self.assertIn(str(archive), rows[-1]["detail"])
 
+    def test_interrupted_archive_notices_reach_staff_and_native_senders_once(self) -> None:
+        at = self.producer_batch()
+        key = review_hold.BatchRecipientKey("recipient")
+        self.session("fixture", "fixture")
+        self.session("free", "Free")
+        del self.staff_rows["free"]
+        with mock.patch.object(staff, "runtime_id", return_value="fixture"):
+            self.assertEqual(self.send_producer("Staff report.").outcome, "kept")
+        for address in ("session:free", "codex:thread", "session:free"):
+            message = review_hold.ReviewMessage("Guest", at.timestamp(), "Guest report.", address)
+            _ = review_hold.keep_producer_message(key, message, urgent=False)
+        archive = review_hold.uncertain_batch_log(key.state_path)
+        with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)),
+              mock.patch.object(send, "delivery_copy_limit", return_value=1),
+              mock.patch.object(send, "relay", return_value=send.Result("refused", "relay refused")) as refused,
+              mock.patch.object(review_hold, "request_kept_delivery", side_effect=RuntimeError("interrupted"))):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                _ = send.release_producer_batch(key)
+            refused.assert_called_once()
+        saved = review_hold.reserved_batch(key)
+        assert isinstance(saved, review_hold.ReservedMessageBatch)
+        self.assertTrue(saved.archived)
+        original = archive.read_bytes()
+        self.assertEqual(json.loads(original)["id"], saved.id)
+        daemon = daemon_session_row(self.daemon_owner(), "thread", "Thread")
+        with (mock.patch.object(roster, "roster", return_value=self.recipient_roster([daemon], [])),
+              mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()) as queue):
+            self.assertEqual(send.deliver_kept(staff.StaffId("codex:thread")), 0)
+            queue.assert_called_once()
+            self.assertIn(str(archive), queue.call_args.args[2])
+        with mock.patch.object(review_hold, "request_kept_delivery") as requested:
+            self.assertEqual(send.release_producer_batch(key).outcome, "kept")
+            self.assertEqual(requested.call_args_list, [mock.call("session:free"), mock.call("fixture")])
+        self.assertEqual(archive.read_bytes(), original)
+        rows = [row for row in self.log() if row["key"] == saved.receipt]
+        self.assertEqual([row["outcome"] for row in rows], ["kept", "kept"])
+        self.assertEqual(FakeProducerTimers(self.root).active_callbacks(), [])
+        for identity in ("session:free", "fixture"):
+            self.assertEqual(send.deliver_kept(staff.StaffId(identity)), 0)
+        self.assertEqual([message.to for message in self.relayed],
+                         [f"uds:{self.root / 'free.sock'}", f"uds:{self.root / 'fixture.sock'}"])
+        for notice in self.relayed:
+            self.assertIn(str(archive), notice.text)
+
     def test_producer_receipt_survives_a_definite_retry_failure_and_an_urgent_send(self) -> None:
         self.check_producer_receipt(late=False, failed_retry=True)
 
