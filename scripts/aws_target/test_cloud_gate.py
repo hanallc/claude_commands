@@ -67,7 +67,7 @@ from scripts.production.gate_modules import GateRefused
 from scripts.production.gate_routes import GatePlacementIncomplete, GateTookNoRun
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.copies import copies
-from scripts.lib import atomic_file, conf, limit_stops, process_stop
+from scripts.lib import atomic_file, conf, limit_stops, process_stop, waits
 from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS,
 )
@@ -9380,6 +9380,59 @@ print('200', end='')
         self.assertEqual(events, [('settle', old), ('run', new)])
         self.assertEqual(fake.terminated_instances, {'i-fixture'})
         self.assertTrue((old / 'request.json').is_file())
+
+    def test_shell_resume_uses_the_saved_selection_after_current_changes(self) -> None:
+        folder = self._unimported_gate(status=1)
+        current = folder.parent / 'current.json'
+        tree = ledger.text(cloud_gate.read(current), 'tree')
+        selected = gate.TreeSelection(('scripts/fixture/test_one.py',), tree)
+        cloud_gate.save(current, {**cloud_gate.read(current), 'attempt': uuid4().hex,
+                                  'modules': list(selected.paths), 'selection_tree': tree})
+        record = folder / 'fixture.controller'
+        service = mock.Mock(side_effect=AssertionError('The saved gate needs no second box'))
+        with (mock.patch.dict(os.environ, {waits.WAIT_RESUME_ENV: str(record), waits.WAIT_END_ENV: 'ended'}),
+              mock.patch.object(process_stop.GateController, 'resume') as resume,
+              redirect_stdout(StringIO())):
+            outcome = cloud_gate_run.run_cloud(self.repo, mode=gate.SuiteMode.GATE, full=False,
+                module_time_limit_s=1800, service=service, selected=selected,
+                attempt=cloud_gate_run.CloudAttempt(self.state, gate.SuiteMode.GATE))
+            self.assertNotIn(waits.WAIT_RESUME_ENV, os.environ)
+        resume.assert_called_once_with(record)
+        service.assert_not_called()
+        assert isinstance(outcome, cloud_gate_run.CloudCompleted)
+        self.assertFalse(outcome.run.passed)
+        self.assertEqual(len(outcome.run.executions), 2)
+        self.assertEqual(cloud_gate.read(folder / 'imported.json')['id'], 'gate-' + folder.name)
+        self.assertEqual([row['id'] for row in store.locked_rows(store.host_file('aws', 0))], ['gate-' + folder.name])
+
+    def test_complete_gate_without_a_current_pointer_imports_once(self) -> None:
+        folder = self._unimported_gate()
+        (folder.parent / 'current.json').unlink()
+        service = mock.Mock(side_effect=AssertionError('The completed gate needs no second box'))
+        with (mock.patch.object(cloud_gate_run, 'import_record', wraps=cloud_gate_run.import_record) as writer,
+              redirect_stdout(StringIO())):
+            outcome = self._run_gate_for_resume(service)
+        assert isinstance(outcome, cloud_gate_run.CloudCompleted)
+        self.assertTrue(outcome.run.passed)
+        service.assert_not_called()
+        writer.assert_called_once()
+        self.assertEqual(cloud_gate.read(folder / 'imported.json')['id'], 'gate-' + folder.name)
+        self.assertEqual([row['id'] for row in store.locked_rows(store.host_file('aws', 0))], ['gate-' + folder.name])
+
+    def test_shell_resume_starts_a_new_attempt_after_a_tree_change(self) -> None:
+        folder = self._unimported_gate()
+        _ = (self.repo / 'scripts/fixture/test_one.py').write_text('# New tree\n')
+        service = mock.Mock(wraps=self._finish_gate_for_resume)
+        with (mock.patch.dict(os.environ, {waits.WAIT_RESUME_ENV: str(folder / 'fixture.controller')}),
+              redirect_stdout(StringIO())):
+            outcome = self._run_gate_for_resume(service)
+        service.assert_called_once()
+        self.assertIsInstance(outcome, cloud_gate_run.CloudCompleted)
+        current = cloud_gate.read(folder.parent / 'current.json')
+        self.assertNotEqual(current['attempt'], folder.name)
+        self.assertFalse((folder / 'imported.json').exists())
+        self.assertEqual([row['id'] for row in store.locked_rows(store.host_file('aws', 0))],
+                         ['gate-' + ledger.text(current, 'attempt')])
 
     def test_complete_unimported_gate_resumes_without_a_service(self) -> None:
         folder = self._unimported_gate(status=1)
