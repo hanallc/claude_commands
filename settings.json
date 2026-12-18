@@ -112,6 +112,10 @@
       "Bash(~/.claude/scripts/lib/py ~/.claude/scripts/production/land_queue.py *)"
     ],
     "deny": [
+      "Write(~/.claude*/projects/**/*.jsonl)",
+      "Edit(~/.claude*/projects/**/*.jsonl)",
+      "Write(~/.local/state/prompt-ledger/**)",
+      "Edit(~/.local/state/prompt-ledger/**)",
       "Bash(git stash)",
       "Bash(git stash *)",
       "Bash(git stash:*)",
@@ -344,12 +348,12 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Bash|Write|NotebookEdit",
+        "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
         "hooks": [
           {
             "type": "command",
             "command": "\"$HOME/.claude/scripts/lib/py\" \"$HOME/.claude/scripts/hooks/hook_dispatch.py\" pre_tool_use",
-            "timeout": 3050
+            "timeout": 3060
           }
         ]
       },

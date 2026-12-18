@@ -120,6 +120,7 @@ SHARED_SHELL_CHECKS = (
 )
 PRE_TOOL_USE = (
     *SHARED_SHELL_CHECKS,
+    HookSpec("pre-tool-use-transcript-guard.py", "Bash|Write|Edit|MultiEdit|NotebookEdit", 10),
     CopyPolicyHook(),
 )
 POST_TOOL_USE = (
