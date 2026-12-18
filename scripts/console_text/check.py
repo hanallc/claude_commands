@@ -198,13 +198,11 @@ def clear_refusal(key: review.QuestionKey) -> None:
         print(f"Could not clear the text review refusal. {error}", file=sys.stderr)
 
 
-def clear_draft_field_refusals(draft: review.QuestionKey) -> None:
-    """Clear refusals for fields the caller omitted on the successful save."""
+def draft_field_refusals(draft: review.QuestionKey) -> list[review.QuestionKey]:
+    """Find all earlier refusals, including fields that the caller now omits."""
     folder = _refusal_path(draft).parent / "draft-fields" / draft.text
-    for marker in folder.glob("*"):
-        digest = marker.name
-        if re.fullmatch(r"[0-9a-f]{64}", digest):
-            clear_refusal(review.QuestionKey(draft.name, digest, request_key=digest, refusal_scope=draft.text))
+    return [review.QuestionKey(draft.name, marker.name, request_key=marker.name, refusal_scope=draft.text)
+            for marker in folder.glob("*") if re.fullmatch(r"[0-9a-f]{64}", marker.name) and marker.is_file()]
 
 
 def check(text: str, kind: Kind, *, key: review.QuestionKey | None = None,

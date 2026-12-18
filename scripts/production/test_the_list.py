@@ -2953,6 +2953,51 @@ the_list.fire_scheduled(timedelta(minutes=2))
                     saved = list_records.load(MORTY.id, identity)
                     self.assertEqual(getattr(saved, field), at_limit)
 
+    def test_list_add_accepts_a_changed_status_after_done_when_feedback(self) -> None:
+        command = ("add", "--item-type", "Task", "--source", "nate", "--owner", RUNNER.id,
+                   "--title", "Show the settings panel", "--latest-status")
+        refused = review.QuestionReviewFailed("", ("Name the panel.",))
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", side_effect=[
+                  review.QuestionAccepted(command[-2]), review.QuestionAccepted("The panel opens."), refused,
+              ]) as reader):
+            code, _, errors = self.command(*command, "The panel opens.", "--done-when", "It stays open.")
+            self.assertEqual(code, 1)
+            self.assertIn("done_when: Revise the list field draft. Name the panel.", errors)
+            self.assertNotIn("latest_status:", errors)
+            reader.side_effect = None
+            reader.return_value = refused
+            status = "It opens on the left."
+            code, output, errors = self.command(*command, status, "--done-when", "The settings panel stays open.")
+            self.assertEqual((code, errors), (0, ""))
+            self.assertEqual(reader.call_count, 3)
+            self.assertEqual(list_records.load(MORTY.id, output.strip()).latest_status, status)
+
+    def test_list_update_checks_fixed_rules_after_feedback_on_another_field(self) -> None:
+        item = self.add()
+        command = ("update", "--source", "nate", "--id", item.id, "--latest-status")
+        refused = review.QuestionReviewFailed("", ("Name the panel.",))
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", side_effect=[
+                  review.QuestionAccepted("The panel opens."), refused,
+              ]) as reader):
+            code, _, errors = self.command(*command, "The panel opens.", "--done-when", "It stays open.")
+            self.assertEqual(code, 1)
+            self.assertIn("done_when: Revise the list field draft.", errors)
+            reader.side_effect = None
+            reader.return_value = refused
+            code, _, errors = self.command(*command, "Read /tmp/proof.txt.")
+            self.assertEqual(code, 1)
+            self.assertIn("omit-file-path: /tmp/proof.txt", errors)
+            self.assertEqual(list_records.load(MORTY.id, item.id), item)
+            status = "It opens on the left."
+            self.assertEqual(self.command(*command, status), (0, "", ""))
+            self.assertEqual(reader.call_count, 2)
+            self.assertEqual(list_records.load(MORTY.id, item.id).latest_status, status)
+            code, _, errors = self.command(*command, "It opens on the right.")
+            self.assertEqual(code, 1)
+            self.assertIn("latest_status: Revise the list field draft.", errors)
+
     def test_list_fields_accept_edits_after_one_model_refusal(self) -> None:
         item = self.add()
         arguments = ("update", "--source", "nate", "--id", item.id)
