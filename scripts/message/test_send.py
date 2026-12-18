@@ -2557,6 +2557,7 @@ class SendTests(SendFixture):
                 self.assertEqual(self.log()[-1]["postmaster"], "failed")
 
     def test_live_socket_without_an_identity_keeps_the_reply_without_a_relay(self) -> None:
+        _ = self.enterContext(mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("survey")))
         pid = os.getpid()
         path = self.root / "cc-socks" / f"{pid}.sock"
         path.parent.mkdir(exist_ok=True)
@@ -2680,6 +2681,7 @@ class SendTests(SendFixture):
         self.assertEqual(self.relayed, [])
 
     def test_live_socket_with_a_different_process_identity_keeps_the_reply(self) -> None:
+        _ = self.enterContext(mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("survey")))
         pid = os.getpid()
         address = self.relay_record(pid, "unknown-relay", stale=True)
         directory = send.STATE / "relay_senders"
@@ -2752,6 +2754,7 @@ class SendTests(SendFixture):
         self.assertEqual([message.to for message in self.relayed], [address])
 
     def test_a_legacy_reply_moves_once_when_the_staff_session_returns(self) -> None:
+        _ = self.enterContext(mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("survey")))
         address = self.relay_record(42, "verify")
         result = self.send("--to", address, "--from", "survey", "--text", "reply")
         self.assertEqual(result.outcome, "kept", result.detail)
@@ -2806,6 +2809,7 @@ class SendTests(SendFixture):
         self.assertEqual([row["outcome"] for row in self.log()], ["sent"])
 
     def test_a_group_reply_needs_the_selected_items_native_address(self) -> None:
+        _ = self.enterContext(mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("survey")))
         self.session("one", "verify")
         self.session("two", "second")
         address = self.relay_record(42, "send.py")
@@ -2827,7 +2831,8 @@ class SendTests(SendFixture):
         self.assertEqual(self.send("--to", target, "--from", "survey", "--text", "selected").outcome, "sent")
         self.assertEqual([m.to for m in self.relayed], [f"uds:{self.root / 'two.sock'}"])
 
-    def test_reply_timer_recovers_only_its_saved_claude_conversation(self) -> None:
+    def test_worker_start_recovers_both_saved_replies_when_only_one_timer_fires(self) -> None:
+        _ = self.enterContext(mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("survey")))
         self.session("ordinary", "Ordinary")
         address = f"uds:{self.root / 'ordinary.sock'}"
         registry = sessions.read_registry()
@@ -2850,8 +2855,8 @@ class SendTests(SendFixture):
             _ = subprocess.run(timer[timer.index("-e") - 1:], check=True, timeout=5)
             self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
         self.assertFalse(held["first"].exists())
-        self.assertTrue(held["second"].exists())
-        self.assertEqual([(m.to, m.text) for m in self.relayed], [(address, "first")])
+        self.assertFalse(held["second"].exists())
+        self.assertCountEqual([(m.to, m.text) for m in self.relayed], [(address, "first"), (address, "second")])
 
     def test_live_relay_counts_the_initial_uncertain_submission_at_the_copy_limit(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
@@ -2881,6 +2886,7 @@ class SendTests(SendFixture):
         self.assertTrue((send.STATE / "undelivered-replies" / held.name).exists())
 
     def test_recovery_delivers_to_a_live_legacy_relay_without_another_address(self) -> None:
+        _ = self.enterContext(mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("survey")))
         address = self.relay_record(os.getpid(), "unregistered", stale=True)
         unreadable = sessions.RegistryRead((), (self.root / "sessions/broken.json",))
         with mock.patch.object(sessions, "read_registry", return_value=unreadable):
@@ -2896,6 +2902,7 @@ class SendTests(SendFixture):
         self.assertEqual([row["outcome"] for row in self.log()], ["kept", "sent"])
 
     def test_relay_reply_timer_retries_until_identity_and_registry_are_readable(self) -> None:
+        _ = self.enterContext(mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("survey")))
         self.session("original", "Original")
         address = self.relay_record(os.getpid(), "verify")
         directory = send.STATE / "relay_senders"
@@ -3009,7 +3016,58 @@ class SendTests(SendFixture):
         self.assertEqual(result.outcome, "sent", result.detail)
         self.assertEqual([m.to for m in self.relayed], [address])
 
+    def test_worker_start_ends_an_expired_reply_after_a_lost_timer(self) -> None:
+        address = self.relay_record(42, "verify")
+        at = send.now()
+        with (mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("survey")),
+              mock.patch.object(review_hold, "arm_kept_timer", return_value=True),
+              mock.patch.object(send, "now", return_value=at) as clock,
+              mock.patch.object(send, "restore_kept_notices", return_value={}),
+              mock.patch.object(review_hold, "start_kept_delivery") as start):
+            result = self.send("--to", address, "--from", "survey", "--text", "Lost timer")
+            self.assertEqual(result.outcome, "kept", result.detail)
+            held, = (send.STATE / "unresolved-replies").glob("*.jsonl")
+            self.assertFalse(held.name.startswith("unarmed-"))
+            clock.return_value = at + timedelta(minutes=15)
+            _ = send.release_waiting_batches({})
+            _ = send.release_waiting_batches({})
+            start.assert_called_once_with("session:survey")
+        self.assertFalse(held.exists())
+        self.assertTrue((send.STATE / "undelivered-replies" / held.name).exists())
+        notice, = send.read_queue(send.queue_for("session:survey"))
+        self.assertIn("Lost timer", notice["text"])
+
+    def test_reply_without_a_notice_address_fails_and_archives_the_body(self) -> None:
+        address = self.relay_record(42, "verify")
+        with (mock.patch.object(send, "sender_stamp", return_value=send.UnavailableSender()),
+              redirect_stdout(io.StringIO()) as output):
+            code = send.main(["--here", "--to", address, "--from", "unknown", "--text", "Full reply."])
+        self.assertEqual(code, 3)
+        self.assertTrue(output.getvalue().startswith("FAILED:"), output.getvalue())
+        self.assertFalse(any((send.STATE / "unresolved-replies").glob("*.jsonl")))
+        archive, = (send.STATE / "undelivered-replies").glob("*.jsonl")
+        self.assertEqual(send.read_queue(archive)[0]["text"], "Full reply.")
+
+    def test_expired_reply_releases_its_original_key_after_a_mailbox_change(self) -> None:
+        address = self.relay_record(42, "verify")
+        key = "reply-once"
+        at = send.now()
+        with (mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("survey")),
+              mock.patch.object(send, "now", return_value=at) as clock,
+              mock.patch.object(review_hold, "start_kept_delivery")):
+            result = self.send("--to", address, "--from", "survey", "--text", "Reply", "--key", key, "--once-per-key")
+            self.assertEqual(result.outcome, "kept", result.detail)
+            self.assertTrue(send.once_accepted(key))
+            self.session("original", "verify")
+            _ = self.drain()
+            self.assertTrue(send.read_queue(send.queue_for("session:original")))
+            clock.return_value = at + timedelta(minutes=15)
+            self.assertEqual(send.deliver_kept(staff.StaffId("session:original")), 0)
+            self.assertFalse(send.once_accepted(key))
+            self.assertNotIn(key, send.read_key_states())
+
     def test_release_start_recovers_a_reply_after_the_request_write_fails(self) -> None:
+        _ = self.enterContext(mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("survey")))
         address = self.relay_record(42, "verify")
         with (mock.patch.object(review_hold, "arm_kept_timer", return_value=False),
               mock.patch.object(review_hold, "write_text_atomic", side_effect=OSError("request unavailable")),

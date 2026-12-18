@@ -4015,7 +4015,8 @@ def forget_sent(identity: PushIdentity, at: datetime | None = None) -> None:
     _forget_delivery(identity.key, USER, at, push=identity)
 
 
-def _forget_delivery(key: str, to: str, at: datetime | None, *, push: PushIdentity | None = None) -> None:
+def _forget_delivery(key: str, to: str, at: datetime | None, *, push: PushIdentity | None = None,
+                     release_once: bool = False) -> None:
     """Remove this recipient's claim after a failed send.
 
     With `at`, keep the claim when a later attempt owns it.
@@ -4034,6 +4035,8 @@ def _forget_delivery(key: str, to: str, at: datetime | None, *, push: PushIdenti
             state["last"][slot] = owned["accepted_before"]
         else:
             del state["last"][slot]
+            if release_once and not state["last"] and not state.get("once_confirmed"):
+                _ = state.pop("once_accepted", None)
             save_key_handoff(state, slot, "", None)
             if slot == USER:
                 _ = state.pop("user_question", None)
@@ -4478,6 +4481,8 @@ def _keep_relay_reply(message: Message, at: datetime, mailbox: ClaudeMailbox | N
     reason = "Waiting for a verified reply address"
     message.acceptance.start()
     entry = _queue_entry(message, reason, at)
+    if message.key and message.review_queue_recipient:
+        entry["review_recipient"] = message.review_queue_recipient
     if submitted:
         entry["prior_copies"] = 1
     if message.urgent:
@@ -4515,7 +4520,8 @@ def _keep_relay_reply(message: Message, at: datetime, mailbox: ClaudeMailbox | N
 
 def _reply_notice(entry: QueuedMessage, reason: str) -> None:
     if entry["key"] is not None:
-        _forget_delivery(entry["key"], entry["to"], datetime.fromisoformat(entry["time"]))
+        _forget_delivery(entry["key"], entry.get("review_recipient", entry["to"]),
+                         datetime.fromisoformat(entry["time"]), release_once=queued_once(entry))
     entry["summary"] = "Send this reply again to the current address.\n" + entry["text"]
     queue_delivery_notice(entry, staff.snapshot(), reason)
 
@@ -10749,7 +10755,9 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                 pending = True
                 break
     result = Result("pending", "The previous delivery is unconfirmed.")
-    if isinstance(member, RemovedStaffMailbox):
+    if entry.get("socket_reply") and now() >= datetime.fromisoformat(entry["time"]) + timedelta(minutes=15):
+        result = Result("pending", "The reply reached the 15-minute limit.")
+    elif isinstance(member, RemovedStaffMailbox):
         if member.completeness is not staff.StaffCompleteness.COMPLETE:
             for item in entries:
                 _ = sustained_absence(item, RecipientPresence.UNRESOLVED)
@@ -10857,7 +10865,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         if not accepted and not exhausted:
             return EXIT["failed"]
     with locked():
-        if accepted:
+        if accepted and not (entry.get("socket_reply") and event == "parked"):
             settle_queue_waits_locked(entries, member if isinstance(member, staff.StaffRow) else None)
         ids = {item["kept_id"] for item in entries if "kept_id" in item}
         for path in paths:
@@ -11650,6 +11658,17 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
     urgent_wait.before_delivery = urgent_producer
     deadline = urgent_wait.deadline
 
+    def reply_without_notice() -> Result | None:
+        if not message.socket_reply or not isinstance(message.stamp, UnavailableSender):
+            return None
+        if sender not in ("", USER, "send.py", message.to) and isinstance(resolve_staff_recipient(sender, membership), staff.StaffRow):
+            return None
+        archive = STATE / "undelivered-replies" / f"{uuid.uuid4().hex}.jsonl"
+        reason = "The reply has no address for a delivery notice."
+        _write_queue(archive, [_new_queue_row(_queue_entry(message, reason, started))])
+        _save_transport_proof(message.acceptance, "rejected")
+        return Result("failed", f"{reason} Archived the reply in {archive}")
+
     def queue_claude(queued: Message, result: Result, mailbox: ClaudeMailbox, order: QueueOrder | LegacyQueueOrder,
                      *, attempted: bool = False) -> None:
         kept = result.outcome == "kept" or (result.outcome == "queued" and ordinary_delivery)
@@ -11673,6 +11692,8 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             target = recipient
         if isinstance(target, NoRelayReplyMailbox):
             return result
+        if (no_notice := reply_without_notice()) is not None:
+            return no_notice
         reason = "The relay received no receipt. The recipient queue has the message."
         message.acceptance.start()
         if isinstance(result, UnconfirmedRepeatDelivery):
@@ -11996,7 +12017,9 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             if (raw_socket and isinstance(plan, ClaudeRoutingFailed)
                     and isinstance(plan.failure, unit_lookup.ClaudeSocketAbsent)
                     and _can_keep_transport(options, message, pause_delivery)):
-                kept = _keep_relay_reply(message, started, mailbox)
+                if (no_notice := reply_without_notice()) is not None:
+                    return no_notice
+                kept = _keep_relay_reply(replace(message, review_queue_recipient=stable.value), started, mailbox)
                 record_acceptance(identity, started)
                 return kept
             if route.temporary and ordinary_delivery and not options.skip_closed and not fixed:
@@ -12069,6 +12092,8 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
         elif isinstance(route, QueuedStaffRecipient):
             if pause_delivery is not PauseDelivery.ORDINARY:
                 return RecipientNotReached("failed", f"no live director answers to {route.name} ({route.session_id})")
+            if (no_notice := reply_without_notice()) is not None:
+                return no_notice
             if route.incomplete_name_lookup:
                 result = QueuedHandoff("kept", f"The roster is incomplete. The staff queue for {route.name} has the message.")
             else:
@@ -12116,12 +12141,15 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                 assert isinstance(attempt, ClaudeDeliveryAttempt)
                 if options.director_release:
                     return delivery_message, relayed_result._replace(outcome="failed")
+                if (no_notice := reply_without_notice()) is not None:
+                    return delivery_message, no_notice
                 queue_recipient = attempt.recipient
                 if (isinstance(queue_recipient, RelayProcessRecipient)
                         and isinstance(queue_recipient.reply_to, ConversationRecipient)):
                     queue_recipient = queue_recipient.reply_to
                 if isinstance(queue_recipient, RelayProcessRecipient):
-                    return delivery_message, _keep_relay_reply(delivery_message, started, submitted=submitted)
+                    return delivery_message, _keep_relay_reply(
+                        replace(delivery_message, review_queue_recipient=stable.value), started, submitted=submitted)
                 if isinstance(relay_message.acceptance, StaffTransportAcceptance):
                     relay_message.acceptance.start()
                 queue_claude(delivery_message, relayed_result, queue_recipient, order, attempted=submitted)
@@ -12157,6 +12185,8 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             if isinstance(plan, SessionIdWithoutLiveRecipient):
                 if pause_delivery is not PauseDelivery.ORDINARY:
                     return RecipientNotReached("failed", f"no live director answers to {plan.address}")
+                if (no_notice := reply_without_notice()) is not None:
+                    return no_notice
                 result = Result(
                     "queued",
                     f"no live session answers to {plan.address}, so it is kept under that name",
@@ -12427,7 +12457,7 @@ def release_kept(identity: staff.StaffId, retries: dict[staff.StaffId, float] | 
 
 def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None) -> dict[staff.StaffId, float]:
     mailboxes: set[staff.StaffId] = set()
-    for path in (STATE / "unresolved-replies").glob("unarmed-*.jsonl"):
+    for path in (STATE / "unresolved-replies").glob("*.jsonl"):
         identity = staff.StaffId(RELAY_REPLY_PREFIX + path.stem)
         request, _ = review_hold.release_request(review_hold.kept_command(identity))
         request.unlink(missing_ok=True)
