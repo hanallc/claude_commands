@@ -2093,12 +2093,16 @@ def _verify_command_pin(command: list[str]) -> verify_script_pin.VerifyScriptPin
     return verify_script_pin.UnpinnedVerify.NO_PIN
 
 
+def _waiter_entry(source: Path) -> list[str]:
+    return [str(source / "scripts/lib/py"), str(source / "scripts/agents/detached_runs.py")]
+
+
 # List 3091: old waiters import this function before they start the current finisher.
 def _finish_launch_arguments(source: Path, record: Path | None = None, *, watch: bool = False) -> list[str]:
     del watch
     if record is None:
         return [sys.executable, "-c", "pass"]
-    return [str(source / "scripts/lib/py"), str(source / "scripts/agents/detached_runs.py"), "finish", str(record)]
+    return [*_waiter_entry(source), "finish", str(record)]
 
 
 def _launch_supervisor(record: Path, log: IO[bytes], cwd: str, *,
@@ -2118,13 +2122,12 @@ def _launch_supervisor(record: Path, log: IO[bytes], cwd: str, *,
     plain = command_to_exec(current, record, environment, [], pin=pin)
     scoped = _place_command_in_run_slice(plain)
     launch_args = [str(script.with_name("detached_wait.sh")), str(record), "0.05"]
-    finish_command = [str(source / "scripts/lib/py"), str(source / "scripts/agents/detached_runs.py")]
     environment["DETACHED_WAIT_SIGNAL"] = str(record.with_suffix(".signaled"))
     # The waiter and the admission stub load no locale. Each gives the caller's LC_ALL back before its exec.
     environment[WAIT_LOCALE] = f"set:{environment['LC_ALL']}" if "LC_ALL" in environment else "unset"
     environment["LC_ALL"] = "C"
     # The workload waits for admission before it can exec the requested command.
-    return _start_waiter(record, log, cwd, environment, launch_args, finish_command, prefix, plain, scoped, scope, pin)
+    return _start_waiter(record, log, cwd, environment, launch_args, source, prefix, plain, scoped, scope, pin)
 
 
 WAIT_LOCALE = "DETACHED_WAIT_LOCALE"
@@ -2143,7 +2146,7 @@ exec "$@" </dev/null >>"$log"
 
 
 def _start_waiter(record: Path, log: IO[bytes], cwd: str, environment: dict[str, str], launch_args: list[str],
-                  finish_command: list[str], prefix: list[str], plain: list[str], scoped: list[str],
+                  source: Path, prefix: list[str], plain: list[str], scoped: list[str],
                   scope: process_stop.ScopeUnit, pin: verify_script_pin.VerifyScriptPin | None) -> subprocess.Popen[bytes]:
     with contextlib.ExitStack() as stack:
         observed, report = os.pipe()
@@ -2165,7 +2168,7 @@ def _start_waiter(record: Path, log: IO[bytes], cwd: str, environment: dict[str,
             environment["DETACHED_WAIT_COMMAND"] = shlex.join(direct)
             environment["DETACHED_SCOPED_COMMAND"] = shlex.join(scoped_args)
             environment["DETACHED_FINISH_COMMAND"] = shlex.join(
-                ["/bin/sh", "-c", 'cd / && exec "$@"', "finish", *finish_command, "finish", str(record)])
+                ["/bin/sh", "-c", 'cd / && exec "$@"', "finish", *_finish_launch_arguments(source, record)])
             process = subprocess.Popen(launch_args, stdin=subprocess.DEVNULL,
                                        stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
                                        cwd=cwd, env=environment,
@@ -2176,7 +2179,7 @@ def _start_waiter(record: Path, log: IO[bytes], cwd: str, environment: dict[str,
             from threading import Thread
 
             monitor = subprocess.Popen(
-                ["/bin/sh", "-c", STOP_WATCH, "stop-watch", environment["DETACHED_WAIT_SIGNAL"], *finish_command,
+                ["/bin/sh", "-c", STOP_WATCH, "stop-watch", environment["DETACHED_WAIT_SIGNAL"], *_waiter_entry(source),
                  "stop-waiter-command", str(record)], stdin=watch, stdout=log, stderr=subprocess.STDOUT,
                 cwd="/", env=_run_environment(), start_new_session=True)
             Thread(target=monitor.wait, daemon=True).start()
