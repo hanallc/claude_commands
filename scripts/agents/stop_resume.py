@@ -2240,7 +2240,8 @@ def stop_document_client(active: staff.ActiveDocumentJob) -> None:
     staff.require_current_owner(active.owner)
     result = _stop(active.owner.native_session, active.owner.family, exact_native=True)
     if not isinstance(result, (Stopped, NotRunning)):
-        raise ValueError(result.reason if isinstance(result, StopFailed) else "The document client is missing.")
+        reason = result.reason if isinstance(result, StopFailed) else "The document client is missing."
+        raise ValueError(f"{reason} {staff.DOCUMENT_JOB_STAFF_HELP}")
 
 
 def stop_document_job(record: StaffSnapshot, row: StaffRow) -> StopResult:

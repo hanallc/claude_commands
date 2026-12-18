@@ -166,7 +166,7 @@ def _document_job_launch(job: astra_work.DocumentJob, folder: Path,
     configured = _document_job_account(settings, test_account=is_test_kind(caller_kind))
     if target and target != configured.account.label:
         if is_test_kind(caller_kind):
-            raise ValueError("The destination must be the current test account.")
+            raise ValueError("The destination must be the current test account. Select that account and repeat the move.")
         configured = replace(configured, account=accounts.numbered_account_label(target, profile.family))
     profile = replace(profile, account=configured.account.label)
     selected = accounts.configured_launch_account(configured)
@@ -319,13 +319,54 @@ class DocumentJobMove:
 
 def move_document_job(move: DocumentJobMove, caller: staff.StaffRow) -> astra_work.DocumentJobClient:
     """Restart the saved brief in its pane on the destination account."""
-    folder = Path(_job_pending_path(move.active.binding.job_id).read_text(encoding="utf-8").strip())
+    pending = _job_pending_path(move.active.binding.job_id)
+    invalid = "The document job pointer or destination is invalid. Check the saved job folder and select a numbered account."
+    try:
+        folder = Path(pending.read_text(encoding="utf-8").strip())
+    except OSError as error:
+        raise ValueError(invalid) from error
     if not folder.is_absolute() or folder.resolve() != folder or not move.target:
-        raise ValueError("The document job pointer or destination is invalid.")
+        raise ValueError(invalid)
     job = start_document_job(folder, caller, move=move)
     if not isinstance(job.launch, astra_work.DocumentJobClient) or job.profile.account != move.target:
-        raise ValueError("The document job did not restart on the destination account.")
+        raise ValueError("The document job did not restart on the destination account. Repeat the move to retry the restart.")
     return job.launch
+
+
+def _bound_worker(record: staff.StaffSnapshot, job: astra_work.DocumentJob) -> staff.StaffRow | None:
+    return next((row for row in record.rows if row.name == job.name
+                 and isinstance(row.job_binding, staff.DocumentJobBinding)
+                 and row.job_binding.job_id == job.id and row.reports_to(staff.StaffId(job.brief.caller))), None)
+
+
+def _bind_client(folder: Path, job: astra_work.DocumentJob, caller: staff.StaffRow,
+                 attempt: astra_work.JobLaunchUnproved, client: herdr.Herdr, pane: str,
+                 bound: staff.StaffRow | None) -> astra_work.JobBriefSubmitting | None:
+    row = client.pane_row(pane)
+    if isinstance(row, pane_reader.NoPane) or not (terminal := row.get("terminal_id")):
+        return None
+    if attempt.terminal and terminal != attempt.terminal:
+        raise ValueError(f"The document job terminal changed before the move. {staff.DOCUMENT_JOB_STAFF_HELP}")
+    if job.profile.family == "codex" and not row.get("session_id"):
+        info = pane_reader.json_object(client.result("pane", "process-info", "--pane", pane).get("process_info"), "job process")
+        owner = pane_reader.foreground_pane_owner(info)
+        if not isinstance(owner, pane_reader.ProvedCodexForeground):
+            return None
+        _ = worker_panes.first_turn_session(client, pane, terminal)
+    observed = client.foreground_launch(pane, job.profile.family)
+    native = staff.native_id(observed.process.current_identity)
+    if Path(observed.cwd).resolve() != Path(job.brief.checkout):
+        raise ValueError("The native client started in a different checkout.")
+    verify_document_job_policy(job, folder, attempt.account_home, observed.process.environment, observed.arguments)
+    submitting = astra_work.JobBriefSubmitting(attempt.host, attempt.started_at, attempt.herdr_session,
+        attempt.account_home, native, pane, terminal, "", observed.pid, observed.process.started)
+    proof = staff.NativeOwnerStart(job.profile.family, attempt.host, datetime.fromisoformat(attempt.started_at))
+    home = staff.SessionHome(Path(attempt.account_home))
+    if bound is None:
+        _ = staff.publish_document_job(caller, native, job.name, home, proof, job.id, job.brief.role)
+    else:
+        _ = staff.update_current_session(bound.current_session, native, home=home, expected_owner=bound, owner_start=proof)
+    return submitting
 
 
 def start_document_job(folder: Path, caller: staff.StaffRow, *, move: DocumentJobMove | None = None) -> astra_work.DocumentJob:
@@ -335,14 +376,34 @@ def start_document_job(folder: Path, caller: staff.StaffRow, *, move: DocumentJo
     with file_lock.exclusive(folder / "document-job.lock"):
         job = astra_work.read_document_job(folder)
         previous = job.launch
+        target = job.profile.account if isinstance(previous, astra_work.JobLaunchUnproved) and previous.pane else ""
         if move is not None:
             if (job.id != move.active.binding.job_id or job.brief.caller != caller.id
                     or not isinstance(job.outcome, astra_work.JobStillRunning)
-                    or not isinstance(previous, astra_work.DocumentJobClient)
-                    or previous.native_id != move.active.owner.native_session
+                    or isinstance(previous, astra_work.JobLaunchNotStarted)
+                    or (isinstance(previous, astra_work.DocumentJobClient)
+                        and previous.native_id != move.active.owner.native_session)
                     or not staff.same_worktree_host(previous.host, remote.local_machine())):
-                raise ValueError("The document job changed before the move.")
-            if job.profile.account == move.target:
+                raise ValueError(f"The document job changed before the move. {staff.DOCUMENT_JOB_STAFF_HELP}")
+            target = move.target
+            if isinstance(previous, astra_work.DocumentJobClient):
+                if job.profile.account == target:
+                    return job
+                job = replace(job, launch=astra_work.JobLaunchNotStarted())
+            elif job.profile.account != target and not previous.not_sent:
+                # Prove the intermediate owner without sending it the brief.
+                client = herdr.Herdr(previous.herdr_session)
+                intermediate = _bind_client(folder, job, caller, previous, client, previous.pane, move.active.owner.row)
+                if intermediate is None:
+                    return job
+                active = staff.resolve_document_job(staff.snapshot(), intermediate.native_id)
+                if not isinstance(active, staff.ActiveDocumentJob) or active.binding.job_id != job.id:
+                    raise ValueError(f"The document job changed before the move. {staff.DOCUMENT_JOB_STAFF_HELP}")
+                move = replace(move, active=active)
+                previous = intermediate
+                job = replace(job, launch=astra_work.JobLaunchNotStarted())
+        if isinstance(previous, astra_work.JobLaunchUnproved) and previous.not_sent:
+            if not staff.same_worktree_host(previous.host, remote.local_machine()):
                 return job
             job = replace(job, launch=astra_work.JobLaunchNotStarted())
         if isinstance(job.outcome, astra_work.DocumentJobOutcome) or isinstance(job.launch, astra_work.JobLaunchProved):
@@ -350,27 +411,28 @@ def start_document_job(folder: Path, caller: staff.StaffRow, *, move: DocumentJo
         if isinstance(job.launch, astra_work.JobBriefSubmitting):
             return _recover_document_brief(folder, job, job.launch)
         if isinstance(job.launch, astra_work.JobLaunchNotStarted):
-            if quota_state.no_worker_mode():
+            if not target and quota_state.no_worker_mode():
                 raise ValueError(quota_state.NO_WORKER_START)
-            if held := worker_panes.start_hold(lambda: job.profile.family):
+            if not target and (held := worker_panes.start_hold(lambda: job.profile.family)):
                 raise ValueError(held.refusal())
             checkout = Path(job.brief.checkout)
-            for revision in job.brief.documents if move is None else ():
+            for revision in job.brief.documents if not target else ():
                 if astra_work.job_input_revision(checkout, folder, revision.path) != revision:
                     raise ValueError("A document revision changed before launch.")
-            profile, environment, arguments = _document_job_launch(job, folder, caller.kind, target=move.target if move else "")
+            profile, environment, arguments = _document_job_launch(job, folder, caller.kind, target=target)
             prepared = herdr.prepare_agent_environment(str(checkout), environment)
             if isinstance(prepared, nix_env.Refused):
                 raise ValueError(str(prepared))
             config = conf.read("direct")
             destination: herdr.SplitPane | herdr.ExistingPane
-            if move is not None:
-                assert isinstance(previous, astra_work.DocumentJobClient)
+            if target:
+                assert isinstance(previous, (astra_work.DocumentJobClient, astra_work.JobLaunchUnproved))
                 client = herdr.Herdr(previous.herdr_session)
                 source = client.pane_row(previous.pane)
                 if isinstance(source, pane_reader.NoPane) or source.get("terminal_id") != previous.terminal:
-                    raise ValueError("The document job terminal changed before the move.")
-                move.stop(move.active)
+                    raise ValueError(f"The document job terminal changed before the move. {staff.DOCUMENT_JOB_STAFF_HELP}")
+                if move is not None and isinstance(previous, astra_work.DocumentJobClient):
+                    move.stop(move.active)
                 destination = herdr.ExistingPane(previous.pane, previous.terminal)
                 for marker in ("turn-ended", "nudge-submitted"):
                     (folder / marker).unlink(missing_ok=True)
@@ -383,6 +445,8 @@ def start_document_job(folder: Path, caller: staff.StaffRow, *, move: DocumentJo
             account_key = "CODEX_HOME" if job.profile.family == "codex" else "CLAUDE_CONFIG_DIR"
             attempt = astra_work.JobLaunchUnproved(remote.local_machine(), datetime.now(timezone.utc).isoformat(),
                                                   client.session, environment[account_key])
+            if isinstance(destination, herdr.ExistingPane):
+                attempt = replace(attempt, pane=destination.pane, terminal=destination.terminal)
             job = replace(job, profile=profile, launch=attempt)
             pending = _job_pending_path(job.id)
             pending.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -392,7 +456,9 @@ def start_document_job(folder: Path, caller: staff.StaffRow, *, move: DocumentJo
             launched = herdr.launch_prepared_agent(client.session, destination, prepared, job.profile.family,
                 arguments, herdr.NoOpeningPrompt(), int(config.number("pane_agent_start_seconds") * 1000), agent=job.name)
             if isinstance(launched.outcome, herdr.AgentNotStarted):
-                if not launched.pane and launched.outcome.state == "not_sent":
+                if target and launched.outcome.state == "not_sent":
+                    job = replace(job, launch=replace(attempt, not_sent=True))
+                elif not launched.pane and launched.outcome.state == "not_sent":
                     job = replace(job, launch=astra_work.JobLaunchNotStarted())
                 elif launched.outcome.reason == str(herdr.AgentExited(client.session, launched.pane)):
                     # Herdr sends the startup exit as an AgentNotStarted reason.
@@ -429,29 +495,13 @@ def start_document_job(folder: Path, caller: staff.StaffRow, *, move: DocumentJo
             if len(matches) != 1:
                 return job
             pane = matches[0]["pane_id"]
-        row = client.pane_row(pane)
-        if isinstance(row, pane_reader.NoPane) or not (terminal := row.get("terminal_id")):
+        bound = move.active.owner.row if move else None
+        if move is None and isinstance(previous, astra_work.JobLaunchUnproved):
+            bound = _bound_worker(staff.snapshot(), job)
+        submitting = _bind_client(folder, job, caller, attempt, client, pane, bound)
+        if submitting is None:
             return job
-        if job.profile.family == "codex" and not row.get("session_id"):
-            info = pane_reader.json_object(client.result("pane", "process-info", "--pane", pane).get("process_info"), "job process")
-            owner = pane_reader.foreground_pane_owner(info)
-            if not isinstance(owner, pane_reader.ProvedCodexForeground):
-                return job
-            _ = worker_panes.first_turn_session(client, pane, terminal)
-        observed = client.foreground_launch(pane, job.profile.family)
-        native = staff.native_id(observed.process.current_identity)
-        if Path(observed.cwd).resolve() != Path(job.brief.checkout):
-            raise ValueError("The native client started in a different checkout.")
-        verify_document_job_policy(job, folder, attempt.account_home, observed.process.environment, observed.arguments)
-        submitting = astra_work.JobBriefSubmitting(attempt.host, attempt.started_at, attempt.herdr_session,
-            attempt.account_home, native, pane, terminal, "", observed.pid, observed.process.started)
-        proof = staff.NativeOwnerStart(job.profile.family, attempt.host, datetime.fromisoformat(attempt.started_at))
-        home = staff.SessionHome(Path(attempt.account_home))
-        if move is None:
-            _ = staff.publish_document_job(caller, native, job.name, home, proof, job.id, job.brief.role)
-        else:
-            _ = staff.update_current_session(move.active.owner.native_session, native, home=home,
-                                             expected_owner=move.active.owner.row, owner_start=proof)
+        native, terminal = submitting.native_id, submitting.terminal
         prompt = (folder / "brief.md").read_text(encoding="utf-8")
         def save_submission() -> None:
             current = client.pane_row(pane)
@@ -665,7 +715,7 @@ def _capture_document_job_usage(folder: Path, job: astra_work.DocumentJob,
 NO_DOCUMENT_JOB_STOP = staff.NoDocumentJob()
 
 
-def recover_document_job(folder: Path, *,
+def recover_document_job(folder: Path, *, missing_caller: staff.StaffSnapshot | None = None,
                          stopping: staff.ActiveDocumentJob | staff.NoDocumentJob = NO_DOCUMENT_JOB_STOP) -> astra_work.DocumentJob:
     """Finish cleanup and retry a saved notice on the launch host."""
     from scripts.production import worker
@@ -675,6 +725,12 @@ def recover_document_job(folder: Path, *,
         if isinstance(job.launch, astra_work.JobBriefSubmitting):
             job = _recover_document_brief(folder, job, job.launch)
         launch = job.launch
+        if (missing_caller is not None and isinstance(job.outcome, astra_work.JobStillRunning)
+                and isinstance(launch, astra_work.JobLaunchLocation)
+                and staff.same_worktree_host(launch.host, remote.local_machine())):
+            job = replace(job, outcome=astra_work.DocumentJobOutcome(
+                "interrupted", "The document job caller no longer exists.", f"document-job:{job.id}"))
+            astra_work.write_document_job(folder, job)
         if (isinstance(launch, astra_work.JobLaunchUnproved)
                 and staff.same_worktree_host(launch.host, remote.local_machine())):
             interruption = job.outcome
@@ -682,7 +738,7 @@ def recover_document_job(folder: Path, *,
                 client = herdr.Herdr(launch.herdr_session)
                 panes = [row for row in client.panes() if row.get("label") == job.name]
                 if panes:
-                    if len(panes) != 1 or not _idle_limit_reached(launch):
+                    if len(panes) != 1 or (missing_caller is None and not _idle_limit_reached(launch)):
                         return job
                     pane = panes[0]
                     if not (terminal := pane.get("terminal_id")) or not client.close_terminal_pane(pane["pane_id"], terminal):
@@ -694,21 +750,19 @@ def recover_document_job(folder: Path, *,
                     job = replace(job, outcome=interruption)
                     astra_work.write_document_job(folder, job)
                 caller = staff.StaffId(job.brief.caller)
-                record = staff.snapshot()
-                bound = next((row for row in record.rows if row.name == job.name
-                              and isinstance(row.job_binding, staff.DocumentJobBinding)
-                              and row.job_binding.job_id == job.id and row.reports_to(caller)), None)
+                bound = _bound_worker(missing_caller or staff.snapshot(), job)
                 source = bound.current_session if bound is not None else staff.DocumentJobStartupExit(launch.host, job.brief.digest)
-                if not staff.publish_document_job_reply(caller, source, job.id,
-                                                       staff.DocumentJobReply(interruption.status, interruption.reply)):
-                    return job
+                if bound is not None or missing_caller is None:
+                    if not staff.publish_document_job_reply(caller, source, job.id,
+                                                           staff.DocumentJobReply(interruption.status, interruption.reply)):
+                        return job
                 _capture_document_job_usage(folder, job, launch, interruption)
                 if bound is not None and not staff.retire_document_job(bound.current_session, job.id):
                     return job
                 interruption = replace(interruption, cleaned=True)
                 job = replace(job, outcome=interruption)
                 astra_work.write_document_job(folder, job)
-            return _finish_document_job_notice(folder, job, interruption)
+            return _finish_document_job_notice(folder, job, interruption, missing_caller is None)
         if (not isinstance(launch, astra_work.DocumentJobClient)
                 or not staff.same_worktree_host(launch.host, remote.local_machine())):
             return job
@@ -754,9 +808,10 @@ def recover_document_job(folder: Path, *,
             if _client_still_running(launch):
                 return job
             _ = _saved_transcript(folder, job, launch, preserve=True)
-            if not staff.publish_document_job_reply(staff.StaffId(job.brief.caller),
-                    staff.native_id(launch.native_id), job.id, staff.DocumentJobReply(outcome.status, outcome.reply)):
-                return job
+            if missing_caller is None or _bound_worker(missing_caller, job) is not None:
+                if not staff.publish_document_job_reply(staff.StaffId(job.brief.caller),
+                        staff.native_id(launch.native_id), job.id, staff.DocumentJobReply(outcome.status, outcome.reply)):
+                    return job
             _capture_document_job_usage(folder, job, launch, outcome)
             records = pane_launch.record_directory() / f"{launch.herdr_session}.json"
             entry = pane_launch.read_strict(records).get(launch.pane)
@@ -770,18 +825,17 @@ def recover_document_job(folder: Path, *,
             outcome = replace(outcome, cleaned=True)
             job = replace(job, outcome=outcome)
             astra_work.write_document_job(folder, job)
-        return _finish_document_job_notice(folder, job, outcome)
+        return _finish_document_job_notice(folder, job, outcome, missing_caller is None)
 
 
 def _finish_document_job_notice(folder: Path, job: astra_work.DocumentJob,
-                                outcome: astra_work.DocumentJobOutcome) -> astra_work.DocumentJob:
-    if not outcome.accepted and _deliver_document_job_notice(folder, job, outcome):
+                                outcome: astra_work.DocumentJobOutcome, notify: bool) -> astra_work.DocumentJob:
+    if notify and not outcome.accepted and _deliver_document_job_notice(folder, job, outcome):
         outcome = replace(outcome, accepted=True)
         job = replace(job, outcome=outcome)
         astra_work.write_document_job(folder, job)
-    if outcome.accepted:
+    if outcome.accepted or not notify:
         _job_pending_path(job.id).unlink(missing_ok=True)
-        astra_work.document_job_stop_path(job.id).unlink(missing_ok=True)
     return job
 
 
@@ -810,7 +864,15 @@ def _deliver_document_job_notice(folder: Path, job: astra_work.DocumentJob,
 def retry_document_jobs() -> None:
     """Recover pending jobs from the launcher's records."""
     root = astra_work.document_jobs_root()
-    for pending in (root / "pending").iterdir() if (root / "pending").is_dir() else ():
+    pending_jobs = list((root / "pending").iterdir()) if (root / "pending").is_dir() else []
+    if not pending_jobs:
+        return
+    try:
+        record = staff.snapshot()
+    except (OSError, ValueError, staff.StaffRefused) as error:
+        print(f"document jobs: {error}", file=sys.stderr)
+        return
+    for pending in pending_jobs:
         try:
             folder = Path(pending.read_text(encoding="utf-8").strip())
         except FileNotFoundError:
@@ -828,23 +890,15 @@ def retry_document_jobs() -> None:
                 if job.id != pending.name or isinstance(job.launch, astra_work.JobLaunchNotStarted):
                     pending.unlink(missing_ok=True)
                     continue
-                record = staff.snapshot()
-                if (record.completeness == staff.StaffCompleteness.COMPLETE
-                        and record.by_id(staff.StaffId(job.brief.caller)) is None):
-                    if isinstance(job.outcome, astra_work.JobStillRunning):
-                        outcome = astra_work.DocumentJobOutcome(
-                            "interrupted", "The document job caller no longer exists.", f"document-job:{job.id}")
-                        astra_work.write_document_job(folder, replace(job, outcome=outcome))
-                    pending.unlink(missing_ok=True)
-                    astra_work.document_job_stop_path(job.id).unlink(missing_ok=True)
+            caller = record.by_id(staff.StaffId(job.brief.caller))
+            if caller is None and record.completeness == staff.StaffCompleteness.COMPLETE:
+                _ = recover_document_job(folder, missing_caller=record)
+                continue
+            if (caller is not None and isinstance(job.launch, astra_work.JobLaunchUnproved)
+                    and isinstance(job.outcome, astra_work.JobStillRunning) and _bound_worker(record, job) is not None):
+                job = start_document_job(folder, caller)
+                if isinstance(job.launch, astra_work.DocumentJobClient) or (isinstance(job.launch, astra_work.JobLaunchUnproved) and job.launch.not_sent):
                     continue
-            stopping: staff.ActiveDocumentJob | staff.NoDocumentJob = NO_DOCUMENT_JOB_STOP
-            request = astra_work.document_job_stop_path(job.id)
-            if isinstance(job.outcome, astra_work.JobStillRunning) and request.is_file():
-                native = request.read_text(encoding="utf-8").strip()
-                current = staff.resolve_document_job(staff.snapshot(), native)
-                if isinstance(current, staff.ActiveDocumentJob) and current.binding.job_id == job.id:
-                    stopping = current
-            _ = recover_document_job(folder, stopping=stopping)
+            _ = recover_document_job(folder)
         except (OSError, ValueError, KeyError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
             print(f"document job {pending.name}: {error}", file=sys.stderr)

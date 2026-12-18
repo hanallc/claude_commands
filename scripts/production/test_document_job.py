@@ -29,6 +29,7 @@ from scripts.production.cli_fixture import invoke_cli
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker
 from scripts.usage import collect
 from scripts.usage.collect_test_support import CollectorFixture
+from scripts.whoami import quota_state
 from scripts.whoami.note_file import NumberedAccountLabel
 
 class DocumentJobCleanupTests(StaffTestCase):
@@ -171,16 +172,60 @@ class DocumentJobCleanupTests(StaffTestCase):
         pending = folder.parent / "pending" / job.id
         pending.parent.mkdir(exist_ok=True)
         _ = pending.write_text(str(folder))
-        with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())),
-              patch.object(astra_work, "write_document_job", wraps=astra_work.write_document_job) as save):
+        pane = {"label": job.name, "pane_id": "w1:p1", "terminal_id": "terminal"}
+        with (patch.dict(os.environ, {"USAGE_STATE_DIR": str(self.root / "usage")}),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())),
+              patch.object(pane_reader.HerdrReader, "panes", return_value=[pane]),
+              patch.object(herdr.Herdr, "close_terminal_pane", side_effect=[False, True]) as close,
+              patch.object(document_job, "_deliver_document_job_notice") as notify):
+            document_job.retry_document_jobs()
+            self.assertTrue(pending.exists())
             document_job.retry_document_jobs()
             document_job.retry_document_jobs()
-        save.assert_called_once()
+            self.assertEqual(close.call_count, 2)
+            notify.assert_not_called()
         self.assertFalse(pending.exists())
         outcome = astra_work.read_document_job(folder).outcome
         assert isinstance(outcome, astra_work.DocumentJobOutcome)
         self.assertEqual(outcome.status, "interrupted")
-        self.assertIn("caller", outcome.reply)
+        self.assertEqual(outcome.reply, "The document job caller no longer exists.")
+        self.assertTrue(outcome.cleaned)
+
+    def test_missing_caller_cleanup_preserves_the_transcript_and_retires_the_worker(self) -> None:
+        caller = fixture_member("producer", name="missing-caller")
+        brief = astra_work.DocumentBrief(caller.id, "cleanup", "reviewer", "", str(self.root), "Review.", (), ())
+        folder = astra_work.job_folder(astra_work.document_job_id(caller.id, brief.request_id))
+        job = astra_work.reserve_document_job(folder, brief, astra_work.JobProfile("claude", "opus", "high", "", "claude1"))
+        now = datetime.now(timezone.utc)
+        native = staff.native_id(fixture_runtime_id(job.name))
+        _ = staff.reserve_document_job_host(caller, job.id, brief.digest, "natedev")
+        row = staff.publish_document_job(caller, native, job.name, staff.SessionHome(self.root),
+            staff.NativeOwnerStart("claude", "natedev", now), job.id, "reviewer")
+        launch = astra_work.JobLaunchProved("natedev", now.isoformat(), "fixture", str(self.root), native,
+                                           "w1:p1", "terminal", str(self.root), 123)
+        astra_work.write_document_job(folder, replace(job, launch=launch))
+        source = self.root / f"{native}.jsonl"
+        _ = source.write_text("{}\n")
+        pending = folder.parent / "pending" / job.id
+        pending.parent.mkdir(exist_ok=True)
+        _ = pending.write_text(str(folder))
+
+        def close(pane: str, terminal: str) -> bool:
+            self.assertEqual((pane, terminal), (launch.pane, launch.terminal))
+            self.assertTrue(pending.exists())
+            self.assertEqual((folder / "transcript" / source.name).read_text(), source.read_text())
+            source.unlink()
+            return True
+
+        with (patch.dict(os.environ, {"USAGE_STATE_DIR": str(self.root / "usage")}),
+              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((row,))),
+              patch.object(pane_reader.HerdrReader, "pane_row", return_value={"terminal_id": launch.terminal}),
+              patch.object(herdr.Herdr, "close_terminal_pane", side_effect=close) as closed,
+              patch.object(process_start, "process_start", return_value=process_start.Gone())):
+            document_job.retry_document_jobs()
+        closed.assert_called_once()
+        self.assertIsNone(staff.snapshot().by_id(row.id))
+        self.assertFalse(pending.exists())
 
     def test_one_nudge_and_timeout_save_the_reply_before_the_pane_closes(self) -> None:
         parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
@@ -441,7 +486,16 @@ class DocumentJobCleanupTests(StaffTestCase):
         self.check_native_job_dispatch_retries(test_caller=True)
 
     def test_account_move_restarts_the_open_job_on_the_new_account(self) -> None:
-        self.check_native_job_dispatch_retries(test_caller=False, move=True)
+        self.check_native_job_dispatch_retries(test_caller=False, move="immediate")
+
+    def test_retry_proves_the_moved_client(self) -> None:
+        self.check_native_job_dispatch_retries(test_caller=False, move="unproved")
+
+    def test_retry_restarts_a_move_that_was_not_sent(self) -> None:
+        self.check_native_job_dispatch_retries(test_caller=False, move="not_sent")
+
+    def test_second_move_after_an_unproved_restart(self) -> None:
+        self.check_native_job_dispatch_retries(test_caller=False, move="second")
 
     def install_codex_servers(self) -> None:
         codex = self.root / "bin" / "codex"
@@ -459,7 +513,7 @@ print(json.dumps(servers))
 """)
         codex.chmod(0o700)
 
-    def check_native_job_dispatch_retries(self, *, test_caller: bool, move: bool = False) -> None:
+    def check_native_job_dispatch_retries(self, *, test_caller: bool, move: str = "") -> None:
         self.install_codex_servers()
         parent = (fixture_member("test_showrunner", name="i1716-document-job-review") if test_caller else
                   fixture_member("showrunner", name="document-job-review"))
@@ -509,7 +563,7 @@ print(json.dumps(servers))
                         self.assertEqual(destination.label, pane.get("label"))
                     else:
                         self.assertEqual(destination, herdr.ExistingPane("w1:p1", "fixture-terminal"))
-                    if failures.pop("start", False):
+                    if failures.pop("start", False) or failures.pop("not_sent", False):
                         return herdr.AgentLaunched("", herdr.ClaudeTrustNotWritten("fixture trust write failed"))
                     if kind == "codex":
                         self.assertNotIn("shell_tool", options)
@@ -517,6 +571,8 @@ print(json.dumps(servers))
                         self.assertEqual(options[options.index("--sandbox") + 1], "read-only")
                     agent = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(native), "fixture-start", prepared.env)
                     launched.append(herdr.ForegroundLaunch(agent, 123, str(prepared.directory), options))
+                    if failures.pop("unproved", False):
+                        return herdr.AgentLaunched(pane["pane_id"], herdr.PromptNotSubmitted("Startup unconfirmed."))
                     return herdr.AgentLaunched(pane["pane_id"], herdr.PromptSubmissionNotRequired())
 
                 def native_prompt(_pane: str, text: str, *, target: str, on_submission: herdr.TrackedPromptSubmission) -> None:
@@ -595,6 +651,28 @@ print(json.dumps(servers))
                     self.assertEqual(bound.is_live_document_worker, not test_caller)
                     self.assertEqual(bool(read_test_routes.call_count), test_caller)
                     self.assertEqual(bound.home, staff.SessionHome(home))
+                    if test_caller:
+                        refused = pane_moves.move_worker(bound, staff.snapshot(), f"{family}1", "Move now.", folder)
+                        self.assertEqual(refused, accounts.SessionMoveRefused(bound.id,
+                            "The destination must be the current test account. Select that account and repeat the move."))
+                    record = staff.snapshot()
+                    active = staff.resolve_document_job(record, native)
+                    assert isinstance(active, staff.ActiveDocumentJob)
+                    if move == "immediate":
+                        with patch.object(stop_resume, "_stop", return_value=stop_results.SessionNotFound(native)):
+                            with self.assertRaises(ValueError) as error:
+                                stop_resume.stop_document_client(active)
+                            self.assertEqual(str(error.exception), f"The document client is missing. {staff.DOCUMENT_JOB_STAFF_HELP}")
+                        missing = pane_moves.move_worker(bound, staff.StaffSnapshot((bound,)), label, "Move now.", folder)
+                        self.assertEqual(missing, accounts.SessionMoveRefused(bound.id,
+                            f"The document job caller is missing. {staff.DOCUMENT_JOB_STAFF_HELP}"))
+                        invalid = pane_moves.move_worker(bound, record, "", "Move now.", folder)
+                        self.assertEqual(invalid, accounts.SessionMoveRefused(bound.id,
+                            "The document job pointer or destination is invalid. Check the saved job folder and select a numbered account."))
+                        with patch.object(pane_reader.HerdrReader, "pane_row", return_value=pane_reader.NoPane("w1:p1")):
+                            changed = pane_moves.move_worker(bound, record, f"{family}2", "Move now.", folder)
+                        self.assertEqual(changed, accounts.SessionMoveRefused(bound.id,
+                            f"The document job terminal changed before the move. {staff.DOCUMENT_JOB_STAFF_HELP}"))
                     if move:
                         native = fixture_runtime_id(f"{identity}-moved")
                         home = self.root / f"{family}-destination"
@@ -602,17 +680,48 @@ print(json.dumps(servers))
                         label = f"{family}2"
                         select_account.return_value = (accounts.NamedAccount(label, home) if family == "claude"
                                                        else accounts.CodexWorkersAccount(label, home))
+                        failures["unproved"] = move in ("unproved", "second")
+                        failures["not_sent"] = move == "not_sent"
                         with (patch.dict(os.environ, environment),
+                              patch.object(quota_state, "no_worker_mode", return_value=True) as quota,
+                              patch.object(worker_panes, "start_hold") as hold,
                               patch.object(stop_resume, "stop_document_client") as stop):
                             result = pane_moves.move_worker(bound, staff.snapshot(), label, "Move now.", folder)
-                        stop.assert_called_once()
-                        self.assertEqual(result, stop_results.ClaudeUp(bound.id, "w1:p1", label))
+                            stop.assert_called_once()
+                            if move != "immediate":
+                                self.assertEqual(result, accounts.SessionMoveRefused(bound.id,
+                                    "The document job did not restart on the destination account. Repeat the move to retry the restart."))
+                                self.assertTrue(pointer.exists())
+                                self.assertEqual(len(submitted), 1)
+                                if move == "second":
+                                    label = f"{family}3"
+                                    native = fixture_runtime_id(f"{identity}-second")
+                                    home = self.root / f"{family}-second"
+                                    home.mkdir()
+                                    select_account.return_value = (accounts.NamedAccount(label, home) if family == "claude"
+                                                                   else accounts.CodexWorkersAccount(label, home))
+                                    result = pane_moves.move_worker(bound, staff.snapshot(), label, "Move again.", folder)
+                                    self.assertEqual(stop.call_count, 2)
+                                else:
+                                    document_job.retry_document_jobs()
+                                    stop.assert_called_once()
+                            if move in ("immediate", "second"):
+                                self.assertEqual(result, stop_results.ClaudeUp(bound.id, "w1:p1", label))
+                            quota.assert_not_called()
+                            hold.assert_not_called()
+                        if move == "immediate":
+                            stale = document_job.DocumentJobMove(active, label, stop_resume.stop_document_client)
+                            with self.assertRaises(ValueError) as error:
+                                _ = document_job.move_document_job(stale, parent)
+                            self.assertEqual(str(error.exception), f"The document job changed before the move. {staff.DOCUMENT_JOB_STAFF_HELP}")
+                        self.assertEqual(len(launched), 3 if move == "second" else 2)
                         moved = astra_work.read_document_job(folder)
                         self.assertIsInstance(moved.outcome, astra_work.JobStillRunning)
                         self.assertEqual(moved.profile.account, label)
                         self.assertIsInstance(staff.resolve_document_job(staff.snapshot(), native), staff.ActiveDocumentJob)
                         self.assertEqual(submitted, [submitted[0], submitted[0]])
                         self.assertTrue(pointer.exists())
+                        pointer.unlink()
                         continue
                     write_transcript(submitted[0])
                     for file in (prompt, paths) if role == "designer" else (plan, prompt):

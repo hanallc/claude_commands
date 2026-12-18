@@ -288,8 +288,13 @@ class PaneAstraReviewTests(unittest.TestCase):
         rows: list[staff.StaffRow] = []
         self.command_case.agent.without_done = failed
 
+        run = self.command_case.fixture.root / "astra-run"
+        world = self.command_case.fixture.world
+
         def observe() -> None:
             rows.extend(staff.find(kind="worker"))
+            pid = world.foreground[self.command_case.agent.submitted[0][0]][0]
+            self.assertEqual((run / "reviewer-process").read_text(), f"{pid} {world.process_start(pid)}\n")
 
         self.command_case.agent.during_prompt = observe
         if failed:
@@ -305,7 +310,6 @@ class PaneAstraReviewTests(unittest.TestCase):
             "astra-reviewer", staff.ReportsTo(self.command_case.fixture.parent.id)))
         self.assertEqual(len(self.command_case.fixture.world.launches), 1)
         self.assertEqual(len(self.command_case.agent.submitted), 1)
-        run = self.command_case.fixture.root / "astra-run"
         self.assertEqual(staff.by_id(row.id), row)
         self.assertEqual(self.command_case.fixture.world.closed, [])
         self.assertIsInstance(progress_history.active_dispatch(row.id, run), progress_history.ActiveDispatch)
@@ -359,6 +363,66 @@ class PaneAstraReviewTests(unittest.TestCase):
 
     def test_failed_pane_review_ends_its_row(self) -> None:
         self.assert_review_lifetime(True)
+
+    def test_failed_reviewer_setup_closes_only_its_new_pane(self) -> None:
+        for failure, existing in (("close", False), ("dispatch", False), ("dispatch", True), ("incomplete", False)):
+            with self.subTest(failure=failure, existing=existing):
+                case = PaneAstraReviewTests("runTest")
+                case.setUp()
+                try:
+                    commands = case.command_case
+                    world = commands.fixture.world
+                    if existing:
+                        opened = commands.opened("astra-reviewer", "astra-reviewer")
+                        case.assertIsNotNone(staff.by_id(opened.row.id))
+                    before = staff.snapshot()
+                    rows: list[staff.StaffRow] = []
+
+                    real_launch = assign.launch
+                    def launch(target: worker_panes.StaffWorker,
+                               policy: worker_panes.LaunchPolicy, *,
+                               lock: worker_panes.WorkerLockHold | worker_panes.WorkerLockAtUse = worker_panes.WorkerLockAtUse.ACQUIRE,
+                               phase: str | None = None,
+                               ) -> worker_panes.WorkerStart:
+                        result = real_launch(target, policy, lock=lock, phase=phase)
+                        assert isinstance(result, worker_panes.OpenWorker)
+                        rows.append(result.row)
+                        if failure == "incomplete":
+                            return worker_panes.IncompleteStart(result.row, result.pane, "Incomplete start.", result.created_pane)
+                        return result
+
+                    with patch.object(assign, "launch", side_effect=launch):
+                        if failure == "close":
+                            with (patch.object(world, "close_tab_confirmed", return_value=False),
+                                  patch.object(world, "close_terminal_pane", return_value=False),
+                                  patch.object(worker, "dispatch", side_effect=OSError("Dispatch error."))):
+                                result = case.run_review()
+                        elif failure == "dispatch":
+                            with patch.object(worker, "dispatch", return_value=worker.ExitCode.REFUSED):
+                                result = case.run_review()
+                        else:
+                            result = case.run_review()
+                    case.assertEqual(result.returncode, 2 if failure == "dispatch" else 8 if failure == "incomplete" else 1, result.stdout + result.stderr)
+                    row, = rows
+                    case.assertEqual(commands.agent.submitted, [])
+                    if existing or failure == "close":
+                        case.assertEqual(staff.by_id(row.id), before.by_id(row.id) if existing else row)
+                        case.assertEqual(world.closed, [])
+                    else:
+                        case.assertIsNone(staff.by_id(row.id))
+                        case.assertEqual(len(world.closed), 1)
+                    if failure == "incomplete":
+                        case.assertIn("Incomplete start.", result.stderr)
+                    if failure == "close":
+                        case.assertIn("assign.sh: Review dispatch failed. Dispatch error. "
+                                      + "Check the reviewer pane and retry the review.", result.stderr.splitlines())
+                        state = worker_panes.observe_worker(commands.fixture.parent.id, row, staff.snapshot())
+                        assert isinstance(state, worker_panes.OpenWorker)
+                        case.assertIn(f"anomaly: {state.pane}: cleanup failed:", result.stderr)
+                        case.assertEqual(result.stderr.count("anomaly:"), 1)
+                        case.assertIn("pane close is incomplete", result.stderr)
+                finally:
+                    case.doCleanups()
 
     def test_recording_failure_returns_an_error_and_attempts_remaining_finishes(self) -> None:
         run_process = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
