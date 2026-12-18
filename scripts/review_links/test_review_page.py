@@ -2575,17 +2575,20 @@ function installCardTransport(view){
 
         class TitleLimit:
             def whole(self, key: str) -> int:
-                return {'question_title_max_chars':40}[key]
+                if key == 'question_title_max_chars':
+                    reads.append(key)
+                    return 40
+                # The Git history read takes its time limit from the same file.
+                return read_config('production', missing_keys_from_repository=True).whole(key)
 
-        def config(stem: str) -> conf.ConfigRead | TitleLimit:
+        def config(stem: str, *, missing_keys_from_repository: bool = False) -> conf.ConfigRead | TitleLimit:
             if stem == 'production':
-                reads.append(stem)
                 return TitleLimit()
-            return read_config(stem)
+            return read_config(stem, missing_keys_from_repository=missing_keys_from_repository)
 
         with patch.object(conf, 'read_or_repository', side_effect=config):
             rendered = review_page.render(self.root).decode()
-        self.assertEqual(reads, ['production'])
+        self.assertEqual(reads, ['question_title_max_chars'])
         self.assertIn('data-title-limit="40"', rendered)
         self.assertIn(title, rendered.split('data-review-index>', 1)[1].split('</script>', 1)[0])
 
