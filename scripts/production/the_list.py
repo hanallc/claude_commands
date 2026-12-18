@@ -6962,6 +6962,17 @@ _LAUNCHER = "~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py"
 def start_eta_command(keeper: staff.StaffId, identity: str) -> str:
     """Give the ETA command that an owner can run from a staff session."""
     return f'{_LAUNCHER} start {identity} --keeper {shlex.quote(keeper)} --eta "<Mon D HH:MM ZONE>"'
+
+
+def summary_title_request(identity: str) -> str:
+    """Ask the producer of a new Bug or Enhancement to replace its cut title (List 604)."""
+    return ("Write a short summary title for this item now. "
+            + 'Start with "Fix:" and a verb in the imperative, and state the result you want. '
+            + "Give the number now and the number you want when there is one. Never write a fact sentence. "
+            + 'Example: "Fix: reduce the memory of the console page server from 647 MB to under 50 MB".\n'
+            + f'`{_LAUNCHER} update --id {identity} --title "<title>"`')
+
+
 _PRODUCER_UPDATE_FIELDS = ("title", "done_when", "unit", "latest_status", "next_step", "eta", "state", "next_check",
                            "owner", "producer", "related_to", "blocked_by", "evidence", "add_evidence",
                            "needs_me_sentence",
