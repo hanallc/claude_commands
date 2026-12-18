@@ -193,9 +193,21 @@ The hook preserves the action error and notice record.
 A native Stop asks the hook to read the current worker transcript.
 The hook needs a matching DONE in the transcript to complete the pass.
 The hook verifies the worker, pass, and stage under the worker lock.
-The reply evidence file saves the transcript stream, record position, and prefix digest for the verified DONE.
+For Codex UUIDv7 threads, the reader selects the newest rollout across the active and archive folders.
+The reader and staff lookup check all existing date folders from the day before creation in UTC onward.
+The extra day covers local dates. Both searches include files at the top level.
+The reader scans Claude and Codex transcripts backward for the assignment prompt.
+The reader keeps the earliest exact prompt after the previous dispatch.
+A quote or a repeated prompt after DONE cannot hide the reply.
+For a two-stage review, the first prompt starts the search for results from both stages.
+It processes the retained replies and results in order without another read.
+It reads forward from the start if it cannot find the prompt or the stream cannot seek.
+Each cursor saves the stream, the byte offset after the record, and the SHA-256 digest of the original line.
+Recovery retains the verified reply and received and pending runs from old files.
+A cursor with a prefix digest cannot match a byte offset.
+A matching DONE in the transcript replaces that old reply and its list of pending runs.
 Recovery keeps the greatest verified position for that pass stage.
-An older prefix or a different stream cannot replace the saved occurrence.
+An earlier record or a different stream cannot replace the saved occurrence.
 A later occurrence can replace it with the same text, the same timestamp, or no timestamp.
 Completion, result delivery, pane closure, and acknowledgement use that occurrence.
 The selected occurrence covers explicit result receipts that precede it.
@@ -255,7 +267,7 @@ A `no DONE` notice can reach the director while verification remains pending.
 The latest transcript turn after the prompt supplies the notice text and position.
 An unavailable transcript or a missing prompt defers the notice.
 The hook records the latest notice position that it accepts and the latest position that it delivers.
-Within the same stream, the transcript must preserve the accepted prefix.
+The same stream must retain the accepted record at its byte offset.
 A stream change requires a different session or transcript path and a verified prompt.
 The hook carries matching notice positions into the new stream.
 The hook starts a new notice order when the new stream has no matching notice positions.

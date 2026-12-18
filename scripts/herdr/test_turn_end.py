@@ -3376,6 +3376,11 @@ class TurnEndTests(unittest.TestCase):
                 self.append_untimed_done(pane, transcript, later)
                 expected = later
             else:
+                path, = [item for item in run.glob(".*.pass-done.json")
+                         if worker_lifecycle.read_json_object(item).get("instance") == instance]
+                evidence = worker_lifecycle.read_json_object(path)
+                evidence["cursor"] = {"stream": worker.transcript_stream(row, transcript), "position": 2, "prefix": "a" * 64}
+                atomic_file.write_text_atomic(path, json.dumps(evidence))
                 atomic_file.write_bytes_atomic(transcript, earlier)
             self.assertEqual(self.case.finish(name, turn_end.EventKind.RUN_FINISHED), turn_end.TurnOutcome.DONE)
         self.assertEqual(worker_panes.worker_pass(row, run)["status"], "completed")

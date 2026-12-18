@@ -52,7 +52,7 @@ from scripts.lib import atomic_file, conf, file_lock, models_registry, process_s
 from scripts.lib.fork_test_support import ForkChildren
 from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.transcript_test_support import compressed_copy
-from scripts.lib.transcripts import open_transcript
+from scripts.lib.transcripts import open_transcript, transcript_stems
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.lib.test_hang_guard import LauncherHangGuard
@@ -1731,6 +1731,147 @@ class WorkerCommandTests(unittest.TestCase):
         self.agent.complete(pane)
         self.assertEqual(self.finish(), turn_end.TurnOutcome.DONE)
         self.assertIn(self.agent.final, self.reply.read_text())
+
+    def test_pass_tail_finds_done_and_preserves_pending_results_compaction_and_torn_lines(self) -> None:
+        row = self.opened().row
+        start = datetime(2026, 12, 18, tzinfo=timezone.utc).timestamp()
+        passed = worker_panes.PassDetachedResults("pass", start, True)
+        old = b'{"old":true}\n' * 10000
+        boundary = b'{"type":"user","message":{"content":"End your final reply with DONE previous."}}\n'
+        prompt = b'{"timestamp":"2026-12-18T00:00:00Z","type":"user","message":{"content":"Work."}}\n'
+        done = b'{"type":"assistant","message":{"content":"DONE test"}}\n'
+        result = b'{"type":"user","message":{"content":"Detached run: example"}}\n'
+
+        class TailOnly(io.BytesIO):
+            def check_position(self) -> None:
+                if self.tell() < len(old) - 1:
+                    raise AssertionError("The reader accessed an earlier record.")
+
+            @override
+            def read(self, size: int | None = -1) -> bytes:
+                self.check_position()
+                return super().read(size)
+
+            @override
+            def __next__(self) -> bytes:
+                raise AssertionError("The reader read the pass twice.")
+
+        def receipt(tail: bytes, line: str = "Work.") -> worker.DispatchReceipt:
+            data = old + boundary + tail
+            with (patch.object(worker_panes, "TRANSCRIPT_TAIL_CHUNK", len(boundary) + len(tail) + 1),
+                  patch.object(worker_panes, "open_transcript", return_value=TailOnly(data))):
+                return worker.dispatch_receipt(row, line, "test", run=self.run_dir, pane_pass=passed)
+
+        self.assertEqual(receipt(prompt + done), worker.DispatchComplete("DONE test"))
+        codex = (b'{"type":"event_msg","payload":{"type":"user_message","message":"Work."}}\n'
+                 + b'{"type":"event_msg","payload":{"type":"agent_message","message":"DONE test"}}\n')
+        self.assertEqual(receipt(codex), worker.DispatchComplete("DONE test"))
+        fallback = b'{"type":"user","message":{"content":"End your final reply with DONE test."}}\n'
+        self.assertEqual(receipt(fallback + done, "End your final reply with DONE test."), worker.DispatchComplete("DONE test"))
+        pending = receipt(prompt + done + result)
+        assert isinstance(pending, worker.DispatchWaitingForRuns)
+        self.assertEqual(pending.runs, ("example",))
+        compacted = receipt(prompt + b'{"type":"compacted"}\n')
+        assert isinstance(compacted, worker.DispatchSubmitted)
+        self.assertTrue(compacted.compacted_after_prompt)
+        self.assertIsInstance(receipt(prompt + done + b'{"type":'), worker.DispatchEvidenceUnknown)
+
+    def test_task_complete_before_the_pass_clock_keeps_done(self) -> None:
+        row = self.opened().row
+        source = self.run_dir / "skew.jsonl"
+        passed = worker_panes.PassDetachedResults("pass", datetime(2026, 12, 18, tzinfo=timezone.utc).timestamp(), True)
+        _ = source.write_text('{"type":"user","message":{"content":"Work."}}\n'
+                              + '{"type":"assistant","message":{"content":"DONE test"}}\n'
+                              + '{"timestamp":"2026-12-17T23:59:00Z","type":"event_msg","payload":{"type":"task_complete"}}\n')
+        with patch.object(worker_admission, "transcript_source", return_value=source):
+            receipt = worker.dispatch_receipt(row, "Work.", "test", run=self.run_dir, pane_pass=passed)
+        self.assertEqual(receipt, worker.DispatchComplete("DONE test"))
+
+    def test_codex_thread_uses_its_creation_date_without_a_recursive_search(self) -> None:
+        home = self.run_dir / "codex"
+        stamp = int(datetime(2026, 12, 18, tzinfo=timezone.utc).timestamp() * 1000)
+        key = f"{stamp:012x}"
+        thread = f"{key[:8]}-{key[8:]}-7000-8000-000000000001"
+        source = home / "sessions/2026/12/17" / f"rollout-{thread}.jsonl.zst"
+        source.parent.mkdir(parents=True)
+        source.touch()
+        early = home / "sessions/2026/12/16"
+        early.mkdir()
+        with patch.object(os, "scandir", wraps=os.scandir) as scan:
+            self.assertEqual(worker_admission.codex_transcript_source(thread, home), source)
+            self.assertEqual(transcript_stems(home / "sessions", frozenset((thread,))), [f"rollout-{thread}"])
+            self.assertNotIn(call(str(early)), scan.call_args_list)
+
+    def test_newer_rollout_in_a_later_archive_folder_wins(self) -> None:
+        home = self.run_dir / "codex"
+        stamp = int(datetime(2026, 12, 10, tzinfo=timezone.utc).timestamp() * 1000)
+        key = f"{stamp:012x}"
+        thread = f"{key[:8]}-{key[8:]}-7000-8000-000000000001"
+        old = home / "sessions/2026/12/10" / f"rollout-{thread}.jsonl"
+        new = home / "archived_sessions/2026/12/17" / f"rollout-{thread}.jsonl.zst"
+        for path in (old, new):
+            path.parent.mkdir(parents=True)
+            path.touch()
+        os.utime(old, (1, 1))
+        self.assertEqual(worker_admission.codex_transcript_source(thread, home), new)
+
+    def test_newer_rollout_after_the_local_date_wins(self) -> None:
+        home = self.run_dir / "codex"
+        thread = "019b1234-5678-7000-8000-000000000001"
+        for active, archive in (("sessions", "archived_sessions"), ("archived_sessions", "sessions")):
+            root = home / active
+            old = root / active / f"old-{thread}.jsonl"
+            new = root / archive / "9999/12/31" / f"new-{thread}.jsonl.zst"
+            for path in (old, new):
+                path.parent.mkdir(parents=True)
+                path.touch()
+            os.utime(old, (1, 1))
+            self.assertEqual(worker_admission.codex_transcript_source(thread, root), new)
+            self.assertEqual(transcript_stems(root / archive, frozenset((thread,))), [f"new-{thread}"])
+
+    def test_quote_and_repeat_after_done_keep_the_receipt(self) -> None:
+        row = self.opened().row
+        source = self.run_dir / "repeat.jsonl"
+        prompt = 'Read the unchanged prompt file "work". End your final reply with DONE test.'
+        with patch.object(worker_admission, "transcript_source", return_value=source):
+            for later in ("You said: End your final reply with DONE test.", prompt):
+                records = (("user", prompt), ("assistant", "DONE test"), ("user", later))
+                _ = source.write_text("".join(json.dumps({"type": role, "message": {"content": text}}) + "\n"
+                                              for role, text in records))
+                self.assertEqual(worker.dispatch_receipt(row, prompt, "test", run=self.run_dir),
+                                 worker.DispatchComplete("DONE test"))
+
+    def test_pass_keeps_a_saved_done_with_a_prefix_cursor(self) -> None:
+        row = self.opened().row
+        source = self.run_dir / "old-cursor.jsonl"
+        passed = worker_panes.PassDetachedResults("pass", 0, True)
+
+        def receipt() -> worker.DispatchReceipt:
+            with patch.object(worker_admission, "transcript_source", return_value=source):
+                return worker.dispatch_receipt(row, "Work.", "test", run=self.run_dir, pane_pass=passed,
+                                               verify=worker.VerifyPassDone("pass"))
+
+        prompt = '{"type":"user","message":{"content":"Work."}}\n'
+        _ = source.write_text(prompt + '{"type":"assistant","message":{"content":"DONE test"}}\n')
+        self.assertEqual(receipt(), worker.DispatchComplete("DONE test"))
+        path, = self.run_dir.glob(".*.pass-done.json")
+        saved = worker_lifecycle.read_json_object(path)
+        saved["cursor"] = {"stream": worker.transcript_stream(row, source), "position": 2, "prefix": "a" * 64}
+        saved["received_runs"] = ["seen"]
+        saved["pending_runs"] = ["pending"]
+        _ = path.write_text(json.dumps(saved))
+        _ = source.write_text(prompt)
+        pending = receipt()
+        assert isinstance(pending, worker.DispatchWaitingForRuns)
+        self.assertEqual(pending.runs, ("pending",))
+        assert isinstance(pending.reply, worker.DispatchAwaitingReply)
+        self.assertEqual(pending.reply.matching_done, worker.DispatchComplete("DONE test"))
+        self.assertEqual(worker_lifecycle.read_json_object(path)["received_runs"], ["seen"])
+        _ = source.write_text(prompt + '{"type":"assistant","message":{"content":"DONE test"}}\n'
+                              + '{"type":"user","message":{"content":"Detached run: pending"}}\n'
+                              + '{"type":"assistant","message":{"content":"Finished.\\nDONE test"}}\n')
+        self.assertEqual(receipt(), worker.DispatchComplete("Finished.\nDONE test"))
+        self.assertEqual(worker_lifecycle.read_json_object(path)["pending_runs"], [])
 
     def test_claude_done_reply_after_an_api_request_blob_completes_the_receipt(self) -> None:
         dispatch_id = "phase-28d"
@@ -4145,6 +4286,8 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertIn(pane, self.fixture.world.locations)
         final = "The second review is complete.\nDONE " + second_id
         self.agent.append(pane, "assistant", final)
+        self.assertEqual(worker.dispatch_receipt(row, second_line, second_id, run=self.run_dir), worker.DispatchComplete(final))
+        self.agent.append(pane, "user", "You said: " + line)
         self.assertEqual(worker.dispatch_receipt(row, second_line, second_id, run=self.run_dir), worker.DispatchComplete(final))
         second_prompt = f"End your final reply with DONE {second_id}."
         stale_done = f"DONE {dispatch_id}"

@@ -1269,6 +1269,27 @@ class WorkerPaneTests(StaffTestCase):
                 self.assertEqual(process.called, row is codex and events is ended
                                  and reason is not worker_panes.CompletionRecovery.WAITING_ON_RUNS)
 
+    def test_reverse_transcript_lines_keep_byte_offsets_across_blocks(self) -> None:
+        data = "α\n\nlong record\ntorn".encode()
+        for size in (1, 3, 7, 64):
+            with self.subTest(size=size), patch.object(worker_panes, "TRANSCRIPT_TAIL_CHUNK", size):
+                self.assertEqual(list(worker_panes.reverse_transcript_lines(io.BytesIO(data))),
+                                 [(4, b"long record"), (3, b""), (0, "α".encode())])
+
+    def test_result_cursor_uses_only_the_line_and_its_end_offset(self) -> None:
+        source = self.root / "results.jsonl"
+        line = b'{"type":"user","message":{"content":"Detached run: test"}}\n'
+        before = b'{"type":"user","message":{"content":"Work."}}\n'
+        _ = source.write_bytes(b'{}\n' + before + line)
+        with patch.object(json, "dumps", side_effect=AssertionError("The reader serialized a transcript record.")):
+            full = list(worker_panes.transcript_record_cursors(source, "test", lambda _: worker_panes.PromptMatch.NONE))
+            tail = list(worker_panes.transcript_record_cursors(source, "test", lambda text:
+                worker_panes.PromptMatch.CURRENT if text == "Work." else worker_panes.PromptMatch.NONE))
+        self.assertEqual(tail, full[1:])
+        self.assertEqual(tail[-1][1], worker_panes.TranscriptCursor("test", source.stat().st_size, sha256(line).hexdigest()))
+        old = {"stream": "test", "position": 3, "prefix": "a" * 64}
+        self.assertEqual(worker_panes.TranscriptCursor.from_json(old), worker_panes.NoTranscriptTurn.UNRECORDED)
+
     def test_last_transcript_turn_event_reads_back_only_to_the_last_turn_event(self) -> None:
         source = self.root / "rollout-held.jsonl"
         start = datetime(2026, 12, 18, tzinfo=timezone.utc)

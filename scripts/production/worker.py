@@ -255,6 +255,12 @@ class DispatchPrompt:
     include_stage_two: bool = False
 
 
+def _message_content(text: str) -> str:
+    if text.startswith(SCRIPT_ENVELOPE_START) and text.endswith(SCRIPT_ENVELOPE_END):
+        return text.removeprefix(SCRIPT_ENVELOPE_START).removesuffix(SCRIPT_ENVELOPE_END).strip()
+    return text
+
+
 def _prompt_names_completion(text: str, completion_id: str) -> bool:
     return (f"End your final reply with DONE {completion_id}." in text
             or f"End your final reply with this line alone: DONE {completion_id}\n" in text)
@@ -299,9 +305,7 @@ class _TranscriptReceiptState:
         self.received.update(results.difference(self.other_pass_results))
         self.latest_reply = NoTranscriptTurn.UNRECORDED
         self.result_message = NoTranscriptTurn.UNRECORDED
-        content = text
-        if text.startswith(SCRIPT_ENVELOPE_START) and text.endswith(SCRIPT_ENVELOPE_END):
-            content = text.removeprefix(SCRIPT_ENVELOPE_START).removesuffix(SCRIPT_ENVELOPE_END).strip()
+        content = _message_content(text)
         first, _, body = content.partition("\n")
         is_result = first.startswith("Detached run: ")
         assignment = (not is_result and "Read the unchanged prompt file" in text and any(instruction in text for instruction in (
@@ -419,15 +423,14 @@ class _TranscriptReceiptState:
                                  latest_reply=self.latest_reply)
 
 
-def _read_transcript(entries: Iterable[str | dict[str, object] | worker_admission.TornTranscriptRecord],
-                     *states: _TranscriptReceiptState, stream: str = "",
+def _read_transcript(records: Iterable[tuple[str | dict[str, object] | worker_admission.TornTranscriptRecord,
+                                             TranscriptCursor | NoMatchingDone]],
+                     *states: _TranscriptReceiptState,
                      previous: tuple[TranscriptCursor, ...] = (),
                      ) -> tuple[str, frozenset[TranscriptCursor]]:
     checkpoints = set(previous)
     matched: set[TranscriptCursor] = set()
     try:
-        records = (worker_panes.transcript_record_cursors(entries, stream) if stream else
-                   ((entry, NoMatchingDone.UNRECORDED) for entry in entries))
         for entry, cursor in records:
             if isinstance(cursor, TranscriptCursor) and cursor in checkpoints:
                 matched.add(cursor)
@@ -439,7 +442,7 @@ def _read_transcript(entries: Iterable[str | dict[str, object] | worker_admissio
             if isinstance(entry, dict):
                 fields = entry
                 timestamp = fields.get("timestamp")
-                entry = worker_admission.transcript_entry(fields, set())
+                entry = worker_admission.transcript_entry(fields, None)
                 if fields.get("isMeta") is not True:
                     if rollouts.is_compaction(cast(rollouts.RolloutRecordJson, cast(object, fields))):
                         for state in states:
@@ -471,7 +474,7 @@ def transcript_receipt(entries: Iterable[str | dict[str, object] | worker_admiss
     """Read prompt acceptance and its reply through the shared transcript parser."""
     state = _TranscriptReceiptState(line, completion, accept_late_done=accept_late_done,
                                     late_result_ids=late_result_ids, other_pass_results=other_pass_results)
-    failure, _ = _read_transcript(entries, state)
+    failure, _ = _read_transcript(((entry, NoMatchingDone.UNRECORDED) for entry in entries), state)
     return state.finish(failure)
 
 
@@ -503,11 +506,11 @@ class CurrentPanePass(Enum):
 
 def _dispatch_transcript(
     row: staff.StaffRow, line: str, done: DoneReply, *, require_transcript: bool,
-    previous: TranscriptCursor | NoMatchingDone = NoMatchingDone.UNRECORDED,
+    previous: TranscriptCursor | LegacyDoneCursor | NoMatchingDone = NoMatchingDone.UNRECORDED,
     notice_positions: NoticePositions = NO_NOTICE_POSITIONS,
     stopped: bool = False, late_result_ids: frozenset[str] = NO_RESULT_IDS,
     other_pass_results: frozenset[str] = NO_RESULT_IDS,
-    exact_prompt: bool = False,
+    exact_prompt: bool = False, pass_id: object = None,
 ) -> TranscriptReceipt:
     backend = staff.backend(row)
     if isinstance(backend, staff.BackendUnavailable):
@@ -528,8 +531,30 @@ def _dispatch_transcript(
     checkpoints = notice_positions.checkpoints(stream)
     if isinstance(previous, TranscriptCursor):
         checkpoints += (previous,)
-    failure, matched = _read_transcript(worker_admission.transcript_records(source), exact, fallback,
-                                        stream=stream, previous=checkpoints)
+    prompts = (line.strip(), script_prompt(line).strip())
+    # Both review stages share the detached results of the pass.
+    first_stage = pass_id if isinstance(pass_id, str) and done.dispatch_id == worker_panes.stage_two_completion_id(pass_id) else ""
+
+    def matches_prompt(text: str) -> worker_panes.PromptMatch:
+        if text in prompts:
+            return worker_panes.PromptMatch.NONE if first_stage else worker_panes.PromptMatch.CURRENT
+        content = _message_content(text)
+        dispatch = re.fullmatch(
+            r'(?:Read the transcript extract: [^\n]+\.\n)?(?:Stage 2: )?'
+            + r'(?:Read the unchanged prompt file "(?:[^"\\]|\\.)*"\. )?'
+            + r'End your final reply with (?:DONE (\S+)\.|this line alone: DONE (\S+)\n'
+            + r'A reply that waits on a detached run is not final\.)', content)
+        if not dispatch:
+            return worker_panes.PromptMatch.NONE
+        identity = dispatch[1] or dispatch[2]
+        if identity == first_stage:
+            return worker_panes.PromptMatch.CURRENT
+        if identity == done.dispatch_id:
+            return worker_panes.PromptMatch.NONE
+        return worker_panes.PromptMatch.OTHER
+
+    records = worker_panes.transcript_record_cursors(source, stream, matches_prompt)
+    failure, matched = _read_transcript(records, exact, fallback, previous=checkpoints)
     receipt = exact.finish(failure, extends_saved=previous in matched,
                            notice_positions=notice_positions, matched_cursors=matched)
     if not exact_prompt and isinstance(receipt.receipt, DispatchNotSubmitted):
@@ -572,11 +597,20 @@ class ReadPassDone(Enum):
 
 
 @dataclass(frozen=True)
+class LegacyDoneCursor:
+    """Keep verified evidence without comparing a record number to a byte offset."""
+
+    stream: str
+    position: int
+    prefix: str
+
+
+@dataclass(frozen=True)
 class VerifiedPassDone:
     """Supply the verified occurrence and its run coverage."""
 
     reply: DispatchComplete
-    cursor: TranscriptCursor
+    cursor: TranscriptCursor | LegacyDoneCursor
     done_at: float | DoneTimeUnknown
     results_before_done: frozenset[str]
 
@@ -613,11 +647,14 @@ def _read_pass_done(path: Path, instance: object, stage: str) -> SavedPassDone |
     if not saved or saved.get("instance") != instance:
         return NoMatchingDone.UNRECORDED
     raw_cursor = saved.get("cursor")
+    fields = pass_recorder.object_dict(raw_cursor) or {}
     if raw_cursor is None:
         return NoMatchingDone.UNRECORDED
-    cursor = TranscriptCursor.from_json(raw_cursor)
-    if not isinstance(cursor, TranscriptCursor):
+    legacy = "prefix" in fields and "digest" not in fields
+    parsed = TranscriptCursor.from_json({**fields, "digest": fields["prefix"]} if legacy else fields)
+    if not isinstance(parsed, TranscriptCursor):
         raise ValueError(f"{path}: invalid DONE cursor")
+    cursor = LegacyDoneCursor(parsed.stream, parsed.position, parsed.digest) if legacy else parsed
     reply = saved.get("reply")
     if not isinstance(reply, str) or not worker_admission.reply_ends_dispatch(reply, stage):
         raise ValueError(f"{path}: invalid saved DONE reply")
@@ -651,13 +688,12 @@ def _select_pass_done(transcript: TranscriptReceipt, saved: SavedPassDone | NoMa
     reply = transcript.receipt
     matching = reply.matching_done if isinstance(reply, DispatchAwaitingReply) else reply
     cursor = transcript.cursor
-    if isinstance(saved, SavedPassDone) and (
-            not transcript.extends_saved or not isinstance(cursor, TranscriptCursor)
-            or cursor.position <= saved.done.cursor.position):
-        return saved.done
-    if isinstance(matching, DispatchComplete) and isinstance(cursor, TranscriptCursor):
-        return VerifiedPassDone(matching, cursor, transcript.done_at, transcript.results_before_done)
-    return NoMatchingDone.UNRECORDED
+    if not isinstance(matching, DispatchComplete) or not isinstance(cursor, TranscriptCursor):
+        return saved.done if isinstance(saved, SavedPassDone) else NoMatchingDone.UNRECORDED
+    if isinstance(saved, SavedPassDone) and isinstance(saved.done.cursor, TranscriptCursor):
+        if not transcript.extends_saved or cursor.position <= saved.done.cursor.position:
+            return saved.done
+    return VerifiedPassDone(matching, cursor, transcript.done_at, transcript.results_before_done)
 
 
 def read_result_done_evidence(
@@ -670,7 +706,7 @@ def read_result_done_evidence(
     saved = _read_pass_done(_pass_done_path(run, row, delivery.completion_id), passed.get("instance_id"),
                             delivery.completion_id)
     transcript = _dispatch_transcript(row, delivery.line, DoneReply(delivery.completion_id), require_transcript=True,
-        previous=saved.done.cursor if isinstance(saved, SavedPassDone) else NoMatchingDone.UNRECORDED)
+        pass_id=passed.get("instance_id"), previous=saved.done.cursor if isinstance(saved, SavedPassDone) else NoMatchingDone.UNRECORDED)
     verified = _select_pass_done(transcript, saved)
     if isinstance(verified, VerifiedPassDone):
         return verified
@@ -694,7 +730,8 @@ def _prove_result_delivery(directory: Path, row: staff.StaffRow, passed: dict[st
                            transcript: TranscriptReceipt, done: VerifiedPassDone
                            ) -> ResultDeliveryProof | NoResultDeliveryProof:
     latest = transcript.latest_reply
-    if done.cursor != transcript.cursor or not isinstance(latest, TranscriptTurn) or not transcript.result_replies:
+    if (not isinstance(done.cursor, TranscriptCursor) or done.cursor != transcript.cursor
+            or not isinstance(latest, TranscriptTurn) or not transcript.result_replies):
         return NoResultDeliveryProof.UNVERIFIED
 
     candidates = transcript.result_replies
@@ -727,13 +764,15 @@ def dispatch_receipt(row: staff.StaffRow, line: str, dispatch_id: str, *,
     done_path = _pass_done_path(run, row, dispatch_id)
     passed: dict[str, object] = {}
     saved: SavedPassDone | NoMatchingDone = NoMatchingDone.UNRECORDED
-    if done_path.is_file():
-        if stopped:
-            saved = _read_pass_done(done_path, pane_pass.instance_id, dispatch_id)
-        else:
-            passed = worker_panes.worker_pass(row, run)
-            if pass_recorder.dispatch_delivery(passed).completion_id == dispatch_id:
-                saved = _read_pass_done(done_path, passed.get("instance_id"), dispatch_id)
+    if isinstance(pane_pass, CurrentPanePass):
+        passed = worker_panes.worker_pass(row, run)
+        instance = passed.get("instance_id")
+        matching_stage = pass_recorder.dispatch_delivery(passed).completion_id == dispatch_id
+    else:
+        instance = pane_pass.instance_id
+        matching_stage = True
+    if matching_stage and done_path.is_file():
+        saved = _read_pass_done(done_path, instance, dispatch_id)
     late_result_ids = other_pass_results = NO_RESULT_IDS
     if stopped:
         legacy = pane_pass.results
@@ -750,7 +789,7 @@ def dispatch_receipt(row: staff.StaffRow, line: str, dispatch_id: str, *,
     notice_positions = verify.notice_positions if isinstance(verify, VerifyPassDone) else NO_NOTICE_POSITIONS
     require_transcript |= require_current_transcript
     transcript = _dispatch_transcript(row, line, done, require_transcript=require_transcript, previous=previous,
-        notice_positions=notice_positions, stopped=stopped, late_result_ids=late_result_ids,
+        pass_id=instance, notice_positions=notice_positions, stopped=stopped, late_result_ids=late_result_ids,
         other_pass_results=other_pass_results)
     verified = _select_pass_done(transcript, saved)
     reply = transcript.receipt
@@ -769,26 +808,25 @@ def dispatch_receipt(row: staff.StaffRow, line: str, dispatch_id: str, *,
             live = [record for record in live if record.get("pane_dispatch_id") == instance]
     else:
         if isinstance(pane_pass, worker_panes.PassDetachedResults):
-            since, instance = pane_pass.started_at, pane_pass.instance_id
+            since = pane_pass.started_at
         else:
-            if not passed:
-                passed = worker_panes.worker_pass(row, run)
             started = passed.get("started_at", 0)
             since = float(started) if isinstance(started, (int, float)) else 0
-            instance = passed.get("instance_id")
         live = [record for record in live if not detached_runs.result_is_from_another_pass(record, instance)]
         deliveries, other_passes = detached_runs.worker_results(directory, row, since=since,
             pane_dispatch_id=instance if isinstance(instance, str) else "", include_legacy_pass=True)
         if isinstance(reply, DispatchAwaitingReply) and other_passes.intersection(reply.runs):
             transcript = _dispatch_transcript(row, line, done, require_transcript=require_transcript, previous=previous,
-                notice_positions=notice_positions, other_pass_results=frozenset(other_passes))
+                pass_id=instance, notice_positions=notice_positions, other_pass_results=frozenset(other_passes))
             verified = _select_pass_done(transcript, saved)
             reply = transcript.receipt
         other_pass_results = frozenset(other_passes)
     if require_current_transcript and isinstance(reply, DispatchEvidenceUnknown):
         return reply
     unanswered = reply.unanswered_runs if isinstance(reply, DispatchAwaitingReply) else NO_RESULT_IDS
-    read_extends_saved = not isinstance(saved, SavedPassDone) or transcript.extends_saved
+    replaces_legacy = (isinstance(saved, SavedPassDone) and isinstance(saved.done.cursor, LegacyDoneCursor)
+                       and isinstance(verified, VerifiedPassDone) and isinstance(verified.cursor, TranscriptCursor))
+    read_extends_saved = not isinstance(saved, SavedPassDone) or transcript.extends_saved or replaces_legacy
     received = transcript.received_runs if read_extends_saved else NO_RESULT_IDS
     if isinstance(saved, SavedPassDone):
         received |= saved.received_runs
@@ -797,7 +835,7 @@ def dispatch_receipt(row: staff.StaffRow, line: str, dispatch_id: str, *,
         if read_extends_saved:
             pending_runs.update(reply.runs if isinstance(reply, DispatchAwaitingReply)
                                 else transcript.unreadable_pending_runs)
-        if isinstance(saved, SavedPassDone):
+        if isinstance(saved, SavedPassDone) and not replaces_legacy:
             pending_runs.update(saved.pending_runs)
         pending_runs.difference_update(verified.results_before_done | other_pass_results)
         if pending_runs:
