@@ -68,7 +68,7 @@ from scripts.whoami import usage_store
 from scripts.message.send_test_support import (
     INIT, OK, REAL_CHECKED_CONVERSATION, REAL_CURRENT_CLAUDE_RECORD, REAL_RELAY, RELAY_FIXTURE_TARGET,
     SENT_HEADER, STAND_IN, SendFixture, answer, approve_relay_call, call, expected_relay_text,
-    fixture_bound_message, guarded_payload, interrupt_replacement, local_options, registered_main,
+    fixture_bound_message, guarded_payload, interrupt_replacement, local_options,
     relay_mismatches, relay_transcript, relay_wire, run_bound_fixture, run_relay_guard, stream, without_sent_header,
     write_send_config, setUpModule as setUpModule,
 )
