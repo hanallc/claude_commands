@@ -71,7 +71,12 @@ GUARD_GROUP: dict[str, object] = {"matcher": "Bash",
 HOLD_COMMAND = '"$HOME/.claude/scripts/hooks/pre-tool-use-build-hold-guard.sh"'
 HOLD_GROUP: dict[str, object] = {"matcher": "Bash",
                                 "hooks": [{"type": "command", "command": HOLD_COMMAND, "timeout": 10}]}
-PRE_GROUPS = [BERTH_GROUP, GUARD_GROUP, HOLD_GROUP]
+TRANSCRIPT_COMMAND = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/pre-tool-use-transcript-guard.py"'
+TRANSCRIPT_GROUP: dict[str, object] = {"matcher": "Bash",
+                                      "hooks": [{"type": "command", "command": TRANSCRIPT_COMMAND, "timeout": 10}]}
+TRANSCRIPT_PATCH_GROUP: dict[str, object] = {"matcher": "apply_patch",
+                                            "hooks": [{"type": "command", "command": TRANSCRIPT_COMMAND, "timeout": 10}]}
+PRE_GROUPS = [BERTH_GROUP, GUARD_GROUP, HOLD_GROUP, TRANSCRIPT_GROUP, TRANSCRIPT_PATCH_GROUP]
 STE_COMMAND = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/session-start-ste.py"'
 STE_GROUP: dict[str, object] = {"matcher": "*",
                                "hooks": [{"type": "command", "command": STE_COMMAND, "timeout": 10}]}
@@ -1226,7 +1231,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         self.assertIn('\n  "hooks":', self.hooks_file.read_text())
         calls = self.calls()
         self.assertEqual([call["method"] for call in calls],
-                         ["initialize", "hooks/list"] + ["config/batchWrite", "hooks/list"] * 13)
+                         ["initialize", "hooks/list"] + ["config/batchWrite", "hooks/list"] * len(codex_hooks.HOOKS))
         initialize = cast(dict[str, object], calls[0]["params"])
         client = cast(dict[str, object], initialize["clientInfo"])
         capabilities = cast(dict[str, object], initialize["capabilities"])
@@ -1241,7 +1246,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         self.assertEqual(edits[0]["mergeStrategy"], "upsert")
         self.assertEqual(self.groups("PreToolUse"), PRE_GROUPS)
         trust = self.trust()
-        self.assertEqual(len(trust), 13)
+        self.assertEqual(len(trust), len(codex_hooks.HOOKS))
         self.assertIn("fn-length codex hook: trusted " + next(iter(trust)), result.stdout)
         self.assertIn(f"berth codex hook: trusted {self.hooks_file}:pre_tool_use:0:0", result.stdout)
         self.assertIn(f"scratch-guard codex hook: trusted {self.hooks_file}:pre_tool_use:1:0", result.stdout)
@@ -1328,7 +1333,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         self.assertEqual(self.hooks_file.resolve(), target)
         self.assertEqual(self.groups(), [existing, QUEUE_GROUP])
         self.assertEqual(target.read_bytes(), self.hooks_file.read_bytes())
-        self.assertEqual(len(self.trust()), 13)
+        self.assertEqual(len(self.trust()), len(codex_hooks.HOOKS))
         self.assertEqual({entry.name for entry in shared.iterdir()}, {"hooks.json"})
 
     def test_install_creates_the_temporary_hooks_file_beside_the_link_target(self) -> None:
@@ -1370,7 +1375,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         written = [key for call in writes
                    for edit in cast(list[dict[str, object]], cast(dict[str, object], call["params"])["edits"])
                    for key in cast(dict[str, object], edit["value"])]
-        self.assertEqual(written, [f"{self.hooks_file}:pre_tool_use:{index}:0" for index in range(3)] + [
+        self.assertEqual(written, [f"{self.hooks_file}:pre_tool_use:{index}:0" for index in range(len(PRE_GROUPS))] + [
             f"{self.hooks_file}:session_start:0:0", f"{self.hooks_file}:subagent_start:0:0",
             f"{self.hooks_file}:session_start:1:0", f"{self.hooks_file}:session_start:2:0",
             f"{self.hooks_file}:post_tool_use:{len(original)}:0",
@@ -1378,7 +1383,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
             f"{self.hooks_file}:post_compact:0:0",
             f"{self.hooks_file}:stop:0:0",
         ])
-        self.assertEqual(len(self.trust()), 13)
+        self.assertEqual(len(self.trust()), len(codex_hooks.HOOKS))
 
     def test_existing_natedev_fn_group_keeps_trust(self) -> None:
         self._assert_existing_fn_group_keeps_trust([])
@@ -1442,7 +1447,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         self.assertEqual(len(writes), 2)
         expected = {
             f"{self.hooks_file}:post_tool_use:2:0": custom_hashes["custom-post"],
-            f"{self.hooks_file}:pre_tool_use:3:0": custom_hashes["custom-pre"],
+            f"{self.hooks_file}:pre_tool_use:{len(PRE_GROUPS)}:0": custom_hashes["custom-pre"],
         }
         cleaned = {key for key, value in trusted.items() if value in custom_hashes.values()}
         staged, final = (cast(dict[str, object], write["params"]) for write in writes)
@@ -1988,7 +1993,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         self.assertEqual(installed.stderr.splitlines(), [
             f"{self.hooks_file}: remove the remaining retired script handler by hand",
         ])
-        self.assertEqual(len(self.trust()), 13)
+        self.assertEqual(len(self.trust()), len(codex_hooks.HOOKS))
         self.assertIn(f"{self.hooks_file}:post_tool_use:1:0", self.trust())
         before = self.hooks_file.read_bytes()
         modified = self.hooks_file.stat().st_mtime_ns
@@ -2043,7 +2048,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         state = self.state()
         trust = cast(dict[str, str], state["trust"])
-        self.assertEqual(len(trust), 13)
+        self.assertEqual(len(trust), len(codex_hooks.HOOKS))
         first_key = next(key for key in trust if key.endswith(":post_tool_use:0:0"))
         second_key = first_key.replace(":0:0", ":1:0")
         trust[second_key] = trust.pop(first_key)
@@ -2101,7 +2106,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
                 handlers = cast(list[dict[str, object]], groups[0]["hooks"])
                 self.assertIs(type(handlers[0]["timeout"]), int)
                 self.assertEqual(handlers[0]["timeout"], expected)
-                self.assertEqual(len(groups), 3)
+                self.assertEqual(len(groups), len(PRE_GROUPS))
                 user_group = self.groups()[0]
                 self.assertEqual(user_group, {"matcher": "Edit|Write", "hooks": [
                     {**user_handler, "timeout": user_expected}]})
@@ -2246,7 +2251,9 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         fn_line = "fn-length codex hook: trusted"
         guard_line = "scratch-guard codex hook: trusted"
         hold_line = "build-hold-guard codex hook: trusted"
-        start_lines = ["ste codex hook: trusted", "ste-subagent codex hook: trusted",
+        # The transcript guards follow the build-hold guard in the handler order.
+        start_lines = ["transcript-guard codex hook: trusted", "transcript-guard-patch codex hook: trusted",
+                       "ste codex hook: trusted", "ste-subagent codex hook: trusted",
                        "queue-start codex hook: trusted", "staff-start codex hook: trusted", "queue-tools codex hook: trusted",
                        "compaction-marker codex hook: trusted", "compaction-clear-turn codex hook: trusted",
                        "compaction-clear-end codex hook: trusted",
@@ -2287,7 +2294,8 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         self.assertEqual(absent.returncode, 1)
         self.assertEqual(absent.stdout.splitlines(),
                          [fn_line, "berth codex hook: absent", "scratch-guard codex hook: absent",
-                          "build-hold-guard codex hook: absent", "ste codex hook: absent",
+                          "build-hold-guard codex hook: absent", "transcript-guard codex hook: absent",
+                          "transcript-guard-patch codex hook: absent", "ste codex hook: absent",
                           "ste-subagent codex hook: absent", "queue-start codex hook: absent", "staff-start codex hook: absent",
                           "queue-tools codex hook: absent", "compaction-marker codex hook: absent",
                           "compaction-clear-turn codex hook: absent",
