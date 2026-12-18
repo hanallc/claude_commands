@@ -5267,6 +5267,28 @@ def codex_conversations(*, wanted: str = "") -> CodexConversations:
             pass
         unknown.append((pid, reason))
 
+    @cache
+    def launch_records(session: str) -> dict[str, pane_launch.PaneLaunch]:
+        return pane_launch.read_valid_entries(pane_launch.record_directory() / f"{session}.json", record=_tab_staff())
+
+    def runs_another_row(pid: int, launched: str = "") -> bool:
+        """A pane launch record that names another staff row proves the pane runs that row's thread."""
+        if not wanted or launched == wanted:
+            return False
+        try:
+            place = pane_reader.observed_process_placement(pid)
+            if not isinstance(place, HerdrPlace):
+                return False
+            entry = launch_records(place.session).get(place.pane)
+            if entry is None or entry.get("session_id") == wanted:
+                return False
+            record = _tab_staff()
+            reference = pane_launch.launch_reference(entry, record)
+            owner = record.by_id(reference.id) if isinstance(reference, pane_launch.StaffLaunchReference) else None
+        except (HerdrFailure, OSError, ValueError):
+            return False
+        return owner is not None and wanted not in (owner.id, owner.current_session)
+
     try:
         if pane_reader.platform() == "darwin":
             for process in pane_reader.darwin_processes(complete=True):
@@ -5305,7 +5327,9 @@ def codex_conversations(*, wanted: str = "") -> CodexConversations:
             environment = pane_reader.process_environment(pid)
             observed = pane_reader.native_process(pid, "codex")
             if isinstance(observed.identity, pane_reader.LaunchArgument):
-                add_unknown(pid, "Codex thread unknown")
+                # A sibling launch with no thread report yet does not block this row's proof.
+                if not runs_another_row(pid, observed.identity.id):
+                    add_unknown(pid, "Codex thread unknown")
             else:
                 identity = observed.current_identity
                 live[identity] = (*live.get(identity, ()), pid)
@@ -5322,7 +5346,8 @@ def codex_conversations(*, wanted: str = "") -> CodexConversations:
                     if home in daemon_reads:
                         # A failed daemon read already has one note for its account.
                         continue
-            add_unknown(pid, "Codex thread unknown")
+            if not runs_another_row(pid):
+                add_unknown(pid, "Codex thread unknown")
     if wanted in live:
         return CodexConversations(live, ())
     return CodexConversations(live, tuple(
