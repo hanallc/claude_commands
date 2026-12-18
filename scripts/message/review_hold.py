@@ -525,6 +525,7 @@ class ReservedMessageBatch:
     messages: tuple[ReviewMessage, ...]
     urgent_id: str = ""
     stalls: int = field(default=0, compare=False)
+    archived: bool = False
 
     @property
     def receipt(self) -> str:
@@ -752,7 +753,8 @@ def _decode_state(path: Path, value: dict[str, object]) -> RecipientBatchState:
             pass
     messages = read_review_messages(value.get("messages", []))
     reservations = tuple(ReservedMessageBatch(str(release["id"]), read_review_messages(release["messages"]),
-                                             str(release.get("urgent_id", "")), int(cast(int, release.get("stalls", 0))))
+                                             str(release.get("urgent_id", "")), int(cast(int, release.get("stalls", 0))),
+                                             release.get("archived") is True)
                          for release in _reservation_records(value))
     legacy = read_review_messages(value.get("reserved", []))
     def read_timer(name: str) -> ScheduledProducerTimer | NoScheduledProducerTimer:
@@ -2334,7 +2336,13 @@ def settle_producer_batch(key: BatchRecipientKey, batch: ReservedMessageBatch, a
         if batch not in state.reservations:
             raise ValueError("the producer batch reservation changed")
         if settlement is BatchSettlement.UNCERTAIN:
-            _record_uncertain_batch(path, batch, at)
+            if not batch.archived:
+                _record_uncertain_batch(path, batch, at)
+                if after_archive is not None:
+                    # A retry must resume notification without another release or archive entry.
+                    pending = replace(state, reservations=tuple(
+                        replace(item, archived=True) if item == batch else item for item in state.reservations))
+                    _write_state(path, pending)
             if after_archive is not None:
                 after_archive()
         if settlement is BatchSettlement.STALLED:
