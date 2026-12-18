@@ -1083,6 +1083,72 @@ def attempt_launch_switch(dispatch: AssignedCloudGate | cloud_gate.UnassignedClo
     return cloud_gate_launch_switch()
 
 
+def saved_gate_selection(request: dict[str, object], previous: dict[str, object],
+                         tree: str) -> gate.AllModules | gate.TreeSelection:
+    """Keep the original claim key, including the modules that passed before a Spot retry."""
+    if previous.get('attempt') == request['attempt']:
+        if previous.get('modules') == 'all':
+            return gate.ALL_MODULES
+        if isinstance(previous.get('modules'), list):
+            return gate.TreeSelection(tuple(cast(list[str], previous['modules'])), tree,
+                                      tuple(cast(list[str], previous.get('imports', []))))
+    modules = cast(list[str], request['modules'])
+    return gate.TreeSelection((*modules, *cloud_gate.kept_passes(request)), tree,
+                              tuple(cast(list[str], request.get('imports', []))))
+
+
+def gate_to_finish(root: Path, previous: dict[str, object], head: str, tree: str,
+                   attempt: CloudAttempt, full: bool) -> dict[str, object]:
+    """Prefer the controller that wait.sh named. A later launch can replace the current pointer."""
+    record = os.environ.get(waits.WAIT_RESUME_ENV)
+    resume = root / Path(record).parent.name if record and Path(record).parent.parent == root.resolve() else None
+    dispatch = attempt.dispatch
+    claim = dispatch.binding.claim.claim_id if isinstance(dispatch, AssignedCloudGate) else None
+
+    def candidates() -> Generator[Path]:
+        if resume is not None:
+            yield resume
+            return
+        latest = previous.get('attempt')
+        if isinstance(latest, str):
+            yield root / latest
+        if root.exists():
+            for folder in root.iterdir():
+                if folder.name != latest and re.fullmatch('[0-9a-f]{32}', folder.name):
+                    yield folder
+
+    for folder in candidates():
+        if folder.is_symlink() or (folder / 'imported.json').exists():
+            continue
+        try:
+            if folder != resume:
+                if gate_availability.read(folder / 'outcome.json').get('status') != 'complete':
+                    continue
+            request = gate_availability.read(folder / 'request.json')
+            if (request.get('head') != head or request.get('tree') != tree
+                    or request.get('attempt') != folder.name or request.get('placement_claim') != claim
+                    or request.get('mode') != attempt.mode.value or request.get('full') != full):
+                continue
+            if request.get('deadline_part'):
+                # The split plan owns both parts. Resume it through its original selection.
+                if folder != resume:
+                    continue
+                plan = root / ledger.text(previous, 'attempt')
+                if not any((plan / part).exists() and gate_availability.read(plan / part).get('attempt') == folder.name
+                           for part in ('part-1.json', 'part-2.json')):
+                    continue
+                request = gate_availability.read(plan / 'request.json')
+                if request.get('head') != head or request.get('tree') != tree:
+                    continue
+            if folder != resume and (request.get('named_modules') or
+                    isinstance(attempt.gate_job, StepJob) and attempt.gate_job.step == 'test-modules'):
+                continue
+            return request
+        except (FileNotFoundError, ValueError, KeyError, TypeError):
+            continue
+    return {}
+
+
 def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: float,
               service: Callable[[Sequence[str]], int], attempt: CloudAttempt,
               selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES,
@@ -1100,12 +1166,18 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
         if not isinstance(dispatch, AssignedCloudGate):
             _ = locks.enter_context(control_lock(root))
         current = root / 'current.json'
-        if not (attempt.directory / 'gate-deployment.json').exists() and (
-                isinstance(dispatch, AssignedCloudGate) or not current.exists()):
-            return cloud_gate.CloudDeclined('image or stack is absent', 'aws_closed')
+        if isinstance(dispatch, AssignedCloudGate):
+            current = root / f'{dispatch.binding.claim.claim_id}.json'
         tree, _dirty = working_tree(repo)
         require_selected_tree(repo, tree, selected)
         head = gate.checked_git(repo, 'rev-parse', 'HEAD')
+        previous = gate_availability.read(current) if current.exists() else {}
+        recovery = gate_to_finish(root, previous, head, tree, attempt, full)
+        if recovery:
+            selected = saved_gate_selection(recovery, previous, tree)
+        elif not (attempt.directory / 'gate-deployment.json').exists() and (
+                isinstance(dispatch, AssignedCloudGate) or not current.exists()):
+            return cloud_gate.CloudDeclined('image or stack is absent', 'aws_closed')
         identity: dict[str, object] = {'tree': tree, 'commit': head,
                                       'mode': mode.value, 'full': full, 'module_time_limit_s': module_time_limit_s,
                                       'modules': list(selected.paths) if isinstance(selected, gate.TreeSelection) else 'all',
@@ -1118,11 +1190,10 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
                 dispatch.outcome = shared
                 return shared
             _ = locks.enter_context(control_lock(root))
-            current = root / f'{dispatch.binding.claim.claim_id}.json'
             _ = locks.callback(save_aws_gate_result, current, dispatch)
         submit = partial(run_cloud_request, repo, root, mode=mode, full=full,
                          module_time_limit_s=module_time_limit_s, service=service, attempt=attempt)
-        outcome = submit(current, identity, selected=selected, type_dirs=type_dirs)
+        outcome = submit(current, identity, selected=selected, type_dirs=type_dirs, recovery=recovery)
         if not isinstance(outcome, cloud_gate.CloudSplitRequired):
             return outcome
 
@@ -1157,6 +1228,7 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
                       mode: gate.SuiteMode, full: bool, module_time_limit_s: float,
                       service: Callable[[Sequence[str]], int], attempt: CloudAttempt,
                       selected: gate.AllModules | gate.TreeSelection, type_dirs: Sequence[str],
+                      recovery: dict[str, object] | None = None,
                       deadline_part: bool = False, previous_part: Path | None = None) -> cloud_gate.CloudDeclined | CloudCompleted:
     directory = attempt.directory
     command_job = attempt.gate_job
@@ -1166,6 +1238,12 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
     deployment_path = directory / 'gate-deployment.json'
     head, tree = (ledger.text(identity, key) for key in ('commit', 'tree'))
     previous = gate_availability.read(current) if current.exists() else {}
+    if recovery:
+        if previous.get('attempt') != recovery['attempt']:
+            previous = {'attempt': recovery['attempt'], 'gate_job': recovery.get('gate_job')}
+        previous.update(identity)
+        if assigned and not current.exists():
+            cloud_gate.save(current, previous)
     same_request = all(previous.get(key) == value for key, value in identity.items())
     resumed_part = previous if deadline_part and same_request else {}
     book = ledger.CostLedger(directory)
@@ -1194,7 +1272,7 @@ def run_cloud_request(repo: Path, root: Path, current: Path, identity: dict[str,
     no_verdict = saved_result.get('status') in (None, 'pending', 'fallback', gate_dispatch.AWS_CLOSED)
     lost_send = folder if sent and ended and no_verdict else None
     saved_request: dict[str, object] = {}
-    if (same_request and lost_send is None and (not assigned or saved_result.get('status') == 'complete')
+    if (same_request and lost_send is None and (recovery or not assigned or saved_result.get('status') == 'complete')
             and (folder / 'request.json').exists()):
         try:
             saved_request = read_saved_request(repo, folder / 'request.json', head, tree, selected)
