@@ -225,7 +225,7 @@ class NumberedRecordsTests(unittest.TestCase):
         # The extra branch changes the stamps but points to the same commit.
         _ = self.git(doc.parent, "branch", "review")
         timeouts: list[int] = []
-        limit = conf.read("production").whole("record_store.git_timeout_seconds")
+        limit = conf.read_or_repository("production", missing_keys_from_repository=True).whole("record_store.git_timeout_seconds")
 
         def timeout_log(command: list[str], *, capture_output: bool, text: bool,
                         timeout: int) -> subprocess.CompletedProcess[str]:

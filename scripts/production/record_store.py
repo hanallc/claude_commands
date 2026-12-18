@@ -568,8 +568,8 @@ _BAD_REF = re.compile(r"^fatal: bad object (refs/\S+)$", re.MULTILINE)
 
 
 def _git_timeout() -> int:
-    """Read the time limit for one Git history command."""
-    return conf.read("production").whole("record_store.git_timeout_seconds")
+    """Read the time limit for one Git history command. A fixture without the key uses the repository value."""
+    return conf.read_or_repository("production", missing_keys_from_repository=True).whole("record_store.git_timeout_seconds")
 
 
 def _read_folder_log(repository: Path, relative: str, doc: Path, *, review_scan: bool,
