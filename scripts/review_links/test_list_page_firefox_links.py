@@ -1772,6 +1772,8 @@ const settle=async (done,message)=>{
   check(Math.abs(go.getBoundingClientRect().top-no.getBoundingClientRect().top)<2,'Go and No are on one line.');
   const answered=cards()[0];
   go.click();
+  check(answered.querySelector('.go-pending')?.textContent==='Sending your Go…' || answered.querySelector('.list-go-sent'),
+   'Go shows Sending your Go at once.');
   await settle(()=>answered.querySelector('.list-go-sent')?.textContent===
    'Go sent to sdlc. This log shows when sdlc starts and when it is done.' || cards().length===1,
    'Go changes the card to the Go sent line.');

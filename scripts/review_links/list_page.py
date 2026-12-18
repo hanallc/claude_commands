@@ -2059,7 +2059,7 @@ def go_card_html(card: GoCard, secret: str, names: staff_names.StaffNames, today
             + '<button type="submit">No</button></form>'
             + f'<a class="go-ask" data-record-jump href="{href}">Ask a question</a>'
             + f'<small id="{card_id}-note">Go sends your go to {agent}.</small>'
-            + '<p class="go-failure" role="status" hidden></p></div>'
+            + '<p class="go-pending" role="status" hidden></p><p class="go-failure" role="status" hidden></p></div>'
             + f'<template data-go-done="go">{go_sent_html(ask, names)}</template>'
             + f'<template data-go-done="no"><p class="list-go-sent" role="status"><b>No sent to</b> {agent}. '
             + 'The team drops this step.</p></template></li>')
@@ -6378,6 +6378,7 @@ border:1px solid var(--line);border-left:4px solid var(--warning);border-radius:
 .go-side button:disabled{opacity:.45;cursor:default}
 .go-side small{display:block;margin-top:8px;color:var(--ink-3);font-size:.8rem}
 .go-failure{margin:8px 0 0;color:var(--error)}
+.go-pending{margin:8px 0 0;color:var(--warning);font-weight:600}
 .list-show-note{color:var(--ink-3);font-size:.86rem}
 @media (max-width:700px){.go-card{grid-template-columns:minmax(0,1fr)}.go-side{text-align:left}}
 .list-parking-actions{display:flex;gap:inherit;margin-inline-start:auto}
@@ -10203,8 +10204,11 @@ document.addEventListener('submit',async event=>{
  event.preventDefault();
  const card=form.closest('[data-go-card]'),buttons=[...card.querySelectorAll('[data-go-box-form] button')];
  if(buttons.some(button=>button.disabled)) return;
- const failure=card.querySelector('.go-failure');
+ const failure=card.querySelector('.go-failure'),pending=card.querySelector('.go-pending');
  const data=new URLSearchParams(new FormData(form));
+ // The save can take many seconds. Show at once that the press is taken.
+ pending.textContent=form.dataset.goBoxForm==='go' ? 'Sending your Go…' : 'Sending your No…';
+ pending.hidden=false;
  data.set('page',location.href);
  buttons.forEach(button=>{button.disabled=true;});
  failure.hidden=true;
@@ -10219,6 +10223,7 @@ document.addEventListener('submit',async event=>{
   card.replaceChildren(done.content.cloneNode(true));
  }catch(error){
   buttons.forEach(button=>{button.disabled=false;});
+  pending.hidden=true;
   failure.textContent='Not sent: '+(error instanceof Error ? error.message : String(error));
   failure.hidden=false;
  }finally{

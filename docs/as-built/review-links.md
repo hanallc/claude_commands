@@ -3241,6 +3241,7 @@ Each card shows:
 7. The Go and No buttons, an “Ask a question” link to the item, and the note “Go sends your go to <agent>.”
 
 Go sends a signed POST to `/console/list-go`, as the row Go did. The card changes to the “Go sent to” line.
+A press shows “Sending your Go…” (or “Sending your No…”) at once, until the server answers.
 No sends a signed POST to `/console/list-go-no`. `the_list.close_go_no` closes the request.
 The server then tells the team (or the target when the request has no team) to drop the step.
 The card changes to “No sent to <agent>. The team drops this step.” The next refresh drops the card.
