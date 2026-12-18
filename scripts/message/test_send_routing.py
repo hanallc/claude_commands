@@ -1001,11 +1001,20 @@ class SendTests(SendFixture):
                 self.assertEqual(self.send_producer(*args).outcome, "sent")
                 urgent, = self.relayed
                 self.assertTrue(send.agent_text(urgent, via_relay=True).startswith("URGENT:"))
-                self.assertEqual(self.batch_text(urgent).count("Report to include."), 1)
                 self.assertEqual(urgent.text.count("Check the build."), 1)
+                if flag == "interrupted release":
+                    self.assertNotIn("Report to include.", self.batch_text(urgent))
+                    retry, = timers.active_callbacks()
+                    self.run_producer_callback(at + timedelta(seconds=90), retry)
+                    _, report = self.relayed
+                    self.assertNotIn("Check the build.", self.batch_text(report))
+                else:
+                    report = urgent
+                self.assertEqual(self.batch_text(report).count("Report to include."), 1)
                 self.assertEqual(timers.active_callbacks(), [])
-                self.release_producer_batch(at + timedelta(seconds=60))
-                self.assertEqual(self.relayed, [urgent])
+                delivered = self.relayed.copy()
+                self.release_producer_batch(at + timedelta(seconds=120))
+                self.assertEqual(self.relayed, delivered)
                 self.relayed.clear()
 
     def test_a_producer_group_costs_one_transport_call_and_keeps_sent_order(self) -> None:
