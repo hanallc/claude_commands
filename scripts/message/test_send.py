@@ -3030,6 +3030,35 @@ class SendTests(SendFixture):
         archive, = (send.STATE / "undelivered-replies").glob("*.jsonl")
         self.assertEqual(send.read_queue(archive)[0]["text"], "Busy reply")
 
+    def test_offline_reply_waits_for_the_retry_deadline_without_a_timer_service(self) -> None:
+        address = self.relay_record(42, "verify")
+        folder = review_hold.release_inbox()
+        identity = staff.StaffId("session:original")
+        retries: dict[staff.StaffId, float] = {}
+        with ((folder / "owner").open("a") as owner,
+              mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("survey")),
+              mock.patch.object(review_hold, "start_reply_timer_check") as check,
+              mock.patch.object(review_hold, "kept_timer_active", return_value=False),
+              mock.patch.object(send, "deliver_kept", wraps=send.deliver_kept) as deliver):
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            self.assertEqual(self.send("--to", address, "--text", "Reply").outcome, "kept")
+            self.session("original", "verify")
+            _ = self.drain()
+            (self.root / "sessions/original.json").unlink()
+            (self.root / "original.sock").unlink()
+            _ = send.drain_release_requests(folder, retries=retries)
+            check.assert_not_called()
+            deadline = retries[identity]
+            self.assertGreater(deadline, send.now().timestamp())
+            send.check_reply_timers()
+            _ = send.drain_release_requests(folder, retries=retries)
+            send.check_reply_timers()
+            retries.clear()
+            _ = send.release_waiting_batches(retries)
+            _ = send.drain_release_requests(folder, retries=retries)
+            deliver.assert_called_once_with(identity)
+            self.assertEqual(retries[identity], deadline)
+
     def test_send_wakes_the_worker_after_a_reply_moves_to_the_session_queue(self) -> None:
         address = self.relay_record(42, "verify")
         with (mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("survey")),
@@ -3042,7 +3071,7 @@ class SendTests(SendFixture):
             with (mock.patch.object(review_hold, "start_reply_timer_check", side_effect=send.check_reply_timers),
                   mock.patch.object(review_hold, "kept_timer_active", return_value=False)):
                 self.assertEqual(self.send("--text", "Next send").outcome, "sent")
-            start.assert_called_once_with("session:original")
+            start.assert_called_once_with("session:original", timer=True)
 
     def test_send_wakes_the_worker_when_a_reply_timer_disappears(self) -> None:
         address = self.relay_record(42, "verify")
@@ -3057,7 +3086,7 @@ class SendTests(SendFixture):
             timer, = self.root.glob("message-kept-*.timer")
             timer.unlink()
             self.assertEqual(self.send("--text", "Second send").outcome, "sent")
-            start.assert_called_once_with(send.RELAY_REPLY_PREFIX + held.stem)
+            start.assert_called_once_with(send.RELAY_REPLY_PREFIX + held.stem, timer=True)
 
     def test_native_reply_without_a_notice_address_fails_on_lookup_or_transport_failure(self) -> None:
         thread = self.daemon_row("restart")
@@ -5217,6 +5246,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
                 self.assertEqual(self.relayed, [])
 
     def test_pause_check_with_a_bad_descriptor_keeps_the_socket_notice(self) -> None:
+        _ = self.enterContext(mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("fixture")))
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")
         address = f"uds:{self.root / f'{member.current_session}.sock'}"

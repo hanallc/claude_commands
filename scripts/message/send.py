@@ -1894,10 +1894,19 @@ def enqueue(message: Message, reason: str, at: datetime, *,
 
 def _write_queue(path: Path, kept: list[QueueRow]) -> None:
     """Keep the original bytes of every retained row."""
+    mailbox = path.parent == STATE / "queue"
+    marker = STATE / "socket-reply-queues" / path.name
+    has_reply = mailbox and any(isinstance(row, ReadableQueueRow) and row.message.get("socket_reply")
+                                and active_kept(row.message) for row in kept)
+    if has_reply:
+        marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        marker.touch(mode=0o600)
     if kept:
         write_bytes_atomic(path, b"".join(row.raw for row in kept))
     else:
         path.unlink(missing_ok=True)
+    if mailbox and not has_reply:
+        marker.unlink(missing_ok=True)
 
 
 def _rewrite_queue(path: Path, kept: list[QueueRow]) -> None:
@@ -8314,7 +8323,8 @@ def submit_peer_copy(options: Options) -> Result:
 
 def send(options: Options) -> Result:
     review_hold.prepare_message_keys(STATE)
-    if any((STATE / "unresolved-replies").glob("*.jsonl")) or any((STATE / "queue").glob("*.jsonl")):
+    if options.kept_entry is None and (any((STATE / "unresolved-replies").glob("*.jsonl"))
+                                       or any((STATE / "socket-reply-queues").glob("*.jsonl"))):
         review_hold.start_reply_timer_check()
     if options.peer_receipt:
         return submit_peer_copy(options)
@@ -12479,8 +12489,12 @@ def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None) -
     notices = restore_kept_notices(mailboxes)
     for identity in sorted(mailboxes):
         request, _ = review_hold.release_request(review_hold.kept_command(identity))
-        request.unlink(missing_ok=True)
-        release_kept(identity, retries, ready=True)
+        try:
+            request.unlink()
+        except FileNotFoundError:
+            release_kept(identity, retries)
+        else:
+            release_kept(identity, retries, ready=True)
         # The scan can remove a row or find that its sender needs no notice.
         if identity in notices:
             notices[identity] = 0.0
@@ -12592,8 +12606,9 @@ def run_release_worker(folder: Path, descriptor: int, owner_unit: str = "") -> i
 def check_reply_timers() -> None:
     """Check timers outside the send process. One worker scans all replies."""
     at = now()
-    for folder in ("unresolved-replies", "queue"):
-        for path in (STATE / folder).glob("*.jsonl"):
+    for folder in ("unresolved-replies", "socket-reply-queues"):
+        for marker in (STATE / folder).glob("*.jsonl"):
+            path = STATE / "queue" / marker.name if folder == "socket-reply-queues" else marker
             try:
                 rows = _read_queue_rows(path)
             except (OSError, ValueError):
@@ -12602,7 +12617,7 @@ def check_reply_timers() -> None:
                 if not isinstance(row, ReadableQueueRow):
                     continue
                 entry = row.message
-                if folder == "queue":
+                if folder == "socket-reply-queues":
                     if not entry.get("socket_reply") or not active_kept(entry):
                         continue
                     owner = _saved_mailbox_key(entry)
@@ -12620,7 +12635,7 @@ def check_reply_timers() -> None:
                         continue
                 except (OSError, ValueError, IndexError):
                     pass
-                review_hold.start_kept_delivery(identity)
+                review_hold.start_kept_delivery(identity, timer=True)
                 return
 
 
