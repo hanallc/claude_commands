@@ -605,7 +605,7 @@ class LifecycleTests(LifecycleFixture):
 
             self.assertEqual(production_lifecycle.capture_release("example").told, (parent.id, child_id))
         [sent] = self.sent()
-        self.assertEqual(sent[sent.index("--to") + 1], f"uds:{self.root / 'renamed-top.sock'}")
+        self.assertEqual(sent[sent.index("--to") + 1], f"session:{current}")
         self.assertEqual(sent[sent.index("--text") + 1],
                          "example wrapped; its recorded parent is retained for history.")
         self.assertEqual(json.loads(saved.read_text()), {
@@ -2201,7 +2201,7 @@ esac
         self.assertRegex(result.stdout, r"(?m)^tree: ok — retained parent top; retained children kid; told top; "
                          + r"kid is not running: tell it when it starts$")
         [sent] = self.sent()
-        self.assertEqual(sent[sent.index("--to") + 1], f"uds:{self.root / 'top.sock'}")
+        self.assertEqual(sent[sent.index("--to") + 1], f"session:{showrunners.owner_for('top').current_session}")
         self.assertEqual(sent[sent.index("--text") + 1], "example wrapped; its recorded parent is retained for history.")
         self.assertIn("wrapped", self.doc.read_text())
 
@@ -2358,7 +2358,7 @@ esac
         self.assertIsInstance(runner.doc, staff.WrappedDoc)
         self.assertIn("retained children kid", result.stdout)
         [sent] = self.sent()
-        self.assertEqual(sent[sent.index("--to") + 1], f"uds:{self.root / 'kid.sock'}")
+        self.assertEqual(sent[sent.index("--to") + 1], f"session:{child.current_session}")
         self.assertEqual(sent[sent.index("--text") + 1],
                          "example wrapped; kid keeps its recorded parent for history.")
         for path, content in preserved.items():
