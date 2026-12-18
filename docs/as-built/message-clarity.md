@@ -392,8 +392,9 @@ The sender removes the identity file when the relay exits and retains the name.
 A native session or registered socket selects one conversation from the routing registry.
 A staff name or `staff:<id>` selects a staff member.
 The sender uses the same owner check as the unit report.
-A relay reply uses the native sender address only if the process start and boot ID match.
-Otherwise, the sender looks for the staff member’s current session by the saved name.
+A reply goes first to the verified live relay.
+If the relay socket is unavailable, the sender checks the current staff session for the saved name.
+Only then can a verified native sender address supply a destination.
 For a group, use the native address in the selected item.
 
 An unreadable registry delays the reply. The sender retains a known conversation address.
@@ -401,6 +402,9 @@ The release timer retries each unresolved reply separately.
 At the first check after 15 minutes, the worker archives the unresolved reply in `message/undelivered-replies`.
 It sends the replier one notice with the reply text and instructions to send it again.
 An interruption during timer setup uses the same notice and archive.
+The release worker checks replies without a timer at startup.
+A failed replacement check keeps the reply. Each definite delivery failure counts toward the copy limit.
+At the limit, the worker archives the reply and sends the replier one notice with its text.
 
 The sender checks the owner before connecting.
 The private proxy checks the peer PID, process start, registry conversation, and socket immediately before forwarding on the same connection.

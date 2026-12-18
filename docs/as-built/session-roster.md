@@ -352,8 +352,9 @@ See [message-clarity.md](message-clarity.md#sender-identity) for the stamp and q
 The relay launcher saves the sender name in `STATE/relay_senders/<pid>`.
 It stores the native address, publication time, process start and Linux boot ID in `<pid>.identity`.
 The sender removes the identity file after the relay exits.
-A reply uses the native address only when the relay process matches the saved identity.
-Otherwise, the sender uses the saved name to find the staff member’s current session.
+A reply goes first to the verified live relay.
+If the relay socket is unavailable, the sender checks the current staff session for the saved name.
+Only then can a verified native sender address supply a destination.
 An unreadable registry delays delivery and preserves a known conversation address.
 
 The sender keeps unresolved replies in `STATE/unresolved-replies` and arms a timer for each reply.
@@ -362,6 +363,9 @@ The worker moves a resolved reply to the destination queue.
 At the first check after 15 minutes, it moves an unresolved reply to `STATE/undelivered-replies`.
 It sends the replier one notice with the original text and instructions to send it again.
 An interruption during timer setup uses the same notice and archive.
+The release worker checks replies without a timer at startup.
+A failed replacement check keeps the reply. Each definite delivery failure counts toward the copy limit.
+At the limit, the worker archives the reply and sends the replier one notice with its text.
 
 `send.py drain-sockets` recovers raw `uds__*.sock.jsonl` queue files under a separate `.drain-sockets.lock`, so its relays do not block normal sends. It delivers each message in a recent file (newest entry under 24 hours old) to the live session, marked `Stuck message from <original time>:`. A saved relay sender takes precedence over queued recipient metadata. Each stable recovery ID gets a flushed and fsynced attempt in `STATE/socket-recovery-attempts.jsonl` before relay, then a durable result in `STATE/log.jsonl` before the queue checkpoint. The message log keeps one row per result; attempts do not count as messages. A rerun skips confirmed sends and retries known failures without a second queued copy. An attempt with no result is archived without resending, reports `UNCONFIRMED: stuck reply from <time> to <name> may have arrived; archived, not resent`, and exits 3 once. Its archive checkpoint preserves other unsent entries, and a retry reuses an identical archive instead of copying it. Unresolved or unreadable files stay in place with a report naming the file (exit 3); the drain continues with other files. Files at least 24 hours old move intact to `STATE/socket-queue-archive/`; one line reports the count and oldest and newest message times. Archive names never replace an existing file. `UNCONFIRMED` and `SENT` lines are printed and flushed before removing the queue entry; a rerun may repeat the report without sending again. The old-file summary (`archiving <n> socket queue files: …`) is printed and flushed before any of its files move, so an interrupted move cannot hide the count; a rerun names only the files still to move. `pending` keeps its existing print-and-clear behavior.
 

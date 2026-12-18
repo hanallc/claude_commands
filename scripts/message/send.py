@@ -383,6 +383,7 @@ KeyedMessage = TypedDict(
         "socket_recovery": NotRequired[str],
         "relay_started": NotRequired[str],
         "relay_sender": NotRequired[str],
+        "socket_reply": NotRequired[bool],
         "stable_recipient": NotRequired[str],
         "claude_recipient": NotRequired[QueuedClaudeMailbox],
         "send_order": NotRequired[int],
@@ -418,6 +419,7 @@ UnkeyedMessage = TypedDict(
         "socket_recovery": NotRequired[str],
         "relay_started": NotRequired[str],
         "relay_sender": NotRequired[str],
+        "socket_reply": NotRequired[bool],
         "stable_recipient": NotRequired[str],
         "claude_recipient": NotRequired[QueuedClaudeMailbox],
         "send_order": NotRequired[int],
@@ -940,6 +942,7 @@ class Message:
     relay_membership: staff.StaffSnapshot | None = field(default=None, compare=False, repr=False)
     relay_sender_stamp: SenderStamp | None = field(default=None, compare=False, repr=False)
     kept_batch_text: bool = False
+    socket_reply: bool = field(default=False, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not self.shown_sender:
@@ -1115,6 +1118,10 @@ class RecipientNotReached(Result):
 
 class RelayNotStarted(RecipientNotReached, RelayTransportFailure):
     """The transport failed before the first byte reached the receiver."""
+
+
+class ReplacementPlanFailed(RecipientNotReached):
+    """The first socket missed and the next owner check failed."""
 
 
 class ConfirmedSocketMiss(RecipientNotReached):
@@ -1492,6 +1499,7 @@ class Options(NamedTuple):
     delivery_id: str = ""
     broadcast_retry: bool = False
     kept_batch_text: bool = False
+    socket_reply: bool = False
     kept_entry: QueuedMessage | None = None
     forwarded_kept: bool = False
     peer_receipt: str = ""
@@ -1750,6 +1758,8 @@ def _queue_entry(message: Message, reason: str, at: datetime) -> QueuedMessage:
             "sender_native_id": sender_native_id(message.stamp),
             "from": message.sender,
         }
+    if message.socket_reply:
+        entry["socket_reply"] = True
     return entry
 
 
@@ -4111,19 +4121,27 @@ class NativeRelayReply(NamedTuple):
     address: str
 
 
-def _native_reply(pid: int, sender: str, membership: staff.StaffSnapshot, *, before_ns: int | None = None,
-                  expected_start: str = "") -> NativeRelayReply | ClaudeRoutingFailed:
-    address = relay_reply_address(pid, STATE / "relay_senders", before_ns=before_ns, expected_start=expected_start)
-    with suppress(ValueError):
-        if not isinstance(read_sender_stamp(address), UnavailableSender):
-            return NativeRelayReply(address)
+def _named_reply(sender: str, membership: staff.StaffSnapshot) -> ConversationRecipient | NoRelayReplyMailbox:
     if sender and sender != "send.py":
         owner = membership.by_id(staff.StaffId(sender)) or _conversation_staff_owner(sender, membership)
         member = _checked_staff_recipient(sender, owner)
         if isinstance(member, NoStaffRecipient):
             member = resolve_staff_recipient(sender, membership)
         if isinstance(member, staff.StaffRow) and member.current_session:
-            return NativeRelayReply(SESSION_PREFIX + member.current_session)
+            return ConversationRecipient(machine(), str(member.current_session))
+    return NO_RELAY_REPLY_MAILBOX
+
+
+def _native_reply(pid: int, sender: str, membership: staff.StaffSnapshot, *, before_ns: int | None = None,
+                  expected_start: str = "") -> NativeRelayReply | ClaudeRoutingFailed:
+    named = _named_reply(sender, membership)
+    if isinstance(named, ConversationRecipient):
+        remove_dead_identity(pid, STATE / "relay_senders")
+        return NativeRelayReply(named.address)
+    address = relay_reply_address(pid, STATE / "relay_senders", before_ns=before_ns, expected_start=expected_start)
+    with suppress(ValueError):
+        if not isinstance(read_sender_stamp(address), UnavailableSender):
+            return NativeRelayReply(address)
     return ClaudeRoutingFailed(unit_lookup.ClaudeSocketAbsent("the relay sender has no verified address"))
 
 
@@ -4151,7 +4169,22 @@ def _socket_delivery_plan(message: Message, registry: sessions.RegistryRead,
         return ClaudeRoutingFailed(unit_lookup.SocketUnavailable("the Claude registry is unreadable"))
     if isinstance(pid, NoRelaySocketPid):
         return ClaudeRoutingFailed(unit_lookup.SocketUnavailable(dead_socket_reason(message.to)))
-    return _native_reply(pid, relay_sender(message.to), membership)
+    if Path(path).exists():
+        started = sessions.process_start(pid)
+        identity = live_relay_identity(pid, STATE / "relay_senders")
+        if started and isinstance(identity, RelayIdentity):
+            fallback = _named_reply(identity.sender, membership)
+            recipient = RelayProcessRecipient(machine(), pid, started, fallback)
+            attempt = ClaudeDeliveryAttempt(recipient, pid, started, path)
+            return RelayAttempt(replace(message, claude_attempt=attempt))
+    sender = relay_sender(message.to)
+    named = _named_reply(sender, membership)
+    if isinstance(named, ConversationRecipient):
+        remove_dead_identity(pid, STATE / "relay_senders")
+        plan = _claude_delivery_plan(message, named, registry, records)
+        if isinstance(plan, RelayAttempt):
+            return plan
+    return _native_reply(pid, "", membership)
 
 
 def _current_staff_session(
@@ -4267,11 +4300,13 @@ def relay_socket(message: Message, timeout: float, *,
             mailbox = StaffClaudeRecipient(member.id, ConversationRecipient(machine(), str(member.current_session)))
         plan = _ordinary_claude_delivery_plan(message, mailbox, registry, sessions.running_records(registry))
     except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+        if message.socket_reply:
+            return message, ReplacementPlanFailed("failed", f"{result.detail}; {error}")
         if isinstance(message.acceptance, OrdinarySendAcceptance):
             raise
         return message, RecipientNotReached("failed", f"{result.detail}; {error}")
     if isinstance(plan, ClaudeRoutingFailed):
-        return message, RecipientNotReached("failed", plan.failure.reason)
+        return message, ReplacementPlanFailed("failed", plan.failure.reason)
     address = conversation_recipient(mailbox).address
     if isinstance(plan, SessionIdWithoutLiveRecipient) or plan.message.claude_attempt == attempt:
         return message, ConfirmedSocketMiss("queued", result.detail, receiver=address)
@@ -4449,6 +4484,9 @@ def _keep_relay_reply(message: Message, at: datetime, mailbox: ClaudeMailbox | N
         _write_queue(path, [_new_queue_row(entry)])
         _end_relay_reply(path, entry)
         raise
+    if not armed:
+        path = path.with_name("unarmed-" + path.name)
+        identity = staff.StaffId(RELAY_REPLY_PREFIX + path.stem)
     _write_queue(path, [_new_queue_row(entry)])
     if not armed:
         try:
@@ -4460,12 +4498,16 @@ def _keep_relay_reply(message: Message, at: datetime, mailbox: ClaudeMailbox | N
     return QueuedHandoff("kept", reason)
 
 
-def _end_relay_reply(path: Path, entry: QueuedMessage) -> None:
+def _reply_notice(entry: QueuedMessage, reason: str) -> None:
     if entry["key"] is not None:
         _forget_delivery(entry["key"], entry["to"], datetime.fromisoformat(entry["time"]))
-    entry["kept_id"] = path.stem
     entry["summary"] = "Send this reply again to the current address.\n" + entry["text"]
-    queue_delivery_notice(entry, staff.snapshot(), "has no verified reply address")
+    queue_delivery_notice(entry, staff.snapshot(), reason)
+
+
+def _end_relay_reply(path: Path, entry: QueuedMessage) -> None:
+    entry["kept_id"] = path.stem
+    _reply_notice(entry, "has no verified reply address")
     archive = STATE / "undelivered-replies" / path.name
     archive.parent.mkdir(parents=True, exist_ok=True)
     with suppress(FileNotFoundError):
@@ -4507,6 +4549,7 @@ def _recover_relay_reply(path: Path, at: datetime, registry: sessions.RegistryRe
             return
         address = target.address
     entry["to"] = entry["stable_recipient"] = address
+    entry["socket_reply"] = True
     entry["kept_after_busy"] = True
     entry["kept_id"] = path.stem
     entry["kept_notice_at"] = at.timestamp() + conf.read("send").number("session_batch_minutes") * 60
@@ -10428,7 +10471,7 @@ def claim_kept(member: KeptMember) -> tuple[list[Path], list[QueuedMessage], str
         if len(entries) > 1:
             def group(entry: QueuedMessage) -> tuple[int, str]:
                 key = kept_attempt_key(entry)
-                if (isinstance(member, RemovedStaffMailbox) or (entry["key"] or "").startswith("missing-recipient:")
+                if (entry.get("socket_reply") or isinstance(member, RemovedStaffMailbox) or (entry["key"] or "").startswith("missing-recipient:")
                         or states.get(key, {"last": {}}).get("absence_checks")
                         or states.get(key, {"last": {}}).get("socket_failures")):
                     return 0, key
@@ -10658,7 +10701,18 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         result.outcome == "skipped" and is_once_accepted_skip(result.detail))
     event = "delivered"
     park = False
-    if notice and not accepted:
+    if not accepted and entry.get("socket_reply"):
+        if copies < limit and result.outcome in ("failed", "refused", "absent", "closed"):
+            copies = record_copy(keys, owner)
+        if copies < limit and now() < datetime.fromisoformat(entry["time"]) + timedelta(minutes=15):
+            return EXIT["failed"]
+        assert "kept_id" in entry
+        archive = STATE / "undelivered-replies" / (entry["kept_id"] + ".jsonl")
+        _write_queue(archive, [_new_queue_row(entry)])
+        _reply_notice(entry, "reached the reply delivery limit")
+        accepted = True
+        event = "parked"
+    elif notice and not accepted:
         if copies < limit:
             copies = record_copy(keys, owner)
         if copies < limit:
@@ -11444,7 +11498,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                       once_per_key=options.once_per_key, message_kind=options.message_kind,
                       acceptance=options.acceptance, review_ask=options.review_ask,
                       relay_sender_stamp=resolved.relay_stamp,
-                      kept_batch_text=options.kept_batch_text)
+                      kept_batch_text=options.kept_batch_text, socket_reply=raw_socket or options.socket_reply)
     if claude_route and fixed:
         assert isinstance(mailbox, StaffClaudeRecipient)
         plan = _claude_delivery_plan(message, mailbox, resolved.registry, resolved.running)
@@ -11454,7 +11508,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
     elif claude_route:
         plan = relay_plan(message, resolved.registry, resolved.running, membership, mailbox)
         if isinstance(plan, NativeRelayReply):
-            return _send(options._replace(selection=RosterLookup(plan.address), text=text, file=None), membership=membership)
+            return _send(options._replace(selection=RosterLookup(plan.address), text=text, file=None, socket_reply=True), membership=membership)
     else:
         plan = ClaudeRoutingFailed(unit_lookup.SocketUnavailable("this route does not use a Claude socket"))
     if isinstance(route, QueuedStaffRecipient) and not isinstance(plan, SessionIdWithoutLiveRecipient):
@@ -11980,7 +12034,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                     assert isinstance(attempt, ClaudeDeliveryAttempt) and isinstance(attempt.recipient, StaffClaudeRecipient)
                     return delivery_message, relayed_result._replace(receiver=attempt.recipient.current.address)
                 submitted = isinstance(relayed_result, UncertainRelayDelivery)
-                if (isinstance(relayed_result, (UncertainRelayDelivery, RelayTransportFailure))
+                if (isinstance(relayed_result, (UncertainRelayDelivery, RelayTransportFailure, ReplacementPlanFailed))
                         and _can_keep_transport(options, relay_message, pause_delivery)):
                     relayed_result = QueuedHandoff("kept", relayed_result.detail)
                 elif relayed_result.outcome != "queued":
@@ -12306,6 +12360,11 @@ def release_kept(identity: staff.StaffId, retries: dict[staff.StaffId, float] | 
 
 def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None) -> dict[staff.StaffId, float]:
     mailboxes: set[staff.StaffId] = set()
+    for path in (STATE / "unresolved-replies").glob("unarmed-*.jsonl"):
+        identity = staff.StaffId(RELAY_REPLY_PREFIX + path.stem)
+        request, _ = review_hold.release_request(review_hold.kept_command(identity))
+        request.unlink(missing_ok=True)
+        release_kept(identity, retries)
     notices = restore_kept_notices(mailboxes)
     for identity in sorted(mailboxes):
         request, _ = review_hold.release_request(review_hold.kept_command(identity))
