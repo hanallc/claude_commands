@@ -50,16 +50,17 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from enum import Enum, StrEnum
-from functools import cache, cached_property
+from functools import cache, cached_property, lru_cache
 from hashlib import sha256
 from importlib import import_module
-from itertools import combinations
+from itertools import accumulate, combinations
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, Protocol, TypedDict, TypeVar, cast
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from scripts.production import list_destination
 from scripts.console_text import check as console_text
 from scripts.notify.review import ConsoleDraft
 
@@ -76,7 +77,7 @@ from scripts.production.production_doc import (
     EnrolledPaths, LegacyProduction, ProductionDocument, ProductionPathsError, Refusal, production_field,
     resolve_production_paths,
 )
-from scripts.production import list_exchange
+from scripts.production import list_exchange, list_records
 from scripts.production.item_refs import (
     LIST_ITEM as _LIST_ITEM,
     LIST_NUMBER as _LIST_NUMBER,
@@ -676,8 +677,8 @@ def _named_items(message: str) -> frozenset[str]:
     return frozenset(named)
 
 
-def _text_entry(carrier: Commit, item: str, source: Commit) -> Commit:
-    """A text entry for one item, made from the review lines of the commit that names it."""
+def _entry_cells(source: Commit, item: str) -> tuple[str, str, str]:
+    """The change, check and see words of a text entry for one item of one commit."""
     from scripts.production import delivery_store
 
     lines = entries(source.message)
@@ -686,58 +687,137 @@ def _text_entry(carrier: Commit, item: str, source: Commit) -> Commit:
     hidden = next((entry for entry in lines if isinstance(entry, Invisible)), None)
     if visible is not None:
         step = visible.readiness.step if isinstance(visible.readiness, AfterStep) else ""
-        cells = (visible.change, f"After {step}: {visible.check}" if step else visible.check, visible.see)
-    elif hidden is not None:
-        cells = (f"{delivery_store.NO_VISIBLE_CHANGE}: {hidden.why}", delivery_store.HIDDEN_CHECK, delivery_store.HIDDEN_SEE)
-    else:
-        cells = (f"A change to this item came with no check steps: {source.subject}",
-                 delivery_store.ENTRY_CHECK, delivery_store.ENTRY_SEE)
-    line = SEPARATOR.join((*(_record_cell(cell) for cell in cells), f"item {item}", RECORD_CELL))
+        return visible.change, f"After {step}: {visible.check}" if step else visible.check, visible.see
+    if hidden is not None:
+        return f"{delivery_store.NO_VISIBLE_CHANGE}: {hidden.why}", delivery_store.HIDDEN_CHECK, delivery_store.HIDDEN_SEE
+    return (f"A change to this item came with no check steps: {source.subject}",
+            delivery_store.ENTRY_CHECK, delivery_store.ENTRY_SEE)
+
+
+def _text_entry(carrier: Commit, item: str, source: Commit) -> Commit:
+    """A text entry for one item, made from the review lines of the commit that names it."""
+    line = SEPARATOR.join((*(_record_cell(cell) for cell in _entry_cells(source, item)), f"item {item}", RECORD_CELL))
     return replace(carrier, message=f"{carrier.subject}\n\n{TRAILER}: {line}\n")
 
 
-def completion_entries(commits: list[Commit], valid: Sequence[Commit],
-                       checkpoint_items: Mapping[str, CheckpointWorkItem], saved_items: Collection[str]) -> list[Commit]:
-    """List 2467 rule 1: each (commit, item) pair of a merge has an entry in the same run.
+@dataclass(frozen=True)
+class RequiredPair:
+    """List 2467 rule 1: one (source commit, List item) pair that needs an entry in the run of its merge.
 
-    The items come from trailers, from the item cell of each review line and from the saved row items.
-    A pair that no ready entry covers gets a text entry at once, whatever the subject, visibility or readiness
-    of its review line. A line that waits for a step does not cover its item.
+    A saved row item of the merge has the merge itself as its source.
     """
-    # Only a line that is ready now covers its item; a line that waits for a step adds no entry in this run.
-    # A line with no item cell goes on the trailer items of its commit, else on the item of its checkpoint.
-    covered: set[str] = set()
-    for commit in valid:
-        trailers = {match[1].strip() for match in _WORK_ITEM_LINE.finditer(commit.message)}
-        for entry in entries(commit.message):
-            if not isinstance(entry, Visible) or not isinstance(entry.readiness, ReadyNow):
-                continue
-            if isinstance(entry.work_item, WorkListItem):
-                covered.add(entry.work_item.identity)
-            elif trailers:
-                covered.update(trailers)
-            elif isinstance(item := checkpoint_items.get(commit.sha), WorkListItem):
-                covered.add(item.identity)
-    replaced_by = _replacements(commits)
-    kept = {commit.sha for commit in review_commits(commits)}
-    by_sha = {commit.sha: commit for commit in commits}
+
+    source: str
+    item: str
+
+
+def _inner_merges(repo: Path, commits: Sequence[Commit]) -> list[Commit]:
+    """The merge commits that a merge brought in. Their trailers name items too (astra P1-4)."""
+    ancestry: Mapping[str, tuple[str, ...]] = commits[0].ancestry if commits else {}
+    shas = [sha for sha, parents in ancestry.items() if len(parents) > 1]
+    if not shas:
+        return []
     found: list[Commit] = []
-    added = set(covered)
-    for commit in commits:
-        if commit.sha not in kept:
-            continue
-        # A replaced ancestor keeps only its carried items; an entry on it would be replaced too.
-        named = (_carried_items(commit, replaced_by[commit.sha]) if commit.sha in replaced_by
-                 else _named_items(commit.message))
-        carrier = by_sha[replaced_by[commit.sha].checkpoints[0]] if commit.sha in replaced_by else commit
-        for item in sorted(named - added):
-            added.add(item)
-            found.append(_text_entry(carrier, item, commit))
-    if commits:
-        for item in sorted(set(saved_items) - added):
-            added.add(item)
-            found.append(_text_entry(commits[-1], item, commits[-1]))
+    for record in _git(repo, "log", "--no-walk=unsorted", "--format=%x1e%H %ct%x1f%B", *shas, "--").split("\x1e")[1:]:
+        header, message = record.split("\x1f", 1)
+        sha, stamp = header.split()
+        found.append(Commit(sha, message.split("\n", 1)[0], message, (), int(stamp), ancestry))
     return found
+
+
+def required_pairs(repo: Path, merge: str, commits: Sequence[Commit],
+                   saved_items: Collection[str]) -> tuple[list[RequiredPair], dict[str, Commit]]:
+    """Every (commit, item) pair of a merge, from Git and the saved row items, before any review line filter.
+
+    The items of a commit are its trailers and the item cells of its own review lines; merge commits count.
+    A descendant checkpoint replaces only the items that the checkpoint names itself (astra P1-3).
+    Return the pairs and each source commit by hash.
+    """
+    sources = [*commits, *_inner_merges(repo, commits)]
+    replaced_by = _replacements(list(commits))
+    pairs: list[RequiredPair] = []
+    for commit in sources:
+        items = set(_named_items(commit.message))
+        if commit.sha in replaced_by:
+            items -= replaced_by[commit.sha].items
+        pairs.extend(RequiredPair(commit.sha, item) for item in sorted(items))
+    pairs.extend(RequiredPair(merge, item) for item in sorted(set(saved_items)))
+    return pairs, {commit.sha: commit for commit in sources}
+
+
+def merge_required_pairs(repo: Path, merge: str) -> list[RequiredPair]:
+    """The required pairs of one merge, read from Git and its delivery records alone."""
+    from scripts.production import delivery_store
+
+    return required_pairs(repo, merge, merge_commits(repo, merge),
+                          {saved.item for saved in delivery_store.records_for_merge(merge)})[0]
+
+
+def _line_items(commit: Commit) -> frozenset[str]:
+    """The items that the visible lines of a commit name: the item cell, else the commit trailers."""
+    trailers = {match[1].strip() for match in _WORK_ITEM_LINE.finditer(commit.message)}
+    named: set[str] = set()
+    for entry in entries(commit.message):
+        if isinstance(entry, Visible) and not entry.from_record:
+            named.update({entry.work_item.identity} if isinstance(entry.work_item, WorkListItem) else trailers)
+    return frozenset(named)
+
+
+def _change_identity(change: PublicationChange, listed: Collection[str]) -> str:
+    """The List item that a change goes on: its listed item cell, else its first listed fallback item.
+
+    The writer binds the same way: an item cell that names no List item falls back.
+    """
+    work_item = change.item.work_item
+    if isinstance(work_item, WorkListItem) and work_item.identity in listed:
+        return work_item.identity
+    return next((fallback.identity for fallback in change.item.fallback_items
+                 if isinstance(fallback, WorkListItem) and fallback.identity in listed), "")
+
+
+def missing_pairs(pairs: Sequence[RequiredPair], sources: Mapping[str, Commit],
+                  settled: Iterable[PublicationChange], listed: Collection[str]) -> list[RequiredPair]:
+    """The pairs that no settled change answers (List 2467 rule 1, astra P1-2).
+
+    A unit line answers the pair of its own commit and item, and the pairs on that item of the commits its
+    checkpoint replaces. A pair text entry answers its own pair. A delivery record entry answers the pairs of
+    its item whose commit has no visible line on that item. A saved row item needs one settled change on the
+    item. A pair whose item is not on the List needs no entry: no row can go on it.
+    """
+    answered: set[tuple[str, str]] = set()
+    record_items: set[str] = set()
+    items: set[str] = set()
+    replaced_by = _replacements(list(sources.values()))
+    for change in settled:
+        identity = _change_identity(change, listed)
+        items.add(identity)
+        if change.pair_source:
+            answered.add((change.pair_source, identity))
+        elif change.item.from_record:
+            record_items.add(identity)
+        else:
+            answered.add((change.checkpoint, identity))
+    found: list[RequiredPair] = []
+    for pair in pairs:
+        if pair.item not in listed:
+            continue
+        if pair.source in replaced_by and any((checkpoint, pair.item) in answered
+                                              for checkpoint in replaced_by[pair.source].checkpoints):
+            continue
+        source = sources.get(pair.source)
+        if source is None:
+            if pair.item not in items:
+                found.append(pair)
+        elif (pair.source, pair.item) not in answered and (pair.item in _line_items(source)
+                                                           or pair.item not in record_items):
+            found.append(pair)
+    return found
+
+
+def pair_entries(pairs: Sequence[RequiredPair], sources: Mapping[str, Commit]) -> list[tuple[RequiredPair, Commit]]:
+    """A text entry for each pair, on its own source commit."""
+    return [(pair, _text_entry(sources[pair.source], pair.item, sources[pair.source]))
+            for pair in pairs if pair.source in sources]
 
 
 def _checkpoint_entries(commits: list[Commit]) -> Iterable[tuple[Commit, Visible]]:
@@ -754,16 +834,17 @@ def visible(commits: list[Commit]) -> list[Visible]:
 
 
 def _line_value(doc: Path, *, sources: list[Path] | None = None,
-                lines: list[str] | None = None) -> str | None:
+                lines: Iterable[str] | None = None) -> str | None:
     """The path the doc's Change review line names: its first `quoted` part, else the words before
     any ` — ` note. None when the doc has no line."""
     if sources is not None:
         sources.append(doc)
-    for line in doc.read_text(encoding="utf-8").splitlines() if lines is None else lines:
-        if line.startswith(LIST_HEADER):
-            value = line.removeprefix(LIST_HEADER).strip()
-            quoted = re.match(r"`([^`]+)`", value)
-            return quoted.group(1).strip() if quoted else value.split(" — ")[0].strip()
+    with doc.open(encoding='utf-8') if lines is None else nullcontext(lines) as source:
+        for line in source:
+            if line.startswith(LIST_HEADER):
+                value = line.removeprefix(LIST_HEADER).strip()
+                quoted = re.match(r"`([^`]+)`", value)
+                return quoted.group(1).strip() if quoted else value.split(" — ")[0].strip()
     return None
 
 
@@ -778,17 +859,11 @@ class NoPublicationList(NamedTuple):
 def list_path(doc: Path, *,
               record: staff.StaffSnapshot | None = None, sources: list[Path] | None = None) -> Path | None:
     """Read the document and resolve its review list."""
-    try:
-        lines = doc.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError):
-        if sources is not None:
-            sources.append(doc)
-        raise
-    result = list_path_from_lines(doc, lines, record=record, sources=sources)
+    result = list_path_from_lines(doc, None, record=record, sources=sources)
     return result.path if isinstance(result, ResolvedPublicationList) else None
 
 
-def list_path_from_lines(doc: Path, lines: list[str], *,
+def list_path_from_lines(doc: Path, lines: Iterable[str] | None, *,
                          record: staff.StaffSnapshot | None = None,
                          sources: list[Path] | None = None) -> ResolvedPublicationList | NoPublicationList:
     """Resolve the root showrunner's review list from the document lines.
@@ -1001,12 +1076,17 @@ class _ReadinessCommits:
         self.pending[path] = (subject if rows else previous, count + len(rows))
 
     def commit(self) -> None:
-        for path, (subject, _) in self.pending.items():
+        """Commit each pending list. A committed list leaves pending, so a later commit of this scan skips it."""
+        for path, (subject, _) in list(self.pending.items()):
+            # _commit records its own failure in self.failures; a path with no new failure is committed.
+            _ = self.failures.pop(path, None)
             try:
                 with _list_lock(path):
                     _commit([path], subject, readiness=self)
             except OSError as error:
                 self.failures[path] = next(iter(str(error).splitlines()), type(error).__name__)
+            if path not in self.failures:
+                del self.pending[path]
 
     def report(self) -> None:
         for path, reason in self.failures.items():
@@ -1018,6 +1098,17 @@ class _ReadinessCommits:
 
 def _write_review_table(path: Path, text: str) -> None:
     write_text_atomic(path, text)
+    _refresh_reviewed_ranges(path)
+
+
+def _refresh_reviewed_ranges(path: Path) -> None:
+    # Prepare the offsets on the writer path so the next Review rebuild can skip history.
+    try:
+        with path.open("rb") as source:
+            stamp = record_store.stat_stamp(os.fstat(source.fileno()))
+            _ = _index_reviewed_ranges(path, source.read(), stamp)
+    except (OSError, UnicodeError, ChangeReviewError):
+        pass
 
 
 def _review_path_record(path: Path) -> Path:
@@ -1601,6 +1692,9 @@ def _publish_review_files(updates: Mapping[Path, bytes | None], source: Path) ->
             for parent in dict.fromkeys(path.parent for path in changed):
                 sync_folder(parent)
             yield
+            for path in replacements:
+                if path.name.startswith(PREFIX) and path.suffix == '.md':
+                    _refresh_reviewed_ranges(path)
         except BaseException as error:
             failures: list[str] = []
             for path in reversed(changed):
@@ -1617,6 +1711,10 @@ def _publish_review_files(updates: Mapping[Path, bytes | None], source: Path) ->
                 raise ReviewStateRestoreFailed(
                     f"{error}. Could not restore the review state. " + " ".join(failures)) from error
             raise
+
+        finally:
+            if list_writes := tuple(path for path in changed if path.parent.name == "list" and path.suffix == ".md"):
+                _list_items_api().publish_list_replacements(list_writes)
 
 
 def _join_paths(folder: Path, old: str, new: str) -> tuple[Path, Path]:
@@ -1920,7 +2018,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                 readiness: _ReadinessCommits | None = None, bind_items: bool = False, request_id: str = "",
                 automatic_image: str = "", requested_item: WorkListItem | NoWorkListItem = NoWorkListItem.UNNAMED,
                 requester: staff.StaffId | list_exchange.Nate | RoutedChangeRequester = RoutedChangeRequester.OWNER,
-                rehearsal: ListRehearsal | None = None) -> list[str]:
+                rehearsal: ListRehearsal | None = None, settled: list[PublicationChange] | None = None) -> list[str]:
     """Add changes to To review with fixed staff IDs from record.
 
     owners supplies production documents; producers supplies fixed staff IDs for plain Visible changes.
@@ -1928,6 +2026,8 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
     added_at puts the time of day after the date in the Merged cell.
     requested_item identifies the explicit item for a manual add retry.
     rehearsal runs the same write on its copy of the list and saves nothing else (List 2649).
+    settled receives each change that has its row after the write: a new row, a filled entry or a covering row.
+    A change that waits for a step or for its image is not settled (List 2467 rule 1).
     """
     if not changes:
         return []
@@ -1961,9 +2061,11 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         journal["requester"] = requester
 
     filled: list[str] = []
+    settled_indices: list[int] = []
 
     def write(lines: list[str]) -> list[str]:
         filled.clear()
+        settled_indices.clear()
         if request_id:
             for candidate in (path, *(other for other in path.parent.glob(f"{PREFIX}*.md") if other != path)):
                 try:
@@ -1980,31 +2082,59 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         # Two commits of one merge can carry the same line for one item; the first one takes the row.
         # A line with no item cell takes its checkpoint's item later, so its checkpoint stands for the item.
         lines_taken: set[tuple[str, str, str, str]] = set()
-        for index, change in enumerate(changes):
+        for index in _fill_order(changes, existing, repo):
+            change = changes[index]
+            if isinstance(change, PublicationChange) and change.entry_fill:
+                # add-entries: the line fills the entry of its item that has no check steps, else it does nothing.
+                try:
+                    fill = _enrich_entry(path, lines, change.item, merged)
+                except ChangeReviewError as error:
+                    # A line image that is gone stops only this fill; the entry waits and the other rows go on.
+                    on_image_problem(change, str(error))
+                    continue
+                if fill:
+                    filled.append(fill)
+                settled_indices.append(index)
+                continue
             if isinstance(change, PublicationChange):
                 work_item = change.item.work_item
                 line = (change.item.change, change.item.how(), change.item.image,
                         work_item.identity if isinstance(work_item, WorkListItem) else change.checkpoint)
                 if line in lines_taken:
+                    settled_indices.append(index)
                     continue
+                if change.pair_source:
+                    # A pair text entry: only a row of its merge with its own words on its item covers it.
+                    if _pair_row(existing, change.item, merged):
+                        settled_indices.append(index)
+                        continue
                 # List 2649: only a row of its own merge on its own item covers a record entry.
-                if change.item.from_record:
+                elif change.item.from_record:
                     if change in covered or _entry_row(existing, change.item, merged):
+                        settled_indices.append(index)
                         continue
                 elif (change in covered or (not merge_changes and _covered(existing, change, repo))
                         or _brought_by_another_row(existing, change, repo, merged)):
+                    settled_indices.append(index)
+                    continue
+                # An entry with no check steps takes the unit's line, also when nate approved its picture (List 2607).
+                ready = not isinstance(change.item.readiness, AfterStep) or on_hold is None
+                if (ready and not change.item.from_record
+                        and (fill := _enrich_entry(path, lines, change.item, merged)) is not None):
+                    if fill:
+                        filled.append(fill)
+                    settled_indices.append(index)
                     continue
                 if (approved := image_store.approved_at(change.item.image)) is not None:
                     print(f"covered: image {change.item.image} approved {approved.astimezone(user_zone()):%Y-%m-%d}")
+                    settled_indices.append(index)
                     continue
                 if isinstance(change.item.readiness, AfterStep) and on_hold is not None:
                     on_hold(change)
                     continue
-                if not change.item.from_record and (fill := _enrich_entry(path, lines, change.item, merged)) is not None:
-                    if fill:
-                        filled.append(fill)
-                    continue
-                existing.append({"Change": change.item.change, "Merged": merged})
+                existing.append({"Change": change.item.change, "Merged": merged,
+                                 **({ITEM: change.item.work_item.identity} if change.pair_source
+                                    and isinstance(change.item.work_item, WorkListItem) else {})})
                 lines_taken.add(line)
             selected.append(index)
         if not selected:
@@ -2021,6 +2151,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                     raise
                 on_image_problem(change, str(error))
         selected = list(row_images)
+        settled_indices.extend(selected)
         if not selected:
             return []
         if rank:
@@ -2062,6 +2193,10 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                             and isinstance(change.producer, UnknownProducer) and change.unit_name)
         return rows
 
+    def report_settled() -> None:
+        if settled is not None:
+            settled.extend(change for index in settled_indices if isinstance(change := changes[index], PublicationChange))
+
     def what(rows: list[str]) -> str:
         if not rows:
             return "no new rows"
@@ -2102,7 +2237,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
             publication.path.parent.mkdir(parents=True, exist_ok=True)
             write_bytes_atomic(publication.path, json.dumps(journal).encode(), mode=0o600)
         try:
-            write_text_atomic(path, text)
+            _write_review_table(path, text)
         except AtomicDurabilityUnconfirmed as error:
             visible = [WrittenReviewRow(path, row) for row in [*filled, *pending_rows]]
             raise ReviewListDurabilityUnconfirmed(path, visible, error) from error
@@ -2119,6 +2254,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         if lines != before:
             _sort(path, lines)
             write_text_atomic(copy, "".join(lines))
+        report_settled()
         return [*filled, *rehearsed]
     links_saved = False
     try:
@@ -2152,6 +2288,7 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         raise
     for name in sorted(unregistered):
         print(f"change review: no staff row for unit {name}; Producer stays empty")
+    report_settled()
     # A unit line that filled the entry its merge added before the push reports that row as written.
     return [*filled, *pending_rows]
 
@@ -2269,11 +2406,11 @@ def _bind_written_items(path: Path, text: str, rows: list[str], production: Path
     return _PublishedItemBindings([linked.get(row_id(row), row) for row in rows], not errors, warnings)
 
 
-def image_path(identity: str) -> str:
+def image_path(identity: str, *, root: Path | None = None) -> str:
     """Return the public path of a change row's image, or an empty string."""
     if not identity:
         return ""
-    return image_store.change_image(change_routing.review_root(), identity)
+    return image_store.change_image(change_routing.review_root() if root is None else root, identity)
 
 
 def _require_row_image(identity: str, row: str) -> None:
@@ -2375,6 +2512,14 @@ def _merge_covered(rows: list[dict[str, str]], changes: Sequence[PublicationChan
     return covered
 
 
+def _pair_row(rows: Iterable[dict[str, str]], item: Visible, merged: str) -> bool:
+    """Whether a row of this merge has the words of a pair text entry on its item (List 2467 rule 1)."""
+    named = item.work_item.identity if isinstance(item.work_item, WorkListItem) else ""
+    change = _plain(_cell(item.change))
+    return bool(named) and any(_of_merge(row.get("Merged", ""), merged) and _plain(row.get(ITEM, "")) == named
+                               and _plain(row.get("Change", "")) == change and not _withdrawn(row) for row in rows)
+
+
 def _entry_row(rows: Iterable[dict[str, str]], item: Visible, merged: str) -> bool:
     """Whether a row of this merge is linked on the item of a record entry."""
     named = item.work_item.identity if isinstance(item.work_item, WorkListItem) else ""
@@ -2439,12 +2584,29 @@ def _enrich_entry(path: Path, lines: list[str], item: Visible, merged: str) -> s
             cells.update({"Change": _cell(item.change), CHECK: _cell(item.how()),
                           "Merged": _HASH.sub(lambda _: merged, cells.get("Merged", ""), count=1)})
             if item.image:
-                cells[IMAGE] = _row_image(item.image, cells.get("#", ""))
+                cells[IMAGE] = _entry_image(item.image, _plain(cells.get(IMAGE, "")), cells.get("#", ""))
             filled = _row(path, columns, cells)
             lines[index] = filled + ("\n" if lines[index].endswith("\n") else "")
             return filled
         return ""
     return None
+
+
+def _entry_image(line_image: str, entry_image: str, row: str) -> str:
+    """The picture of a filled entry: the line's image, else the picture that a merge tool put on the entry.
+
+    A commit trailer cannot change, so a replaced picture on the entry stands for a line image that is gone.
+    Each later scan then finds the merge done and does not read the gone image again (List 2467).
+    """
+    try:
+        return _row_image(line_image, row)
+    except ChangeReviewError:
+        if entry_image:
+            return _row_image(entry_image, row)
+        # An entry is text only, so a picture that nate approved and the store let go leaves the cell empty.
+        if image_store.approved_at(line_image) is not None:
+            return ""
+        raise
 
 
 def _held(columns: list[str], rows: list[str], changes: list[Visible], merged: str) -> str:
@@ -2806,6 +2968,10 @@ class PublicationChange:
     producer: staff.StaffId | UnknownProducer
     checkpoint: str
     unit_name: str
+    # List 2467 rule 1: the source commit of a pair text entry. Only a row with its own words covers it.
+    pair_source: str = ""
+    # add-entries: the line only fills the entry of its item that has no check steps; it never adds a row.
+    entry_fill: bool = False
 
 
 def producer_at(directory: Path, record: staff.StaffSnapshot) -> staff.StaffId | UnknownProducer:
@@ -3268,6 +3434,27 @@ def record_commits(merge: str, commits: Sequence[Commit], covered: Collection[st
     return found
 
 
+def _fill_order(changes: Sequence[Visible | PublicationChange], rows: list[dict[str, str]], repo: Path) -> list[int]:
+    """The order of the changes: other changes first, then the fills that no row holds, then the other fills.
+
+    An entry takes the line that is not on a list yet before a line that another row already shows.
+    """
+    def rank(index: int) -> int:
+        change = changes[index]
+        if not isinstance(change, PublicationChange) or not change.entry_fill:
+            return 0
+        return 2 if _covered(rows, change, repo) else 1
+
+    return sorted(range(len(changes)), key=rank)
+
+
+def _entry_fills(merge: str, fills: Sequence[tuple[str, str, str]], commits: Sequence[Commit]) -> list[Commit]:
+    """The commits of a merge whose valid unit lines fill its entries; add-entries names them for a merge on main."""
+    wanted = {sha for filled, _, sha in fills if filled == merge}
+    return [commit for commit in review_commits([commit for commit in commits if commit.sha in wanted])
+            if not problem(commit.subject, commit.message, commit.files, timestamp=commit.timestamp)]
+
+
 def _single_commit(repo: Path, sha: str) -> Commit:
     """A fast track lands as one commit, not a merge; its record entry rides on that commit."""
     stamp, message = _git(repo, "show", "-s", "--format=%ct%x1f%B", sha, "--").split("\x1f", 1)
@@ -3299,6 +3486,21 @@ def entry_keys(paths: Iterable[Path] | None = None) -> set[tuple[str, str]]:
             # A row with an empty Item cell is not linked to an item, so it is no entry (Opus read point 1).
             # A withdrawn row, such as an entry taken back, links nothing, so a rerun adds the entry again.
             if found is not None and (item := _plain(row.get(ITEM, ""))) and not _withdrawn(row):
+                keys.add((item, found[0][:SHORT]))
+    return keys
+
+
+def unfilled_entries(paths: Iterable[Path] | None = None) -> set[tuple[str, str]]:
+    """Each (item, merge hash) whose To review entry still has the words of a record, with no check steps."""
+    if paths is None:
+        folder = lists_directory()
+        paths = sorted(folder.glob(PREFIX + "*.md")) if folder.is_dir() else []
+    keys: set[tuple[str, str]] = set()
+    for path in paths:
+        for row in review_snapshot(path).pending:
+            found = _HASH.search(row.get("Merged", ""))
+            if (found is not None and (item := _plain(row.get(ITEM, ""))) and not _withdrawn(row)
+                    and record_entry(row.get(CHECK, ""), hidden=False)):
                 keys.add((item, found[0][:SHORT]))
     return keys
 
@@ -3497,7 +3699,7 @@ class _BackfillLinkStamp(Protocol):
 
 class _BackfillListItem(Protocol):
     @property
-    def destination(self) -> investigation.ListDestination: ...
+    def destination(self) -> list_destination.ListDestination: ...
 
     @property
     def keeper(self) -> staff.StaffId: ...
@@ -3529,9 +3731,9 @@ class _ListItemsAPI(Protocol):
 
     def change_item_links(self) -> dict[str, tuple[str, ...]]: ...
 
-    def link_published_change(self, destination: investigation.ListDestination, key: str) -> None: ...
+    def link_published_change(self, destination: list_destination.ListDestination, key: str) -> None: ...
 
-    def unlink_published_change(self, destination: investigation.ListDestination, key: str) -> None: ...
+    def unlink_published_change(self, destination: list_destination.ListDestination, key: str) -> None: ...
 
     def prepare_published_change_move(self, key: str, separate_id: str, work_id: str) -> _PublishedListMove: ...
 
@@ -3545,9 +3747,11 @@ class _ListItemsAPI(Protocol):
     def likely_type(self, title: str, commit_subjects: Iterable[str] = ()) -> StrEnum: ...
 
     def file_change_verdict_report(self, saved_identity: str, key: str, words: str, *, title: str
-                                   ) -> investigation.ListDestination | investigation.NoListDestination: ...
+                                   ) -> list_destination.ListDestination | investigation.NoListDestination: ...
 
     def apply_linked_change_fault(self, keeper: staff.StaffId, identity: str, key: str, attempt: str, words: str) -> None: ...
+
+    def publish_list_replacements(self, paths: Iterable[Path]) -> None: ...
 
     def remap_change_item_keys(self, names: change_routing.ListRowRemap,
                                original_keys: Mapping[str, str],
@@ -3558,10 +3762,6 @@ class _ListItemsAPI(Protocol):
     def lock_change_backfill(self) -> AbstractContextManager[None]: ...
 
     def change_backfill_keeper(self) -> staff.StaffId: ...
-
-    def folder(self, keeper: staff.StaffId) -> Path: ...
-
-    def list_folder_identity(self, keeper: staff.StaffId) -> Path: ...
 
     def reserve_change_backfill_numbers(self, keeper: staff.StaffId, count: int, occupied: Collection[str]) -> list[int]: ...
 
@@ -4158,7 +4358,7 @@ def _save_backfill_backup(folder: Path, rows: list[_ApprovedBackfillRow]) -> Non
     table_paths = sorted({Path(row["path"]) for row in rows})
     list_paths = {list_items.change_backfill_item_path(staff.StaffId(target["keeper"]), row["preview"]["item"])
                   for row in rows if (target := row["target"])["kind"] == "existing"}
-    list_paths.update(list_items.folder(keeper) / name for name in (".next-number", ".list-allocation-only"))
+    list_paths.update(list_records.folder(keeper) / name for name in (".next-number", ".list-allocation-only"))
     files: dict[str, _BackfillSavedFile] = {}
     for path in [*table_paths, *sorted(list_paths)]:
         if (content := _backfill_file_bytes(path)) is not None:
@@ -4236,10 +4436,9 @@ def _backfill_reverse_state(pair: _BackfillPair, records: _BackfillListRecords, 
         return _BackfillLinkState.CHANGED
     if item is None:
         return _BackfillLinkState.BEFORE if target["kind"] == "new" else _BackfillLinkState.CHANGED
-    list_items = _list_items_api()
     if (item.created != pair.created
             or item.keeper != pair.keeper and
-            list_items.list_folder_identity(item.keeper) != list_items.list_folder_identity(pair.keeper)):
+            list_records.list_folder_identity(item.keeper) != list_records.list_folder_identity(pair.keeper)):
         return _BackfillLinkState.CHANGED
     stamp = item.link_stamp(pair.key)
     linked = pair.key in item.reviews
@@ -4325,7 +4524,7 @@ def _publish_backfill_list(updates: Mapping[Path, bytes | None]) -> None:
 def _write_backfill(backup: _BackfillBackup, journal_path: Path, tables: _BackfillTables) -> list[_BackfillRow]:
     keeper = _list_items_api().change_backfill_keeper()
     if keeper != backup["keeper"]:
-        raise ChangeReviewError("The List keeper changed after backup. Create a new backup.")
+        raise ChangeReviewError("The List producer changed after backup. Create a new backup.")
     tables.require_unique()
     records = _BackfillListRecords.read()
     if journal_path.exists():
@@ -4645,8 +4844,11 @@ def _edit_write(path: Path, row: str, item: Visible | KeepRowText, image: str) -
         columns, index = _to_review(path, lines, row)
         cells = dict(zip(columns, _table_cells(lines[index], columns)))
         current_image = _plain(cells.get(IMAGE, ""))
-        _require_row_image(image or current_image, row)
-        resolved_image = _row_image(image or current_image, row)
+        # List 2607: a record entry is text only, so its check steps can go on it with no image.
+        entry = not image and not current_image and record_entry(_plain(cells.get(CHECK, "")), hidden=False)
+        if not entry:
+            _require_row_image(image or current_image, row)
+        resolved_image = "" if entry else _row_image(image or current_image, row)
         _add_column(path, lines, SECTION, IMAGE)
         columns, index = _to_review(path, lines, row)
         cells = dict(zip(columns, _table_cells(lines[index], columns)))
@@ -4938,7 +5140,7 @@ def _verdict_write(
                 saved = _plain(cells.get(ITEM, ""))
                 destination = _list_items_api().file_change_verdict_report(
                     saved, f"{_owner(path)}/{row}", words.strip(), title=title)
-                identity = f"L{destination.number}" if isinstance(destination, investigation.ListDestination) else ""
+                identity = f"L{destination.number}" if isinstance(destination, list_destination.ListDestination) else ""
                 if identity == saved:
                     return
                 _add_column(path, lines, REVIEWED, ITEM)
@@ -5172,6 +5374,7 @@ def move_producer(previous: staff.StaffId, owner: staff.StaffId, *, write: bool)
             try:
                 for path, lines in updates.items():
                     write_bytes_atomic(path, "".join(lines).encode("utf-8"))
+                    _refresh_reviewed_ranges(path)
                     published.append(path)
             finally:
                 if published:
@@ -5207,11 +5410,215 @@ class ReviewListSnapshot:
     owner_rows: list[dict[str, str]] = field(default_factory=list)
 
 
+class ReviewedRowRange(NamedTuple):
+    first: int
+    end: int
+    identity: str
+    active: bool
+
+
+class ReviewedRanges(NamedTuple):
+    prefix_end: int
+    rows: tuple[ReviewedRowRange, ...]
+    pending: tuple[ReviewedRowRange, ...]
+
+
+ALL_REVIEW_ROWS: frozenset[str] = frozenset()
+
+
+def _reviewed_ranges_path(path: Path) -> Path:
+    name = sha256(os.fsencode(path.resolve())).hexdigest()
+    return record_store.state_root() / 'counts' / 'change-review-ranges-v2' / f'{name}.json'
+
+
+class ReviewedIndexStatus(Enum):
+    MISSING = "no index for this list"
+    STALE = "index for an older revision"
+    INVALID = "unreadable or malformed index"
+
+
+class PreparedReviewedList(NamedTuple):
+    revision: record_store.FileStamp
+    ranges: ReviewedRanges | Exception
+
+
+type PreparedReviewedRanges = dict[Path, PreparedReviewedList]
+_prepared_reviewed_ranges: ContextVar[PreparedReviewedRanges] = ContextVar('prepared_reviewed_ranges')
+
+
+@lru_cache(maxsize=128)
+def _prepare_reviewed_ranges(path: Path, stamp: record_store.FileStamp) -> ReviewedRanges:
+    ranges = _saved_reviewed_ranges(path, stamp)
+    if isinstance(ranges, ReviewedRanges):
+        return ranges
+    with path.open('rb') as source:
+        data = source.read()
+        if record_store.stat_stamp(os.fstat(source.fileno())) != stamp or record_store.file_stamp(path) != stamp:
+            raise record_store.ReviewSourceRevisionChanged(f'The Change Review list changed during indexing: {path}')
+        return _index_reviewed_ranges(path, data, stamp)
+
+
+def prepare_reviewed_ranges(paths: Iterable[Path]) -> PreparedReviewedRanges:
+    """Prepare the row positions or read failure for each list revision."""
+    prepared: PreparedReviewedRanges = {}
+    for path in paths:
+        stamp = record_store.MISSING_STAMP
+        try:
+            stamp = record_store.file_stamp(path)
+            if stamp != record_store.MISSING_STAMP:
+                prepared[path] = PreparedReviewedList(stamp, _prepare_reviewed_ranges(path, stamp))
+        except record_store.ReviewSourceRevisionChanged:
+            raise
+        except (OSError, UnicodeError, ChangeReviewError) as error:
+            if isinstance(error, FileNotFoundError) and stamp != record_store.MISSING_STAMP:
+                raise record_store.ReviewSourceRevisionChanged(str(path)) from error
+            prepared[path] = PreparedReviewedList(stamp, error)
+    return prepared
+
+
+@contextmanager
+def supplied_reviewed_ranges(prepared: PreparedReviewedRanges) -> Generator[None]:
+    token = _prepared_reviewed_ranges.set(prepared)
+    try:
+        yield
+    finally:
+        _prepared_reviewed_ranges.reset(token)
+
+
+def _saved_reviewed_ranges(path: Path, stamp: record_store.FileStamp) -> ReviewedRanges | ReviewedIndexStatus:
+    try:
+        saved = cast(object, json.loads(_reviewed_ranges_path(path).read_bytes()))
+    except FileNotFoundError:
+        return ReviewedIndexStatus.MISSING
+    except (OSError, ValueError, RecursionError):
+        return ReviewedIndexStatus.INVALID
+    if not isinstance(saved, list):
+        return ReviewedIndexStatus.INVALID
+    index = cast(list[object], saved)
+    if len(index) != 4:
+        return ReviewedIndexStatus.INVALID
+    recorded, prefix_end, rows, pending = index
+    size = stamp[3]
+    if not isinstance(recorded, list):
+        return ReviewedIndexStatus.INVALID
+    revision = cast(list[object], recorded)
+    if len(revision) != len(stamp) or any(type(value) is not int for value in revision):
+        return ReviewedIndexStatus.INVALID
+    if revision != list(stamp):
+        return ReviewedIndexStatus.STALE
+    if not isinstance(prefix_end, int) or not 0 <= prefix_end <= size:
+        return ReviewedIndexStatus.INVALID
+    reviewed_ranges = _read_row_ranges(rows, prefix_end, size)
+    pending_ranges = _read_row_ranges(pending, 0, prefix_end)
+    if isinstance(reviewed_ranges, ReviewedIndexStatus) or isinstance(pending_ranges, ReviewedIndexStatus):
+        return ReviewedIndexStatus.INVALID
+    return ReviewedRanges(prefix_end, reviewed_ranges, pending_ranges)
+
+
+def _read_row_ranges(rows: object, previous: int, size: int) -> tuple[ReviewedRowRange, ...] | ReviewedIndexStatus:
+    if not isinstance(rows, list):
+        return ReviewedIndexStatus.INVALID
+    result: list[ReviewedRowRange] = []
+    for row in cast(list[object], rows):
+        if not isinstance(row, list):
+            return ReviewedIndexStatus.INVALID
+        fields = cast(list[object], row)
+        if len(fields) != 4:
+            return ReviewedIndexStatus.INVALID
+        first, end, identity, active = fields
+        if (not isinstance(first, int) or not isinstance(end, int) or not previous <= first < end <= size
+                or not isinstance(identity, str) or not isinstance(active, bool)):
+            return ReviewedIndexStatus.INVALID
+        result.append(ReviewedRowRange(first, end, identity, active))
+        previous = end
+    return tuple(result)
+
+
+def _index_reviewed_ranges(path: Path, data: bytes, stamp: record_store.FileStamp) -> ReviewedRanges:
+    """Index row positions without storing the row contents."""
+    raw = data.splitlines(keepends=True)
+    lines = [line.decode('utf-8') for line in raw]
+    offsets = list(accumulate(map(len, raw), initial=0))
+    prefix_end = len(data)
+    reviewed: tuple[ReviewedRowRange, ...] = ()
+    if any(line.strip() == REVIEWED for line in lines):
+        columns, first, end = _table(path, lines, REVIEWED)
+        prefix_end = offsets[first]
+        reviewed = _table_row_ranges(lines, offsets, columns, first, end)
+    columns, first, end = _table(path, lines, SECTION)
+    pending = _table_row_ranges(lines, offsets, columns, first, end) if offsets[end] <= prefix_end else ()
+    ranges = ReviewedRanges(prefix_end, reviewed, pending)
+    if stamp[3] == len(data) and record_store.file_stamp(path) == stamp:
+        try:
+            write_bytes_atomic(_reviewed_ranges_path(path), json.dumps((stamp, *ranges)).encode(), mode=0o600)
+        except OSError:
+            pass
+    return ranges
+
+
+def _table_row_ranges(lines: list[str], offsets: list[int], columns: list[str],
+                      first: int, end: int) -> tuple[ReviewedRowRange, ...]:
+    result: list[ReviewedRowRange] = []
+    verdict = columns.index('Verdict') if 'Verdict' in columns else len(columns)
+    for index in range(first, end):
+        cells = _table_cells(lines[index], columns)
+        identity = _plain(cells[0]) if len(cells) == len(columns) else ''
+        has_verdict = verdict < len(cells) and bool(_plain(cells[verdict]))
+        result.append(ReviewedRowRange(offsets[index], offsets[index + 1], identity, not identity or not has_verdict))
+    return tuple(result)
+
+
+def _listed_review_text(path: Path, *, include_reviewed: bool, selected_rows: frozenset[str]) -> str:
+    """Read To review and the requested ranges of Reviewed."""
+    prepared = _prepared_reviewed_ranges.get(None)
+    try:
+        source = path.open('rb', buffering=0)
+    except FileNotFoundError:
+        if prepared is not None and path in prepared:
+            raise record_store.ReviewSourceRevisionChanged(str(path)) from None
+        return BODY
+    with source:
+        stamp = record_store.stat_stamp(os.fstat(source.fileno()))
+        if prepared is None:
+            ranges = _prepare_reviewed_ranges(path, stamp)
+        else:
+            saved = prepared.get(path)
+            if saved is None or saved.revision != stamp:
+                raise record_store.ReviewSourceRevisionChanged(str(path))
+            if isinstance(saved.ranges, Exception):
+                raise saved.ranges
+            ranges = saved.ranges
+        parts: list[bytes] = []
+        offset = 0
+        if selected_rows:
+            for row in ranges.pending:
+                if row.identity and row.identity not in selected_rows:
+                    parts.append(source.read(row.first - offset))
+                    offset = source.seek(row.end)
+        parts.append(source.read(ranges.prefix_end - offset))
+        for row in ranges.rows:
+            if _include_reviewed_range(row, include_reviewed, selected_rows):
+                _ = source.seek(row.first)
+                parts.append(source.read(row.end - row.first))
+        if record_store.stat_stamp(os.fstat(source.fileno())) != stamp or record_store.file_stamp(path) != stamp:
+            raise record_store.ReviewSourceRevisionChanged(str(path))
+    return b''.join(parts).decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
+
+
+def _include_reviewed_range(row: ReviewedRowRange, include_reviewed: bool, selected_rows: frozenset[str]) -> bool:
+    if not row.identity:
+        return True
+    return (not selected_rows or row.identity in selected_rows) if include_reviewed else row.active
+
+
 def review_snapshot(path: Path, *, include_reviewed: bool = True, collect_owners: bool = False,
-                    skipped_row: Callable[[str, ChangeReviewError], None] | None = None) -> ReviewListSnapshot:
+                    skipped_row: Callable[[str, ChangeReviewError], None] | None = None,
+                    selected_rows: frozenset[str] = ALL_REVIEW_ROWS) -> ReviewListSnapshot:
     """Read selected tables and retain only owner fields from excluded history."""
     owner_rows: list[dict[str, str]] = []
-    if include_reviewed or not path.exists():
+    if not collect_owners and (not include_reviewed or selected_rows):
+        text = _listed_review_text(path, include_reviewed=include_reviewed, selected_rows=selected_rows)
+    elif include_reviewed or not path.exists():
         text = read(path)
     else:
         lines: list[str] = []
@@ -6078,12 +6485,51 @@ class CompletedStep:
 
 @dataclass(frozen=True)
 class AddBeforePush:
-    """List 2607: add the change of each named merge to its item before main moves; a failure stops the push."""
+    """List 2607: add the change of each named merge to its item before main moves; a failure stops the push.
+
+    fills names (merge, item, commit) for a merge that main already has: the unit line of that commit fills the
+    entry of that item, because no later push brings it (add-entries).
+    """
 
     merges: tuple[str, ...]
+    fills: tuple[tuple[str, str, str], ...] = ()
 
 
 _READINESS_SCAN = ReadinessScan()
+
+
+def _scan_record(production: Path, merge_branch: str, suffix: str) -> Path:
+    """The record file of the readiness scans of one production and merge branch."""
+    key = sha256(f"{production.expanduser().resolve()}\0{merge_branch}".encode()).hexdigest()
+    return change_routing.review_root() / ".change-review-scanned" / f"{key}{suffix}"
+
+
+class _ImageRefusals:
+    """The image refusals that a readiness scan reported, so that a later scan does not report them again.
+
+    A merge with a refused image still waits: when its image comes back, a later scan writes its row.
+    A rehearsal reads the record and does not write to it.
+    """
+
+    def __init__(self, production: Path, merge_branch: str, *, keep: bool) -> None:
+        self.path: Path = _scan_record(production, merge_branch, ".image-refusals.txt")
+        self.keep: bool = keep
+        try:
+            self.reported: set[str] = set(self.path.read_text(encoding="utf-8").splitlines())
+        except FileNotFoundError:
+            self.reported = set()
+
+    def first(self, checkpoint: str, image: str) -> bool:
+        """Record the refusal of the image of a checkpoint; False when a scan reported it before."""
+        entry = f"{checkpoint}\t{image}"
+        if entry in self.reported:
+            return False
+        self.reported.add(entry)
+        if self.keep:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("a", encoding="utf-8") as saved:
+                _ = saved.write(f"{entry}\n")
+        return True
 
 
 class _ScannedMerges:
@@ -6097,8 +6543,7 @@ class _ScannedMerges:
     """
 
     def __init__(self, production: Path, merge_branch: str) -> None:
-        key = sha256(f"{production.expanduser().resolve()}\0{merge_branch}".encode()).hexdigest()
-        self.path: Path = change_routing.review_root() / ".change-review-scanned" / f"{key}.txt"
+        self.path: Path = _scan_record(production, merge_branch, ".txt")
         self.done: dict[str, tuple[str, tuple[Path, ...]]] = {}
         self.finished: list[tuple[str, str, tuple[Path, ...]]] = []
         self._rows: dict[Path, dict[str, list[dict[str, str]]]] = {}
@@ -6177,6 +6622,10 @@ class _ScannedMerges:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self.path.open("a", encoding="utf-8") as saved:
                 _ = saved.write("".join(lines))
+            # A later save of this scan skips the merges this save wrote.
+            for line in lines:
+                merge, short, *paths = line.rstrip("\n").split("\t")
+                self.done[merge] = (short, tuple(map(Path, paths)))
         return len(lines)
 
 
@@ -6196,9 +6645,24 @@ class ScanLimit:
     left: int = 0
     # List 2467 rule 1: a fetch or item link failure of this scan. The publisher then exits nonzero.
     incomplete: list[str] = field(default_factory=list[str])
+    # Called once, when the lists hold the merges of this run and the record has them; older merges come after.
+    published: Callable[[], None] | None = None
 
     def over(self) -> bool:
         return time.monotonic() >= self.stop_at
+
+
+def _publish_own_merges(commits: _ReadinessCommits, scanned: _ScannedMerges, limit: ScanLimit) -> None:
+    """Commit and record the merges of this run before the scan reads older merges.
+
+    The publisher can be killed at its deadline. After this step a kill loses only older merges, which the next
+    merge run reads.
+    """
+    commits.commit()
+    failed = {*commits.failures, *commits.unbound}
+    limit.recorded += scanned.save(failed)
+    if not failed and not limit.incomplete and limit.published is not None:
+        limit.published()
 
 
 class _Exclusions:
@@ -6321,7 +6785,7 @@ def list_ready_rows(repo: Path, production: Path, merge_branch: str, *,
     if scanned is not None:
         recorded = scanned.save({*commits.failures, *commits.unbound})
         if limit is not None:
-            limit.recorded = recorded
+            limit.recorded += recorded
             limit.incomplete.extend(f"the item links of {path} were not saved" for path in sorted(commits.unbound))
     return rows
 
@@ -6405,6 +6869,7 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
     if scanned is not None:
         merges = [entry for entry in merges if not scanned.skips(entry.split("\t", 1)[0])]
     waiting: set[str] = set()
+    refusals = _ImageRefusals(production, merge_branch, keep=rehearsal is None) if scanned is not None else None
     record = staff.snapshot() if record is None else record
     own_list = _line_value(production)
     scoped: set[Path] = set()
@@ -6434,9 +6899,13 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
     if limit is not None:
         # The merges of this run come first, so the time limit can cut only older work (List 2607, astra P1-2).
         merges = sorted(merges, key=lambda entry: entry.split("\t", 1)[0] not in limit.required)
+    own_published = False
     for entry in merges:
         merge, subject = entry.split("\t", 1)
         if limit is not None:
+            if merge not in limit.required and not own_published and scanned is not None:
+                own_published = True
+                _publish_own_merges(commit_report, scanned, limit)
             if limit.over() and merge not in limit.required:
                 limit.left += 1
                 continue
@@ -6468,14 +6937,7 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
             valid_commits = [commit for commit in review_commits(write_commits)
                              if not problem(commit.subject, commit.message, commit.files, timestamp=commit.timestamp)]
             valid_commits.extend(record_commits(merge, write_commits, _covered_items(valid_commits, checkpoint_items)))
-            from scripts.production import delivery_store
-
-            valid_commits.extend(completion_entries(
-                write_commits, valid_commits, checkpoint_items,
-                {saved.item for saved in delivery_store.records_for_merge(merge)}))
         commits_by_sha = {commit.sha: commit for commit in commits}
-        routed: dict[tuple[Path, Path], list[PublicationChange]] = {}
-        merge_changes: dict[Path, list[PublicationChange]] = {}
         noted: set[str] = set()
 
         def note(change: PublicationChange) -> None:
@@ -6515,50 +6977,124 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                     producers[checkpoint] = checkpoint_owner
                 parents = ancestry[checkpoint]
                 checkpoint = parents[0] if parents else ""
-        for change in publication_changes(valid_commits, production, record=record, known_producer=producer,
-                                          recorded_producers=producers, checkpoint_items=checkpoint_items):
-            readiness = change.item.readiness
-            if isinstance(selection, CompletedStep) and isinstance(readiness, AfterStep) and readiness.step == selection.step:
-                matched_step = True
-            owner_doc = credited(change.source.production if isinstance(change.source, UnitSource) else production, record)
-            path = review_list if review_list is not None else list_path(owner_doc, record=record)
-            if path is None:
-                path = list_path(production, record=record)
-            if path is None:
-                continue
-            routed.setdefault((path, owner_doc), []).append(change)
-            merge_changes.setdefault(path, []).append(change)
         def image_problem(change: PublicationChange, reason: str) -> None:
-            commit = commits_by_sha[change.checkpoint]
-            print(f"{short}: {commit.sha[:SHORT]} {commit.subject}: {reason}", file=sys.stderr)
+            commit = commits_by_sha.get(change.checkpoint)
+            words = f"{commit.sha[:SHORT]} {commit.subject}" if commit is not None else change.checkpoint[:SHORT]
+            # A refusal is reported in the scan that finds it first (List 2467).
+            if refusals is None or refusals.first(change.checkpoint, change.item.image):
+                print(f"{short}: {words}: {reason}", file=sys.stderr)
             # A change that waits for its image gets its row on a later scan.
             waiting.add(merge)
 
-        for (path, owner_doc), changes in routed.items():
-            selected = changes
-            if isinstance(selection, CompletedStep):
-                selected = [change for change in changes if isinstance(change.item.readiness, AfterStep)
-                            and change.item.readiness.step == selection.step]
-            stamp = now()
+        written_paths: list[Path] = []
+
+        def write_changes(changes: Sequence[PublicationChange]) -> list[PublicationChange]:
+            """Route and write the changes. Return each change that has its row."""
+            nonlocal matched_step
+            routed: dict[tuple[Path, Path], list[PublicationChange]] = {}
+            merge_changes: dict[Path, list[PublicationChange]] = {}
+            for change in changes:
+                readiness = change.item.readiness
+                if isinstance(selection, CompletedStep) and isinstance(readiness, AfterStep) and readiness.step == selection.step:
+                    matched_step = True
+                owner_doc = credited(change.source.production if isinstance(change.source, UnitSource) else production, record)
+                path = review_list if review_list is not None else list_path(owner_doc, record=record)
+                if path is None:
+                    path = list_path(production, record=record)
+                if path is None:
+                    continue
+                routed.setdefault((path, owner_doc), []).append(change)
+                merge_changes.setdefault(path, []).append(change)
+            settled: list[PublicationChange] = []
+            for (path, owner_doc), routed_changes in routed.items():
+                selected = routed_changes
+                if isinstance(selection, CompletedStep):
+                    selected = [change for change in routed_changes if isinstance(change.item.readiness, AfterStep)
+                                and change.item.readiness.step == selection.step]
+                stamp = now()
+                try:
+                    derived = review_list is None or bool(own_list and Path(own_list).expanduser().absolute() == path.absolute())
+                    with _ready_target(path, record, derived=derived) as target:
+                        written = append_rows(target, selected, stamp.date(), short, owner_doc, record=record, repo=repo,
+                                              on_hold=note if isinstance(selection, ReadinessScan) else None,
+                                              merge_changes=merge_changes[path], added_at=stamp,
+                                              on_image_problem=image_problem, readiness=commit_report, bind_items=True,
+                                              rehearsal=rehearsal, settled=settled)
+                except ReviewListDurabilityUnconfirmed as error:
+                    raise ReviewListDurabilityUnconfirmed(path, [*rows, *error.written_rows], error) from error
+                except (ChangeReviewError, OSError, UnicodeError) as error:
+                    raise ReviewListWriteFailed(path, rows, error) from error
+                rows.extend(WrittenReviewRow(target, row) for row in written)
+                written_paths.append(target)
+                if rehearsal is None:
+                    close_confirmed_hidden(target, written, merge, production, stamp.date())
+            return settled
+
+        def changes_of(entry_commits: list[Commit]) -> list[PublicationChange]:
+            return publication_changes(entry_commits, production, record=record, known_producer=producer,
+                                       recorded_producers=producers, checkpoint_items=checkpoint_items)
+
+        settled = write_changes(changes_of(valid_commits))
+        if isinstance(selection, AddBeforePush) and (fills := _entry_fills(merge, selection.fills, write_commits)):
+            # The entries are on their items now, so the unit's lines fill them in a second write.
+            filling = changes_of(fills)
+            items = {sha: item for filled, item, sha in selection.fills if filled == merge}
+            settled.extend(write_changes([replace(change, item=replace(change.item, work_item=WorkListItem(items[change.checkpoint])),
+                                                  entry_fill=True)
+                                          for change in filling if change.checkpoint in items]))
+        if isinstance(selection, ReadinessScan):
+            # List 2467 rule 1: every (commit, item) pair of the merge gets its entry in this run. Text entries
+            # answer the pairs that no written row answers; a pair still missing after them fails the run.
+            from scripts.production import delivery_store
+
+            saved_items = {saved.item for saved in delivery_store.records_for_merge(merge)}
+            pairs, sources = required_pairs(repo, merge, write_commits, saved_items)
             try:
-                derived = review_list is None or bool(own_list and Path(own_list).expanduser().absolute() == path.absolute())
-                with _ready_target(path, record, derived=derived) as target:
-                    written = append_rows(target, selected, stamp.date(), short, owner_doc, record=record, repo=repo,
-                                          on_hold=note if isinstance(selection, ReadinessScan) else None,
-                                          merge_changes=merge_changes[path], added_at=stamp, on_image_problem=image_problem,
-                                          readiness=commit_report, bind_items=True, rehearsal=rehearsal)
-            except ReviewListDurabilityUnconfirmed as error:
-                raise ReviewListDurabilityUnconfirmed(path, [*rows, *error.written_rows], error) from error
-            except (ChangeReviewError, OSError, UnicodeError) as error:
-                raise ReviewListWriteFailed(path, rows, error) from error
-            rows.extend(WrittenReviewRow(target, row) for row in written)
-            if rehearsal is None:
-                close_confirmed_hidden(target, written, merge, production, stamp.date())
+                listed = frozenset(_list_items_api().change_backfill_records().items)
+            except (ChangeReviewError, OSError, ValueError) as error:
+                # An unreadable List leaves the pairs unproven: a merge run that needs this merge holds, and a
+                # plain scan reports the List item elsewhere.
+                if limit is not None and merge in limit.required:
+                    problem_text = f"{short}: cannot read the List to check entries: {error}"
+                    print(f"change review: {problem_text}", file=sys.stderr)
+                    limit.incomplete.append(problem_text)
+                listed = None
+            missing = [] if listed is None else missing_pairs(pairs, sources, settled, listed)
+            if missing and listed is not None:
+                entries_now: list[PublicationChange] = []
+                for pair, entry in pair_entries(missing, sources):
+                    # Each entry is its own publication, so no checkpoint of the merge replaces it.
+                    entries_now.extend(replace(change, pair_source=pair.source) for change in changes_of([entry]))
+                saved_missing = {pair.item for pair in missing if pair.source not in sources}
+                entries_now.extend(change for change in changes_of(record_commits(merge, write_commits))
+                                   if _change_identity(change, listed) in saved_missing)
+                settled.extend(write_changes(entries_now))
+                missing = missing_pairs(pairs, sources, settled, listed)
+            if limit is not None and merge in limit.required:
+                # Read the lists back: a merge of this run finishes only with an entry for each pair and an item
+                # on each of its rows.
+                problems = [f"{short}: no entry for item {pair.item} of {pair.source[:SHORT]}" for pair in missing]
+                problems.extend(f"{short}: row {number} has no item" for number in _unbound_rows(written_paths, short))
+                for problem_text in problems:
+                    print(f"change review: {problem_text}", file=sys.stderr)
+                limit.incomplete.extend(problems)
+        routed_paths = written_paths
         if scanned is not None and merge not in waiting:
-            scanned.finished.append((merge, short, tuple(dict.fromkeys(path for path, _ in routed))))
+            scanned.finished.append((merge, short, tuple(dict.fromkeys(routed_paths))))
+    if limit is not None and not own_published and scanned is not None:
+        _publish_own_merges(commit_report, scanned, limit)
     if isinstance(selection, CompletedStep) and not matched_step:
         raise ChangeReviewError(f"{selection.merged}: no change waits for step {selection.step!r}; no row added")
     return rows
+
+
+def _unbound_rows(paths: Iterable[Path], merged: str) -> list[str]:
+    """Read the lists back: each row of the merge with an empty Item cell (List 2467 rule 1, astra P1-6)."""
+    found: list[str] = []
+    for path in dict.fromkeys(paths):
+        found.extend(f"{_owner(path)}/{row.get('#', '')}" for row in review_rows(path)
+                     if _of_merge(row.get("Merged", ""), merged) and not _plain(row.get(ITEM, "")) and not _withdrawn(row))
+    return found
 
 
 def _changes(text: str) -> list[dict[str, str]]:
@@ -7019,7 +7555,7 @@ def batch(file: Path) -> list[str]:
             except (ChangeReviewError, OSError, ValueError) as error:
                 raise ChangeReviewError(f"batch item {index}: {error}") from error
         for path, lines in changed.items():
-            write_text_atomic(path, "".join(lines))
+            _write_review_table(path, "".join(lines))
         owners: dict[str, int] = {}
         for item in items:
             owner = _owner(item.path)

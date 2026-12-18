@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, Protocol, TypedDict, Unpack, cast
 
 from scripts.lib import operation_deadline, process_group
-from scripts.production import codex_hard_stop, development_roles
+from scripts.production import codex_hard_stop, development_roles, duty_alert
 
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.process_stop import ProcessLifetime
@@ -99,8 +99,10 @@ OPERATOR_CLAUDE_ROUTE_END = datetime.max.replace(tzinfo=timezone.utc)
 
 def quota_test_role() -> str:
     """Return the test role only when HOME and the quota state are private."""
+    from scripts.production import staff
+
     name = os.environ.get(QUOTA_TEST_ROLE, "")
-    if not development_roles.is_test_role(name):
+    if not name:
         return ""
     try:
         login_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
@@ -110,6 +112,12 @@ def quota_test_role() -> str:
         if quota_state.state_path().resolve() == live_state.resolve():
             return ""
     except (KeyError, OSError, RuntimeError):
+        return ""
+    try:
+        member = staff.local_snapshot().resolve_member_reference(name)
+    except (OSError, RuntimeError):
+        return name
+    if isinstance(member, staff.StaffRow) and not development_roles.is_test_kind(member.kind):
         return ""
     return name
 
@@ -616,20 +624,38 @@ def showrunners_now() -> list[Showrunner]:
         return []
 
 
-def recipients(config: Config, here: str | None = None) -> list[str]:
+@dataclass(frozen=True)
+class QuotaRecipient:
+    address: str
+    duty: duty_alert.Recipient | None = None
+
+    def message(self, text: str) -> str:
+        return self.duty.message(text) if self.duty is not None else text
+
+
+def recipients(config: Config, here: str | None = None) -> list[QuotaRecipient]:
     """Recipients for five-hour, Claude no-room and blocked next-head notices."""
     from scripts.message import send
     from scripts.production import staff
 
     membership = staff.snapshot()
     test_role = quota_test_role()
-    names = [*config["always"], *(runner["name"] for runner in showrunners_now() if runner["session"])]
+    duty = config["always"]
+    try:
+        standing = duty_alert.recipient(duty, membership)
+    except (OSError, ValueError) as error:
+        print(f"quota-alert: cannot route {duty}: {' '.join(str(error).splitlines())}", file=sys.stderr)
+        standing = None
+    standing_address = standing.address if standing is not None else ""
+    names = [runner["name"] for runner in showrunners_now() if runner["session"]]
+    if standing is not None:
+        names.insert(0, standing_address)
     excluded = send.staff_named(here, membership) if here and not here.startswith("uds:") else None
-    found: list[str] = []
+    found: dict[str, QuotaRecipient] = {}
     identities: set[str] = set()
     for target in names:
         member = send.staff_named(target, membership) if not target.startswith("uds:") else None
-        if test_role and (not isinstance(member, staff.StaffRow) or not development_roles.is_test_role(member.name)):
+        if test_role and (not isinstance(member, staff.StaffRow) or not development_roles.is_test_kind(member.kind)):
             continue
         if isinstance(member, staff.StaffRow):
             if isinstance(excluded, staff.StaffRow) and member.id == excluded.id:
@@ -637,14 +663,14 @@ def recipients(config: Config, here: str | None = None) -> list[str]:
             if member.id in identities:
                 continue
             identities.add(member.id)
-            address = target if target.startswith("session:") else str(member.id)
+            address = target if target == standing_address or target.startswith("session:") else str(member.id)
         elif target.startswith(("session:", "uds:")):
             address = target
         else:
             raise ValueError(f"{target}: no staff recipient")
-        if address != here and address not in found:
-            found.append(address)
-    return found
+        if address != here:
+            _ = found.setdefault(address, QuotaRecipient(address, standing if address == standing_address else None))
+    return list(found.values())
 
 
 def _normalize_notice_text(notice: ZeroEpisodeNotice) -> None:
@@ -708,8 +734,10 @@ def _worker_mode_text(active: bool) -> str:
 def _broadcast_worker_mode(active: bool, *, stop_on_entry: bool) -> bool:
     """Announce the mode after the state lock closes.
 
-    Each producer in `no_worker_mode_fyi` gets one copy marked as information only.
+    The duty in `no_worker_mode_fyi` gets one copy for information only.
     """
+    from scripts.production import staff
+
     def notice() -> list[str]:
         text = _worker_mode_text(active)
         return [*(("--here",) if test_role else ()), "--from", NO_WORKER_MODE_SENDER, "--showrunners", text, "--units", text]
@@ -722,14 +750,16 @@ def _broadcast_worker_mode(active: bool, *, stop_on_entry: bool) -> bool:
     else:
         started = _start_detached("no-worker mode broadcast", "production/broadcast.py", notice)
     try:
-        producers = conf.read("accounts").text("no_worker_mode_fyi").split()
-    except conf.Unusable as error:
+        value = conf.read("accounts").text("no_worker_mode_fyi")
+        if value:
+            duty = duty_alert.parse("no_worker_mode_fyi", value)
+            members = staff.snapshot()
+            recipient = duty_alert.recipient(duty, members)
+            member = members.by_id(recipient.staff_id)
+            if not test_role or member is not None and development_roles.is_test_kind(member.kind):
+                _ = _start_detached(f"no-worker mode FYI to {recipient.address}", _fyi(recipient, active))
+    except (OSError, ValueError) as error:
         print(f"quota-alert: no-worker mode FYI failed: {' '.join(str(error).split())}")
-        producers = []
-    for producer in producers:
-        if test_role and not development_roles.is_test_role(producer):
-            continue
-        _ = _start_detached(f"no-worker mode FYI to {producer}", _fyi(producer, active))
     if active and stop_on_entry:
         _start_worker_stop(["stop"])
     return started
@@ -765,11 +795,12 @@ def _worker_stop_due(state: State, *, mode_before: bool) -> bool:
     return False
 
 
-def _fyi(producer: str, active: bool) -> Callable[[], list[str]]:
+def _fyi(recipient: duty_alert.Recipient, active: bool) -> Callable[[], list[str]]:
     def command() -> list[str]:
-        return session_send.send_argv(*(("--here",) if quota_test_role() else ()), "--to", producer, "--from", NO_WORKER_MODE_SENDER,
-                                     "--text", f"{NO_WORKER_MODE_FYI} {_worker_mode_text(active)}",
-                                     urgent=False, python_interpreter=session_send.PYTHON_LAUNCHER)
+        return session_send.send_argv(*(("--here",) if quota_test_role() else ()), "--to", recipient.address,
+                                      "--from", NO_WORKER_MODE_SENDER,
+                                      "--text", recipient.message(f"{NO_WORKER_MODE_FYI} {_worker_mode_text(active)}"),
+                                      urgent=False, python_interpreter=session_send.PYTHON_LAUNCHER)
     return command
 
 
@@ -964,23 +995,19 @@ def close_recovered(state: State, notes: list[AgentNote], threshold: float,
 
 
 def registry_assignments(text: str | None = None) -> dict[str, str]:
-    """Read the family for each assignment and canonical role profile."""
+    """Read the active family for each role profile."""
     if text is None:
         text = models_registry.registry_text()
     rows = registry_rows.configuration_rows(text)
-    approved = registry_rows.approved_role_form(text)
-    assignments = {row.key: row.value for row in rows if row.section == "assignments" and row.key}
+    assignments: dict[str, str] = {}
     for row in rows:
         if row.section != "roles" or not row.key:
             continue
         role = registry_rows.parse_role_key(row.key)
         if role.setting != "model":
             continue
-        if approved:
-            _, name = registry_rows.role_write_address(role, role_first=True, approved=True)
-            assignments[name] = models_registry.parse_role_profiles(row.value)[0].family
-        else:
-            assignments[role.encoded().removesuffix(".model")] = row.value.partition(":")[0]
+        _, name = registry_rows.role_write_address(role)
+        assignments[name] = models_registry.parse_role_profiles(row.value)[0].family
     return assignments
 
 
@@ -1258,7 +1285,7 @@ def claude_next_move_push(note: AgentNote, now: datetime) -> QuotaNotice:
         if not {"units", "showrunners"}.intersection(_claude_move_groups(roles)):
             return QuotaStatusNote(note.label, "no units or showrunners use this account")
         description = _claude_reminder_roles(note, roles, now)
-    except (role_map.RoleMapUnavailable, next_moves.NextMoveError, UnicodeError) as error:
+    except (role_map.RoleMapUnavailable, next_moves.NextMoveError, registry_rows.ObsoleteRoleSection, UnicodeError) as error:
         return QuotaStatusNote(note.label, str(error))
     if description is None:
         return QuotaStatusNote(note.label, "what happens next is set up")
@@ -1427,7 +1454,7 @@ def notify_blocked_next_move(group: str, target: str, entry_id: str, reason: Blo
                              now: datetime) -> bool:
     config = load_config()
     text = blocked_next_move_line(group, target, entry_id, reason)
-    return deliver_notice([Job("", recipient, text, "account move blocked")
+    return deliver_notice([Job("", recipient.address, recipient.message(text), "account move blocked")
         for recipient in recipients(config)], now.isoformat())
 
 
@@ -1571,15 +1598,15 @@ class ScheduledWorkersMove:
 type WorkersMoveTarget = next_moves.CodexWorkersTarget | next_moves.ClaudeWorkersTarget | next_moves.WorkersToClaude
 
 
+def _worker_default_profiles() -> tuple[models_registry.RoleProfile, ...]:
+    text = models_registry.registry_text()
+    profiles = registry_rows.role_values(text).get(("roles", "worker.model"))
+    return models_registry.parse_role_profiles(profiles) if profiles is not None else ()
+
+
 def _worker_family() -> str:
-    path = models_registry.registry_path()
-    text = models_registry.registry_text(path)
-    if registry_rows.approved_role_form(text):
-        snapshot = models_registry.ConfigurationSources(path, text, registry_rows.configuration_rows(text))
-        setting = models_registry.role_setting(snapshot, "worker", "", "model")
-        return models_registry.parse_role_profiles(setting.value)[0].family if isinstance(setting, models_registry.RoleSettingValue) else ""
-    assignments = registry_assignments(text)
-    return assignments.get("direct", assignments.get("worker.implement", ""))
+    profiles = _worker_default_profiles()
+    return profiles[0].family if profiles else ""
 
 
 def _set_worker_family(family: Literal["codex", "claude"]) -> WorkerFamilyKept | None:
@@ -1594,11 +1621,9 @@ def _set_worker_family(family: Literal["codex", "claude"]) -> WorkerFamilyKept |
 
 
 def _worker_default_kept(family: Literal["codex", "claude"]) -> WorkerFamilyKept | None:
-    text = models_registry.registry_text()
-    if registry_rows.approved_role_form(text) and (row := registry_rows.rows(text).get(("roles", "worker"))) is not None:
-        profiles = models_registry.parse_role_profiles(row.value)
-        if all(profile.family != family for profile in profiles):
-            return WorkerFamilyKept(f"# kept [roles] worker on {profiles[0].family}: no {family} pair for direct.impl")
+    profiles = _worker_default_profiles()
+    if profiles and all(profile.family != family for profile in profiles):
+        return WorkerFamilyKept(f"# kept [roles] worker on {profiles[0].family}: no {family} pair for direct.impl")
     return None
 
 
@@ -2496,7 +2521,7 @@ def _worker_cleanup_target(row: staff.StaffRow, record: staff.StaffSnapshot,
 
 
 def _worker_processes(leaders: dict[ProcessLifetime, PendingWorkerOwner]) -> dict[ProcessLifetime, str]:
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader, herdr
     from scripts.herdr.herdr_types import HerdrFailure
 
     owners = {leader: pending["session"] for leader, pending in leaders.items() if "session" in pending}
@@ -2509,7 +2534,7 @@ def _worker_processes(leaders: dict[ProcessLifetime, PendingWorkerOwner]) -> dic
             except TimeoutError:
                 break
             try:
-                native = herdr.native_process(leader.pid, "codex")
+                native = pane_reader.native_process(leader.pid, "codex")
                 operation_deadline.check()
                 if native.started == leader.start:
                     owners[leader] = native.current_identity
@@ -3331,6 +3356,8 @@ def _send_claude_expiry(note: AgentNote, readings: list[run_out.Reading],
     roles = note.get_list("role")
     try:
         description = _claude_reminder_roles(note, roles, now)
+    except registry_rows.ObsoleteRoleSection as error:
+        return [f"quota Claude expiry {label}: {error}"]
     except (next_moves.NextMoveError, UnicodeError):
         return []
     if description is None or silence.active() or not alert_allowed("quota.claude_expiry"):

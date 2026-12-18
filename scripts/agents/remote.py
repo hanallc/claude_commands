@@ -11,13 +11,15 @@ import os
 import shlex
 import socket
 import subprocess
+from collections.abc import Callable
+from tempfile import TemporaryFile
 from threading import Lock
-from typing import Literal, TypedDict, final
+from typing import IO, Literal, TypedDict, cast, final
 
 from scripts.lib.machines import MachineAlias as MachineAlias, MachineNameRefused as MachineNameRefused
 from scripts.lib.machines import machine_alias as machine_alias, other_machine as other_machine
 from scripts.lib.machines import this_machine as this_machine
-from scripts.lib import conf
+from scripts.lib import conf, peer_reach
 
 
 class TimeLimit(TypedDict):
@@ -97,6 +99,7 @@ def run_remote(
     *,
     cancellation: RemoteCallCancellation | None = None,
     propagate_timeout: bool = False,
+    progress: Callable[[str], None] | None = None,
 ) -> tuple[int, str]:
     """Read the remote shutdown.py status from its trailer. Report a timeout as exit 255 by default."""
     arguments = " ".join(shlex.quote(argument) for argument in args)
@@ -106,14 +109,22 @@ def run_remote(
     if arguments:
         remote_command += f" {arguments}"
     remote_command += '; printf "rc=%s\\n" $?'
-    try:
-        command = ["ssh", "-o", "BatchMode=yes", other_machine(), remote_command]
-        timeout = limit["seconds"] if limit["kind"] == "time limit" else None
+    timeout = limit["seconds"] if limit["kind"] == "time limit" else None
+
+    def call(command: list[str]) -> peer_reach.Reply:
+        if progress is not None:
+            if stdin or cancellation is not None or timeout is not None:
+                raise ValueError("Stream progress only for a call without input or a time limit.")
+            return _stream_progress(command, progress)
         if cancellation is None:
             completed = subprocess.run(command, input=stdin, capture_output=True,
                                        text=True, timeout=timeout, check=False)
         else:
             completed = cancellation.run(command, stdin, timeout)
+        return completed.returncode, completed.stdout, completed.stderr
+
+    try:
+        returncode, output, _ = peer_reach.run(other_machine(), [remote_command], call)
     except subprocess.TimeoutExpired:
         if propagate_timeout:
             raise
@@ -121,8 +132,7 @@ def run_remote(
     except OSError:
         return 255, ""
 
-    output = completed.stdout
-    if completed.returncode == 255:
+    if returncode == 255:
         return 255, output.rstrip("\n")
     lines = output.splitlines()
     trailer = next(
@@ -136,3 +146,19 @@ def run_remote(
     except ValueError:
         return 255, "\n".join(lines[:trailer])
     return status, "\n".join(lines[:trailer])
+
+
+def _stream_progress(command: list[str], progress: Callable[[str], None]) -> peer_reach.Reply:
+    with TemporaryFile(mode="w+t") as errors:
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=errors, text=True, errors="replace") as child:
+            assert child.stdout is not None
+            output: list[str] = []
+            for line in cast(IO[str], child.stdout):
+                if line.startswith("pause-progress "):
+                    progress(line.rstrip("\n"))
+                else:
+                    output.append(line)
+            code = child.wait()
+        _ = errors.seek(0)
+        return code, "".join(output), errors.read()

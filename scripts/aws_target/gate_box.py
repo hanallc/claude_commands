@@ -391,7 +391,7 @@ try:
             output.write(f'gate_pid={os.getpid()}\n')
     except OSError:
         pass
-    # bob, List 542 choice c: the box suites stay in memory; its root disk is too slow for them.
+    # The producer, List 542 choice c: the box suites stay in memory; its root disk is too slow for them.
     suite_location = gate_runner.GateBoxParent(build_folders.configured_gate_root())
     with log.open('w') as output, contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
         cpu_started = busy_cpu_seconds()
@@ -415,6 +415,10 @@ try:
             if recording:
                 from scripts.test_times.module_run import RECORD_USED_READS
                 os.environ[RECORD_USED_READS] = '1'
+            import_options = {}
+            if 'imports' in gate_request:
+                from scripts.production.gate_modules import read_import_paths
+                import_options['imports'] = read_import_paths(gate_request['imports'])
             gate = gate_runner.run_suites(repo, gate_runner.box_type_dirs(gate_request.get('type_dirs', ()),
                                                                           gate_request.get('type_checker', '')),
                                         full=gate_request.get('full', False), machine=machine,
@@ -422,7 +426,7 @@ try:
                                         time_limit=gate_runner.gate_record.GateTimeLimit(deadline_s),
                                         module_time_limit_s=links['module_time_limit_s'],
                                         selected=gate_runner.SelectedModules(tuple(gate_request['modules'])),
-                                        mode=gate_runner.SuiteMode(links['mode']))
+                                        mode=gate_runner.SuiteMode(links['mode']), **import_options)
             result['history_limit_stopped'] = history_sets_deadline and bool(gate.time_limit_report)
             if gate.time_limit_report:
                 deadline = 'history limit' if history_sets_deadline else 'request lifetime'

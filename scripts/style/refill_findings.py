@@ -172,17 +172,33 @@ class FindingResults:
     def load(self, finding: str, view: str, identity: object,
              available: Callable[[tuple[str, ...]], bool],
              approved: Callable[[Path], bool]) -> StoredFindingProof | UnstoredFact:
-        row = cast(tuple[str, int, str, str, str] | None, self.facts.connection.execute(
-            "SELECT f.input_identity,f.dirty_version,r.result,f.objects,f.approvals FROM refill_findings f "
-            + "JOIN refill_finding_results r ON r.digest=f.result WHERE f.consumer_key=?",
-            (self.key(finding, view),)).fetchone())
-        if row is None or row[0] != input_identity((FINDING_RESULT_VERSION, identity)) or row[1]:
+        return self._load(finding, view, identity, available, approved, "r.result")
+
+    def load_follow_outcome(self, finding: str, identity: object,
+                            available: Callable[[tuple[str, ...]], bool],
+                            approved: Callable[[Path], bool]) -> StoredFindingProof | UnstoredFact:
+        """Read the outcome without sending the source proof to Python."""
+        result = ("CASE json_extract(r.result,'$.tuple[0].type') "
+                  + "WHEN 'scripts.style.style_ledger.DeclarationInPlace' THEN 'in_place' "
+                  + "WHEN 'scripts.style.style_ledger.DeclarationNotRead' THEN 'not_read' "
+                  + "ELSE json_extract(r.result,'$.tuple[0]') END")
+        return self._load(finding, "synced", identity, available, approved, result)
+
+    def _load(self, finding: str, view: str, identity: object,
+              available: Callable[[tuple[str, ...]], bool],
+              approved: Callable[[Path], bool], result: str) -> StoredFindingProof | UnstoredFact:
+        row = cast(tuple[str, str, str] | None, self.facts.connection.execute(
+            f"SELECT {result},f.objects,f.approvals FROM refill_findings f "
+            + "JOIN refill_finding_results r ON r.digest=f.result "
+            + "WHERE f.consumer_key=? AND f.input_identity=? AND f.dirty_version=0",
+            (self.key(finding, view), input_identity((FINDING_RESULT_VERSION, identity)))).fetchone())
+        if row is None:
             return UnstoredFact()
-        objects = tuple(cast(list[str], json.loads(row[3])))
-        approvals = tuple((path, answer) for path, answer in cast(list[tuple[str, bool]], json.loads(row[4])))
+        objects = tuple(cast(list[str], json.loads(row[1])))
+        approvals = tuple((path, answer) for path, answer in cast(list[tuple[str, bool]], json.loads(row[2])))
         if not available(objects) or any(approved(Path(path)) != answer for path, answer in approvals):
             return UnstoredFact()
-        return StoredFindingProof(row[2], objects, approvals)
+        return StoredFindingProof(row[0], objects, approvals)
 
     def store(self, finding: str, view: str, identity: object, result: object,
               versions: tuple[tuple[str, int], ...], edges: tuple[tuple[str, str, str], ...],

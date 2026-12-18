@@ -24,17 +24,22 @@ import unittest
 from unittest import mock
 
 from scripts.alerts import active, switch
-from scripts.aws_target import (aws_target, aws_trial, deploy, key_refusal, ledger, plan_identity, price_days,
+from scripts.aws_target import (aws_target, aws_trial, cloud_gate, deploy, key_refusal, ledger, plan_identity, price_days,
                                 quota_requests, run_cost, spot_table)
 from scripts.aws_target.aws_cli import AwsUnavailable, aws_error_code
 from scripts.aws_target.controller_lock import LEDGER_MIGRATION_PENDING, LedgerWriterFenced, ledger_writer
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT
 from scripts.aws_target.test_machines import machine_entries
-from scripts.aws_target.ledger_test_support import AwsSettingsFixture, CostFixture, account_fixture_path, instant, write_settled_bill
+from scripts.aws_target.ledger_test_support import (
+    AwsSettingsFixture, CostFixture, account_fixture_path, git_only, instant, write_settled_bill,
+)
 from scripts.build_targets import target_config
 from scripts.buildlog import cli
 from scripts.lib import atomic_file, conf
-from scripts.lib.file_lock import exclusive
+from scripts.lib.file_lock import LockResult, exclusive
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.production import staff
+from scripts.production.staff_test_support import duty_holder_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production.fixture_conf_keys import python_key_reads
 
@@ -610,9 +615,13 @@ class HoursGapPolicyTests(CostFixture):
                                        ('HELD: waits for review', 4, False)):
             with self.subTest(header=header):
                 answer = subprocess.CompletedProcess(['send.py'], code, header + '\n', '')
-                with (mock.patch.object(switch, 'allowed', return_value=True),
-                      mock.patch.object(subprocess, 'run', return_value=answer)):
+                holder = duty_holder_fixture(staff.Duty.AWS_COST_CHANGES)
+                with (mock.patch.object(staff, 'snapshot', return_value=staff.StaffSnapshot((holder,))),
+                      mock.patch.object(switch, 'allowed', return_value=True),
+                      mock.patch.object(subprocess, 'run', return_value=answer) as send):
                     self.assertEqual(aws_target.send_hours_gap('fixture notice', 5), accepted)
+                command = cast(list[str], send.call_args.args[0])
+                self.assertEqual(command[command.index('--to') + 1], f'staff:{holder.id}')
 
     def test_unreadable_settlement_policy_sends_no_gap_notice(self) -> None:
         self.remove('cost_explorer_unchanged_reads')
@@ -622,6 +631,38 @@ class HoursGapPolicyTests(CostFixture):
         notice.assert_not_called()
         self.assertIn('AWS bill settlement unavailable', errors.getvalue())
         self.assertIn('cost_explorer_unchanged_reads', errors.getvalue())
+
+    def test_aws_notices_name_the_missing_duty_for_the_console_owner(self) -> None:
+        holder = duty_holder_fixture(staff.Duty.AWS_GATE_FAULTS)
+        owner = replace(holder, duties=())
+        _ = write_config_fixture(conf.path('console'), f'owner.default={owner.id}\n')
+        answer = subprocess.CompletedProcess([], 0, 'SENT: fixture', '')
+        with (mock.patch.object(staff, 'snapshot', return_value=staff.StaffSnapshot((owner,))),
+              mock.patch.object(switch, 'allowed', return_value=True),
+              mock.patch.object(subprocess, 'run', return_value=answer) as send):
+            self.assertTrue(aws_target.send_hours_gap('fixture cost', 5))
+            self.assertTrue(aws_target.send_cpu_gate_image_notice(conf.read(self.settings), 'fixture image', urgent=True))
+        for call, duty in zip(send.call_args_list, (staff.Duty.AWS_COST_CHANGES, staff.Duty.AWS_GATE_FAULTS), strict=True):
+            command = cast(list[str], call.args[0])
+            self.assertEqual(command[command.index('--to') + 1], f'staff:{owner.id}')
+            self.assertIn(f'No staff row holds {duty}', command[command.index('--text') + 1])
+
+    def test_gate_fault_and_image_notice_use_the_aws_gate_faults_holder(self) -> None:
+        holder = duty_holder_fixture(staff.Duty.AWS_GATE_FAULTS)
+        answer = subprocess.CompletedProcess([], 0, 'SENT: fixture', '')
+        with (mock.patch.object(staff, 'snapshot', return_value=staff.StaffSnapshot((holder,))),
+              mock.patch.object(subprocess, 'run', return_value=answer) as send):
+            self.assertTrue(aws_target.send_cpu_gate_image_notice(conf.read(self.settings), 'fixture image', urgent=True))
+            cloud_gate.alert_gate_fault('fixture-key', 'fixture gate fault')
+        image, fault = send.call_args_list
+        command = cast(list[str], image.args[0])
+        self.assertEqual(command[command.index('--to') + 1], f'staff:{holder.id}')
+        self.assertEqual(command[command.index('--text') + 1], 'fixture image')
+        self.assertIn('--urgent', command)
+        command = cast(list[str], fault.args[0])
+        self.assertEqual(command[command.index('--to') + 1], f'staff:{holder.id}')
+        self.assertEqual(command[command.index('--key') + 1], 'fixture-key')
+        self.assertEqual(fault.kwargs['input'], 'fixture gate fault')
 
 
 class CpuGateImageAlertTests(AwsSettingsFixture):
@@ -644,15 +685,16 @@ class CpuGateImageAlertTests(AwsSettingsFixture):
         revision = 'fixture-revision'
         _ = self.enterContext(mock.patch.object(aws_trial, 'host_nixpkgs_revision', return_value=revision))
         self.description = deploy.cpu_gate_image_description({'revision': revision, 'packages': ['git', 'jq']})
-        _ = self.enterContext(mock.patch.object(aws_target, 'send_bob', side_effect=self.keep_notice))
+        _ = self.enterContext(mock.patch.object(aws_target, 'send_duty_notice', side_effect=self.keep_notice))
 
-    def keep_notice(self, sender: str, message: str, timeout: float, *, urgent: bool = False) -> bool:
+    def keep_notice(self, duty: staff.Duty, sender: str, message: str, timeout: float, *, urgent: bool = False) -> bool:
+        self.assertIs(duty, staff.Duty.AWS_GATE_FAULTS)
         self.notices.append((sender, message, timeout, urgent))
         return True
 
     def execute(self, arguments: Sequence[str], *, capture_output: bool, text: bool, timeout: float,
                 check: bool, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-        del capture_output, text, timeout, check
+        del capture_output, text, check
         region = arguments[4]
         self.assertEqual(list(arguments[:9]), ['aws', '--profile', 'build-scaler', '--region', region,
                                                'ec2', 'describe-images', '--owners', 'self'])
@@ -661,6 +703,10 @@ class CpuGateImageAlertTests(AwsSettingsFixture):
         self.assertEqual((env or {}).get('AWS_MAX_ATTEMPTS'), '1')
         self.reads.append(region)
         state = self.images[region]
+        if state == 'timeout':
+            raise subprocess.TimeoutExpired(arguments, timeout)
+        if state == 'command error':
+            raise subprocess.CalledProcessError(2, arguments)
         if state == 'failed':
             return subprocess.CompletedProcess(arguments, 1, '',
                 'An error occurred (UnauthorizedOperation) when calling the DescribeImages operation: '
@@ -677,15 +723,15 @@ class CpuGateImageAlertTests(AwsSettingsFixture):
     def test_missing_image_alert_waits_for_configured_check_and_repeat_intervals(self) -> None:
         self.tick()
         message = ('RED ALERT: CPU gate images are unavailable.\n'
-                   'eu-west-1: no available image for the live package list.\n'
-                   'Gate boxes download their tools at each start. Run the CPU gate image step.')
+                   'No current image: eu-west-1\n'
+                   'Run the CPU gate image step.')
         notice = ('AWS CPU gate image check', message, 120, True)
         self.assertCountEqual(self.reads, self.images)
         self.assertEqual(self.notices, [notice])
         number = aws_target.CPU_GATE_IMAGE_ALERT
         self.assertEqual(active.active()[number], active.ActiveAlert(
-            happened='eu-west-1: no available image for the live package list', since=self.now,
-            action='Run the CPU gate image step.', notice=message, sent_to='bob',
+            happened='No current image: eu-west-1', since=self.now,
+            action='Run the CPU gate image step.', notice=message, sent_to='aws-gate-faults duty',
             clears='All gate regions have current images.'))
         self.tick(9)
         self.assertEqual(len(self.reads), 2)
@@ -697,9 +743,10 @@ class CpuGateImageAlertTests(AwsSettingsFixture):
         self.assertEqual(active.active()[number].since, self.now - 30)
 
     def test_recovery_sends_one_plain_message(self) -> None:
+        self.images['us-east-2'] = 'timeout'
         self.tick()
         self.notices.clear()
-        self.images['eu-west-1'] = 'available'
+        self.images = dict.fromkeys(self.images, 'available')
         self.tick(10)
         self.assertEqual(active.active(), {})
         self.tick(10)
@@ -727,17 +774,91 @@ class CpuGateImageAlertTests(AwsSettingsFixture):
         self.assertEqual(aws_target.read_cpu_gate_image_alert_state(
             self.state / aws_target.CPU_GATE_IMAGE_ALERT_STATE).get('last_send'), self.now)
 
-    def test_read_failure_alert_has_a_redacted_reason(self) -> None:
+    def test_all_regions_timeout_alerts_on_the_first_check(self) -> None:
+        self.images = dict.fromkeys(self.images, 'timeout')
+        self.configure('cpu_gate_image_alert_repeat_s=5')
+        self.tick()
+        row = 'All 2 gate regions: AWS gave no answer (timeout after 30 s)'
+        action = 'Wait for the next AWS check.'
+        message = '\n'.join(('RED ALERT: The CPU gate image check cannot read AWS.',
+                             row, 'Do not build the images again. The check reads AWS again at the next check.'))
+        self.assertCountEqual(self.reads, self.images)
+        self.assertEqual(self.notices, [('AWS CPU gate image check', message, 120, True)])
+        self.assertEqual(active.active()[aws_target.CPU_GATE_IMAGE_ALERT], active.ActiveAlert(
+            happened=row, since=self.now, action=action, notice=message, sent_to='aws-gate-faults duty',
+            clears='All gate regions have current images.'))
+        self.tick(5)
+        self.assertCountEqual(self.reads, self.images)
+        self.assertEqual(self.notices, [('AWS CPU gate image check', message, 120, True)] * 2)
+
+    def test_all_regions_missing_uses_one_line(self) -> None:
+        self.images = dict.fromkeys(self.images, 'pending')
+        self.tick()
+        row = 'All 2 gate regions: no current image'
+        self.assertEqual(active.active()[aws_target.CPU_GATE_IMAGE_ALERT].happened, row)
+        self.assertEqual(self.notices[0][1].splitlines(), [
+            'RED ALERT: CPU gate images are unavailable.', row, 'Run the CPU gate image step.'])
+
+    def test_read_failures_group_regions_by_reason(self) -> None:
+        self.configure_gate('regions=us-east-2 eu-west-1 us-west-2 us-east-1\npackages=git jq')
+        self.images = {'us-east-2': 'timeout', 'eu-west-1': 'timeout', 'us-west-2': 'command error',
+                       'us-east-1': 'available'}
+        self.tick()
+        rows = ['AWS gave no answer (timeout after 30 s): us-east-2, eu-west-1',
+                'command exited with status 2: us-west-2']
+        self.assertCountEqual(self.reads, self.images)
+        self.assertEqual(active.active()[aws_target.CPU_GATE_IMAGE_ALERT].happened.splitlines(), rows)
+        self.assertEqual(self.notices[0][1].splitlines()[1:-1], rows)
+
+    def test_read_failure_alert_keeps_the_redacted_aws_error_line(self) -> None:
         self.images['eu-west-1'] = 'failed'
         self.tick()
         self.assertEqual(len(self.notices), 1)
         _, message, _, urgent = self.notices[0]
         self.assertTrue(urgent)
-        self.assertIn('eu-west-1: read failed (An error occurred (UnauthorizedOperation)', message)
-        self.assertTrue(message.splitlines()[1].endswith(').'))
-        self.assertNotIn('ami-deadbeef', message)
-        self.assertNotIn('123456789012', message)
+        self.assertEqual(message.splitlines()[1],
+            'An error occurred (UnauthorizedOperation) when calling the DescribeImages '
+            + 'operation: Account [redacted] cannot describe [redacted]: eu-west-1')
         self.assertEqual(active.active()[aws_target.CPU_GATE_IMAGE_ALERT].notice, message)
+
+    def test_command_error_alert_omits_the_command(self) -> None:
+        self.images['eu-west-1'] = 'command error'
+        self.tick()
+        self.assertEqual(self.notices[0][1].splitlines()[1],
+                         'command exited with status 2: eu-west-1')
+
+    def test_mixed_alert_shows_both_groups_and_actions(self) -> None:
+        self.images['us-east-2'] = 'timeout'
+        self.tick()
+        missing = 'No current image: eu-west-1'
+        read_failed = 'AWS gave no answer (timeout after 30 s): us-east-2'
+        message = '\n'.join(('RED ALERT: CPU gate images are unavailable.', missing, 'Run the CPU gate image step.',
+                             'RED ALERT: The CPU gate image check cannot read AWS.', read_failed,
+                             'Do not build the images again. The check reads AWS again at the next check.'))
+        self.assertEqual(self.notices, [('AWS CPU gate image check', message, 120, True)])
+        alert = active.active()[aws_target.CPU_GATE_IMAGE_ALERT]
+        self.assertEqual(alert.happened, f'{missing}\n{read_failed}')
+        self.assertEqual(alert.action,
+            'Run the CPU gate image step for missing images and wait for the next AWS check for read failures.')
+        self.assertEqual(alert.notice, message)
+
+    def test_legacy_alert_state_reads_both_failures(self) -> None:
+        path = self.state / aws_target.CPU_GATE_IMAGE_ALERT_STATE
+        _ = path.write_text(json.dumps({'last_check': self.now, 'last_send': self.now, 'failures': {
+            'eu-west-1': 'no available image for the live package list',
+            'us-east-2': "read failed (Command '['aws', '--profile', 'build-scaler']' timed out after 30 seconds)",
+        }}))
+        self.assertEqual(aws_target.read_cpu_gate_image_alert_state(path), {
+            'last_check': self.now, 'last_send': self.now, 'failures': {
+                'eu-west-1': {'state': 'missing', 'reason': 'no available image for the live package list'},
+                'us-east-2': {'state': 'read failed', 'reason': 'an earlier read failed'},
+            },
+        })
+        self.configure('cpu_gate_image_alert_repeat_s=5')
+        self.tick(5)
+        self.assertEqual(self.reads, [])
+        self.assertEqual(active.active()[aws_target.CPU_GATE_IMAGE_ALERT].happened,
+                         'No current image: eu-west-1\nan earlier read failed: us-east-2')
 
     def test_key_refusal_stops_queued_reads_and_preserves_the_last_result(self) -> None:
         self.tick()
@@ -1064,6 +1185,74 @@ class QuotaHistoryFailureTests(unittest.TestCase):
 
 
 class AccountRefreshServiceTests(AwsSettingsFixture):
+    def test_service_reports_failure_restarts_and_clears_on_a_good_tick(self) -> None:
+        self.configure_targets('enabled.claude-aws=off\nenabled.hana-gpu=off')
+        for name in ('send', 'postmaster', 'codex_daemon'):
+            _ = write_config_fixture(self.root / f'{name}.conf')
+        first = duty_holder_fixture(staff.Duty.AWS_NOTICES, 'first-holder')
+        next_holder = duty_holder_fixture(staff.Duty.AWS_NOTICES, 'next-holder')
+        holder = first
+        deliveries: list[list[str]] = []
+        sample = ''
+        fail_delivery = False
+
+        def command(argv: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if argv[0] == 'systemctl':
+                self.assertEqual(argv, ['systemctl', '--user', 'show', '--property=NRestarts,MainPID', '--',
+                                        'aws-target.service'])
+                return subprocess.CompletedProcess(argv, 0, sample, '')
+            if argv[0] == 'git':
+                return git_only(argv, **options)
+            self.assertIn('send.py', [Path(argument).name for argument in argv])
+            deliveries.append(argv)
+            path = self.state / aws_target.SERVICE_RESTART_STATE
+            with exclusive(path.with_suffix('.lock'), wait=False) as access:
+                self.assertEqual(access, LockResult.ACQUIRED)
+            aws_target.deliver_service_restart(path, self.settings)
+            if fail_delivery:
+                return subprocess.CompletedProcess(argv, 3, 'FAILED: fixture\n', '')
+            return subprocess.CompletedProcess(argv, 1, 'QUEUED: fixture\n', '')
+
+        # The code-change exit and its restart send no notice.
+        cases = ((100, 0, True, 1, False, 0, False), (101, 1, False, 1, False, 0, False),
+                 (102, 3, False, 1, True, 1, True), (102, 3, False, 1, False, 2, True),
+                 (102, 3, False, 0, False, 2, False), (103, -1, False, 1, False, 2, False),
+                 (103, 3, False, 1, False, 2, False), (104, 0, False, 1, False, 2, False),
+                 (105, 1, False, 1, False, 3, True))
+        with (mock.patch.dict(os.environ, {
+                  **config_environment(self.root), 'XDG_STATE_HOME': str(self.root / 'alerts-state'),
+              }),
+              mock.patch.object(subprocess, 'run', side_effect=command),
+              mock.patch.object(staff, 'snapshot', side_effect=lambda: staff.StaffSnapshot((holder,))),
+              mock.patch.object(switch, 'allowed', return_value=True), redirect_stderr(StringIO()) as errors):
+            for pid, count, code_change, tick_status, fail_delivery, sends, visible in cases:
+                with self.subTest(pid=pid, count=count, sends=sends):
+                    sample = f'NRestarts={count}\nMainPID={pid}\n'
+                    versions = iter(('old', 'new' if code_change else 'old'))
+                    running = iter((True, False))
+                    run = mock.Mock(return_value=subprocess.CompletedProcess([], tick_status))
+                    with mock.patch.object(os, 'getpid', return_value=pid):
+                        self.assertEqual(aws_target.serve(self.settings, self.state, run=run, pause=lambda _: None,
+                            keep_running=running.__next__, code_version=versions.__next__, monitor_restarts=True),
+                            int(code_change))
+                    if code_change:
+                        run.assert_not_called()
+                    self.assertEqual(len(deliveries), sends, errors.getvalue())
+                    self.assertEqual(77 in active.active(), visible)
+                    if visible and not fail_delivery:
+                        self.assertEqual(active.active()[77].sent_to, f'Queued to staff:{holder.id}', errors.getvalue())
+                    if fail_delivery:
+                        holder = next_holder
+            self.assertIn('cannot read the service restart count', errors.getvalue())
+        self.assertEqual(len(deliveries), 3)
+        sent, retry, later = deliveries
+        self.assertEqual(sent[sent.index('--key') + 1], retry[retry.index('--key') + 1])
+        self.assertNotEqual(retry[retry.index('--key') + 1], later[later.index('--key') + 1])
+        self.assertEqual(sent[sent.index('--to') + 1], f'staff:{first.id}')
+        self.assertEqual(retry[retry.index('--to') + 1], f'staff:{next_holder.id}')
+        self.assertEqual(later[later.index('--text') + 1],
+                         'aws-target.service restarted. NRestarts is 1. Check the service journal.')
+
     def tick_times(self, *, enabled: bool, enable_after: int | None = None,
                    disable_in_first_tick: bool = False, enable_in_first_tick: bool = False) -> list[float]:
         self.configure_targets(f'enabled.claude-aws={"on" if enabled else "off"}\nenabled.hana-gpu=off')

@@ -22,7 +22,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode, urlsplit
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from scripts.accounts import accounts
+from scripts.accounts import account_colors
 from scripts.agents import remote
 from scripts.lib import atomic_file, file_lock
 from scripts.lib.git_test_support import fixture_git_environment
@@ -233,7 +233,7 @@ class BranchPageTests(unittest.TestCase):
 
     def test_branch_result_write_failure_keeps_the_selection_for_delivery_retry(self) -> None:
         with (scratch_branches() as fixture, patch.object(serve, "tailscale_ip", return_value="127.0.0.1")):
-            publisher = fixture_member("producer", name=f"i1716-{uuid4().hex[:8]}-4-branches")
+            publisher = fixture_member("test_producer", name=f"i1716-{uuid4().hex[:8]}-4-branches")
             page = branch_page.publish_for(fixture.repository, publisher.id).page
             path = f"/{page.folder.name}/{branch_page.PAGE_NAME}"
             branch = "TEST-merged"
@@ -289,7 +289,7 @@ class BranchPageTests(unittest.TestCase):
 
     def test_branch_replay_finishes_the_manifest_and_successor_after_result_is_saved(self) -> None:
         with (scratch_branches() as fixture, patch.object(serve, "tailscale_ip", return_value="127.0.0.1")):
-            publisher = fixture_member("producer", name=f"i1716-{uuid4().hex[:8]}-4-branches")
+            publisher = fixture_member("test_producer", name=f"i1716-{uuid4().hex[:8]}-4-branches")
             page = branch_page.publish_for(fixture.repository, publisher.id).page
             root = page.folder.parent
             path = f"/{page.folder.name}/{branch_page.PAGE_NAME}"
@@ -369,13 +369,34 @@ class BranchPageTests(unittest.TestCase):
             "def", "2026-11-16T13:00:00+00:00", branch_page.InactiveUnit())
         page = branch_page.BranchPage(Path(), (row, replace(row, unit="nate")), "private", member.id, Path())
         with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((member,))),
-              patch.object(accounts, "role_colors", return_value={"role.unit-director": "#ffaf02"})):
+              patch.object(account_colors, "role_colors", return_value={"role.unit-director": "#ffaf02"})):
             body = branch_page.render(page).decode()
         self.assertEqual(body.count(page_frame.BUTTON_STATES), 1)
         self.assertRegex(body, r'data-color-text="role.unit-director"[^>]*>Builder</span>')
         prefix = '<span class="staff-name" data-color-text="role.unit-director" style="color:#ffaf02">Unit:</span>'
         self.assertEqual(body.count(prefix), 2)
         self.assertIn(prefix + ' nate — not active', body)
+
+    def test_merged_test_unit_branches_stay_out_of_the_deletion_page(self) -> None:
+        with scratch_branches() as fixture:
+            tree = fixture.root / "test-tree"
+            _ = fixture.command("worktree", "add", str(tree), "TEST-no-unit")
+            record = staff.snapshot()
+            unit = next(row for row in record.rows if row.name == "TEST-live")
+            test = replace(unit, id=staff.StaffId(str(uuid4())), kind="test_unit",
+                           current_session=staff.StaffId(str(uuid4())),
+                           worktree=staff.PresentWorktree("natedev", tree))
+            event = {"event_type": "run_started", "skill": "unit-history", "branch": "TEST-foreign-unit",
+                     "working_dir": str(tree), "owner_staff_id": test.id, "run_started_at": 100}
+            _ = (fixture.history / "runs" / f"{test.id}.jsonl").write_text(json.dumps(event) + "\n", encoding="utf-8")
+            listing = branch_page.list_branches(fixture.repository, replace(record, rows=(*record.rows, test)),
+                                                (fixture.history,))
+            page = branch_page.BranchPage(fixture.repository, listing.rows, "token", fixture.publisher, fixture.root)
+            form = BranchForm()
+            form.feed(branch_page.render(page).decode())
+            self.assertIn("TEST-merged", form.offered)
+            self.assertNotIn("TEST-no-unit", form.offered)
+            self.assertNotIn("TEST-foreign-unit", form.offered)
 
     def test_lists_only_merged_recorded_natedev_unit_branches_and_checks_each_row(self) -> None:
         for live_directory in ("present", "missing", "pruned", "newest-run", "unrecorded", "remote-main", "enrolled"):

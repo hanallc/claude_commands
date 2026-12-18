@@ -13,7 +13,7 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stdout
+from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from collections.abc import Generator
 from threading import Event
 from datetime import datetime, timedelta
@@ -27,13 +27,13 @@ from scripts.agents import remote, stop_results
 from scripts.lib import conf, file_lock
 from scripts.lib.test_models_registry import write_registry
 from scripts.whoami import quota_alert_test_support as support
-from scripts.whoami import quota_alert, quota_state
+from scripts.whoami import quota_alert, quota_state, run_out
 from scripts.direct import progress_history
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.herdr import worker_panes
 from scripts.production import codex_hard_stop, showrunners, staff
 from scripts.production.codex_hard_stop_test_support import isolated_hard_stop, write_process
-from scripts.production.staff_test_support import fixture_member, fixture_session, fixture_worker
+from scripts.production.staff_test_support import fixture_list_producer, fixture_member, fixture_session, fixture_worker
 from scripts.whoami import agent_accounts
 from scripts.whoami.agent_accounts import Quota, Report
 from scripts.whoami import usage_store
@@ -112,15 +112,18 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         self.assertNotIn("sent SIGKILL", output.getvalue())
 
     def test_raw_stop_recovers_an_unselected_account_with_a_move_queued_for_the_selected_account(self) -> None:
+        from scripts.accounts.test_role_map import set_fixture_test_route
+
         _ = self.note(2, "off")
         queued = next_moves.WorkersMove("fixture-next", 0, next_moves.CodexWorkersTarget("codex3"), self.now)
         next_moves.write_next_moves((queued,))
         source = self.root / ".codex"
         destination = self.root / ".codex3"
         (source / "sessions").mkdir(exist_ok=True)
+        set_fixture_test_route(self.root, claude="claude9", codex="codex3")
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        parent = fixture_member("showrunner", name=f"{prefix}-showrunner")
-        director = fixture_member("unit", name=f"{prefix}-director", parent=parent.id)
+        parent = fixture_member("test_showrunner", name=f"{prefix}-showrunner")
+        director = fixture_member("test_unit", name=f"{prefix}-director", parent=parent.id)
         director = staff.publish_owner(director, director.current_session, "codex", "natedev", started_at=self.now)
         chosen = accounts.PickedAccount("codex3", destination, 50, accounts.NoResetKnown())
         stopped = stop_results.ResumePending(director.current_session, "codex3", "fixture resume pending")
@@ -136,6 +139,8 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
               mock.patch.object(remote, "local_machine", return_value="natedev"),
               mock.patch.object(codex_hard_stop, "pin_process", return_value=nullcontext(7)),
               mock.patch.object(signal, "pidfd_send_signal", create=True) as kill,
+              mock.patch.object(accounts, "check_profile_switch_account",
+                                return_value=accounts.CodexWorkersAccount("codex3", destination)),
               mock.patch.object(accounts, "account_quota_available", return_value=True),
               mock.patch.object(accounts, "pick", return_value=chosen) as pick,
               mock.patch.object(accounts, "move_profile_account", side_effect=move) as recover):
@@ -153,7 +158,8 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         (home / "sessions").mkdir()
         parent = fixture_member("showrunner", name="fixture-quota-showrunner")
         live = fixture_member("unit", name="fixture-live-unit", parent=parent.id)
-        test = fixture_worker("i1716-fixture-quota-worker", parent.id, backend=staff.CodexBackend(home))
+        test_parent = fixture_member("test_showrunner", name="i1716-fixture-quota-showrunner")
+        test = fixture_worker("i1716-fixture-quota-worker", test_parent.id, backend=staff.CodexBackend(home))
         test = staff.publish_owner(test, test.current_session, "codex", "natedev", started_at=self.now)
         signals: list[int] = []
         require_owner = staff.require_current_owner
@@ -385,7 +391,7 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
             after_signals((lifetime,))
             return codex_hard_stop.HardStopReport((pid,), ())
 
-        def native_process(pid: int, kind: str) -> herdr.NativeAgentProcess:
+        def native_process(pid: int, kind: str) -> pane_reader.NativeAgentProcess:
             self.assertEqual(kind, "codex")
             home = homes[pid]
             self.assertCountEqual(killed, homes.values())
@@ -393,13 +399,13 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
             looked_up.append(home)
             if home == first:
                 raise ValueError("fixture cannot prove the first process owner")
-            return herdr.NativeAgentProcess(herdr.PaneSessionReport(workers[home].current_session), str(pid), {})
+            return pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(workers[home].current_session), str(pid), {})
 
         with (mock.patch.dict(os.environ, {"ROSTER_RUN_ROOT": str(self.root / "runs"), "RUN_DIR": ""}),
               mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
               mock.patch.object(worker_panes, "parent_run_roots", return_value=()),
               mock.patch.object(codex_hard_stop, "stop_live", side_effect=stop_live),
-              mock.patch.object(herdr, "native_process", side_effect=native_process)):
+              mock.patch.object(pane_reader, "native_process", side_effect=native_process)):
             _ = self.alert()
 
         self.assertCountEqual(looked_up, homes.values())
@@ -439,16 +445,13 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
         scope = f"--setenv={codex_hard_stop.CLEANUP_HOME_ENV}={account_home}"
         launch = self.broadcasts.record_command
 
-        def edit_fixture_assignments(editor: str, *arguments: str) -> None:
-            if editor == "agents_set_all_assignments":
-                family, = arguments
-                rows = dict.fromkeys(quota_alert.registry_assignments(), family)
-            elif editor == "agents_set_assignment":
-                key, family = arguments
-                rows = {key: family}
-            else:
-                self.fail(f"unexpected registry editor: {editor}")
-            _ = write_registry(conf.path("models"), {"assignments": rows}, update=True)
+        def edit_fixture_worker(editor: str, *arguments: str) -> None:
+            self.assertEqual(editor, "agents_set_assignment")
+            task, family, *options = arguments
+            self.assertEqual((task, options), ("direct", ["--include-roles", "--worker-default"]))
+            codex, claude = "codex:gpt-6-sol:high", "claude:opus:high"
+            pair = f"{claude}, {codex}" if family == "claude" else f"{codex}, {claude}"
+            _ = write_registry(conf.path("models"), {"roles": {"worker": pair}}, update=True)
 
         for left, credits, spare, queued, stops, moves_started, exit_delayed, cleanup_failed in (
             (1, "off", 0, False, 0, 0, False, ""),
@@ -548,13 +551,13 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
 
                 def stalled_pane_query(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
                     nonlocal monotonic
-                    self.assertLess(timeout, herdr.PROGRAM_TIMEOUT_SECONDS)
+                    self.assertLess(timeout, pane_reader.PROGRAM_TIMEOUT_SECONDS)
                     self.assert_quota_state_unlocked()
                     pane_queries.append(argv[3:])
                     monotonic += timeout
                     raise subprocess.TimeoutExpired(argv, timeout)
 
-                def native_process(pid: int, kind: str) -> herdr.NativeAgentProcess:
+                def native_process(pid: int, kind: str) -> pane_reader.NativeAgentProcess:
                     self.assertEqual(kind, "codex")
                     if leader_disappears:
                         self.assertFalse((proc / str(pid)).is_dir())
@@ -568,7 +571,7 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                         _ = herdr.Herdr("fixture").result("pane", "process-info", "--pane", "fixture")
                         self.fail("the pane query must time out")
                     owner = peer if pid == peer_process.pid else worker
-                    return herdr.NativeAgentProcess(herdr.PaneSessionReport(owner.current_session), str(pid), {})
+                    return pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(owner.current_session), str(pid), {})
 
                 def active_dispatch(worker_id: staff.StaffId, _run: Path) -> (
                         progress_history.ActiveDispatch | progress_history.ActiveDispatchUnavailable | progress_history.NoActiveDispatch):
@@ -666,9 +669,9 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                 use_shell = cleanup_failed in ("", "recovered")
                 with (mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST),
                       nullcontext() if use_shell else
-                      mock.patch.object(quota_alert, "edit_registry", new=edit_fixture_assignments),
+                      mock.patch.object(quota_alert, "edit_registry", new=edit_fixture_worker),
                       mock.patch.object(codex_hard_stop, "stop_live", side_effect=stop_live),
-                      mock.patch.object(herdr, "native_process", side_effect=native_process),
+                      mock.patch.object(pane_reader, "native_process", side_effect=native_process),
                       mock.patch.object(progress_history, "active_dispatch", side_effect=active_dispatch),
                       mock.patch.object(quota_alert, "_write_state", side_effect=interrupt_after_recording_kills),
                       mock.patch.object(self.broadcasts, "record_command", side_effect=launch_cleanup) as launched):
@@ -679,8 +682,8 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                         timeout_pane = minute == 0 and lookup_times_out
                         with (worker_panes.worker_id_lock(worker.id) if cleanup_failed == "busy worker" else nullcontext(),
                               mock.patch.object(time, "monotonic", side_effect=lambda: monotonic) if timeout_pane else nullcontext(),
-                              mock.patch.object(herdr, "herdr_binary", return_value="/fixture/herdr") if timeout_pane else nullcontext(),
-                              mock.patch.object(herdr, "run_program", side_effect=stalled_pane_query) if timeout_pane else nullcontext(),
+                              mock.patch.object(pane_reader, "herdr_binary", return_value="/fixture/herdr") if timeout_pane else nullcontext(),
+                              mock.patch.object(pane_reader, "run_program", side_effect=stalled_pane_query) if timeout_pane else nullcontext(),
                               self.assertRaises(KeyboardInterrupt)
                               if minute == 0 and cleanup_failed in (
                                   "interrupted", "interrupted after signal", "peer still live") else nullcontext()):
@@ -785,7 +788,7 @@ class WeeklyZeroHardStopTests(support.CodexZeroEpisodeFixture):
                     self.assertEqual(self.swap.call_args.kwargs["worker_moves"], "detach")
                 if queued:
                     self.assertEqual(len(next_moves.read_next_moves()), 1)
-                    self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
+                    self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
 
 
 class RecipientFailureTests(unittest.TestCase):
@@ -841,7 +844,7 @@ def write_settings(config: quota_alert.Config) -> None:
     _ = conf.path("showrunners").write_text(
         f"# range: 0..\nthreshold_percent={config['threshold_percent']}\n"
         + f"# range: 0..\nstall_minutes={config['stall_minutes']}\n"
-        + f"faults_to={config['faults_to']}\nalways={' '.join(config['always'])}\n")
+        + f"faults_to={config['faults_to']}\nalways={config['always']}\n")
 
 
 class QuotaAlertTests(support.SeededQuotaReminderFixture):
@@ -915,14 +918,14 @@ threshold_percent=7
 # range: 0..
 stall_minutes=9
 faults_to=showrunner-faults
-always=always-there
+always=quota-notices
 """), encoding="utf-8")
 
         with mock.patch.dict(os.environ, {"CONF_DIR": str(folder)}):
             config = quota_alert.load_config()
 
         self.assertEqual(config["threshold_percent"], 7)
-        self.assertEqual(config["always"], ["always-there"])
+        self.assertIs(config["always"], staff.Duty.QUOTA_NOTICES)
         # Read showrunners from the staff record.
         self.assertNotIn("showrunners", config)
 
@@ -1005,6 +1008,27 @@ always=always-there
         self.assertEqual([push.id for push in self.noted], ["quota.codex_next_move"])
         self.assertEqual(self.sent, [])
 
+    def test_claude_next_move_reminder_reports_an_obsolete_role_section(self) -> None:
+        entry = next_moves.add_next_move("units", 1, "claude3")
+        _ = conf.path("models").write_text("[production.claude]\ndirector=opus:high\n")
+        lines = self.alert([self.note("claude2.md", "active", "1")], self.now)
+        self.assertIn("quota status claude2: models.conf: obsolete section [production.claude]. Use [roles]", lines)
+        self.assertEqual((self.noted, self.sent), ([], []))
+        self.assertEqual(next_moves.read_next_moves(), (entry,))
+        with quota_alert.state_file() as state:
+            self.assertEqual(state["episodes"]["claude2"].get("push"), "due")
+
+    def test_claude_expiry_reminder_reports_an_obsolete_role_section(self) -> None:
+        _ = next_moves.add_next_move("units", 1, "claude3")
+        _ = conf.path("models").write_text("[production.claude]\ndirector=opus:high\n")
+        note = self.note("claude2.md", "active", "10")
+        readings = [run_out.Reading(self.now - timedelta(minutes=step * 10), 90 - step)
+                    for step in range(12, -1, -1)]
+        lines = quota_alert._send_claude_expiry(note, readings, self.now,  # pyright: ignore[reportPrivateUsage]
+                                                quota_alert.ClaudeExpiryThreshold(10))
+        self.assertEqual(lines, ["quota Claude expiry claude2: models.conf: obsolete section [production.claude]. Use [roles]"])
+        self.assertEqual((self.noted, self.sent), ([], []))
+
     def test_unreadable_claude_history_makes_log_coverage_empty_for_the_reminder(self) -> None:
         entry = next_moves.add_next_move("units", 1, "claude3")
         history = accounts.roles_history_file()
@@ -1062,43 +1086,78 @@ always=always-there
         with mock.patch.object(quota_alert, "registered_showrunners", return_value=partial):
             self.assertEqual(quota_alert.showrunners_now(), [])
 
-    def test_retained_notice_recipients_include_configured_sessions_and_showrunners_once(self) -> None:
+    def test_retained_notice_recipients_include_the_quota_holder_and_showrunners_once(self) -> None:
         from scripts.production.staff_test_support import fixture_member
 
         members = [fixture_member("producer", name=name) for name in ("natedev", "boss of bosses", "new director")]
+        _ = staff.move_duty(staff.Duty.QUOTA_NOTICES, members[0].id)
         with (mock.patch.object(quota_alert, "recipients", REAL_RECIPIENTS),
               mock.patch.object(quota_alert, "registered_showrunners",
                   return_value=running("natedev", "boss of bosses", "new director"))):
-            self.assertEqual(quota_alert.recipients(quota_alert.load_config()), [str(row.id) for row in members])
-            self.assertEqual(quota_alert.recipients(quota_alert.load_config(), "natedev"),
+            self.assertEqual([row.address for row in quota_alert.recipients(quota_alert.load_config())],
+                             [f"staff:{members[0].id}", *(str(row.id) for row in members[1:])])
+            self.assertEqual([row.address for row in quota_alert.recipients(quota_alert.load_config(), "natedev")],
                              [str(row.id) for row in members[1:]])
 
     def test_recipient_identity_merges_ids_names_and_the_here_exclusion(self) -> None:
+        _ = fixture_list_producer()
         from scripts.message import sessions
-        from scripts.production import staff
         from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
 
         owner = fixture_member("producer", name="natedev")
         current = fixture_runtime_id("notice-current-session")
         owner = staff.update_current_session(owner.current_session, staff.native_id(current))
+        _ = staff.move_duty(staff.Duty.QUOTA_NOTICES, owner.id)
         config = quota_alert.load_config()
-        config["always"] = [str(owner.id), f"session:{current}", "natedev"]
         with (mock.patch.object(quota_alert, "recipients", REAL_RECIPIENTS),
               mock.patch.object(sessions, "read_registry", side_effect=AssertionError("no registry name lookup")),
               mock.patch.object(quota_alert, "registered_showrunners", return_value=running("natedev"))):
-            self.assertEqual(quota_alert.recipients(config), [str(owner.id)])
-            for here in (str(owner.id), f"session:{current}", "natedev"):
+            self.assertEqual([row.address for row in quota_alert.recipients(config)], [f"staff:{owner.id}"])
+            for here in (str(owner.id), f"staff:{owner.id}", f"session:{current}", "natedev"):
                 with self.subTest(here=here):
                     self.assertEqual(quota_alert.recipients(config, here), [])
             owner = staff.rename(owner.id, "renamed-owner")
             with self.assertRaisesRegex(ValueError, "natedev: no staff recipient"):
                 _ = quota_alert.recipients(config)
         with (mock.patch.object(quota_alert, "recipients", REAL_RECIPIENTS),
-              mock.patch.object(quota_alert, "registered_showrunners", return_value=running("renamed-owner"))):
-            config["always"] = [str(owner.id), "renamed-owner"]
-            self.assertEqual(quota_alert.recipients(config), [str(owner.id)])
-            config["always"] = [f"session:{current}", "uds:/private.sock"]
-            self.assertEqual(quota_alert.recipients(config), [f"session:{current}", "uds:/private.sock"])
+              mock.patch.object(quota_alert, "registered_showrunners", return_value=running("renamed-owner", "uds:/private.sock"))):
+            self.assertEqual([row.address for row in quota_alert.recipients(config)], [f"staff:{owner.id}", "uds:/private.sock"])
+
+    def test_blocked_move_names_the_missing_quota_duty_only_to_the_console_owner(self) -> None:
+        from scripts.production.staff_test_support import fixture_member
+
+        fallback = fixture_member("producer", name="console-owner")
+        runner = fixture_member("showrunner", name="runner")
+        _ = write_config_fixture(conf.path("console"), f"owner.default={fallback.id}\n")
+        reason = quota_alert.TargetIsCurrentAccount()
+        with (mock.patch.object(quota_alert, "recipients", REAL_RECIPIENTS),
+              mock.patch.object(quota_alert, "registered_showrunners", return_value=running(runner.name)),
+              mock.patch.object(quota_alert, "deliver_notice", return_value=True) as deliver):
+            self.assertTrue(quota_alert.notify_blocked_next_move("units", "claude2", "fixture", reason, self.now))
+        text = quota_alert.blocked_next_move_line("units", "claude2", "fixture", reason)
+        deliver.assert_called_once_with([
+            quota_alert.Job("", f"staff:{fallback.id}",
+                            "No staff row holds quota-notices; run agents duty move quota-notices --to STAFF.\n" + text,
+                            "account move blocked"),
+            quota_alert.Job("", str(runner.id), text, "account move blocked"),
+        ], self.now.isoformat())
+
+    def test_blocked_move_still_notifies_the_showrunner_when_the_duty_has_no_route(self) -> None:
+        missing = fixture_member("producer", name="missing-quota-owner")
+        runner = fixture_member("showrunner", name="runner")
+        _ = write_config_fixture(conf.path("console"), f"owner.default={missing.id}\n")
+        reason = quota_alert.TargetIsCurrentAccount()
+        with (staff.supplied_snapshot(staff.StaffSnapshot((runner,))),
+              mock.patch.object(quota_alert, "recipients", REAL_RECIPIENTS),
+              mock.patch.object(quota_alert, "registered_showrunners", return_value=running(runner.name)),
+              mock.patch.object(quota_alert, "deliver_notice", return_value=True) as deliver,
+              redirect_stderr(StringIO()) as errors):
+            self.assertTrue(quota_alert.notify_blocked_next_move("units", "claude2", "fixture", reason, self.now))
+        text = quota_alert.blocked_next_move_line("units", "claude2", "fixture", reason)
+        deliver.assert_called_once_with([quota_alert.Job("", str(runner.id), text, "account move blocked")],
+                                        self.now.isoformat())
+        message, = errors.getvalue().splitlines()
+        self.assertIn("cannot route quota-notices", message)
 
     def test_low_recovery_closes_the_episode_without_telling_sessions(self) -> None:
         _ = self.alert([self.note("codex1.md", "active", "1")], self.now)
@@ -1121,6 +1180,7 @@ always=always-there
         self.assertEqual(self.sent, [])
 
     def test_current_session_is_found_up_the_process_tree(self) -> None:
+        _ = fixture_list_producer()
         from scripts.production import staff
         from scripts.production.staff_test_support import fixture_member
 
@@ -1156,7 +1216,7 @@ always=always-there
 
     def test_claude_running_out_switches_nothing(self) -> None:
         _ = self.alert([self.note("claude2.md", "active", "0")], self.now)
-        self.assertEqual(self.assignments()["direct"], "codex")
+        self.assertEqual(self.assignments()["worker"], "codex")
         self.assertEqual(self.sent, [])
         self.assertEqual(len(self.noted), 1)
 

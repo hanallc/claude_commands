@@ -224,11 +224,16 @@ __PAGE_FRAME_STYLE__
 .tip dt { text-align: left; overflow-wrap: break-word; }
 .tip dd { margin: 0; padding-left: 24px; text-align: right; font-variant-numeric: tabular-nums; }
 .tip .title { font-weight: 700; padding-bottom: 4px; }
+/* The merge group title spans the tip, so it does not wrap in the label column. */
+.tip dt.title.wide { grid-column: 1 / -1; max-width: none; }
+.tip dd.title.wide { display: none; }
 .tip .caption { grid-column: 1 / -1; margin-top: -4px; padding: 0 0 4px; text-align: left; white-space: normal; opacity: 0.7; }
 .tip .group { margin-top: 6px; padding-top: 6px; border-top: 1px solid color-mix(in srgb, currentColor 22%, transparent); }
 .tip .sum { font-weight: 700; }
 .tip .long { grid-column: 1 / -1; padding-left: 0; text-align: left; white-space: normal; opacity: 0.7; }
-/* nate, 12-01 (List 1086), bob 22:20: a step tooltip is as wide as its longest line.
+/* The Now sentence of a merge group is the main fact of its tip, so it keeps full contrast. */
+.tip .long.wide { opacity: 1; }
+/* nate, 12-01 (List 1086), producer 22:20: a step tooltip is as wide as its longest line.
    The columns are the labels, the values and the title status. The title spans the label and value columns,
    so a long title adds no width to the label column. The title and each label stay on one line. */
 #tip > .tip:is(:has(dd.folder), :has(dd.program-memory)) { min-width: min-content;
@@ -342,6 +347,9 @@ __PAGE_FRAME_STYLE__
 .machine-icon > .machine-badge { width: 14px; height: 14px; }
 .machine-icon[data-badge]::after { content: attr(data-badge); font: 14px/1 "Apple Color Emoji", "Noto Color Emoji", emoji; }
 .machine-icon.dim { opacity: 0.5; }
+/* A machine icon inside a line of words takes the height of the words (nate, L2918). */
+.wait-note .machine-icon, .tip dd.long .machine-icon { width: 1.2em; height: 1em; vertical-align: -0.15em; }
+.wait-note .machine-icon svg, .tip dd.long .machine-icon svg { width: 1em; height: 1em; }
 /* nate, 12-01 (List 1080): a waiting row's dim icons have the same box as the running icon. */
 .machine-icon:is(.run, .dim) { background: color-mix(in srgb, var(--ink) 7%, transparent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--ink) 16%, transparent); }
 .machine-icon.run { box-shadow: 0 0 0 1px var(--ink-3); }
@@ -502,6 +510,8 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .wrow.wait-first::before { content: ""; position: absolute; top: 0; left: 0; width: 100%; border-top: 1px solid var(--line); pointer-events: none; }
 .wrow.held .row-label { grid-column: 1 / -1; }
 .walk.beside .wrow.held .row-label { max-width: calc(var(--table-left) - var(--gap)); }
+/* A merge batch needs no memory, so its progress line runs over its empty memory track (List 2696). */
+.wrow.merge-wait .row-label .name { overflow: visible; }
 /* nate, 12-01 (List 1092): Free shows in the Waiting title row. Its bar is beside the title, and its amount is under the bar end. */
 .walk-chart .queue-head { position: relative; display: grid; grid-template-columns: var(--amt) minmax(0, 1fr); gap: var(--gap);
   align-items: start; height: auto; min-height: 44px; padding-top: var(--row-inset); box-sizing: border-box; }
@@ -599,7 +609,7 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .row-add svg { width: 14px; height: 14px; }
 .walk-table .row-action { padding-inline: 12px 0; }
 /* The plus button opens the New item dialog; with no dialog on the page, its column is gone. */
-body:not(:has(#review-new-item)) .walk-table .row-action { display: none; }
+body:not(:has(#review-new-item)) .row-action { display: none; }
 #review-new-item .tip { width: 100%; min-width: 0; max-width: none; grid-template-columns: minmax(0, auto) minmax(0, 1fr);
   font-size: 0.75rem; }
 #review-new-item .tip :is(dt, dd) { white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -746,7 +756,7 @@ body.queue-unavailable [data-page-action^="builds-"] { display: none; }
 .report-top-row { margin: 0; padding: 10px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 .report-top-row:last-child { border-bottom: 0; }
 .report-top-row .action { display: block; margin-top: 3px; color: var(--ink-2); }
-/* Stand-in until newalways (admin-console) is on main: replace with page_frame.page_action_button and the owner control's actions argument. */
+/* Stand-in until the newalways branch is on main: replace with page_frame.page_action_button and the owner control's actions argument. */
 .page-action { display: grid; place-items: center; flex: none; width: 36px; height: 36px; min-height: 36px; margin: 0; padding: 7px;
   background: var(--card); color: var(--ink-2); border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
 .page-action svg { width: 18px; height: 18px; }
@@ -1185,19 +1195,37 @@ function machineIcon(name, state = "", tip = "", kind) {
     `${icon.badge ? ` data-badge="${icon.badge}"` : ""}${trigger} role="img" aria-label="${esc(name)}">` +
     `${mark}${badge}</span>`;
 }
-// "natedev or mac" and "natedev only" give each machine name its color.
+// "natedev or mac" and "natedev" give each machine name its color.
 function machineParts(text) {
-  return text.split(/( or | only$)/).map((part, index) => ({kind: index % 2 ? 'text' : 'machine', text: part}))
+  return text.split(/( or )/).map((part, index) => ({kind: index % 2 ? 'text' : 'machine', text: part}))
     .filter(part => part.text);
 }
+// nate, 12-16 (L2918): the machines of a run show as our machine icons, never as names in words.
+function machineIconParts(text) {
+  return machineParts(text).filter(part => part.text !== ' or ')
+    .map(part => part.kind === 'machine' ? {...part, kind: 'machine-icon'} : {...part, text: part.text.trim()});
+}
 function machineField(label, text) {
-  return {...field(label, text), valueParts: machineParts(text)};
+  return {...field(label, text, 'target-icons'), valueParts: machineIconParts(text)};
 }
 // The user, 11-30 (List 875): Targets show the Machine column icons. The text form keeps "a or b".
 function targetsField(text) {
-  const parts = machineParts(text).filter(part => part.text !== ' or ')
-    .map(part => part.kind === 'machine' ? {...part, kind: 'machine-icon'} : {...part, text: part.text.trim()});
-  return {...field('Targets', text, 'target-icons'), valueParts: parts};
+  return machineField('Targets', text);
+}
+// A reason such as "mac: busy · natedev: its turn" shows each machine name as its icon.
+const MACHINE_REASON = /^(natedev|mac-linux|mac|claude-aws|aws|hana-gpu): /i;
+function machineReasonParts(text) {
+  const segments = text.split(/( · )/);
+  if (!segments.some(segment => MACHINE_REASON.test(segment))) return null;
+  return segments.flatMap(segment => {
+    const named = segment.match(MACHINE_REASON);
+    return named ? [{kind: 'machine-icon', text: named[1].toLowerCase()}, {kind: 'text', text: ' ' + segment.slice(named[0].length)}]
+      : [{kind: 'text', text: segment}];
+  });
+}
+function reasonHtml(text) {
+  const parts = machineReasonParts(text);
+  return parts ? nameParts(parts) : esc(text);
 }
 function partsText(parts) { return parts.map(part => part.text).join(''); }
 function groupRows(rows) {
@@ -2400,7 +2428,7 @@ function valueRows(label, value, valueParts) {
 }
 function detailRows(label, value, parts) {
   const phrase = value?.trim().replace(/[.!?]+$/, '');
-  return phrase ? valueRows(label, phrase, phrase === value ? parts : undefined) : [];
+  return phrase ? valueRows(label, phrase, (phrase === value ? parts : undefined) ?? machineReasonParts(phrase) ?? undefined) : [];
 }
 function routeReasonFields(row) {
   const aws = row.because?.match(/(^| · )aws: (.+?)(?= · |$)/);
@@ -2416,9 +2444,13 @@ function routeReasonFields(row) {
 function hasGateReasons(row) {
   return /^(natedev|mac-linux|aws): /.test(row.because || '');
 }
+function bothLocalMachines(runsOn) {
+  const names = (runsOn || '').toLowerCase().split(' or ');
+  return names.length === 2 && names.includes('natedev') && names.includes('mac');
+}
 function routeFields(row) {
   return [machineField('Runs on', row.kind === 'cloud' ? 'AWS' : row.runs_on || ''),
-    ...(row.wait_lines?.length || (row.runs_on?.toLowerCase() === 'natedev or mac' && !hasGateReasons(row)) ? [] : routeReasonFields(row))];
+    ...(row.wait_lines?.length || (bothLocalMachines(row.runs_on) && !hasGateReasons(row)) ? [] : routeReasonFields(row))];
 }
 function runFolderFields(folder) {
   if (!folder) return [];
@@ -2447,25 +2479,20 @@ function progressRows(row, data) {
 function bisectingGroup(group) {
   return Boolean(group.subset && (group.round > 1 || group.active < group.changes));
 }
-// dwight for nate, Dec 11 10:18 (List 2696): the line says what the current run tests, with the real counts.
-function mergeGroupTip(group) {
-  if (group.waiting) return `${group.changes} changes wait to merge as one group`;
-  const head = `Merge group of ${group.changes} changes`;
-  if (group.part === "all") return `${head}. This run tests all ${group.changes} together.`;
-  const counted = `${head}: ${group.merged} merged, ${group.sent_back} sent back.`;
-  const others = group.changes - group.merged - group.sent_back;
-  if (group.part === "main") return `${counted} This run tests main without them.`;
-  if (group.part === "search") return group.active === others
-    ? `${counted} This run tests the other ${others} together.`
-    : `${counted} This run tests ${group.active} of the other ${others} to find the change that fails.`;
-  return `${counted} The next part is in preparation.`;
+// nate via the producer, Dec 12 08:09 (List 2696): every merge hover has this one form, and each count has its noun.
+// The user, Dec 15 (List 2696): Now is full sentences across the tip, below the counts.
+function mergeGroupFields(group, readAt) {
+  return [{...field(`Merge group for ${group.repository}`, '', 'title'), wide: true},
+    field('Changes', `${group.changes} from ${group.units} ${group.units === 1 ? 'unit' : 'units'}`),
+    field('Merged', String(group.merged)),
+    field('Sent back', String(group.sent_back)),
+    field('Waiting', String(group.pending)),
+    field('Started', `${ago(group.since, readAt)} ago`),
+    ...(group.waiting && group.round ? [field('Last test run', String(group.round))] : []),
+    ...(group.now ? [{...field('', sentence(group.now), 'long', true), wide: true}] : [])];
 }
-// A merge group row names what it waits for: a release of a held group, its own next step, or the merge run that runs now.
-function mergeGroupWait(group, data) {
-  if (group.hold) return `a release by the merge unit: ${group.hold}`;
-  if (!group.waiting) return "the next step of its merge test run";
-  const running = data.walk?.find(row => row.merge_group && row.merge_group.id !== group.id && ownerText(row.unit));
-  return running ? `the merge test run of ${ownerText(running.unit)} that runs now` : "the merge unit to start its run";
+function mergeGroupLabel(group) {
+  return `Merge group: ${group.changes} changes`;
 }
 function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
   const row = stepRow(key, data);
@@ -2507,10 +2534,7 @@ function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
   const title = group ? field(row.name, group.text, 'title')
     : stepTitle(row, row.kind === 'mac-unavailable' ? row.status : [state, duration].filter(Boolean).join(' '));
   const rows = [title];
-  if (row.merge_group && row.key?.startsWith('land-group:')) {
-    return [title, field('', mergeGroupTip(row.merge_group), 'caption'), field('Waits for', mergeGroupWait(row.merge_group, data))];
-  }
-  if (row.merge_group) rows.push(field('', mergeGroupTip(row.merge_group), 'caption'));
+  if (row.merge_group) return mergeGroupFields(row.merge_group, data.read_at);
   if (waiting && recorded(row.failed_run_since)) {
     rows.push(...groupRows([
       field('Failed run wait', ago(row.failed_run_since, row.since)),
@@ -2587,6 +2611,19 @@ function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
   return rows.filter((row, index) => row.kind === 'title' || row.kind === 'long' || row.kind === 'machine-waits'
     || row.value || rows[index+1]?.kind === 'long');
 }
+function heldRowName(place) { return `${place.unit} kept place`; }
+// List 595: the New item button of a row reads the row behind it; kept places and runs outside the queue have no step.
+function actionRow(key, data) {
+  if (key.startsWith('held:')) {
+    const place = data.held_places?.find(place => place.key === key.slice('held:'.length));
+    return place && {...place, name: heldRowName(place)};
+  }
+  if (key.startsWith('outside:')) {
+    const row = data.outside_queue?.find(row => outsideQueueKey(row) === key);
+    return row && {...row, key, name: row.command, unit: row.unit || row.owner || ""};
+  }
+  return stepRow(key, data);
+}
 function stepRow(key, data) {
   const kind = key.slice(0, key.indexOf(':'));
   const identity = key.slice(kind.length + 1);
@@ -2633,6 +2670,10 @@ function tooltipRows(key, rawData) {
       aboutUnit('long', 'If the next run of unit ', `${match} arrives before ${row.kept_until}, ` +
         `it starts from place ${row.position}. Runs behind place ${row.position} do not wait for it.`)];
   }
+  if (kind === 'outside') {
+    const row = data.outside_queue?.find(row => outsideQueueKey(row) === key);
+    return row ? outsideQueueTip(row) : [];
+  }
   if (kind === 'swap' && index !== undefined) return swapTip(data.swap_by[+index], data.swapDisplay);
   if (kind === 'swap-pool') return poolTip(index, data);
   const rows = TIPS[key](data);
@@ -2651,7 +2692,7 @@ function tipCellsHtml(rows) {
   return rows.map(row => {
     if (row.kind === "machine-waits") return machineWaitsTable(row.waits, row.placesPending, row.machineKinds);
     const classes=[row.kind === 'field' ? '' : row.kind, row.valueIsPath ? 'path' : '',
-      row.group ? 'group' : ''].filter(Boolean).join(' ');
+      row.group ? 'group' : '', row.wide ? 'wide' : ''].filter(Boolean).join(' ');
     const attr=classes ? ` class="${classes}"` : '';
     const value = row.kind === 'folder' || row.valueIsPath
       ? row.value.split(/(?<=\/)(?=.)/).map(segment => `<span>${esc(segment)}</span>`).join('<wbr/>')
@@ -2759,7 +2800,6 @@ function callTooltipHtml(key, data) {
   });
   return `<dl class="tip call-tip"><dt class="title">${esc(verify?.step || queueRowLabels(row).step || row.name)}</dt>` +
     `<dd class="title">${state}</dd>` +
-    (row.merge_group ? `<dd class="caption">${esc(mergeGroupTip(row.merge_group))}</dd>` : "") +
     '<dt class="section">Command</dt>' +
     fields.map(([label, value]) => cells(label, value)).join("") + lists.join("") + "</dl>";
 }
@@ -2796,9 +2836,9 @@ function rowLabel({name, unit = "", owner = "", failureNote = "", nameSuffix = "
                   note = "", waitReason = "", candidateReasons = "") {
   return `<span class="row-label"><span class="row-heading"><span class="name">${unit ? unitName(unit) : staffName(name)}${esc(nameSuffix)}</span></span>` +
     `<span class="owner">${owner ? staffName(owner) : esc(failureNote)}</span>` +
-    (waitReason ? `<span class="wait-note" data-inline-wait-reason="">${esc(waitReason)}</span>` : "") +
-    candidateReasons.split("\n").filter(Boolean).map(line => `<span class="wait-note" data-candidate-reasons="">${esc(line)}</span>`).join("") +
-    (note ? `<span class="wait-note">${esc(note)}</span>` : "") + '</span>';
+    (waitReason ? `<span class="wait-note" data-inline-wait-reason="">${reasonHtml(waitReason)}</span>` : "") +
+    candidateReasons.split("\n").filter(Boolean).map(line => `<span class="wait-note" data-candidate-reasons="">${reasonHtml(line)}</span>`).join("") +
+    (note ? `<span class="wait-note">${reasonHtml(note)}</span>` : "") + '</span>';
 }
 function rowMemory(tip, note = "") {
   return `<div class="row-memory" data-tip="${tip}"><div class="track" data-tip="${tip}"></div>` +
@@ -3051,14 +3091,12 @@ function pageTooltipHtml(key, data) {
   if (key.startsWith("machine:wait:")) return waitingMachineTooltip(key.slice("machine:".length), displayedQueue ?? data);
   if (key.startsWith("outside:")) {
     const row = (data.outside_queue || []).find(row => outsideQueueKey(row) === key);
-    return row ? tipRowsHtml([field(row.command, "", "title"), field("PID", String(row.pid)),
-      field("Age", outsideQueueAge(row)), field("Current CPU", outsideQueueCpu(row)),
-      field("CPU total", outsideQueueTotal(row))]) : "";
+    return row ? tipRowsHtml(outsideQueueTip(row)) : "";
   }
   if (key.startsWith("merge:")) {
     const rowKey = key.slice("merge:".length);
     const group = stepRow(rowKey, rowKey.startsWith("wait:") && displayedQueue ? displayedQueue : data)?.merge_group;
-    return group ? tipRowsHtml([field(mergeGroupTip(group), "", "title")]) : "";
+    return group ? tipRowsHtml(mergeGroupFields(group, (rowKey.startsWith("wait:") && displayedQueue ? displayedQueue : data).read_at)) : "";
   }
   if (key.startsWith("call:")) {
     const rowKey = key.slice("call:".length);
@@ -3726,6 +3764,10 @@ function outsideQueueAge(row) {
 }
 function outsideQueueCpu(row) { return row.current_cpu == null ? "—" : `${row.current_cpu.toFixed(0)}%`; }
 function outsideQueueTotal(row) { return `${row.cpu_seconds.toFixed(0)} s`; }
+function outsideQueueTip(row) {
+  return [field(row.command, "", "title"), field("PID", String(row.pid)), field("Age", outsideQueueAge(row)),
+    field("Current CPU", outsideQueueCpu(row)), field("CPU total", outsideQueueTotal(row))];
+}
 
 function renderOutsideQueue(d) {
   const rows = d.outside_queue || [];
@@ -3745,12 +3787,12 @@ function renderOutsideQueue(d) {
       `<th scope="row" class="outside-command">${esc(row.command)}</th><td>${names}</td>` +
       `<td class="num outside-pid"${kill} title="Kill is not available for this run yet">${validOutsideQueuePid(row.pid) ? row.pid : "—"}</td>` +
       `<td class="num">${outsideQueueAge(row)}</td><td class="num">${outsideQueueCpu(row)}</td>` +
-      `<td class="num">${outsideQueueTotal(row)}</td></tr>`;
+      `<td class="num">${outsideQueueTotal(row)}</td><td class="row-action">${rowAdd(row.command)}</td></tr>`;
   }).join("");
   target.innerHTML = `<table aria-labelledby="outside-queue-heading"><thead><tr>` +
     `<th scope="col">Command</th><th scope="col">Owner</th><th scope="col" class="num">Pid</th>` +
     `<th scope="col" class="num">Age</th><th scope="col" class="num">Current CPU</th>` +
-    `<th scope="col" class="num">CPU total</th></tr></thead><tbody>${body}</tbody></table>`;
+    `<th scope="col" class="num">CPU total</th><th scope="col" class="row-action"></th></tr></thead><tbody>${body}</tbody></table>`;
   showKillResults();
 }
 
@@ -3977,10 +4019,10 @@ function renderScheduledRows() {
     esc(scheduledDays === 1 ? scheduledTime(time) : scheduledDate(time, { weekday: "short", day: "numeric" }))}</span>`).join("");
   const jobs = scheduledTimeline.jobs.map(job => [job, scheduledDays === 1 ? job.day : job.week]);
   $("scheduled-rows").innerHTML = jobs.map(([job, window]) => {
-    const {count, failed} = window;
+    const {count, failed, running} = window;
     return `<button type="button" class="scheduled-row" data-scheduled-timer="${esc(job.timer)}" aria-controls="scheduled-logs" aria-expanded="${scheduledSelection?.timer === job.timer}">
       <span class="scheduled-row-label">${esc(job.name)}<span class="scheduled-count">${count} ${count === 1 ? "run" : "runs"}${
-        failed ? ` · <strong class="scheduled-failed">${failed} failed</strong>` : ""}</span></span>
+        failed ? ` · <strong class="scheduled-failed">${failed} failed</strong>` : ""}${running ? " · Running" : ""}</span></span>
       <canvas class="scheduled-track" width="1500" height="22" aria-hidden="true"></canvas></button>`;
   }).join("") || "No user timers found.";
   const colors = getComputedStyle($("scheduled-runs"));
@@ -4215,7 +4257,7 @@ function rowAdd(name) {
 function mergeGroupButton(group, rowKey) {
   const hint = rowKey ? ` data-tip="merge:${esc(rowKey)}"` : "";
   return `<button type="button" class="merge-group-icon" data-merge-group="${esc(group.id)}"${hint}
-    aria-haspopup="dialog" aria-controls="merge-group-dialog" aria-label="${esc(mergeGroupTip(group))}">
+    aria-haspopup="dialog" aria-controls="merge-group-dialog" aria-label="${esc(mergeGroupLabel(group))}">
     <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/>
     <circle cx="18" cy="18" r="3"/><path d="M6 9v6m0-6c0 6 7 9 9 9"/></svg>${esc(group.changes)}</button>`;
 }
@@ -5143,7 +5185,7 @@ function restartRunningCostTimer() {
 function runningMachineHtml(machine) {
   if (!machine) return "—";
   return `<span class="machine" data-machine="${esc(machine.target)}">${esc(machine.name)}</span>` +
-    (machine.destination ? ` <span>→ ${machineName(machine.destination)}</span>` : "") +
+    (machine.destination ? ` <span>→ ${machineIcon(machine.destination)}</span>` : "") +
     (machine.state ? ` ${esc(machine.state)}` : "");
 }
 function runningCostText(display) {
@@ -5180,7 +5222,8 @@ function showRunningDisplays() {
 }
 
 function renderWalk(d) {
-  const ordered = d.walk.filter(row => (shownInRunningTable(row) || (row.merge_group && row.state !== "done")) && machineMatches(row.machine));
+  const ordered = d.walk.filter(row => (shownInRunningTable(row) || (row.merge_group && row.state !== "done"))
+    && machineMatches(row.machine, d, row.target_providers?.[row.machine]));
   const scale = d.total;
   const pct = (v) => `${v / scale * 100}%`;
   const tableRows = [];
@@ -5232,7 +5275,7 @@ function renderWalk(d) {
     const stage = r.between_steps && Number.isInteger(r.next_step) && Number.isInteger(r.step_count)
       ? `step ${r.next_step} of ${r.step_count}` : stageText(r);
     cells(stage, labels, r.started_at ? ago(r.started_at, d.read_at) : r.state || "",
-      r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.kind === "mac-unavailable" ? "" : r.name, r.kill_ref,
+      r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.name, r.kill_ref,
       cpuShareText(r.cpu_share), runningRowLook(r, d.read_at), r.merge_group);
     const memoryNote = !recorded(r.used) ? unsampledState(r) : "";
     const trialWait = r.trial_wait?.text || "";
@@ -5265,10 +5308,11 @@ function renderWalk(d) {
       const tip = `held:${w.key}`, rowClass = `held${i === 0 ? " wait-first" : ""}${state}`;
       const target = waitingTargetCell(w.targets, "", {"hana-gpu": "unresolved", ...w.target_machine_kinds});
       const deadline = w.kept_until.split(" ", 1)[0];
-      cells(String(w.position), {step:w.step}, `until ${deadline}`, null, target, null, tip, rowClass);
-      const labels = {unit, name: "", nameSuffix: ": kept place",
-        failureNote: w.failed_step ? `last run failed in ${w.failed_step}` : ""};
-      rows.push(`<div class="wrow ${rowClass}" data-tip="${esc(tip)}">${grip({...w, name:`${w.unit} kept place`})}${rowLabel(labels)}</div>`);
+      // List 595: a kept place offers nate one action, a New item about it.
+      cells(String(w.position), {step:w.step}, `until ${deadline}`, null, target, null, tip, rowClass, "—", heldRowName(w));
+      // nate named this row (List 2696): the Step cell names the failed job once; the label says what happened.
+      const labels = {unit, name: "", nameSuffix: ": place kept", failureNote: !w.failed_step ? "" : w.failed_step === w.step ? "its last run failed" : `its last run failed in ${w.failed_step}`};
+      rows.push(`<div class="wrow ${rowClass}" data-tip="${esc(tip)}">${grip({...w, name:heldRowName(w)})}${rowLabel(labels)}</div>`);
       return;
     }
     const tip = `wait:${w.key}`;
@@ -5277,15 +5321,19 @@ function renderWalk(d) {
     const rowClass = `wait${i === 0 ? " wait-first" : ""}${state}`;
     const target = waitingTargetCell(w.targets?.length ? w.targets : w.machine ? [w.machine] : [],
       w.machine_waits?.length ? `machine:${tip}` : "", w.target_machine_kinds);
-    const labels = queueRowLabels(w);
-    cells(place, labels, ago(w.failed_run_since ?? w.since, d.read_at), w.pid, target, null, tip, rowClass,
+    // nate via the producer, Dec 11 (List 2696): a merge row shows its progress whole, and its time says what it counts.
+    const mergeRow = w.key?.startsWith("land-group:");
+    // The user, Dec 15 (List 2696): a merge row names its merge unit and showrunner; the merge icon marks a merge.
+    const labels = mergeRow ? {name: w.name, unit: ownerText(w.unit), owner: ownerText(w.showrunner), step: ""} : queueRowLabels(w);
+    const waited = ago(w.failed_run_since ?? w.since, d.read_at);
+    cells(place, labels, mergeRow ? `${waited} since start` : waited, w.pid, target, null, tip, rowClass,
       "—", w.name, "", "—", {}, w.merge_group);
     const note = w.order_note
       || (["build hold", "build space", "the build in the same Cargo folder", "machine choice"].includes(w.why) ? w.reason : "");
     const showReason = w.place === 0 || w === firstNumberedWaiter || (place === "cloud" && w === d.waiters[0]) || w.show_reason;
     const candidateReasons = w.wait_lines?.join("\n") || w.candidate_reasons || "";
     const reason = showReason && !w.wait_lines && w.reason !== note && w.reason !== candidateReasons ? w.reason : "";
-    rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}" data-tip="${tip}">${grip(w)}${rowLabel(labels, note, reason, candidateReasons)}` +
+    rows.push(`<div class="wrow ${rowClass}${w.kind === "cloud" ? " cloud-work" : ""}${mergeRow ? " merge-wait" : ""}" data-tip="${tip}">${grip(w)}${mergeRow ? rowLabel(labels) : rowLabel(labels, note, reason, candidateReasons)}` +
       (w.kind === "cloud" ? cloudStatus(w, tip) : rowMemory(tip)) +
       `</div>`);
   });
@@ -5314,16 +5362,20 @@ const machineFilterTargets = {
   mac: new Set(["mac", "mac-linux"]),
 };
 let machineFilter = "all";
-function machineMatches(machine) {
+function machineMatches(machine, reading, provider) {
   if (machineFilter === "all") return true;
   if (machineFilter === "cloud") return machineIconStyle(machine)?.symbol === "cloud";
+  if (machineFilter === "natedev") {
+    if (provider) return provider === "local";
+    if (reading?.local_targets?.includes(machine)) return true;
+  }
   return machineFilterTargets[machineFilter].has(machine);
 }
 
-function queueRowMatches(row) {
+function queueRowMatches(row, reading) {
   if (machineFilter === "natedev" && /(^| · )natedev: /.test(row.because ?? "")) return false;
   const targets = row.targets?.length ? row.targets : [row.machine];
-  return targets.some(machineMatches);
+  return targets.some(machine => machineMatches(machine, reading, row.target_providers?.[machine]));
 }
 
 function visibleQueueRows(reading) {
@@ -5333,7 +5385,7 @@ function visibleQueueRows(reading) {
     if (row.kind === "held") position = row.position;
     else if (isNumberedWaiter(row)) position = row.place ?? position + 1;
     const place = row.kind === "cloud" ? "cloud" : row.place === 0 ? "—" : String(position);
-    return queueRowMatches(row) ? [{row, place}] : [];
+    return queueRowMatches(row, reading) ? [{row, place}] : [];
   });
 }
 // The taken bar under the memory bar: the part inside the cap, then the part over it, past the dashed cap line.
@@ -5378,10 +5430,11 @@ document.addEventListener('click', event => {
   if (!window.reviewNewItem) return;
   const tableRow = button.closest('tr');
   const key = tableRow.dataset.tip;
-  const reading = key.startsWith("wait:") && displayedQueue ? displayedQueue : latest;
-  const row = stepRow(key, reading);
+  const queued = key.startsWith("wait:") || key.startsWith("held:");
+  const reading = queued && displayedQueue ? displayedQueue : latest;
+  const row = actionRow(key, reading);
   if (!row) return;
-  const headers = key.startsWith('wait:') ? tableRow.parentElement.querySelector('.queue-head')
+  const headers = queued ? tableRow.parentElement.querySelector('.queue-head')
     : tableRow.closest('table').tHead.rows[0];
   const cells = Array.from(tableRow.cells).flatMap((cell, i) => {
     if (cell.matches('.step, .row-action')) return [];
@@ -5540,7 +5593,7 @@ function fitWalkDetails(reading) {
   // Measure labels and order notes with their reorder handle space.
   // fitWaitNotes gives inline wait reasons and candidate reasons the free space on their row.
   const labels = [...walk.querySelectorAll(
-    ".wrow:not(.held) .row-label :is(.name, .owner, .wait-note):not([data-inline-wait-reason], [data-candidate-reasons])"
+    ".wrow:not(.held, .merge-wait) .row-label :is(.name, .owner, .wait-note):not([data-inline-wait-reason], [data-candidate-reasons])"
   )].map(label =>
     [label, label.textContent, parseFloat(getComputedStyle(label.closest(".row-label")).paddingInlineStart)]);
   // The label column keeps the width of the Free label it held before List 1092.
@@ -6021,7 +6074,7 @@ reducedCapMotion.addEventListener("change", () => {
 function esc(s) {
   return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 }
-// bob, 11-30 (List 937): a long test name breaks only after "::" or "_", never inside a word.
+// producer, 11-30 (List 937): a long test name breaks only after "::" or "_", never inside a word.
 function breakableName(text) {
   return String(text).split(/(?<=::|_)(?=.)/).map(esc).join("<wbr>");
 }

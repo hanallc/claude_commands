@@ -16,6 +16,7 @@ from typing import cast
 from unittest import mock
 from xml.etree import ElementTree
 
+from scripts.aws_target import gpu_trial_records
 from scripts.aws_target import gpu_size_trial
 from scripts.build_queue import admission_protocol as wire, admission_records as records, limits_view, placement, queue_view
 from scripts.build_queue import snapshot_codec, test_memory_hover
@@ -402,12 +403,12 @@ class BuildLimitsTests(unittest.TestCase):
                 claims.append(claim_state.HeldClaim(claim_state.WHOLE_MAC, path, record))
             with (mock.patch.object(claim_state, "read_claims", return_value=tuple(claims)),
                   mock.patch.object(process_start, "process_start", side_effect=owners.__getitem__),
-                  mock.patch.object(gpu_size_trial, "assigned_gpu_cleanup_confirmed",
+                  mock.patch.object(gpu_trial_records, "assigned_gpu_cleanup_confirmed",
                                     side_effect=[True, False, True, False]) as cleanup):
                 routes = limits_view.aws_routes()
                 self.assertTrue(all(claim.path.exists() for claim in claims))
                 with claim_state.locked(paths.lock):
-                    kept = gpu_size_trial.live_gpu_claims(paths)
+                    kept = gpu_trial_records.live_gpu_claims(paths)
             self.assertEqual(cleanup.call_args_list,
                              [mock.call(f"{pid:032x}", holder_ended=True) for pid in (3, 4, 3, 4)])
             self.assertEqual([claim.record["pid"] for claim in kept], [1, 4, 5])
@@ -446,7 +447,7 @@ class BuildLimitsTests(unittest.TestCase):
                     "remote_host": "fixture-host", "submitting_session": "", "pid": 5, "proc_start": "start",
                     "what": "Hana GPU test", "since": "2026-12-04T00:00:00+00:00", "worktree": directory}
                 with (mock.patch.object(process_start, "process_start", return_value=process_start.Gone()),
-                      mock.patch.object(gpu_size_trial, "assigned_gpu_cleanup_confirmed", return_value=False)):
+                      mock.patch.object(gpu_trial_records, "assigned_gpu_cleanup_confirmed", return_value=False)):
                     with claim_state.locked(paths.lock):
                         gpu_size_trial.write_json(paths.run, record)
                         during_update = limits_view.aws_routes()
@@ -454,7 +455,7 @@ class BuildLimitsTests(unittest.TestCase):
                     with claim_state.shared_lock(paths.lock):
                         after_update = limits_view.aws_routes()
                     with claim_state.locked(paths.lock):
-                        kept, = gpu_size_trial.live_gpu_claims(paths)
+                        kept, = gpu_trial_records.live_gpu_claims(paths)
 
                 self.assertEqual(kept.record["claim_id"], claim_id)
                 assert isinstance(during_update, limits_view.AwsRoutes)
@@ -579,7 +580,7 @@ class BuildLimitsTests(unittest.TestCase):
 
     def configure_hana(self, fixture: AdmissionFixture, *, maximum: int = 2) -> None:
         _ = write_config_fixture(fixture.root / "build_targets.conf",
-            f"lanes.natedev.hana={maximum}\nlanes.natedev.hana.gpu_tests=2\nlanes.exempt_unit=natemerge\n")
+            f"lanes.natedev.hana={maximum}\nlanes.natedev.hana.gpu_tests=2\n")
 
     def hana_request(self, fixture: AdmissionFixture, step: str = "gate") -> wire.AdmitRequest:
         request = fixture.request(need=0, step=step)

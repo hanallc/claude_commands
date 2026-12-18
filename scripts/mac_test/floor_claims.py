@@ -50,6 +50,7 @@ MIRROR_RECORD = ".copy-record.json"
 MIRROR_SESSION = ".copy-session"
 MIRROR_METADATA = (MIRROR_SESSION, MIRROR_MARK, MIRROR_RECORD)
 MIRROR_REMOVAL_SUFFIX = ".copy-removing.json"
+FIXED_RECEIVE_RECEIPT = "COPIES_FIXED_RECEIVE_RECEIPT"
 MIRROR_LEASE_FDS = "COPIES_MIRROR_LEASE_FDS"
 DIAGNOSTIC_FIELD_CHARS = 240
 MIRROR_REFUSAL_KEY = "COPIES_MIRROR_REFUSAL_KEY"
@@ -255,26 +256,32 @@ class ClaimSnapshot:
             return UnknownClaimHolder()
 
 
-def read_claims(timeout: float) -> ClaimSnapshot:
-    """Read both claim sources within one timeout or the enclosing operation deadline."""
+def read_claims(timeout: float, *, mirror_host: str = "", local_only: bool = False) -> ClaimSnapshot:
+    """Read each required claim source before the deadline.
+
+    With local_only, read only this machine's claims: a Mac sweep runs while natedev is offline (L2828 part 6).
+    """
     from scripts.agents import worker_lifecycle
+    from scripts.buildlog.store import host_name
 
     deadline = worker_lifecycle.effective_deadline(time.monotonic() + timeout)
     names: set[str] = set()
     mirrors: list[HeldMirror] = []
     holders: dict[str, RepositoryClaimHolder] = {}
-    remote_source = Path(__file__).read_text().replace(
-        "from __future__ import annotations",
-        "from __future__ import annotations\n"
-        + "__file__ = __import__('os').path.expanduser('~/.claude/scripts/mac_test/floor_claims.py')",
-        1,
-    )
-    commands = (
-        [str(Path(__file__).resolve().parents[1] / "lib/py"), str(Path(__file__).resolve()), "--serve"],
-        ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={max(1, int(timeout))}",
-         "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=1", "natedev",
-         "~/.claude/scripts/lib/py -c " + shlex.quote(remote_source)],
-    )
+    script = Path(__file__).resolve()
+    commands = [[str(script.parents[1] / "lib/py"), str(script), "--serve"]]
+    claim_host = "natedev"
+    if not local_only and (host_name() != claim_host or mirror_host not in ("localhost", claim_host)):
+        remote_source = script.read_text().replace(
+            "from __future__ import annotations",
+            "from __future__ import annotations\n"
+            + "__file__ = __import__('os').path.expanduser('~/.claude/scripts/mac_test/floor_claims.py')",
+            1,
+        )
+        commands.append(
+            ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={max(1, int(timeout))}",
+             "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=1", claim_host,
+             "~/.claude/scripts/lib/py -c " + shlex.quote(remote_source)])
     try:
         for command in commands:
             value = claim_reader_reply(command, deadline)
@@ -361,7 +368,7 @@ def serve() -> int:
         names: set[str] = set()
         holders: dict[str, dict[str, str]] = {}
         held_remote_mirrors = cast(Callable[[], tuple[HeldMirror, ...]],
-            import_module("scripts.copies.copies").held_remote_mirrors)
+            import_module("scripts.copies.remote_copy_records").held_remote_mirrors)
         mirrors = [{"host": held.identity.host, "path": held.identity.path,
                     "session": claim_display_field(held.session)}
                    for held in held_remote_mirrors()]

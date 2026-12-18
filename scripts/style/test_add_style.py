@@ -39,12 +39,12 @@ from scripts.lib.atomic_file import create_text_atomic
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.production.staff_test_support import fixture_runtime_id, isolated_staff_file, recorded_showrunner
 
-from scripts.style.style_reader_test_support import oracle_reader
+from scripts.style.style_reader_test_support import python_reader
 from scripts.worktree import worktree_records, worktrees
 
 
 def setUpModule() -> None:
-    _ = unittest.enterModuleContext(oracle_reader())
+    _ = unittest.enterModuleContext(python_reader())
 
 SCRIPT = Path(add_style.__file__)
 STUB = '''import json
@@ -841,7 +841,7 @@ class AddStyleTests(unittest.TestCase):
         )
         before = self.git("status", "--porcelain", "--untracked-files=all"), self.git("show-ref"), self.doc.read_text()
         agent_config = Path(os.environ["CONF_DIR"]) / "models.conf"
-        _ = write_registry(agent_config, {'assignments': {'production': 'claude'}, 'production.claude': {'director': 'opus:xhigh'}, 'claude.agents': {'opus': 'low,medium,high,xhigh'}})
+        _ = write_registry(agent_config, {"roles": {"unit": "claude:opus:xhigh"}, "claude.agents": {"opus": "low,medium,high,xhigh"}})
         catalog_sync = self.root / "catalog-synced"
         catalog_sync.touch()
 

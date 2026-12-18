@@ -15,7 +15,7 @@ import sys
 from scripts.agents.remote import local_machine
 from scripts.lib import build_folder_lock, build_folders, checkout_safety, finished_output, git_files, merged_branch, removal_guard
 from scripts.lib.checkout_safety import WorktreeKeepReason as WorktreeKeepReason
-from scripts.production import staff
+from scripts.production import production_doc, staff
 from scripts.worktree import worktree_records, worktrees
 
 
@@ -121,6 +121,12 @@ def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: 
         if any(home.is_relative_to(path) for home in homes):
             rows.append(KeptWorktree(path, WorktreeKeepReason.UNIT_HOME))
             continue
+        if production_checkout(path):
+            rows.append(KeptWorktree(path, WorktreeKeepReason.PRODUCTION_CHECKOUT))
+            continue
+        if checkpoint_group_head(path):
+            rows.append(KeptWorktree(path, WorktreeKeepReason.CHECKPOINT_GROUP))
+            continue
         if (in_use := gate_or_lock_keep(path)) is not None:
             rows.append(KeptWorktree(path, in_use))
             continue
@@ -132,6 +138,31 @@ def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: 
         else:
             rows.append(FinishedWorktree(path))
     return tuple(rows)
+
+
+def production_checkout(path: Path) -> bool:
+    """Tell if a production registers the checkout or its branch; a check that fails counts as registered.
+
+    A merge integration checkout is clean and on origin/main after each promotion, but it is never finished.
+    """
+    try:
+        head = git_files.head(git_files.at(path))
+        branch = head.name if isinstance(head, git_files.OnBranch) else ""
+        production_doc.require_removable_checkout(path, path, branch)
+    except (production_doc.ProductionPathsError, OSError, ValueError, RuntimeError):
+        return True
+    return False
+
+
+def checkpoint_group_head(path: Path) -> bool:
+    """Tell if a merge checkpoint group ref points at HEAD; a check that fails counts as pointed at.
+
+    A checkpoint group names its merge tips with refs under refs/checkpoint-groups; a checkout on such a tip
+    is merge work, not a finished unit worktree.
+    """
+    result = worktree_records.git(path, "for-each-ref", "--points-at", "HEAD", "--format=%(refname)",
+                                  "refs/checkpoint-groups", check=False)
+    return bool(result.returncode or result.stdout.strip())
 
 
 def gate_or_lock_keep(path: Path) -> WorktreeKeepReason | None:
@@ -273,6 +304,13 @@ def finish(path: Path, *, discard: bool = False,
     if Path(record.path).resolve() != path:
         return worktrees.Kept(path, f"the worktree record names {record.path}")
     if os.path.lexists(path):
+        adopted = worktrees.adopt_head_branch(path, record)
+        if isinstance(adopted, worktrees.Kept):
+            return adopted
+        if adopted != record:
+            print(f"{path}: HEAD is on branch {adopted.branch}, not the recorded branch {record.branch}; "
+                  + f"the record now names {adopted.branch}, and branch {record.branch} stays")
+            record, revision = adopted, worktrees.worktree_record_revision(record_path)
         if (refusal := check_finish(path, record, discard=discard)) is not None:
             return refusal
         if (kept := remove_checkout(path, record, discard=discard)) is not None:
@@ -282,6 +320,20 @@ def finish(path: Path, *, discard: bool = False,
     return worktrees.finish_absent_record(worktrees.PendingWorktreeEnd(record, record_path, revision),
                                           merged_branch.AdvertisedHeads(), keep_without_own_work=False,
                                           discard=discard)
+
+
+def kept_branch_receiver() -> str:
+    """Name the holder of the kept-branches duty, who decides about a pushed branch that is not on main."""
+    try:
+        holder = staff.duty_holder(staff.snapshot(), staff.Duty.KEPT_BRANCHES)
+    except (staff.StaffUnreadable, staff.StaffRefused) as error:
+        cause = " ".join(str(error).split())
+        return (f"Send this line to the showrunner: the {staff.Duty.KEPT_BRANCHES} holder is unknown: {cause}. "
+                + "Check it with: agents duty list")
+    if isinstance(holder, staff.NoDutyHolder):
+        return (f"Send this line to the showrunner: no staff row holds the {staff.Duty.KEPT_BRANCHES} duty. "
+                + f"Run: agents duty move {staff.Duty.KEPT_BRANCHES} --to <staff>")
+    return f"Send this line to {holder.name} through the showrunner."
 
 
 def finish_command(path: Path, *, discard: bool = False) -> int:
@@ -301,7 +353,7 @@ def finish_command(path: Path, *, discard: bool = False) -> int:
                   + "finish --discard drops the work and both branches.")
             return FinishExit.UNCOMMITTED_WORK.value
         case worktrees.NotOnMain(path=kept, reason=reason, pushed=True):
-            print(f"{kept} kept: the branch is on origin and not on main: {reason}. Send this line to bob.")
+            print(f"{kept} kept: the branch is on origin and not on main: {reason}. {kept_branch_receiver()}")
             return FinishExit.PUSHED_NOT_ON_MAIN.value
         case worktrees.NotOnMain(path=kept, reason=reason) | worktrees.Kept(path=kept, reason=reason):
             print(f"{kept} kept: {reason}")

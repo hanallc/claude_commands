@@ -420,7 +420,44 @@ min-height:32px;padding:5px 10px;border:0;border-radius:6px;background:none;colo
 </style>'''
 
 
+ITEM_VIEW_STYLE = '''@media(min-width:961px){
+.list-table .list-row>td{padding:13px 8px 14px}
+.list-table .list-row>td:first-child{padding-left:20px}
+.list-table .list-row>td:last-child,.list-table thead th:last-child{padding-right:20px}
+.list-table th[data-list-eta],.list-table th[data-list-eta]>button,.list-table td[data-label="ETA"]{text-align:center}
+.list-table td[data-label="Item"] strong{font-size:15px;font-weight:600;line-height:22px;text-wrap:balance}
+.list-table td[data-label="State"] [data-new-answer]:not([data-item-mark]){
+ display:block;margin-top:6px;font-weight:600;color:var(--working,#5aa8ff)}
+.list-table tbody[data-list-item]:has(>.list-row.open){background:var(--hover)}
+.list-table tbody[data-list-item]:has(>.list-row.open)>tr>td{border-bottom:0}
+.list-table .list-row.open>td:first-child{box-shadow:inset 3px 0 0 var(--accent)}
+.list-table tbody[data-list-item]:has(>.list-row.open)>[data-detail]>td{padding:4px 20px 0;border-bottom:1px solid var(--line);
+ box-shadow:inset 3px 0 0 var(--accent)}
+.list-table [data-detail] .list-panel.list-panel-column{padding:0;border-left:0}
+}
+.list-panel.list-panel-column{display:block}
+.list-panel-column h3{font-size:13px;font-weight:600;letter-spacing:0;text-transform:none;color:var(--ink-2);margin:16px 0 3px}
+.list-panel-column :is(p,li){text-wrap:pretty}
+'''
+
+
 DETAIL_SCRIPT = r'''
+function recordInlineView(){
+ return document.getElementById('record-inline-view')?.content.firstElementChild.cloneNode(true);
+}
+function openRecordOverlay(item,close){
+ const cell=item.querySelector('[data-detail]>td');
+ const view=recordInlineView();
+ item.openDetails=view.querySelector('[data-record-inline-detail]');
+ item.openDetails.replaceChildren(...cell.childNodes);
+ cell.append(view);
+ item.querySelector('[data-detail]').hidden=false;
+ item.querySelector('.list-row').classList.add('open');
+ const toggle=item.querySelector('.list-toggle');
+ toggle.setAttribute('aria-expanded','true');
+ toggle.setAttribute('aria-label','Hide item '+item.dataset.number);
+ toggle.addEventListener('click',close);
+}
 function recordDetails(item){return item?.openDetails ?? item?.querySelector('[data-detail]>td');}
 function actionNoticeStatus(item,questionKey){
  const selector=questionKey===undefined ? '[data-send-status]:not([data-studio-question-card] *)' :
@@ -695,7 +732,7 @@ let content=contentProxy(),owner='',show=defaultShow,query='',sort='',direction=
 const pendingFilterIds=new Set();
 let linkedItem='',revealedLinkedItem='',pendingItem=false,awaitedJump='',awaitedReveal='';
 let placeHash=location.hash;
-let highlightedRow,highlightTimer;
+let clearHighlight;
 const opened=new Set(),filterNames=options.filters || [],filters={};
 const columns=[...content.querySelectorAll('[data-sort]')].map(button=>button.textContent);
 const rowMotion=new Map(),actionNotices=new Map();
@@ -704,7 +741,7 @@ let latestSubmission=0,latestActionFailure=null;
 const boundRoots=new WeakSet();
 const collator=new Intl.Collator(undefined,{numeric:true,sensitivity:'base'});
 let windowEntries=[],pendingFrame=0,revealKey='';
-const inlineView=document.getElementById('record-inline-view')?.content.firstElementChild.cloneNode(true);
+const inlineView=recordInlineView();
 const viewDetail=inlineView?.querySelector('[data-record-inline-detail]');
 const detailFocus=()=>openItem?.querySelector('.list-toggle');
 const detailMissing=inlineView?.querySelector('[data-record-missing]');
@@ -1568,6 +1605,26 @@ function scrollRecordRow(row){
  if(typeof measurePageActions==='function') measurePageActions();
  row.scrollIntoView({block:'start',behavior:'instant'});
 }
+function highlightRecordRow(row){
+ row.dataset.recordHighlight='';
+ const isAnimating=()=>row.getAnimations().some(animation=>
+  animation.animationName==='record-highlight' && animation.playState!=='finished');
+ const clear=()=>{
+  clearHighlight=undefined;
+  clearTimeout(timer);
+  row.removeEventListener('animationend',onEnd);
+  row.removeEventListener('animationcancel',onEnd);
+  row.removeAttribute('data-record-highlight');
+ };
+ const onEnd=event=>{
+  // A row that moves can cancel its animation and start another one.
+  if(event.target===row && event.animationName==='record-highlight' && !isAnimating()) clear();
+ };
+ const timer=isAnimating() ? undefined : setTimeout(clear,1200);
+ clearHighlight=clear;
+ row.addEventListener('animationend',onEnd);
+ row.addEventListener('animationcancel',onEnd);
+}
 function jump(key,{pushPlace=true,focusTarget=true,keepMatchingFilters=false,preserveFilters=false,unresolved=false,
  keepItemOnMissing=options.keepItemOnMissingLink,revealInView=false}={}){
  key=resolveStoredItem(key);
@@ -1624,15 +1681,12 @@ function jump(key,{pushPlace=true,focusTarget=true,keepMatchingFilters=false,pre
   return;
  }
  const row=mountedTarget.querySelector('.list-row');
- highlightedRow?.removeAttribute('data-record-highlight');
- clearTimeout(highlightTimer);
+ clearHighlight?.();
  // The frozen top can change size after its last measure, so measure it before the scroll.
  if(typeof measurePageActions==='function') measurePageActions();
  row.querySelector('.list-toggle').focus({preventScroll:true});
  scrollRecordRow(row);
- row.dataset.recordHighlight='';
- highlightedRow=row;
- highlightTimer=setTimeout(()=>row.removeAttribute('data-record-highlight'),1200);
+ highlightRecordRow(row);
 }
 function openCard(key){
  if(!opened.has(key)) openSession++;

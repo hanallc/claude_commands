@@ -27,6 +27,8 @@ from typing import ClassVar, cast, override
 from unittest import mock
 
 
+from scripts.alerts import switch
+from scripts.aws_target import gpu_trial_records
 from scripts.aws_target import admin_secrets, aws_cli, aws_target, aws_trial, box, config as aws_config, deploy, gate_box, gate_probe, gpu_size_trial, ledger, plan_identity, plan_run, quota_requests, remote
 from scripts.aws_target import aws_page, cloud_gate, gate_retirement, teardown
 from scripts.aws_target.controller_lock import account_stack_lock
@@ -35,9 +37,9 @@ from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.ledger_test_support import CostFixture, account_reply, text_setting
 from scripts.aws_target.measurement_test_support import DAY, narrow
 from scripts.aws_target.test_box import SYSTEM, FakeTailnet, write_aws_claim
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lint.memory_test_support import write_config_fixture, write_private_build_roots
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib import atomic_file, conf, file_lock
+from scripts.lib import atomic_file, conf, file_lock, user_zone
 from scripts.mac_test import mac_test
 from scripts.build_targets import target_config
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -721,6 +723,8 @@ class DeploymentTests(CostFixture):
     def setUp(self) -> None:
         super().setUp()
         _ = cast(object, self.enterContext(mock.patch.object(box, 'urlopen', side_effect=AssertionError('tests require a fake tailnet transport'))))
+        _ = write_config_fixture(self.root / 'build_folders.conf')
+        write_private_build_roots(self.root / 'build_folders.conf', self.root / 'build')
         self.now = int(datetime.fromisoformat(DAY + "T23:59:00+00:00").timestamp())
         self.bundle = self.root / 'bundle'
         self.bundle.mkdir()
@@ -777,7 +781,6 @@ class DeploymentTests(CostFixture):
             'PATH': f'{bin_path}{os.pathsep}{os.environ["PATH"]}', 'DEPLOY_FIXTURE': str(self.root),
             'AWS_SHARED_CREDENTIALS_FILE': str(self.credentials),
             'BOX_REAL_GIT': shutil.which('git') or 'git',
-            'SCRATCH_ROOT': str(self.root / 'scratch'), 'SCRATCH_HOLDS': str(self.root / 'holds.json'),
         })))
         _ = cast(object, self.enterContext(mock.patch.object(target_config, 'ssh_target_state_directory', return_value=self.state)))
         self.set_clock(self.now)
@@ -1646,6 +1649,7 @@ sys.exit(7)
         subject.execute = scaler
         # A gate deploy reads prices at its end; the fixture keeps that read local.
         _ = self.enterContext(mock.patch.object(deploy, 'read_price_snapshot', return_value=0))
+        _ = self.enterContext(mock.patch.object(ledger, '_send_cost_notice', return_value=True))
         return subject, commands
 
     def test_gate_up_reads_prices_at_once_after_the_stack_update(self) -> None:
@@ -2119,15 +2123,23 @@ sys.exit(7)
         uploads: list[str] = []
         submitted: set[str] = set()
         registrations: list[str] = []
+        work_folders: list[Path] = []
         stop = ''
 
         def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
             args = list(arguments)
             reply: dict[str, object] = {}
             if args[0] == 'nix':
+                if 'convert' in args:
+                    raw = Path(args[-1])
+                    self.assertEqual(raw.parent.parent, self.root.resolve() / 'build/claude/.aws')
+                    self.assertFalse(raw.is_relative_to(subject.output))
+                    work_folders.append(raw.parent)
+                    _ = raw.write_bytes(b'fixture raw image')
                 stdout = '/nix/store/coldsnap\n' if 'build' in args else ''
                 return subprocess.CompletedProcess(args, 0, stdout, '')
             if args[0].endswith('/bin/coldsnap'):
+                self.assertEqual(Path(args[-1]).read_bytes(), b'fixture raw image')
                 self.assertEqual(args[args.index('--description') + 1], name)
                 self.assertIn(f'us-east-2:upload:{name}', remote.read_record(records))
                 snapshot = f'snap-{len(uploads) + 1:08x}'
@@ -2208,6 +2220,7 @@ sys.exit(7)
                         if stop == 'registration reply' and len(registrations) == 1:
                             self.assertTrue(teardown.remove_regional_gates(api, self.state, subject.image_removal))
                             self.assertFalse(image or snapshots)
+                    self.assertFalse(any(folder.exists() for folder in work_folders))
             self.assertEqual(len(uploads), 4)
             self.assertEqual(registrations, uploads[-2:])
             self.assertEqual(snapshots, {uploads[-1]: 'completed'})
@@ -4292,7 +4305,8 @@ sys.exit(7)
     def failed_gpu_probe_output(self, operation: str, code: str, *,
                                 fault: str = '', advice: str = 'Check the gate scaler permissions and repeat approved setup.') -> str:
         subject, _commands = self.gate_fixture(probe_faults={fault or operation: code}, cpu_images=True)
-        argv = ['deploy.py', 'up', '--workload', 'gates', '--approve-resources']
+        argv = ['deploy.py', 'up', '--workload', 'gates', '--approve-resources',
+                '--settings', str(self.settings), '--directory', str(self.state)]
         with (mock.patch.object(deploy, 'Deployment', return_value=subject), mock.patch.object(sys, 'argv', argv),
               redirect_stdout(StringIO()) as output):
             self.assertEqual(deploy.main(), 1)
@@ -4333,6 +4347,106 @@ sys.exit(7)
     def test_gate_setup_fails_on_cost_explorer_denial(self) -> None:
         output = self.failed_gpu_probe_output('get-cost-and-usage', 'AccessDeniedException')
         self.assertIn('gate-setup probe: get-object inputs: pass (OK)', output)
+        self.assertEqual(ledger.CostLedger(self.state).read_snapshot().cost_explorer_reads, [self.now])
+
+    def test_gate_setup_counts_cost_explorer_and_skips_it_at_the_daily_limit(self) -> None:
+        subject, commands = self.gate_fixture(cpu_images=True)
+        self.configure('paid_calls.cost_explorer.daily_limit=2')
+        book = ledger.CostLedger(self.state)
+        probe_at = int(subject.clock())
+        hourly_at = probe_at - 1
+        _ = book.refresh_charges(self.settings, hourly_at, lambda _start, _end: ())
+        expected = [hourly_at, probe_at]
+
+        def check_count(api: aws_target.AwsCli, start: int, end: int, at: int,
+                        read_usd: Decimal) -> tuple[ledger.ChargeRead, ...]:
+            self.assertEqual(book.read_snapshot().cost_explorer_reads, expected)
+            return aws_target.fetch_account_charges(api, start, end, at, read_usd)
+
+        with (mock.patch.object(deploy, 'fetch_account_charges', side_effect=check_count) as read,
+              mock.patch.object(ledger, 'send_read_limit_notice', return_value=True) as notice):
+            with redirect_stdout(StringIO()) as first:
+                self.assertTrue(subject.gate_up(approve_resources=True), first.getvalue())
+            self.assertIn('gate-setup probe: get-cost-and-usage: pass (OK)', first.getvalue())
+            with redirect_stdout(StringIO()) as capped:
+                self.assertFalse(subject.gate_up(approve_resources=True))
+        read.assert_called_once()
+        self.assertEqual(sum('get-cost-and-usage' in args for args in commands), 1)
+        self.assertEqual(book.read_snapshot().cost_explorer_reads, expected)
+        notice.assert_called_once_with(aws_config.read_settings(self.settings), probe_at, 2,
+                                       aws_config.MeasurementUnavailable('No account bill was read'))
+        self.assertIn('gate-setup probe: get-cost-and-usage: fail '
+                      + '(not run. The Cost Explorer daily read limit is reached)', capped.getvalue())
+        self.assertIn('gate-setup probe: get-object inputs: pass (OK)', capped.getvalue())
+
+    def test_gate_setup_reserves_its_cost_read_after_utc_midnight(self) -> None:
+        subject, commands = self.gate_fixture(cpu_images=True)
+        self.costs({'paid_calls.cost_explorer.daily_limit': '1'})
+        midnight = self.now - self.now % 86400 + 86400
+        self.set_clock(midnight - 1)
+        book = ledger.CostLedger(self.state)
+        book.probe_charges(self.settings, lambda: midnight - 2, lambda _start, _end, _at, _fee: ())
+        execute = subject.execute
+
+        def cross_midnight(arguments: Sequence[str], *, capture_output: bool, text: bool,
+                           timeout: float, check: bool, env: dict[str, str] | None = None
+                           ) -> subprocess.CompletedProcess[str]:
+            if 'get-service-quota' in arguments:
+                self.set_clock(midnight + 1)
+            return execute(arguments, capture_output=capture_output, text=text, timeout=timeout, check=check, env=env)
+
+        subject.execute = cross_midnight
+        with redirect_stdout(StringIO()) as output:
+            self.assertTrue(subject.gate_up(approve_resources=True), output.getvalue())
+        self.assertEqual(book.read_snapshot().cost_explorer_reads, [midnight + 1])
+        queries = [args[args.index('--time-period') + 1] for args in commands if 'get-cost-and-usage' in args]
+        yesterday = datetime.fromtimestamp(midnight - 86400, UTC).date()
+        today = datetime.fromtimestamp(midnight, UTC).date()
+        self.assertEqual(queries, [f'Start={yesterday},End={today}'])
+
+    def test_gate_setup_accounts_for_a_failed_cost_read_after_one_page(self) -> None:
+        subject, commands = self.gate_fixture(
+            probe_faults={'get-cost-and-usage': ('', 'AccessDeniedException')}, cpu_images=True)
+        self.costs({'cost_explorer_read_usd': '0.01'})
+        page = account_reply
+
+        def paginated_reply(arguments: Sequence[str]) -> dict[str, object]:
+            return {**page(arguments), 'NextPageToken': 'second-page'}
+
+        with (mock.patch(__name__ + '.account_reply', side_effect=paginated_reply),
+              mock.patch.object(ledger, '_send_cost_notice', return_value=True) as sender,
+              mock.patch.object(switch, 'allowed', return_value=True) as allowed,
+              mock.patch.object(user_zone, 'user_zone', return_value=UTC),
+              redirect_stdout(StringIO()) as output):
+            self.assertFalse(subject.gate_up(approve_resources=True))
+        queries = [args for args in commands if 'get-cost-and-usage' in args]
+        self.assertEqual(len(queries), 2)
+        self.assertEqual(queries[1][queries[1].index('--next-page-token') + 1], 'second-page')
+        saved = ledger.CostLedger(self.state).read_snapshot()
+        self.assertEqual(saved.cost_explorer_reads, [self.now, self.now])
+        failure, = saved.charge_read_failures
+        self.assertEqual((failure.at, failure.query_usd), (self.now, Decimal('0.02')))
+        self.assertIn('AccessDeniedException', failure.reason)
+        self.assertEqual(saved.charge_read_notice, ledger.NoChargeReadNotice())
+        allowed.assert_not_called()
+        sender.assert_not_called()
+        self.assertIn('get-cost-and-usage: fail (AccessDeniedException)', output.getvalue())
+
+    def test_gate_setup_reports_the_daily_cost_read_cap_and_utc_reset(self) -> None:
+        subject, commands = self.gate_fixture(cpu_images=True)
+        self.costs({'paid_calls.cost_explorer.daily_limit': '1'})
+        self.set_clock(int(datetime(2026, 1, 16, 23, 59, tzinfo=UTC).timestamp()))
+        book = ledger.CostLedger(self.state)
+        book.probe_charges(self.settings, lambda: self.now - 1, lambda _start, _end, _at, _fee: ())
+        with redirect_stdout(StringIO()) as output:
+            self.assertFalse(subject.gate_up(approve_resources=True))
+        self.assertFalse(any('get-cost-and-usage' in args for args in commands))
+        self.assertEqual(book.read_snapshot().cost_explorer_reads, [self.now - 1])
+        self.assertIn('gate-setup probe: get-cost-and-usage: fail '
+                      + '(not run. The Cost Explorer daily read limit is reached)', output.getvalue())
+        advice = [line for line in output.getvalue().splitlines() if line.startswith('gate-setup: ')]
+        self.assertEqual(advice, ['gate-setup: Cost Explorer reached its daily read limit (1). '
+                                  + 'The limit resets at 2026-01-17 00:00 UTC.'])
 
     def test_gate_setup_fails_on_input_get_denial(self) -> None:
         _ = self.failed_gpu_probe_output('get-object inputs', 'AccessDenied')
@@ -4423,7 +4537,8 @@ sys.exit(7)
 
     def test_gate_setup_rejects_a_scaler_profile_for_another_principal(self) -> None:
         subject, commands = self.gate_fixture(has_gpu_target=False, scaler_arn='fixture-other-principal', cpu_images=True)
-        argv = ['deploy.py', 'up', '--workload', 'gates', '--approve-resources']
+        argv = ['deploy.py', 'up', '--workload', 'gates', '--approve-resources',
+                '--settings', str(self.settings), '--directory', str(self.state)]
         with (mock.patch.object(deploy, 'Deployment', return_value=subject), mock.patch.object(sys, 'argv', argv),
               redirect_stdout(StringIO()) as output):
             self.assertEqual(deploy.main(), 1)
@@ -4528,11 +4643,11 @@ sys.exit(7)
         folder.mkdir()
         manifest = gpu_size_trial.ValidatedTrialManifest(
             {'trial': folder.name},
-            gpu_size_trial.ValidatedManifestIdentity(folder.name, '', (0, 0, 0, 0, 0)))
+            gpu_size_trial.ValidatedManifestIdentity(folder.name, '', (0, 0, 0, 0, 0), folder))
         execute = mock.Mock(return_value=subprocess.CompletedProcess([], 0, '', ''))
         subject = deploy.Deployment(self.settings, self.state, self.bundle, execute=execute)
         with (mock.patch.dict(os.environ),
-              mock.patch.object(gpu_size_trial, 'trial_root', return_value=self.root),
+              mock.patch.object(aws_config, 'gpu_trial_root', return_value=self.root),
               mock.patch.object(gpu_size_trial, 'validate_prepared', return_value=manifest)):
             _ = os.environ.pop('XDG_RUNTIME_DIR', None)
             self.assertTrue(subject.gpu_size_trial(folder, approve_resources=True))
@@ -4577,7 +4692,7 @@ sys.exit(7)
         vcpu_grants: list[tuple[object, object]] = []
         for row in gpu_statements:
             action = row['Action']
-            actions = (action,) if isinstance(action, str) else gpu_size_trial.string_list(action)
+            actions = (action,) if isinstance(action, str) else gpu_trial_records.string_list(action)
             if 'ec2:DescribeInstanceTypes' in actions:
                 vcpu_grants.append((row['Effect'], row['Resource']))
         self.assertEqual(vcpu_grants, [('Allow', '*')])

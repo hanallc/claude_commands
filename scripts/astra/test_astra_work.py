@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import cast, override
 from threading import Barrier
 
-from scripts.astra import astra_work, design_roles  # noqa: E402
+from scripts.astra import astra_work  # noqa: E402
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.stop_injection_test_support import InjectedStop, stop_once
 
@@ -127,15 +127,6 @@ class AstraWorkTests(unittest.TestCase):
         self.assertEqual(astra_work.document_job_tool_denial(folder, {"tool_name": "read_file", "cwd": str(checkout),
             "tool_input": {"path": str(folder / "brief.md")}}, "codex"), "")
 
-    def test_held_designer_guide_matches_main(self) -> None:
-        expected = (
-            "# Astra designer\n\n"
-            "Writes the assigned design and revises it in the same thread. Answers each\n"
-            "finding with a change or a cited disagreement.\n\n"
-            "Does not accept its design, implement the feature, edit unassigned files,\n"
-            "direct members, or settle a user process choice.\n\n"
-        )
-        self.assertEqual(design_roles.designer_instructions(), expected)
 
     def brief(self, phase: str = "4") -> subprocess.CompletedProcess[str]:
         return subprocess.run([sys.executable, str(SCRIPT), "brief", "--run-directory", str(self.run_directory),

@@ -25,6 +25,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts.accounts import accounts, moves, pane_moves, role_map, unit_watchdog
+from scripts.accounts.test_role_map import set_fixture_test_route
 from scripts.agents import catch_up, pane_record, remote, restart, stop_resume
 from scripts.agents.stop_results import ClaudeUp, shutdown_state_root
 from scripts.aws_target import ledger
@@ -32,7 +33,7 @@ from scripts.aws_target.ledger_test_support import install_cost_settings
 from scripts.backup import state_backup, state_backup_peer
 from scripts.backup.state_backup import ALERT_KEY, READ_BLOCK_SIZE, LastBackup, checksum_path
 from scripts.direct import pass_record, phase_reservation, progress_history
-from scripts.herdr import herdr, worker_panes
+from scripts.herdr import pane_reader, herdr, worker_panes
 from scripts.lib.atomic_file import AtomicPublicationFailed, prepared_replacement
 from scripts.production import showrunners, staff, worker
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE
@@ -64,7 +65,7 @@ def submit_recovery_fixture(command: list[str], env: dict[str, str], *, capture:
         with (patch.object(worker, "_dispatch_ready", return_value=pane),
               patch.object(worker, "_compact_before_dispatch"),
               patch.object(herdr, "check_target", return_value=True),
-              patch.object(herdr, "herdr_binary", return_value=env["FIXTURE_HERDR"])):
+              patch.object(pane_reader, "herdr_binary", return_value=env["FIXTURE_HERDR"])):
             result = worker.dispatch_turn(owner.id, pane, herdr.Herdr("fixture"), delivery.line,
                                           completion, run=run, instance_id=instance,
                                           before_input=lambda _row: worker_panes.CloseAllowed())
@@ -81,7 +82,7 @@ class SwitchDestinationProofTests(unittest.TestCase):
         directory = Path(self.enterContext(TemporaryDirectory()))
         operation = uuid4().hex
         member, native, destination = (staff.StaffId(str(uuid4())) for _ in range(3))
-        row = staff.StaffRow(member, "producer", "i1716-gomez-8-peer-proof", staff.STAFF_ROOT,
+        row = staff.StaffRow(member, "test_producer", "i1716-gomez-8-peer-proof", staff.STAFF_ROOT,
                              current_session=native, ownership=staff.RecordedOwnership(1, "claude", "natedev", fenced=True))
         proof = staff.NativeOwnerStart("codex", "natedev", datetime.now(UTC))
         owner = state_backup_peer.ProvedRestoreOwner(row, destination, proof, staff.SessionHome(directory))
@@ -393,6 +394,28 @@ with open(os.environ["FIXTURE_SEND_LOG"], "a", encoding="utf-8") as log:
         self.assertEqual(result.returncode, 1)
         self.assertFalse(missing_history.exists())
 
+    def test_restore_rejects_sqlite_history_from_another_ledger(self) -> None:
+        now = int(datetime(2026, 1, 15, tzinfo=UTC).timestamp())
+        legacy = ledger.CostLedger(self.root / "legacy")
+        settings = self.root / "config" / "aws_target.conf"
+        install_cost_settings(settings)
+        legacy.record_inventory(ledger.ResourceInventory(now, (ledger.PricedResource("storage", Decimal(0)),), "fixture"))
+        legacy.observe(ledger.InstanceObservation(now, "terminated", "fixture"))
+        legacy.stage_gate_start(self.source, settings, now)
+        other = self.root / "other"
+        legacy.stage_gate_start(other, settings, now)
+        name = ledger.GATE_BOOKING_HISTORY_NAME
+        archive = self.root / "wrong-history.tar.gz"
+        with tarfile.open(archive, "w:gz") as bundle:
+            bundle.add(self.source / legacy.path.name, arcname=legacy.path.name)
+            bundle.add(other / name, arcname=name)
+        self.write_checksum(archive)
+        destination = self.root / "wrong-history"
+        result = self.command("restore", str(archive), "--into", str(destination))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("the gate ledger and history do not match", result.stderr)
+        self.assertFalse(destination.exists())
+
     def test_unreadable_ledger_cannot_hide_history_or_enter_a_restore(self) -> None:
         book = ledger.CostLedger(self.source)
         history = self.source / ledger.GATE_BOOKING_HISTORY_NAME
@@ -657,13 +680,19 @@ os.execvp("mv", sys.argv)
         ids = [staff.StaffId(str(uuid4())) for _ in range(4)]
         names = [f"i1716-{ids[0][:8]}-{phase}-{role}" for role in ("producer", "showrunner", "unit", "review")]
         return (
-            staff.StaffRow(ids[0], "producer", names[0], staff.StaffRoot(), current_session=ids[0]),
-            staff.StaffRow(ids[1], "showrunner", names[1], staff.StaffRoot(), current_session=ids[1]),
-            staff.StaffRow(ids[2], "unit", names[2], staff.ReportsTo(ids[1]), current_session=ids[2],
+            staff.StaffRow(ids[0], "test_producer", names[0], staff.StaffRoot(), current_session=ids[0]),
+            staff.StaffRow(ids[1], "test_showrunner", names[1], staff.StaffRoot(), current_session=ids[1]),
+            staff.StaffRow(ids[2], "test_unit", names[2], staff.ReportsTo(ids[1]), current_session=ids[2],
                            unit_type=staff.UnitDetails("direct")),
-            staff.StaffRow(ids[3], "worker", names[3], staff.ReportsTo(ids[2]), current_session=ids[3],
+            staff.StaffRow(ids[3], "test_worker", names[3], staff.ReportsTo(ids[2]), current_session=ids[3],
                            role=staff.KnownWorkerRole("review"), ownership=staff.RecordedOwnership(1, family, "natedev")),
         )
+
+    def live_director(self, unit: staff.StaffRow) -> tuple[staff.StaffRow, staff.StaffRow]:
+        parent_id = staff.StaffId(str(uuid4()))
+        parent = staff.StaffRow(parent_id, "showrunner", "fixture-live-parent", staff.STAFF_ROOT,
+                                current_session=parent_id)
+        return parent, replace(unit, kind="unit", name="fixture-live-director", parent=staff.ReportsTo(parent_id))
 
     def save_recovery_staff(self, rows: tuple[staff.StaffRow, ...]) -> Path:
         record = self.root / "staff" / "staff.json"
@@ -1204,9 +1233,10 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
         self.assertFalse(self.send_log.exists())
 
     def test_switch_restore_returns_for_a_live_role_with_a_new_destination(self) -> None:
-        producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3b")
-        live = replace(unit, name="fixture-production-unit", ownership=reviewer.ownership)
-        record = self.save_recovery_staff((producer, showrunner, live))
+        _, _, unit, reviewer = self.staff_for_recovery("claude", phase="3b")
+        parent, live = self.live_director(unit)
+        live = replace(live, ownership=reviewer.ownership)
+        record = self.save_recovery_staff((parent, live))
         before = record.read_bytes()
         destination = staff.StaffId(str(uuid4()))
 
@@ -1252,32 +1282,33 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
 
     def test_switch_export_refuses_a_test_worker_with_a_live_director(self) -> None:
         self.use_private_recovery_config()
-        producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3g")
+        producer, _, unit, reviewer = self.staff_for_recovery("claude", phase="3g")
         run = self.root / "live-director-run"
         run.mkdir()
-        live = replace(unit, name="fixture-live-director", run=staff.OpenRun(run))
-        record = self.save_recovery_staff((producer, showrunner, live, reviewer))
+        parent, live = self.live_director(unit)
+        live = replace(live, run=staff.OpenRun(run))
+        record = self.save_recovery_staff((producer, parent, live, reviewer))
         operation = str(uuid4())
 
         with (patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"),
               patch.object(state_backup_peer, "stage_revision", side_effect=AssertionError("staged a revision"))):
             before = record.read_bytes()
-            with self.assertRaisesRegex(state_backup.BackupRefused, "worker with a live unit director"):
+            # The staff reader refuses the mixed parent link before the switch can stage a revision.
+            with self.assertRaisesRegex(state_backup.BackupRefused, "requires a test_unit or test_showrunner parent"):
                 state_backup_peer.preflight_for_switch(members=(reviewer.id,))
             self.assertEqual(record.read_bytes(), before)
             self.assertFalse(moves.member_move_claim_folder().exists())
-            self.stop_switch_fixture(operation, datetime.now(UTC), (reviewer,))
-            before = record.read_bytes()
-            with self.assertRaisesRegex(state_backup.BackupRefused, "worker with a live unit director"):
+            with self.assertRaisesRegex(state_backup.BackupRefused, "requires a test_unit or test_showrunner parent"):
                 state_backup_peer.export_for_switch(operation=operation, members=(reviewer.id,))
             self.assertEqual(record.read_bytes(), before)
-            self.assertIsInstance(staff.resolve_owner(staff.authority_snapshot(), reviewer.id), staff.OwnerFenced)
         self.assertFalse(self.ssh_log.exists())
 
     def test_switch_export_skips_all_live_or_unknown_members_and_refuses_mixed_groups(self) -> None:
         producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3g")
-        live = replace(unit, name="fixture-live-director", ownership=reviewer.ownership)
-        record = self.save_recovery_staff((producer, showrunner, live, reviewer))
+        parent, live = self.live_director(replace(unit, id=staff.StaffId(str(uuid4())),
+                                                  current_session=staff.StaffId(str(uuid4()))))
+        live = replace(live, ownership=reviewer.ownership)
+        record = self.save_recovery_staff((producer, showrunner, unit, reviewer, parent, live))
         before = record.read_bytes()
         unknown = staff.StaffId(str(uuid4()))
 
@@ -1784,6 +1815,7 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
         with (patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"),
               patch("scripts.production.worker_admission.catch_up_context", return_value=b"worker fixture context"),
               patch.object(state_backup_peer, "_foreground_account", return_value=str(home))):
+            set_fixture_test_route(Path(self.env["HOME"]), claude="claude2")
             self.export_switch_fixture(source, operation, (first, second))
             self.assertIs(moves.read_member_move_claims(unit.id).admitted, moves.NoAdmittedMemberMove.NONE)
             revision = state_backup_peer.read_revision(self.peer_archive(1))
@@ -1793,7 +1825,7 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
             with (ThreadPoolExecutor(max_workers=1) as move_worker,
                   patch.object(progress_history, "restore_assignment", side_effect=during_import),
                   patch.object(herdr, "shared_session", return_value="fixture"),
-                  patch.object(herdr, "herdr_binary", return_value=str(self.root / "bin/herdr")),
+                  patch.object(pane_reader, "herdr_binary", return_value=str(self.root / "bin/herdr")),
                   patch.object(pane_moves, "run_for_worker", return_value=target),
                   patch.object(pane_moves, "_move_locked", side_effect=start_private_move) as move_started,
                   patch.object(pane_moves, "finish_worker_authority_claim", return_value=True),
@@ -1823,7 +1855,8 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
 
     def test_managed_export_and_import_allow_a_move_of_the_same_staff_row(self) -> None:
         self.use_private_recovery_config()
-        _ = shutil.copyfile(ROOT / "config/shutdown.conf", self.root / "config/shutdown.conf")
+        _ = (self.root / "config/shutdown.conf").write_text(
+            "# whole: 1..300\nmove_stop_margin_seconds=3\n# range: 0..300\nmove.stuck_seconds=75\n")
         producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3d")
         source, target = self.root / "source", self.root / "target"
         unit = replace(unit, run=staff.OpenRun(target), ownership=reviewer.ownership)
@@ -1883,6 +1916,7 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
               patch.object(stop_resume, "_alert_pending_moves"),
               patch.object(stop_resume, "_await_row_operation", side_effect=AssertionError("the move waited for a row")),
               patch.object(state_backup_peer, "_foreground_account", return_value=str(home))):
+            set_fixture_test_route(Path(self.env["HOME"]), claude="claude2")
             with (patch("scripts.production.worker_admission.catch_up_context", side_effect=read_context),
                   patch.object(state_backup_peer, "stage_revision", side_effect=stage)):
                 self.export_switch_fixture(source, operation, (unit, reviewer))
@@ -2428,8 +2462,11 @@ if path := os.environ.get("FIXTURE_CODEX_TRANSCRIPT"):
                     self.assertEqual(launched.returncode == 0, status == 0, launched.stderr + launched.stdout)
                 sent = sends.read_text() if sends.exists() else ""
                 self.assertEqual(sent.count(f"DONE {completion}"), int(name in ("prepared", "rejected")))
-                live = replace(reviewer, name=f"live-{reviewer.id[:8]}-review")
-                _ = self.save_recovery_staff((*rows[:-1], live))
+                live_parent, live_unit = self.live_director(replace(unit, id=staff.StaffId(str(uuid4())),
+                                                                     current_session=staff.StaffId(str(uuid4()))))
+                live = replace(reviewer, kind="worker", name=f"live-{reviewer.id[:8]}-review",
+                               parent=staff.ReportsTo(live_unit.id))
+                _ = self.save_recovery_staff((*rows[:-1], live_parent, live_unit, live))
                 before = record.read_bytes()
                 previous = pass_record.state_path(target).read_bytes()
                 refused = self.command_line("peer-restore", str(self.peer_archive(number)), "--into", str(target),

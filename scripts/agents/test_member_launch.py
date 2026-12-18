@@ -24,12 +24,13 @@ from scripts.accounts import accounts, moves, role_map
 from scripts.agents import clone_session, member_launch, pane_record, producer_creation, producer_lifecycle, remote, stop_resume
 from scripts.astra import astra_work
 from scripts.direct import claude_worker
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.hooks import codex_hooks
 from scripts.lib import agent_program, models_registry, nix_env, relaunch, session_folder
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import document_job, staff, worker_admission
+from scripts.whoami import note_file
 
 
 _CODEX_FLAG = re.compile(r"--(?:sandbox|ask-for-approval|approval-policy|no-daemon|ephemeral)\b"
@@ -131,6 +132,7 @@ _NON_LAUNCH_LINES = {
     },
     "scripts/shot_report/shot_report.py": {  # Report sources.
         ('_host_coverage', 'else frozenset(("codex", "timings")))'),
+        ('_scan_locked', 'mac_sources = MEASURED_SOURCES if mac_result.claude_included else frozenset(("codex", "timings"))'),
         ('_mac_evidence', 'if not parts or parts[0] not in ("codex", "claude", "timings") or ".." in parts or key in announced:'),
         ('report', '("codex", "Codex transcripts"),'),
         ('scan', 'mac_sources = MEASURED_SOURCES if mac_result.claude_included else frozenset(("codex", "timings"))'),
@@ -961,6 +963,14 @@ class ConfiguredLaunchTests(unittest.TestCase):
                               current_session=staff.StaffId(self.conversation),
                               worktree=staff.PresentWorktree("fixture-machine", self.unit))
 
+    def test_test_unit_without_a_parent_requires_a_showrunner_for_named_profiles(self) -> None:
+        row = replace(self.row, kind="test_unit")
+        record = staff.StaffSnapshot((row,))
+        _ = self.registry.write_text("[roles]\nunit=claude:opus:xhigh\nunit.fixture=claude:opus:high\n")
+        configuration = models_registry.launch_snapshot()
+        with self.assertRaisesRegex(ValueError, "has no verified showrunner"):
+            _ = member_launch.staff_launch_settings(row, record, configuration)
+
     def test_approved_worker_launch_uses_staff_id_kind_then_default(self) -> None:
         from scripts.lib import registry_rows
 
@@ -1011,8 +1021,8 @@ gpt-test=medium,high
         self.unit = self.root / "unit"
         self.unit.mkdir()
         self.registry = self.root / "models.conf"
-        _ = self.registry.write_text("[production.claude]\ndirector=opus:xhigh\nshowrunner=opus:xhigh\n"
-                                     + "[direct.claude]\nimpl=opus:xhigh\n[producer_defaults]\nmodel=claude:opus:xhigh\n"
+        _ = self.registry.write_text("[roles]\nunit=claude:opus:xhigh\nshowrunner=claude:opus:xhigh\n"
+                                     + "worker=claude:opus:xhigh\nproducer=claude:opus:xhigh\n"
                                      + "[claude.agents]\nopus=xhigh\nfable=high\n")
         self.groups = self.root / "groups.json"
         _ = self.groups.write_text('{"units": "claude2"}')
@@ -1109,6 +1119,7 @@ gpt-test=medium,high
                         allowed = worker_admission.WorkerStartAllowed(turn.name, self.row.id, turn.run,
                                                                       worker_admission.NewWorkerSlot())
                         with (patch.object(subprocess, "Popen", side_effect=run_accounts_child),
+                              staff.supplied_snapshot(staff.StaffSnapshot((self.row,))),
                               patch.object(worker_admission, "admit", return_value=allowed),
                               patch.object(worker_admission, "switch_worker", side_effect=start_worker),
                               patch.object(worker_admission, "assignment_id"),
@@ -1204,8 +1215,11 @@ gpt-test=medium,high
         profile = astra_work.JobProfile("claude", "fable", "high", "", "claude1")
         job = astra_work.reserve_document_job(folder, brief, profile)
         with (patch.object(accounts, "claude_account_dir", return_value=home),
+              patch.object(role_map, "read_role_map", return_value=role_map.RoleMap(
+                  role_map.StoredGroupSelections(showrunners="claude1"), "codex1",
+                  test=role_map.TestAccounts(claude="claude9"))),
               patch.object(codex_hooks, "document_job_hooks", return_value=folder / "job-settings.json")):
-            environment, arguments = document_job.document_job_launch_options(job, folder)
+            environment, arguments = document_job.document_job_launch_options(job, folder, caller_kind=self.row.kind)
 
         with self.subTest("member resolution"):
             resolved = member_launch.launch_member("claude", arguments, environment, self.unit, "fixture-machine")
@@ -1228,8 +1242,8 @@ gpt-test=medium,high
 
     def test_nix_codex_exec_uses_the_configured_producer_account_and_settings(self) -> None:
         row = replace(self.row, kind="producer")
-        _ = self.registry.write_text("[assignments]\ndirect=codex\n\n[producer_defaults]\nmodel=codex:gpt-6.2-sol:medium\n"
-                                     + f"[roles]\nproducer.{row.name}.model=claude:opus:xhigh\n"
+        _ = self.registry.write_text("[roles]\nproducer=claude:opus:xhigh\n"
+                                     + f"producer.{row.name}=codex:gpt-6.2-sol:medium\n"
                                      + "[codex.agents]\ngpt-6.2-sol=medium\n")
         program = self.root / "codex"
         _ = program.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
@@ -1291,7 +1305,7 @@ gpt-test=medium,high
 
     def test_clone_fork_hands_the_builders_arguments_and_source_home_to_herdr(self) -> None:
         environment = {"CODEX_HOME": str(self.root / ".codex2")}
-        process = herdr.NativeAgentProcess(herdr.PaneSessionReport(self.conversation), "fixture", environment)
+        process = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(self.conversation), "fixture", environment)
         foreground = herdr.ForegroundLaunch(process, 42, str(self.unit), ["codex"])
         source = clone_session.CloneSource("fixture", "w1:p2", "codex", foreground, staff.NotAClone())
         client = Mock(spec=herdr.Herdr, session="fixture", foreground_launch=Mock(return_value=foreground))
@@ -1392,34 +1406,76 @@ gpt-test=medium,high
         _ = self.groups.write_text(json.dumps(document))
         self.assertEqual(member_launch.configured_launch(self.row.id).account.label, "claude2")
 
-    def test_a_test_role_launch_reads_the_base_pin_on_an_old_authority(self) -> None:
-        row = replace(self.row, name="i1716-gomez-6-launch-director", id=staff.StaffId(self.conversation))
-        base_read = ("member-pin-read", row.id, "units")
-        test_read = (*base_read, "test-role")
-        _ = self.groups.write_text(json.dumps({"units": "claude2", "member_pins": {row.id: {
-            "group": "units", "label": "claude3", "selection": "claude2",
-        }}}))
-        requests: list[tuple[str, ...]] = []
+    def test_unit_launch_intent_checks_the_enrolled_kind(self) -> None:
+        settings = models_registry.LaunchSettings("claude", "opus", "high", "")
+        profile = models_registry.ResolvedProfile(models_registry.role_profile("claude", "opus", "high"),
+                                                  "unit.model", "opus", "revision", settings)
+        parent = staff.StaffId("parent")
+        routes = role_map.RoleMap({"units": "claude2"}, "")
+        intent = member_launch.UnitLaunchIntent("intent", parent, "unused", "", self.unit, "enrollment",
+            note_file.NumberedAccountLabel("claude", 2), self.home, profile, "unit@example.invalid")
+        cases: tuple[tuple[str, staff.Kind, staff.Kind | None, bool], ...] = (
+            ("i1716-live", "showrunner", "unit", False),
+            ("test-unit", "test_showrunner", "test_unit", True),
+            ("new-unit", "test_showrunner", None, True),
+            ("i1716-new", "showrunner", None, False),
+        )
+        for name, parent_kind, kind, test in cases:
+            owner = staff.StaffRow(parent, parent_kind, "parent", staff.STAFF_ROOT, current_session=parent)
+            members = () if kind is None else (
+                replace(self.row, kind=kind, name=name, parent=staff.ReportsTo(parent)),)
+            record = staff.StaffSnapshot((owner, *members))
+            with (self.subTest(name=name),
+                  patch.object(accounts, "read_authoritative_role_map", return_value=routes),
+                  patch.object(accounts, "profile_preview_account", return_value=intent.account) as select,
+                  patch.object(accounts, "claude_account_dir", return_value=intent.home),
+                  patch.object(accounts, "check", return_value=[]),
+                  patch.object(accounts, "claude_login", return_value=intent.login)):
+                accounts.validate_unit_launch_account(replace(intent, name=name), record=record)
+                select.assert_called_once_with(routes, "claude", "units", requested="claude2", test_role=test)
 
-        def old_authority(arguments: tuple[str, ...]) -> str:
-            requests.append(arguments)
-            if arguments == test_read:
-                raise role_map.RemoteCommandRefused("accounts: invalid member pin request")
-            self.assertEqual(arguments, base_read)
-            with (patch.object(role_map, "is_role_map_host", return_value=True),
-                  redirect_stdout(io.StringIO()) as output):
-                self.assertEqual(accounts.main(list(arguments)), 0)
-            return output.getvalue()
+    def test_named_producer_launch_uses_the_enrolled_kind(self) -> None:
+        settings = models_registry.LaunchSettings("claude", "opus", "high", "")
+        routes = role_map.RoleMap({"producers": "claude2"}, "", test=role_map.TestAccounts(claude="claude9"))
+        cases: tuple[tuple[staff.Kind, str, str], ...] = (
+            ("producer", "i1716-live-producer", "claude2"), ("test_producer", "test-producer", "claude9"))
+        for kind, name, expected in cases:
+            row = replace(self.row, kind=kind, name=name)
+            with (self.subTest(name=name),
+                  patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
+                  patch.object(models_registry, "producer_launch_settings", return_value=settings),
+                  patch.object(role_map, "read_role_map", return_value=routes),
+                  patch.object(role_map, "read_authoritative_role_map", return_value=routes)):
+                self.assertEqual(member_launch.producer_launch(name).account.label, expected)
 
+    def test_a_test_role_launch_refuses_an_old_authority_without_a_test_route(self) -> None:
+        row = replace(self.row, kind="test_unit", name="i1716-gomez-6-launch-director", id=staff.StaffId(self.conversation))
         with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((row,))) as read,
               patch.object(role_map, "is_role_map_host", return_value=False),
-              patch.object(role_map, "ssh_role_map", side_effect=old_authority)):
-            launch = member_launch.configured_launch(row.id)
-        self.assertEqual(launch.account.label, "claude3")
-        self.assertEqual(requests, [test_read, base_read])
+              patch.object(role_map, "ssh_role_map", return_value='{"groups":{"units":"claude2"},"workers":"codex2"}') as ssh,
+              self.assertRaisesRegex(member_launch.LaunchConfigurationRefused, "missing claude test account")):
+            _ = member_launch.configured_launch(row.id)
+        ssh.assert_called_once_with(("role-map-read",), record_timeout=False)
         read.assert_called_once_with()
 
-    def test_a_staff_role_without_effort_refuses_a_start(self) -> None:
-        _ = self.registry.write_text("[production.claude]\ndirector=opus\n[claude.agents]\nopus=xhigh\n")
-        with self.assertRaisesRegex(member_launch.LaunchConfigurationRefused, "production.director: missing effort"):
+    def test_a_test_role_launch_uses_its_family_test_account(self) -> None:
+        row = replace(self.row, kind="test_unit", name="i1716-fixture-unit")
+        _ = self.groups.write_text(json.dumps({"units": "claude2", "test": {"claude": "claude9", "codex": "codex9"}}))
+        cases: tuple[tuple[member_launch.Family, str], ...] = (("claude", "claude9"), ("codex", "codex9"))
+        for family, label in cases:
+            with (self.subTest(family=family),
+                  patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((row,))),
+                  patch.object(member_launch, "staff_launch_settings",
+                               return_value=models_registry.LaunchSettings(family, "fixture-model", "high", ""))):
+                self.assertEqual(member_launch.configured_launch(row.id).account.label, label)
+
+    def test_document_job_launch_uses_the_test_account(self) -> None:
+        routes = role_map.RoleMap({}, "codex2", test=role_map.TestAccounts(codex="codex9"))
+        settings = models_registry.LaunchSettings("codex", "fixture-model", "high", "")
+        with patch.object(role_map, "read_authoritative_role_map", return_value=routes):
+            self.assertEqual(member_launch.document_job_account(settings).account.label, "codex9")
+
+    def test_an_invalid_staff_role_refuses_a_start(self) -> None:
+        _ = self.registry.write_text("[roles]\nunit=claude:opus\n[claude.agents]\nopus=xhigh\n")
+        with self.assertRaisesRegex(member_launch.LaunchConfigurationRefused, "expected <family>:<model>:<effort>"):
             _ = member_launch.configured_launch(self.row.id)

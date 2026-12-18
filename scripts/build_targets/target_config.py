@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from enum import Enum, StrEnum, auto
@@ -79,22 +79,60 @@ class LocalRequired:
 
 Routing = AnyEligibleTarget | LocalRequired
 ANY_ELIGIBLE_TARGET = AnyEligibleTarget()
-# verify.sh --local pins a step to natedev.
-LOCAL_CALLER = LocalRequired("local caller")
 # A step that writes the tree runs on natedev.
 WRITES_TREE = LocalRequired("step writes the tree")
 
 
 @dataclass(frozen=True)
 class MacOnly:
-    """verify.sh --mac-only: the step runs only on the Mac."""
+    """A producer's Mac pin: the step runs only on the Mac."""
 
 
 @dataclass(frozen=True)
 class PinnedTarget:
-    """verify.sh --target or --mac: the step runs only on the named target."""
+    """A producer's pin to a named target: the step runs only on that target."""
 
     target: str
+
+
+def cargo_words(command: Sequence[str]) -> list[str] | None:
+    """The words after cargo and its toolchain, past a leading env; None when the command is not cargo."""
+    words = list(command)
+    if words[:1] == ["env"]:
+        words = words[1:]
+        while words and ("=" in words[0] or words[0] == "-u"):
+            words = words[2:] if words[0] == "-u" else words[1:]
+    if words[:1] != ["cargo"]:
+        return None
+    words = words[1:]
+    if words[:1] and words[0].startswith("+"):
+        words = words[1:]
+    return words
+
+
+def command_writes_tree(command: Sequence[str]) -> bool:
+    """cargo fmt, or cargo mend or clippy with --fix, writes the tree; the same rule as step_writes_tree in verify.sh."""
+    words = cargo_words(command)
+    if words is None:
+        return False
+    if words[:1] == ["fmt"]:
+        return True
+    if words[:1] not in (["mend"], ["clippy"]):
+        return False
+    options = words[1:]
+    return "--fix" in (options[:options.index("--")] if "--" in options else options)
+
+
+def command_is_lint(command: Sequence[str]) -> bool:
+    """cargo clippy or cargo mend that only checks: the queue reads a lint step from its command, not its kind (List 2602)."""
+    words = cargo_words(command)
+    return words is not None and words[:1] in (["mend"], ["clippy"]) and not command_writes_tree(command)
+
+
+def command_is_nextest(command: Sequence[str]) -> bool:
+    """cargo nextest: the only command that a Mac copy of a natedev test step runs (List 2602)."""
+    words = cargo_words(command)
+    return words is not None and words[:1] == ["nextest"]
 
 
 # The Mac target, when the registry names no macOS target.
@@ -105,18 +143,17 @@ class StepFact(StrEnum):
     """What a step needs, with no machine name; the queue derives the place (List 2602)."""
 
     MACOS = "macos"
-    THIS_HOST = "this-host"
-    GPU = "gpu"
-    NO_COPY = "no-copy"
+    LINUX_ONLY = "linux-only"
 
 
-# The reason each fact gives when it keeps a step on this host.
-STEP_FACT_LOCAL_REASONS = {StepFact.THIS_HOST: "needs this host", StepFact.NO_COPY: "cannot use a copy"}
+# The local reason of a linux-only step when the local machine is the only Linux machine (L2602 part a).
+LINUX_ONLY_LOCAL_REASON = "the package has Linux-only code"
 
 
-def step_fact_local_reason(facts: frozenset[StepFact]) -> str:
-    """The local reason of the facts that keep a step on this host, or empty."""
-    return "; ".join(reason for fact, reason in STEP_FACT_LOCAL_REASONS.items() if fact in facts)
+def linux_targets(registry: conf.ConfigRead) -> frozenset[str]:
+    """The configured Linux targets, AWS included; a linux-only step goes to any free one (L2602 part a, producer 11:22)."""
+    return frozenset(target.name for target in read_registered_targets(configuration=registry, purpose=RegistryRead.PLACEMENT)
+                     if isinstance(target, ScalerTarget) or target.platform == "linux")
 
 
 def macos_target(registry: conf.ConfigRead) -> str:
@@ -125,29 +162,14 @@ def macos_target(registry: conf.ConfigRead) -> str:
                  if target.platform == "macos"), MAC_TARGET)
 
 
-def gpu_targets(registry: conf.ConfigRead) -> tuple[str, ...]:
-    """The configured targets with a GPU (gpu_test_targets)."""
-    return tuple(registry.text("gpu_test_targets").split())
+def gpu_test_targets(registry: conf.ConfigRead) -> tuple[str, ...]:
+    """The configured targets of a GPU-only test step; the configuration names them, never the caller (List 2602)."""
+    return registry.words("gpu_test_targets")
 
 
-# Where a step can run, as the caller asked. The placement request carries it to the queue's waiter record.
+# Where a step can run. The queue makes it from the request fields (named_machines.field_route) for its waiter record.
 StepRoute = AnyEligibleTarget | LocalRequired | MacOnly | PinnedTarget
 MAC_ONLY = MacOnly()
-
-
-def step_route(*, local: bool, mac_only: bool, target: str, writes_tree: bool, local_reason: str = "") -> StepRoute:
-    """Apply the placement client's order: tree writes and --local stay on natedev, then --mac-only, then a pin."""
-    if local_reason:
-        return LocalRequired(local_reason)
-    if writes_tree:
-        return WRITES_TREE
-    if local:
-        return LOCAL_CALLER
-    if mac_only:
-        return MAC_ONLY
-    if target:
-        return PinnedTarget(target)
-    return ANY_ELIGIBLE_TARGET
 
 
 @dataclass(frozen=True)
@@ -167,8 +189,13 @@ ConfigError = conf.Unusable
 
 
 LANE_EXEMPT_UNIT_KEY = "lanes.exempt_unit"
-SINGLE_LANE_TARGETS = frozenset({"mac", "mac-linux"})
 CLOUD_GATE_OFF_REASON = "cloud gates are off (check the switch and lane in build_targets.conf)"
+
+
+def lane_exempt_staff(registry: conf.ConfigRead | None = None) -> str:
+    """Read the raw value of the unit that can exceed a local run limit, a staff ID or a name; give "" when none is set."""
+    registry = conf.read("build_targets") if registry is None else registry
+    return registry.value(LANE_EXEMPT_UNIT_KEY, str, default="")
 
 
 class MacSwitchCheck(Enum):
@@ -196,6 +223,14 @@ def target_enabled(registry: conf.ConfigRead, target: str, *,
     if not recover_missing:
         registry = replace(registry, repository_allowed=False)
     return registry.value(key, conf.on_off, default=missing, recover_invalid=False)
+
+
+def live_machine_switched_off(target: str) -> bool:
+    """Read an explicit off switch without consulting Git history."""
+    try:
+        return not target_enabled(read_registry(), target, missing=conf.UseConfiguredValue.CURRENT)
+    except conf.Unusable:
+        return False
 
 
 def lane_repository_name(repository: str) -> str:
@@ -252,7 +287,8 @@ def lane_limit(registry: conf.ConfigRead, target: str, repository: str, *, gpu_t
     key = lane_key(target, repository, gpu_tests=gpu_tests)
 
     def limit(raw: str) -> LaneLimit:
-        if target in SINGLE_LANE_TARGETS and raw not in {"0", "1"}:
+        if raw not in {"0", "1"} and (target == "mac"
+                or registered_gate_guest(registry, target, repository)):
             raise ValueError("expected 0 or 1")
         if not raw.isascii() or not raw.isdecimal():
             raise ValueError("expected 0 or a positive integer")
@@ -275,7 +311,8 @@ def repository_lanes(registry: conf.ConfigRead, target: str, *, gpu_tests: bool 
 
 def enabled_lane_limit(registry: conf.ConfigRead, target: str, repository: str, *, required: bool = False) -> LaneLimit:
     """Return zero when the target switch denies new work."""
-    recover_switch = target == "mac-linux" and not required and registry.repository_allowed
+    recover_switch = (not required and registry.repository_allowed and lane_key_is_missing(registry, f"enabled.{target}")
+                      and registered_gate_guest(registry, target, repository))
     missing = conf.UseConfiguredValue.CURRENT if required or recover_switch else False
     return (lane_limit(registry, target, repository, required=required)
             if target_enabled(registry, target, missing=missing, recover_missing=recover_switch) else ClosedLane())
@@ -373,6 +410,7 @@ def uses_legacy_mac_layout(platform: Platform) -> bool:
 class RegistryRead(Enum):
     REQUIRE_SETTINGS_FILES = auto()
     PLACEMENT = auto()
+    STRICT_PLACEMENT = auto()
 
 
 def _target_names(value: str) -> tuple[str, ...]:
@@ -407,6 +445,11 @@ def _registry_value[Value](config: conf.ConfigRead, key: str, convert: Callable[
                            purpose: RegistryRead) -> Value:
     if purpose is RegistryRead.PLACEMENT:
         return config.value(key, convert)
+    if purpose is RegistryRead.STRICT_PLACEMENT:
+        try:
+            return live_target_value(config, key, convert)
+        except conf.InvalidKey as error:
+            raise ConfigError(f"{config.source}: {key}: {error}") from error
     value = config.value(key, str, default="", allow_blank=True)
     try:
         return convert(value)
@@ -415,7 +458,7 @@ def _registry_value[Value](config: conf.ConfigRead, key: str, convert: Callable[
 
 
 def _read_target(config: conf.ConfigRead, name: str, purpose: RegistryRead) -> RegisteredTarget:
-    if purpose is RegistryRead.PLACEMENT:
+    if purpose is not RegistryRead.REQUIRE_SETTINGS_FILES:
         require_target_name(name)
     kind = _registry_value(config, f"kind.{name}", _target_kind, purpose)
     if kind == "local":
@@ -437,6 +480,12 @@ def pinned_target_names(configuration: conf.ConfigRead) -> tuple[str, ...]:
     return tuple(name for item in pinned.split(",") if (name := item.strip()))
 
 
+def machine_names(configuration: conf.ConfigRead) -> tuple[str, ...]:
+    """Every machine a producer can pin a run to: the registered targets and the pinned-only targets (List 2602)."""
+    names = _registry_value(configuration, "targets", _target_names, RegistryRead.REQUIRE_SETTINGS_FILES)
+    return tuple(dict.fromkeys((*names, *pinned_target_names(configuration))))
+
+
 def read_targets(path: Path | None = None, *, selected: str = "", target_name: str = "",
                  purpose: RegistryRead = RegistryRead.REQUIRE_SETTINGS_FILES,
                  configuration: conf.ConfigRead | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT
@@ -444,6 +493,39 @@ def read_targets(path: Path | None = None, *, selected: str = "", target_name: s
     """Read the targets that local and SSH commands can use."""
     return tuple(target for target in read_registered_targets(path, selected=selected, target_name=target_name,
         purpose=purpose, configuration=configuration) if not isinstance(target, ScalerTarget))
+
+
+def is_gate_guest(target: RegisteredTarget, *, inspect_settings: bool = True) -> bool:
+    """Identify the Linux guest protocol from the SSH settings."""
+    if not isinstance(target, SshTarget) or target.platform != "linux":
+        return False
+    if target.settings.name == conf.path("mac_linux").name:
+        return True
+    if not inspect_settings or not target.settings.is_file():
+        return False
+    try:
+        keys = conf.read(target.settings).keys()
+    except (OSError, conf.Unusable):
+        return False
+    return "ssh.hops" in keys and "guest.user" in keys
+
+
+def local_gate_target(registry: conf.ConfigRead) -> LocalTarget:
+    """Read the local provider for gate placement without checking remote settings files."""
+    local = tuple(target for target in read_targets(purpose=RegistryRead.PLACEMENT, configuration=registry)
+                  if isinstance(target, LocalTarget))
+    if len(local) != 1:
+        names = ", ".join(target.name for target in local) or "none"
+        raise ConfigError(f"The live .claude checkout needs one local target. The registry lists: {names}")
+    return local[0]
+
+
+def local_target() -> LocalTarget:
+    """Return the one local target: the home machine, which runs the build queue."""
+    local = tuple(target for target in read_targets() if isinstance(target, LocalTarget))
+    if len(local) != 1:
+        raise ConfigError(f"targets: expected one local target, found {len(local)}")
+    return local[0]
 
 
 def read_registered_targets(path: Path | None = None, *, selected: str = "", target_name: str = "",
@@ -467,9 +549,23 @@ def read_registered_targets(path: Path | None = None, *, selected: str = "", tar
             if not (pinned and isinstance(target, ScalerTarget)):
                 targets.append(target)
         except ConfigError:
-            if selected or purpose is RegistryRead.REQUIRE_SETTINGS_FILES:
+            if selected or purpose is not RegistryRead.PLACEMENT:
                 raise
     return tuple(targets)
+
+
+def registered_gate_guest(registry: conf.ConfigRead, name: str, repository: str) -> bool:
+    """Check whether the selected registration uses the guest protocol."""
+    try:
+        # A lane-only configuration uses the repository registrations.
+        if lane_key_is_missing(registry, "targets"):
+            registry = read_registry(SCRIPTS.parent / "config" / "build_targets.conf")
+        targets = read_registered_targets(selected=name, purpose=RegistryRead.PLACEMENT, configuration=registry)
+        # Only Claude lanes read custom guest settings.
+        return any(is_gate_guest(target, inspect_settings=lane_repository_name(repository) == "claude_commands")
+                   for target in targets)
+    except (OSError, ConfigError):
+        return False
 
 
 def configured_ssh_target(target: str) -> SshTarget:

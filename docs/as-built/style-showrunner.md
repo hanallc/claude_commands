@@ -25,7 +25,7 @@ For `**Kind:** style`, that procedure takes precedence over `commands/showrunner
 | `scripts/style/candidate_generators.py` | `CandidatesSpec`, 15 generator kinds, `enumerate_candidates` (no cap) |
 | `scripts/style/style_ledger.py` | The ledger: cells, judgments, lint runs, tickets, hand-offs, held findings, declaration follow, CLI |
 | `scripts/style/finding_sites.py` | Site evidence: `UnchangedSite`, `NeedsJudgment`; source lines per blob; parsed indexes remain live during their source work |
-| `scripts/style/style_plan.py` | Refill (`next-phase`), publication coordinator (`checkpoint`), ticket gate (`gate`), `queue`, ticket selection, phase text |
+| `scripts/style/style_plan.py` | Refill and queue adapter, phase text, ticket gate and checkpoint |
 | `scripts/style/style_config.py` | `Style units` reader, family ownership, ticket capacity and merge route |
 | `scripts/style/mechanical_classes.toml`, `mechanical_classes.py` | The classes of change a unit applies without the user (`pure-move`, `stale-allow-lint`, `binding-rename`): name, proof, rules, summary; the loader `classes()` and `explained_files` |
 | `scripts/style/style_footprint.py` | Mechanical-fix filter (`check`), lexical Rust tokenizer, item starts (`item_starts`), module paths (`crate_module`, `resolved_module`, `use_trees`), canonical comparison (`canonical_code`, `comment_gaps`, `sorted_use_groups`) |
@@ -138,7 +138,7 @@ A version that the script does not support raises `CheckCouldNotRun`. Current ta
 
 **Read files.** `record --reads <path> [<path> ...]` names the other files a rule-scope verdict rests on. The ledger accepts it only with `--input-scope rule`, a verdict in `SCOPED_VERDICTS` (`clean`, `exception`, `held`), and a crate or module cell of an included Rust file. It normalizes each path like `--path`, then sorts the paths and removes duplicates; the cell's own path changes nothing. A judgment has one of two shapes: `ReadFiles(paths)` (an empty tuple is refused) or `NoReadFiles` (`NO_READ_FILES`). `Judgment` and `TicketJudgment` carry it in `reads`. `_read_fingerprint(tip, path, reads)` is SHA-256 over the sorted `(path, blob)` pairs of the cell file plus the read files, from `tip.blobs`. `record` stores this digest as the judgment's `input_fingerprint`, and refuses a path with no file at the commit (`<path>: no file at <commit>`). Without `--reads`, a rule-scope verdict uses the whole crate or module fingerprint, so the cell comes back after any change in its crate or module. The ticket text tells a unit to use `--input-scope rule --reads <files>`, and tells it that a cell without `--reads` comes back after any change in its crate or module.
 
-**Input comparison.** `_judgment_inputs_match(row, tip, scope, path, family)` is the one comparison of a judgment with a tip. A judgment with reads compares only by `_read_fingerprint` at the checked tip, and a read file that is missing at the tip is a mismatch. A judgment without reads compares its declared scope's fingerprint (`_comparison_scope`). When the fingerprints differ and `family` is `modules`, `_only_comments_changed` compares the `TreeEntry(mode, kind, object)` maps at the judged commit and at the tip (`Ledger._scope_inputs` over `_inputs`, or `_read_inputs` for a judgment with reads; `RepositoryTip.entries` holds every `ls-tree -r` entry, submodules included, retained while the commit remains in use): the same paths, and each changed entry is a `.rs` regular file (`REGULAR_FILE_MODES`) with the same mode at both commits and an equal `RustCode`. `RustCode` stores a digest of token values, token kinds, and inner docs at their code positions. Moving an inner doc changes the digest. A changed mode, a changed submodule, a changed non-`.rs` blob, a blob that is not UTF-8 or that `token_spans` cannot place (`NotTokenized`), and a fingerprint change with no changed entry do not match. `Ledger._rust_code` reads each blob once, and one token read gives both the code tokens and the comment gaps. `tokenized_text` records where each token starts, so `token_spans` places tokens without a second scan. Callers pass the rule's family (`Cell.family` in `style_merge_changes`). Current state, awaiting merge, `_repeated_judgments`, `judged_at_base` and the decline cell check all go through it. `_repeated_judgments` reads under `_maintained_cell_reads`, as a coverage cell does, so a later refill reads its stored comparison, ancestry and code facts.
+**Input comparison.** `_judgment_inputs_match(row, tip, scope, path, family)` is the one comparison of a judgment with a tip. A judgment with reads compares only by `_read_fingerprint` at the checked tip, and a read file that is missing at the tip is a mismatch. A judgment without reads compares its declared scope's fingerprint (`_comparison_scope`). When the fingerprints differ and `family` is `modules`, `_only_comments_changed` compares the `TreeEntry(mode, kind, object)` maps at the judged commit and at the tip (`Ledger._scope_inputs` over `_inputs`, or `_read_inputs` for a judgment with reads; `RepositoryTip.entries` holds every `ls-tree -r` entry, submodules included, retained while the commit remains in use): the same paths, and each changed entry is a `.rs` regular file (`REGULAR_FILE_MODES`) with the same mode at both commits and an equal `RustCode`. `RustCode` stores a digest of token values, token kinds, and inner docs at their code positions. Moving an inner doc changes the digest. A changed mode, a changed submodule, a changed non-`.rs` blob, a blob that is not UTF-8 or that `token_spans` cannot place (`NotTokenized`), and a fingerprint change with no changed entry do not match. `Ledger._rust_code` reads each blob once, and one token read gives both the code tokens and the comment gaps. `tokenized_text` records where each token starts, so `token_spans` places tokens without a second scan. Callers pass the rule's family. Current state, awaiting merge, `_repeated_judgments`, `judged_at_base` and the decline cell check all go through it. `_repeated_judgments` reads under `_maintained_cell_reads`, as a coverage cell does, so a later refill reads its stored comparison, ancestry and code facts.
 
 **Cell state** comes from the newest judgment rows (`ORDER BY recorded_at DESC, id DESC`) whose `rule_blob` equals the rule's current blob and whose declared scope equals the newest row's. "The inputs match" below means `_judgment_inputs_match` is true:
 
@@ -319,37 +319,38 @@ An outstanding reservation whose protected tip is in HEAD history does not withh
 It collects each unit's branch diff, dirty paths, and other style units' open-ticket files.
 Dirty paths include untracked files and both sides of a rename.
 
-**`style_plan.py next-phase --unit U --plan P --repo R --session-dir S`** (`next_phase -> NextPhase`):
+**Refill.** `style_plan.py next-phase` delegates selection to `cargo style next`.
+The selector requires `selection=rust` in `config/style_reader.conf`.
+A request for `selection=python` gives exit 2 before refill changes state.
 
-1. Resolve the unit's configured plan through staff and `.unit.toml`.
-   A different `--plan` refuses with exit 2.
-2. A `### Phase` heading with `repair` and `status: todo` returns `repair first` before any write.
-3. Run `style_proposals.complete`. Discard each ticket phase whose state is `merged` or `dropped` (`discarded <id>: <state>`).
-4. Restore every assigned ticket's phase.
-   With `--session-dir`, restore each ticket's worker through `assign.sh`.
-   Fill the remaining configured assignment slots only with disjoint tickets.
-   Unknown footprints keep exit 5.
-5. Read the pushed branch-point tip. If the synced tip already contains it, there are no new main inputs. Otherwise require the synced tip to be its ancestor and read touched paths from every new commit once, with rename and copy detection. Missing tips, git errors, divergence, and any rename or copy hold refill closed (`waiting for sync: touched set unknown: <reason>`, exit 3).
-6. Read the board (unavailable → exit 4, no ticket). Run `_select_phase`. At the first ticket it would assign (queued, approved decision or coverage), check its files and each affected crate’s `Cargo.toml` and `build.rs`, plus workspace `Cargo.toml` and `Cargo.lock`, against the shared touched set. For the selected proposal only, union its footprint at pushed main with its synced-tip and unit-base footprint, so new references to a renamed or moved item count. An unreadable main footprint holds with `touched set unknown`. An overlap records a sync wait and exits 3 (`waiting for sync: <kind> <crate> [<rule>]: main touched <path>`); an unknown crate holds closed with `touched set unknown`. Do not choose another ticket to avoid a hold. Unrelated main changes allow the ticket to start using the old synced inputs; its final merge still takes the style branch. On no work, record a sync wait, read the board again and select once more, so a wake that arrives between the check and the wait is not lost.
+1. Check the plan for a pending repair. Return `repair first` when one exists.
+2. Resolve the unit's plan through staff and `.unit.toml`. Refuse a different `--plan` with exit 2.
+3. Withdraw superseded tickets, complete finished proposals and discard phases for merged or dropped tickets.
+4. Restore assigned phases. Restore their workers when the command has `--session-dir`.
+5. Pass the unit settings to `cargo style next`. Supply the board and held paths when selection needs them.
+6. Verify the reply against the current Git tips, rule pins, ledger revision and decision inputs.
+7. Apply the reply's effects. Publish the selected phase and restore its worker when applicable.
+8. Repeat selection while the unit has capacity and the selector finds work.
 
-**Refill lock.** `style_ledger.refill_lock(repo)` is a context manager beside `open_ledger`. It opens `refill.lock` (mode `"a"`) in the ledger folder, makes the folder when it is absent, and holds an exclusive `fcntl.flock` for the `with` body. One ledger gives one lock per style production. The lock blocks and has no timeout. `next_phase` takes it once for each selection pass, in two separate `with` blocks. Each block covers the board read, the busy-files read, `_select_phase` with its ticket add and assignment, the sync-wait clear and the return. Both ticket writes commit before the lock is released. So the next unit's `busy_files` reads those files as busy through `unit_file_holders`, and units that refill at the same time get disjoint files. The rule catalog read (`rules.load_rules`) runs once before the first block and serves both passes. The sync wait runs between the two blocks. Both are outside the lock. The one main-history name-status read also runs before the lock and serves both passes; it records all commits, including edits later reverted, with rename/copy detection. The NUL-delimited range read uses bytes and exact path decoding, preserving carriage returns and refusing paths that cannot cross the ledger text boundary. `MainChanges(pushed_tip, paths, crates) | UnknownMainChanges` carries that evidence; `ticket_sync_check` returns `SyncNeeded(reason) | SyncNotNeeded`. `queue` takes no lock.
+**Refill lock.** `style_ledger.refill_lock(repo)` takes an exclusive lock for one style production.
+It covers the board read, the selector call and publication of its effects.
+A new selection retry for a refused assignment uses the same lock.
+`Ledger.selection_write` holds the ledger write lock during reply verification and the ledger effects.
+`queue` takes no refill lock.
 
-`_select_phase` order: the oldest queued ticket is assigned under its own id when its files are free and in scope, and every other queued ticket is dropped (`dropped <id>: files busy|outside pilot scope`). For a queued proposal ticket, its files are its own files, its widened paths and each file that its findings' changes edit (`EditedFiles.of_ticket`); a queued ticket with a file rename whose `uncertain` files are not empty (`EditedFiles.uncertain_of_ticket`) is dropped with `dropped <id>: <file> has a path attribute the rename gate cannot read`, and its finding then waits on the decision path. Then select approved decisions whose rule family the unit owns in the `Style units` table.
-The decision's `unit` field names the unit that filed it; no reader routes work by that field.
-A decision whose rule has no catalog entry has no owner, so no unit selects it.
-The declaration step runs once.
-It waives findings when their file is gone or their site moved to another file.
-It records the actor `WaiveByLedger()` and prints a waive line.
-Each decision gives one `proposal` ticket of free files within the scope.
-Structure limits apply when a restructure finding is present. Each busy file of the decision prints `waiting <decision>: <path> busy` (sorted); the decision's free files are still planned in the same run. A finding whose own file is free but whose change edits a busy file waits and prints `waiting <decision>: <finding id> edits <file>, busy`; the other findings of its file stay available, and a file whose findings all wait is not selected.
+**Selection order.** The Rust selector uses the unit's configured families and pilot scope.
+It checks open-ticket footprints, reservations and changes since sync before assigning work.
+It alternates available tier D structure work and ready build tickets for approved findings.
+Other work follows family rank.
+A proposed edit can reserve other files, including widened paths and paths from finding needs.
+For the selected proposal, the main check includes references at the pushed branch point.
+A sync or merge wait preserves the ticket when the selector cannot prove a safe assignment.
 
-**Edited files.** Each selection pass creates `EditedFiles(repo, ledger, base)`.
-It uses the same unit base as `unsynced_changes`.
+**Edited files.** The phase writer and split scan use the Python footprint reader.
 It reads computed paths at the synced tip and the unit base.
 Equal commits require one read.
 References added on the unit branch therefore count.
 It reads the synced tip on first use.
-A queued coverage ticket requires no footprint read.
 
 `of(finding)` returns computed paths, then the finding's recorded `finding_needs` paths.
 It removes duplicates and keeps the finding's own file first.
@@ -405,32 +406,28 @@ A file outside the crate root is scanned only when it names the library, the old
 The ledger keeps that result for its lifetime.
 `EditedFiles.naming` uses one `git ls-tree` per commit.
 One `git cat-file --batch` through `style_ledger.blob_contents` reads named blobs not yet read.
-Restructure findings share one declaration scan per distinct blob during a refill.
+Restructure findings share a declaration scan for each distinct blob.
 The scan keeps the token check, plain words, item starts, inline modules, and module declarations with their scopes and path attributes.
 `declares_module` reads this syntax for each requested module file.
-`EditedFiles.of` keeps each finding's computed paths and recorded needs for the selection pass.
+`EditedFiles.of` stores each finding's paths and needs for reuse.
 A second call for the same finding reads no file text.
 `SplitEditedFiles` shares these scans while its `GitReadCache` supplies the blobs.
 `EditedFiles.module_readings` keeps file rename readings.
-`EditedFiles.prepare` takes the findings of one decision before the selection pass.
+`EditedFiles.prepare` receives the findings before it reads their footprints.
 It keeps the file moves of the findings that have no stored footprint.
 The first reading reads these moves together, so each declaring file is read once.
 The other moves' blobs do not become sources of the finding that started the reading.
-Each issue loop makes one reader at main (`edits_at_main`) for `checkpoint_selection` and `ticket_sync_wait`.
 For file renames, `of` and `uncertain` share the same readings.
 On cargo-liner, `a1a46e50` (`probe.rs`) names 96 other files.
 Under load 20, `of` takes about 1.2 seconds.
 The read takes 0.02 seconds.
 Scanning 15 files for module sites took 1.1 seconds, measured through `renamed_text` before it shared its scan.
 
-Coverage tickets from `_tickets_from` use their own files only.
-Their findings do not exist before judgment.
-Their phase text covers busy files found during mechanical edits.
-Then refill checks coverage candidates through `_tickets_from`.
-With no candidate, it returns exit 6 when a stored style branch would change excluded cells.
-Otherwise it waits for structure or sync.
-
-**Unsynced base files.** The ledger reads sites and cells at the synced tip. Each selection pass runs one `git log --diff-merges=dense-combined <tip>..<base>` through `unsynced_changes(repo, base, tip) -> Mapping[str, UnsyncedChange]`: each file that a commit on the unit base, not in the synced tip, changed, with its newest such commit. A merge counts for a file only where it differs from each parent. No unit branch gives none. Refill builds no ticket on such a file. A decision leaves the file out and prints `waiting <decision>: <file> changed in <commit7>, not in the synced tip <tip7>`. A coverage candidate that holds such a file is skipped with `waiting for sync: <kind> <crate> [<rule>]: <file> changed in ...`, and the next candidate builds. When every candidate is skipped, the pass gives no work, so refill waits for sync (exit 3). A base whose extra commits change only other files can build when it contains the synced tip. Queued tickets are not checked.
+**Unsynced base files.** The ledger reads sites and cells at the synced tip.
+A path with unsynced changes on the unit branch can hold selection.
+The split scan uses `unsynced_changes` to find those paths.
+It reads `git log --diff-merges=dense-combined <tip>..<base>` and keeps the newest commit for each path.
+A merge counts when the file differs from every parent.
 
 | Exit | Output |
 | --- | --- |
@@ -446,23 +443,20 @@ It gives exit 6 only when the pushed style branch contains the synced tip.
 Otherwise, it waits for sync with exit 3.
 A unit with no branch keeps its current behavior.
 
-`queue --repo R [--unit U]` previews each style staff unit without writing state.
+**Queue.** `style_plan.py queue --repo R [--unit U]` calls `cargo style queue` for each requested style unit.
+The adapter passes the unit's plan settings and reservation state.
 It prints `<unit>: <kind> <crate> <rules> — <n> files: <files>`.
 An unavailable board gives exit 4.
-The preview applies no pilot scope.
 
-**Coverage candidates** (`_tickets_from`) use only `open` and `stale` cells. `_refill_cells` leaves out two kinds of stale cell: a held cell whose file blob did not change since its held judgment and whose live findings are all filed on open decisions; and a unit cell whose newest judgment is in the unit tip and the style branch and saw the inputs the unit tip has (`judged_at_base`), because a new ticket would record the same verdict. Ranking and structure blocking still count both. No ticket takes a cell at a path in `RefillCells.absent_at_base`: the paths that one `git diff --diff-filter=D <synced tip>...<unit tip>` deletes (from their merge base, so a unit tip behind the synced tip deletes nothing), so a ticket never starts on a file that is not at its base.
+**Coverage candidates.** Rust selection starts from open and stale cells.
+A held cell can wait when its file is still current and its live findings are on open decisions.
+A judgment already valid at the unit tip can also hold a stale cell.
+A candidate must have its files at the ticket's base.
 
-- Refill selects only from the unit's configured families, with tier D first.
-  Structure crates come first by the number of pending cells they block.
-  Family rank orders the remaining work. Units do not borrow other owners' families.
-- **Structure:** the unit that owns `modules` takes tier D file cells and manifest cells keyed on `<crate>/Cargo.toml`.
-  `read_slices` cuts batches with `BatchLimits(6, 3000, 5)`.
-  Each ticket records its owned `cells`.
-- Other families: a file cell waits only for open or stale tier D cells at its own path; a crate cell waits for every one in its crate (`blocked_by_structure`).
-- **Listed:** per tier B rule, whole files in path order packed up to 150 sites; a file over 150 sites gets a ticket alone. A file's sites never split.
-- **Read:** per tier C rule set (`#uncovered` included). `name-bindings-to-match-parameters` gets its own read tickets. `**First files:**` files get their own slices and rank first.
-- `read_slices` groups files by folder, splits a folder over 25 files or 5,000 lines per file, then `balanced_slices` cuts contiguous groups (bound 25 files / 5,000 lines) minimizing slices under the floor of 10 files, then slice count, then the sum of squared file counts. Line counts come from `git show <tip>:<path>`, so slicing is deterministic per tip.
+- Tier D covers pending structure cells, including manifest cells.
+- Listed tickets group whole files under one rule.
+- Read tickets group files by rule set. The name-bindings rule has separate tickets.
+- The plan's `First files` setting gives priority to matching files.
 
 **Plan settings** from the unit copy's Delegation Context: `**Pilot scope:**` (`AllCrates | PilotCrates`, workspace package names; more than one line or an unknown package refuses) and `**First files:**` (repo-relative paths; ranks, filters nothing).
 
@@ -527,7 +521,12 @@ It then replaces the phase or appends it under `## Phases`.
 
 **Mechanical classes** (phase 58). `scripts/style/mechanical_classes.toml` is the one list of the classes of change that a unit applies without the user. Each `[[class]]` has `name`, `proof` (`item_move` → `style_footprint.moved_files`, `lint_removal` → `style_footprint.lint_removal_files`), `rules` (global catalog rule names) and a one-sentence `summary`. `mechanical_classes.classes()` reads the list once (`functools.cache`) and checks it against `rules.global_rule_paths()` (file stems, no hashing); `load(path, catalog)` raises `ClassListError` (a `ValueError`) for a malformed entry, an unknown proof, a rule not in the catalog, a name listed twice or an empty list. The gate gives exit 2 for it. The apply rule: a finding of a listed class is applied without asking only when its proof passes on the whole change; each proof gives files only when `judge_changes` finds the whole change mechanical, so a change that adds an allow or changes code beyond the proof gives none and stays held. `lint_removal_files` gives each file whose whole edit is a `prove_lint_removals` proof (`removes_only_lint_names`) that `stale_lint_removal` accepts (repair 1): each removed name must be one that the `test_allow_boilerplate` generator's own check (`candidate_generators.boilerplate_allows`, also used by the generator) reports stale for that attribute in the before text, and the attribute must be in a test scope (repair 2). An in-file test scope is `cfg_test_items`: an item whose outer attribute stack, at an item start outside every macro token tree, holds an attribute whose words are exactly `#[cfg(test)]` (`r#` stripped, so never a `cfg(test)` inside `cfg_attr`, `any()`, `all()` or `not()`), from its first attribute to the end of its body, nested items included. A test file is `test_file`: a file under the `tests/` folder of its package (the nearest `Cargo.toml`, which must have `[package]`), or a module file under `src/` (not a crate root, not `src/bin/`) that every out-of-line `mod` declaring it puts in a `cfg_test_items` item or in a file that is itself such a module file; each declaration is read both as from a crate root or `mod.rs` and as from another module file. It is not a test file when the manifest is missing or unreadable, sets a target path or `build`, or a file of the package has a `path` attribute, any `include` word, a `macro` item or a `mod` in a macro token tree. The scope of an attribute is the whole item after it, through the `}` of the item's body: its other attributes, signature, generics, const generic defaults, where clause and body, so `.unwrap(` in a const block of the signature is in scope. The body is `candidate_generators._find_item_body` (also used by `test_spans`, whose span runs from the `#[cfg(test)]` line to that `}`, and by `scan_structs` and `scan_enums`): the first `{` outside every `()`, `[]`, `{}` and generic `<>`; a `;`, `=`, `use` or, before a `where`, a `,` first, unbalanced brackets, or `=>`, `|` or `if` after the braces (a match arm's struct pattern) give no body. An attribute whose scope can reach code the generator does not read is not explained (`BoilerplateAllow.local`): one with no body (an out-of-line `mod x;`), one whose item declares an out-of-line module (also in its signature), one in a file with any `include` word (`r#` stripped, outside comments and strings: a call, a use leaf, an alias source as in `use std::include as load;`, a path segment; `include_str` and `include_bytes` are other words) or any `macro_rules!` or `macro` item, which can emit code into the scope from outside it (phase 66, the same rule as the item-move proof), and an inner attribute. The generator reads one file, so the gate reads the whole crate: `lint_removal_files` gives no file of a crate in which `crate_emits_unread_code` finds an `include`, `macro_rules` or `macro` word in any Rust file (`crate_files`), before or after the change, `r#` stripped, comments and strings not words, as a `macro_rules!` in `lib.rs` can emit `.unwrap(` into a child module file's scope. Neither is an attribute in a macro token tree, nor one the generator does not read (`expect`, another line break than `\n`). A kept attribute removes at least one lint name and keeps its prefix, its other names in order and its reason token for token; only a trailing comma may change; an attribute may go whole. Rule binding: `explained_files(changes, before, ticket_rules)` runs only the classes with a rule in the ticket's finding rule names, so a module-structure ticket refuses a lint removal file. `explained_files` runs each listed proof kind once, so the gate's proposal path judges the whole change once per kind. Readers: the proposal-ticket gate (`mechanical_files`), the unit text (`style_plan.mechanical_class_lines`: the apply rule and one line per class with its rules and summary, and the structure ticket's `except a finding of a mechanical class below`), and the "Big changes" class list in `docs/style_production.md`, which `test_mechanical_classes` keeps equal to the TOML names. Adding an entry changes the unit text with no other edit. The list replaced the pure-move text that style_plan, the gate and the doc each wrote by hand; P714 (tui_pane) and P719 (cargo-mend) had asked the user for stale lint removals.
 
-**Family rank.** `rules.FAMILY_RANKS = ("types", "values", "names")`, highest first, is the one rank table; `modules` has no rank (structure blocking orders it). `style_proposals.ranked_work(ledger, cells, scopes) -> RankedWork` reads, for each family with a unit and in that unit's pilot scope, the files with open work: a cell in `OPEN_CELL_STATES` (`open`, `stale`, `awaiting merge`), a `Filed` finding (decision unanswered, or approved and unbuilt), or an `Unfiled` finding that `judged_at_current_file` holds. A finding takes its family from its own rule in the catalog, so it counts also when its rule has no cell. `_select_phase` computes the waits before the queued-ticket loop; `_rank_waits` drops a queued ticket with a file at a waiting file, or with a finding not judged at the current file under `ranked_below_unit`. `RankedWork.waits(family)` maps each file where a family in `rules.ranked_above(family)` has open work to a `RankWait`, whose `line()` is `waiting <family>: <file> has open <higher> work`. Refill computes the waits once in `_select_phase` (and `candidate_tickets`) and passes them in `RefillCells.waits`; `_tickets_from` leaves out a cell at a waiting file, an approved finding at a waiting file waits, and one line prints per waiting file that holds the unit's work. Filing (`file_proposals`) reads `family_pilot_scopes` only when a candidate finding's family ranks below another, keeps a finding at a waiting file unfiled with the same line, and, when `ranked_below_unit` holds, keeps a finding not judged at the current file unfiled (`waiting <finding>: <path> changed since it was judged`). Refill does the same for an approved finding, and waives it with `<path> judged again in judgment <id> without it` when `Ledger.judged_again_without` returns a `SupersedingJudgment`.
+**Family rank.** Ranked families descend in this order: types, values and names.
+Structure work precedes the ranked families.
+Rust selection checks higher-rank open work when it considers coverage and approved findings.
+Python filing and split use `style_proposals.ranked_work` to identify the same waits.
+The Python reader includes open cells and applicable current findings within each family's pilot scope.
+`RankedWork.waits(family)` identifies the higher-rank family that holds each path.
 
 **Judge again.** `judged_at_current_file` compares the file's blob at the synced tip with its blob at the holding ticket's judged commit or at the last follow commit. `Ledger.hold` lets a ticket that holds an unfiled or filed finding again take it over (its `ticket` and `updated_at` change), so the finding is judged at that ticket's file. `_judged_again_without` returns the newest judgment at the cell under the finding's rule text when another ticket recorded it after the finding was held (or followed) and its `input_fingerprint` is not one the holding ticket recorded there; the holding ticket must have a judgment at the cell, except for a followed finding, which any later judgment of its new cell by another ticket settles. `withdraw_superseded` reads every unfiled finding through it (and every changed rule body immediately as `RuleBodyChanged`), so filing withdraws such a finding as `JudgedAgain`.
 
@@ -562,12 +561,12 @@ The scan reads a backup through `preview_ledger` and takes no refill lock.
 It writes no tickets, declaration follows, waives, closes, phases or issues.
 `GitReadCache` keeps one recursive tree listing per commit and reads blob bytes in batches.
 `style_proposals.judged_at_current_file` and `ranked_work` accept a keyword `reader`.
-Refill uses `GitProposalReader`; split uses the cache. Both use the same selection code.
+Split passes its cache to the Python readers. Refill runs the Rust selector.
 
 The population matches the approved count in Findings left for the unit's configured families.
 Each filed finding needs an approved decision. Both readers use the stored relative proposal path from the current directory.
 The scan uses refill's exact proposal key and `_unbuilt_findings` filter.
-It assigns each finding to its first matching category in `_select_phase` order:
+The split scan classifies each finding into one of four categories.
 
 1. `changed`: family rank requires a new judgment, or the file has an unsynced change on the unit base.
 2. `structure`: higher-rank work holds the file and no finding exemption applies.
@@ -1024,7 +1023,7 @@ The search preserves the remaining identity, gain, and body checks.
 The body check tokenizes each old body once (`declarations.name_sites`, kept in `Ledger._name_sites`).
 `preserved_body` puts each candidate's new name at those offsets.
 
-**Site proof (phase 85).** When the existing proofs leave an open finding in place or unread, `Ledger.finding_site(finding, at) -> SiteEvidence` decides it from source evidence, and `judged_at_current_file`, `_select_phase` and `_rank_waits` read that one result. `UnchangedSite(path, line)` follows the finding: a names or values finding needs its stored text on the old line, a byte-identical line in the zero-context diff and the same unambiguous owner chain; a types or modules finding also needs its complete anchored declaration, owner identity and imports unchanged, its original input scope and reads unchanged, and its proposed `before` subject located when applicable. The site proof never withdraws: changed or unproved subjects stay `NeedsJudgment`. Earlier proved declaration transitions keep their outcomes. Follow provenance preserves the finding's id, pinned rule, proposal, state and approval; it creates no cell verdict. Context rules and crate/manifest-scoped original inputs still refuse when an original input changes. Enclosing owners are recorded through the shared item scanner; a closed qualifier grammar accepts attributes/doc comments, `pub` and its restricted forms, `default`, `const`, `async`, `unsafe`, and `extern` with an optional ABI in order. Any unrecorded item keyword, unsupported prefix or unknown expression start refuses the affected owner; groups, paths, generics and `move` cannot conceal an item. Explicit field, variant, pattern, match-arm, attribute and qualified-path forms preserve expression continuations after brace groups. Unproved bodies and opaque macro bodies refuse sites inside their owner spans, without poisoning independent sibling owners, and the original owner is checked before the equal-file fast path. Tokenization failures fail closed. The repaired phase 90 census on a fresh backup copy carried **4,169 of 18,872 changed-file findings**, withdrew 0 and left **14,703** for judgment (carried: names 2,925, values 1,227, types 17, modules 0); shared follow time was **7,012.306 seconds**. Across all **30,300** open findings, **12,497** carried and **17,803** needed judgment. This is a net loss of 160 versus the pre-repair 4,329, and 3,749 more carries than round 1's 420. The committed classifier accepted 88 of these final site carries on the same backup; historical phase 85 counts were 1,972 before landing repair and 89 afterward on an older snapshot.
+**Site proof (phase 85).** When the existing proofs leave an open finding in place or unread, `Ledger.finding_site(finding, at) -> SiteEvidence` reads the source evidence. `judged_at_current_file` uses this result. `UnchangedSite(path, line)` follows the finding: a names or values finding needs its stored text on the old line, a byte-identical line in the zero-context diff and the same unambiguous owner chain; a types or modules finding also needs its complete anchored declaration, owner identity and imports unchanged, its original input scope and reads unchanged, and its proposed `before` subject located when applicable. The site proof never withdraws: changed or unproved subjects stay `NeedsJudgment`. Earlier proved declaration transitions keep their outcomes. Follow provenance preserves the finding's id, pinned rule, proposal, state and approval; it creates no cell verdict. Context rules and crate/manifest-scoped original inputs still refuse when an original input changes. Enclosing owners are recorded through the shared item scanner; a closed qualifier grammar accepts attributes/doc comments, `pub` and its restricted forms, `default`, `const`, `async`, `unsafe`, and `extern` with an optional ABI in order. Any unrecorded item keyword, unsupported prefix or unknown expression start refuses the affected owner; groups, paths, generics and `move` cannot conceal an item. Explicit field, variant, pattern, match-arm, attribute and qualified-path forms preserve expression continuations after brace groups. Unproved bodies and opaque macro bodies refuse sites inside their owner spans, without poisoning independent sibling owners, and the original owner is checked before the equal-file fast path. Tokenization failures fail closed. The repaired phase 90 census on a fresh backup copy carried **4,169 of 18,872 changed-file findings**, withdrew 0 and left **14,703** for judgment (carried: names 2,925, values 1,227, types 17, modules 0); shared follow time was **7,012.306 seconds**. Across all **30,300** open findings, **12,497** carried and **17,803** needed judgment. This is a net loss of 160 versus the pre-repair 4,329, and 3,749 more carries than round 1's 420. The committed classifier accepted 88 of these final site carries on the same backup; historical phase 85 counts were 1,972 before landing repair and 89 afterward on an older snapshot.
 
 All follow writes run in one `BEGIN IMMEDIATE` transaction. The write refuses when the synced tip moved since the read (`...; rerun`), and reads `approved` again under the lock. Output lines: `follow`, `built`, `withdraw`, `left`, `kept`, `close`, `totals: follow <n>, built <n>, withdraw <n>, left <n>, kept <n>, close <n>`. Refill prints `waiting <decision>: <reason>` for left findings and makes no ticket for them.
 
@@ -1061,7 +1060,7 @@ All follow writes run in one `BEGIN IMMEDIATE` transaction. The write refuses wh
 - Read committed trees only through git objects (`ls-tree`, `cat-file --batch`), never `git archive`.
 - `rule_counts` is the one per-rule reader. The report's header numbers come from `summary_of`; the report defines no second count.
 - Ledger writers do git, file and catalog work before `BEGIN IMMEDIATE`, recheck their rows under the lock, and use `retry_on_change`.
-- `refill_lock` covers only the board read, busy-files read, selection and ticket writes of one refill pass. It never covers the catalog read, the sync wait, a judge run or any work after `next_phase` returns.
+- `refill_lock` covers the board read, held paths, Rust selection and effect publication for one refill.
 - `phase_text` takes only the ticket record, pinned texts and Delegation Context, so a rebuild is byte-identical. Pinned text comes from the ledger, never the live catalog.
 - A proposal ticket's Work Order gives a build Goal (`Apply the approved findings ...`, never `Judge`) and states its scope as plain fact, never as an override of a copied invariant.
 - A unit director builds each prompt only from its own Work Order, plan and conversation, never from another unit's prompt files in its run folder (`/session/<name>/run/*` or `/tmp/claude/unit/*`; `docs/delegate/compose_work_order.md` **Fallback**). A missing build fact goes to the showrunner.

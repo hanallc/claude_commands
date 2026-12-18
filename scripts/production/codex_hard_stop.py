@@ -27,12 +27,14 @@ from uuid import UUID
 
 from scripts.accounts import refusals
 from scripts.herdr.herdr_types import HerdrFailure
-from scripts.herdr.herdr import is_claude_process, is_codex_process, proc_root
+from scripts.herdr.pane_reader import proc_root
+from scripts.herdr.herdr import is_claude_process, is_codex_process
 from scripts.lib import agent_program, conf, operation_deadline, process_start
 from scripts.lib.mac_process_executable import MacProcessExecutable
 from scripts.lib.process_stop import ProcessLifetime, pin_process, supported
 from scripts.whoami import usage_store
 from scripts.whoami.agent_accounts import ClaudeConfigHome, ClaudeConfigLayout
+from scripts.production.development_roles import base_kind
 
 
 CLEANUP_HOME_ENV = "CODEX_HARD_STOP_HOME"
@@ -551,7 +553,7 @@ def _owner_stop_signal(home: Path | ClaudeConfigHome, agent: AgentKind,
             continue
         if isinstance(owner, (staff.StaffOwner, staff.OwnerFenced, staff.OwnerStopped)):
             recorded = owner if isinstance(owner, staff.StaffOwner) else owner.owner
-            if recorded.family != agent or recorded.row.kind not in ("producer", "unit", "showrunner", "worker"):
+            if recorded.family != agent or base_kind(recorded.row.kind) not in ("producer", "unit", "showrunner", "worker"):
                 continue
             owners[leader] = owner
             if (recovery and isinstance(owner, staff.StaffOwner)
@@ -1139,7 +1141,7 @@ def _observe_mac_codex_claim(reader: MacProcesses, leader: MacSignalTarget, shut
                              ) -> moves.ObservedAdmittedMoveClaim | moves.NoAdmittedMemberMove:
     """Read an admitted claim for this exact leader within its own deadline."""
     from scripts.accounts import moves
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader
     from scripts.production import staff
 
     pid = leader.lifetime.pid
@@ -1150,7 +1152,7 @@ def _observe_mac_codex_claim(reader: MacProcesses, leader: MacSignalTarget, shut
                 return moves.NoAdmittedMemberMove.NONE
             if reader.identity(pid) != leader:
                 return moves.NoAdmittedMemberMove.NONE
-            identity = herdr.native_process(pid, "codex").current_identity
+            identity = pane_reader.native_process(pid, "codex").current_identity
             operation_deadline.check()
             if not identity:
                 return moves.NoAdmittedMemberMove.NONE

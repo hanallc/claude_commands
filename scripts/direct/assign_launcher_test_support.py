@@ -145,7 +145,7 @@ repeat_minutes=30
 # range: 0..
 stall_minutes=5
 faults_to=showrunner-faults
-always=00000000-0000-4000-8000-000000000001
+always=quota-notices
 """,
 }
 
@@ -288,12 +288,12 @@ class AssignLauncherFixture(unittest.TestCase):
         self.prompt = self.session_dir.parent / "assignment.txt"
         self.write_phase_prompt("7", "Assignment core", "Implement the assigned change.")
         self.registry = Path(os.environ["CONF_DIR"]) / "models.conf"
-        _ = write_registry(self.registry, {'codex.agents': {'gpt-kept-sol': 'low,medium,high,xhigh,max', 'gpt-other-sol': 'low,medium,high,xhigh,max'}, 'assignments': {'direct': 'codex'}, 'direct.codex': {'impl': 'gpt-kept-sol:high', 'test': 'gpt-kept-sol:high', 'fix': 'gpt-kept-sol:high', 'review': 'gpt-kept-sol:high'}})
+        _ = write_registry(self.registry, {'codex.agents': {'gpt-kept-sol': 'low,medium,high,xhigh,max', 'gpt-other-sol': 'low,medium,high,xhigh,max'}, 'roles': {'worker': 'codex:gpt-kept-sol:high', 'worker.review': None}})
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "UNIT_HISTORY_DIR": str(self.history), 
             "UNIT_RUN_ROOT": str(self.session_dir.parent), "ROSTER_RUN_ROOT": str(self.session_dir.parent),
             "UNIT_SYNC_WRITES": "0", "UNIT_RUN_DIR": str(self.session_dir),
-            "PYTHONPATH": str(ROOT / "scripts/lib/python_startup"), "ASTRA_ROLES_STATE": str(self.session_dir.parent / "roles"),
+            "PYTHONPATH": str(ROOT / "scripts/lib/python_startup"),
         })))
         for key in ("MODELS_LAUNCH_CONFIGURATION", "MODELS_REGISTRY_EDIT_BASE"):
             _ = os.environ.pop(key, None)

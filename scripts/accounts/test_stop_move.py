@@ -26,8 +26,9 @@ from scripts.accounts import accounts, moves, role_map
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.agents import inventory, pane_record, shutdown, stop_resume
 from scripts.agents.test_support import write_machine_config
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.lib import conf, machines
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
@@ -136,7 +137,7 @@ class StopMoveTests(unittest.TestCase):
         return output.getvalue()
 
     def write_selections(self, selections: dict[str, object]) -> None:
-        path = role_map.groups_file()
+        path = checked_groups_file(role_map.groups_file())
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps(selections), encoding="utf-8")
 
@@ -302,8 +303,8 @@ class StopMoveTests(unittest.TestCase):
             running, = (progress for progress in moves.read_move_progress() if progress.active)
             self.assertEqual(running.group, "units")
             self.assertFalse(running.stop_allowed)
-            self.assertNotIn("data-stop-move", accounts_page.moves_dialog((running,), timezone.utc, 75))
-            card = accounts_page.moves_board((running,), datetime.now(timezone.utc), timezone.utc, 75,
+            self.assertNotIn("data-stop-move", accounts_page.moves_dialog((running,), timezone.utc))
+            card = accounts_page.moves_board((running,), datetime.now(timezone.utc), timezone.utc,
                                              shown_after_end=timedelta())
             self.assertNotIn("data-stop-move", card)
             self.assertEqual(moves.open_group_batches("units"), ())
@@ -397,9 +398,9 @@ class StopMoveTests(unittest.TestCase):
         self.assertEqual(host_record.remote_expires, registered[live].expires)
         running, = (item for item in moves.read_move_progress() if item.batch_id == live)
         self.assertTrue(running.active)
-        dialog = accounts_page.moves_dialog((running,), timezone.utc, 75)
+        dialog = accounts_page.moves_dialog((running,), timezone.utc)
         self.assertIn(f'data-show-move-progress="{live}">Show</button>', dialog)
-        card = accounts_page.moves_board((running,), now, timezone.utc, 75, shown_after_end=timedelta())
+        card = accounts_page.moves_board((running,), now, timezone.utc, shown_after_end=timedelta())
         self.assertIn('data-stop-move="units">Stop move</button>', card)
 
         drain_clock = Mock(wraps=time, monotonic=Mock(side_effect=count(step=1_000)), sleep=Mock(return_value=None))
@@ -679,7 +680,7 @@ class StopMoveTests(unittest.TestCase):
         mac = self.home / "mac"
         pid = PIDS[identity]
         source = stop_resume.LiveMoveSource(stop_resume.ClaudeUp(identity, "w1:p1", SOURCE), pid, "fixture")
-        process = herdr.NativeAgentProcess(herdr.EnvironmentThread(identity), "fixture", {})
+        process = pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(identity), "fixture", {})
         saved: list[moves.LatestMoveRequest] = []
         drain_clock = Mock(wraps=time, monotonic=Mock(side_effect=count(step=1_000)), sleep=Mock(return_value=None))
 
@@ -700,7 +701,7 @@ class StopMoveTests(unittest.TestCase):
               patch.object(stop_resume, "_read_move_source", return_value=source),
               patch.object(stop_resume, "_same_process", return_value=True),
               patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("claude", (pid,))),
-              patch.object(herdr, "native_process", return_value=process),
+              patch.object(pane_reader, "native_process", return_value=process),
               patch.object(herdr, "check_native_target", return_value=True),
               patch.object(stop_resume, "_signal_process", side_effect=exit_after_signal),
               patch.object(stop_resume, "_resume_move") as resume,
@@ -734,7 +735,13 @@ class StopMoveTests(unittest.TestCase):
         skipped = finished[untouched]
         assert isinstance(skipped, moves.MemberMoveFailed)
         self.assertFalse(skipped.stopped)
-        self.assertIn("fixture/skipped", accounts_page.moves_dialog((reported.progress,), timezone.utc, 75))
+        self.assertIs(skipped.failure_kind, moves.MoveFailureKind.MOVE_ENDED)
+        dialog = accounts_page.moves_dialog((reported.progress,), timezone.utc)
+        self.assertIn("not moved", dialog)
+        self.assertIn('<td class="left">fixture/skipped</td>'
+                      + '<td class="left"><strong>Not moved.</strong> The move ended before it reached this row.</td>'
+                      + f'<td class="left">{skipped.ended:%H:%M:%S}</td>', dialog)
+        self.assertNotIn("Move fixture/skipped again", dialog)
         self.assertEqual(accounts.group_accounts().get("units"), SOURCE)
 
     def test_move_back_uses_the_source_of_each_stopped_batch(self) -> None:
@@ -798,13 +805,15 @@ class StopMoveTests(unittest.TestCase):
                 self.assertTrue(finish.wait(TEST_HANG_GUARD_SECS), "The test did not release the unsignalled member.")
             return herdr.LiveConversation("claude", (PIDS[identity],))
 
-        def process(pid: int, kind: str) -> herdr.NativeAgentProcess:
+        def process(pid: int, kind: str) -> pane_reader.NativeAgentProcess:
             self.assertEqual(kind, "claude")
             identity = next(identity for identity, member_pid in PIDS.items() if member_pid == pid)
-            return herdr.NativeAgentProcess(herdr.EnvironmentThread(identity), "fixture", {})
+            return pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(identity), "fixture", {})
 
         def process_live(pid: int, start: str) -> bool:
             self.assertEqual(start, "fixture")
+            if pid in signalled:
+                self.assertTrue(finish.wait(TEST_HANG_GUARD_SECS))
             return pid not in signalled
 
         def send_signal(pid: int, sent: signal.Signals) -> None:
@@ -812,6 +821,7 @@ class StopMoveTests(unittest.TestCase):
             signal_receipts.append(any(moves.group_admission_target(batch.batch_id, started) == TARGET
                                        for batch in moves.read_move_progress()))
             signalled.append(pid)
+            stopping.set()
 
         def accept_stop(group: accounts.ClaudeGroup, batches: set[str], selections: set[str], *,
                         restore: moves.PendingGroupRestore | None, now: datetime, paused_revision: str = "") -> None:
@@ -828,7 +838,7 @@ class StopMoveTests(unittest.TestCase):
 
         def resume(identity: str, account: str, *arguments: object) -> stop_resume.ClaudeUp:
             del arguments
-            self.assertTrue(finish.is_set(), "The test resumed a member before the stop request.")
+            # A signalled member resumes as soon as it stops. The stop request can arrive later.
             self.assertEqual((identity, account), (started, TARGET))
             return stop_resume.ClaudeUp(identity, "w1:p1", account)
 
@@ -843,7 +853,7 @@ class StopMoveTests(unittest.TestCase):
         with (patch.object(accounts, "group_move_members", return_value=members),
               patch.object(stop_resume, "_read_move_source", new=source),
               patch.object(herdr, "read_conversation", new=conversation),
-              patch.object(herdr, "native_process", new=process),
+              patch.object(pane_reader, "native_process", new=process),
               patch.object(herdr, "check_native_target", return_value=True),
               patch.object(stop_resume, "_same_process", new=process_live),
               patch.object(stop_resume, "_signal_process", new=send_signal),

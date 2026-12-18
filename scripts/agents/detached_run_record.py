@@ -57,8 +57,6 @@ class RunRecord(StopFields):
     delivery: NotRequired[str]
     delivered_at: NotRequired[float]
     ended_pass_result_released: NotRequired[Literal[True]]
-    worker_result_receipt: NotRequired[object]
-    blocked_notice_accepted: NotRequired[Literal[True]]
     push_retries: NotRequired[int]
     push_alert_attempted: NotRequired[Literal[True]]
     # Set when the run ended without its supervisor: "supervisor gone".
@@ -102,7 +100,7 @@ def is_detached_run_record(raw: dict[str, object]) -> TypeGuard[RunRecord]:
                     and ("command_slice" not in raw or process_stop.is_slice_identity(raw["command_slice"]))
                     and all(key not in raw or raw[key] is True
                             for key in ("stop_pass_requested", "self_stop", "orphan_result_superseded",
-                                        "blocked_notice_accepted", "push_alert_attempted",
+                                        "push_alert_attempted",
                                         "slice_cleanup_pending", "slice_leftovers",
                                         "completion_after_slice_cleanup", "ended_pass_result_released"))
                     and ("pane_dispatch_id" not in raw or isinstance(pane_dispatch, str)

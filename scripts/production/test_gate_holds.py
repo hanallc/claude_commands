@@ -22,7 +22,9 @@ from scripts.lib.release_waiter import IntervalReleasePolling
 from scripts.build_hold.test_hold_applies import TemporaryHoldTest
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production.gate_test_support import MergeGateFixture, gate_suites, suites_for_case, wait_for_file
+from scripts.production.gate_test_support import (
+    MergeGateFixture, gate_suites, prepared_gate_main, suites_for_case, wait_for_file,
+)
 
 
 @final
@@ -77,7 +79,7 @@ class MergeGateHoldTests(TemporaryHoldTest):
                      "--previous-checkpoint", self.gate.base, "--unit", "fixture",
                      "--phase", "l3",
                      "--production", "quiet",
-                          "--main-repo", str(self.gate.main), "--ssh", str(self.gate.bin / "ssh")]
+                     "--main-repo", str(self.gate.main)]
         for mode in ([], ["--tests-only"], ["--promote-only"]):
             with self.subTest(mode=mode):
                 os.environ["GATE_PASSED_DIR"] = str(self.gate.state / ("passes-" + "-".join(mode)))
@@ -103,7 +105,7 @@ class MergeGateHoldTests(TemporaryHoldTest):
                 with mock.patch.object(gate, "local_release_waiter", return_value=events), \
                         mock.patch.object(events, "wait", side_effect=release), \
                         redirect_stdout(output):
-                    code = gate.main([*arguments, *mode])
+                    code = prepared_gate_main([*arguments, *mode])
                 self.assertEqual(code, 0, output.getvalue())
                 self.assertEqual(output.getvalue().count("natedev is held by builder; waiting"), 1)
                 self.assertEqual(output.getvalue().count("Gate hold: released after"), 1)
@@ -111,7 +113,7 @@ class MergeGateHoldTests(TemporaryHoldTest):
                 self.assertEqual(recorded[0]["event"], "release")
                 if mode == ["--promote-only"]:
                     self.assertEqual(len(recorded), 1)
-                    self.assertEqual(len([call for call in self.gate.calls() if call["tool"] == "ssh"]), 1)
+                    self.assertFalse(any(call["tool"] == "ssh" for call in self.gate.calls()))
                 else:
                     self.assertEqual(len([event for event in recorded if event["event"] == "finish"]), self.gate.module_count)
 

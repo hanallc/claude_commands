@@ -39,11 +39,13 @@ astra=gpt-6.2-astra
 sol=gpt-6.2-sol
 """
 
+CLI_CONFIG_FIXTURE = "interactive.family=codex\ninteractive.codex.model=sol:high\n"
+
 
 def write_model_config_fixture(folder: Path) -> None:
     """Supply the model catalog and CLI family for console tests."""
     _ = (folder / "models.conf").write_text(MODEL_CONFIG_FIXTURE, encoding="utf-8")
-    _ = (folder / "cli.conf").write_text("family=codex\n", encoding="utf-8")
+    _ = (folder / "cli.conf").write_text(CLI_CONFIG_FIXTURE, encoding="utf-8")
 
 
 def write_accounts_console_config(folder: Path) -> dict[str, str]:

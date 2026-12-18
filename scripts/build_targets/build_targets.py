@@ -29,6 +29,8 @@ from pathlib import Path
 from types import FrameType
 from typing import Literal, Protocol, TypedDict, cast, final, get_args
 
+from scripts.mac_test import command_capture
+from scripts.copies import remote_copy_records
 from scripts.build_queue import execution_identity
 from scripts.build_hold import owning_session as session_owner
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
@@ -36,16 +38,45 @@ from scripts.build_hold import override_guard
 from scripts.mac_test import claim_state
 from scripts.mac_test.eligibility import local_command_eligibility
 from scripts.build_targets.execution_transport import HanaGpuNextestTransport, SshCommandTransport
-from scripts.lib import cancellation, conf
+from scripts.lib import cancellation, conf, process_lineage
 from scripts.lib.display_text import display_field
+from scripts.lib.process_lineage import (
+    CallerLineage as CallerLineage, ConfirmedCallerLineage as ConfirmedCallerLineage,
+    UnavailableCallerLineage as UnavailableCallerLineage,
+)
 from scripts.build_queue.placement import (
-    MAC_RUN_KINDS, CommandKind, ConfiguredProviderSettings, ExplicitProviderSettings, ProviderSettings,
+    HAND_MADE_KIND, MAC_RUN_KINDS, CommandKind, ConfiguredProviderSettings, ExplicitProviderSettings, ProviderSettings,
 )
 
 CONFIGURED_PROVIDER_SETTINGS = ConfiguredProviderSettings()
 
 
+class RepositoryReaders(Protocol):
+    """How placement reads the repository identities of a checkout. The queue service passes its saved map."""
+
+    def identity(self, worktree: str) -> eligibility.RepositoryIdentity: ...
+
+    def mac_identity(self, worktree: str) -> claim_state.ResolvedMacMirror | claim_state.WholeMacScope: ...
+
+
+@final
+class GitRepositoryReaders:
+    """Read each identity from Git at each call."""
+
+    def identity(self, worktree: str) -> eligibility.RepositoryIdentity:
+        from scripts.mac_test import eligibility
+
+        return eligibility.repository_identity(Path(worktree))
+
+    def mac_identity(self, worktree: str) -> claim_state.ResolvedMacMirror | claim_state.WholeMacScope:
+        return claim_state.mac_repository_identity(worktree)
+
+
+GIT_REPOSITORY_READERS = GitRepositoryReaders()
+
+
 if TYPE_CHECKING:
+    from scripts.build_targets import mac_linux
     from scripts.mac_test import offload
     from scripts.build_hold import build_hold
     from scripts.build_queue.placement import SubmittingSession
@@ -75,7 +106,7 @@ class CliArguments(argparse.Namespace):
         self.caller: str = ""
         self.reservation_file: str = ""
         self.target: str = ""
-        self.gpu_test_targets: str = ""
+        self.gpu_targets: bool = False
         self.new_step: bool = False
         self.recovery_fd: int = -1
         self.probe_marks_file: str = ""
@@ -176,7 +207,7 @@ def parser() -> argparse.ArgumentParser:
     _ = eligible.add_argument("--kind", choices=("check", "lint", "doc", "test", "build", "example", "final"), default="")
     _ = eligible.add_argument("--local", dest="local_reason", default="")
     _ = eligible.add_argument("--target", default="")
-    _ = eligible.add_argument("--gpu-test-targets", default="")
+    _ = eligible.add_argument("--gpu-targets", action="store_true")
     _ = eligible.add_argument("--mac", dest="mac_only", action="store_true")
     _ = eligible.add_argument("--remote-kinds-file", default="")
     _ = eligible.add_argument("--natedev-followup-file", default="")
@@ -212,6 +243,8 @@ from scripts.build_targets.target_config import (
     SshTarget,
     WRITES_TREE,
     StepRoute,
+    is_gate_guest,
+    local_target,
     read_targets,
 )
 from scripts.direct.step_selection import Pinned, ROUTED, TargetSelection
@@ -281,7 +314,7 @@ def running_job_text(job: RunningJob,
 def format_state(name: str, state: TargetState,
                  labels: Mapping[RunningJob | Held | KeptClaim, roster.UnitLabels] = _NO_UNIT_LABELS) -> str:
     from scripts.build_targets.targets import (
-        ExpiresAt, Free, ReleaseEstimated, ReleaseOverdue, Running, StateUnreadable, Unreachable,
+        ExpiresAt, Free, ReleaseEstimated, ReleaseOverdue, Running, StateUnreadable, SwitchedOff, Unreachable,
     )
 
     name = display_field(name)
@@ -292,6 +325,8 @@ def format_state(name: str, state: TargetState,
                 + kept_claims_suffix(state.kept_claims, labels))
     if isinstance(state, Unreachable):
         return f"{name}: unreachable — {display_field(state.reason)}"
+    if isinstance(state, SwitchedOff):
+        return f"{name}: off"
     if isinstance(state, StateUnreadable):
         return f"{name}: state unreadable — {display_field(state.reason)}"
     since = f" since {local_time(state.since)}" if isinstance(state.since, datetime) else ", start not recorded"
@@ -308,9 +343,12 @@ def format_state(name: str, state: TargetState,
 
 
 def probe_target(target: SshTarget) -> TargetState:
-    from scripts.build_targets.targets import Unreachable
+    from scripts.build_targets import target_config
+    from scripts.build_targets.targets import SwitchedOff, Unreachable
     from scripts.mac_test import offload
 
+    if target.platform == "macos" and target_config.live_machine_switched_off(target.name):
+        return SwitchedOff()
     config = ssh_target_config(target)
     if isinstance(config, ExcludedTarget):
         return target_state(target)
@@ -324,10 +362,10 @@ class GuestSlotStatusReader(Protocol):
     def saved_guest_slots(self, directory: Path) -> tuple[tuple[float, str], ...]: ...
 
 
-def guest_slot_status(state: TargetState,
+def guest_slot_status(name: str, state: TargetState,
                       labels: Mapping[RunningJob | Held | KeptClaim, roster.UnitLabels]) -> str:
     """Show the guest slot from the queue state, even when its claim file is gone."""
-    from scripts.build_targets.targets import Free, StateUnreadable, Unreachable
+    from scripts.build_targets.targets import Free, StateUnreadable, SwitchedOff, Unreachable
     from scripts.buildlog import store
 
     reader = cast(GuestSlotStatusReader, cast(object, import_module("scripts.build_queue.admission_service")))
@@ -337,15 +375,17 @@ def guest_slot_status(state: TargetState,
         return ""
     except (OSError, ValueError) as error:
         if isinstance(state, Free):
-            return format_state("mac-linux", StateUnreadable(str(error)))
+            return format_state(name, StateUnreadable(str(error)))
         return ""
     if not slots:
         return ""
-    line = "mac-linux: busy"
-    for started_at, name in sorted(slots):
-        line += f" · {display_field(name)} since {local_time(datetime.fromtimestamp(started_at, timezone.utc))}"
-    if isinstance(state, (Unreachable, StateUnreadable)):
-        return f"{line} · {format_state('mac-linux', state).removeprefix('mac-linux: ')}"
+    name = display_field(name)
+    line = f"{name}: busy"
+    for started_at, job in sorted(slots):
+        line += f" · {display_field(job)} since {local_time(datetime.fromtimestamp(started_at, timezone.utc))}"
+    if isinstance(state, (Unreachable, StateUnreadable, SwitchedOff)):
+        detail = format_state(name, state).removeprefix(f"{name}: ")
+        return f"{line} · {detail}"
     return line + kept_claims_suffix(state.kept_claims, labels)
 
 
@@ -356,14 +396,14 @@ def command_status(probe: bool = False) -> int:
     from scripts.lib.user_zone import user_zone
     from scripts.mac_test import eligibility
     from scripts.message import roster
-    from scripts.build_targets.targets import Free, Held, HolderSession, Running, utc_now
+    from scripts.build_targets.targets import Free, Held, HolderSession, Running, SwitchedOff, utc_now
 
     try:
         targets = read_targets()
     except ConfigError as error:
         print(f"build targets: {error}", file=sys.stderr)
         return 2
-    states: list[tuple[str, TargetState]] = []
+    states: list[tuple[LocalTarget | SshTarget, TargetState]] = []
     holders: dict[RunningJob | Held | KeptClaim, str] = {}
     for target in targets:
         state = (
@@ -371,7 +411,7 @@ def command_status(probe: bool = False) -> int:
             if probe and isinstance(target, SshTarget)
             else target_state(target)
         )
-        states.append((target.name, state))
+        states.append((target, state))
         jobs = ((*state.jobs, *state.kept_claims) if isinstance(state, Running) else state.kept_claims
                 if isinstance(state, Free) else (state, *state.kept_claims) if isinstance(state, Held) else ())
         for job in jobs:
@@ -386,13 +426,14 @@ def command_status(probe: bool = False) -> int:
     alert = mac_idle.view_alert_line(time.time(), zone)
     if alert is not None:
         print(f"\033[1;31m{alert}\033[0m" if sys.stdout.isatty() else alert)
-    for name, state in states:
-        guest = guest_slot_status(state, labels) if name == "mac-linux" and not isinstance(state, Held) else ""
+    for target, state in states:
+        name = target.name
+        guest = guest_slot_status(name, state, labels) if not isinstance(state, Held) and is_gate_guest(target) else ""
         if guest:
             print(guest)
             continue
         backoff = (eligibility.active_mirror_busy(eligibility.state_directory(), utc_now().timestamp())
-                   if name == "mac" else eligibility.NO_MIRROR_BUSY_BACKOFF)
+                   if name == "mac" and not isinstance(state, SwitchedOff) else eligibility.NO_MIRROR_BUSY_BACKOFF)
         if isinstance(backoff, eligibility.NoMirrorBusyBackoff):
             print(format_state(name, state, labels))
         else:
@@ -456,10 +497,6 @@ def step_routing_rule(kind: CommandKind, routing: Routing = ANY_ELIGIBLE_TARGET,
     return AnyTarget()
 
 
-# The command kind of a hand made run. The Mac takes it as a Mac run, and the guest line takes it as a gate step.
-HAND_MADE_KIND: CommandKind = "run"
-
-
 def mac_run_bypasses_repository_policy(target: LocalTarget | SshTarget, kind: str) -> bool:
     """A Mac run has no repository step policy."""
     return isinstance(target, SshTarget) and target.platform == "macos" and kind in MAC_RUN_KINDS
@@ -470,17 +507,16 @@ def fixed_placement_constraints(
     session: SubmittingSession, source_key: str | execution_identity.SourceIdentity, routing: Routing = ANY_ELIGIBLE_TARGET,
     selection: TargetSelection = ROUTED, *, writes_tree: bool = False,
     provider_settings: ProviderSettings = CONFIGURED_PROVIDER_SETTINGS,
-    gpu_test_targets: tuple[str, ...] = (),
+    gpu_test_targets: tuple[str, ...] = (), readers: RepositoryReaders = GIT_REPOSITORY_READERS,
 ) -> placement.PlacementConstraints:
     """Keep dynamic host conditions out of the submitted candidate set."""
     from scripts.build_queue import placement
     from scripts.buildlog import store
-    from scripts.mac_test import eligibility
 
     rule = step_routing_rule(kind, routing, selection, writes_tree=writes_tree)
     if writes_tree:
         selection = ROUTED
-    repository = eligibility.repository_identity(repo_root)
+    repository = readers.identity(str(repo_root))
     candidates: list[placement.PlacementCandidate] = []
     selected = selection.target if isinstance(selection, Pinned) and isinstance(rule, AnyTarget) else ""
     with conf.report_key_changes():
@@ -496,7 +532,7 @@ def fixed_placement_constraints(
                 target = replace(target, settings=provider_settings.path)
                 settings = provider_settings
             candidates.extend(fixed_remote_candidates(
-                target, settings, repository, repo_root, package, kind, command, rule, selection=selection))
+                target, settings, repository, repo_root, package, kind, command, rule, selection=selection, readers=readers))
     source = execution_identity.SourceKeyKnown(source_key) if isinstance(source_key, str) else source_key
     return placement.PlacementConstraints(source, command, str(repo_root), package, session, tuple(candidates),
         placement.PinnedHost(selection.target) if isinstance(selection, Pinned) else placement.ConfiguredOrder(),
@@ -504,7 +540,7 @@ def fixed_placement_constraints(
 
 
 def current_fixed_eligibility(constraints: placement.PlacementConstraints, route: StepRoute,
-                              *, local_from_configuration: bool = False
+                              readers: RepositoryReaders = GIT_REPOSITORY_READERS
                               ) -> dict[str, placement.AllowedHost | placement.FixedExclusion]:
     """Read the fixed eligibility of each target again from the live configuration (List 2602).
 
@@ -519,16 +555,15 @@ def current_fixed_eligibility(constraints: placement.PlacementConstraints, route
     if not repo_root.is_absolute() or not repo_root.is_dir() or isinstance(kind, placement.CommandKindNotSent):
         return {}
     selection = constraints.selection
-    # The client turns the route local when every remote candidate was excluded at the ask; that route is a reading too.
-    # A route that the caller chose (--local, a step fact, a tree write) stays.
-    routing = ANY_ELIGIBLE_TARGET if local_from_configuration or not isinstance(route, LocalRequired) else route
+    # The queue builds the route from the asked and facts fields (List 2760): a local route is a step fact, a tree write or an ask.
+    routing = route if isinstance(route, LocalRequired) else ANY_ELIGIBLE_TARGET
     try:
         pinned = (selection.target if isinstance(selection, placement.PinnedHost) else
                   target_config.macos_target(target_config.read_registry())
                   if isinstance(selection, placement.MacOnlyHost) else "")
         fresh = fixed_placement_constraints(repo_root, constraints.package, kind,
             constraints.command, constraints.session, constraints.source_key, routing,
-            Pinned(pinned) if pinned else ROUTED, writes_tree=route == WRITES_TREE)
+            Pinned(pinned) if pinned else ROUTED, writes_tree=route == WRITES_TREE, readers=readers)
         # A Hana GPU candidate comes from the caller's command, repository and region at the ask; it keeps that reading.
         from scripts.aws_target import hana_placement
         hana_gpu = {target.name for target in read_targets(selected=pinned, purpose=RegistryRead.PLACEMENT)
@@ -543,14 +578,14 @@ def current_fixed_eligibility(constraints: placement.PlacementConstraints, route
 def fixed_remote_candidates(
     target: SshTarget, settings: ProviderSettings, repository: eligibility.RepositoryIdentity,
     repo_root: Path, package: str, kind: CommandKind, command: tuple[str, ...], rule: AnyTarget | NatedevOnly,
-    *, selection: TargetSelection,
+    *, selection: TargetSelection, readers: RepositoryReaders = GIT_REPOSITORY_READERS,
 ) -> tuple[placement.PlacementCandidate, ...]:
     """Read the remote keys that determine the fixed candidate set."""
     from scripts.build_queue import placement
     from scripts.build_targets import target_config
     from scripts.mac_test import eligibility
 
-    if target.name == eligibility.MAC_LINUX_TARGET:
+    if target_config.is_gate_guest(target):
         return (fixed_mac_linux_candidate(target, settings, repo_root, kind, command, rule),)
 
     provider: Literal["mac", "ssh"] = "mac" if target.platform == "macos" else "ssh"
@@ -564,7 +599,7 @@ def fixed_remote_candidates(
             if isinstance(rule, NatedevOnly):
                 policy = placement.FixedExclusion(rule.reason)
             elif not isinstance(selection, Pinned) or selection.target != target.name:
-                policy = placement.FixedExclusion('This target requires --target hana-gpu')
+                policy = placement.FixedExclusion("This target requires a producer's hana-gpu permission")
             else:
                 # The adapter loads the Hana box module, so only a Hana target imports it.
                 from scripts.aws_target import hana_placement_adapter
@@ -576,7 +611,7 @@ def fixed_remote_candidates(
 
         paths = claim_state.state_paths(target.name)
         if paths.platform == "macos":
-            identity = claim_state.mac_repository_identity(str(repo_root))
+            identity = readers.mac_identity(str(repo_root))
             if isinstance(identity, claim_state.MacMirrorIdentity):
                 scope = claim_state.RepositoryScope(identity.mirror_name, identity.key)
                 repository = eligibility.KnownRepository(identity.mirror_name, identity.key)
@@ -606,6 +641,21 @@ def fixed_remote_candidates(
     return (placement.PlacementCandidate(destination, policy, settings),)
 
 
+def read_gate_guest_settings(target: SshTarget, registry: conf.ConfigRead) -> mac_linux.GuestSettings:
+    """Validate the guest settings for the selected registration."""
+    from scripts.build_targets import mac_linux, target_config
+
+    settings = conf.read(target.settings)
+    identity = mac_linux.read_ssh_identity(settings)
+    jobs = settings.value("test.jobs", int, recover_invalid=False)
+    limit = settings.value("run.time_limit_seconds", int, recover_invalid=False)
+    proof_wait = target_config.unreachable_wait_seconds(registry)
+    connect_attempt_limit = settings.whole("ssh.connect_attempts")
+    if jobs < 1 or limit < 1:
+        raise mac_linux.GuestUnavailable("test.jobs and run.time_limit_seconds must be positive")
+    return mac_linux.GuestSettings(identity.ssh_hops, identity.account, jobs, limit, proof_wait, connect_attempt_limit)
+
+
 def fixed_mac_linux_candidate(target: SshTarget, settings: ProviderSettings, repo_root: Path, kind: CommandKind,
                                command: tuple[str, ...], rule: AnyTarget | NatedevOnly
                                ) -> placement.PlacementCandidate:
@@ -624,12 +674,12 @@ def fixed_mac_linux_candidate(target: SshTarget, settings: ProviderSettings, rep
         policy = placement.FixedExclusion("command")
     else:
         # Only an accepted guest step reads the guest settings.
-        from scripts.build_targets import mac_linux
+        from scripts.build_targets import mac_linux, target_config
         from scripts.lib import build_folders
 
         try:
             if build_folders.repo_word(repo_root) == "claude":
-                host = mac_linux.read_settings(conf.read("build_targets")).ssh_hops[1]
+                host = read_gate_guest_settings(target, target_config.read_registry()).ssh_hops[1]
                 policy = placement.AllowedHost()
             else:
                 policy = placement.FixedExclusion("repo")
@@ -641,7 +691,7 @@ def fixed_mac_linux_candidate(target: SshTarget, settings: ProviderSettings, rep
     return placement.PlacementCandidate(destination, policy, settings)
 
 
-def natedev_followup_targets(constraints: placement.PlacementConstraints, eligible_targets: Mapping[str, LocalTarget | SshTarget],
+def local_followup_targets(constraints: placement.PlacementConstraints, eligible_targets: Mapping[str, LocalTarget | SshTarget],
                             repo_root: Path, package: str) -> list[str]:
     """List the Mac targets whose compile step also needs a Linux compile."""
     from scripts.mac_test import eligibility
@@ -754,7 +804,7 @@ def command_constraints(args: CliArguments) -> int:
         inspect_followup = (args.natedev_followup_file and kind in ("check", "lint")
                             and selection == ROUTED and routing == ANY_ELIGIBLE_TARGET)
         constraints = fixed_placement_constraints(repo_root, args.package, kind, (), session, source, routing, selection,
-            gpu_test_targets=tuple(args.gpu_test_targets.split()))
+            gpu_test_targets=target_config.gpu_test_targets(registry) if args.gpu_targets else ())
         for candidate in constraints.candidates:
             name = candidate.destination.target
             target = targets.get(name)
@@ -767,7 +817,7 @@ def command_constraints(args: CliArguments) -> int:
             try:
                 eligible_targets = {name: result.target for name, result in results.items()
                                     if isinstance(result, EligibleTarget)}
-                followup = natedev_followup_targets(constraints, eligible_targets, repo_root, args.package)
+                followup = local_followup_targets(constraints, eligible_targets, repo_root, args.package)
             except (OSError, ValueError, conf.Unusable) as error:
                 print(f"build targets: cannot check Linux-only package coverage: {error}", file=sys.stderr)
                 return 2
@@ -917,7 +967,7 @@ def command_recover_probe(args: CliArguments) -> int:
                                 controller.fixed_clearance = offload.FixedOffloadClearance.PERMITTED
                     finally:
                         _ = offload.finish_offload_claim(controller, target.name,
-                            deadline=offload.CommandTimeLimit(config.leftover_timeout_s))
+                            deadline=command_capture.CommandTimeLimit(config.leftover_timeout_s))
         except offload.OffloadInterrupted as interrupted:
             return 128 + interrupted.signal_number
         except (copies.CopyError, OSError, ValueError, subprocess.SubprocessError) as error:
@@ -937,7 +987,7 @@ def command_probe_backoff(name: str, *, probe: bool) -> int:
         return 1
     target = target_config.configured_ssh_target(name)
     if target.platform == "linux":
-        if target.name != eligibility.MAC_LINUX_TARGET:
+        if not target_config.is_gate_guest(target):
             print(eligibility.LINUX_SSH_OFFLOAD_REFUSED, file=sys.stderr)
         return 1
     config = ssh_target_config(target)
@@ -1081,9 +1131,7 @@ def mac_target_eligibility(target: LocalTarget | SshTarget, repo_root: Path,
         if isinstance(eligibility.read_backoff(time.time(), name), eligibility.ActiveBackoff):
             return ExcludedTarget(target, "backoff")
         if isinstance(probe, offload.UnavailableProbe):
-            delay = (config.unreachable_backoff_s if isinstance(config, eligibility.OffloadConfig)
-                     else config.configuration.number("unreachable_backoff_s"))
-            offload.write_backoff(time.time() + delay, name, wait=not recover_mac_backoff)
+            offload.write_backoff(time.time() + config.unreachable_backoff_s, name, wait=not recover_mac_backoff)
             return ExcludedTarget(target, "unreachable")
 
         if request_disk_recovery is not None:
@@ -1127,7 +1175,7 @@ def ssh_target_eligibility(target: SshTarget, repo_root: Path, package: str,
         if isinstance(routing, LocalRequired):
             return ExcludedTarget(target, routing.reason)
         if not isinstance(selection, Pinned) or selection.target != target.name:
-            return ExcludedTarget(target, 'This target requires --target hana-gpu')
+            return ExcludedTarget(target, "This target requires a producer's hana-gpu permission")
         identity = eligibility.repository_identity(repo_root)
         # The adapter loads the Hana box module, so only a Hana target imports it.
         from scripts.aws_target import hana_placement_adapter
@@ -1153,8 +1201,9 @@ def ssh_target_config(target: SshTarget) -> eligibility.OffloadConfig | Excluded
     """Read execution settings for a registered SSH target."""
     from scripts.mac_test import eligibility
     from scripts.aws_target import hana_placement
+    from scripts.build_targets import target_config
 
-    if target.name == eligibility.MAC_LINUX_TARGET:
+    if target_config.is_gate_guest(target):
         return ExcludedTarget(target, 'The Mac Linux guest requires an exact queue assignment')
     if isinstance(hana_placement.read_execution_transport(target), HanaGpuNextestTransport):
         return ExcludedTarget(target, 'Hana requires an exact queue assignment')
@@ -1298,7 +1347,7 @@ def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: Su
                 continue
             _, mirror_number = claim_state.legacy_linux_claim_name(claim.path)
             mirror = eligibility.KnownRepository(cleanup_scope.name, cleanup_scope.key)
-            lease = copies.remote_lease(copies.RemoteMirror("", copies.SelectedRepository(mirror.name),
+            lease = copies.remote_lease(remote_copy_records.RemoteMirror("", copies.SelectedRepository(mirror.name),
                 record["remote_host"], offload.remote_mirror(mirror, target.name, mirror_number), ""))
         release = mac_test.CliArguments()
         release.pid = args.pid
@@ -1327,7 +1376,7 @@ def cleanup_refused_claims(target: SshTarget, args: CliArguments, *, session: Su
                         continue
                     return_claim = True
                 checked = offload.check_leftovers(config, record["remote_host"], mirror, target.name, mirror_number,
-                    saved_folder=saved_folder)
+                    saved_folder=saved_folder, identity=claim_state.claim_identity(record))
                 if isinstance(checked, offload.LeftoversEnded):
                     return_claim = mac_test.command_release(release, paths) != 0
             except copies.BusyRemoteMirror:
@@ -1367,7 +1416,7 @@ def reserve_assigned(args: CliArguments) -> int:
     assignment = saved.assignment
     target = target_config.configured_ssh_target(assignment.destination.target)
     transport = target_config.read_execution_transport(target)
-    if (target.platform == "linux" and target.name != eligibility.MAC_LINUX_TARGET
+    if (target.platform == "linux" and not target_config.is_gate_guest(target)
             and isinstance(transport, SshCommandTransport)):
         print(eligibility.LINUX_SSH_OFFLOAD_REFUSED, file=sys.stderr)
         return 1
@@ -1695,14 +1744,6 @@ def wait_sleep(seconds: float) -> None:
     LOCAL_HOLD_WAIT.get().wait(seconds)
 
 
-def local_target() -> LocalTarget:
-    """Return the one local target: the home machine, which runs the build queue."""
-    local = tuple(target for target in read_targets() if isinstance(target, LocalTarget))
-    if len(local) != 1:
-        raise ConfigError(f"targets: expected one local target, found {len(local)}")
-    return local[0]
-
-
 # wait-local's status when its leave hook found another target free: the call
 # leaves natedev's queue and runs there. It is invoke.sh's LINT_LEFT_QUEUE_STATUS.
 LEFT_QUEUE_STATUS = 75
@@ -1741,34 +1782,12 @@ class NoBlockingHold:
     """No hold in force prevents this session from starting."""
 
 
-@dataclass(frozen=True)
-class ConfirmedCallerLineage:
-    """The caller identity matches the checked process lineage."""
-
-    processes: frozenset[build_hold.ProcessIdentity]
-
-
-@dataclass(frozen=True)
-class UnavailableCallerLineage:
-    """The caller lineage cannot grant permission through a keep list."""
-
-    reason: str
-
-
-CallerLineage = ConfirmedCallerLineage | UnavailableCallerLineage
-
-
 def read_caller_lineage(proc_root: Path, pid: int, start_time: str) -> CallerLineage:
-    """Read the lineage only while the checked caller identity matches."""
+    """Read the lineage for a local hold decision."""
     from scripts.build_hold import build_hold
 
-    if not start_time or build_hold.process_start_time(pid, proc_root) != start_time:
-        return UnavailableCallerLineage("the caller start time is unavailable or differs")
-    processes = build_hold.caller_processes(proc_root, pid)
-    if (build_hold.ProcessIdentity(pid, start_time) not in processes
-            or build_hold.process_start_time(pid, proc_root) != start_time):
-        return UnavailableCallerLineage("the caller lineage is unavailable or its identity changed")
-    return ConfirmedCallerLineage(processes)
+    return process_lineage.read_caller_lineage(
+        proc_root, pid, start_time, read_start=build_hold.process_start_time, read_processes=build_hold.caller_processes)
 
 
 def current_caller_lineage() -> CallerLineage:
@@ -2021,7 +2040,7 @@ def command_eligibility(args: CliArguments) -> int:
         marks: list[str] = []
         for target in read_targets():
             if isinstance(target, SshTarget):
-                marks.append(str(eligibility.state_directory(target.name) / "failed_probe"))
+                marks.append(str(eligibility.failed_probe_path(eligibility.state_directory(target.name))))
                 if isinstance(repository, eligibility.KnownRepository):
                     marks.append(str(eligibility.linux_version_decline_path(target.name, repository.name)))
         write_text_atomic(Path(args.probe_marks_file), "".join(path + "\n" for path in marks))

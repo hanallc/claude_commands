@@ -1039,6 +1039,30 @@ class PhaseProcessTests(unittest.TestCase):
         self.assertEqual(row.inserted_phases, ("2a",))
         self.assertIn("Split Phase 2 for checks", row.split)
 
+    def test_churn_uses_shared_pending_statuses(self) -> None:
+        heading_status = "### Phase 1 — Build · status: open\n#### Work Order\nBuild.\n"
+        body_status = "### Phase 2: Ship\n**Status:** in progress\n#### Work Order\nShip.\n"
+        finished = "### Phase 3: Check\n**Status:** built\n"
+        self.assertEqual(process.todo_sections(heading_status + body_status + finished), {
+            "1": heading_status,
+            "2": body_status,
+        })
+
+    def test_churn_ignores_appendix_only_edits(self) -> None:
+        phase = "### Phase 1: Build\n**Status:** open\n#### Work Order\nBuild.\n\n"
+        for appendix in ("## Appendix\n", "Appendix\n--------\n"):
+            with self.subTest(heading=appendix):
+                initial = phase + appendix + "Notes.\n"
+                revised_appendix = phase + appendix + "More notes.\n"
+                revised_phase = revised_appendix.replace("Build.\n", "Build and test.\n")
+                plan = process.PlanHistory("plan", ("run",), 10, 20, (
+                    process.DocCommit("a", 5, "Initial plan", initial),
+                    process.DocCommit("b", 50, "Edit appendix", revised_appendix),
+                    process.DocCommit("c", 80, "Edit phase", revised_phase),
+                ), (), "")
+                row, = process.measure_plan_churn((plan,), (), WINDOW)
+                self.assertEqual(row.todo_edits, 1)
+
     def test_render_names_window_counts_and_missing_sources(self) -> None:
         output = io.StringIO()
         with patch.dict(os.environ, {"USER_ZONE": "America/New_York"}), contextlib.redirect_stdout(output):

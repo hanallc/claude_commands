@@ -22,13 +22,14 @@ from threading import Thread
 from typing import Literal, NamedTuple, NotRequired, TypedDict, cast, overload
 
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
+from scripts.build_queue import placement
 from scripts.buildlog.parse import PASSED as NEXTEST_PASSED, TEST_LINE as NEXTEST_RESULT, TIMED_OUT as NEXTEST_TIMED_OUT
 from scripts.copies import copies
 from scripts.direct.verify_metadata import CargoMetadata
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import (
     GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_SCRIPTS, GATE_UNSETTLED_LAUNCH_STATUS, OtherCommand,
-    command_program, parse_command_program, verify_command,
+    VerifyCommand, command_program, parse_command_program, verify_command,
 )
 from scripts.lib.cargo_target_config import cargo_home_folder, cargo_workspace_manifest
 from scripts.lib.process_failure import failure_detail
@@ -38,6 +39,17 @@ from scripts.production import merge_bisect, production_log, showrunners, staff
 from scripts.production.production_doc import ProductionDocument
 
 TREE_CHANGED_STATUS = 77
+_TEST_RUN_KIND = ContextVar[placement.RunKind]("checkpoint_test_run_kind", default=placement.STANDARD_RUN)
+
+
+@contextmanager
+def merge_test_run() -> Generator[None]:
+    """Mark the tests in one merge run."""
+    token = _TEST_RUN_KIND.set(placement.MERGE_TEST_RUN)
+    try:
+        yield
+    finally:
+        _TEST_RUN_KIND.reset(token)
 
 
 class Stop(Exception):
@@ -47,6 +59,13 @@ class Stop(Exception):
         self.state: str = state
         self.detail: str = detail
         self.message: str = message
+
+
+class OriginUnreachable(Stop):
+    """ssh opened no connection to the remote, so the command sent nothing (List 2831)."""
+
+    def __init__(self, step: str, detail: str) -> None:
+        super().__init__(step, "failed", detail, "no connection opened, so nothing was sent; run the same command again")
 
 
 def tool(name: str, fallback: Path, override: str) -> str:
@@ -127,6 +146,7 @@ class CargoPackage(NamedTuple):
     folder: Path
     name: str
     has_declared_examples: bool
+    has_workspace: bool
 
 
 class CargoWorkspace(NamedTuple):
@@ -163,7 +183,7 @@ def read_cargo_package(folder: Path) -> CargoPackage | CargoWorkspace:
     name = cast(dict[str, object], package).get("name") if isinstance(package, dict) else None
     if not isinstance(name, str) or not name:
         raise SelectionTreeFault(f"{path} has no valid Cargo package name", path)
-    return CargoPackage(folder, name, "example" in manifest)
+    return CargoPackage(folder, name, "example" in manifest, isinstance(manifest.get("workspace"), dict))
 
 
 # Cargo prints the cause after the workspace or dependency that referred to it.
@@ -200,9 +220,11 @@ def test_steps(production: ProductionDocument, paths: tuple[str, ...],
                merge_tests: tuple[tuple[str, ...], ...]) -> list[CheckpointTestStep]:
     checkout = production.checkout
     manifests: dict[Path, CargoPackage | CargoWorkspace] = {}
+    packages: set[CargoPackage] = set()
     example_paths: dict[CargoPackage, set[Path]] = {}
     for raw in paths:
         path = checkout / raw
+        selected_package: CargoPackage | None = None
         for parent in path.parents:
             if not parent.is_relative_to(checkout):
                 break
@@ -212,14 +234,22 @@ def test_steps(production: ProductionDocument, paths: tuple[str, ...],
                 if not (manifest.exists() or manifest.is_symlink()):
                     continue
                 package = manifests[manifest] = read_cargo_package(parent)
-            parts = path.relative_to(parent).parts
-            if isinstance(package, CargoPackage) and (package.has_declared_examples or parts[:1] == ("examples",)):
-                example_paths.setdefault(package, set()).add(path)
-            break
+            if isinstance(package, CargoWorkspace):
+                break
+            if parent == checkout or not package.has_workspace:
+                selected_package = package
+                break
+            # Keep the nearest standalone package if no enclosing package tests it.
+            if selected_package is None:
+                selected_package = package
+        if selected_package is not None:
+            packages.add(selected_package)
+            if selected_package.has_declared_examples or path.is_relative_to(selected_package.folder / "examples"):
+                example_paths.setdefault(selected_package, set()).add(path)
     verify = tool("verify.sh", Path.home() / ".claude/scripts/direct/verify.sh", "MERGE_CHECKPOINT_VERIFY")
     verify_command = [verify] if os.access(verify, os.X_OK) else ["bash", verify]
     steps = [CheckpointTestStep(f"package {package.name}", [*verify_command, "test", package.name], package.folder)
-             for package in sorted(value for value in manifests.values() if isinstance(value, CargoPackage))]
+             for package in sorted(packages)]
     targets: dict[Path, tuple[tuple[str, Path], ...]] = {}
     for package, changed in sorted(example_paths.items()):
         manifest = (package.folder / "Cargo.toml").resolve()
@@ -250,9 +280,7 @@ def checkpoint_gate_targets(command: Sequence[str], folder: Path) -> tuple[str, 
     # Many commands import this module and run no gate; first_step adds about 0.06 CPU s (cache on), so it loads here.
     from scripts.build_queue.first_step import FirstStepRefused, gate_targets
     try:
-        start = copies.gate_program_start(command)
-        with copies.gate_target_environment(copies.gate_assignments(command[:start])):
-            return gate_targets(command[start:], folder).names
+        return gate_targets(command[copies.gate_program_start(command):], folder).names
     except FirstStepRefused as error:
         reason = str(error)
         raise Stop("test", "blocked", reason, reason) from error
@@ -287,7 +315,23 @@ def gate_step_command(command: list[str], folder: Path, locks: tuple[int, ...]) 
     return [str(scripts / "lib/py"), str(scripts / "copies/copies.py"), "gate-step",
             "--repo", str(folder.absolute()),
             *(word for fd in locks for word in ("--lease-fd", str(fd))),
+            *merge_test_options(command),
             *command[:start], "--", *command[start:]]
+
+
+def merge_test_options(command: Sequence[str]) -> tuple[str, ...]:
+    """Mark a gate that runs tests in a merge checkpoint (List 1670)."""
+    if isinstance(_TEST_RUN_KIND.get(), placement.MergeTestRun) and copies.is_test_gate(gate_command_words(command)):
+        return (copies.MERGE_TEST_FLAG,)
+    return ()
+
+
+def merge_test_environment(command: Sequence[str]) -> dict[str, str]:
+    """Mark a verify command that runs tests in a merge checkpoint (List 1670)."""
+    if (isinstance(_TEST_RUN_KIND.get(), placement.MergeTestRun)
+            and isinstance(verify_command(gate_command_words(command)), VerifyCommand)):
+        return {placement.MERGE_TEST_RUN_ENV: "1"}
+    return {}
 
 
 class GateStepLaunch(NamedTuple):
@@ -391,15 +435,26 @@ def run_test_command(command: list[str], folder: Path, *, merge_head: str = "",
     use_copy = bool(merge_head) and is_gate_command(command)
     if use_copy:
         submitted = [str(scripts / "lib/py"), str(scripts / "copies/copies.py"), "run",
-                     "--repo", str(folder.resolve()), "--commit", merge_head, *command[:start], "--",
-                     *gate_copy_command(command[start:])]
+                     "--repo", str(folder.resolve()), "--commit", merge_head, *merge_test_options(command),
+                     *command[:start], "--", *gate_copy_command(command[start:])]
     try:
         if not use_copy and is_gate_command(command) and checkpoint_gate_targets(command, folder):
             submitted = gate_step_command(command, folder, locks)
             return run_gate_step_command(submitted, folder, locks)
+        merge_test = merge_test_environment(command)
         if use_copy and (config := os.environ.get("CONF_DIR")) and not Path(config).expanduser().is_absolute():
             return subprocess.run(submitted, cwd=folder, capture_output=True, text=True, check=False, pass_fds=locks,
-                                  env=supervisor_environment(os.environ))
+                                  env={**supervisor_environment(os.environ), **merge_test})
+        if os.environ.get("BUILDLOG_FIRST_STEP_ASSIGNMENT") and not isinstance(verify_command(command), OtherCommand):
+            # Give the prepared assignment to one Verify process. Later commands request their own placement.
+            environment = {**os.environ, **merge_test}
+            for name in ("BUILDLOG_FIRST_STEP_ASSIGNMENT", "BUILDLOG_FIRST_STEP_ROUTE", "BUILDLOG_FIRST_STEP_SINCE"):
+                _ = os.environ.pop(name, None)
+            return subprocess.run(submitted, cwd=folder, capture_output=True, text=True, check=False, pass_fds=locks,
+                                  env=environment)
+        if merge_test:
+            return subprocess.run(submitted, cwd=folder, capture_output=True, text=True, check=False, pass_fds=locks,
+                                  env={**os.environ, **merge_test})
         return subprocess.run(submitted, cwd=folder, capture_output=True, text=True, check=False, pass_fds=locks)
     except OSError as error:
         if raise_start_errors and not use_copy:
@@ -435,10 +490,9 @@ def verify_retry_names(output: str) -> frozenset[str]:
     return frozenset(names)
 
 
-# A failed module in the gate output: `--- accounts/test_accounts.py exit=1 ---`.
-GATE_RED = re.compile(r"^--- (\S+) (?:rerun alone )?exit=(-?\d+) ---$", re.MULTILINE)
-# A module that passed when the gate ran it again alone.
-GATE_GREEN_ALONE = re.compile(r"^--- (\S+) passed on rerun alone; first run exit=", re.MULTILINE)
+# The gate starts its headings at column 0 and indents module output.
+GATE_RED = re.compile(r"^--- (\S+) (?:rerun alone )?exit=(?P<status>-?\d+) ---$", re.MULTILINE)
+GATE_GREEN_ALONE = re.compile(r"^--- (\S+) passed on rerun alone; first run exit=-?\d+ ---$", re.MULTILINE)
 
 
 def runs_gate(command: Sequence[str]) -> bool:
@@ -450,7 +504,7 @@ def red_names(command: Sequence[str], output: str) -> frozenset[str]:
     if not runs_gate(command):
         return failed_tests(output)
     green = frozenset(GATE_GREEN_ALONE.findall(output))
-    return frozenset(match[1] for match in GATE_RED.finditer(output) if match[2] != "0") - green
+    return frozenset(match[1] for match in GATE_RED.finditer(output) if match["status"] != "0") - green
 
 
 def mac_gate_red(step: CheckpointTestStep, result: subprocess.CompletedProcess[str],
@@ -463,7 +517,7 @@ def mac_gate_red(step: CheckpointTestStep, result: subprocess.CompletedProcess[s
     if "Mac Linux guest gate failed" not in lines or any(line.startswith("REFUSED: ") for line in lines):
         return False
     guest_jobs = "\n".join(lines[lines.index("Mac Linux guest gate failed") + 1:])
-    failures = [(match[1], match[2]) for match in GATE_RED.finditer(guest_jobs) if match[2] != "0"]
+    failures = [(match[1], match["status"]) for match in GATE_RED.finditer(guest_jobs) if match["status"] != "0"]
     return (names == frozenset(name for name, _ in failures)
             and all(name.endswith(".py") and status == "1" for name, status in failures))
 
@@ -516,7 +570,7 @@ def batch_module_command(red: RedStep, checkout: Path, probe: Path) -> list[str]
 def batch_probe_reproduced(command: Sequence[str], output: str, modules: frozenset[str]) -> bool:
     """Require an ordinary test failure for each selected module."""
     return (red_names(command, output) == modules
-            and all(match[2] == "1" for match in GATE_RED.finditer(output) if match[1] in modules))
+            and all(match["status"] == "1" for match in GATE_RED.finditer(output) if match[1] in modules))
 
 
 def only_tests(command: list[str], names: frozenset[str]) -> list[str]:
@@ -598,7 +652,7 @@ def stop_test_without_result(step: CheckpointTestStep, result: subprocess.Comple
         raise Stop("test", "blocked", f"{step.label} waits for launch settlement with gate status {result.returncode}. Log {log}",
                    f"Check the launch settlement in {log}.")
     if result.returncode in (GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS):
-        raise Stop("test", "blocked", f"{step.label} could not complete placement. Gate status {result.returncode}. Log {log}",
+        raise Stop("test", "blocked", f"{step.label} {PLACEMENT_FAULT}. Gate status {result.returncode}. Log {log}",
                    f"Check the gate placement in {log}.")
     if merge_head and result.returncode in (copies.COPY_ERROR_STATUS, 127):
         raise Stop("test", "blocked", f"{step.label} could not start. Copy status {result.returncode}. Log {log}",
@@ -799,9 +853,11 @@ def _gate_failure(step: CheckpointTestStep, result: subprocess.CompletedProcess[
         gate_output.append(preamble)
         for heading, body in zip(sections[::2], sections[1::2], strict=True):
             if match := GATE_RED.fullmatch(heading):
-                if match[2] != "0" and match[1] not in retried:
-                    modules[match[1]] = heading + body
+                if match["status"] != "0" and match[1] not in retried:
+                    modules[match[1]] = heading + re.sub(r"^  ", "", body, flags=re.MULTILINE)
             elif not heading.startswith("--- ") or heading == "--- end module failure ---":
+                if heading.startswith("basedpyright: "):
+                    body = re.sub(r"^  ", "", body, flags=re.MULTILINE)
                 gate_output.append(heading + body)
     summary = "\n".join(gate_output)
     if GATE_DID_NOT_START.search(summary) or any(GATE_DID_NOT_START.match(output) for output in modules.values()):
@@ -946,6 +1002,10 @@ def test_passed(result: subprocess.CompletedProcess[str]) -> bool:
     return result.returncode == 0
 
 
+# The detail of a gate that ran no tests because placement failed; such a bump gate can run once more.
+PLACEMENT_FAULT = "could not complete placement"
+
+
 class BumpGateRecord(TypedDict):
     """The gate plan and its process or completed result, owned by one merge."""
 
@@ -971,6 +1031,10 @@ class BumpGateRecord(TypedDict):
     proc_start: str
     # The transient unit under builds.slice that holds the gate; older records have none.
     scope: NotRequired[str]
+    # True after the one run again that a placement fault or a failure before the first test step allows.
+    placement_retry: NotRequired[bool]
+    # False when the gate ended before its first test step; older records have none (L2915).
+    tests_started: NotRequired[bool]
     result: Literal["pending", "green", "red", "blocked"]
     detail: str
     log: str
@@ -1045,13 +1109,18 @@ def send_result(path: Path, record: BumpGateRecord) -> None:
                     print(f"bump gate send {recipient} attempt {attempt} failed: {error}", flush=True)
 
 
-def complete_gate(path: Path, record: BumpGateRecord, result: Literal["green", "red", "blocked"], detail: str) -> None:
+def complete_gate(path: Path, record: BumpGateRecord, result: Literal["green", "red", "blocked"], detail: str, *,
+                  tests_started: bool | None = None) -> bool:
+    """Save the result and send its notice. Return False when another gate runner superseded this one."""
     with record_lock(path):
         current = read_record(path)
         if not same_gate_runner(current, record):
             print("bump gate completion superseded; no result saved or notice sent", flush=True)
-            return
+            return False
         current["result"] = result
         current["detail"] = " ".join(detail.splitlines())
+        if tests_started is not None:
+            current["tests_started"] = tests_started
         save_record(path, current)
     send_result(path, current)
+    return True

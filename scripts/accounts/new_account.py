@@ -31,6 +31,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal, TypedDict, cast
 
+from scripts.accounts import account_colors
 from scripts.accounts import accounts  # noqa: E402
 from scripts.lib import conf, main_publish  # noqa: E402
 from scripts.lib.land_main import CommandTimeLimit  # noqa: E402
@@ -107,10 +108,7 @@ def notes_directory() -> Path:
 
 
 def note_path(account: NewAccount) -> Path:
-    directory = notes_directory()
-    canonical = directory / note_file.note_name(account.label)
-    legacy = directory / f"{account.tool} {account.number}.md"
-    return legacy if not canonical.exists() and legacy.exists() else canonical
+    return note_file.note_path(account.label)
 
 
 def note_login(account: NewAccount) -> str | None:
@@ -244,16 +242,16 @@ def statusline_color_step(account: NewAccount) -> Step:
 
     def visible_colors(prefix: str) -> set[str]:
         return {color.css.lower() for key, value in entries.items() if key.startswith(prefix)
-                if isinstance(color := accounts.account_color(value), accounts.AccountColor)}
+                if isinstance(color := account_colors.account_color(value), account_colors.AccountColor)}
 
     palette = {name: color.css.lower() for name in STATUSLINE_PALETTE
                if name not in STATUSLINE_EXCLUDED_COLORS
-               if isinstance(color := accounts.account_color(name), accounts.AccountColor)}
-    account_colors = visible_colors("account.")
+               if isinstance(color := account_colors.account_color(name), account_colors.AccountColor)}
+    used_account_colors = visible_colors("account.")
     role_colors = visible_colors("role.")
-    color = next((name for name, visible in palette.items() if visible not in account_colors | role_colors), "")
+    color = next((name for name, visible in palette.items() if visible not in used_account_colors | role_colors), "")
     if not color:
-        color = next((name for name, visible in palette.items() if visible not in account_colors), "")
+        color = next((name for name, visible in palette.items() if visible not in used_account_colors), "")
     if not color:
         return Step(True, f"{account.label} stays uncolored (no unused status line color)")
 

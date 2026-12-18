@@ -9,8 +9,9 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 
+from scripts.aws_target import gpu_trial_records
 from scripts.build_targets.execution_transport import HanaGpuNextestTransport
-from scripts.aws_target import machines
+from scripts.aws_target import config as aws_config, machines
 from scripts.aws_target.config import SpotPolicy, lane_spot_policy
 from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope
 from scripts.aws_target.gate_pin import NO_PIN, GatePin
@@ -273,7 +274,6 @@ def assigned_gpu_cost(trials: Sequence[str], *, completed: bool = False) -> str:
 
     from scripts.aws_target import ledger
     from scripts.aws_target.config import read_settings
-    from scripts.build_queue.step_estimator import gpu_trial_root
     from scripts.build_targets import target_config
     from scripts.lib import conf
     from scripts.lib.display_text import display_field
@@ -292,7 +292,7 @@ def assigned_gpu_cost(trials: Sequence[str], *, completed: bool = False) -> str:
         booked_attempts = {row.attempt for row in bookings}
         launch_attempts: set[str] = set()
         for trial in trials:
-            for launch in (gpu_trial_root() / trial / 'boxes').glob('**/launch.json'):
+            for launch in (aws_config.gpu_trial_root() / trial / 'boxes').glob('**/launch.json'):
                 request = ledger.mapping(cast(object, json.loads(launch.with_name('request.json').read_text())))
                 attempt = ledger.text(request, 'attempt')
                 if attempt not in booked_attempts:
@@ -410,7 +410,7 @@ def read_gpu_evidence(transport: HanaGpuNextestTransport, key: placement.HostEvi
         policy = placement.FixedExclusion(GPU_COMMAND_REQUIRED)
     if (not isinstance(request.constraints.selection, placement.PinnedHost)
             or request.constraints.selection.target != destination.target):
-        policy = placement.FixedExclusion('This target requires --target hana-gpu')
+        policy = placement.FixedExclusion("This target requires a producer's hana-gpu permission")
     generation = gpu_command_generation(key.command)
     paths = claim_state.state_paths(destination.target)
     adopted: list[placement.AdoptedProviderClaim] = []
@@ -418,7 +418,7 @@ def read_gpu_evidence(transport: HanaGpuNextestTransport, key: placement.HostEvi
     claim_regions: list[tuple[str, Pinned]] = []
     reconcile_trials: set[str] = set()
     with claim_state.locked(paths.lock), cancellation.deferred_stops():
-        claims = gpu_size_trial.live_gpu_claims(paths)
+        claims = gpu_trial_records.live_gpu_claims(paths)
         for held in claims:
             cancellation.check()
             record = held.record
@@ -429,7 +429,7 @@ def read_gpu_evidence(transport: HanaGpuNextestTransport, key: placement.HostEvi
                 claim_regions.append((reference.claim_id, Pinned(region)))
             if cleanup_pending:
                 cleanup.append(placement.RetainedCleanupClaim(reference, 'Hana GPU cleanup is pending'))
-                if gpu_size_trial.gpu_claim_owner_ended(record):
+                if gpu_trial_records.gpu_claim_owner_ended(record):
                     reconcile_trials.add(record['claim_id'])
             elif 'remote_host' in record:
                 sid = record['submitting_session']
@@ -634,7 +634,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
             source_changed = True
             raise ValueError('The caller source changed before capture')
         with claim_state.locked(paths.lock):
-            claims = gpu_size_trial.live_gpu_claims(paths)
+            claims = gpu_trial_records.live_gpu_claims(paths)
             if any(held.record['claim_id'] == claim_id for held in claims):
                 raise ValueError('This Hana GPU claim already exists')
             if refusal := hana_claim_refusal(tuple(held.record['what'] for held in claims), gpu_tests=gpu_tests):
@@ -702,7 +702,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
                         record['gpu_region'] = current['gpu_region']
                     service_started = current != record
                     cleanup_confirmed = (current == dict(record, cleanup_pending=True)
-                                         and gpu_size_trial.assigned_gpu_cleanup_confirmed(claim_id))
+                                         and gpu_trial_records.assigned_gpu_cleanup_confirmed(claim_id))
                     release_allowed = current == record or cleanup_confirmed
                     if release_allowed:
                         path.unlink()

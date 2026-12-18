@@ -27,6 +27,12 @@ PASTE_BLOCK = re.compile(
     + r'</pasted_content(?:\s+id="(?P=id)")?\s*>',
     re.IGNORECASE | re.DOTALL,
 )
+COMMAND_ROW = re.compile(
+    r"(?:(?:<command-message>(?P<name>[\w:.-]+)</command-message>)\n)?"
+    + r"<command-name>/(?P<command>[\w:.-]+)</command-name>\s*"
+    + r"<command-args>(?P<arguments>.*?)</command-args>",
+    re.DOTALL,
+)
 
 
 @dataclass(frozen=True)
@@ -47,6 +53,11 @@ class QueuedNateWords(TranscriptPrompt):
     source_uuid: str
 
 
+@dataclass(frozen=True)
+class TypedCommandWords(TranscriptPrompt):
+    """A command that requires a prompt record from the typed prompt hook."""
+
+
 # Exclude rows with these flags or keys.
 NOT_TYPED_FLAGS = ("isSidechain", "isMeta", "isCompactSummary", "isSynthetic", "isVisibleInTranscriptOnly")
 NOT_TYPED_KEYS = frozenset({"source", "sourceToolAssistantUUID", "sourceToolUseID", "toolUseResult",
@@ -60,13 +71,17 @@ def _not_typed(fields: dict[str, object]) -> bool:
     return any(fields.get(key) for key in NOT_TYPED_FLAGS) or not fields.keys().isdisjoint(NOT_TYPED_KEYS)
 
 
+def human_user_prompt(fields: dict[str, object]) -> bool:
+    """Identify a human turn before reading its words."""
+    return (fields.get("type") == "user" and fields.get("origin") == {"kind": "human"}
+            and fields.get("turnOrigin") == "human" and not _not_typed(fields))
+
+
 def typed_turn(row: object) -> Iterator[TranscriptPrompt]:
     if not isinstance(row, dict):
         return
     fields = cast(dict[str, object], row)
-    if (fields.get("type") != "user" or fields.get("origin") != {"kind": "human"}
-            or fields.get("turnOrigin") != "human" or fields.get("promptSource") not in ("typed", "queued")
-            or _not_typed(fields)):
+    if not human_user_prompt(fields):
         return
     message = fields.get("message")
     moment = _timestamp(fields.get("timestamp"), all_ages=False)
@@ -75,7 +90,28 @@ def typed_turn(row: object) -> Iterator[TranscriptPrompt]:
     message = cast(dict[str, object], message)
     if message.get("role") != "user" or "source" in message:
         return
-    yield from _prompt_words(message.get("content"), moment)
+    content = message.get("content")
+    if isinstance(content, str) and (command := COMMAND_ROW.fullmatch(content)):
+        if fields.get("promptSource") != "typed" and "promptSource" in fields:
+            return
+        name, slash_name, arguments = command.group("name", "command", "arguments")
+        if name in (None, slash_name) and (words := typed_words(arguments)):
+            yield TypedCommandWords(words, moment, f"/{slash_name} {arguments}")
+        return
+    if fields.get("promptSource") in ("typed", "queued"):
+        yield from _prompt_words(content, moment)
+
+
+def human_queue_attachment(fields: dict[str, object]) -> dict[str, object] | None:
+    """Identify a queued human turn before reading its words."""
+    attachment = fields.get("attachment")
+    if fields.get("type") != "attachment" or not isinstance(attachment, dict) or _not_typed(fields):
+        return None
+    attachment = cast(dict[str, object], attachment)
+    if (attachment.get("type") == "queued_command" and attachment.get("origin") == {"kind": "human"}
+            and attachment.get("humanTurn") is True and attachment.get("commandMode") == "prompt"):
+        return attachment
+    return None
 
 
 def queued_turn(row: object, *, all_ages: bool = False) -> Iterator[QueuedNateWords]:
@@ -83,14 +119,9 @@ def queued_turn(row: object, *, all_ages: bool = False) -> Iterator[QueuedNateWo
     if not isinstance(row, dict):
         return
     fields = cast(dict[str, object], row)
-    attachment = fields.get("attachment")
-    if (fields.get("type") != "attachment" or not isinstance(attachment, dict) or _not_typed(fields)
+    attachment = human_queue_attachment(fields)
+    if (attachment is None or attachment.keys() - QUEUED_PROMPT_FIELDS
             or (all_ages and "pastedContents" in fields)):
-        return
-    attachment = cast(dict[str, object], attachment)
-    if (attachment.get("type") != "queued_command" or attachment.get("origin") != {"kind": "human"}
-            or attachment.get("humanTurn") is not True or attachment.get("commandMode") != "prompt"
-            or attachment.keys() - QUEUED_PROMPT_FIELDS):
         return
     row_time = _timestamp(fields.get("timestamp"), all_ages=all_ages)
     if row_time is None:
@@ -108,8 +139,16 @@ def queued_turn(row: object, *, all_ages: bool = False) -> Iterator[QueuedNateWo
                                   source_uuid if isinstance(source_uuid, str) else "")
 
 
+def absorbed_command(fields: dict[str, object]) -> str:
+    command = fields.get("commandUuid")
+    if (fields.get("type") == "queue-operation" and fields.get("operation") == "remove"
+            and fields.get("reason") == "absorbed_mid_turn" and isinstance(command, str)):
+        return command
+    return ""
+
+
 def transcript_prompts(rows: Iterable[object], *, all_ages: bool) -> Iterator[TranscriptPrompt]:
-    """Read display prompts or prompts that qualify for a ledger check."""
+    """Read display prompts or prompts that qualify for a ledger check in either row order."""
     if all_ages:
         for row in rows:
             yield from _display_typed_turn(row)
@@ -122,9 +161,7 @@ def transcript_prompts(rows: Iterable[object], *, all_ages: bool) -> Iterator[Tr
         if not isinstance(row, dict):
             continue
         fields = cast(dict[str, object], row)
-        command = fields.get("commandUuid")
-        if (fields.get("type") == "queue-operation" and fields.get("operation") == "remove"
-                and fields.get("reason") == "absorbed_mid_turn" and isinstance(command, str) and command):
+        if command := absorbed_command(fields):
             absorbed.add(command)
             yield from pending.pop(command, ())
             continue
@@ -169,14 +206,14 @@ def _timestamp(stamp: object, *, all_ages: bool) -> datetime | None:
     return moment if all_ages or moment.utcoffset() is not None else None
 
 
-def _prompt_words(content: object, moment: datetime, *, all_ages: bool = False) -> Iterator[TranscriptPrompt]:
+def prompt_text(content: object) -> str | None:
     if isinstance(content, str):
-        words = content
-    elif isinstance(content, list):
+        return content
+    if isinstance(content, list):
         parts: list[str] = []
         for part in cast(list[object], content):
             if not isinstance(part, dict):
-                return
+                return None
             fields = cast(dict[str, object], part)
             match fields:
                 case {"type": "text", "text": str(text)} if len(fields) == 2:
@@ -184,9 +221,13 @@ def _prompt_words(content: object, moment: datetime, *, all_ages: bool = False) 
                 case {"type": "image", "source": dict()} if len(fields) == 2:
                     continue
                 case _:
-                    return
-        words = "\n".join(parts)
-    else:
+                    return None
+        return "\n".join(parts)
+    return None
+
+
+def _prompt_words(content: object, moment: datetime, *, all_ages: bool = False) -> Iterator[TranscriptPrompt]:
+    if (words := prompt_text(content)) is None:
         return
     checked = typed_words(words, all_ages=all_ages)
     if checked or (not all_ages and not words):

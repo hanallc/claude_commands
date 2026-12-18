@@ -46,13 +46,26 @@ def setUpModule() -> None:
 
 
 class WorkersFamilyPolicyTests(unittest.TestCase):
+    def test_private_quota_marker_uses_the_stored_kind(self) -> None:
+        with ExitStack() as scope:
+            _ = set_up_fixture(scope.callback, support.CodexZeroEpisodeFixture())
+            live = fixture_member("showrunner", name="quota-live")
+            test = fixture_member("test_showrunner", name="quota-test")
+            live = replace(live, name="i1716-quota-live")
+            with mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((live, test))):
+                for name, expected in ((live.name, ""), (test.name, test.name), ("absent-test", "absent-test")):
+                    with self.subTest(name=name), mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": name}):
+                        self.assertEqual(quota_alert.quota_test_role(), expected)
+
     def test_empty_codex_pool_preserves_assignments_and_test_isolation(self) -> None:
         for marked in (False, True):
             with self.subTest(marked=marked), ExitStack() as scope:
                 case = set_up_fixture(scope.callback, support.CodexZeroEpisodeFixture())
                 _ = scope.enter_context(mock.patch("socket.gethostname", return_value=role_map.ROLE_MAP_HOST))
-                live = fixture_member("showrunner", name="live-quota-runner")
+                live_runner = fixture_member("showrunner", name="live-quota-runner")
                 role = support.manual_role_name("runner") if marked else ""
+                if marked:
+                    _ = fixture_member("test_showrunner", name=role)
                 _ = cast(object, scope.enter_context(mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": role})))
                 self.assertEqual(quota_alert.quota_test_role(), role)
                 _ = case.note(1, "off")
@@ -72,10 +85,11 @@ class WorkersFamilyPolicyTests(unittest.TestCase):
                     (case.now + timedelta(days=2)).isoformat()})
                 self.assertEqual(push.values["outcome"], "Codex workers are paused.")
                 if marked:
-                    test_runner = fixture_member("showrunner", name=role)
+                    test_runner = fixture_member("test_showrunner", name=role)
                     config = quota_alert.load_config()
-                    config["always"] = [live.name, test_runner.name]
-                    self.assertEqual(quota_alert.recipients(config), [str(test_runner.id)])
+                    with mock.patch.object(quota_alert, "showrunners_now",
+                                           return_value=support.running(live_runner.name, test_runner.name)):
+                        self.assertEqual([recipient.address for recipient in quota_alert.recipients(config)], [test_runner.id])
                     with quota_alert.state_file() as state:
                         state["no_worker_stop_at"] = (case.now - timedelta(days=1)).isoformat()
                     broadcast, stop = case.broadcasts.commands
@@ -119,7 +133,7 @@ class WorkersFamilyPolicyTests(unittest.TestCase):
 
             _ = quota_alert.run_workers_next_moves(case.readings(case.now, left=1), case.now)
 
-            self.assertEqual(quota_alert.registry_assignments()["direct"], "claude")
+            self.assertEqual(quota_alert.registry_assignments()["worker"], "claude")
             self.assertEqual(next_moves.read_next_moves(), ())
             request, = (row for row in moves.read_moves() if row["kind"] == "requested" and row["tool"] == "claude")
             self.assertEqual((request.get("request_id"), request.get("cause"), request["why"]),
@@ -127,7 +141,7 @@ class WorkersFamilyPolicyTests(unittest.TestCase):
             case.now += timedelta(days=2)
             _ = case.note(1, "off", left=100)
             _ = case.alert(left=100)
-            self.assertEqual(quota_alert.registry_assignments()["direct"], "claude")
+            self.assertEqual(quota_alert.registry_assignments()["worker"], "claude")
             self.assertFalse(any(row["kind"] == "routed back" for row in moves.read_journal()))
 
 
@@ -404,6 +418,14 @@ class ManualQuotaRecoveryTests(support.CodexZeroEpisodeFixture):
 class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
     now: datetime
 
+    def test_worker_move_ignores_a_malformed_producer_profile(self) -> None:
+        _ = write_registry(conf.path("models"), {"roles": {"producer": "invalid"}}, update=True)
+
+        quota_alert.move_workers_now("codex2", "Fixture worker move.")
+
+        self.swap.assert_called_once()
+        self.assertEqual(self.swap.call_args.args, ("workers", "codex2"))
+
     def test_test_role_skips_a_queued_claude_move_with_a_shared_registry(self) -> None:
         entry = next_moves.add_next_move("workers", 1, "claude")
         role = support.manual_role_name("unit")
@@ -424,7 +446,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         _ = self.alert(left=1)
         self.swap.assert_not_called()
         self.assertEqual(next_moves.read_next_moves(), ())
-        self.assertEqual(quota_alert.registry_assignments()["direct"], "claude")
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "claude")
         request, = (row for row in moves.read_moves() if row["kind"] == "requested" and row["tool"] == "claude")
         self.assertEqual((request.get("cause"), request["to"]), ("by hand", "claude4"))
         self.assertEqual(role_map.read_role_map().workers_claude, role_map.NamedWorkersClaudeAccount("claude4", quota_alert.OPERATOR_CLAUDE_ROUTE_END))
@@ -450,7 +472,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
             quota_alert.move_workers_now(next_moves.ClaudeWorkersTarget(label), "nate")
 
         move.assert_called_once_with(label, why="nate", follow_role=True, cause="by hand", user_command=True)
-        self.assertEqual(quota_alert.registry_assignments(), {**before, "direct": "claude"})
+        self.assertEqual(quota_alert.registry_assignments(), {**before, "worker": "claude"})
         self.assertEqual(role_map.read_role_map().workers_claude,
                          role_map.NamedWorkersClaudeAccount(label, quota_alert.OPERATOR_CLAUDE_ROUTE_END))
         request, = (row for row in moves.read_moves() if row["kind"] == "requested")
@@ -467,7 +489,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         _ = next_moves.add_next_move("workers", 1, "claude4")
         with mock.patch.object(quota_alert, "edit_registry", return_value="fixture switch failed"):
             _ = self.alert(left=1)
-        self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
         self.assertIsInstance(role_map.read_role_map().workers_claude, role_map.DefaultWorkersClaudeAccount)
         self.assertEqual(len(next_moves.read_next_moves()), 1)
         with quota_alert.state_file() as state:
@@ -492,12 +514,12 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
             self.assertEqual((failed.get("request_id"), failed["reason"]), (first.id, str(error)))
             self.assertEqual(set(self.relayed_texts()), {
                 "The worker family changed to Claude on claude4. The pane move failed. Worker status is unknown."})
-            self.assertEqual(quota_alert.registry_assignments()["direct"], "claude")
+            self.assertEqual(quota_alert.registry_assignments()["worker"], "claude")
             _ = quota_alert.run_workers_next_moves(readings, self.now)
             self.assertEqual(next_moves.read_next_moves(), (second,))
             _ = quota_alert.run_workers_next_moves(readings, self.now)
         move.assert_called_once()
-        self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
         self.swap.assert_called_once()
         self.assertEqual(self.swap.call_args.args, ("workers", "codex2"))
 
@@ -542,7 +564,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         requested, failed = moves.read_moves()
         self.assertEqual((requested.get("request_id"), failed.get("request_id")), (entry.id, entry.id))
         self.assertEqual(failed["kind"], "failed")
-        self.assertEqual(quota_alert.registry_assignments()["direct"], "claude")
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "claude")
         self.assertEqual(next_moves.read_next_moves(), ())
 
     def test_operator_codex_move_replaces_a_pending_claude_pane_move(self) -> None:
@@ -576,7 +598,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         self.assertEqual(accounts.account_for_unscoped_launch(caller, workers=True),
                          accounts.NamedAccount("claude4", accounts.account_dir("claude4")))
         self.assertEqual(next_moves.read_next_moves(), ())
-        self.assertEqual(quota_alert.registry_assignments()["direct"], "claude")
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "claude")
 
         self.now += timedelta(days=2)
         _ = self.note(1, "off", left=100)
@@ -584,7 +606,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         with mock.patch.object(accounts, "datetime", wraps=datetime, now=mock.Mock(return_value=self.now)):
             self.assertEqual(accounts.account_for_unscoped_launch(caller, workers=True),
                              accounts.NamedAccount("claude4", accounts.account_dir("claude4")))
-        self.assertEqual(quota_alert.registry_assignments()["direct"], "claude")
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "claude")
 
         second = next_moves.add_next_move("workers", 1, "claude2")
         _ = self.alert(self.now + timedelta(minutes=1), left=1)
@@ -599,7 +621,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
     def test_stale_workers_head_blocks_a_fresh_later_entry_and_notifies_once(self) -> None:
         head = next_moves.add_next_move("workers", 1, "codex3")
         later = next_moves.add_next_move("workers", 1, "codex2")
-        with (mock.patch.object(quota_alert, "recipients", return_value=["director"]),
+        with (mock.patch.object(quota_alert, "recipients", return_value=[quota_alert.QuotaRecipient("director")]),
               mock.patch.object(accounts, "check_codex_target", wraps=accounts.check_codex_target) as check,
               redirect_stdout(io.StringIO()) as output):
             for minute in (0, 2):
@@ -632,7 +654,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         self.swap.assert_not_called()
         self.assertEqual(accounts.role_account("workers").label, "codex1")
         self.assertEqual(next_moves.read_next_moves(), (head,))
-        self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
         waits = moves.read_moves()
         self.assertEqual([row["kind"] for row in waits], ["waited"])
         waited = waits[0]
@@ -643,7 +665,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
     def test_queued_workers_head_blocks_a_credits_off_fallback_swap(self) -> None:
         head = next_moves.add_next_move("workers", 1, "codex3")
         notes = [self.note(1, "off"), self.note(2), self.note(3)]
-        with (mock.patch.object(quota_alert, "recipients", return_value=["director"]),
+        with (mock.patch.object(quota_alert, "recipients", return_value=[quota_alert.QuotaRecipient("director")]),
               redirect_stdout(io.StringIO())):
             _ = quota_alert.alert(notes, self.now,
                 selection=ClaudeAccountsInUse(agent_accounts.UnreadableIdentity(
@@ -652,7 +674,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         self.swap.assert_not_called()
         self.assertEqual(accounts.role_account("workers").label, "codex1")
         self.assertEqual(next_moves.read_next_moves(), (head,))
-        self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
         self.assertEqual(moves.read_moves(), [])
 
     def test_removing_a_queued_head_releases_the_still_zero_credits_off_fallback_once(self) -> None:
@@ -669,7 +691,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
 
     def test_workers_target_allowance_changes_below_the_same_threshold_send_one_notice(self) -> None:
         head = next_moves.add_next_move("workers", 20, "codex3")
-        with mock.patch.object(quota_alert, "recipients", return_value=["director"]):
+        with mock.patch.object(quota_alert, "recipients", return_value=[quota_alert.QuotaRecipient("director")]):
             for minute, left in ((0, 10), (2, 9)):
                 now = self.now + timedelta(minutes=minute)
                 readings = self.readings(now, left=1, spare_accounts=((3, left, "0"),))
@@ -963,7 +985,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
     def test_failed_workers_blocked_head_delivery_retries_until_it_is_delivered(self) -> None:
         head = next_moves.add_next_move("workers", 1, "codex1")
         self.relay.side_effect = ["fixture recipient unavailable", None]
-        with mock.patch.object(quota_alert, "recipients", return_value=["director"]):
+        with mock.patch.object(quota_alert, "recipients", return_value=[quota_alert.QuotaRecipient("director")]):
             for minute in (0, 2, 4):
                 now = self.now + timedelta(minutes=minute)
                 _ = quota_alert.run_workers_next_moves(self.readings(now), now)
@@ -1117,7 +1139,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         with mock.patch.object(socket, "gethostname", return_value=role_map.ROLE_MAP_HOST):
             for minute in (0, 2, 30):
                 _ = self.alert(self.now + timedelta(minutes=minute))
-        self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
         self.swap.assert_not_called()
         self.assertEqual([entry["kind"] for entry in moves.read_moves()], ["no room"])
         push, = self.zero_pushes()
@@ -1138,7 +1160,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         self.swap.side_effect = accounts.AccountsError("server could not stop")
         for minute in (0, 2, 4, 30, 60):
             _ = self.alert(self.now + timedelta(minutes=minute), spare_left=50)
-        self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
         entries = moves.read_moves()
         requested, = (entry for entry in entries if entry["kind"] == "requested")
         failed, = (entry for entry in entries if entry["kind"] == "failed")
@@ -1152,6 +1174,8 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
 
     def test_credits_setting_edits_turn_no_worker_mode_on_and_off_and_stop_the_codex_workers(self) -> None:
         """One account at zero has a credit balance, and no other account has room."""
+        holder = fixture_member("producer", name="fixture-no-worker-fyi")
+        _ = staff.move_duty(staff.Duty.NO_WORKER_MODE_NOTICES, holder.id)
         accounts_conf = conf.read("accounts")
         mode_on, mode_off = accounts_conf.text("no_worker_mode_on"), accounts_conf.text("no_worker_mode_off")
         expected: list[str] = []
@@ -1168,13 +1192,13 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
                         self.broadcasts.finish_account_cleanups()
                     expected.append(mode_on if setting == "off" else mode_off)
                     self.assertEqual(self.worker_mode_texts(), expected)
-                    self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
+                    self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
                     with quota_alert.state_file() as state:
                         self.assertEqual(state.get("no_worker_mode", False), setting == "off")
         self.assertEqual(stop.call_count, 4)
         self.assertEqual(self.broadcasts.stops, [])
-        self.assertEqual(self.broadcasts.fyi, [(producer, f"FYI, no action: {text}")
-                                               for text in expected for producer in ("morty", "dwight")])
+        self.assertEqual(self.broadcasts.fyi, [(f"staff:{holder.id}", f"FYI, no action: {text}")
+                                               for text in expected])
         self.swap.assert_not_called()
 
     def test_credits_off_checks_the_source_unless_the_workers_move_lock_is_held(self) -> None:
@@ -1276,7 +1300,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         self.assertEqual(self.broadcasts.stops, [])
         with quota_alert.state_file() as state:
             self.assertTrue(state.get("no_worker_mode", False))
-        self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
 
     def test_failed_credits_off_move_to_an_account_that_can_pay_starts_no_worker_mode(self) -> None:
         _ = self.note(1, "off")
@@ -1288,7 +1312,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
                 self.broadcasts.finish_account_cleanups()
         self.assertEqual([call.args for call in self.swap.call_args_list], [("workers", "codex2")] * 3)
         self.assertEqual([call.kwargs["cause"] for call in self.swap.call_args_list], ["credits off", "refusal", "refusal"])
-        self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
         self.assertEqual(stop.call_count, 2)
         self.assertEqual(self.broadcasts.stops, [])
         with quota_alert.state_file() as state:
@@ -1305,10 +1329,10 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
             self.assertEqual(self.broadcasts.stops, [["worker_capacity.py", "stop"]])
             # The refusal stays unresolved while the account has no allowance and no balance.
             _ = self.alert(self.now + timedelta(minutes=2), balance="0")
-            self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
+            self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
             _ = self.alert(self.now + timedelta(minutes=4), balance="250")
         self.assertIn(refusals.key("codex", identity.login), refusals.load())
-        self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
         self.assertEqual(self.worker_mode_texts(), [accounts_conf.text("no_worker_mode_on"), accounts_conf.text("no_worker_mode_off")])
         self.assertEqual(self.broadcasts.stops, [["worker_capacity.py", "stop"]])
         with quota_alert.state_file() as state:
@@ -1470,7 +1494,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         self.assertEqual(push.id, "quota.paid_credits")
         self.assertEqual(push.title, "codex1 now spends paid credits: 6,370 left")
         self.assertEqual(push.body, "")
-        self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
 
     def test_zero_credits_off_prefers_weekly_room_over_a_sooner_reset_on_paid_credits(self) -> None:
         _ = self.note(1, "off")
@@ -1589,7 +1613,7 @@ class CodexZeroEpisodeTests(support.CodexZeroEpisodeFixture):
         _ = self.note(1, "off")
         for minute in (2, 60):
             _ = self.alert(self.now + timedelta(minutes=minute))
-        self.assertEqual(quota_alert.registry_assignments()["direct"], "codex")
+        self.assertEqual(quota_alert.registry_assignments()["worker"], "codex")
         self.swap.assert_not_called()
         self.assertEqual(len(self.zero_pushes()), 1)
         with quota_alert.state_file() as state:

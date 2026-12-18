@@ -15,7 +15,7 @@ The [worker design](long-lived-workers.md#staff-membership-and-dispatch) defines
 
 ### Fresh document jobs
 
-The test designer and reviewer jobs save a numeric receipt under the job ID.
+Live and test designer and reviewer jobs save a numeric receipt under the job ID.
 `scripts/usage/collect.py` writes the receipt through `write_job_usage`.
 The receipt identifies the host, role, family, native session, and job outcome.
 It records measured turns and distinguishes complete capture from an unmeasured interval.
@@ -25,8 +25,10 @@ The collector imports measurements from the receipt.
 2. Close the job pane.
 3. Check the native process ID and start time.
 4. Save the final numeric usage receipt.
-5. Publish cleanup completion.
+5. Retire the staff row.
+6. Publish cleanup completion.
 
+The native transcript stays in the account home.
 Recovery uses the same job ID and preserves the usage totals.
 
 ### Role log: `scripts/usage/agents_log.py`
@@ -56,7 +58,7 @@ The code that assigns a role records it when it assigns it, in an append-only `<
 | `scripts/production/update_registration.py register` | `showrunner`, at every showrunner start and resume |
 | `scripts/direct/claude_worker.py` | Records the dispatch role under the full destination id before delivery. A call without a role records nothing, so the session stays `interactive`. |
 | `scripts/direct/review.sh` | Records each fresh review session as `review` with its lens. |
-| `scripts/astra/astra_roles.py hold` | Records dated `impl` or `review` attribution when the log does not already show that assignment. Staff role changes do not control this write. |
+| `scripts/direct/assign.py execute_astra_review_herdr` | Before dispatch, a managed Astra review records `review` without a lens unless the reviewer session already has that assignment. |
 | `scripts/hooks/session-start-agents-log.py` | `subagent` for a payload with a non-empty `agent_id`, else `interactive` for `session_id`, through `register_default` |
 
 The hook command is `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/session-start-agents-log.py"`.
@@ -177,7 +179,9 @@ It identifies the source event in the history file, including a finding's title 
 
 ### Staff attribution and its effect on live data
 
-The collector also attributes each native turn to its staff role, family and job at event time. It reads a job-keyed usage receipt for test roles (`is_test_role`). For live data, these are the only differences from the role-log attribution above:
+The collector attributes each native turn to its staff role, family, and job at event time.
+It uses `is_test_kind` on the stored staff kind to select turns that use a usage receipt keyed by job.
+Live data uses the role-log attribution with the following differences.
 
 1. Four tables for staff attribution exist. They stay empty for live data.
 2. When a replaced transcript file gives a turn with a different model, `codex_turn_corrections` gets one side row.

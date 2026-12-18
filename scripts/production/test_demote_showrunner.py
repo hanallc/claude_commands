@@ -18,8 +18,9 @@ from typing import cast, final, override
 from unittest import mock
 from uuid import uuid4
 
+from scripts.herdr import foreground_test_support
 from scripts.accounts import accounts
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.lib import build_folders, conf, conf_fixture, models_registry, registry_rows
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.git_test_support import fixture_git_environment
@@ -69,7 +70,8 @@ class DemoteShowrunnerTests(StaffTestCase):
 
     @cached_property
     def worker(self) -> staff.StaffRow:
-        return fixture_member("worker", name=f"i1716-{uuid4().hex}-3-impl", parent=self.child.id)
+        name = f"{self.child_name}-impl" if self.child.kind == "test_showrunner" else "impl"
+        return fixture_member(staff.admission_kind("worker", name), name=name, parent=self.child.id)
 
     @cached_property
     def claude(self) -> unit_lookup.LiveClaude:
@@ -82,17 +84,20 @@ class DemoteShowrunnerTests(StaffTestCase):
 
     @override
     def setUp(self) -> None:
+        from scripts.accounts.test_role_map import set_fixture_test_route
         from scripts.production.staff_test_support import private_publication_peer
 
         super().setUp()
         _ = self.enterContext(private_publication_peer(self.root))
         # The fixture files live in a temporary folder; no test reads their durability on disk.
         _ = self.enterContext(mock.patch.object(os, "fsync", return_value=None))
+        home = self.root / "home"
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **fixture_git_environment(self.root), "GIT_CONFIG_SYSTEM": os.devnull,
-            "AGENT_NOTES_DIR": str(Path.home() / "launch-notes"),
+            "HOME": str(home), "AGENT_NOTES_DIR": str(home / "launch-notes"),
         }, clear=True)))
         create_staff_launch_claude_account("claude2", "showrunner-fixture@example.invalid")
+        set_fixture_test_route(home, claude="claude2", codex="codex1")
         self.checkout = self.root / "parent"
         self.checkout.mkdir()
         self.child_tree = self.root / self.child_branch
@@ -145,7 +150,7 @@ class DemoteShowrunnerTests(StaffTestCase):
 
     def session_labels(self, *, record: staff.StaffSnapshot) -> session_staff.SessionLabelObservations:
         row = record.by_id(self.child.id)
-        return session_staff.SessionLabelObservations((self.marked,) if row is not None and row.kind == "showrunner" else ())
+        return session_staff.SessionLabelObservations((self.marked,) if row is not None and row.kind in ("showrunner", "test_showrunner") else ())
 
     def retired_unit(self, name: str, branch: str) -> staff.StaffRow:
         tree = self.root / name
@@ -180,12 +185,13 @@ class DemoteShowrunnerTests(StaffTestCase):
 
     def start_unit(self, args: list[str]) -> int:
         self.events.append("start")
-        self.assertEqual(args, ["--production", self.parent_name, self.child_name, "--plan", str(self.plan_relative),
+        self.assertEqual(args, ["--production", self.parent_name, self.child_name, str(self.plan_relative),
                                "--unit-type", self.unit_type,
                                "--resume", self.child.current_session, "--cwd", str(self.child_tree),
                                "--config-dir", str(self.root / "units-account"),
                                *(["--port", str(self.port.number)] if isinstance(self.port, unit_config.AppPort) else [])])
-        self.assertEqual(staff.by_id(self.child.id), replace(self.child, kind="unit", parent=staff.ReportsTo(self.parent.id),
+        self.assertEqual(staff.by_id(self.child.id), replace(self.child, kind="test_unit" if self.child.kind == "test_showrunner" else "unit",
+                         parent=staff.ReportsTo(self.parent.id),
                          unit_type=staff.UnitDetails(self.unit_type),
                          showrunner_log=staff.SHOWRUNNER_LOG_UNFILLED,
                          doc=staff.DOC_UNFILLED, worktree=staff.PresentWorktree(remote.local_machine(), self.child_tree)))
@@ -505,7 +511,7 @@ class DemoteShowrunnerTests(StaffTestCase):
         def launch_with_plan(args: list[str]) -> int:
             self.assertTrue(untracked.is_file())
             self.assertEqual(untracked.read_text(), content)
-            self.assertEqual(args[args.index("--plan") + 1], str(self.plan_relative))
+            self.assertEqual(args[3], str(self.plan_relative))
             return self.start_unit(args)
 
         self.start.side_effect = launch_with_plan
@@ -926,14 +932,17 @@ class DemoteShowrunnerTests(StaffTestCase):
         self.start.return_value = 0
         self.observed.side_effect = None
         place = herdr.HerdrPlace("agents", "w1:p2")
+        proc = self.root / "demotion-proc"
+        foreground_test_support.write_argv(proc, 991001, ["zsh"])
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"HERDR_PROC": str(proc)})))
         for marks in ({}, {"CLAUDE_CODE_SESSION_ID": str(self.child.current_session)}):
             with self.subTest(marks=marks):
                 write_text_atomic(self.journal(), saved)
                 self.start.reset_mock()
                 shell = herdr.HerdrProcess(991001, place, marks, "zsh", str(self.root))
                 with (mock.patch.object(herdr, "live_sessions", return_value=[{"name": place.session}]),
-                      mock.patch.object(herdr.Herdr, "listed", return_value=[{"pane_id": place.pane}]),
-                      mock.patch.object(herdr.Herdr, "result", return_value={"process_info": {
+                      mock.patch.object(pane_reader.HerdrReader, "listed", return_value=[{"pane_id": place.pane}]),
+                      mock.patch.object(pane_reader.HerdrReader, "result", return_value={"process_info": {
                           "shell_pid": 991001, "foreground_process_group_id": 991001,
                           "foreground_processes": [{"pid": 991001, "argv": ["zsh"]}],
                       }})):
@@ -1036,19 +1045,20 @@ class ProfileDemotionTests(unittest.TestCase):
                 children = tuple(case.retired_unit(name, "missing-" + name) for name in names)
                 neighbor = fixture_member("showrunner", name=case.child_name + "-neighbor")
                 namesake = fixture_member("unit", name=names[0], parent=neighbor.id)
-                control = fixture_member("unit", name="retained-control", parent=neighbor.id)
-                old_keys = tuple(f"unit.{case.child_name}/{name}.model" for name in names)
-                new_keys = tuple(f"unit.{case.parent_name}/{name}.model" for name in names)
-                neighbor_key = f"unit.{neighbor.name}/{names[0]}.model"
-                worker_key = f"worker.{case.worker.id}.model"
+                live_neighbor = fixture_member("showrunner", name="fixture-live-neighbor")
+                control = fixture_member("unit", name="retained-control", parent=live_neighbor.id)
+                old_keys = tuple(f"unit.{case.child_name}/{name}" for name in names)
+                new_keys = tuple(f"unit.{case.parent_name}/{name}" for name in names)
+                neighbor_key = f"unit.{neighbor.name}/{names[0]}"
+                worker_key = f"worker.{case.worker.id}"
                 triples = ("claude:sonnet:medium", "claude:opus:high")
                 models = models_registry.registry_path()
-                baseline = models.read_text() + "\n[roles]\nunit.model=claude:opus:high\n"
+                baseline = models.read_text() + "\n[roles]\nunit=claude:opus:high\n"
                 if stop_at not in ("legacy destination", "no registry change"):
                     for key, value in zip(old_keys, triples, strict=True):
                         baseline += f"{key}={value}\n"
                 baseline += f"{neighbor_key}=claude:opus:low\n{worker_key}=codex:sol:medium\n"
-                baseline += f"unit.{neighbor.name}/{control.name}.model=claude:sonnet:high\n"
+                baseline += f"unit.{live_neighbor.name}/{control.name}=claude:sonnet:high\n"
                 if stop_at == "collision":
                     baseline += f"{new_keys[1]}=claude:opus:high\n"
                 write_text_atomic(models, baseline)
@@ -1195,13 +1205,13 @@ class ProfileDemotionTests(unittest.TestCase):
                 saved = registry_rows.values(models.read_text())
                 self.assertEqual(saved[("roles", neighbor_key)], "claude:opus:low")
                 self.assertEqual(saved[("roles", worker_key)], "codex:sol:medium")
-                self.assertNotIn(("roles", f"showrunner.{case.child_name}.model"), saved)
-                self.assertNotIn(("roles", f"unit.{case.child_name}.model"), saved)
+                self.assertNotIn(("roles", f"showrunner.{case.child_name}"), saved)
+                self.assertNotIn(("roles", f"unit.{case.child_name}"), saved)
 
         with self.fixture(named=False) as case:
             child = case.retired_unit("retained", "missing-retained")
             models = models_registry.registry_path()
-            text = models.read_text() + f"\n[roles]\nunit.{case.child_name}/{child.name}.model=claude:sonnet:medium\n"
+            text = models.read_text() + f"\n[roles]\nunit.{case.child_name}/{child.name}=claude:sonnet:medium\n"
             write_text_atomic(models, text)
             self.assertEqual(case.run_command()[0], 0)
             self.assertEqual(staff.by_id(child.id), replace(child, parent=staff.ReportsTo(case.parent.id)))
@@ -1212,16 +1222,16 @@ class ProfileDemotionTests(unittest.TestCase):
             with self.subTest(named=named), self.fixture(named=named) as case:
                 name = f"{case.parent_name}-promoted"
                 candidate = fixture_member("unit", name=name, parent=case.parent.id)
-                worker = fixture_member("worker", name="review", parent=candidate.id)
+                worker = fixture_member("test_worker" if named else "worker", name=f"{name}-review", parent=candidate.id)
                 path = models_registry.registry_path()
-                old, new = f"unit.{case.parent_name}/{name}.model", f"showrunner.{name}.model"
+                old, new = f"unit.{case.parent_name}/{name}", f"showrunner.{name}"
                 value = "claude:sonnet:medium"
                 text = path.read_text() + f"\n[roles]\n{old}={value}\n"
                 write_text_atomic(path, text)
                 doc = staff.LiveDoc("natedev", case.root / "promoted.md")
                 with case.machine("mac"):
                     promoted = staff.promote_unit(candidate.id, name=name, parent=case.parent.id, doc=doc)
-                self.assertEqual(promoted, replace(candidate, kind="showrunner", doc=doc, unit_type=staff.NotUnit()))
+                self.assertEqual(promoted, replace(candidate, kind="test_showrunner" if named else "showrunner", doc=doc, unit_type=staff.NotUnit()))
                 self.assertEqual(staff.by_id(candidate.id), promoted)
                 self.assertEqual(staff.by_id(worker.id), worker)
                 if named:
@@ -1230,7 +1240,7 @@ class ProfileDemotionTests(unittest.TestCase):
                     self.assertNotIn(("roles", old), rows)
                     owner = models_registry.resolve_profile_owner("showrunner", candidate.id, staff.snapshot())
                     profile = models_registry.resolve_owned_profile(owner, models_registry.launch_snapshot())
-                    self.assertEqual((profile.key, profile.triple.value()), (new, value))
+                    self.assertEqual((profile.key.removesuffix(".model"), profile.triple.value()), (new, value))
                 else:
                     self.assertEqual(path.read_text(), text)
 
@@ -1329,7 +1339,7 @@ class ProfileDemotionTests(unittest.TestCase):
              "import json, sys; from scripts.lib import models_registry as m; from scripts.production import staff; "
              + "record, config = staff.snapshot(), m.launch_snapshot(); "
              + "profiles = [m.resolve_owned_profile(m.resolve_profile_owner('unit', identity, record), config) "
-             + "for identity in sys.argv[1:]]; print(json.dumps([[p.key, p.triple.value()] for p in profiles]))",
+             + "for identity in sys.argv[1:]]; print(json.dumps([[p.key.removesuffix('.model'), p.triple.value()] for p in profiles]))",
              *(row.id for row in children)], cwd=root, text=True, capture_output=True, check=True, timeout=15)
         self.assertEqual(json.loads(result.stdout), [list(pair) for pair in zip(keys, triples, strict=True)])
         found = registry_rows.values(models_registry.registry_path().read_text())

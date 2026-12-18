@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, cast
 from uuid import uuid4
 
-from scripts.notify import push_reference, push_texts, reply_asks, text_asks
+from scripts.notify import push_reference, push_samples, push_texts, reply_asks, text_asks
 
 from scripts.lib.user_zone import user_zone, user_zone_name, zone_label  # noqa: E402
 from scripts.lib import agent_program, conf, installed_tools, models_registry, nix_env, session_folder
@@ -55,6 +55,8 @@ GUIDE = Path.home() / "rust/nate_style/message"
 LOADER = ((ROOT if os.environ.get("VERIFY_SCRIPT_PIN") == str(ROOT) else Path.home() / ".claude")
           / "scripts/ux_style/load-ux-style.sh")
 PROMPT_FILE = Path(__file__).with_name("reviewer_prompt.md")
+MESSAGE_REVIEW_MODEL = "opus"
+MESSAGE_REVIEW_EFFORT = "medium"
 CONSOLE_STANDARD = ROOT / "docs/console_text_standard.md"
 CONSOLE_PROMPT_HEADING = "\n## Console text\n"
 CONSOLE_REWRITE_PROMPT = """# Rewrite a Console draft
@@ -595,9 +597,11 @@ def structured_call(runner: ProcessRunner, binary: Path, environment: dict[str, 
         model = models_registry.claude_model(model, environment)
     except (OSError, ValueError) as error:
         return StructuredCall(model, ModelUnavailable(str(error)))
-    command = [str(binary), "-p", "--model", model, "--effort", effort, "--system-prompt", system_prompt,
-               "--json-schema", json.dumps(schema), "--output-format", "json",
-               "--tools", "", "--no-session-persistence", "--setting-sources", "", prompt]
+    command = [str(binary), "-p", "--model", model]
+    if effort:
+        command.extend(["--effort", effort])
+    command.extend(["--system-prompt", system_prompt, "--json-schema", json.dumps(schema), "--output-format", "json",
+                    "--tools", "", "--no-session-persistence", "--setting-sources", "", prompt])
     try:
         launch = session_folder.claude_launch(command[1:])
         with session_folder.prepare_launch(launch, environment, Path.cwd(), deadline=deadline) as folder:
@@ -895,15 +899,16 @@ def reviewer_environment(group: accounts.ClaudeGroup = "units") -> tuple[dict[st
 def reviewer_assignment(runner: ProcessRunner, environment: dict[str, str],
                         timeout: float) -> tuple[str, str]:
     try:
-        result = runner(["bash", "-c", 'source "$1" && agents_resolve_print message_review.reviewer', "review-model",
+        result = runner(["bash", "-c", 'source "$1" && _agents_resolve_print_in_family message_review.reviewer claude',
+                         "review-model",
                          str(Path(__file__).resolve().parents[1] / "agents/models_config.sh")],
                         timeout=timeout, env=environment)
         fields = dict(item.split("=", 1) for item in result.stdout.split() if "=" in item)
-        if result.returncode == 0 and fields.get("agent") and fields.get("effort"):
+        if result.returncode == 0 and fields.get("agent") and "effort" in fields:
             return fields["agent"], fields["effort"]
     except (OSError, subprocess.SubprocessError):
         pass
-    return "opus", "medium"
+    return MESSAGE_REVIEW_MODEL, MESSAGE_REVIEW_EFFORT
 
 
 def zone_line() -> str:
@@ -1633,7 +1638,7 @@ def _review(draft: Draft, revision: bool, runner: ProcessRunner,
     started = time.monotonic()
     console = isinstance(context, QuestionReview) and bool(context.console_kind)
     part_prompt = ""
-    account, model = "not selected", "opus"
+    account, model = "not selected", MESSAGE_REVIEW_MODEL
     timeout = timeout_seconds
     binary: ResolvedReviewerBinary | MissingReviewerBinary | ReviewerNotResolved = ReviewerNotResolved()
 
@@ -2532,7 +2537,7 @@ def texts(ids: list[str], approve: bool = False, *, runner: ProcessRunner = run_
     approvals: dict[str, dict[str, TextApproval]] = {}
     if approve and push_texts.REVIEWED_FILE.exists():
         approvals = text_approvals(cast(object, json.loads(push_texts.REVIEWED_FILE.read_text(encoding="utf-8"))))
-    failed = False
+    failed = sample_missing = False
     timeout_seconds: float | None = None
     for entry in entries:
         if ids and entry.id not in ids:
@@ -2552,7 +2557,14 @@ def texts(ids: list[str], approve: bool = False, *, runner: ProcessRunner = run_
                 print(f"{entry.id} approved with the words {response.words!r}.")
                 continue
         for example in entry.examples:
-            rendered = push_texts.render_entry(entry, example.values)
+            # A typed approval above builds no example, so only an example reads the sample agent name.
+            try:
+                values = push_samples.example_values(example)
+            except push_samples.SampleAgentMissing as error:
+                print(f"review: {error}", file=sys.stderr)
+                sample_missing = True
+                break
+            rendered = push_texts.render_entry(entry, values)
             draft = Draft(rendered.sender, {"note": "0", "decision": "1", "blocked": "2"}[rendered.need],
                           rendered.posted_title, rendered.action, rendered.posted_body, False, rendered.session)
             if timeout_seconds is None:
@@ -2571,11 +2583,14 @@ def texts(ids: list[str], approve: bool = False, *, runner: ProcessRunner = run_
                                                for failure in outcome.failures]
                                               if not isinstance(outcome, Approved) else [])
                 approvals.setdefault(entry.id, {})[example.name] = approval
+        if sample_missing:
+            break
+    # A missing sample holder stops the reviews; the approvals before it are saved, so a printed "approved" is kept.
     if approve:
         scratch = push_texts.REVIEWED_FILE.with_suffix(".tmp")
         _ = scratch.write_text(json.dumps(approvals, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         _ = scratch.replace(push_texts.REVIEWED_FILE)
-    return int(failed)
+    return 2 if sample_missing else int(failed)
 
 
 def ask_text(text_id: str) -> int:
@@ -2588,7 +2603,12 @@ def ask_text(text_id: str) -> int:
     if entry is None:
         print(f"review: unknown push text ID {text_id}.", file=sys.stderr)
         return 2
-    examples = [(example.name, push_texts.render_entry(entry, example.values)) for example in entry.examples]
+    try:
+        examples = [(example.name, push_texts.render_entry(entry, push_samples.example_values(example)))
+                    for example in entry.examples]
+    except push_samples.SampleAgentMissing as error:
+        print(f"review: {error}", file=sys.stderr)
+        return 2
     try:
         text_asks.open_ask(entry.id, push_texts.fingerprint(entry), session, pane, datetime.now().astimezone())
     except OSError as error:
@@ -2610,7 +2630,12 @@ def show_text(text_id: str) -> int:
     entries = push_texts.catalog()
     for entry in entries:
         if entry.id == text_id:
-            print(push_texts.shown(entry))
+            try:
+                values = push_samples.example_values(entry.examples[0])
+            except push_samples.SampleAgentMissing as error:
+                print(f"review: {error}", file=sys.stderr)
+                return 2
+            print(push_texts.shown(entry, values))
             return 0
     print(f"No template named {text_id}.\n\n{push_texts.listing(entries)}")
     return 1

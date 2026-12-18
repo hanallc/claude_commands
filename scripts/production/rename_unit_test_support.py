@@ -105,8 +105,6 @@ class UnitRenameFixture(StaffTestCase):
             "SHOWRUNNER_STATE_DIR": str(self.state),
             # No waits by default: a test that needs one sets it.
             "RENAME_UNIT_STOP_WAIT": "0", "RENAME_UNIT_LIVE_WAIT": "0",
-            "DESIGN_ROLES_STATE": str(self.root / "state/astra/design-roles"),
-            "DESIGN_OWNERSHIP_STATE": str(self.root / "state/astra/design-ownership"),
             "STAFF_FILE": str(self.root / "staff.json"),
             "UNIT_HISTORY_DIR": str(self.root / "history"),
             "PHASE_TABLE_VAULT": str(self.root / "vault/showrunners"),
@@ -125,6 +123,7 @@ class UnitRenameFixture(StaffTestCase):
         for path in (self.checkout, self.home / ".claude", self.root / "state/sessions", self.root / "scratch",
                      self.root / "proc"):
             path.mkdir(parents=True)
+        fake_herdr.write_argv(self.root / "proc", 998041, ["claude"], parent=998040)
         self.write(self.root / "herdr-responses.json",
                    json.dumps({"default": {"stdout": '{"sessions": []}', "code": 0}}))
         _ = self.git("init", "--bare", str(self.origin))

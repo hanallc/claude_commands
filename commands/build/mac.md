@@ -6,7 +6,7 @@ description: Hold the Mac, audit packages, or run a queued Mac command.
 
 Run `block` only on nate's explicit request for a Mac hold.
 A go from nate for a Mac run means a normal queued run, not a hold.
-Source: nate, bob session, 2026-11-23 about 12:14 PST: "yes a hold has to be explicitly requested by me - but i don't know how you are making that be invariant".
+Source: nate, in a producer session, 2026-11-23 about 12:14 PST: "yes a hold has to be explicitly requested by me - but i don't know how you are making that be invariant".
 
 Only Nate's typed words from the last `quote_max_age_hours` hours allow a block.
 Ask Nate for those words before you take a block.
@@ -45,10 +45,10 @@ The runner returns the placement after the command ends or a signal stops it.
 `mac_run.sh` uses one placement for its builds and launch.
 The user's own Mac terminal needs no placement. The detector reports unplaced runs to builds.
 
-1. Build Hana for a shot in the fixed Mac checkout:
+1. Build Hana for a shot in the fixed Mac checkout. Ask your producer for a Mac permission first (`allow-machine`); else the queue can place the run on another machine:
 
    ```sh
-   ~/.claude/scripts/lib/py ~/.claude/scripts/production/hand_made.py --why 'Build Hana for a camera shot' --machine mac --repo ~/rust/hana -- cargo build -p hana
+   ~/.claude/scripts/lib/py ~/.claude/scripts/production/hand_made.py --why 'Build Hana for a camera shot' --repo ~/rust/hana -- cargo build -p hana
    ```
 
 2. Install cargo-liner:
@@ -65,4 +65,6 @@ The user's own Mac terminal needs no placement. The detector reports unplaced ru
 
 Use the checkout service to create the scratch folder before the probe.
 Do not run these commands through plain SSH.
+A hand Mac command needs a producer, or a producer's permission for the Mac (`allow-machine`, List 2602).
+A run of any other staff member waits for the producer's answer. A caller with no staff row gets a refusal.
 Read the named placement and reason when the cargo gate refuses a command.

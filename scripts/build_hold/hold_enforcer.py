@@ -27,6 +27,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal, cast
 
+from scripts.build_queue import admission_state as saved_admission
+from scripts.agents import detached_run_process
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import build_hold
 from scripts.build_queue import admission_protocol, admission_service, placement
@@ -48,11 +50,11 @@ from scripts.production.hold_words import WordsNotRecorded
 
 def ci_placement_lines(proc_root: Path) -> list[str]:
     """Name live local CI placements from the existing admission records."""
-    from scripts.build_queue import admission_service, admission_protocol as wire, placement
+    from scripts.build_queue import admission_protocol as wire, placement
     from scripts.buildlog import store
 
     try:
-        state = admission_service.read_state(store.root() / "admission")
+        state = saved_admission.read_state(store.root() / "admission")
     except FileNotFoundError:
         return []
     except (OSError, ValueError) as error:
@@ -91,15 +93,15 @@ def ci_placement_lines(proc_root: Path) -> list[str]:
             for status, name, since, pid in sorted(rows.values(), key=lambda row: (row[2], row[3]))]
 
 
-def admission_state() -> admission_service.ServiceState:
+def admission_state() -> saved_admission.ServiceState:
     """Read the durable admission state, or raise OSError when it is unavailable."""
     try:
-        return admission_service.read_state(store.root() / "admission")
+        return saved_admission.read_state(store.root() / "admission")
     except (OSError, ValueError) as error:
         raise OSError(f"admission state unavailable: {error}") from error
 
 
-def reservation_owners(state: admission_service.ServiceState) -> frozenset[build_hold.ProcessIdentity]:
+def reservation_owners(state: saved_admission.ServiceState) -> frozenset[build_hold.ProcessIdentity]:
     """Name the owner of each durable grant."""
     return frozenset(build_hold.ProcessIdentity(record.owner.pid, record.owner.start_time)
                      for record in state.reservations.values())
@@ -120,7 +122,7 @@ def remote_runners(target: str) -> frozenset[build_hold.ProcessIdentity]:
     A queued step needs no stop: the queue gives it no launch permission while the target is held.
     """
     try:
-        state = admission_service.read_state(store.root() / "admission")
+        state = saved_admission.read_state(store.root() / "admission")
     except FileNotFoundError:
         return frozenset()
     host = store.host_name()
@@ -208,7 +210,7 @@ class AdmissionUnreadable:
     reason: str
 
 
-def taken_runs(state: admission_service.ServiceState, proc_root: Path) -> frozenset[build_hold.ProcessIdentity]:
+def taken_runs(state: saved_admission.ServiceState, proc_root: Path) -> frozenset[build_hold.ProcessIdentity]:
     """Name each live run that natedev took, by its run controller process.
 
     A verify run slot holds natedev from the first local grant to the end of the outer verify call.
@@ -219,7 +221,7 @@ def taken_runs(state: admission_service.ServiceState, proc_root: Path) -> frozen
     for record in state.reservations.values():
         # A grant returned before launch did not use natedev.
         if (isinstance(record.place, admission_protocol.LocalPlace)
-                and not isinstance(record.ending, admission_service.LocalGrantReturned)):
+                and not isinstance(record.ending, saved_admission.LocalGrantReturned)):
             run = record.owner if isinstance(record.run, admission_protocol.NoRun) else record.run
             runs.add(build_hold.ProcessIdentity(run.pid, run.start_time))
     return frozenset(run for run in runs if build_hold.process_start_time(run.pid, proc_root) == run.start_time)
@@ -415,7 +417,7 @@ def drain_identities(
     if target := hold_target():
         # Keep the run, not only its step runner: each later verify.sh call of a kept run passes the hold.
         return kept_remote_runs(target, processes)
-    admission: admission_service.ServiceState | AdmissionUnreadable
+    admission: saved_admission.ServiceState | AdmissionUnreadable
     try:
         admission = admission_state()
     except OSError as error:
@@ -482,10 +484,8 @@ def detached_run(
     """Find the supervisor by ancestry or the command's recorded environment."""
     lineage = (process, *build_hold.audit_ancestors(process, processes))
     for parent in lineage:
-        for index, argument in enumerate(parent.argv[:-2]):
-            if Path(argument).name == "detached_runs.py" and parent.argv[index + 1] == "supervise":
-                path = Path(parent.argv[index + 2])
-                return DetachedRun(parent, path if path.is_absolute() else Path(parent.cwd) / path)
+        if (path := detached_run_process.supervisor_record(parent.argv)) is not None:
+            return DetachedRun(parent, path if path.is_absolute() else Path(parent.cwd) / path)
     record_path = next((item.environment["UNIT_DETACHED_RECORD"] for item in lineage
                         if item.environment.get("UNIT_DETACHED_RECORD")), "")
     candidates = [Path(record_path)] if record_path else sorted({
@@ -516,9 +516,11 @@ def supervisor_args(pid: int, proc_root: Path) -> tuple[str, ...]:
 
 def supervisor_matches(argv: tuple[str, ...], path: Path, cwd: str) -> bool:
     """Match the supervisor script, verb, and record argument in their argv positions."""
-    if len(argv) != 4 or Path(argv[1]).name != "detached_runs.py" or argv[2] != "supervise":
-        return False
-    argument = Path(argv[3])
+    argument = detached_run_process.waiter_record(argv)
+    if argument is None:
+        if len(argv) != 4 or Path(argv[1]).name != "detached_runs.py" or argv[2] != "supervise":
+            return False
+        argument = Path(argv[3])
     record_path = argument if argument.is_absolute() else Path(cwd) / argument
     return record_path.resolve() == path.resolve()
 

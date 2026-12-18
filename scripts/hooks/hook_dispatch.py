@@ -56,7 +56,8 @@ from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Literal, NoReturn, TextIO, TypedDict, cast
+from typing import BinaryIO, NoReturn, TextIO, TypedDict, cast
+from scripts.production.development_roles import base_kind
 
 DISPATCH_OVERHEAD_SECONDS = 30
 HOOK_SETUP_SECONDS = DISPATCH_OVERHEAD_SECONDS / 3
@@ -561,21 +562,6 @@ def deny_tool(reason: str) -> NoReturn:
     raise SystemExit(0)
 
 
-def role_tool(family: Literal["claude", "codex"]) -> NoReturn:
-    try:
-        payload = cast(object, json.load(sys.stdin))
-        if not isinstance(payload, dict):
-            deny_tool("The role tool check received invalid input.")
-        native_role_tool_denial = cast(Callable[[dict[str, object], Literal["claude", "codex"]], str],
-                                      importlib.import_module("scripts.herdr.worker_panes").native_role_tool_denial)
-        reason = native_role_tool_denial(_mapping(cast(object, payload)), family)
-    except Exception as error:
-        deny_tool(f"The role tool check failed. {type(error).__name__}: {error}")
-    if reason:
-        deny_tool(reason)
-    raise SystemExit(0)
-
-
 def codex_shell_payload(fields: dict[str, object]) -> str:
     import shlex
 
@@ -637,7 +623,7 @@ def codex_role_prompt(fields: dict[str, object]) -> None:
             or not isinstance(session, str) or not session or not isinstance(prompt, str)):
         return
     row = staff.local_by_current_session(session)
-    if row is None or row.kind not in ("unit", "showrunner"):
+    if row is None or base_kind(row.kind) not in ("unit", "showrunner"):
         return
     if isinstance(row.paused, staff.Paused):
         reply = pause.ContextOnly(pause.DIRECTOR_HOLD_CONTEXT)

@@ -52,10 +52,14 @@ Outside this repo, `/etc/nixos/modules/common/shell.nix` defines `herdr-claude` 
 - Pane scopes (Linux, transient unit only). The unit holds only the server process. Each pane shell runs in its own scope under `app-agents.slice` (`PANE_SLICE`). Reason: 54 claude, 18 codex and cargo shared one cgroup with the server, and 80% of the server was in swap (typing lag, builds). The properties give the server CPU first and keep its memory out of swap.
   - Before each start, `agent_scope.agent_scope_prefix()` runs the scope command with `true` (5 s limit) to check that scopes work. Then the wrapper is written to `$XDG_STATE_HOME/herdr/pane-shell` (default `~/.local/state`). The path is the same for every worktree. The write is a temp file, mode 0755, then a replace.
   - herdr 0.9.5 runs `$SHELL` with no arguments for a pane. A systemd-run service gets the user manager's environment, so the start sets both values: `SHELL` is the wrapper, and `HERDR_PANE_SHELL` is the caller's `SHELL` when it is an absolute, executable file that is not the wrapper, else `/bin/sh`.
-  - The wrapper (`_PANE_SHELL_SCRIPT`) removes `HERDR_PANE_SHELL`, sets `SHELL` back to the real shell, and execs `systemd-run --user --scope --quiet --collect --slice=app-agents.slice <memory properties> -- <shell>`. The systemd-run path is absolute when it resolves. The scope runs in place, so the shell pid does not change and the scope is `run-p<pid>`. `SHELL` is reset because Claude's Bash tool reads it: the wrapper there would start a scope on each command.
+  - The wrapper (`_PANE_SHELL_SCRIPT`) removes `HERDR_PANE_SHELL`, sets `SHELL` back to the real shell, and execs `systemd-run --user --scope --quiet --collect --slice=app-agents.slice <memory properties> -- <shell>`. The systemd-run path is absolute when it resolves. The shell keeps its PID when systemd starts or replaces the scope. `SHELL` is reset because Claude's Bash tool reads it: the wrapper there would start a scope on each command.
   - When the probe or the write fails, one stderr line says so, and the server starts without the two values. Then panes run the plain shell inside the unit.
-  - Pane memory limit (List 890). `agent_scope.agent_memory_properties()` reads `agent_memory.high_gib`, `agent_memory.max_gib` and `agent_memory.swap_max_gib` in `codex_daemon.conf` (6, 10 and 2). Each scope gets `MemoryHigh`, `MemoryMax`, `MemorySwapMax` and `OOMPolicy=continue`. Above 6 GiB the kernel slows the pane. Above 10 GiB plus 2 GiB swap it stops the largest process in the pane, and the other processes continue. Claude and Codex panes take the same limit. Builds and tests in `builds.slice` do not take it.
-  - herdr upkeep calls `refresh_pane_shell()` each run. When the wrapper exists and its text differs from the current settings, it probes and writes the wrapper again. New panes then take a changed limit without a server restart. Open panes keep the limit of their scope. `systemctl --user set-property --runtime run-p<pid>.scope MemoryHigh=... MemoryMax=... MemorySwapMax=...` changes an open pane.
+  - Pane memory limit (List 890). `agent_scope.agent_memory_properties()` reads `agent_memory.high_gib`, `agent_memory.max_gib` and `agent_memory.swap_max_gib` in `codex_daemon.conf` (10, 10 and 2). Each new scope gets `MemoryHigh`, `MemoryMax`, `MemorySwapMax` and `OOMPolicy=continue`. With high equal to max, the kernel does not slow the pane before the stop. With `OOMPolicy=continue`, systemd leaves the other processes running after the kernel kills a process. Claude and Codex panes take the same limit. Builds and tests in `builds.slice` do not take it.
+  - herdr upkeep calls `refresh_pane_shell()` each run. If the wrapper exists and the settings change its text, upkeep probes and writes the wrapper again. New panes use the changed limits without a server restart.
+  - A live change to an `agent_memory` key starts the `agent-scopes` reader. On Linux, `agent_scope.py apply` updates the three memory limits at once for running scopes directly in `agents_slice`. A scope with `memory.high` set to `max` keeps its limits. A limit change leaves older scopes with `OOMPolicy=stop`.
+  - Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/agent_scope.py migrate-oom --dry-run` to list affected scopes. Add `--scope <name>` to check only one pane. For example, `migrate-oom --dry-run --scope run-p123-i4.scope` lists only that pane if it qualifies. Omit `--dry-run` to move it. The command leaves all other panes unchanged, including frozen panes. It reports the reason for a skip and exits 0 after a skip or a successful move. An unknown name, a non-pane scope, a busy lock or a failed move causes exit 1.
+  - Both modes hold an exclusive lock on `$XDG_RUNTIME_DIR/agent-scope-migrate-oom.lock` from startup through cleanup. A second command names the lock and exits immediately. Only pane names of the form `run-p<pid>-i<n>.scope` qualify. The dry run lists other scope names on stderr. Both modes skip the caller’s scope and name it on stderr. Before a move, the command reports and thaws each selected frozen pane, even if it has no timer. It freezes each eligible pane and attempts one move with PID file descriptors. It checks that the old scope is empty and thaws it. A failure or timeout can leave processes in both scopes. The command reports the failure without a second move. A systemd timer thaws the scope after 12 seconds if the command stops. Each replacement uses the current limits and `OOMPolicy=continue`.
+  - On Linux, each managed agent launch applies the current limits from inside the destination pane. This includes restarts, resumes, account moves, worker restores, and clones. The launch changes only its own agent scope. A refusal prints one line and the launch continues.
   - A second Hana, or another large program, in a pane starts in its own scope: `~/.claude/scripts/lib/py ~/.claude/scripts/lib/agent_scope.py run -- <command> [args...]`. The program does not count against the pane limit, and it has its own limit of the same size. Do not use `systemd-run --user --pty`: it starts a service that the pane does not own and that the pane cannot stop.
   - A container (List 2431) does not stay in the scope of its launcher: podman makes its own scope. Its launcher gives the same limit to the container: `--memory=10g --memory-swap=12g --cgroup-conf=memory.high=<6 GiB in bytes>`, with the values from the same three keys. natedev has no container program today.
   - The cargo wrapper starts `sccache.service` before a build when the service is not active, so the shared sccache server does not start in a pane scope (`build-memory-admission.md`, "Cargo wrapper").
@@ -258,6 +262,10 @@ These calls complete a pane publication that preceded its staff row.
 `Place = HerdrPlace` identifies the session and pane.
 `Claude = LiveClaude | ClaudeNotRunning | ClaudeUnknown` describes the observed process state.
 
+On Linux, Herdr supplies the foreground PID. Each argv read uses `/proc/<pid>/cmdline`.
+The reader checks `/proc/<pid>/stat` before and after the argv read. It discards argv if the start time changes.
+On the Mac, Herdr supplies both the PID and argv.
+
 1. Read the native runtime id from the process evidence.
 2. Select the staff row through `StaffSnapshot.by_current_session`.
 3. Read the name and parent from the selected row.
@@ -307,7 +315,7 @@ A new unit waits for Remote Control readiness.
 The launcher prints the unit's attach hint after launch.
 `AgentNotReady` and other failures exit 1; a refusal exits 2.
 
-`--attach <id> --cwd <dir>` accepts a running session with `--plan`, `--standby` or `--permanent`. It checks the row, worktree and source account, calls `stop_resume.stop`, and requires the old process to be gone. It then writes the unit, resumes the same conversation once with session labels, checks prompt submission, and proves one new registered pid. Unknown liveness or account, a surviving old process, or an ambiguous final process count refuses. Plain `--resume` refuses a running session and directs the caller to `--attach`.
+`--attach <id> --cwd <dir>` accepts a running session with a plan path remit or no remit. It checks the row, worktree and source account, calls `stop_resume.stop`, and requires the old process to be gone. It then writes the unit, resumes the same conversation once with session labels, checks prompt submission, and proves one new registered pid. Unknown liveness or account, a surviving old process, or an ambiguous final process count refuses. Plain `--resume` refuses a running session and directs the caller to `--attach`.
 
 **Lower showrunners.** `add_showrunner.launch` starts the selected model and effort through `herdr.launch_agent`.
 It uses the production workspace and selected account environment.
@@ -363,7 +371,7 @@ It keeps foreign panes and live agents.
 herdr removes a tab when its last pane closes.
 Retirement cannot find an idle shell whose launch record was lost before this fix.
 
-Producers use the current `producer_defaults.model` profile through the shared launch code.
+Producers use the current producer profile through the shared launch code.
 Codex producers select the workers account; Claude producers select the producers account, or the showrunners account while the producers group has no selection.
 An explicit target account overrides that selection.
 The [producer admission contract](shutdown-and-restart.md#producer-launch-and-admission) defines first start and interrupted admission recovery.
@@ -413,6 +421,10 @@ Run these modules through the queue from the repository root on natedev.
 - Trust counts only on an exact key: the folder, its toplevel, or its main checkout. An accepted ancestor folder never counts.
 - The trust survey prints only the key, accepted and kind fields of `.claude.json`, never any other field.
 - One prompt per launch, never sent twice. `agent start` carries no prompt; the opening prompt goes through `agent prompt` once the agent is ready. Callers choose `OpeningPrompt` or `NoOpeningPrompt` explicitly.
+- For a live Codex role, `herdr.py` retains the opening prompt when the foreground PID changes.
+  It checks again until the original recipient returns or the opening deadline expires.
+  This restores the wait from before L2836.
+  Commit `c80853b9c6` on main refused the opening immediately.
 - Prompt input requires an agent status of `working`, `idle`, or `done` and an empty visible composer. An absent `interactive_ready` permits input. A boolean value controls input. A non-boolean value prints one readiness anomaly and prevents input. No Remote Control turn is required. A Codex worker prompt delivery returns the launcher only after its transcript records the prompt, within `worker_settle_seconds`; without that proof the launcher returns 8. A Claude delivery returns before its transcript must contain the prompt. A matching transcript prompt prevents replay. A matching final transcript reply proves completion. With a matching transcript prompt, the hook can use its own DONE reply before the final transcript record appears. A live detached run still holds completion. A failed delivery command returns an error. An unreadable transcript prevents a retry. Both `idle` and `done` permit retyping after the settle time.
 - Each composer read uses `pane read --source visible --format ansi` and removes faint text. SGR 2 starts faint text. SGR 22 or 0 ends faint text. The parser skips colour arguments for SGR 38, 48, and 58. A faint hint can appear in an empty composer.
 

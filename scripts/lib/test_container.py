@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
+from errno import ENODEV, ENOENT
 from pathlib import Path
 from pwd import getpwuid
 from secrets import token_hex
@@ -164,9 +165,11 @@ def _scope_events(group: str, unit: str) -> Path:
 def _scope_empty(events: Path) -> bool:
     try:
         lines = events.read_bytes().splitlines()
-    except FileNotFoundError:
-        # The kernel removes a scope only after its last process exits.
-        return True
+    except OSError as error:
+        # Scope removal can deactivate the file before the path disappears.
+        if error.errno in (ENODEV, ENOENT):
+            return True
+        raise
     if b"populated 0" in lines:
         return True
     if b"populated 1" in lines:
@@ -192,7 +195,13 @@ def stop_scope(unit: str, seconds: float, events: Path | None = None) -> None:
                             capture_output=True, text=True, check=False, timeout=seconds)
     if _scope_empty(events):
         return
-    with suppress(FileNotFoundError), events.open("rb") as source:
+    try:
+        source = events.open("rb")
+    except OSError as error:
+        if error.errno in (ENODEV, ENOENT):
+            return
+        raise
+    with source:
         poller = select.poll()
         poller.register(source, select.POLLPRI)
         while not _scope_empty(events):
@@ -261,9 +270,17 @@ class ContainerLaunch:
         with state.resources:
             state.child.close()
             state.writer.close()
-            if not select.select([state.ready], [], [], _START_SECONDS)[0]:
-                raise TimeoutError("The test container did not report that it started")
-            data = state.ready.read(4096)
+            deadline = time.monotonic() + _START_SECONDS
+            data = bytearray()
+            # Bubblewrap closes the info descriptor after it writes the JSON.
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([state.ready], [], [], remaining)[0]:
+                    raise TimeoutError("The test container did not report that it started")
+                chunk = state.ready.read(4096)
+                if not chunk:
+                    break
+                data.extend(chunk)
             if not data:
                 raise ValueError("The test container did not start")
             proof = runtime_test_proof.container_parent_proof(pid, state.executable.stat(), source)
@@ -309,6 +326,18 @@ class ContainerLaunch:
 
 @final
 class StateFolderCanary(unittest.TestCase):
+    def test_stop_scope_accepts_removal_during_the_events_read_or_open(self) -> None:
+        events = Path("fixture.scope/cgroup.events")
+        unit = f"{_SCOPE_PREFIX}{'0' * 32}.scope"
+        removed = OSError(ENODEV, "The scope was removed")
+        with patch.object(Path, "read_bytes", side_effect=removed), patch.object(subprocess, "run") as kill:
+            stop_scope(unit, 1, events)
+            kill.assert_not_called()
+        with (patch.object(Path, "read_bytes", return_value=b"populated 1\n"),
+              patch.object(Path, "open", side_effect=removed), patch.object(subprocess, "run") as kill):
+            stop_scope(unit, 1, events)
+            kill.assert_called_once()
+
     def test_refuse_an_alternate_that_names_a_whole_hidden_checkout(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -428,6 +457,38 @@ class StateFolderCanary(unittest.TestCase):
             self.assertEqual((attempt / "state/inside").read_text(encoding="utf-8"), "private\n")
             for name in fixture_paths:
                 self.assertEqual(list((home / name).iterdir()), [home / name / "outside"])
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux pid descriptors")
+    def test_confirm_reads_a_split_start_message(self) -> None:
+        with (ExitStack() as resources,
+              patch.object(shutil, "which", return_value=sys.executable),
+              patch(f"{__name__}._container_argv", return_value=[]),
+              patch(f"{__name__}.stop_scope"),
+              patch.object(runtime_test_proof, "container_parent_proof", return_value=b"fixture proof")):
+            launch = ContainerLaunch((), Path.cwd(), Path.cwd(), {}, (), resources)
+            _ = resources.callback(launch.finish, _START_SECONDS)
+            proof_fd, info_fd = launch.descriptors
+            writer = resources.enter_context(os.fdopen(os.dup(info_fd), "wb", buffering=0))
+            receiver = resources.enter_context(socket.socket(fileno=os.dup(proof_fd)))
+            receiver.settimeout(_START_SECONDS)
+            _ = writer.write(f'{{\n    "child-pid": {os.getpid()}'.encode("ascii"))
+            wait_for_ready = select.select
+            first_read = True
+
+            def ready(readers: list[BinaryIO], writers: list[BinaryIO], errors: list[BinaryIO],
+                      seconds: float) -> tuple[list[BinaryIO], list[BinaryIO], list[BinaryIO]]:
+                nonlocal first_read
+                # Release the second part when the reader asks for more data.
+                if not first_read and not writer.closed:
+                    _ = writer.write(b',\n    "mount-namespace": 1\n}\n')
+                    writer.close()
+                first_read = False
+                return wait_for_ready(readers, writers, errors, seconds)
+
+            with (patch.object(select, "select", side_effect=ready),
+                  patch.object(runtime_test_proof, "process_cgroup", return_value=f"/{launch.unit}")):
+                launch.confirm(os.getpgrp(), 0)
+            self.assertEqual(receiver.recv(256), b"fixture proof")
 
     def test_gate_parent_through_bwrap(self) -> None:
         if sys.platform != "linux" or not os.environ.get("GATE_CONTROLLER_INPUTS"):
@@ -627,8 +688,10 @@ import os
 import select
 import sys
 
+info_fd = int(sys.argv[1])
 reader, writer = os.pipe()
 if os.fork() == 0:
+    os.close(info_fd)
     os.close(reader)
     os.write(writer, b"ready")
     os.close(writer)
@@ -636,7 +699,8 @@ if os.fork() == 0:
     os._exit(0)
 os.close(writer)
 assert os.read(reader, 5) == b"ready"
-os.write(int(sys.argv[1]), b'{}')
+os.write(info_fd, b'{}')
+os.close(info_fd)
 select.select([], [], [], 30)
 """
 

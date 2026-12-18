@@ -162,11 +162,12 @@ def run_ready_notice_attempt(
     with os.fdopen(read_fd) as ready, ExitStack() as contexts:
         def start(arguments: list[str], *, stdin: int, stdout: int, stderr: int,
                   text: Literal[True], env: dict[str, str] | None, cwd: Path | None,
-                  start_new_session: bool) -> subprocess.Popen[str]:
+                  start_new_session: bool, close_fds: bool, pass_fds: tuple[int, ...] = ()) -> subprocess.Popen[str]:
             nonlocal writer_open
             child = launch(arguments, stdin=stdin, stdout=stdout, stderr=stderr, text=text,
                            env=owned.environment({**(os.environ if env is None else env), "NOTICE_READY_FD": str(write_fd)}),
-                           cwd=cwd, start_new_session=start_new_session, pass_fds=(write_fd,))
+                           cwd=cwd, start_new_session=start_new_session, close_fds=close_fds,
+                           pass_fds=(*pass_fds, write_fd))
             owned.track(child, group=start_new_session)
             os.close(write_fd)
             writer_open = False

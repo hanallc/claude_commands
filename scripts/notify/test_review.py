@@ -6,6 +6,7 @@ from scripts.agents import remote
 from scripts.console_text.test_support import ConsoleEditingReviewer
 from scripts.lib import agent_program, models_registry
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 
@@ -39,7 +40,7 @@ from zoneinfo import ZoneInfo
 from scripts.notify import pushover
 from scripts.notify import review
 from scripts.notify import reply_asks
-from scripts.notify import push_texts
+from scripts.notify import push_samples, push_texts
 from scripts.notify import push_reference, text_asks
 from scripts.notify.push_test_support import registered_send
 from scripts.notify.user_action import ActionRequired, NoActionRequired, NO_SESSION_LINE, SessionLine, notification_header
@@ -2658,7 +2659,59 @@ class LocalReviewTests(unittest.TestCase):
                                           "--user-spec", "User words"]), 0)
         texts.assert_called_once_with(["shutdown.restart_failed"], True, authority=review.UserSpecifiedText("User words"))
 
+    def test_texts_and_show_without_a_sample_holder_name_the_command_and_review_nothing(self) -> None:
+        missing = push_samples.SampleAgentMissing(push_samples.missing_text())
+        _ = cast(object, self.enterContext(mock.patch.object(push_samples, "sample_name", side_effect=missing)))
+        reviewed = cast(mock.MagicMock, self.enterContext(mock.patch.object(review, "_review")))
+        for arguments in (["texts", "--id", "session.needs_go"], ["show", "session.needs_go"]):
+            with self.subTest(arguments=arguments), redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(review.main(arguments), 2)
+                self.assertEqual(errors.getvalue(), f"review: {push_samples.missing_text()}\n")
+        reviewed.assert_not_called()
+
+    def test_a_typed_approval_needs_no_sample_holder(self) -> None:
+        missing = push_samples.SampleAgentMissing(push_samples.missing_text())
+        _ = cast(object, self.enterContext(mock.patch.object(push_samples, "sample_name", side_effect=missing)))
+        reviewed = cast(mock.MagicMock, self.enterContext(mock.patch.object(review, "_review")))
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        saved = folder / "push_texts_reviewed.json"
+        _ = saved.write_text("{}\n", encoding="utf-8")
+        _ = cast(object, self.enterContext(mock.patch.object(push_texts, "REVIEWED_FILE", saved)))
+        entry, = (entry for entry in push_texts.catalog() if entry.id == "session.needs_go")
+        typed = text_asks.Approved("session.needs_go", push_texts.fingerprint(entry), "yes", "session-1", "pane-1", "2026-12-17",
+                                 "typed")
+        _ = cast(object, self.enterContext(mock.patch.object(text_asks, "approval_for", return_value=typed)))
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(review.texts(["session.needs_go"], True), 0, errors.getvalue())
+        reviewed.assert_not_called()
+        self.assertIn("session.needs_go", saved.read_text(encoding="utf-8"))
+
+    def test_a_missing_sample_holder_after_a_typed_approval_saves_the_approval_and_returns_2(self) -> None:
+        missing = push_samples.SampleAgentMissing(push_samples.missing_text())
+        _ = cast(object, self.enterContext(mock.patch.object(push_samples, "sample_name", side_effect=missing)))
+        reviewed = cast(mock.MagicMock, self.enterContext(mock.patch.object(review, "_review")))
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        saved = folder / "push_texts_reviewed.json"
+        _ = saved.write_text("{}\n", encoding="utf-8")
+        _ = cast(object, self.enterContext(mock.patch.object(push_texts, "REVIEWED_FILE", saved)))
+        catalog = push_texts.catalog()
+        index = next(index for index, entry in enumerate(catalog) if entry.id == "session.needs_go" and index)
+        first, second = catalog[index - 1], catalog[index]
+        typed = text_asks.Approved(first.id, push_texts.fingerprint(first), "yes", "session-1", "pane-1", "2026-12-17", "typed")
+
+        def approval(text_id: str, _fingerprint: str) -> text_asks.Approved | text_asks.NoUsableApproval:
+            return typed if text_id == first.id else text_asks.NoUsableApproval()
+
+        _ = cast(object, self.enterContext(mock.patch.object(text_asks, "approval_for", side_effect=approval)))
+        with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(review.texts([first.id, second.id], True), 2)
+        self.assertIn(f"{first.id} approved", output.getvalue())
+        self.assertEqual(errors.getvalue(), f"review: {push_samples.missing_text()}\n")
+        reviewed.assert_not_called()
+        self.assertIn(first.id, cast(dict[str, object], json.loads(saved.read_text(encoding="utf-8"))))
+
     def test_list_and_show_cli_print_the_catalog(self) -> None:
+        _ = cast(object, self.enterContext(mock.patch.object(push_samples, "sample_name", return_value="trunk")))
         listing = push_texts.listing(push_texts.catalog())
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(review.main(["list"]), 0)
@@ -3030,8 +3083,23 @@ class LocalReviewTests(unittest.TestCase):
             self.assertIn(f"Code-counted length failures: {expected}", command[-1])
             self.assertNotIn("\nno action\n", command[-1])
 
-    def test_unresolved_registry_uses_opus_medium(self) -> None:
-        _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf")
+    def test_reviewer_uses_opus_medium_with_a_sonnet_unit_profile(self) -> None:
+        _ = write_registry(Path(os.environ["CONF_DIR"]) / "models.conf", {
+            "roles": {"unit": "claude:sonnet:high"},
+        })
+        runner = FakeReviewer(verdict(self.draft))
+
+        def process(argv: list[str], *, timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            if argv[0] == "bash":
+                return REAL_PROCESS_RUN(argv, timeout=timeout, env=env, capture_output=True, text=True, check=False)
+            return runner(argv, timeout=timeout, env=env)
+
+        _ = review.review(self.draft, False, runner=process)
+        command = next(call.argv for call in runner.calls if Path(call.argv[0]).name == "claude")
+        self.assertEqual(command[command.index("--model") + 1], "opus")
+        self.assertEqual(command[command.index("--effort") + 1], "medium")
+
+    def test_reviewer_resolves_opus_on_its_account(self) -> None:
         caller = claude_catalog_environment(self.root / "caller-review", {"opus": "claude-opus-caller-fixture"})
         binary = self.root / "bin/claude"
         _ = binary.write_text("#!/bin/sh\nprintf '2.1.319 (Claude Code)\\n'\n")
@@ -3048,16 +3116,50 @@ class LocalReviewTests(unittest.TestCase):
                         "models": [{"id": target, "min_claude_code_version": "2.1.319"}],
                     }}}))
                 runner = FakeReviewer(verdict(self.draft), assignment_ok=False)
-
-                def process(argv: list[str], *, timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-                    if argv[0] == "bash":
-                        return REAL_PROCESS_RUN(argv, timeout=timeout, env=env, capture_output=True, text=True, check=False)
-                    return runner(argv, timeout=timeout, env=env)
-
-                _ = review.review(self.draft, False, runner=process)
+                _ = review.review(self.draft, False, runner=runner)
                 command = next(call.argv for call in runner.calls if Path(call.argv[0]).name == "claude")
                 self.assertEqual(command[command.index("--model") + 1], target)
                 self.assertEqual(command[command.index("--effort") + 1], "medium")
+
+    def test_reviewer_uses_opus_medium_when_the_registry_lookup_fails(self) -> None:
+        registry = Path(os.environ["CONF_DIR"]) / "models.conf"
+
+        def process(argv: list[str], *, timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            return REAL_PROCESS_RUN(argv, timeout=timeout, env=env, capture_output=True, text=True, check=False)
+
+        for source in ("[roles]\nunit\n", "[roles]\nunit=claude:sonnet:high\n[assignments]\ndirect=claude\n"):
+            with self.subTest(source=source):
+                _ = registry.write_text(source)
+                result = review.reviewer_assignment(process, dict(os.environ), TEST_HANG_GUARD_SECS)
+                self.assertEqual(result, ("opus", "medium"))
+
+    def message_reviewer_command(self, profile: str) -> list[str]:
+        _ = (Path(os.environ["CONF_DIR"]) / "models.conf").write_text(
+            f"[roles]\nmessage_review.reviewer={profile}\n"
+            + "\n[claude.agents]\nopus=medium\nsonnet=high\n\n[codex.agents]\ngpt-test=high\n")
+        runner = FakeReviewer(verdict(self.draft))
+
+        def process(argv: list[str], *, timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            if argv[0] == "bash":
+                return REAL_PROCESS_RUN(argv, timeout=timeout, env=env, capture_output=True, text=True, check=False)
+            return runner(argv, timeout=timeout, env=env)
+
+        _ = review.review(self.draft, False, runner=process)
+        return next(call.argv for call in runner.calls if Path(call.argv[0]).name == "claude")
+
+    def test_message_reviewer_uses_native_effort(self) -> None:
+        command = self.message_reviewer_command("claude:sonnet:")
+        self.assertEqual(command[command.index("--model") + 1], "sonnet")
+        self.assertNotIn("--effort", command)
+
+    def test_message_reviewer_selects_the_claude_profile(self) -> None:
+        for profile, model, effort in (("codex:gpt-test:high, claude:sonnet:high", "sonnet", "high"),
+                                       ("codex:gpt-test:high", "opus", "medium"),
+                                       ("claude:opus:medium", "opus", "medium")):
+            with self.subTest(profile=profile):
+                command = self.message_reviewer_command(profile)
+                self.assertEqual(command[command.index("--model") + 1], model)
+                self.assertEqual(command[command.index("--effort") + 1], effort)
 
     def test_setup_and_reviewer_share_one_configured_budget_read_once(self) -> None:
         runner = FakeReviewer(verdict(self.draft))

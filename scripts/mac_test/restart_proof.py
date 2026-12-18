@@ -1,4 +1,8 @@
-"""Prove build recovery after the operator restarts the Mac."""
+"""Prove build recovery after the operator restarts the Mac.
+
+No command names a machine (L2602 part a). Before the proof, the producer runs allow-machine for mac-linux,
+so the queue places the guest test there.
+"""
 from __future__ import annotations
 
 try:
@@ -18,9 +22,8 @@ import subprocess
 import sys
 import time
 from typing import Literal, Protocol, override
-from uuid import uuid4
 
-from scripts.build_queue import admission_client, admission_records, admission_wire, execution_identity, named_machines
+from scripts.build_queue import admission_client, admission_records, admission_wire, execution_identity
 from scripts.build_queue.placement import Pending, Settled
 from scripts.build_queue.scope_activity import LiveBuildRun
 from scripts.build_targets import mac_linux
@@ -213,17 +216,13 @@ print(hardware, boot.strip())
     def submit(self, command: TestCommand, cleanup: ExitStack) -> SubmittedTest:
         environment = os.environ.copy()
         # Each command must own its queue request and report its own exit status.
-        inherited = ("BUILDLOG_RUN", "BUILDLOG_GATE_TARGETS", "BUILDLOG_PREPARED_COPY",
+        inherited = ("BUILDLOG_RUN", "BUILDLOG_PREPARED_COPY",
                      "BUILDLOG_SELECTED_LOCAL_GRANT", admission_client.RESERVED_STEP_ENV)
         for name in os.environ:
             if name in inherited or name.startswith(("BUILDLOG_FIRST_STEP_", "BUILDLOG_PLACEMENT_")):
                 del environment[name]
         environment["UNIT_DETACHED_RUN"] = "1"
         argv = command.argv
-        if command.target == "mac-linux":
-            environment["BUILDLOG_GATE_TARGETS"] = command.target
-        else:
-            argv = (*argv, "--mac", f"Mac restart proof {uuid4().hex}")
         process = subprocess.Popen(argv, cwd=command.repo, env=environment, start_new_session=True,
                                    stdin=subprocess.DEVNULL)
         _ = cleanup.callback(process_group.stop_process_group, process)
@@ -467,10 +466,6 @@ def main(argv: Sequence[str]) -> int:
     _ = parser.add_argument("--poll-seconds", type=_seconds, required=True)
     args = ProofArguments()
     _ = parser.parse_args(argv, namespace=args)
-    role = named_machines.local_caller_role(os.getpid(), Path("/proc"))
-    if isinstance(role, named_machines.NotProducer):
-        print(f"FAIL start queue authority: {named_machines.refusal(('mac-linux',), role)}", file=sys.stderr)
-        return 1
     try:
         host = _check("start target settings", LiveProofHost)
     except ProofFailure as error:

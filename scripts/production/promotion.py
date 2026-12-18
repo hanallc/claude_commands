@@ -7,12 +7,16 @@ try:
 except FileNotFoundError:
     pass
 
+import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
+from typing import NamedTuple, cast
 
 from scripts.lib import code_pin, land_main, live_settings, main_publish, main_push_lock
+from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import checkpoint_gate, integration_push, production_doc, session_staff, staff, unit_lookup
 from scripts.production.integration_push import PushCommand
 from scripts.production.production_names import CARGO_LINER_PRODUCTION
@@ -143,6 +147,75 @@ def is_main_branch(branch: str) -> bool:
     return branch.removeprefix("refs/heads/") == "main"
 
 
+class CheckpointMainNotice(NamedTuple):
+    unit: str
+    phase: str
+    merge: str
+
+    def on_main(self, main: str) -> None:
+        print(f"send {self.unit}: phase {self.phase} on main {main}; continue with the next step", flush=True)
+
+
+def _checkpoint_notices(source: Path) -> Path:
+    return main_push_lock.common_directory(source) / "checkpoint-main-notices"
+
+
+def _on_main(source: Path, merge: str, main: str) -> bool:
+    result = land_main.run_git(source, "--no-replace-objects", "merge-base", "--is-ancestor", merge, main)
+    if result.returncode == 1:
+        return False
+    _ = land_main.git_output(result, "merge-base")
+    return True
+
+
+def report_checkpoint_publication(source: Path, branch: str, notice: CheckpointMainNotice) -> None:
+    """Report the checkpoint and save its later notice if main lacks the merge."""
+    if is_main_branch(branch):
+        print(f"send {notice.unit}: phase {notice.phase} merged and pushed as {notice.merge}; continue with the next step")
+        return
+    with main_push_lock.main_push_lock(source):
+        saved = json.dumps(notice)
+        path = _checkpoint_notices(source) / (sha256(saved.encode()).hexdigest() + ".json")
+        try:
+            main = land_main.remote_branch_commit(source, "origin", "main")
+            if _on_main(source, notice.merge, main):
+                notice.on_main(main)
+                path.unlink(missing_ok=True)
+                return
+            status = "not on main"
+        except land_main.LandError as error:
+            checkpoint_gate.report("main notice", "warning", str(error))
+            status = "main status unknown"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(path, saved + "\n")
+        print(f"send {notice.unit}: phase {notice.phase} published to {branch} as {notice.merge}, {status}; "
+              + "wait for the on-main notice before the next step", flush=True)
+
+
+def _report_promoted_checkpoints(source: Path) -> None:
+    """Send a notice for each saved checkpoint that origin main now contains."""
+    try:
+        paths = sorted(_checkpoint_notices(source).glob("*.json"))
+        if not paths:
+            return
+        main = land_main.remote_branch_commit(source, "origin", "main")
+    except (OSError, land_main.LandError) as error:
+        checkpoint_gate.report("main notice", "warning", str(error))
+        return
+    for path in paths:
+        try:
+            row = cast(object, json.loads(path.read_text(encoding="utf-8")))
+            match row:
+                case [str(unit), str(phase), str(merge)]:
+                    if _on_main(source, merge, main):
+                        CheckpointMainNotice(unit, phase, merge).on_main(main)
+                        path.unlink()
+                case _:
+                    raise ValueError(f"{path}: invalid checkpoint notice")
+        except (OSError, ValueError, land_main.LandError) as error:
+            checkpoint_gate.report("main notice", "warning", str(error))
+
+
 def integration_push_script(production: production_doc.ProductionDocument) -> str:
     if is_main_branch(production.merge_branch) and isinstance(production.enrolled_main, production_doc.LegacyProduction):
         return ""
@@ -174,6 +247,8 @@ def push_integration(source: Path, tip: str, branch: str, *, run_push: PushComma
         raise stop("push", error) from error
     try:
         _push_exact(source, tip, destination, run_push)
+    except checkpoint_gate.OriginUnreachable:
+        raise
     except checkpoint_gate.Stop as error:
         raise checkpoint_gate.Stop("push", error.state, error.detail, "repair the integration push and retry") from error
 
@@ -245,7 +320,10 @@ def publish(approval: PromotionApproval, source: Path, branch: str, tip: str,
         require_approval(source, branch, tip, approval)
         if not isinstance(approval, FastTrackInstall):
             add_changes(source, approval.document, branch, tip, record)
-        destinations(ApprovedPromotion(tip))
+        try:
+            destinations(ApprovedPromotion(tip))
+        finally:
+            _report_promoted_checkpoints(source)
         publish_waiting_rows(source)
         return PublishedMain(tip)
 

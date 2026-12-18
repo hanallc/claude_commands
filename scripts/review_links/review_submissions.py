@@ -13,7 +13,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -25,6 +24,7 @@ from functools import cache
 from pathlib import Path
 from typing import NotRequired, Protocol, TypedDict, cast
 
+from scripts.production import list_destination
 from scripts.agents.remote import local_machine, this_machine
 from scripts.lib import atomic_file, conf
 from scripts.lib.file_lock import LockResult, exclusive
@@ -36,7 +36,7 @@ from scripts.production.issues import Issue
 from scripts.production.production_doc import WRAPPED, Refusal
 from scripts.production.record_store import SubmissionConflict as SubmissionConflict, SubmissionError as SubmissionError
 from scripts.review_links import (
-    delivery_stops, image_store, list_draft, new_item_dialog, page_frame, reply_proofs, reply_tokens, review_events,
+    delivery_stops, image_store, list_draft, new_item_dialog, page_frame, question_record, reply_proofs, reply_tokens, review_events,
     review_later, review_link,
 )
 from scripts.review_links.new_item_dialog import (
@@ -56,14 +56,13 @@ from scripts.review_links.list_draft import (
     ListAssignmentNotice as ListAssignmentNotice, ListDraftClaim as ListDraftClaim,
     ListDraftOrigin as ListDraftOrigin, NewItemDraft as NewItemDraft, NoNewItemDraft as NoNewItemDraft,
 )
+from scripts.production.development_roles import base_kind, is_test_kind, staff_kind
 
 DRAFT_ID = re.compile(r"r2-[0-9a-f]{32}")
 BROWSER_DRAFT_ID = re.compile(r"r6-[0-9a-f]{32}")
 LEGACY_DRAFT_BINDING = re.compile(r"(r2-[0-9a-f]{32})-.+")
 BROWSER_DRAFT_BINDING = re.compile(r"(r6-[0-9a-f]{32})-.+")
 PAGE_SCREENSHOT = ImageReference("000000000000", "image.png")
-REVIEW_SAVE_BUG_TITLE = "Review save failed"
-REVIEW_LOAD_BUG_TITLE = "Review could not load a file"
 
 
 def is_draft_id(value: object) -> bool:
@@ -83,66 +82,6 @@ def submission_title(words: str, *, word_cut: bool = False) -> str:
     cut = line[:119] if line[119].isspace() else line[:119].rpartition(" ")[0] or line[:119]
     # A cut with only punctuation keeps the characters.
     return (cut.rstrip(" ,;:-") or line[:119].rstrip()) + "…"
-
-
-@dataclass(frozen=True)
-class ReviewSaveFailure:
-    page: str
-    card: str
-    reason: str
-    words: str
-    attempt: str
-    title: str = REVIEW_SAVE_BUG_TITLE
-
-    @property
-    def cause(self) -> str:
-        reason = json.dumps(self.reason, ensure_ascii=False)
-        return f"{self.title}\n\nPage: {self.page}\nRefusal: {reason}\n"
-
-    def record_words(self) -> str:
-        return f"{self.cause}Card: {self.card}\n\nYour words\n\n{self.words}"
-
-    def repeat_line(self) -> str:
-        card, words = (json.dumps(value, ensure_ascii=False) for value in (self.card, self.words))
-        return f"Save {self.attempt}: Card {card}. Your words {words}."
-
-
-@dataclass(frozen=True)
-class _AutomaticSaveBugRequest(NewItemRequest):
-    """Keep the exact words of a failed Review save in a Bug."""
-
-
-def file_review_save_bug(failure: ReviewSaveFailure, owner: staff.StaffId,
-                         members: staff.StaffSnapshot) -> investigation.Investigation:
-    """File or recover the native Bug under the owner lock."""
-    request_id = f"r1-{failure.attempt}-bug-{owner}"
-    cause = failure.cause
-    attempt_log = f"Save {failure.attempt}: "
-    matching: list[investigation.Investigation] = []
-    with investigation.recipient_locks(owner):
-        for path in investigation.review_record_paths(owner, strict=True):
-            header = record_store.read_header(path, keys=frozenset(('kind', 'title')), strict=True)
-            if header.get('kind') != ['bug'] or header.get('title') != [failure.title]:
-                continue
-            record = investigation.read_review_record(path)
-            if (not isinstance(record.submission, ReviewSubmission)
-                    or not record.question.startswith(f"{failure.title}\n\nPage: ")):
-                continue
-            if record.submission.request_id == request_id or any(
-                    event.words.startswith(attempt_log) for event in record.log):
-                return record
-            if record.state == investigation.InvestigationState.OPEN and record.question.startswith(cause):
-                matching.append(record)
-        if matching:
-            record = matching[0]
-            investigation.record_review_log(owner, record.id, failure.repeat_line())
-            return record
-        request = _AutomaticSaveBugRequest(request_id, SubmissionKind.BUG, owner, failure.record_words(),
-                                           NoEvidence(), page="review",
-                                           page_recipient=new_item_dialog.PageRecipient.SELECTED)
-        record = submit(request, members=members).record
-        assert isinstance(record, investigation.Investigation)
-        return record
 
 
 @dataclass(frozen=True)
@@ -458,7 +397,10 @@ def _identify_image(extension: str, path: Path) -> subprocess.CompletedProcess[b
          "-limit", "list-length", "32", "-limit", "memory", cache_bytes,
          "-limit", "map", cache_bytes, "-limit", "disk", "0",
          "-format", "%m\n", f"{extension}:{path}"],
-        capture_output=True, timeout=4, check=False)
+        # The resource limits bound the work, and the time limit only ends a stuck check.
+        # Under load ImageMagick can take seconds to start, so the check gets the page request time.
+        capture_output=True, timeout=conf.read_or_repository("review_links").whole("page_request_timeout_seconds"),
+        check=False)
 
 
 def _validate_image(upload: _ImageUpload) -> None:
@@ -1311,6 +1253,11 @@ def locate_native_submission(address: SubmissionAddress, hint: RequestFile,
     """Find the request by its native identity, using the receipt as a hint."""
     paths = _hint_paths(address, hint)
     owner = hint.owner if paths and isinstance(hint, NativeSubmissionDestination) else address.recipient_id
+    if (paths and isinstance(hint, NativeSubmissionDestination) and address.kind == SubmissionKind.QUESTION
+            and hint.path.parent.name == "unallocated-list" and not hint.path.exists()):
+        current = update_registration.numbered_question(owner, hint.id, request_id=address.request_id)
+        if current is not None:
+            paths = (current.path, *paths)
     unreadable: OSError | None = None
     for path in paths:
         try:
@@ -1468,12 +1415,13 @@ def _list_filing_producer(member: staff.StaffRow, members: staff.StaffSnapshot
         return ListFilingUnavailable(f"Cannot read the producer map at {config.source}: {config.settings.reason}")
 
     keys = {key.lower(): key for key in config.settings}
-    producers = {row.id: row for row in staff.active(members, "producer")}
+    producer_kind = staff_kind("producer", test=is_test_kind(member.kind))
+    producers = {row.id: row for row in staff.active(members, producer_kind)}
     for candidate in investigation.owner_chain(member.id, members):
         holder = members.by_id(candidate)
         if holder is None:
             continue
-        if holder.kind == "producer":
+        if base_kind(holder.kind) == "producer":
             if candidate in producers:
                 return producers[candidate]
             break
@@ -1516,7 +1464,7 @@ def _plan_list_filing(filing: PendingSelectedFiling, recipient: staff.StaffRow,
     route = ListFilingRoute(keeper=keeper.id, owner=recipient.id, producer=producer.id, unit="", source=source)
     if isinstance(author, str):
         route["author"] = author
-    if member.kind == "unit":
+    if base_kind(member.kind) == "unit":
         route["unit_id"] = member.id
     return route
 
@@ -1529,7 +1477,7 @@ def assigned_member(assignment: new_item_dialog.Assignment, recipient: staff.Sta
     if isinstance(assignment, new_item_dialog.ProducerAssigns) or assignment.id == recipient.id:
         return recipient
     row = members.rows_by_id.get(assignment.id)
-    if row is None or row.kind not in producer_map.ASSIGNEE_KINDS or not _page_owner_is_active(row, members):
+    if row is None or base_kind(row.kind) not in producer_map.ASSIGNEE_KINDS or not _page_owner_is_active(row, members):
         raise SubmissionConflict("The assignee is unavailable. Choose another assignee.")
     return row
 
@@ -1553,7 +1501,11 @@ class NoListFiling:
 
 def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUnavailable | NoListFiling:
     """Read the saved List filing route or the assignee that still needs a route."""
-    folder = _request_folder(saved.request_id)
+    return request_filing_route(saved.request_id)
+
+
+def request_filing_route(request_id: str) -> ListFilingRoute | ListFilingUnavailable | NoListFiling:
+    folder = _request_folder(request_id)
     try:
         routing = (folder / "list-filing.json").read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -1562,7 +1514,7 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
         return NoListFiling()
     fields = cast(object, json.loads(routing))
     if not isinstance(fields, dict):
-        raise OSError(f"Invalid List route for request {saved.request_id}.")
+        raise OSError(f"Invalid List route for request {request_id}.")
     values = cast(dict[str, object], fields)
     if isinstance(values.get("skipped"), str):
         return NoListFiling()
@@ -1575,7 +1527,7 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
             unit, source = values.get("unit"), values.get("source")
             if not (isinstance(owner, str) and isinstance(producer, str)
                     and isinstance(unit, str) and isinstance(source, str)):
-                raise OSError(f"Invalid List route for request {saved.request_id}.")
+                raise OSError(f"Invalid List route for request {request_id}.")
             return ListFilingUnavailable(reason, PendingProducerFiling(
                 staff.StaffId(owner), staff.StaffId(producer), unit, source, author))
         assignee = (list_command_assignee(values["assignee"]) if "assignee" in values
@@ -1585,7 +1537,7 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
     unit, source = values.get("unit"), values.get("source")
     if not (isinstance(keeper, str) and isinstance(owner, str) and isinstance(producer, str)
             and isinstance(unit, str) and isinstance(source, str)):
-        raise OSError(f"Invalid List route for request {saved.request_id}.")
+        raise OSError(f"Invalid List route for request {request_id}.")
     route = ListFilingRoute(keeper=staff.StaffId(keeper), owner=staff.StaffId(owner), producer=staff.StaffId(producer),
                            unit=unit, source=source)
     if isinstance(author, str):
@@ -1593,7 +1545,7 @@ def list_filing_route(saved: SavedSubmission) -> ListFilingRoute | ListFilingUna
     if "unit_id" in values:
         unit_id = values["unit_id"]
         if not isinstance(unit_id, str) or not unit_id:
-            raise OSError(f"Invalid List unit ID for request {saved.request_id}.")
+            raise OSError(f"Invalid List unit ID for request {request_id}.")
         route["unit_id"] = staff.StaffId(unit_id)
     return route
 
@@ -1640,9 +1592,11 @@ class PendingInitialDelivery:
     evidence_origin: str
 
 
-def pending_initial_deliveries(root: Path) -> Iterator[PendingInitialDelivery]:
+def pending_initial_deliveries(root: Path, *, stopping: Callable[[], bool] = lambda: False) -> Iterator[PendingInitialDelivery]:
     """Read the first messages that have no durable claim yet."""
     for path in _attachment_root(root).glob("*/first-message.json"):
+        if stopping():
+            return
         try:
             fields = cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
             kind = read_kind(fields["kind"])
@@ -1677,7 +1631,7 @@ def pending_submission_moves(root: Path) -> Iterator[Path]:
 
 def _recipient(identity: staff.StaffId, members: staff.StaffSnapshot) -> staff.StaffRow:
     row = members.by_id(identity)
-    if row is None or row.kind not in ("showrunner", "producer"):
+    if row is None or base_kind(row.kind) not in ("showrunner", "producer"):
         raise SubmissionError("Select a showrunner or producer.")
     return row
 
@@ -1705,14 +1659,14 @@ def _document_is_active(row: staff.StaffRow) -> bool:
     if isinstance(row.doc, staff.WrappedDoc) or isinstance(row.worktree, staff.RemovedWorktree):
         return False
     if isinstance(row.doc, staff.LiveDoc):
-        if row.kind == "producer" and row.doc.path.is_dir():
+        if base_kind(row.kind) == "producer" and row.doc.path.is_dir():
             return True
         lines = row.doc.path.read_text(encoding="utf-8").splitlines()
         status = next((line for line in lines if line.startswith("> **Status:")), "")
-        if row.kind == "showrunner":
+        if base_kind(row.kind) == "showrunner":
             return status.startswith("> **Status: PRODUCTION — running.**")
         return not status.startswith(WRAPPED)
-    return row.kind == "producer"
+    return base_kind(row.kind) == "producer"
 
 
 def _has_remote_document(row: staff.StaffRow) -> bool:
@@ -1728,7 +1682,7 @@ def sent_question_scope(owner: staff.StaffId, members: staff.StaffSnapshot) -> u
 
 
 def _submission_owner_is_active(row: staff.StaffRow, members: staff.StaffSnapshot) -> bool:
-    if row.kind == "producer" and (row.id in members.pending_retire or isinstance(row.exited, staff.Exited)):
+    if base_kind(row.kind) == "producer" and (row.id in members.pending_retire or isinstance(row.exited, staff.Exited)):
         return False
     if _has_remote_document(row):
         return (isinstance(row.doc, staff.LiveDoc) and not isinstance(row.worktree, staff.RemovedWorktree)
@@ -1764,7 +1718,7 @@ def _page_owner_is_active(row: staff.StaffRow, members: staff.StaffSnapshot) -> 
     return (not row.awaits_legacy_removal and row.id not in members.pending_retire
             and not isinstance(row.exited, staff.Exited)
             and not isinstance(row.doc, staff.WrappedDoc) and not isinstance(row.worktree, staff.RemovedWorktree)
-            and (row.kind != "showrunner" or isinstance(row.doc, staff.LiveDoc)))
+            and (base_kind(row.kind) != "showrunner" or isinstance(row.doc, staff.LiveDoc)))
 
 
 def page_owners(page: str, settings: conf.ConfigRead, members: staff.StaffSnapshot) -> PageOwners:
@@ -1779,7 +1733,8 @@ def page_owners(page: str, settings: conf.ConfigRead, members: staff.StaffSnapsh
     label = values.get(label_key) or label_page.replace("_", " ").title()
     route = _page_owner_route(label, designated, default, members)
     shown = page_frame.owner_row(members, designated) if designated in members.rows_by_id else None
-    if shown is not None and shown.kind in ("unit", "showrunner", "producer") and _page_owner_is_active(shown, members):
+    if (shown is not None and base_kind(shown.kind) in ("unit", "showrunner", "producer")
+            and _page_owner_is_active(shown, members)):
         return PageOwners(shown, route)
     return PageOwners(route.row if isinstance(route, PageOwnerRoute) else route, route)
 
@@ -1806,7 +1761,7 @@ def _page_owner_route(label: str, designated: staff.StaffId, default: staff.Staf
                 return PageOwnerRoute(row, f"(why {row.name}? because {cause}!)")
             skipped = members.by_id(candidate)
             if (identity == designated and skipped is not None
-                    and (skipped.kind == "showrunner" or skipped.kind == "producer" and allow_producer)):
+                    and (base_kind(skipped.kind) == "showrunner" or base_kind(skipped.kind) == "producer" and allow_producer)):
                 missed.append(skipped)
     return PageOwnerUnavailable()
 
@@ -1842,7 +1797,7 @@ def _available_page_owner(identity: staff.StaffId, members: staff.StaffSnapshot,
                           allow_producer: bool) -> staff.StaffRow | PageOwnerUnavailable:
     row = page_frame.owner_row(members, identity) if identity in members.rows_by_id else None
     if row is not None and _page_owner_is_active(row, members) and (
-            row.kind == "showrunner" or row.kind == "producer" and allow_producer):
+            base_kind(row.kind) == "showrunner" or base_kind(row.kind) == "producer" and allow_producer):
         return row
     return PageOwnerUnavailable()
 
@@ -1861,7 +1816,7 @@ def _send_recipient(address: SubmissionAddress, page: str, members: staff.StaffS
             raise SubmissionConflict("The List owner is unavailable. Open New item again.")
     elif choice in (new_item_dialog.PageRecipient.SELECTED, new_item_dialog.PageRecipient.PRODUCER):
         row = selected_recipient(identity, members)
-        if choice == new_item_dialog.PageRecipient.PRODUCER and row.kind != "producer":
+        if choice == new_item_dialog.PageRecipient.PRODUCER and base_kind(row.kind) != "producer":
             raise SubmissionError("Pick a producer.")
         return row
     elif page and not new_item_dialog.is_list_submission_page(page):
@@ -1882,7 +1837,7 @@ def selected_recipient(identity: staff.StaffId, members: staff.StaffSnapshot) ->
 def require_available_recipient(row: staff.StaffRow, members: staff.StaffSnapshot) -> None:
     """Check availability for a selected recipient or a CLI unit owner."""
     if (row.id not in members.rows_by_id or not _page_owner_is_active(row, members)
-            or (not (row.kind == "unit" and isinstance(row.doc, staff.DocUnfilled))
+            or (not (base_kind(row.kind) == "unit" and isinstance(row.doc, staff.DocUnfilled))
                 and not _submission_owner_is_active(row, members))):
         raise SubmissionConflict(f"{row.name} is unavailable. Choose another recipient.")
 
@@ -1891,7 +1846,7 @@ def _active_recipient(identity: staff.StaffId, members: staff.StaffSnapshot) -> 
     row = _recipient(identity, members)
     for candidate in investigation.owner_chain(identity, members):
         member = members.rows_by_id.get(candidate)
-        if member is None or member.kind not in ("showrunner", "producer"):
+        if member is None or base_kind(member.kind) not in ("showrunner", "producer"):
             continue
         if _submission_owner_is_active(member, members):
             return member
@@ -1909,11 +1864,13 @@ class RecipientOption(TypedDict):
     id: staff.StaffId
     name: str
     proposal: bool
+    label: NotRequired[str]
 
 
 class AssigneeOption(TypedDict):
     id: staff.StaffId
     name: str
+    label: NotRequired[str]
 
 
 class NewItemRoutingOptions(TypedDict):
@@ -1935,7 +1892,7 @@ def proposal_folder(recipient: staff.StaffRow, members: staff.StaffSnapshot) -> 
             raise _UnreadableOwnerDocument(recipient, recipient.doc.path, error, members) from error
         if folder is not None:
             return folder
-    if recipient.kind == "producer":
+    if base_kind(recipient.kind) == "producer":
         return record_store.state_root() / recipient.id / "proposals"
     return NoNativeFolder(SubmissionKind.PROPOSAL)
 
@@ -1954,7 +1911,8 @@ def _recipient_choices(members: staff.StaffSnapshot, *,
                        owner: staff.StaffRow | PageOwnerUnavailable = _NO_PAGE_OWNER
                        ) -> Iterable[staff.StaffRow]:
     producer = list_producer(conf.read_or_repository("console"), members)
-    for row in (*staff.active(members, "showrunner"), *staff.active(members, "producer")):
+    explicit = (owner,) if isinstance(owner, staff.StaffRow) and is_test_kind(owner.kind) else ()
+    for row in (*staff.active(members, "showrunner"), *staff.active(members, "producer"), *explicit):
         try:
             if _is_recipient_choice(row, members, owner=owner, producer=producer):
                 yield row
@@ -1974,7 +1932,17 @@ def _recipient_option(row: staff.StaffRow, members: staff.StaffSnapshot) -> Reci
         can_receive_proposals = isinstance(proposal_folder(row, members), Path)
     except OSError:
         can_receive_proposals = False
-    return RecipientOption(id=row.id, name=row.name, proposal=can_receive_proposals)
+    option = RecipientOption(id=row.id, name=row.name, proposal=can_receive_proposals)
+    if is_test_kind(row.kind):
+        option["label"] = f"{row.name} ({row.kind})"
+    return option
+
+
+def _assignee_option(row: staff.StaffRow) -> AssigneeOption:
+    option = AssigneeOption(id=row.id, name=row.name)
+    if is_test_kind(row.kind):
+        option["label"] = f"{row.name} ({row.kind})"
+    return option
 
 
 def new_item_routing(page: str, settings: conf.ConfigRead, members: staff.StaffSnapshot) -> NewItemRoutingOptions:
@@ -1993,6 +1961,12 @@ def new_item_routing(page: str, settings: conf.ConfigRead, members: staff.StaffS
     label_key = f"page.{page}.label"
     values = settings.values(key, label_key) if page and page != "list" else {}
     designated = staff.StaffId(values.get(key, ""))
+    member = members.by_id(designated)
+    if member is not None and is_test_kind(member.kind) and _page_owner_is_active(member, members):
+        if member.kind == "test_producer":
+            producers[member.id] = member
+        elif member.kind in ("test_showrunner", "test_unit"):
+            assignees[member.id] = member
     producer = producers.get(designated)
     owner = assignees.get(designated) or producer
     if producer is not None:
@@ -2001,6 +1975,8 @@ def new_item_routing(page: str, settings: conf.ConfigRead, members: staff.StaffS
         mapped = _list_filing_producer(owner, members)
         if isinstance(mapped, staff.StaffRow):
             producer = producers.get(mapped.id)
+            if producer is None and is_test_kind(owner.kind) and mapped.kind == "test_producer":
+                producers[mapped.id] = producer = mapped
     reason = ""
     row_reason = ""
     if owner is not None and producer is not None:
@@ -2014,7 +1990,7 @@ def new_item_routing(page: str, settings: conf.ConfigRead, members: staff.StaffS
     ordered = sorted(assignees.values(), key=lambda row: (row != owner, row.parent != parent, row.name.casefold()))
     return NewItemRoutingOptions(
         recipients=[_recipient_option(row, members) for row in producers.values()],
-        assignees=[AssigneeOption(id=row.id, name=row.name) for row in ordered],
+        assignees=[_assignee_option(row) for row in ordered],
         page_owner=producer.id if producer is not None else staff.StaffId(""), page_owner_reason=reason,
         row_recipient_reason=row_reason,
         page_assignee=owner.id if owner is not None and page != "studio" else staff.StaffId(""))
@@ -2048,7 +2024,7 @@ def _file(kind: SubmissionKind, recipient: staff.StaffRow, title: str, words: st
     match kind:
         case SubmissionKind.QUESTION:
             outgoing = update_registration.QuestionFromReview(words, why, details, before_write)
-            if recipient.kind == "showrunner" and _has_remote_document(recipient):
+            if base_kind(recipient.kind) == "showrunner" and _has_remote_document(recipient):
                 return _file_question_for_remote_owner(recipient, title, members, outgoing)
             identities = update_registration.QuestionStaff.for_record(members)
             scope = update_registration.question_scope(recipient, members)
@@ -2061,7 +2037,7 @@ def _file(kind: SubmissionKind, recipient: staff.StaffRow, title: str, words: st
             return proposal_issue.file_review_proposal(folder, recipient.id, title, words, why, details,
                                                        before_write=before_write)
         case SubmissionKind.BUG | SubmissionKind.INVESTIGATION:
-            return investigation.file(recipient.id, title, words, waiting_why=why,
+            return investigation.write_record(recipient.id, title, words, waiting_why=why,
                                       kind=investigation.InvestigationKind(kind.value), submission=details,
                                       before_write=before_write)
 
@@ -2210,6 +2186,20 @@ def _locked_legacy_list_target(folder: Path, members: staff.StaffSnapshot | None
             yield item
 
 
+def filed_list_submission(draft_id: str, recipient: staff.StaffId) -> SavedSubmission | None:
+    """Read the native item for a published draft receipt without repairing or claiming the draft."""
+    folder = _request_folder(draft_id)
+    filing = _draft_filing(folder, repair_index=False)
+    if not isinstance(filing, FiledDraft):
+        return None
+    receipt = filing.destination
+    if (not isinstance(receipt, NativeSubmissionDestination) or receipt.recipient_id != recipient
+            or _request_folder(receipt.request_id) != folder):
+        return None
+    located = locate_native_submission(receipt.address, receipt, search_stores=False)
+    return located.saved() if isinstance(located, LocatedSubmission) else None
+
+
 def _is_earlier_native_draft(folder: Path, destination: NativeSubmissionDestination) -> bool:
     return not destination.request_id.startswith(folder.name + "-")
 
@@ -2280,7 +2270,7 @@ def file_list_draft(draft_id: new_item_dialog.ScheduledDraftId, payload_hash: st
 
 def deliver_list_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId,
                          deliver: Callable[[ListAssignmentNotice, str, str], bool]) -> None:
-    """Retry the unconfirmed notices from the published receipt."""
+    """Send each unconfirmed notice from the published receipt once."""
     folder = _attachment_root(root) / draft_id.value
     receipt = folder / "receipt.json"
     with exclusive(folder / ".notices.lock", wait=False) as lock:
@@ -2289,20 +2279,12 @@ def deliver_list_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId,
         saved = _read_location_hint(folder, receipt_only=True)
         if not isinstance(saved, ListItemDestination) or not saved.pending_notices:
             return
-        settings = conf.read("review_links")
-        tries = settings.whole("delivery_tries")
-        pause = settings.number("delivery_pause_seconds")
-        for attempt in range(tries):
-            if not saved.pending_notices:
-                return
-            if attempt and pause:
-                time.sleep(pause)
-            for notice in saved.pending_notices:
-                if deliver(notice, saved.id, f"new-item:{draft_id.value}:{notice.role}"):
-                    saved = replace(saved, confirmed=(*saved.confirmed, notice.recipient))
-                    _write_location(receipt, saved)
-        if saved.pending_notices:
-            delivery_stops.record(tries, f"New item notice {draft_id.value}", len(saved.pending_notices))
+        for notice in saved.pending_notices:
+            if deliver(notice, saved.id, f"new-item:{draft_id.value}:{notice.role}"):
+                saved = replace(saved, confirmed=(*saved.confirmed, notice.recipient))
+                _write_location(receipt, saved)
+        for missed in saved.pending_notices:
+            delivery_stops.record(1, f"New item notice {draft_id.value}:{missed.role}", 1)
         for notice in saved.pending_notices:
             unrouted_alert.notify(
                 root, f"List of {saved.claim.keeper}", {"#": saved.id, "Change": notice.text},
@@ -2310,9 +2292,12 @@ def deliver_list_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId,
                 still_unrouted=lambda: True, instruction=f"Pass the notice on to {notice.recipient}.")
 
 
-def pending_scheduled_notices(root: Path) -> Iterator[new_item_dialog.ScheduledDraftId]:
+def pending_scheduled_notices(root: Path, *,
+                              stopping: Callable[[], bool] = lambda: False) -> Iterator[new_item_dialog.ScheduledDraftId]:
     """Find published Scheduled receipts after a restart."""
     for receipt in _attachment_root(root).glob("s1-*/receipt.json"):
+        if stopping():
+            return
         draft = receipt.parent.name
         if new_item_dialog.SCHEDULED_DRAFT_ID.fullmatch(draft) is not None:
             try:
@@ -2782,8 +2767,7 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
         elif command.words is new_item_dialog.FilingWords.FILER:
             raise SubmissionConflict("The command filer has no current owner proof.")
         nate_requested = command.words is new_item_dialog.FilingWords.NATE
-    words = (request.words if isinstance(request, _AutomaticSaveBugRequest)
-             else new_item_dialog.request_words(request, limits.words_chars, nate_requested=nate_requested))
+    words = new_item_dialog.request_words(request, limits.words_chars, nate_requested=nate_requested)
     evidence = read_evidence(new_item_dialog.evidence_fields(request.evidence), limits.page_data)
     uploads = _decode_images(request.images, limits)
     if list_draft:
@@ -2909,7 +2893,7 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
             assert current is not None
             recipient = lookup.recipient
             assert recipient is not None
-            if isinstance(initial_delivery, InitialDelivery) and recipient.kind != "producer":
+            if isinstance(initial_delivery, InitialDelivery) and base_kind(recipient.kind) != "producer":
                 # A pending record can resume with its original recipient and payload.
                 if (not isinstance(hint, (PendingFiling, NativeSubmissionDestination))
                         or not (folder / "pending.json").is_file()
@@ -2925,15 +2909,17 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                 if isinstance(initial_delivery, InitialDelivery):
                     source = (initial_delivery.command_source(notice) if isinstance(notice, new_item_dialog.SubmissionNotice)
                               and notice.from_command else "nate via New item")
-                    unit = member.name if member.kind == "unit" else ""
+                    unit = member.name if base_kind(member.kind) == "unit" else ""
                     author = initial_delivery.author
                     route = _plan_producer_filing(PendingProducerFiling(
                         member.id, recipient.id, unit, source, author.id if isinstance(author, staff.StaffRow) else author), current)
-            elif list_page_request and isinstance(initial_delivery, InitialDelivery):
+            elif isinstance(initial_delivery, InitialDelivery) and (list_page_request or kind is SubmissionKind.PROPOSAL):
                 author = initial_delivery.author
                 route = _plan_list_filing(PendingSelectedFiling(
                     initial_delivery.list_assignee, author.id if isinstance(author, staff.StaffRow) else author),
                     recipient, current, notice)
+            if kind is SubmissionKind.PROPOSAL and isinstance(route, ListFilingUnavailable):
+                raise SubmissionError(f"Cannot file the Proposal on the List: {route.reason}")
             pending_file = folder / "pending.json"
             images = tuple(upload.reference for upload in uploads)
             proof = reply_tokens.mint()
@@ -3014,7 +3000,7 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
             saved, = destinations
             return _complete_receipt(folder, saved, saved, record, first_send=browser_draft or (
                 (legacy_draft or not request_exists) and isinstance(hint, NoRequestFile)))
-    except (investigation.InvestigationError, proposal_issue.Refusal, update_registration.RegistrationFailure,
+    except (list_destination.InvestigationError, proposal_issue.Refusal, update_registration.RegistrationFailure,
             update_registration.InputError, record_store.RecordAllocationRefused, Refusal,
             _UnreadableOwnerDocument) as error:
         raise SubmissionError(str(error)) from error
@@ -3050,9 +3036,12 @@ def scoped_submission(scoped: ScopedSubmissionKey, *, members: staff.StaffSnapsh
         yield located
 
 
-def committed_page_captures() -> Iterator[tuple[ScopedSubmissionKey, new_item_dialog.DeferredCaptureIntent, bool]]:
+def committed_page_captures(*, stopping: Callable[[], bool] = lambda: False
+                            ) -> Iterator[tuple[ScopedSubmissionKey, new_item_dialog.DeferredCaptureIntent, bool]]:
     """Read capture intents from the native items named by receipt hints."""
     for folder in _attachment_root().glob("*"):
+        if stopping():
+            return
         if not folder.name.startswith(("r2-", "r4-", "r5-", "r6-")) or not folder.is_dir():
             continue
         try:
@@ -3185,6 +3174,7 @@ def attach_submission_screenshot(scoped: ScopedSubmissionKey, image: bytes | new
         match located.record:
             case update_registration.QuestionRecord():
                 with update_registration.wrap_question_locks(owner):
+                    # TEMPORARY: removed in List 2973 phase 4
                     question = update_registration.read_review_question(path, owner)
                     origin = native_origin(question)
                     if (question.owner != owner or question.item.get("review_id") != identity
@@ -3195,6 +3185,7 @@ def attach_submission_screenshot(scoped: ScopedSubmissionKey, image: bytes | new
                         return (ScreenshotAttachment.ALREADY_ATTACHED if PAGE_SCREENSHOT in origin.images
                                 else ScreenshotAttachment.UNAVAILABLE)
                     question.item["review_submission"] = new_item_dialog.stored_submission(details)
+                    # TEMPORARY: removed in List 2973 phase 2
                     update_registration.write_question_record(question)
             case investigation.Investigation(submission=origin) if isinstance(origin, ReviewSubmission):
                 details = _with_screenshot(origin, owner, image)
@@ -3304,11 +3295,12 @@ def answer(key: str, words: str, reply_token: str, *, members: staff.StaffSnapsh
                 save = proposal_issue.prepare_submission_reply(path, scoped, words, reply_token, owner=owner)
             case SubmissionKind.BUG | SubmissionKind.INVESTIGATION:
                 save = investigation.prepare_submission_reply(path, scoped, words, reply_token, owner=owner)
-        with scoped_submission(scoped, members=members) as current:
+        reference = reply_tokens.exchange_id(reply_tokens.digest(reply_tokens.RawReplyToken(reply_token)))
+        with exclusive(question_record.lock_path(path, reference)), scoped_submission(scoped, members=members) as current:
             if (current.destination.path, current.destination.owner) != (path, owner):
                 raise SubmissionError("The selected item changed.")
             changed = save()
-    except (investigation.InvestigationError, proposal_issue.Refusal, update_registration.RegistrationFailure) as error:
+    except (list_destination.InvestigationError, proposal_issue.Refusal, update_registration.RegistrationFailure) as error:
         raise SubmissionError(str(error)) from error
     record = members if members is not None else staff.snapshot()
     file_exchange = cast(Callable[[ScopedSubmissionKey, staff.StaffSnapshot], None],

@@ -77,11 +77,17 @@ opus=claude-opus-custom
 """
 
 
-def write_agent_limit_codex_cache(directory: Path) -> Path:
+def agent_limit_environment(directory: Path) -> dict[str, str]:
     cache = directory / "codex-models.json"
     _ = cache.write_text('{"models":[{"slug":"gpt-6.1-codex-fixture-alias","visibility":"list"}]}\n',
                          encoding="utf-8")
-    return cache
+    repository = directory / "agent-limit-repository"
+    _ = write_config_fixture(repository / "config/models.conf", "[claude.agents]\nopus=high\n")
+    return {
+        "CODEX_MODELS_CACHE_FILE": str(cache),
+        "VERIFY_SCRIPT_PIN": str(Path(conf.__file__).resolve().parents[2]),
+        "VERIFY_SCRIPT_REPO": str(repository),
+    }
 
 
 AGENT_LIMIT_CASES = (
@@ -429,6 +435,27 @@ conf_reads.record('disabled')
             del os.environ["CONF_DIR"]
             self.assertEqual(conf.read("example").whole("count"), 41)
 
+    def test_one_read_per_file_reads_each_file_once_in_its_scope(self) -> None:
+        self.write("# whole: ..\ncount=2\n")
+        reads: list[Path] = []
+        read_text = Path.read_text
+
+        def counted(source: Path, encoding: str | None = None, errors: str | None = None) -> str:
+            reads.append(source)
+            return read_text(source, encoding=encoding, errors=errors)
+
+        with mock.patch.object(Path, "read_text", autospec=True, side_effect=counted):
+            with conf.one_read_per_file():
+                self.assertEqual(conf.read("example").whole("count"), 2)
+                self.write("# whole: ..\ncount=11\n")
+                self.assertEqual(conf.read(self.path).whole("count"), 2)
+                self.assertEqual(conf.read("example").whole("count"), 2)
+            self.assertEqual(reads, [self.path])
+            with conf.one_read_per_file():
+                self.assertEqual(conf.read("example").whole("count"), 11)
+            self.assertEqual(conf.read("example").whole("count"), 11)
+            self.assertEqual(reads, [self.path, self.path, self.path])
+
     def test_every_call_observes_a_file_change(self) -> None:
         self.write("# whole: ..\ncount=2\n")
         self.assertEqual(conf.read("example").whole("count"), 2)
@@ -733,8 +760,7 @@ conf_reads.record('disabled')
         self.assertIn(str(self.path), str(caught.exception))
 
     def test_agent_limits_use_the_selected_catalog_and_report_the_bad_part(self) -> None:
-        cache = write_agent_limit_codex_cache(self.root)
-        self.enterContext(mock.patch.dict(os.environ, {"CODEX_MODELS_CACHE_FILE": str(cache)}))
+        self.enterContext(mock.patch.dict(os.environ, agent_limit_environment(self.root)))
         for case in AGENT_LIMIT_CASES:
             with self.subTest(case=case):
                 case.write_config(self.directory)

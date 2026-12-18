@@ -726,6 +726,61 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
                     self.assertEqual((result.returncode, result.stdout), (1, ""))
                     self.assertIn(f"the showrunner of {production_name} is not running", result.stderr)
 
+    def running_test_showrunner(self) -> staff.StaffRow:
+        row = fixture_member("test_showrunner", name="i1716-pilot-showrunner")
+        self.instance(f"showrunner-{row.id}", target=f"session:{row.id}")
+        _ = self.record(row.name, row.current_session, pid=os.getpid())
+        return row
+
+    def test_address_finds_the_running_test_showrunner(self) -> None:
+        row = self.running_test_showrunner()
+        self.assertEqual(self.successful("address", row.name), f"uds:{self.root / (row.current_session + '.sock')}\n")
+
+    def test_name_finds_the_running_test_showrunner(self) -> None:
+        row = self.running_test_showrunner()
+        self.assertEqual(self.successful("name", row.name), row.name + "\n")
+
+    def assert_live_read_unchanged(self, *command: str) -> None:
+        self.showrunner("live")
+        before = self.successful(*command)
+        self.assertIn("live", before)
+        test = self.running_test_showrunner()
+        after = self.successful(*command)
+        self.assertEqual(after, before)
+        self.assertNotIn(test.name, after)
+
+    def test_address_keeps_the_live_result_with_a_test_showrunner(self) -> None:
+        self.assert_live_read_unchanged("address", "live")
+
+    def test_name_keeps_the_live_result_with_a_test_showrunner(self) -> None:
+        self.assert_live_read_unchanged("name", "live")
+
+    def test_list_shows_only_live_showrunners(self) -> None:
+        self.assert_live_read_unchanged("list")
+
+    def test_tree_shows_only_live_showrunners(self) -> None:
+        self.assert_live_read_unchanged("tree")
+
+    def test_current_address_keeps_the_live_showrunner_when_a_test_name_matches(self) -> None:
+        self.showrunner("live")
+        before = self.staff_file.read_bytes()
+        with self.assertRaisesRegex(staff.StaffRefused, "another staff row has this name"):
+            _ = fixture_member("test_showrunner", name="live")
+        self.assertEqual(self.staff_file.read_bytes(), before)
+        record = staff.local_snapshot()
+        identity = staff.native_id(fixture_runtime_id("legacy-test-showrunner"))
+        test = staff.StaffRow(identity, "test_showrunner", "live", staff.STAFF_ROOT, current_session=identity)
+        _ = self.write_document({"schema": 2, "rows": [test.to_json(), *(row.to_json() for row in record.rows)]})
+
+        instance = self.notifier / f"showrunner-{test.id}"
+        _ = self.record("legacy-test-showrunner", identity)
+        with (mock.patch.dict(os.environ, self.environment()),
+              mock.patch.multiple(showrunners, NOTIFIER_STATE_DIR=self.notifier, SESSIONS=self.sessions_script)):
+            self.assertEqual(showrunners.current_address("live"), f"uds:{self.root / 'live-id.sock'}")
+            instance.mkdir()
+            write_text_atomic(instance / "conf", f"TARGET=session:{test.id}\n")
+            self.assertEqual(showrunners.current_address("live"), f"uds:{self.root / 'live-id.sock'}")
+
     def test_unreadable_session_records_are_an_error_not_a_stopped_showrunner(self) -> None:
         self.instance("showrunner-show", doc=self.doc)
         self.assertIn("show\t<not running>", self.successful("list"))
@@ -806,20 +861,22 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
             del os.environ["CONF_DIR"]
             self.assertEqual(showrunners.load_settings()["stall_minutes"], 12)
 
-    def test_settings_read_the_fault_duty_and_standing_staff_ids(self) -> None:
-        row = fixture_member("showrunner", name="director")
+    def test_settings_read_the_fault_and_quota_duties(self) -> None:
         _ = self.config.write_text("# range: 0..100\nthreshold_percent=2\n"
                                    + "# range: 0..\nstall_minutes=5\n"
-                                   + f"faults_to=showrunner-faults\nalways={row.id}\n")
+                                   + "faults_to=showrunner-faults\nalways=quota-notices\n")
         settings = showrunners.load_settings_from(self.config)
-        self.assertEqual(settings["always"], [str(row.id)])
+        self.assertIs(settings["always"], staff.Duty.QUOTA_NOTICES)
         self.assertIs(settings["faults_to"], staff.Duty.SHOWRUNNER_FAULTS)
+        _ = self.config.write_text(self.config.read_text().replace("always=quota-notices", "always=old-session"))
+        with self.assertRaisesRegex(ValueError, "always=.*old-session.*unknown staff duty"):
+            _ = showrunners.load_settings_from(self.config)
 
     def test_settings_ignore_the_removed_repeat_interval(self) -> None:
         settings = ("# range: 0..100\nthreshold_percent=2\n"
-                    + "# range: 0..\nstall_minutes=5\nfaults_to=showrunner-faults\nalways=\n")
+                    + "# range: 0..\nstall_minutes=5\nfaults_to=showrunner-faults\nalways=quota-notices\n")
         expected = showrunners.ShowrunnerSettings(threshold_percent=2, stall_minutes=5,
-                                                 faults_to=staff.Duty.SHOWRUNNER_FAULTS, always=[])
+                                                 faults_to=staff.Duty.SHOWRUNNER_FAULTS, always=staff.Duty.QUOTA_NOTICES)
         for extra in ("", "# range: 0..\nrepeat_minutes=30\n", "# range: 0..\nrepeat_minutes=invalid\n"):
             with self.subTest(extra=extra):
                 _ = self.config.write_text(settings + extra)

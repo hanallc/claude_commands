@@ -23,6 +23,7 @@ from typing import BinaryIO, Literal, TextIO, TypedDict, cast, final, override
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
+from scripts.berth import work_name
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.agents import codex_test_support as codex_fixture
 from scripts.direct import assign, pass_record, phase_reservation, progress_history, recorder_state, remove_run_scratch
@@ -30,7 +31,7 @@ from scripts.direct.assign_claude_test_support import AssignClaudeLauncherFixtur
 from scripts.direct.assign_launcher_test_support import ASSIGN, ROOT, HookAssignmentFixture, InProcessAssignment, assignment_helpers, invoke_assignment, read_object
 from scripts.direct.findings_test_support import invoke_findings
 from scripts.direct.test_phase_reservation import make_fixture_worktree
-from scripts.herdr import herdr, turn_end, worker_panes
+from scripts.herdr import pane_reader, herdr, turn_end, worker_panes
 from scripts.herdr.test_worker_panes import idle_transcript, live_detached_run
 from scripts.lib import conf, models_registry, unit_runs
 from scripts.lint import style_review
@@ -39,7 +40,7 @@ from scripts.lib.script_envelope import SCRIPT_ENVELOPE_START
 from scripts.lib.test_models_registry import write_registry
 from scripts.production import hold_registry, staff, test_holds, test_worker as worker_fixture, worker, worker_admission
 from scripts.production.cli_fixture import invoke_cli
-from scripts.production.staff_test_support import fixture_session, fixture_runtime_id, fixture_unit_saved_name, fixture_worker, transcript_fixture
+from scripts.production.staff_test_support import fixture_session, fixture_runtime_id, fixture_unit_saved_name, fixture_worker, transcript_fixture, use_test_tree, fixture_member
 from scripts.message import send, sessions
 from scripts.agents import stop_resume
 from scripts.usage import agents_log
@@ -52,6 +53,11 @@ def setUpModule() -> None:
 
 def fail_worker_after_prompt() -> None:
     raise SystemExit(1)
+
+
+def retry_assignment(run: Path, role: str, instance: str) -> subprocess.CompletedProcess[str]:
+    arguments = ["--role", role, "--session-dir", str(run), "--retry-pass", instance]
+    return invoke_assignment(arguments, os.environ.copy())
 
 
 def record_worker_assignments(test: unittest.TestCase) -> list[Callable[[], subprocess.CompletedProcess[str]]]:
@@ -233,8 +239,7 @@ class FailedLaunchRunTests(HookAssignmentFixture):
                     _ = staff_file.write_bytes(original)
 
     def test_a_sole_claude_implementation_failure_ends_its_pass_and_keeps_the_run(self) -> None:
-        _ = write_registry(self.registry, {"assignments": {"direct": "claude"},
-                                          "direct.claude": {"impl": "opus:high"}}, update=True)
+        _ = write_registry(self.registry, {'roles': {'worker.implement': 'claude:opus:high'}}, update=True)
 
         def fail_after_pane_exit() -> None:
             pane = self.native.agent.submitted[-1][0]
@@ -253,8 +258,7 @@ class FailedLaunchRunTests(HookAssignmentFixture):
 
 
     def test_a_claude_slot_refusal_before_its_pass_starts_keeps_the_run(self) -> None:
-        _ = write_registry(self.registry, {"assignments": {"direct": "claude"},
-                                          "direct.claude": {"impl": "opus:high"}}, update=True)
+        _ = write_registry(self.registry, {'roles': {'worker.implement': 'claude:opus:high'}}, update=True)
         calls = self.failing_worker()
         result = self.launch("implement", "--new-worker", "invalid/name")
         self.assert_run_active(result)
@@ -431,7 +435,8 @@ def worker_call(command, env, **options):
     return subprocess.CompletedProcess(command, code, output, errors)
 
 def enter(frame, event, argument):
-    if event == "call" and frame.f_code.co_filename == sys.argv[0] and frame.f_code.co_name == "main":
+    if (event == "call" and frame.f_code.co_filename == sys.argv[0]
+            and frame.f_code.co_name == "main" and sys.argv[0].endswith("/assign.py")):
         sys.setprofile(None)
         owner = frame.f_globals
         owner["require_live_director"] = lambda: None
@@ -470,7 +475,7 @@ sys.setprofile(enter)
                      "--cwd", str(self.fixture.fixture.root), "--session-dir", str(run),
                      "--prompt", str(prompt), "--reply-file", str(run / "review.md")]
         world = self.fixture.fixture.world
-        with patch.dict(os.environ, {"ASTRA_ROLES_STATE": str(world.process_root / "roles")}), world.process_starts():
+        with world.process_starts():
             return invoke_cli(assign, assign.main, arguments, os.environ.copy(), ROOT)
 
     @contextmanager
@@ -523,18 +528,6 @@ sys.setprofile(enter)
         self.assertIn(f"pid {os.getpid()}: unit move", result.stderr)
         self.assertEqual(self.fixture.agent.submitted, [])
 
-    def test_durable_design_dispatch_without_a_summary_saves_the_reply_beside_the_prompt(self) -> None:
-        arguments = ["--role", "review", "--target", "durable-design-role", "--policy", "astra-reviewer",
-                     "--parent", str(self.fixture.fixture.parent.id), "--new-worker", "TEST-astra-reviewer",
-                     "--cwd", str(self.fixture.fixture.root), "--phase", "8",
-                     "--session-dir", str(self.fixture.run_dir), "--prompt", str(self.fixture.prompt)]
-        result = invoke_cli(assign, assign.main, arguments, os.environ.copy(), ROOT)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.fixture.finish("TEST-astra-reviewer"), turn_end.TurnOutcome.DONE)
-        reply = self.fixture.prompt.with_name(self.fixture.prompt.stem + "_reply.txt")
-        self.assertTrue(reply.read_text().startswith(self.fixture.agent.final))
-        self.assertEqual(len(self.fixture.agent.submitted), 1)
-
     def test_astra_launch_refusals_do_not_start_a_pane(self) -> None:
         _ = self.fixture.fixture.staff_config(lock_seconds=0.1)
         parent = self.fixture.fixture.parent
@@ -542,12 +535,6 @@ sys.setprofile(enter)
         world = self.fixture.fixture.world
         launches = world.launches.copy()
         before = staff.snapshot().rows
-        durable = ["--target", "durable-design-role", "--policy", "astra-reviewer", "--parent", parent.id]
-        with self.subTest(refusal="missing name"):
-            result = invoke_cli(assign, assign.main, ["--role", "review", *durable], os.environ.copy(), ROOT)
-            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-            self.assertIn("durable-design-role requires --to or --new-worker", result.stderr)
-            self.assertNotIn("Traceback", result.stderr)
         for locked in (parent, member):
             run = self.fixture.fixture.root / f"busy-astra-{locked.name}"
             base = ["--role", "review", "--new-worker", member.name, "--session-dir", str(run)]
@@ -555,7 +542,7 @@ sys.setprofile(enter)
                         "--prompt", str(self.fixture.prompt), "--reply-file", str(run / "astra-review.md")]
             with patch.object(sys, "argv", ["holder", "first part\nlast part"]), staff.row_operation(locked.id):
                 env = staff.child_environment(os.environ)
-                for target, options in (("durable", durable), ("one-shot", one_shot)):
+                for target, options in (("one-shot", one_shot),):
                     with self.subTest(locked=locked.name, target=target):
                         result = invoke_cli(assign, assign.main, [*base, *options], env, ROOT)
                         self.assertEqual(result.returncode, worker.ExitCode.REFUSED, result.stdout + result.stderr)
@@ -587,7 +574,7 @@ from unittest.mock import patch
 
 from scripts.direct.test_assign_launcher import PaneReviewLauncherTests
 from scripts.direct import progress_history
-from scripts.herdr import herdr, turn_end
+from scripts.herdr import pane_reader, herdr, turn_end
 from scripts.lib import conf
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lint.memory_test_support import write_config_fixture
@@ -719,8 +706,7 @@ with ExitStack() as cleanup:
                     arguments = ["--role", "review", "--operation", "astra-review", "--new-worker", "astra-reviewer",
                                  "--cwd", str(case.fixture.fixture.root), "--session-dir", str(case.fixture.run_dir),
                                  "--prompt", str(case.fixture.prompt), "--reply-file", str(reply)]
-                    with patch.dict(os.environ, {"ASTRA_ROLES_STATE": str(case.fixture.fixture.root / "roles")}), \
-                            case.fixture.fixture.world.process_starts():
+                    with case.fixture.fixture.world.process_starts():
                         result = invoke_cli(assign, assign.main, arguments, os.environ.copy(), ROOT)
                         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                         self.assertEqual(len(case.fixture.agent.submitted), 1)
@@ -736,7 +722,7 @@ with ExitStack() as cleanup:
                             write_text_atomic(target, source.read_text())
                             pid = case.fixture.fixture.world.foreground[case.fixture.agent.submitted[-1][0]][0]
                             process = case.fixture.fixture.world.processes[pid]
-                            case.fixture.fixture.world.processes[pid] = replace(process, identity=herdr.PaneSessionReport(identity))
+                            case.fixture.fixture.world.processes[pid] = replace(process, identity=pane_reader.PaneSessionReport(identity))
                             case.fixture.agent.complete(case.fixture.agent.submitted[-1][0])
                         self.assertEqual(case.fixture.finish("astra-reviewer"), turn_end.TurnOutcome.DONE)
                         self.assertIsNone(staff.by_id(row.id))
@@ -753,7 +739,6 @@ with ExitStack() as cleanup:
                     self.assertEqual((reply.read_bytes(), reply.stat().st_mtime_ns), saved)
 
     def test_review_stage_two_uses_its_own_done_line_and_reuses_both_receipts(self) -> None:
-        commands = record_worker_assignments(self)
         summary = self.phase / "review_summary_1.txt"
         summary.parent.mkdir(parents=True)
         write_text_atomic(summary, "The previous full report.\n")
@@ -790,14 +775,14 @@ with ExitStack() as cleanup:
         saved = summary.read_bytes(), (self.phase / "review_status_1").read_bytes()
         notices = self.fixture.agent.notices.copy()
         self.fixture.agent.notice_failures = 1
-        settled = commands[0]()
+        settled = retry_assignment(self.fixture.run_dir, "review", dispatch_id)
         self.assertEqual(settled.returncode, 0, settled.stdout + settled.stderr)
         self.assertEqual(self.fixture.agent.notice_failures, 1)
         self.assertEqual((self.phase / "review_status_1").read_bytes(), saved[1])
         self.assertEqual(summary.read_bytes(), saved[0])
         self.assertEqual(self.fixture.agent.submitted, [first, second])
         self.assertEqual(self.fixture.agent.notices, notices)
-        repeated = commands[0]()
+        repeated = retry_assignment(self.fixture.run_dir, "review", dispatch_id)
         self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
         self.assertEqual(self.fixture.agent.submitted, [first, second])
         self.assertEqual(self.fixture.agent.notices, notices)
@@ -805,15 +790,16 @@ with ExitStack() as cleanup:
         self.assertEqual(self.fixture.prompt.read_bytes(), prompt)
 
     def test_review_stage_two_retry_waits_for_the_submitted_turn_without_another_prompt(self) -> None:
-        commands = record_worker_assignments(self)
         first = self.launch_review()
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        row = self.fixture.agent.row(self.fixture.agent.submitted[0][0])
+        dispatch_id = str(worker_panes.worker_pass(row, self.fixture.run_dir)["instance_id"])
         write_text_atomic(self.ready, "ready\n")
         self.fixture.agent.finish_after = 1
         self.assertEqual(self.fixture.finish("review", turn_end.EventKind.STAGE_READY), turn_end.TurnOutcome.SUBMITTED)
         submitted = self.fixture.agent.submitted.copy()
         self.assertEqual(len(submitted), 2)
-        repeated = commands[0]()
+        repeated = retry_assignment(self.fixture.run_dir, "review", dispatch_id)
         self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
         self.assertEqual(self.fixture.agent.submitted, submitted)
         self.assertEqual(self.fixture.agent.waited, [])
@@ -844,7 +830,7 @@ with ExitStack() as cleanup:
 
     def test_restored_review_assign_applies_no_worker_mode_and_start_hold(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-3"
-        director = fixture_unit_saved_name(self.fixture.fixture.parent, f"{prefix}-director")
+        director = fixture_unit_saved_name(use_test_tree(self.fixture.fixture.parent), f"{prefix}-director")
         row = fixture_worker(f"{prefix}-review", director.id)
         run = self.fixture.run_dir
         instance = str(uuid4())
@@ -881,9 +867,9 @@ with ExitStack() as cleanup:
 
     def assert_restored_review_resumes_once(self, family: staff.NativeFamily) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-3"
-        director = fixture_unit_saved_name(self.fixture.fixture.parent, f"{prefix}-director")
+        director = fixture_unit_saved_name(use_test_tree(self.fixture.fixture.parent), f"{prefix}-director")
         reviewer = f"{prefix}-review"
-        _ = write_registry(self.fixture.fixture.root / "conf/models.conf", {"assignments": {"direct": family}}, update=True)
+        _ = write_registry(self.fixture.fixture.root / "conf/models.conf", {'roles': {'worker': 'claude:opus:high, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high' if family == 'claude' else 'codex:gpt-test:high, claude:opus:xhigh'}}, update=True)
         source = self.fixture.run_dir
         source_state = pass_record.state_path(source)
         state = read_object(source_state)
@@ -1122,7 +1108,7 @@ with ExitStack() as cleanup:
     def assert_restored_launch_uses_saved_settings(self, role: Literal["impl", "fix"], *,
                                                   use_subdirectory: bool = False) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-3"
-        _ = fixture_unit_saved_name(self.fixture.fixture.parent, f"{prefix}-director")
+        _ = fixture_unit_saved_name(use_test_tree(self.fixture.fixture.parent), f"{prefix}-director")
         name = f"{prefix}-{role}"
         row = fixture_worker(name, self.fixture.fixture.parent.id)
         run = self.fixture.run_dir
@@ -1145,12 +1131,11 @@ with ExitStack() as cleanup:
         subdirectory = new_checkout / "package"
         subdirectory.mkdir()
         requested, expected = (subdirectory, subdirectory) if use_subdirectory else (old_checkout, new_checkout)
+        launch_role = "implement" if role == "impl" else role
         _ = write_registry(self.fixture.fixture.root / "conf/models.conf", {
             "codex.agents": {"gpt-restore-sol": "low,high"},
-            "assignments": {"direct": "codex"},
-            "direct.codex": {role: "gpt-restore-sol:low"},
+            "roles": {f"worker.{launch_role}": "codex:gpt-restore-sol:low"},
         }, update=True)
-        launch_role = "implement" if role == "impl" else role
         launcher = ["bash", str(ASSIGN), "--role", launch_role, "--cwd", str(requested),
                     "--prompt", str(prompt), "--model=gpt-restore-sol", "--effort", "high"]
         cause = "Repair the saved dispatch." if role == "fix" else ""
@@ -1213,7 +1198,8 @@ with ExitStack() as cleanup:
 
     def assert_live_pass_omits_recovery_fields(self, run: Path, prompt: Path, role: Literal["impl", "fix"],
                                                cause: str, called: progress_history.CalledAgent) -> None:
-        live = fixture_worker(f"live-{uuid4().hex[:8]}", self.fixture.fixture.parent.id)
+        live_owner = fixture_member("showrunner", name="fixture-live-owner")
+        live = fixture_worker(f"live-{uuid4().hex[:8]}", live_owner.id)
         _ = progress_history.begin_dispatch(run, slot=live.name, phase="9", role=role, worker_name=live.name,
             worker_id=live.id, launcher_command=["assign.sh"], prompt=prompt, kind="assign", lens="",
             fix_cause=cause, called=called)
@@ -1335,6 +1321,16 @@ class HerdrClaimFixture(AssignClaudeLauncherFixture):
 
 @final
 class AssignLauncherTests(HookAssignmentFixture):
+    berth_start = datetime(2026, 12, 5, 12, 13, 7, tzinfo=timezone.utc)
+
+    @override
+    def record(self, *arguments: str) -> None:
+        if arguments == ("start-phase", "--phase-id", "7", "--phase-title", "Assignment core"):
+            arguments = (*arguments, "--started-at", self.berth_start.isoformat())
+        super().record(*arguments)
+
+    def expected_berth_name(self, used: tuple[str, ...] = ()) -> str:
+        return work_name.make_work_name(self.native.fixture.parent.name, self.berth_start, used)
 
     def test_selected_worker_family_controls_the_launcher_hold(self) -> None:
         self.commit_project()
@@ -1344,9 +1340,7 @@ class AssignLauncherTests(HookAssignmentFixture):
         _ = staff.set_worker_role(target.id, staff.KnownWorkerRole("impl"))
         directory = self.native.fixture.root / "conf"
         registry = directory / "models.conf"
-        _ = write_registry(registry, {"roles": {"worker.implement.model": "claude:opus:high",
-                            f"worker.{target.id}.model": "codex:gpt-fixture:high"},
-                            "codex.agents": {"gpt-fixture": "high"}}, update=True)
+        _ = write_registry(registry, {'codex.agents': {'gpt-fixture': 'high'}, 'roles': {'worker.implement': 'claude:opus:high', f'worker.{target.id}': 'codex:gpt-fixture:high'}}, update=True)
         added = test_holds.add_fixture_hold("codex", self.prompt, datetime.now(timezone.utc) + timedelta(hours=1))
         self.assertEqual(added.returncode, 0, added.stdout + added.stderr)
         arguments = ["--role", "implement", "--cwd", str(self.project), "--phase", "7", "--prompt", str(self.prompt),
@@ -1361,9 +1355,7 @@ class AssignLauncherTests(HookAssignmentFixture):
                 self.assertIn(test_holds.WORKER_HOLD_QUOTE, result.stderr)
                 self.assertEqual(state.read_bytes(), initial)
                 self.assertEqual(len(self.native.fixture.world.launches), before)
-        _ = write_registry(registry, {"roles": {"worker.implement.model": "codex:gpt-fixture:high",
-                            f"worker.{target.id}.model": "claude:opus:high"},
-                            "claude.agents": {"opus": "medium,high"}}, update=True)
+        _ = write_registry(registry, {'claude.agents': {'opus': 'medium,high'}, 'roles': {'worker.implement': 'codex:gpt-fixture:high', f'worker.{target.id}': 'claude:opus:high'}}, update=True)
         result = invoke_assignment(arguments + ["--to", target.name, "--effort", "medium"], os.environ.copy())
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         family, native, _ = self.native.fixture.world.requests[-1]
@@ -1485,8 +1477,21 @@ class AssignLauncherTests(HookAssignmentFixture):
         self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
         self.assertEqual(self.turn_starts, 1)
 
-    def test_incomplete_dispatch_rerun_keeps_its_pass_and_only_waits(self) -> None:
+    def test_admitted_worker_refuses_the_original_new_worker_receipt(self) -> None:
         commands = record_worker_assignments(self)
+        self.native.agent.finish_after = 100
+        _ = self.successful("implement", "--to", "impl")
+        submitted = self.native.agent.submitted.copy()
+        self.assertEqual(len(submitted), 1)
+        row = self.native.agent.row(submitted[0][0])
+        identity = worker_panes.worker_pass(row, self.session_dir)["instance_id"]
+        replay = commands[0]()
+        self.assertEqual(replay.returncode, worker.ExitCode.REFUSED, replay.stdout + replay.stderr)
+        self.assertIn("the selected worker launch changed before admission", replay.stderr)
+        self.assertEqual(self.native.agent.submitted, submitted)
+        self.assertEqual(worker_panes.worker_pass(row, self.session_dir)["instance_id"], identity)
+
+    def test_incomplete_dispatch_rerun_keeps_its_pass_and_only_waits(self) -> None:
         self.native.agent.without_done = True
         first = self.launch()
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
@@ -1501,7 +1506,7 @@ class AssignLauncherTests(HookAssignmentFixture):
         self.native.fixture.world.locations[pane]["agent_status"] = "working"
         self.native.agent.without_done = False
         self.native.agent.finish_after = 1
-        repeated = commands[0]()
+        repeated = retry_assignment(self.session_dir, "implement", str(identity))
         self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
         self.native.agent.complete(pane)
         self.assertEqual(self.native.finish("impl"), turn_end.TurnOutcome.DONE)
@@ -1546,20 +1551,19 @@ class AssignLauncherTests(HookAssignmentFixture):
         _ = self.successful("implement", "--new-worker", "first")
         first = self.native.fixture.world.requests[-1][1]
         self.assertEqual(first[first.index("--model") + 1], "gpt-kept-sol")
-        _ = write_registry(self.registry, {"direct.codex": {"impl": "gpt-other-sol:max"}}, update=True)
+        _ = write_registry(self.registry, {'roles': {'worker.implement': 'codex:gpt-other-sol:max'}}, update=True)
         _ = self.successful("implement", "--new-worker", "second")
         second = self.native.fixture.world.requests[-1][1]
         self.assertEqual(second[second.index("--model") + 1], "gpt-other-sol")
         self.assertIn('model_reasoning_effort="max"', second)
         self.assertEqual(self.turn_starts, 2)
 
-    def test_legacy_worker_start_reads_the_registry_as_on_main(self) -> None:
+    def test_worker_start_reads_one_registry_snapshot(self) -> None:
         with patch.object(models_registry, "registry_text", wraps=models_registry.registry_text) as read:
             _ = self.successful("implement", "--new-worker", "i1716-00e4a339-6-read-count")
-        # The base reads the launch policy, the member account settings, and the pass digest.
-        self.assertEqual([call.args for call in read.call_args_list], [(self.registry,), (self.registry,), ()])
+        read.assert_called_once_with(self.registry)
 
-    def test_legacy_codex_hold_refuses_explicit_effort_before_catalog_refresh(self) -> None:
+    def test_codex_hold_refuses_explicit_effort_before_catalog_refresh(self) -> None:
         added = test_holds.add_fixture_hold("codex", self.prompt, datetime.now(timezone.utc) + timedelta(hours=1))
         self.assertEqual(added.returncode, 0, added.stdout + added.stderr)
         with (patch.object(models_registry, "_sync_catalog") as sync,
@@ -1570,26 +1574,25 @@ class AssignLauncherTests(HookAssignmentFixture):
         sync.assert_not_called()
         read.assert_called_once_with(self.registry)
 
-    def test_legacy_assignment_refreshes_the_catalog_once_for_explicit_options(self) -> None:
+    def test_assignment_refreshes_the_catalog_once_for_explicit_options(self) -> None:
         def refresh(path: Path, _environment: dict[str, str]) -> None:
             self.assertEqual(path, self.registry)
             _ = write_registry(path, {"codex.agents": {"gpt-refreshed-sol": "high"}}, update=True)
 
+        _ = use_test_tree(self.native.fixture.parent)
         with (patch.object(models_registry, "_sync_catalog", side_effect=refresh) as sync,
               patch.object(worker, "assign", wraps=worker.assign) as dispatch):
             _ = self.successful("implement", "--new-worker", "i1716-00e4a339-6-refresh-model",
                                 "--model", "gpt-refreshed-sol")
             sync.assert_called_once()
+            model = self.native.fixture.world.requests[-1][1]
+            self.assertEqual(model[model.index("--model") + 1], "gpt-refreshed-sol")
             sync.reset_mock()
             _ = self.successful("implement", "--new-worker", "i1716-00e4a339-6-refresh-effort", "--effort", "medium")
             sync.assert_called_once()
-        model_call, effort_call = dispatch.call_args_list
-        model_policy = cast(object, model_call.kwargs["policy"])
-        effort_policy = cast(object, effort_call.kwargs["policy"])
-        assert isinstance(model_policy, worker_panes.LaunchPolicy)
-        assert isinstance(effort_policy, worker_panes.LaunchPolicy)
-        self.assertEqual(model_policy.settings.model, "gpt-refreshed-sol")
-        self.assertEqual(effort_policy.settings.effort, "medium")
+            effort = self.native.fixture.world.requests[-1][1]
+            self.assertIn('model_reasoning_effort="medium"', effort)
+            self.assertEqual(dispatch.call_count, 2)
 
     def test_native_assignment_retains_unknown_workers(self) -> None:
         self.commit_project()
@@ -1611,6 +1614,8 @@ class AssignLauncherTests(HookAssignmentFixture):
         write_text_atomic(self.prompt, "Phase 3 — Claim before assignment\nImplement the assigned change.\n")
         write_text_atomic(self.session_dir / "dispatch_events.txt", "")
         environment, calls = HerdrClaimFixture().claim_fixture(self.session_dir, claim_status)
+        key = work_name.legacy_work_name(self.native.fixture.parent.current_session, "3")
+        write_text_atomic(self.session_dir / "phases/3" / work_name.WORK_NAME_FILE, key)
         environment["HERDR_BIN"] = MISSING_HERDR_BIN
         self.native.fixture.world.unreadable = True
         with patch.dict(os.environ, environment):
@@ -1631,8 +1636,7 @@ class AssignLauncherTests(HookAssignmentFixture):
             )))
             result = self.launch(role, "--phase", "3")
         if role != "review":
-            director = self.native.fixture.parent.current_session
-            self.assertEqual(calls.read_text().splitlines(), [f"{director}.phase-3 check reviewed.txt --json"])
+            self.assertEqual(calls.read_text().splitlines(), [f"{key} check reviewed.txt --json"])
         return result
 
     def test_herdr_assignment_claims_the_phase_before_the_worker_assignment(self) -> None:
@@ -1701,13 +1705,18 @@ class AssignLauncherTests(HookAssignmentFixture):
     def test_herdr_assignments_in_open_phases_use_distinct_berth_sessions(self) -> None:
         key = phase_reservation.SESSION_ENVIRONMENT
         director = self.native.fixture.parent.current_session
-        self.record("start-phase", "--phase-id", "8", "--phase-title", "Second phase")
+        self.record("start-phase", "--phase-id", "8", "--phase-title", "Second phase",
+                    "--started-at", self.berth_start.isoformat())
         with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": director}):
             _ = self.successful("implement", "--new-worker", "impl", "--phase", "7")
             self.write_phase_prompt("8", "Second phase")
             _ = self.successful("implement", "--new-worker", "impl2", "--phase", "8")
-        self.assertEqual([env.get(key) for _, _, env in self.native.fixture.world.requests],
-                         [f"{director}.phase-7", f"{director}.phase-8"])
+        first = self.expected_berth_name()
+        names = [first, self.expected_berth_name((first,))]
+        self.assertEqual([work_name.read_work_name(self.session_dir / "phases" / phase) for phase in ("7", "8")], names)
+        self.assertTrue(all(work_name.has_start_time(name) for name in names))
+        self.assertNotEqual(*names)
+        self.assertEqual([env.get(key) for _, _, env in self.native.fixture.world.requests], names)
 
     def test_herdr_assignment_relaunches_an_idle_worker_without_the_phase_key(self) -> None:
         parent = self.native.fixture.parent
@@ -1727,7 +1736,9 @@ class AssignLauncherTests(HookAssignmentFixture):
 
         self.native.agent.during_prompt = read_key
         _ = self.successful("implement", "--to", name.value)
-        self.assertEqual(keys, [f"{parent.current_session}.phase-7"])
+        expected = self.expected_berth_name()
+        self.assertEqual(work_name.read_work_name(self.session_dir / "phases/7"), expected)
+        self.assertEqual(keys, [expected])
         self.assertEqual(world.launches[-1], herdr.ExistingPane(opened.pane, opened.terminal))
         self.assertEqual(self.assignment_records()[name.value]["thread_id"], opened.row.current_session)
 
@@ -1737,15 +1748,19 @@ class AssignLauncherTests(HookAssignmentFixture):
             _ = os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
             _ = self.successful("implement")
         _, _, environment = self.native.fixture.world.requests[-1]
-        self.assertEqual(environment.get(phase_reservation.SESSION_ENVIRONMENT), f"{director}.phase-7")
+        key = self.expected_berth_name()
+        self.assertEqual(work_name.read_work_name(self.session_dir / "phases/7"), key)
+        self.assertEqual(environment.get(phase_reservation.SESSION_ENVIRONMENT), key)
 
     def test_herdr_assignment_replaces_an_inherited_berth_session_for_another_phase(self) -> None:
         director = self.native.fixture.parent.current_session
         key = phase_reservation.SESSION_ENVIRONMENT
-        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": director, key: f"{director}.phase-8"}):
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": director, key: work_name.legacy_work_name(director, "8")}):
             _ = self.successful("implement")
         _, _, environment = self.native.fixture.world.requests[-1]
-        self.assertEqual(environment.get(key), f"{director}.phase-7")
+        name = self.expected_berth_name()
+        self.assertEqual(work_name.read_work_name(self.session_dir / "phases/7"), name)
+        self.assertEqual(environment.get(key), name)
 
     def test_herdr_assignment_refuses_a_failed_phase_claim_before_the_worker_assignment(self) -> None:
         status = self.session_dir / "phases/3/impl_status"
@@ -2299,7 +2314,6 @@ class AssignLauncherTests(HookAssignmentFixture):
         self.assertEqual(worker_panes.worker_pass(row, self.session_dir)["instance_id"], passed["instance_id"])
 
     def test_scratch_cleanup_keeps_only_prompts_that_a_dispatch_can_retry(self) -> None:
-        commands = record_worker_assignments(self)
         self.native.agent.finish_after = 100
         first = self.launch("implement", "--to", "impl")
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
@@ -2314,7 +2328,7 @@ class AssignLauncherTests(HookAssignmentFixture):
         remove_run_scratch.remove_assignment_prompts(self.session_dir)
         self.assertFalse(stale.exists())
         self.assertEqual(prompt.read_bytes(), saved)
-        retry = commands[0]()
+        retry = retry_assignment(self.session_dir, "implement", str(passed["instance_id"]))
         self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
         self.assertEqual(len(self.native.agent.submitted), 1)
         self.assertEqual(worker_panes.worker_pass(row, self.session_dir)["prompt_file"], str(prompt))

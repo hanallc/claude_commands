@@ -13,17 +13,19 @@ from scripts.lib import conf
 class StepFactTests(unittest.TestCase):
     """List 2602: a step names what it needs, and the configuration names the machines."""
 
-    def test_facts_that_keep_a_step_on_this_host_give_their_reasons(self) -> None:
-        fact = target_config.StepFact
-        cases: tuple[tuple[frozenset[target_config.StepFact], str], ...] = ((frozenset(), ""), (frozenset({fact.MACOS, fact.GPU}), ""),
-                                (frozenset({fact.THIS_HOST}), "needs this host"),
-                                (frozenset({fact.NO_COPY}), "cannot use a copy"),
-                                (frozenset({fact.NO_COPY, fact.THIS_HOST}), "needs this host; cannot use a copy"))
-        for facts, expected in cases:
-            with self.subTest(facts=sorted(facts)):
-                self.assertEqual(target_config.step_fact_local_reason(facts), expected)
+    def test_linux_only_names_each_linux_machine_and_the_scaler(self) -> None:
+        """L2602 part a: linux-only means any Linux machine, so the scaler counts and the Mac does not."""
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "build_targets.conf"
+            for name in ("studio", "guest", "cloud"):
+                _ = (Path(folder) / f"{name}.conf").write_text("")
+            _ = path.write_text("targets=natedev,studio,guest,cloud\nkind.natedev=local\nplatform.natedev=linux\n"
+                                + "kind.studio=ssh\nplatform.studio=macos\nsettings.studio=studio.conf\n"
+                                + "kind.guest=ssh\nplatform.guest=linux\nsettings.guest=guest.conf\n"
+                                + "kind.cloud=scaler\nsettings.cloud=cloud.conf\n")
+            self.assertEqual(target_config.linux_targets(conf.read(path)), frozenset({"natedev", "guest", "cloud"}))
 
-    def test_the_configuration_names_the_macos_and_gpu_machines(self) -> None:
+    def test_the_configuration_names_the_macos_machine(self) -> None:
         with TemporaryDirectory() as folder:
             path = Path(folder) / "build_targets.conf"
             _ = (Path(folder) / "studio.conf").write_text("")
@@ -32,7 +34,6 @@ class StepFactTests(unittest.TestCase):
                                 + "gpu_test_targets=studio natedev\n")
             registry = conf.read(path)
             self.assertEqual(target_config.macos_target(registry), "studio")
-            self.assertEqual(target_config.gpu_targets(registry), ("studio", "natedev"))
 
 
 class LaneConfigurationTests(unittest.TestCase):

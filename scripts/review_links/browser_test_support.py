@@ -38,10 +38,13 @@ def start_pipe_chrome(command: list[str], log: BinaryIO, environment: Mapping[st
     settings = conf.read(conf.repository_root() / "config" / "build_folders.conf")
     system_root = Path(settings.text("roots.system")).expanduser()
     sockets = ShortSocketDirectory(BROWSER_PREFIX, system_root=system_root)
+    socket_folder = Path(sockets.name)
     try:
         process = launch(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0,
                          env={**environment, **browser_socket_variables(sockets.name),
-                              "XDG_CONFIG_HOME": str(Path(sockets.name) / "config")})
+                              "XDG_CONFIG_HOME": str(socket_folder / "config"),
+                              # A stalled session bus can block Chrome before it replies to DevTools.
+                              "DBUS_SESSION_BUS_ADDRESS": f"unix:path={socket_folder / 'absent-bus'}"})
     except BaseException:
         sockets.cleanup()
         raise
@@ -328,6 +331,19 @@ class Chrome(Browser):
             return subprocess.CompletedProcess(destination, 0, str(result.get("value", "")), "")
 
 
+def firefox_test_environment(profile: Path, environment: Mapping[str, str]) -> dict[str, str]:
+    """Keep the Firefox startup lock inside this browser's profile."""
+    temporary = profile / "tmp"
+    temporary.mkdir()
+    return {**environment, "TMPDIR": str(temporary)}
+
+
+def firefox_start_failure(process: ManagedProcess[bytes], log: str) -> str:
+    status = process.poll()
+    state = "still running" if status is None else f"exited with status {status}"
+    return f"Firefox did not report a Marionette port (pid {process.pid}, {state}).\n{log}"
+
+
 def marionette_port(root: Path, process: ManagedProcess[bytes], deadline: float) -> int:
     """Wait for Firefox to write its Marionette port in the profile under root, and return the port.
 
@@ -337,7 +353,7 @@ def marionette_port(root: Path, process: ManagedProcess[bytes], deadline: float)
     port_file = root / "firefox" / "MarionetteActivePort"
     while not (text := port_file.read_text() if port_file.exists() else ""):
         if process.poll() is not None or time.monotonic() >= deadline:
-            raise RuntimeError((root / "firefox.log").read_text(errors="replace"))
+            raise RuntimeError(firefox_start_failure(process, (root / "firefox.log").read_text(errors="replace")))
         time.sleep(0.02)
     return int(text)
 
@@ -354,12 +370,14 @@ class Firefox(Browser):
             process = launch(
                 ["firefox", "--headless", "--no-remote", "--profile", str(profile),
                  "--marionette", "--remote-allow-system-access", "about:blank"],
-                stdout=log, stderr=log)
+                stdout=log, stderr=log, env=firefox_test_environment(profile, os.environ))
         super().__init__(process)
         with self.stop_on_error():
-            address = ("127.0.0.1", marionette_port(root, process, time.monotonic() + (30 if timeout is None else timeout)))
+            startup_timeout = TEST_HANG_GUARD_SECS if timeout is None else timeout
+            deadline = time.monotonic() + startup_timeout
+            address = ("127.0.0.1", marionette_port(root, process, deadline))
             self.connection: socket.socket = self.resources.enter_context(
-                socket.create_connection(address, timeout=45 if timeout is None else timeout))
+                socket.create_connection(address, timeout=startup_timeout))
             self.stream: BinaryIO = self.resources.enter_context(self.connection.makefile("rb"))
             _ = self.read()
             self.sequence: int = 0
@@ -369,6 +387,7 @@ class Firefox(Browser):
             _ = self.command("WebDriver:NewSession", {"capabilities": {"alwaysMatch": capabilities}})
             initial = cast(dict[str, str], self.command("WebDriver:GetWindowHandle"))
             self.initial: str = initial["value"]
+            self.connection.settimeout(45 if timeout is None else timeout)
 
     def read(self) -> object:
         size = bytearray()
@@ -479,17 +498,20 @@ class MarionetteFirefox(Browser):
             process = launch(
                 ["firefox", "--headless", "--no-remote", "--profile", str(profile),
                  "--marionette", "--remote-allow-system-access", "about:blank"],
-                stdout=log, stderr=log, env=shared_browser_environment())
+                stdout=log, stderr=log, env=firefox_test_environment(profile, shared_browser_environment()))
         super().__init__(process)
         with self.stop_on_error():
-            address = ("127.0.0.1", marionette_port(root, process, time.monotonic() + 30))
-            self.connection: socket.socket = self.resources.enter_context(socket.create_connection(address, timeout=45))
+            deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+            address = ("127.0.0.1", marionette_port(root, process, deadline))
+            self.connection: socket.socket = self.resources.enter_context(
+                socket.create_connection(address, timeout=TEST_HANG_GUARD_SECS))
             self.stream: BinaryIO = self.resources.enter_context(self.connection.makefile("rb"))
             _ = self.read()
             self.sequence: int = 0
             _ = self.command("WebDriver:NewSession", {"capabilities": {"alwaysMatch": {"pageLoadStrategy": "none"}}})
             initial = cast(dict[str, str], self.command("WebDriver:GetWindowHandle"))
             self.initial: str = initial["value"]
+            self.connection.settimeout(45)
 
     def read(self) -> object:
         size = bytearray()
@@ -846,6 +868,10 @@ def status_configuration() -> Generator[None]:
             yield
 
 
+PROBE_SAVE_NOTICE = {"save_fault": "Save failed at 08:00; sent to receiver", "alert_pending": False}
+"""The notice that a probe page receives for a failed save report (List 587)."""
+
+
 def firefox_probe_results(page: bytes, *, window_size: tuple[int, int] | None = None,
                           dark: bool = False, screenshot: Path | None = None,
                           post_page: Callable[[bytes], tuple[int, bytes]] | None = None) -> list[list[str]]:
@@ -869,6 +895,13 @@ def firefox_probe_results(page: bytes, *, window_size: tuple[int, int] | None = 
 
         def do_POST(self) -> None:
             payload = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path == page_frame.PAGE_SAVE_REPORT_PATH:
+                # A failed save sends its fault report here; the probe sees the receiver's notice.
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                _ = self.wfile.write(json.dumps(PROBE_SAVE_NOTICE).encode())
+                return
             if self.path == "/accounts" and post_page is not None:
                 status, body = post_page(payload)
                 self.send_response(status)

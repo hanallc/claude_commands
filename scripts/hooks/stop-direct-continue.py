@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
+from scripts.production.development_roles import base_kind
 from scripts.hooks.context_usage import (
     HookInput,
     auto_compact_window,
@@ -41,6 +42,7 @@ from scripts.hooks.direct_run import active_run
 from scripts.hooks.conversation_pause import DirectorTurn, director_turn
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.unit_runs import report_anomaly
+from scripts.message import review_hold
 from scripts.production import staff
 from scripts.production.stall_watch_config import watch_config
 
@@ -137,7 +139,7 @@ def unit_work_state(session_dir: Path, row: staff.StaffRow) -> UnitWorkState:
 
     workers: list[staff.StaffRow] = []
     try:
-        workers = staff.local_snapshot().find(kind="worker", parent=row.id)
+        workers = staff.local_snapshot().children(row.id, "worker")
     except (OSError, ValueError) as error:
         errors.append(f"staff: {error}")
     for worker in workers:
@@ -218,11 +220,12 @@ def main() -> None:
         return
     if director_turn(session_id) is DirectorTurn.HOLD:
         return
+    review_hold.wake_kept_at_turn_end("session:" + session_id)
     session_dir = active_run(session_id)
     if session_dir is None:
         return
     row = staff.local_by_current_session(session_id)
-    command = staff.unit_command(row if row is not None and row.kind == "unit" else "direct")
+    command = staff.unit_command(row if row is not None and base_kind(row.kind) == "unit" else "direct")
     # A declared wait is a real stop, including a restated decision after a
     # compaction block. Record before the compaction and background-work guards.
     final_message = payload.get("last_assistant_message", "")
@@ -255,7 +258,7 @@ def main() -> None:
         return
 
     if command != "/unit:merge" and row is not None:
-        if command == "/unit:direct" and row.kind == "unit":
+        if command == "/unit:direct" and base_kind(row.kind) == "unit":
             if work_allows_stop(session_dir, row):
                 return
         else:

@@ -178,8 +178,9 @@ class NotifierTests(unittest.TestCase):
 
     def test_scheduled_timer_without_a_socket_reuses_its_delivery_id_after_a_move(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}-1"
-        name = f"{prefix}-showrunner"
-        row, _document = self.scheduled_owner(name)
+        row, _document = self.scheduled_owner(f"{prefix}-showrunner")
+        name = "fixture-renamed-showrunner"
+        row = staff.rename(row.id, name)
         config_dir = Path(os.environ["CONF_DIR"])
         for config in ("machines", "send"):
             _ = write_config_fixture(config_dir / f"{config}.conf")
@@ -233,7 +234,7 @@ raise SystemExit(int(os.environ["FAKE_SEND_RC"]) or send.EXIT[result.outcome])
         _ = cast(object, self.enterContext(mock.patch.dict(
             os.environ, {"XDG_STATE_HOME": str(state), "NOTICE_MACHINE": "natedev"})))
         _ = self.successful("new", name, "--to", f"session:{row.id}", "--every", "2", "--prompt", "scheduled",
-                            "--test-role", name)
+                            "--test-role", row.kind)
         (self.sessions_dir / "live.json").unlink()
         started = datetime.fromtimestamp(NOW, ZoneInfo("UTC"))
         row = staff.publish_owner(row, row.current_session, "codex", "natedev", started_at=started)
@@ -281,7 +282,10 @@ raise SystemExit(int(os.environ["FAKE_SEND_RC"]) or send.EXIT[result.outcome])
         self.assertFalse(staff.delivery_recorded(row.id, uncertain_id))
         fire_log = (self.state_dir / name / "fire.log").read_text()
         self.assertTrue(staff.delivery_recorded(row.id, following_id), fire_log)
-        self.assertEqual(fire_log.count(f"delivery {uncertain_id!r} is uncertain"), 1)
+        self.assertEqual(fire_log.count("KEPT: fixture lost the queue reply"), 1, fire_log)
+        queued, = (state / "message/queue").glob("*.jsonl")
+        entry = cast(dict[str, object], json.loads(queued.read_text()))
+        self.assertEqual((entry["to"], entry["key"]), (f"staff:{row.id}", uncertain_id))
         delivered = [cast(tuple[str, str], json.loads(line))
                      for line in (state / "deliveries.jsonl").read_text().splitlines()]
         self.assertEqual([thread for thread, _text in delivered],
@@ -864,7 +868,7 @@ env -u STAFF_FILE "$@" > {shlex.quote(str(result))} 2>&1
         for args in (("new", "bad/name", "--to", "x", "--every", "1", "--command", "x"),
                      ("new", "x", "--to", "x", "--every", "0", "--command", "x")):
             self.assertEqual(self.run_cli(*args).returncode, 2)
-        self.assertIn("[--test-role <owner-name>]", self.run_cli().stderr)
+        self.assertIn("[--test-role <kind>]", self.run_cli().stderr)
         _ = self.successful("remove", "example")
         _ = self.successful("remove", "example")
         self.assertEqual(self.run_cli("status", "example").returncode, 1)

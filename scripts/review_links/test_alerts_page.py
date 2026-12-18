@@ -1,12 +1,12 @@
 """Test the Alerts page: row states, details, the one switch, the navigation mark and the page controls."""
 from __future__ import annotations
 
+from dataclasses import replace
 import os
 import re
 import shutil
 import tempfile
 import unittest
-from dataclasses import replace
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
@@ -71,9 +71,13 @@ class AlertsPageTests(unittest.TestCase):
 
     def test_rows_show_active_degraded_and_working_states(self) -> None:
         active.record(21, SPEND)
+        active.record(73, replace(SPEND, happened="A paid Cost Explorer read failed.", sent_to=""))
         body = alerts_page.render(5_000.0).decode()
         self.assertIn('data-state="red"', self.row(body, 21))
         self.assertIn("AWS spend reached the daily limit: $21 of $20.", body)
+        detail = re.search(r'<tr class="detail" data-detail="73"[^>]*>.*?</tr>', body)
+        assert detail is not None
+        self.assertIn('<dt>Sent to</dt><dd>—</dd>', detail.group(0))
         for number in DEGRADED:
             with self.subTest(number=number):
                 self.assertIn('data-state="yellow"', self.row(body, number))
@@ -173,7 +177,8 @@ class AlertsPageTests(unittest.TestCase):
         with patch.object(staff, "snapshot", return_value=staff_rows) as snapshot:
             body = alerts_page.render().decode()
             snapshot.assert_called_once_with()
-            self.assertIn('data-receiver-tip="builds holds the duty aws-notices"', self.row(body, 21))
+            for number in (21, 73, 74):
+                self.assertIn('data-receiver-tip="builds holds the duty aws-notices"', self.row(body, number))
             self.assertIn('data-receiver-name>builds</span>', self.row(body, 21))
             for number in (25, 26):
                 self.assertIn('data-receiver-tip="bob holds the duty aws-cost-changes"', self.row(body, number))
@@ -183,8 +188,9 @@ class AlertsPageTests(unittest.TestCase):
             self.assertNotIn("data-receiver=", self.row(body, 22))
             self.assertEqual(re.findall(r'data-recipient="([^"]+)"', body), ["builds", "sdlc", "bob", "archive"])
             _ = write_config_fixture(self.root / "config" / "aws_target.conf", "notification_recipient=aws-cost-changes\n")
-            self.assertIn('data-receiver-tip="bob holds the duty aws-cost-changes"',
-                          self.row(alerts_page.render().decode(), 21))
+            body = alerts_page.render().decode()
+            for number in (21, 73, 74):
+                self.assertIn('data-receiver-tip="bob holds the duty aws-cost-changes"', self.row(body, number))
 
     def test_unassigned_duty_keeps_the_move_control_when_the_console_owner_is_missing(self) -> None:
         record = staff.StaffSnapshot((member("builds", "showrunner"),))
@@ -208,7 +214,9 @@ class AlertsPageTests(unittest.TestCase):
         sender_duties = {21: staff.Duty.AWS_NOTICES, 25: staff.Duty.AWS_COST_CHANGES, 26: staff.Duty.AWS_COST_CHANGES,
                          42: staff.Duty.UNROUTED_ALERTS, 43: staff.Duty.BACKUP_ALERTS,
                          44: staff.Duty.PROMPT_LEDGER_ALERTS, 45: staff.Duty.SETTINGS_KEY_NOTICES,
-                         69: staff.Duty.AWS_NOTICES}
+                         69: staff.Duty.AWS_NOTICES, 70: staff.Duty.AWS_NOTICES,
+                         72: staff.Duty.CHANGE_RECORD_ALERTS, 73: staff.Duty.AWS_NOTICES, 74: staff.Duty.AWS_NOTICES,
+                         77: staff.Duty.AWS_NOTICES}
         with patch.object(staff, "snapshot", return_value=record):
             body = alerts_page.render().decode()
         configs = registry.Configs()
@@ -292,7 +300,7 @@ class AlertsPageTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_filter_sort_fold_and_refresh_keep_what_the_user_chose(self) -> None:
-        active.record(21, SPEND)
+        active.record(21, replace(SPEND, happened="First <reading>\nSecond reading", notice="First notice\nSecond notice"))
         page = alerts_page.render(5_000.0).decode()
         probe = """<script>
 (async()=>{
@@ -324,6 +332,9 @@ class AlertsPageTests(unittest.TestCase):
   q('[data-open="21"]').click();
   const detail=q('[data-detail="21"]');
   check(!detail.hidden && detail.previousElementSibling.id==='alert-21','open the detail under its row');
+  check(detail.querySelector('dd.happened').innerText==='First <reading>\\nSecond reading' &&
+        detail.querySelector('dd.quote').innerText==='First notice\\nSecond notice',
+   'show each line in What happened and Notice');
   q('[data-filter="red"]').click();
   await refresh();
   check(q('[data-filter="red"]').getAttribute('aria-pressed')==='true' && shownRows().length===1,'keep the filter after a refresh');

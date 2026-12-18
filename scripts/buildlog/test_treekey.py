@@ -77,6 +77,25 @@ class TreeKeyTests(unittest.TestCase):
         self.assertEqual(key(self.clone), self.clean)
         self.assertEqual(key(self.repo / "src"), self.clean)
 
+    def test_an_unread_key_names_the_reason(self) -> None:
+        outside = self.base / "outside"
+        outside.mkdir()
+        unread = treekey.read_tree_key(str(outside))
+        assert isinstance(unread, treekey.KeyUnread)
+        self.assertRegex(unread.reason, r"^git (rev-parse|status) .*exited 128: fatal: not a git repository")
+        self.assertIsNone(treekey.tree_key(str(outside)))
+        _ = (self.repo / "README").write_text("changed\n")
+        with patch.object(treekey, "content", side_effect=PermissionError(13, "Permission denied", "README")):
+            unread = treekey.read_tree_key(str(self.repo))
+        self.assertEqual(unread, treekey.KeyUnread("a changed file cannot be read: [Errno 13] Permission denied: 'README'"))
+
+    def test_a_git_past_the_deadline_names_the_timeout(self) -> None:
+        with patch.object(treekey, "GIT_TIMEOUT_S", 0.2):
+            slow = subprocess.Popen(["git", "--no-optional-locks", "-C", str(self.repo), "status", "--porcelain"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            with patch.object(slow, "communicate", side_effect=subprocess.TimeoutExpired(slow.args, 0.2)):
+                self.assertEqual(treekey.finish_or_reason([slow]), treekey.KeyUnread("git status --porcelain did not end in 0.2 s"))
+
     def test_modified_file(self) -> None:
         source = self.repo / "src" / "lib.rs"
         _ = source.write_text("pub fn two() {}\n")

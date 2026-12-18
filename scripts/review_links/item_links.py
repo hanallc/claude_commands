@@ -11,7 +11,7 @@ from types import MappingProxyType
 from urllib.parse import urlencode
 
 from scripts.lib import conf
-from scripts.production import record_store, staff, the_list
+from scripts.production import record_store, staff, list_records
 from scripts.review_links import page_frame
 
 _TAG_END = r"""(?:[^>"']|"[^"]*"|'[^']*')*>"""
@@ -122,7 +122,7 @@ type TagLinkLookup = Callable[[str], str | None]
 NO_ITEM_TARGETS: Mapping[int, ItemLinkTarget] = MappingProxyType({})
 
 
-def item_link_targets(rows: Iterable[the_list.ScannedListRow], members: staff.StaffSnapshot, *,
+def item_link_targets(rows: Iterable[list_records.ScannedListRow], members: staff.StaffSnapshot, *,
                       folder_aliases: Mapping[Path, Sequence[staff.StaffId]]) -> dict[int, ItemLinkTarget]:
     """Prefer the main List. Link a number from another folder only when it is unique."""
     keeper = record_store.configured_list_producer(conf.read_or_repository('console'), members)
@@ -138,7 +138,7 @@ def item_link_targets(rows: Iterable[the_list.ScannedListRow], members: staff.St
     ambiguous: set[int] = set()
     for row in rows:
         item = row.item
-        target = ItemLinkTarget(row.keeper, item.number, item.title, item.state is the_list.ItemState.CLOSED)
+        target = ItemLinkTarget(row.keeper, item.number, item.title, item.state is list_records.ItemState.CLOSED)
         if row.keeper in main_keepers:
             main[item.number] = target
         elif item.number in other:

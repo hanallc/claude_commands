@@ -53,6 +53,10 @@ class StopUnproved(StopFailed):
     """The read cannot prove absence or identify one process to signal."""
 
 
+class IdleRestartBusy(StopFailed):
+    """The session has input or work that prevents an idle restart."""
+
+
 class ClaudeStartState(StrEnum):
     STARTED = "started"
     ALREADY_RUNNING = "already running"

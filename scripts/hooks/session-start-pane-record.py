@@ -19,8 +19,9 @@ from pathlib import Path
 from typing import TypedDict, cast
 from collections.abc import Callable, Mapping
 
+from scripts.production.development_roles import base_kind
 from scripts.agents import pane_record  # noqa: E402
-from scripts.herdr import herdr, herdr_types, pane_launch
+from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch
 from scripts.lib import claude_flags
 from scripts.production import session_staff, staff  # noqa: E402
 from scripts.hooks import staff_session_identity, staff_start  # noqa: E402
@@ -33,18 +34,18 @@ class HookInput(TypedDict, total=False):
     native_family: str
 
 
-def _check_pane_owner(session: str, pane: str) -> herdr.ProvedClaudeForeground:
+def _check_pane_owner(session: str, pane: str) -> pane_reader.ProvedClaudeForeground:
     """Check ownership before the hook changes staff or launch records."""
-    info = herdr.session_socket_request(session, "pane.process_info", pane_id=pane).get("process_info")
-    owner = herdr.foreground_pane_owner(herdr.json_object(info, "Claude hook process info"))
-    if isinstance(owner, herdr.UnprovedForegroundOwner):
+    info = pane_reader.session_socket_request(session, "pane.process_info", pane_id=pane).get("process_info")
+    owner = pane_reader.foreground_pane_owner(pane_reader.json_object(info, "Claude hook process info"))
+    if isinstance(owner, pane_reader.UnprovedForegroundOwner):
         raise herdr_types.HerdrFailure(owner.reason)
-    if not isinstance(owner, herdr.ProvedClaudeForeground):
+    if not isinstance(owner, pane_reader.ProvedClaudeForeground):
         raise herdr_types.HerdrFailure("the pane has no proved Claude owner")
     return owner
 
 
-def _caller_arguments(owner: herdr.ProvedClaudeForeground) -> list[str]:
+def _caller_arguments(owner: pane_reader.ProvedClaudeForeground) -> list[str]:
     """Read the nearest Claude ancestor and require the proved PID."""
     pid = os.getppid()
     for _ in range(pane_record.ANCESTOR_LIMIT):
@@ -69,8 +70,8 @@ def _record_codex(payload: HookInput, pane: str, environment: Mapping[str, str])
     session = environment.get("HERDR_SESSION") or "default"
     client = herdr.Herdr(session)
     info = client.result("pane", "process-info", "--pane", pane).get("process_info")
-    owner = herdr.foreground_pane_owner(herdr.json_object(info, "Codex hook process info"))
-    if not isinstance(owner, herdr.ProvedCodexForeground):
+    owner = pane_reader.foreground_pane_owner(pane_reader.json_object(info, "Codex hook process info"))
+    if not isinstance(owner, pane_reader.ProvedCodexForeground):
         print("session launch observation: the pane has no proved Codex owner", file=sys.stderr)
         return
     pid = os.getppid()
@@ -85,17 +86,17 @@ def _record_codex(payload: HookInput, pane: str, environment: Mapping[str, str])
         print("session launch observation: the Codex ancestor search reached its limit", file=sys.stderr)
         return
     pane_row = client.pane_row(pane)
-    if isinstance(pane_row, herdr.NoPane):
+    if isinstance(pane_row, pane_reader.NoPane):
         print("session launch observation: the Codex pane row is absent", file=sys.stderr)
         return
     try:
-        native = herdr.read_foreground_pane_owner(owner, pane_row)
-    except herdr.CodexPaneStarting:
+        native = pane_reader.read_foreground_pane_owner(owner, pane_row)
+    except pane_reader.CodexPaneStarting:
         if payload.get("source") != "startup":
             print("session launch observation: Codex has not reported its session ID", file=sys.stderr)
             return
         # The proved fresh process called SessionStart before Herdr reported its identity.
-        native = herdr.native_process(owner.pid, "codex", staff.native_id(session_id))
+        native = pane_reader.native_process(owner.pid, "codex", staff.native_id(session_id))
     if native.current_identity != session_id:
         print("session launch observation: the Codex session ID differs from the pane owner", file=sys.stderr)
         return
@@ -119,7 +120,7 @@ def restore_private_claude_role() -> None:
         session = fields.get("session_id")
         if fields.get("source") == "compact" and isinstance(session, str) and session:
             row = staff.local_by_current_session(session)
-            if row is not None and row.kind == "unit" and isinstance(row.run, staff.OpenRun) and active_run(session) is None:
+            if row is not None and base_kind(row.kind) == "unit" and isinstance(row.run, staff.OpenRun) and active_run(session) is None:
                 # Restore the unit instructions for a session with no active run.
                 fields["source"] = ""
     restore = runpy.run_path(str(Path(__file__).with_name("session-start-direct-resume.py")))

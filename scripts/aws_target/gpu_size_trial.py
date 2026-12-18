@@ -9,7 +9,6 @@ import argparse
 import ast
 import base64
 from importlib import import_module
-from inspect import currentframe
 from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import CancelledError, FIRST_EXCEPTION, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager, ExitStack, redirect_stdout, suppress
@@ -46,7 +45,14 @@ from urllib.parse import quote
 from uuid import uuid4
 from xml.etree import ElementTree
 
-from scripts.aws_target import cloud_gate, ledger, machines, run_cost, s3_presign
+from scripts.aws_target import config as aws_config
+from scripts.aws_target.gpu_trial_records import (
+    assigned_gpu_controller_lock, idle_gpu_worker, imported_module_code, open_regular_input,
+    read_assigned_gpu_bookings, cleanup_receipt, gpu_attempt_id, gpu_box, gpu_claim_paths, gpu_execution_lock,
+    host_trial_folder, mapping, online_gpu_attempt_id, read_json, string_list, trial_lock_directory,
+    CLOSURE_CACHE,
+)
+from scripts.aws_target import cloud_gate, cloud_gate_run, gpu_trial_records, ledger, machines, run_cost, s3_presign
 from scripts.aws_target.aws_cli import AwsExecutor, aws_error_code, execute_command
 from scripts.aws_target.aws_target import AwsCli, AwsUnavailable, control_lock, largest_gate_vcpus, spot_quota
 from scripts.aws_target.config import SpendingSettings, gate_deployment, money, read_settings, trial_spot_policy
@@ -63,7 +69,7 @@ from scripts.build_queue.queue_place import QueuePlace, QueuePlaceRefused, Repos
 from scripts.build_targets import target_config
 from scripts.build_targets.execution_transport import HanaGpuNextestTransport
 from scripts.buildlog import repository
-from scripts.lib import conf, process_start, process_stop
+from scripts.lib import build_folders, conf, process_start, process_stop
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.lib.process_group import check_process_group, send_process_group
 from scripts.lib.process_group import _send_checked_group  # pyright: ignore[reportPrivateUsage]
@@ -88,17 +94,9 @@ def _read_guest_source(filename: str) -> str | _GuestSourceUnavailable:
     return _GuestSourceUnavailable()
 
 
-def _imported_gpu_code() -> CodeType:
-    frame = currentframe()
-    try:
-        assert frame is not None and frame.f_back is not None
-        return frame.f_back.f_code
-    finally:
-        del frame
-
-
-_IMPORTED_GPU_CODE = _imported_gpu_code()
+_IMPORTED_GPU_CODE = imported_module_code()
 _GPU_SOURCE = _read_guest_source(_IMPORTED_GPU_CODE.co_filename)
+_RECORD_SOURCE = _read_guest_source(gpu_trial_records.IMPORTED_RECORD_CODE.co_filename)
 _SIGNAL_SOURCE = _read_guest_source(check_process_group.__code__.co_filename)
 
 
@@ -157,11 +155,10 @@ RUN_INSTANCES_REFUSALS = frozenset({
     'UnauthorizedOperation', 'AuthFailure', 'InvalidParameter', 'InvalidParameterValue',
     'InvalidParameterCombination', 'MissingParameter', 'Unsupported', 'InstanceLimitExceeded',
 }) | HANA_GPU_OFFER_REFUSALS
-PREPARED_NAMES = frozenset(('hana-tests.tar.zst', 'closure.export', 'source.tar', 'cargo-home',
-    'runtime.env', 'gpu-trial.nix', 'closure.json', 'request.json', 'manifest.json', 'inventory.json',
-    'gpu_trial_wrapper.py', 'machines', 'prepare.log'))
+PREPARED_INPUT_NAMES = frozenset(('hana-tests.tar.zst', 'closure.export', 'source.tar', 'cargo-home'))
+PREPARED_NAMES = PREPARED_INPUT_NAMES | {'runtime.env', 'gpu-trial.nix', 'closure.json', 'request.json',
+    'manifest.json', 'inventory.json', 'gpu_trial_wrapper.py', 'machines', 'prepare.log'}
 RUN_INPUT_NAMES = ('hana-tests.tar.zst', 'closure.export', 'source.tar', 'payload.tar', 'cargo-home')
-CLOSURE_CACHE = '.closure-cache'
 PUBLIC_NIX_CACHE = 'https://cache.nixos.org'
 PUBLIC_NIX_KEY = 'cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY='
 NARINFO_CACHE = 'verified-narinfo.json'
@@ -400,19 +397,6 @@ class HanaArchiveRunResult(HanaGpuNextestResult):
     storage_cost_usd: float
 
 
-def mapping(value: object) -> dict[str, object]:
-    if not isinstance(value, dict):
-        raise ValueError('Expected an object with text keys')
-    if any(not isinstance(key, str) for key in cast(dict[object, object], value)):
-        raise ValueError('Expected an object with text keys')
-    return cast(dict[str, object], value)
-
-
-def read_json(path: Path) -> dict[str, object]:
-    with open_regular_input(path) as descriptor, os.fdopen(descriptor, encoding='utf-8', closefd=False) as record:
-        return mapping(cast(object, json.load(record)))
-
-
 def write_json(path: Path, value: object) -> None:
     _ = path.write_text(json.dumps(value, indent=2, sort_keys=True) + '\n')
 
@@ -460,12 +444,6 @@ def hana_nextest_limits(request: HanaGpuRequest) -> TrialLimits:
         raise ValueError(missing + ', '.join(request.instance_types))
     return TrialLimits(conf.decimal(source.text('gpu_size_trial_limit_usd')),
                        source.whole('hana_gpu_lifetime_minutes'), maximums)
-
-
-def string_list(value: object) -> tuple[str, ...]:
-    if not isinstance(value, list) or not all(isinstance(item, str) for item in cast(list[object], value)):
-        raise ValueError('The Hana GPU request needs a list of strings')
-    return tuple(cast(list[str], value))
 
 
 def read_test_environment(value: object) -> dict[str, str]:
@@ -666,23 +644,6 @@ def comparison_vcpus(limits: TrialLimits) -> dict[str, int]:
     return counts
 
 
-@contextmanager
-def open_regular_input(path: Path) -> Generator[int]:
-    from stat import S_ISREG
-
-    before = path.lstat()
-    if not S_ISREG(before.st_mode):
-        raise ValueError(f'{path}: expected a regular file without links')
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    try:
-        after = os.fstat(descriptor)
-        if not S_ISREG(after.st_mode) or not os.path.samestat(before, after):
-            raise ValueError(f'{path}: input changed before it could be read')
-        yield descriptor
-    finally:
-        os.close(descriptor)
-
-
 def digest(path: Path) -> str:
     with open_regular_input(path) as descriptor, os.fdopen(descriptor, 'rb', closefd=False) as content:
         return hashlib.file_digest(content, 'sha256').hexdigest()
@@ -784,28 +745,23 @@ def preflight(source: Path, environment: Mapping[str, str], *, guest_only: bool 
     return tools
 
 
-def trial_root() -> Path:
-    return step_estimator.gpu_trial_root()
-
-
-def host_trial_folder(folder: Path) -> Path:
-    """Require a canonical direct child of the host trial root."""
-    root = trial_root().absolute()
-    if any(part.is_symlink() for part in (root, *root.parents)) or root.resolve() != root:
-        raise ValueError('The GPU trial root must be canonical and contain no directory links')
-    path = folder.expanduser().absolute()
-    resolved = path.resolve()
-    if path != resolved or resolved.parent != root or resolved.name in ('.locks', CLOSURE_CACHE):
-        raise ValueError('The host trial folder must be a canonical direct child of the trial root without directory links')
-    return resolved
-
-
 def _trial_entry(folder: Path, path: Path) -> Path:
     folder, path = folder.absolute(), path.absolute()
     if (path == folder or not path.is_relative_to(folder) or path.name == '..'
             or path.parent.resolve() != path.parent):
         raise ValueError(f'Cannot remove {path}: expected an entry below {folder} without linked parents')
     return path
+
+
+def trial_target(name: str) -> build_folders.BuildFolderSpec:
+    return build_folders.BuildFolderSpec(kind='target', parent=build_folders.unit_folder('claude', '.aws'),
+                                        purpose=name, suffix_length=0)
+
+
+def trial_input_folder(folder: Path, record: Mapping[str, object]) -> Path:
+    if record.get('schema') == 3:
+        return build_folders.build_folder_path(trial_target('trial-' + folder.name))
+    return folder
 
 
 def remove_trial_file(folder: Path, path: Path) -> None:
@@ -831,17 +787,6 @@ def remove_trial_folder(folder: Path, path: Path) -> None:
     shutil.rmtree(path)
 
 
-def trial_lock_directory(folder: Path) -> Path:
-    folder = host_trial_folder(folder)
-    key = hashlib.sha256(str(folder).encode()).hexdigest()
-    return folder.parent / '.locks' / key
-
-
-def cleanup_receipt(folder: Path) -> Path:
-    """Keep cleanup evidence when the prepared trial is pruned."""
-    return trial_lock_directory(folder) / 'cleanup-confirmed.json'
-
-
 @contextmanager
 def trial_lock(folder: Path, *, exclusive: bool = False) -> Generator[None]:
     directory = trial_lock_directory(folder)
@@ -858,7 +803,7 @@ def trial_lock(folder: Path, *, exclusive: bool = False) -> Generator[None]:
 def held_trial(folder: Path) -> Generator[None]:
     folder = host_trial_folder(folder)
     with ExitStack() as held:
-        with control_lock(trial_root()):
+        with control_lock(aws_config.gpu_trial_root()):
             if not folder.is_dir() or folder.is_symlink():
                 raise ValueError('The trial folder is absent or is a directory link')
             _ = held.enter_context(trial_lock(folder))
@@ -869,14 +814,14 @@ def held_trial(folder: Path) -> Generator[None]:
 def new_trial(folder: Path, *, prune_previous: bool = True, region: PinValue = UNPINNED) -> Generator[None]:
     """Reserve a trial folder and check the existing claims before preparation."""
     folder = host_trial_folder(folder)
-    root = trial_root()
+    root = aws_config.gpu_trial_root()
     with ExitStack() as held:
         with control_lock(root):
             if folder.exists() or folder.is_symlink():
                 raise FileExistsError('The new trial folder already exists: ' + str(folder))
             if isinstance(region, Pinned) or prune_previous:
                 claims = tuple(held for held in claim_state.read_claims(gpu_claim_paths())
-                               if held.record.get('cleanup_pending') or not gpu_claim_owner_ended(held.record))
+                               if held.record.get('cleanup_pending') or not gpu_trial_records.gpu_claim_owner_ended(held.record))
                 if isinstance(region, Pinned) and region.value in full_gpu_regions(claims, folder.name):
                     raise ValueError(f'The Hana GPU region {region.value} is busy')
             else:
@@ -905,9 +850,9 @@ def new_trial(folder: Path, *, prune_previous: bool = True, region: PinValue = U
         yield
 
 
-def report_kept_run_inputs(folder: Path, reason: str) -> None:
+def report_kept_run_inputs(inputs: Path, reason: str) -> None:
     for name in RUN_INPUT_NAMES:
-        print(f'kept for a manual removal list: {folder / name} (gpu_size_trial, {reason})', file=sys.stderr)
+        print(f'kept for a manual removal list: {inputs / name} (gpu_size_trial, {reason})', file=sys.stderr)
 
 
 def require_cleanup_trial(folder: Path, trial_id: str, *, allow_unreadable_record: bool = False) -> None:
@@ -1000,6 +945,7 @@ class ValidatedManifestIdentity:
     trial_id: str
     sha256: str
     file_version: tuple[int, int, int, int, int]
+    inputs: Path
 
     def cleanup_authorization(self) -> dict[str, object]:
         return {'trial': self.trial_id, 'manifest_sha256': self.sha256}
@@ -1024,10 +970,12 @@ def closure_root_key(roots: Sequence[str]) -> str:
     return hashlib.sha256(json.dumps(sorted(set(roots))).encode()).hexdigest()
 
 
-def is_cached_closure(folder: Path, status: os.stat_result) -> bool:
+def is_cached_closure(folder: Path, inputs: Path, status: os.stat_result) -> bool:
     """Check that the trial links to the export for its saved export paths."""
     cache = folder.parent / CLOSURE_CACHE
     try:
+        if inputs != folder:
+            cache = build_folders.build_folder_path(trial_target('closure-cache'))
         closure = read_json(folder / 'closure.json')
         paths = string_list(closure['export_paths'] if 'export_paths' in closure else closure['roots'])
         entry = cache / closure_root_key(paths)
@@ -1046,10 +994,11 @@ def payload_removal_problem(file_mode: int) -> str:
 
 def validate_run_input_removal(folder: Path, identity: ValidatedManifestIdentity) -> None:
     refused: list[str] = []
+    inputs = identity.inputs
     for name in RUN_INPUT_NAMES:
-        path = folder / name
+        path = inputs / name
         try:
-            status = _trial_entry(folder, path).lstat()
+            status = _trial_entry(inputs, path).lstat()
             mode = status.st_mode
             if name == 'cargo-home':
                 if not stat.S_ISDIR(mode):
@@ -1058,7 +1007,7 @@ def validate_run_input_removal(folder: Path, identity: ValidatedManifestIdentity
                 raise ValueError(payload_removal_problem(mode))
             elif not stat.S_ISREG(mode):
                 raise ValueError('expected a regular file without links')
-            elif name == 'closure.export' and status.st_nlink > 1 and not is_cached_closure(folder, status):
+            elif name == 'closure.export' and status.st_nlink > 1 and not is_cached_closure(folder, inputs, status):
                 raise ValueError('expected a regular file without links or a link to the cached closure')
         except FileNotFoundError:
             continue
@@ -1066,7 +1015,7 @@ def validate_run_input_removal(folder: Path, identity: ValidatedManifestIdentity
             refused.append(f'{path}: {error}')
     if refused:
         reason = 'run input cleanup refused: ' + ' | '.join(refused)
-        report_kept_run_inputs(folder, reason)
+        report_kept_run_inputs(inputs, reason)
         raise ValueError(reason)
     manifest = folder / 'manifest.json'
     try:
@@ -1075,7 +1024,7 @@ def validate_run_input_removal(folder: Path, identity: ValidatedManifestIdentity
         unchanged = False
     if not unchanged:
         reason = 'The validated manifest changed before input removal'
-        report_kept_run_inputs(folder, reason)
+        report_kept_run_inputs(inputs, reason)
         raise ValueError(reason)
 
 
@@ -1084,11 +1033,15 @@ def remove_run_inputs(folder: Path, at: float, identity: ValidatedManifestIdenti
     validate_run_input_removal(folder, identity)
     authorization = folder / 'inputs-removal-authorized.json'
     cloud_gate.save(authorization, identity.cleanup_authorization())
-    for name in RUN_INPUT_NAMES:
-        if name == 'cargo-home':
-            remove_trial_folder(folder, folder / name)
-        elif name != 'payload.tar':
-            remove_trial_file(folder, folder / name)
+    inputs = identity.inputs
+    if inputs == folder:
+        for name in RUN_INPUT_NAMES:
+            if name == 'cargo-home':
+                remove_trial_folder(folder, folder / name)
+            elif name != 'payload.tar':
+                remove_trial_file(folder, folder / name)
+    elif os.path.lexists(inputs) and not build_folders.remove_build_folder(inputs, repair_access=True):
+        raise OSError(f'Could not remove GPU trial inputs at {inputs}')
     cloud_gate.save(folder / 'inputs-removed.json', {'at': at})
     authorization.unlink(missing_ok=True)
 
@@ -1134,37 +1087,42 @@ def prepare_locked(repo: Path, commit: str, folder: Path,
     """Check external tools, then admit the local preparation worker."""
     folder = host_trial_folder(folder)
     log = folder / 'prepare.log'
+    inputs = folder
     try:
         log.touch()
         limits = hana_nextest_limits(mode) if isinstance(mode, HanaGpuRequest) else settings()
         resolved = checked(['git', 'rev-parse', '--verify', commit + '^{commit}'], repo)
         if not re.fullmatch('[0-9a-f]{40}', resolved):
             raise ValueError('The trial needs a resolved Git commit')
-        source = export_source(repo, resolved, folder)
-        nextest = isinstance(mode, HanaGpuRequest)
-        environment = trial_environment()
-        tools = preflight(source, environment, guest_only=True) if nextest else preflight(source, environment)
-        request: dict[str, object] = {'repo': str(repo), 'commit': resolved, 'tools': tools,
-            'limits': {'limit_usd': str(limits.limit_usd), 'lifetime_minutes': limits.lifetime_minutes,
-                       'spot_max_usd_per_hour': {key: str(value) for key, value in limits.spot_max_usd_per_hour.items()}}}
-        if isinstance(mode, HanaGpuRequest):
-            request['hana_nextest'] = mode.fields()
-        write_json(folder / 'request.json', request)
-        hold = gate.BuildHoldWait()
-        hold.wait_until_free()
-        with preparation_place(repo, source, hold) as place:
+        with build_folders.leased_build_folder(trial_target('trial-' + folder.name)) as inputs:
+            build_folders.mark_folder_use(inputs)
+            source = export_source(repo, resolved, inputs)
+            nextest = isinstance(mode, HanaGpuRequest)
+            environment = trial_environment()
+            tools = preflight(source, environment, guest_only=True) if nextest else preflight(source, environment)
+            request: dict[str, object] = {'repo': str(repo), 'commit': resolved, 'tools': tools,
+                'limits': {'limit_usd': str(limits.limit_usd), 'lifetime_minutes': limits.lifetime_minutes,
+                           'spot_max_usd_per_hour': {key: str(value) for key, value in limits.spot_max_usd_per_hour.items()}}}
+            if isinstance(mode, HanaGpuRequest):
+                request['hana_nextest'] = mode.fields()
+            write_json(folder / 'request.json', request)
+            hold = gate.BuildHoldWait()
             hold.wait_until_free()
-            command = [sys.executable, '-m', 'scripts.aws_target.gpu_size_trial', '--prepare-worker', str(folder)]
-            with log.open('wb') as output:
-                process = place.popen(command, cwd=ROOT, env=os.environ, stdout=output, stderr=subprocess.STDOUT)
-                status = process.wait()
-            if status:
-                raise GateRefused(f'GPU trial preparation failed with exit {status}: {log}')
+            with preparation_place(repo, source, hold) as place:
+                hold.wait_until_free()
+                command = [sys.executable, '-m', 'scripts.aws_target.gpu_size_trial', '--prepare-worker', str(folder)]
+                with log.open('wb') as output:
+                    process = place.popen(command, cwd=ROOT, env=os.environ, stdout=output, stderr=subprocess.STDOUT)
+                    status = process.wait()
+                if status:
+                    raise GateRefused(f'GPU trial preparation failed with exit {status}: {log}')
     except Exception as error:
         _ = host_trial_folder(folder)
         with log.open('a') as output:
             _ = output.write(str(error) + '\n')
         append_failed_nextest_logs(folder)
+        if inputs != folder and not build_folders.remove_build_folder(inputs, repair_access=True):
+            report_kept_run_inputs(inputs, 'preparation failed')
         for path in folder.iterdir():
             if path == log:
                 continue
@@ -1296,7 +1254,7 @@ def nix_toolchain(folder: Path, source: Path, environment: Mapping[str, str], *,
 
 
 def closure_cache_directory(folder: Path) -> Path:
-    """Find or create the directory shared by prepared trials."""
+    """Find or create the state folder for saved checks and the cache lock."""
     cache = host_trial_folder(folder).parent / CLOSURE_CACHE
     cache.mkdir(mode=0o700, exist_ok=True)
     if not stat.S_ISDIR(cache.lstat().st_mode):
@@ -1335,8 +1293,9 @@ class GpuClosurePaths:
 
 
 def classify_closure_paths(folder: Path, paths: Sequence[str], nix: str,
-                           environment: Mapping[str, str]) -> GpuClosurePaths:
+                           environment: Mapping[str, str], *, inputs: Path | None = None) -> GpuClosurePaths:
     """Cache public answers for the store paths in this closure."""
+    work = folder if inputs is None else inputs
     cache = closure_cache_directory(folder)
     answer_file = cache / NARINFO_CACHE
 
@@ -1354,7 +1313,7 @@ def classify_closure_paths(folder: Path, paths: Sequence[str], nix: str,
         answers = read_answers(checked_at)
     missing = [path for path in ordered if path not in answers]
     if missing:
-        with TemporaryDirectory(prefix='narinfo-', dir=folder) as directory:
+        with TemporaryDirectory(prefix='narinfo-', dir=work) as directory:
             query_environment = {**environment, 'XDG_CACHE_HOME': directory}
             with ThreadPoolExecutor(max_workers=16) as queries:
                 verify = partial(nix_accepts_public_path, nix=nix, environment=query_environment)
@@ -1369,12 +1328,17 @@ def classify_closure_paths(folder: Path, paths: Sequence[str], nix: str,
 
 
 def cache_closure_export(folder: Path, nix_store: str, export_paths: Sequence[str],
-                         environment: Mapping[str, str]) -> str:
+                         environment: Mapping[str, str], *, inputs: Path | None = None) -> str:
     """Publish an export with its checksum and link it into the trial."""
-    cache = closure_cache_directory(folder)
-    entry = cache / closure_root_key(export_paths)
+    work = folder if inputs is None else inputs
+    state = closure_cache_directory(folder)
     name = 'closure.export'
-    with control_lock(cache):
+    with control_lock(state), ExitStack() as lease:
+        cache = state
+        if work != folder:
+            cache = lease.enter_context(build_folders.leased_build_folder(trial_target('closure-cache')))
+            build_folders.mark_folder_use(cache)
+        entry = cache / closure_root_key(export_paths)
         if not os.path.lexists(entry):
             with TemporaryDirectory(dir=cache, prefix='.partial-') as staging:
                 pending = Path(staging)
@@ -1398,7 +1362,7 @@ def cache_closure_export(folder: Path, nix_store: str, export_paths: Sequence[st
         # Confirm the directory entries again if a previous sync failed.
         sync_folder(cache)
         sync_folder(cache.parent)
-        os.link(entry / name, folder / name, follow_symlinks=False)
+        os.link(entry / name, work / name, follow_symlinks=False)
     return checksum
 
 
@@ -1409,7 +1373,7 @@ class BuiltGpuSystem:
 
 
 def build_system(folder: Path, source: Path, environment: Mapping[str, str], toolchain: str, *,
-                 hana_nextest: bool = False, with_nvidia: bool = True) -> BuiltGpuSystem:
+                 inputs: Path, hana_nextest: bool = False, with_nvidia: bool = True) -> BuiltGpuSystem:
     """Build the trial system from the deployment host's locked nixpkgs input."""
     nix = environment.get('GPU_TRIAL_NIX', 'nix')
     nix_store = environment.get('GPU_TRIAL_NIX_STORE', 'nix-store')
@@ -1433,8 +1397,8 @@ def build_system(folder: Path, source: Path, environment: Mapping[str, str], too
                      environment=environment)
     roots = checked([nix_store, '--query', '--requisites', system, str(runtime.resolve()), toolchain], folder,
                     environment=environment).splitlines()
-    paths = classify_closure_paths(folder, roots, nix, environment)
-    checksum = cache_closure_export(folder, nix_store, paths.export_paths, environment)
+    paths = classify_closure_paths(folder, roots, nix, environment, inputs=inputs)
+    checksum = cache_closure_export(folder, nix_store, paths.export_paths, environment, inputs=inputs)
     write_json(folder / 'closure.json', {'system': system, 'toolchain': toolchain,
                                         'nixpkgs': nixpkgs, 'roots': roots, **asdict(paths)})
     return BuiltGpuSystem(system, checksum)
@@ -1610,6 +1574,8 @@ def prepare_worker(folder: Path) -> None:
 def prepare_worker_locked(folder: Path) -> None:
     folder = host_trial_folder(folder)
     request = read_json(folder / 'request.json')
+    inputs = (folder if (folder / 'source').is_dir()
+              else build_folders.build_folder_path(trial_target('trial-' + folder.name)))
     repo, commit = Path(str(request['repo'])), str(request['commit'])
     tools = {name: str(path) for name, path in mapping(request['tools']).items()}
     environment = trial_environment()
@@ -1617,7 +1583,7 @@ def prepare_worker_locked(folder: Path) -> None:
     environment['PATH'] = os.pathsep.join(dict.fromkeys(
         [str(Path(path).parent) for name, path in tools.items() if name != 'vulkan_tools']
         + [environment.get('PATH', '')]))
-    source = folder / 'source'
+    source = inputs / 'source'
     mode = nextest_request(request)
     toolchain = nix_toolchain(folder, source, environment, hana_nextest=isinstance(mode, HanaGpuRequest))
     environment.update(GPU_TRIAL_CARGO=toolchain + '/bin/cargo', CARGO=toolchain + '/bin/cargo',
@@ -1627,28 +1593,30 @@ def prepare_worker_locked(folder: Path) -> None:
         verify_hana_nextest(source, version)
     else:
         version = ''
-    cache_dependencies(folder, source, environment)
-    environment['CARGO_HOME'] = str(folder / 'cargo-home')
+    cache_dependencies(inputs, source, environment)
+    environment['CARGO_HOME'] = str(inputs / 'cargo-home')
     prefix = [tools['nix'], 'develop', '--no-write-lock-file', '.#default', '-c']
-    inputs = ['source.tar', 'runtime.env', 'gpu-trial.nix', 'closure.json']
+    artifact_names = ['source.tar', 'runtime.env', 'gpu-trial.nix', 'closure.json']
     if isinstance(mode, HanaGpuRequest):
-        system = build_system(folder, source, environment, toolchain, hana_nextest=True,
+        system = build_system(folder, source, environment, toolchain, inputs=inputs, hana_nextest=True,
                               with_nvidia=mode.quota_class is not ledger.SpotQuotaClass.STANDARD)
     else:
         # Require a hardware GPU before the expensive archive build.
         _ = hardware_vulkan(checked([*prefix, tools['vulkaninfo'], '--summary'], source, environment=environment))
-        tests = archive_tests(folder, source, environment, prefix)
+        tests = archive_tests(inputs, source, environment, prefix)
         write_json(folder / 'inventory.json', {'tests': tests})
         _ = shutil.copyfile(WRAPPER, folder / WRAPPER.name)
-        system = build_system(folder, source, environment, toolchain)
-        inputs += ['hana-tests.tar.zst', 'gpu_trial_wrapper.py', 'inventory.json']
+        system = build_system(folder, source, environment, toolchain, inputs=inputs)
+        artifact_names += ['hana-tests.tar.zst', 'gpu_trial_wrapper.py', 'inventory.json']
         version = checked([*prefix, environment['GPU_TRIAL_CARGO'], 'nextest', '--version'], source, environment=environment)
-    manifest: dict[str, object] = {'schema': 2, 'toolchain_source': 'nix', 'trial': folder.name, 'commit': commit,
+    manifest: dict[str, object] = {'schema': 2 if inputs == folder else 3, 'toolchain_source': 'nix',
+        'trial': folder.name, 'commit': commit,
         'tree': checked([tools['git'], 'rev-parse', commit + '^{tree}'], repo, environment=environment),
         'created': datetime.now(UTC).isoformat(), 'system': system.store_path, 'toolchain': toolchain,
         'rustc': checked([*prefix, environment['RUSTC'], '-Vv'], source, environment=environment),
         'nextest': version, 'limits': request['limits'], 'state': 'preparing',
-        'sha256': {'closure.export': system.closure_sha256, **{name: digest(folder / name) for name in inputs}},
+        'sha256': {'closure.export': system.closure_sha256, **{
+            name: digest((inputs if name in PREPARED_INPUT_NAMES else folder) / name) for name in artifact_names}},
         'locks': {name: digest(source / name) for name in ('Cargo.lock', 'flake.lock')}}
     if isinstance(mode, HanaGpuRequest):
         manifest['hana_nextest'] = mode.fields()
@@ -1657,13 +1625,25 @@ def prepare_worker_locked(folder: Path) -> None:
     write_json(folder / 'manifest.json', manifest)
     if isinstance(mode, GpuSizeComparison):
         _ = host_trial_folder(folder)
-        remove_trial_folder(folder, source)
+        remove_trial_folder(inputs, source)
         source.mkdir()
-        with tarfile.open(folder / 'source.tar') as archive:
+        with tarfile.open(inputs / 'source.tar') as archive:
             archive.extractall(source, filter='data')
-        remove_trial_file(folder, folder / 'archive-nextest.toml')
+        remove_trial_file(inputs, inputs / 'archive-nextest.toml')
         remove_trial_folder(folder, folder / 'toolchain-probe-home')
-        measure_machine(folder, 'natedev', source, environment, prefix=prefix, vulkaninfo=tools['vulkaninfo'])
+        if inputs == folder:
+            measure_machine(folder, 'natedev', source, environment, prefix=prefix, vulkaninfo=tools['vulkaninfo'])
+        else:
+            for name in ('request.json', WRAPPER.name):
+                _ = shutil.copyfile(folder / name, inputs / name)
+            try:
+                measure_machine(inputs, 'natedev', source, environment, prefix=prefix,
+                                vulkaninfo=tools['vulkaninfo'], host=False)
+            finally:
+                if (inputs / 'machines').is_dir():
+                    _ = shutil.move(inputs / 'machines', folder / 'machines')
+                for name in ('request.json', WRAPPER.name):
+                    remove_trial_file(inputs, inputs / name)
     manifest['state'] = 'prepared'
     write_json(folder / 'manifest.json', manifest)
     _ = host_trial_folder(folder)
@@ -1674,6 +1654,8 @@ def prepare_worker_locked(folder: Path) -> None:
             remove_trial_folder(folder, path)
         else:
             remove_trial_file(folder, path)
+    if inputs != folder:
+        remove_trial_folder(inputs, inputs / 'source')
 
 
 @dataclass(frozen=True)
@@ -1804,15 +1786,16 @@ def validate_prepared(folder: Path, *, allow_removed_before_upload: bool = False
             archive = mode.step.archive
             if (manifest['commit'], manifest['tree']) != (archive.commit, archive.tree):
                 raise ValueError('The prepared Hana source differs from the archive source')
-    if manifest.get('schema') != 2 or manifest.get('toolchain_source') != 'nix':
+    if manifest.get('schema') not in (2, 3) or manifest.get('toolchain_source') != 'nix':
         raise ValueError('Prepare the trial again with the Nix toolchain and current GPU system module')
     if manifest.get('state') != 'prepared' or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', str(manifest['trial'])):
         raise ValueError('The trial folder has no completed preparation')
+    inputs = trial_input_folder(folder, manifest)
     receipt = folder / 'inputs-removed.json'
     completed = (receipt.is_file() and not receipt.is_symlink()
-                 and not any(os.path.lexists(folder / name) for name in RUN_INPUT_NAMES))
+                 and not any(os.path.lexists(inputs / name) for name in RUN_INPUT_NAMES))
     encoded = json.dumps(manifest, sort_keys=True).encode()
-    identity = ValidatedManifestIdentity(ledger.text(manifest, 'trial'), hashlib.sha256(encoded).hexdigest(), version)
+    identity = ValidatedManifestIdentity(ledger.text(manifest, 'trial'), hashlib.sha256(encoded).hexdigest(), version, inputs)
     cleanup_started = has_cleanup_authorization(folder, identity) or completed
     online_path = folder / 'online.json'
     allow_missing_run_inputs = allow_removed_before_upload
@@ -1825,16 +1808,16 @@ def validate_prepared(folder: Path, *, allow_removed_before_upload: bool = False
         if Path(name).name != name:
             raise ValueError('The manifest contains an invalid artifact name')
         try:
-            actual = digest(folder / name)
+            actual = digest((inputs if name in RUN_INPUT_NAMES else folder) / name)
         except FileNotFoundError as error:
             if cleanup_started and name in RUN_INPUT_NAMES:
                 if not allow_missing_run_inputs:
                     raise ValueError('The trial inputs were removed before upload; prepare another trial') from error
                 continue
-            report_kept_run_inputs(folder, str(error))
+            report_kept_run_inputs(inputs, str(error))
             raise
         except (OSError, ValueError) as error:
-            report_kept_run_inputs(folder, str(error))
+            report_kept_run_inputs(inputs, str(error))
             raise
         if actual != checksum:
             raise ValueError('The prepared artifact differs from the manifest: ' + name)
@@ -1862,49 +1845,9 @@ def full_gpu_regions(claims: Sequence[claim_state.HeldClaim], trial: str,
     return {region for region, runs in holders.items() if len(runs) >= limit}
 
 
-def gpu_claim_paths() -> claim_state.StatePaths:
-    return claim_state.StatePaths(target_config.ssh_target_state_directory('hana-gpu'), 'hana-gpu', platform='linux')
-
-
-def gpu_claim_owner_ended(record: claim_state.RunRecord) -> bool:
-    running = process_start.process_start(record['pid'])
-    return not isinstance(running, process_start.Unreadable) and running != process_start.Started(record['proc_start'])
-
-
-def _gpu_claim_needs_slot(record: claim_state.RunRecord) -> bool:
-    """Keep the slot until the owner ends and any pending cleanup has proof."""
-    return (not gpu_claim_owner_ended(record) or (bool(record.get('cleanup_pending'))
-            and not assigned_gpu_cleanup_confirmed(record['claim_id'], holder_ended=True)))
-
-
-def live_gpu_claims(paths: claim_state.StatePaths, *, remove_ended: bool = True) -> tuple[claim_state.HeldClaim, ...]:
-    """Read claims that hold slots. Hold the claim lock during this check."""
-    live: list[claim_state.HeldClaim] = []
-    for held in claim_state.read_claims(paths):
-        if _gpu_claim_needs_slot(held.record):
-            live.append(held)
-        elif remove_ended:
-            held.path.unlink()
-    return tuple(live)
-
-
-def read_live_gpu_claims(paths: claim_state.StatePaths) -> tuple[claim_state.HeldClaim, ...]:
-    """Read GPU claims without creating or changing provider state."""
-    try:
-        _ = paths.directory.stat()
-    except FileNotFoundError:
-        return ()
-    with claim_state.shared_lock(paths.lock):
-        return live_gpu_claims(paths, remove_ended=False)
-
-
 def uses_regional_gpu_claim(trial: str) -> bool:
     return any(held.record['claim_id'] == trial and 'gpu_region' in held.record
                for held in claim_state.read_claims(gpu_claim_paths()))
-
-
-def gpu_execution_lock(directory: Path, trial: str) -> Path:
-    return trial_lock_directory(trial_root() / trial) / 'execution' if re.fullmatch(r'[0-9a-f]{32}', trial) else directory
 
 
 @contextmanager
@@ -1943,77 +1886,12 @@ def assigned_gpu_cleanup_pending(trial: str) -> bool:
                    for held in claim_state.read_claims(paths))
 
 
-def _assigned_gpu_controller_lock(directory: Path, trial: str) -> Path:
-    controller = directory / 'gpu-size-trial'
-    path = gpu_execution_lock(controller, trial) / 'controller.lock'
-    return path if path.is_file() else controller / 'controller.lock'
-
-
-@contextmanager
-def _idle_gpu_worker(lock_path: Path) -> Generator[None]:
-    with ExitStack() as worker:
-        try:
-            lock = worker.enter_context(lock_path.open('rb'))
-        except FileNotFoundError:
-            pass
-        else:
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        yield
-
-
-def _read_assigned_gpu_bookings(directory: Path, trial: str) -> tuple[ledger.GateReservation, ...]:
-    return tuple(row for row in ledger.CostLedger(directory).read_snapshot().gate_reservations
-                 if isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == trial)
-
-
-def assigned_gpu_cleanup_confirmed(trial: str, *, holder_ended: bool = False,
-                                  require_cleanup_record: bool = False) -> bool:
-    """Read the exact trial's cleanup evidence without waiting for the worker."""
-    if not re.fullmatch(r'[0-9a-f]{32}', trial):
-        return False
-    directory = target_config.ssh_target_state_directory('aws')
-    try:
-        lock_path = _assigned_gpu_controller_lock(directory, trial)
-        with _idle_gpu_worker(lock_path):
-            try:
-                if read_json(cleanup_receipt(trial_root() / trial)) == {'trial': trial}:
-                    return True
-            except (OSError, ValueError):
-                pass
-            rows = _read_assigned_gpu_bookings(directory, trial)
-            # The worker marks cleanup pending under its execution lock before it books a box.
-            regional = lock_path.parent != directory / 'gpu-size-trial'
-            has_evidence = bool(rows) or (not require_cleanup_record and (holder_ended or regional))
-            return has_evidence and all(not ledger.gate_is_open(row) for row in rows)
-    except (OSError, ValueError):
-        return False
-
-
-def settled_gpu_attempt_never_booked(trial: str) -> bool:
-    """Check the provider records after the queue confirms the exact attempt closed."""
-    paths = gpu_claim_paths()
-    directory = target_config.ssh_target_state_directory('aws')
-    with claim_state.shared_lock(paths.lock):
-        # The worker must mark the claim under this lock before it can book a box.
-        if any(held.record['claim_id'] == trial for held in claim_state.read_claims(paths)):
-            return False
-        try:
-            return not _read_assigned_gpu_bookings(directory, trial)
-        except ledger.LedgerUnavailable:
-            # A closed attempt can precede the first booking in the ledger.
-            try:
-                _ = ledger.CostLedger(directory).path.lstat()
-            except FileNotFoundError:
-                return True
-            return False
-
-
 def request_assigned_gpu_cleanup(trial: str) -> None:
     """Request reconciliation for a retained GPU claim without waiting for cleanup."""
     try:
         directory = target_config.ssh_target_state_directory('aws')
-        with _idle_gpu_worker(_assigned_gpu_controller_lock(directory, trial)):
-            rows = _read_assigned_gpu_bookings(directory, trial)
+        with idle_gpu_worker(assigned_gpu_controller_lock(directory, trial)):
+            rows = read_assigned_gpu_bookings(directory, trial)
         now = int(time.time())
         if not any(cloud_gate.cleanup_due(row, now) for row in rows):
             return
@@ -2023,14 +1901,14 @@ def request_assigned_gpu_cleanup(trial: str) -> None:
         cloud_gate.start_reconcile_service(cloud_gate.reconcile_command(directory, start_only=True),
             cloud_gate.settings().number('api_timeout_s'), existing_unit='cloud-gate-reconcile')
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, ArithmeticError, subprocess.SubprocessError) as error:
-        cloud_gate.warn_reconcile_start_once(trial, error)
+        cloud_gate_run.warn_reconcile_start_once(trial, error)
 
 
 def stop_assigned_gpu_service(trial: str) -> int:
     command = ['systemctl', '--user']
     if not assigned_gpu_cleanup_pending(trial):
         command.append('--no-block')
-    elif assigned_gpu_cleanup_confirmed(trial):
+    elif gpu_trial_records.assigned_gpu_cleanup_confirmed(trial):
         return 0
     unit = gpu_service_name(trial) + '.service'
     stopped = subprocess.run([*command, 'stop', unit], stderr=subprocess.PIPE, text=True, check=False,
@@ -2052,7 +1930,7 @@ def start_service(folder: Path, directory: Path, settings_path: Path,
         arguments = ['--worker', str(folder), '--directory', str(directory), '--settings', str(settings_path)]
         if assigned:
             arguments.append('--assigned')
-        command = cloud_gate.service_command('scripts.aws_target.gpu_size_trial', arguments, gpu_service_name(trial))
+        command = cloud_gate_run.service_command('scripts.aws_target.gpu_size_trial', arguments, gpu_service_name(trial))
         if assigned and 'BUILD_TARGETS_STATE_DIR' in os.environ:
             command.insert(1, f'--setenv=BUILD_TARGETS_STATE_DIR={target_config.build_targets_state_root()}')
         if isinstance(nextest_request(prepared.fields), HanaGpuRequest):
@@ -2674,6 +2552,12 @@ def _verified_guest_definitions() -> str:
         raise _guest_source_error(filename)
     assert isinstance(_GPU_SOURCE, str)
     gpu = _guest_definitions(_GPU_SOURCE, tree)
+    record_code = gpu_trial_records.IMPORTED_RECORD_CODE
+    record_tree, compiled = _compile_guest_source(_RECORD_SOURCE, record_code.co_filename)
+    if not _same_guest_code(compiled, record_code):
+        raise _guest_source_error(record_code.co_filename)
+    assert isinstance(_RECORD_SOURCE, str)
+    records = _guest_definitions(_RECORD_SOURCE, record_tree)
     signal_file = check_process_group.__code__.co_filename
     tree, compiled = _compile_guest_source(_SIGNAL_SOURCE, signal_file)
     functions = (check_process_group, _send_checked_group, send_process_group)
@@ -2681,15 +2565,17 @@ def _verified_guest_definitions() -> str:
         _check_signal_source(tree, compiled, function)
     assert isinstance(_SIGNAL_SOURCE, str)
     signals = _guest_definitions(_SIGNAL_SOURCE, tree)
-    names = ('mapping', 'read_json', 'write_json', 'open_regular_input', 'digest', 'checked', 'hardware_vulkan',
+    record_names = ('mapping', 'read_json', 'open_regular_input', 'string_list')
+    names = ('write_json', 'digest', 'checked', 'hardware_vulkan',
              'trial_environment', '_trial_entry', 'remove_trial_folder', 'archive_arguments', 'junit_config',
-             'no_publish', 'gpu_output_sizes', 'measure_machine', 'string_list', 'verify_hana_nextest',
+             'no_publish', 'gpu_output_sizes', 'measure_machine', 'verify_hana_nextest',
              'gpu_memory_sample', '_record_gpu_progress_sent', 'upload_gpu_progress', 'gpu_test_counts',
              'GpuCargoProgress', 'upload_final_gpu_progress',
              'read_test_environment', 'aws_timestamp', 'toml_value', 'hana_junit_arguments', 'record_junit_start',
              'archive_transfer', 'archive_part_count', 'download_hana_archive', 'upload_hana_archive_parts',
              'upload_hana_archive', 'wait_for_measured_cargo', 'run_hana_nextest')
-    return '\n'.join([*(gpu[name] for name in names), *(signals[function.__name__] for function in functions)])
+    return '\n'.join([*(records[name] for name in record_names), *(gpu[name] for name in names),
+                      *(signals[function.__name__] for function in functions)])
 
 
 def guest_program(*, require_hardware_vulkan: bool = True) -> str:
@@ -3105,10 +2991,11 @@ class GpuClosureCopyBudgetStop(ValueError):
 
 def saved_shared_inputs(folder: Path, online: dict[str, object], manifest: dict[str, object]) -> list[SharedGpuInput]:
     hashes = mapping(manifest['sha256'])
-    inputs = [SharedGpuInput('closure.export', folder / 'closure.export', ledger.text(hashes, 'closure.export'))]
+    work = trial_input_folder(folder, manifest)
+    inputs = [SharedGpuInput('closure.export', work / 'closure.export', ledger.text(hashes, 'closure.export'))]
     if 'cargo_home_sha256' in online:
-        inputs += [SharedGpuInput('source.tar', folder / 'source.tar', ledger.text(hashes, 'source.tar')),
-                   SharedGpuInput('cargo-home.tar', folder / 'cargo-home', ledger.text(online, 'cargo_home_sha256'))]
+        inputs += [SharedGpuInput('source.tar', work / 'source.tar', ledger.text(hashes, 'source.tar')),
+                   SharedGpuInput('cargo-home.tar', work / 'cargo-home', ledger.text(online, 'cargo_home_sha256'))]
     return inputs
 
 
@@ -3117,13 +3004,26 @@ def shared_inputs_cover_stop(online: dict[str, object], stop_at: int) -> bool:
 
 
 @contextmanager
-def trial_payload(folder: Path, staging: Path, *, replacement: bool) -> Generator[tuple[Path, BinaryIO]]:
+def trial_upload_folder(folder: Path, inputs: Path, prefix: str) -> Generator[Path]:
+    with ExitStack() as lease:
+        if inputs != folder:
+            spec = trial_target('trial-' + folder.name)
+            scope = (build_folders.leased_build_folder(spec) if os.path.lexists(inputs)
+                     else build_folders.temporary_build_folder(spec))
+            inputs = lease.enter_context(scope)
+            build_folders.mark_folder_use(inputs)
+        with TemporaryDirectory(prefix=prefix, dir=inputs) as directory:
+            yield Path(directory)
+
+
+@contextmanager
+def trial_payload(folder: Path, inputs: Path, staging: Path, *, replacement: bool) -> Generator[tuple[Path, BinaryIO]]:
     if replacement:
         payload = staging / 'payload.tar'
         with payload.open('xb') as stream:
             yield payload, stream
         return
-    payload = folder / 'payload.tar'
+    payload = inputs / 'payload.tar'
     descriptor = os.open(payload, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, 'wb') as stream:
         created = os.fstat(stream.fileno())
@@ -3137,7 +3037,7 @@ def trial_payload(folder: Path, staging: Path, *, replacement: bool) -> Generato
                 pass
             else:
                 if os.path.samestat(created, current):
-                    remove_trial_file(folder, payload)
+                    remove_trial_file(inputs, payload)
                 else:
                     print(f'kept for a manual removal list: {payload} (gpu_size_trial, payload changed)', file=sys.stderr)
 
@@ -3357,13 +3257,6 @@ def s3_expiration(metadata: dict[str, object]) -> datetime:
     return expiration
 
 
-def gpu_attempt_id(trial_id: str, size: str, region: str = '', zone: str = '') -> str:
-    parts = (trial_id, size, region) if region else (trial_id, size)
-    if zone:
-        parts += (zone,)
-    return hashlib.sha256(':'.join(parts).encode()).hexdigest()
-
-
 def aws_timestamp(aws_time: object) -> float | Literal['unreported']:
     if isinstance(aws_time, str):
         try:
@@ -3437,23 +3330,6 @@ class GpuLaunchTimeRecorder:
                                 cloud_gate.save(pending.path, pending.report)
                                 self.pending = replace(pending, report_saved=True)
                     return
-
-
-def online_gpu_attempt_id(online: dict[str, object], size: str) -> str:
-    if 'selected_attempt' in online:
-        return ledger.text(online, 'selected_attempt')
-    # Older quota retries use the region alone in the attempt ID.
-    region = ledger.text(online, 'region') if online.get('quota_refused_regions') else ''
-    return gpu_attempt_id(ledger.text(online, 'trial'), size, region)
-
-
-def gpu_box(folder: Path, trial_id: str, size: str, attempt: str) -> Path:
-    box = folder / 'boxes' / size
-    if attempt == gpu_attempt_id(trial_id, size):
-        return box
-    if not re.fullmatch(r'[a-f0-9]{64}', attempt):
-        raise ValueError('The GPU attempt ID is invalid')
-    return box / attempt
 
 
 def comparison_has_all_outcomes(folder: Path, online: dict[str, object]) -> bool:
@@ -3706,10 +3582,10 @@ class GpuTrialWorker:
 
     def earlier_gpu_bookings(self, trial_id: str, *, legacy_only: bool = False) -> tuple[ledger.GateReservation, ...]:
         directory = self.gates.book.directory
-        return tuple(row for row in self.gates.book.read_snapshot().gate_reservations
+        return tuple(row for row in self.gates.book.read_open_gate_evidence().gate_reservations
                      if isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id != trial_id
                      and ledger.gate_is_open(row)
-                     and (not legacy_only or _assigned_gpu_controller_lock(directory, row.trial.trial_id).parent
+                     and (not legacy_only or assigned_gpu_controller_lock(directory, row.trial.trial_id).parent
                           == directory / 'gpu-size-trial'))
 
     def earlier_gpu_trial_open(self, trial_id: str) -> bool:
@@ -3752,11 +3628,11 @@ class GpuTrialWorker:
                                    ) -> EligibleHanaGpuOffer | NoEligibleHanaGpuOffer:
         paths = gpu_claim_paths()
         with claim_state.locked(paths.lock):
-            claims = live_gpu_claims(paths)
+            claims = gpu_trial_records.live_gpu_claims(paths)
             for held in claims:
                 record = held.record
                 if record['claim_id'] == trial and 'remote_host' in record and 'gpu_region' in record:
-                    blocked = full_gpu_regions(claims, trial, self.gates.book.read_snapshot().gate_reservations)
+                    blocked = full_gpu_regions(claims, trial, self.gates.book.read_open_gate_evidence().gate_reservations)
                     if isinstance(request.region, Pinned) and request.region.value in blocked:
                         raise ValueError(f'The Hana GPU region {request.region.value} is busy')
 
@@ -4009,10 +3885,10 @@ class GpuTrialWorker:
         _ = self.gates.regional_api(bucket.region).call('get-object', '--bucket', bucket.name, '--key', key, str(path),
                                 service='s3api', timeout_s=timeout_s)
 
-    def add_legacy_inputs(self, archive: tarfile.TarFile, folder: Path, staging: Path, online: dict[str, object],
+    def add_legacy_inputs(self, archive: tarfile.TarFile, inputs: Path, staging: Path, online: dict[str, object],
                           *, source_hash: str, lifetime_s: int, s3_checks: int) -> None:
-        source = folder / 'source.tar'
-        cargo = folder / 'cargo-home'
+        source = inputs / 'source.tar'
+        cargo = inputs / 'cargo-home'
         if source.is_file() and cargo.is_dir():
             archive.add(source, arcname=source.name)
             archive.add(cargo, arcname=cargo.name)
@@ -4406,6 +4282,7 @@ class GpuTrialWorker:
         folder = host_trial_folder(folder)
         online_path = folder / 'online.json'
         manifest = read_json(folder / 'manifest.json')
+        inputs_folder = trial_input_folder(folder, manifest)
         hashes = mapping(manifest['sha256'])
         mode = nextest_request(manifest)
         comparison = isinstance(mode, GpuSizeComparison)
@@ -4430,7 +4307,8 @@ class GpuTrialWorker:
         missing_region = 'bucket_region' not in online
         _ = online.setdefault('bucket_region', self.gates.api.region)
         if uploaded and (comparison or online.get('guest_sha256') == guest_hash):
-            self.repack_uploaded_payload(folder, online, closure_bytes, public_bytes, current_guest=guest_bytes)
+            self.repack_uploaded_payload(folder, online, closure_bytes, public_bytes, current_guest=guest_bytes,
+                                         inputs=inputs_folder)
             if missing_region:
                 save_online_trial(online_path, online)
             return
@@ -4444,11 +4322,10 @@ class GpuTrialWorker:
             payload_names += ['inventory.json', 'gpu_trial_wrapper.py']
         legacy = uploaded and 'cargo_home_sha256' not in online
         before_upload = partial(record_upload_attempt, online_path, online)
-        with TemporaryDirectory(prefix='upload-', dir=folder) as directory, ExitStack() as shared_staging:
-            staging = Path(directory)
+        with trial_upload_folder(folder, inputs_folder, 'upload-') as staging, ExitStack() as shared_staging:
             guest_path = staging / 'guest.py'
             _ = guest_path.write_text(guest, encoding='utf-8')
-            with trial_payload(folder, staging, replacement=uploaded) as (payload, stream):
+            with trial_payload(folder, inputs_folder, staging, replacement=uploaded) as (payload, stream):
                 lifetime_s = ledger.instant(online, 'lifetime_minutes') * 60
                 prefix = GPU_TRIAL_REQUEST_PREFIX + ledger.text(online, 'trial')
                 uploads: list[SharedGpuInput] = []
@@ -4477,17 +4354,17 @@ class GpuTrialWorker:
                 else:
                     _ = self.trial_upload_timeout(online, lifetime_s, 2, s3_checks=len(GPU_SHARED_INPUTS))
                     cargo = staging / 'cargo-home.tar'
-                    archive_cargo_home(folder / 'cargo-home', cargo)
+                    archive_cargo_home(inputs_folder / 'cargo-home', cargo)
                     cargo_hash = digest(cargo)
                     hashes['cargo-home.tar'] = cargo_hash
                     last_stop_at = (ledger.instant(online, 'stop_at') if 'stop_at' in online else
                                     int(self.gates.clock()) + lifetime_s * len(string_list(online['types'])))
-                    inputs = [SharedGpuInput(name, cargo if name == cargo.name else folder / name,
+                    inputs = [SharedGpuInput(name, cargo if name == cargo.name else inputs_folder / name,
                                              ledger.text(hashes, name)) for name in GPU_SHARED_INPUTS]
                     objects = {entry.key: entry.checksum for entry in inputs}
                     if comparison:
                         archive_key = prefix + '/' + HANA_ARCHIVE_NAME
-                        other_uploads.append((archive_key, folder / HANA_ARCHIVE_NAME))
+                        other_uploads.append((archive_key, inputs_folder / HANA_ARCHIVE_NAME))
                         objects[archive_key] = ledger.text(hashes, HANA_ARCHIVE_NAME)
                     confirmation.update(bucket=asdict(gpu_input_bucket(online)), objects=objects)
                     shared_fields.update(closure_by_sha256=True, cargo_home_sha256=cargo_hash,
@@ -4495,7 +4372,7 @@ class GpuTrialWorker:
                                          shared_inputs_valid_through=last_stop_at)
                     if comparison:
                         mapping(shared_fields['bundle_sizes'])[HANA_ARCHIVE_NAME] = (
-                            folder / HANA_ARCHIVE_NAME).stat().st_size
+                            inputs_folder / HANA_ARCHIVE_NAME).stat().st_size
                     uploads, regional_closure = self.prepare_shared_transfers(folder, online, inputs, shared_staging,
                                                                               last_stop_at=last_stop_at)
                 hashes.update({'guest.py': guest_hash, 'closure.json': closure_hash})
@@ -4506,7 +4383,7 @@ class GpuTrialWorker:
                     for name in payload_names:
                         archive.add(folder / name, arcname=name)
                     if legacy:
-                        self.add_legacy_inputs(archive, folder, staging, online,
+                        self.add_legacy_inputs(archive, inputs_folder, staging, online,
                                                source_hash=ledger.text(hashes, 'source.tar'),
                                                lifetime_s=lifetime_s, s3_checks=s3_checks_after_upload)
                     add_payload_member(archive, 'closure.json', closure_bytes)
@@ -4544,7 +4421,7 @@ class GpuTrialWorker:
                 online.update(saved)
 
     def repack_uploaded_payload(self, folder: Path, online: dict[str, object],
-                                closure_bytes: bytes, public_bytes: bytes, *, current_guest: bytes) -> None:
+                                closure_bytes: bytes, public_bytes: bytes, *, current_guest: bytes, inputs: Path) -> None:
         bucket = gpu_input_bucket(online)
         lifetime_s = ledger.instant(online, 'lifetime_minutes') * 60
         closure_hash = hashlib.sha256(closure_bytes).hexdigest()
@@ -4554,10 +4431,10 @@ class GpuTrialWorker:
             saved_closure_hash = mapping(read_json(folder / 'manifest.json')['sha256']).get('closure.json')
         repack = saved_closure_hash != closure_hash or online.get('public_paths_sha256') != public_hash
         timeout = self.trial_upload_timeout(online, lifetime_s, 3 if repack else 1)
-        with TemporaryDirectory(prefix='repack-', dir=folder) as directory:
-            old_payload = Path(directory) / 'saved.tar'
-            payload = Path(directory) / 'payload.tar'
-            manifest_path = Path(directory) / 'manifest.json'
+        with trial_upload_folder(folder, inputs, 'repack-') as directory:
+            old_payload = directory / 'saved.tar'
+            payload = directory / 'payload.tar'
+            manifest_path = directory / 'manifest.json'
             self.download_trial_object(bucket, gpu_trial_input_key(online, 'payload.tar'), old_payload, timeout_s=timeout)
             if digest(old_payload) != ledger.text(online, 'payload_sha256'):
                 raise ValueError('The uploaded GPU payload differs from its saved SHA-256')
@@ -4741,7 +4618,7 @@ class GpuTrialWorker:
                     self.upload(bucket, key + '.upload.json', path, GPU_PROGRESS_UPLOAD_TIMEOUT_SECONDS)
 
     def open_trial_bookings(self, trial_id: str) -> list[ledger.GateReservation]:
-        return [reservation for reservation in self.gates.book.read_snapshot().gate_reservations
+        return [reservation for reservation in self.gates.book.read_open_gate_evidence().gate_reservations
                 if isinstance(reservation.trial, ledger.GateTrialBudget)
                 and reservation.trial.trial_id == trial_id and ledger.gate_is_open(reservation)]
 
@@ -5073,7 +4950,7 @@ class GpuTrialWorker:
             return False
         size, = string_list(online['types'])
         attempt = online_gpu_attempt_id(online, size)
-        return any(row.attempt == attempt for row in self.gates.book.read_snapshot().gate_reservations)
+        return self.gates.book.read_gate_booking(attempt) is not None
 
     def execute(self, folder: Path, deployment: dict[str, object], *, assigned: bool = False) -> None:
         folder = host_trial_folder(folder)
@@ -5159,8 +5036,7 @@ class GpuTrialWorker:
                     online['offerings'] = {size: [row['zone'] for row in ledger.rows(offerings, size)] for size in offerings}
                 cloud_gate.save(path, online)
         else:
-            if any(isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == manifest['trial']
-                   for row in self.gates.book.read_snapshot().gate_reservations):
+            if self.gates.book.read_trial_bookings(str(manifest['trial'])):
                 raise ValueError('The trial already has bookings; resume its original trial folder')
             root_gib = cloud_gate.settings().whole('gpu_size_trial_root_gib')
             selection: dict[str, object] = {}
@@ -5211,10 +5087,7 @@ class GpuTrialWorker:
         refused_regions = list(string_list(online.get('quota_refused_regions', [])))
         first_wait_stop = int(self.gates.clock()) + ledger.instant(online, 'lifetime_minutes') * 60
         if not starting_trial:
-            bookings = [
-                row for row in self.gates.book.read_snapshot().gate_reservations
-                if isinstance(row.trial, ledger.GateTrialBudget) and row.trial.trial_id == trial_id
-            ]
+            bookings = self.gates.book.read_trial_bookings(trial_id)
             if bookings:
                 online['stop_at'] = bookings[0].expires - HANA_EXPIRY_MARGIN_SECONDS
             elif 'capacity_round' not in online:
@@ -5320,7 +5193,7 @@ class GpuTrialWorker:
                 save_online_trial(path, online)
 
     def prepare_launch_inputs(self, folder: Path, deployment: dict[str, object], online: dict[str, object],
-                              mode: HanaGpuRequest | GpuSizeComparison, region: str) -> None:
+                              mode: HanaGpuRequest | GpuSizeComparison, region: str, *, inputs: Path) -> None:
         path = folder / 'online.json'
         home = GpuTrialBucket(ledger.text(deployment, 'bucket'), self.gates.api.region)
         if 'bucket' in online and 'bucket_region' in online:
@@ -5332,9 +5205,9 @@ class GpuTrialWorker:
             _ = online.setdefault('upload_started', False)
         if 'bucket' not in online or online.get('input_bucket_pending') or saved != home:
             target = region if saved == home or online.get('input_bucket_pending') else saved.region
-            local_inputs = ((folder / 'cargo-home').is_dir()
-                            and all((folder / name).is_file() for name in ('closure.export', 'source.tar'))
-                            and (not isinstance(mode, GpuSizeComparison) or (folder / HANA_ARCHIVE_NAME).is_file()))
+            local_inputs = ((inputs / 'cargo-home').is_dir()
+                            and all((inputs / name).is_file() for name in ('closure.export', 'source.tar'))
+                            and (not isinstance(mode, GpuSizeComparison) or (inputs / HANA_ARCHIVE_NAME).is_file()))
             if online.get('uploaded') and not local_inputs:
                 target = saved.region
             bucket = self.prepare_input_bucket(home, ledger.text(online, 'deployment_id'), target,
@@ -5372,8 +5245,7 @@ class GpuTrialWorker:
             box = gpu_box(folder, trial_id, size, attempt)
             box.mkdir(parents=True, exist_ok=True)
             result_path = box / 'result.json'
-            reservations = self.gates.book.read_snapshot().gate_reservations
-            previous = next((row for row in reservations if row.attempt == attempt), None)
+            previous = self.gates.book.read_gate_booking(attempt)
             if isinstance(mode, GpuSizeComparison) and previous is not None:
                 if not self.recover_comparison_box(folder, box, trial_id, previous):
                     return
@@ -5405,8 +5277,8 @@ class GpuTrialWorker:
                     raise ValueError('The previous GPU box termination remains unconfirmed')
                 if (isinstance(previous.state, (ledger.GateLaunchPending, ledger.GateAbsent))
                         and not (box / 'launch.json').exists() and not (box / 'finished.json').exists()
-                        and any(row.attempt == attempt and isinstance(row.state, ledger.GateAbsent)
-                                for row in self.gates.book.read_snapshot().gate_reservations)):
+                        and (saved := self.gates.book.read_gate_booking(attempt)) is not None
+                        and isinstance(saved.state, ledger.GateAbsent)):
                     reason = 'The saved booking did not send a launch request'
                     cloud_gate.save(result_path, {'capacity_refusal': HANA_OFFER_CHANGED, 'reason': reason})
                     raise HanaOfferChanged(reason)
@@ -5466,7 +5338,8 @@ class GpuTrialWorker:
                     raise HanaArchiveRegionMismatch(saved_region, region)
             try:
                 if not inputs_ready:
-                    self.prepare_launch_inputs(folder, deployment, online, mode, region)
+                    self.prepare_launch_inputs(folder, deployment, online, mode, region,
+                                               inputs=trial_input_folder(folder, manifest))
                     inputs_ready = True
                 self.gates.charges()
                 lifetime = int(str(online['lifetime_minutes'])) * 60
@@ -5535,7 +5408,8 @@ class GpuTrialWorker:
                         metadata = self.gates.regional_api(bucket.region).call(
                             'head-object', '--bucket', bucket.name, '--key', key, service='s3api')
                         size_bytes += ledger.nonnegative_integer(metadata, 'ContentLength')
-            elif regional_copy and not any(row.attempt == regional_copy.get('attempt') for row in reservations):
+            elif regional_copy and not (isinstance(copied := regional_copy.get('attempt'), str)
+                                        and self.gates.book.read_gate_booking(copied) is not None):
                 size_bytes = ledger.nonnegative_integer(regional_copy, 'size_bytes')
                 if 'usd' in regional_copy:
                     transfer = ledger.GpuBundleTransfer(size_bytes, money(ledger.text(regional_copy, 'usd')))
@@ -5810,7 +5684,7 @@ def online_main(arguments: Sequence[str]) -> int:
                 prepared = validate_prepared(folder, allow_removed_before_upload=True)
                 if prepared.identity.trial_id != trial_id:
                     reason = 'The manifest trial ID changed during cloud cleanup'
-                    report_kept_run_inputs(folder, reason)
+                    report_kept_run_inputs(prepared.identity.inputs, reason)
                     raise ValueError(reason)
                 mode = nextest_request(prepared.fields)
                 cleanup_worker_inputs(folder, worker.gates.clock(), prepared)
@@ -5860,7 +5734,7 @@ def run_nextest(repo: Path, commit: str, request: HanaGpuRequest, *,
     if isinstance(launch, StandaloneHanaGpuLaunch):
         # The queued path checks AWS before its claim; the hand command checks it here, before the preparation.
         require_hana_gpu_setup(request)
-    folder = trial_root() / (launch.trial if isinstance(launch, AssignedHanaGpuLaunch) else uuid4().hex)
+    folder = aws_config.gpu_trial_root() / (launch.trial if isinstance(launch, AssignedHanaGpuLaunch) else uuid4().hex)
     with new_trial(folder, prune_previous=False, region=request.region):
         with redirect_stdout(sys.stderr):
             prepare_locked(repo, commit, folder, request)
@@ -5888,7 +5762,7 @@ def run_nextest(repo: Path, commit: str, request: HanaGpuRequest, *,
         cleanup_pending = False
         if isinstance(launch, AssignedHanaGpuLaunch):
             status = start_service(folder, directory, settings, service, assigned=True)
-            if not assigned_gpu_cleanup_confirmed(launch.trial):
+            if not gpu_trial_records.assigned_gpu_cleanup_confirmed(launch.trial):
                 cleanup_pending = assigned_gpu_cleanup_pending(launch.trial)
                 if not cleanup_pending:
                     remove_unstarted_inputs()

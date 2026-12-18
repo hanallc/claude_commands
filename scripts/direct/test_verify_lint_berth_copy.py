@@ -142,7 +142,7 @@ for action in drop-copy return-copy; do
     status=0
     verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" place-step --once --wait-events --episode "$action" \
         --since "$EPOCHREALTIME" --pid "$$" --repo-root "$PWD" --package sample --kind lint \
-        --source-key "$source_key" --local-only --writes-tree --assignment-file "$HOME/$action.json" \
+        --source-key "$source_key" --writes-tree --assignment-file "$HOME/$action.json" \
         -- cargo mend --workspace --fix || status=$?
     test "$status" = 78
     verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$action" --pid "$$"
@@ -180,8 +180,10 @@ done
         self.assertTrue(mend, output)
         for call in calls:
             self.assertEqual(call["target"], str(self.root / "target"))
-            manifest = cast(list[str], call["args"])[-1]
-            self.assertEqual(manifest, str(self.root / "target/package/verify-lint-copy/tree/Cargo.toml"))
+            manifest = Path(cast(list[str], call["args"])[-1])
+            copy, tree, name = manifest.relative_to(self.root / "target/package").parts
+            self.assertRegex(copy, r"^verify-lint-copy(?:-[0-9]+(?:-[0-9a-f]{32})?)?$")
+            self.assertEqual((tree, name), ("tree", "Cargo.toml"))
         self.assert_copy_removed(output)
 
     def test_foreign_fix_fails_lint_and_names_its_findings(self) -> None:

@@ -130,7 +130,7 @@ class WorkerCapacityTests(StaffTestCase):
         _ = self.enterContext(mock.patch.object(herdr, "Herdr"))
         _ = self.enterContext(mock.patch.object(quota_state, "no_worker_mode", return_value=True))
         _ = self.enterContext(mock.patch.object(showrunners, "load_settings", return_value=showrunners.ShowrunnerSettings(
-            threshold_percent=1, stall_minutes=5, faults_to=staff.Duty.SHOWRUNNER_FAULTS, always=[])))
+            threshold_percent=1, stall_minutes=5, faults_to=staff.Duty.SHOWRUNNER_FAULTS, always=staff.Duty.QUOTA_NOTICES)))
 
     def stop(self, first: Sequence[worker_panes.WorkerPane], *later: worker_panes.WorkerPane, repeat: bool = False) -> int:
         self.first = list(first)
@@ -280,7 +280,7 @@ class WorkerCapacityTests(StaffTestCase):
                     "Passes ended as canceled: implementer. Continue that work yourself from the worktree."]))])
 
     def test_no_worker_mode_stops_a_continuing_worker_and_cancels_its_pass(self) -> None:
-        member = replace(self.codex, name="i1716-fixture-worker")
+        member = replace(self.codex, kind="test_worker", name="i1716-fixture-worker")
         opened = self.open_worker(member)
         stopped = worker_panes.StoppedWorker(member, "p1", "t1")
         with (mock.patch.object(worker_panes, "worker_lock", return_value=nullcontext(self.lock)),
@@ -437,6 +437,10 @@ class WorkerCapacityTests(StaffTestCase):
                         self.assertEqual(self.sent[1][:2], (str(self.parent.id), worker_capacity.SENDER))
                         self.assertIn("pane unknown", self.sent[1][2])
                         self.assertIn("absence is unproved", self.sent[2][2])
+                        # List 2953: an unread pane is named apart from the worker; it is not called the worker's process.
+                        self.assertNotIn("unknown process evidence", self.sent[1][2])
+                        self.assertIn("implementer: not proved stopped: pane unknown is unread (pane evidence is incomplete; "
+                                      + "absence is unproved); it is not proved to hold this worker", self.sent[2][2])
                         continue
                     if change == "new process in killed session":
                         self.assertEqual(worker_capacity.main(["stop"]), 1)

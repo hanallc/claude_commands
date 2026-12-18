@@ -79,7 +79,8 @@ class OffloadForwardTests(OffloadCommandFixture):
         words = shlex.split(remote)
         forwarded_start = words.index(f"SHOT_OUTPUT={value}")
         self.assertEqual(words[forwarded_start:forwarded_start + 3], [f"SHOT_OUTPUT={value}", f"PATH={self.environment['PATH']}", f"SHOT_OUTPUT={value}"])
-        self.assertEqual(words[forwarded_start + 3], "PATH=$HOME/.claude/scripts/mac_test/cargo_gate/bin:$HOME/.cargo/bin:$PATH")
+        self.assertEqual(words[forwarded_start + 3], "PATH=$HOME/.claude/scripts/mac_test/cargo_gate/bin:"
+                         + "$HOME/.claude/scripts/mac_test/run_token_bin:$HOME/.cargo/bin:$PATH")
         self.assertIn("MACOSX_DEPLOYMENT_TARGET=14.0", words)
         self.assertNotIn("UNNAMED_PRIVATE_VALUE", remote)
         self.assertNotIn("never sent", remote)
@@ -234,7 +235,7 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
         _ = stub.write_text(stub.read_text().replace('exit "${pull_status:-0}"',
             'printf "Total bytes sent: 72\\nTotal bytes received: 128\\n"; exit "${pull_status:-0}"'))
         answer = self.command(
-            "--workspace", runner_options=("--fetch", "target/shots/", "--target", "mac"), call_id="call-forward",
+            "--workspace", runner_options=("--fetch", "target/shots/"), call_id="call-forward",
             subprocess_cli=True, separate_stderr=True, assigned_adapter=True,
         )
         self.assertEqual(answer.returncode, 0, answer.stdout + answer.stderr)

@@ -13,11 +13,11 @@ from scripts.agents import member_account, pane_record, remote, restart, set_mod
 from scripts.herdr import herdr, pane_launch
 from scripts.lib import models_registry
 from scripts.production import staff
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 
 
 def _producer(record: staff.StaffSnapshot, name: str) -> staff.StaffRow:
-    owners = [row for row in record.rows if row.kind == "producer" and row.name == name]
+    owners = [row for row in record.rows if base_kind(row.kind) == "producer" and row.name == name]
     if len(owners) != 1:
         raise ValueError(f"{name}: {'several producer rows match' if owners else 'no producer row'}")
     return owners[0]
@@ -47,13 +47,13 @@ def _take(name: str, caller: str, client: herdr.Herdr, expected: staff.StaffRow,
         raise ValueError("this conversation has no herdr pane")
     kind = pane_launch.saved_kind(entry)
     account = member_account.resume_account(kind, row)
-    configuration = models_registry.launch_snapshot() if is_test_role(row.name) else None
+    configuration = models_registry.launch_snapshot() if is_test_kind(row.kind) else None
     bound_profile = configuration is not None and models_registry.producer_profile_is_bound(row.name, configuration)
     selected_home = account.dir if isinstance(account, accounts.NamedAccount) else account.home
     if ((isinstance(account, accounts.NamedAccount) or bound_profile)
             and selected_home.resolve() != home.path.resolve()):
         raise ValueError(f"{name} runs on {account.label}; first run: agents move {native} {account.label}")
-    settings = (models_registry.producer_launch_settings(name=row.name, configuration=configuration)
+    settings = (models_registry.producer_launch_settings(name=row.name, staff_id=row.id, kind=row.kind, configuration=configuration)
                 if configuration is not None else models_registry.producer_launch_settings())
     if settings.kind != kind:
         raise ValueError(f"producers use {settings.kind}; this conversation uses {kind}")
@@ -67,7 +67,7 @@ def _take(name: str, caller: str, client: herdr.Herdr, expected: staff.StaffRow,
             raise ValueError(f"{name}: the producer profile revision changed before transfer")
     expected_owner = None
     producer_start: staff.NativeOwnerStart | Literal["probe"] = "probe"
-    if is_test_role(row.name) and isinstance(row.ownership, staff.RecordedOwnership):
+    if is_test_kind(row.kind) and isinstance(row.ownership, staff.RecordedOwnership):
         expected_owner = row
         producer_start = staff.NativeOwnerStart(kind, folder.machine, datetime.fromisoformat(entry["written_at"]))
     if row.current_session != caller:

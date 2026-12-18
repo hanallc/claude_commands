@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, cast
 
 if TYPE_CHECKING:
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader, herdr
 
 
 from scripts.agents import code_mode, member_launch
@@ -45,7 +45,7 @@ from scripts.lib import legacy_identity, models_registry
 from scripts.lib.transcripts import open_transcript, transcript_paths, transcript_source
 from scripts.message import sessions
 from scripts.production import staff
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.herdr.pane_launch import PaneLaunch as PaneLaunch
 from scripts.herdr.pane_launch import (
     KEPT_NAMES as KEPT_NAMES,
@@ -113,7 +113,7 @@ def producer_launch_request(row: staff.StaffRow, native: staff.StaffId, folder: 
                             fork: pane_launch.ProducerForkReceipt | pane_launch.ProducerOwnerFromStaff =
                             pane_launch.ProducerOwnerFromStaff.CURRENT) -> pane_launch.ProducerLaunchRequest:
     """Bind a producer publication to the staff owner and launch profile."""
-    if not is_test_role(row.name) or (not isinstance(fork, pane_launch.ProducerForkReceipt)
+    if not is_test_kind(row.kind) or (not isinstance(fork, pane_launch.ProducerForkReceipt)
                                      and not models_registry.producer_profile_is_bound(row.name, configuration)):
         return pane_launch.ProducerLaunchRequest(row.id, native, settings.kind, folder, home)
     generation = (row.ownership.generation if isinstance(row.ownership, staff.RecordedOwnership)
@@ -293,10 +293,13 @@ def member_compact_window(session_id: str, record: staff.StaffSnapshot | None = 
 
     record = staff.initial_snapshot() if record is None else record
     owner = record.by_member_reference(session_id)
-    if owner is None or owner.kind == "session":
+    if owner is None:
+        return []
+    role = base_kind(owner.kind)
+    if role == "session":
         return []
     return models_registry.compact_window_arguments(
-        owner.kind, member=owner, record=record, session_id=session_id, configuration=configuration)
+        role, member=owner, record=record, session_id=session_id, configuration=configuration)
 
 
 class ResumeModeSource(Enum):
@@ -475,7 +478,7 @@ def forget_unit(unit_id: str) -> list[str]:
 
     record = staff.snapshot()
     owner = record.by_member_reference(unit_id)
-    if owner is None or owner.kind != "unit":
+    if owner is None or base_kind(owner.kind) != "unit":
         print(f"{unit_id}: no unit staff row; launch records retained", file=sys.stderr)
         return []
     dropped: list[str] = []
@@ -538,9 +541,9 @@ def process_parent(pid: int) -> int:
 
 
 def pane_shell_pid(place: herdr.HerdrPlace) -> int:
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader, herdr
 
-    info = herdr.json_object(herdr.Herdr(place.session).result(
+    info = pane_reader.json_object(herdr.Herdr(place.session).result(
         "pane", "process-info", "--pane", place.pane).get("process_info"), "pane process info")
     shell = info.get("shell_pid")
     if isinstance(shell, bool) or not isinstance(shell, int) or shell <= 0:
@@ -613,9 +616,9 @@ def _account_local_conversation(config_dir: str, pid: int) -> str:
     return identity
 
 
-def seed(session: str, *, select: Callable[[herdr.PaneIdentity], bool] | None = None) -> int:
+def seed(session: str, *, select: Callable[[pane_reader.PaneIdentity], bool] | None = None) -> int:
     """Record Claude and Codex panes; name each pane whose conversation cannot be read."""
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader, herdr
 
     client = herdr.Herdr(session)
     for pane in client.panes():
@@ -623,14 +626,14 @@ def seed(session: str, *, select: Callable[[herdr.PaneIdentity], bool] | None = 
         if select is not None and not select(pane):
             continue
         context = f"herdr {session}:{pane_id} process info"
-        info = herdr.json_object(client.result("pane", "process-info", "--pane", pane_id).get("process_info"), context)
-        owner = herdr.foreground_pane_owner(info)
-        if isinstance(owner, herdr.NoForegroundAgent):
+        info = pane_reader.json_object(client.result("pane", "process-info", "--pane", pane_id).get("process_info"), context)
+        owner = pane_reader.foreground_pane_owner(info)
+        if isinstance(owner, pane_reader.NoForegroundAgent):
             continue
-        if isinstance(owner, herdr.UnprovedForegroundOwner):
+        if isinstance(owner, pane_reader.UnprovedForegroundOwner):
             print(f"{pane_id}: {owner.reason}")
             continue
-        if isinstance(owner, herdr.ProvedClaudeForeground):
+        if isinstance(owner, pane_reader.ProvedClaudeForeground):
             pid = owner.pid
             started = sessions.process_start(pid)
             if not started:
@@ -648,7 +651,7 @@ def seed(session: str, *, select: Callable[[herdr.PaneIdentity], bool] | None = 
                 continue
         else:
             try:
-                native = herdr.read_foreground_pane_owner(owner, pane)
+                native = pane_reader.read_foreground_pane_owner(owner, pane)
                 session_id = native.current_identity
                 started, environment = native.started, native.environment
             except (OSError, ValueError, herdr_types.HerdrFailure):
@@ -664,7 +667,7 @@ def seed(session: str, *, select: Callable[[herdr.PaneIdentity], bool] | None = 
 
 
 if __name__ == "__main__":
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader, herdr
 
     parser = argparse.ArgumentParser(description="Record the Claude and Codex panes running now.")
     _ = parser.add_argument("command", choices=["seed"])

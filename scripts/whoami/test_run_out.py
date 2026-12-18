@@ -124,6 +124,27 @@ class RunOutTests(unittest.TestCase):
         })
         self.assertEqual(read_readings(path.with_name("missing.jsonl")), {})
 
+    def test_history_cache_preserves_all_series_and_tracks_log_replacement(self) -> None:
+        path = self.credit_history([])
+        record = {"account": "claude 1", "at": START.isoformat(), "remaining": 50, "credits": 21,
+                  "fable_remaining": 10, "fable_reset": (START + timedelta(days=2)).isoformat(),
+                  "claude_spend": {"limit_usd": 20, "spent_usd": 5}}
+        _ = path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+        uncached = run_out.read_account_history(path)
+        with patch.object(run_out, "READINGS_LOG", path):
+            self.assertEqual(run_out.read_account_history(path), uncached)
+            with patch.object(run_out, "_decode_readings", side_effect=AssertionError("redecoded the log")):
+                self.assertEqual(run_out.read_account_history(path), uncached)
+            record["remaining"] = 40
+            replacement = path.with_suffix(".tmp")
+            _ = replacement.write_text(json.dumps(record) + "\n", encoding="utf-8")
+            _ = replacement.replace(path)
+            self.assertEqual(run_out.read_account_history(path).weekly, {"claude1": [Reading(START, 60)]})
+            _ = path.with_suffix(".history-v1.json").write_text("{", encoding="utf-8")
+            self.assertEqual(run_out.read_account_history(path).weekly, {"claude1": [Reading(START, 60)]})
+            path.unlink()
+            self.assertEqual(run_out.read_account_history(path).weekly, {})
+
     def test_legacy_and_canonical_lines_form_one_credit_and_usage_history(self) -> None:
         path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "readings.jsonl"
         original = "".join(json.dumps({"account": label, "at": at.isoformat(),
@@ -230,6 +251,31 @@ class RunOutTests(unittest.TestCase):
         stale_at = readings[-1].at + run_out.MAX_GAP + timedelta(microseconds=1)
         self.assertEqual(run_out.hourly_usage_rate(readings, stale_at, account_config=settings), run_out.NoUsageRate())
 
+
+    def test_departure_requires_two_distinct_later_checks(self) -> None:
+        before, departure, first, second = climb([1, 3, 7, 8])
+        stored = [before, departure, first, first]
+        for current in (first, second):
+            rate = run_out.page_usage_rate("claude1", current, current.at, lookback=timedelta(hours=1),
+                last_rise_reach=REACH, histories={"claude1": stored}, current_reset=NoResetKnown(),
+                arrivals=(), departure=departure.at)
+            if current == first:
+                self.assertEqual(rate, run_out.NoUsageRate())
+            else:
+                assert isinstance(rate, run_out.PartialWindowRate)
+                self.assertEqual(rate.points_per_hour, 6)
+                self.assertEqual(rate.usage.first_reading_at, first.at)
+
+    def test_later_arrival_keeps_the_prior_rate(self) -> None:
+        history = climb([1, 3, 5, 7, 9, 11, 13])
+        now = history[-1].at
+        move = run_out.RoleArrival("units", NumberedAccountLabel("claude", 1),
+                                   NumberedAccountLabel("claude", 2), now)
+        rate = run_out.page_usage_rate("claude2", Reading(now, 0), now, lookback=timedelta(hours=1),
+            last_rise_reach=REACH, histories={"claude1": history}, current_reset=NoResetKnown(),
+            arrivals=(move,), departure=history[-2].at)
+        assert isinstance(rate, run_out.LastKnownRate)
+        self.assertEqual(rate.points_per_hour, 12)
 
     def test_page_rate_uses_the_whole_window_at_the_lookback_boundary(self) -> None:
         lookback = timedelta(minutes=40)

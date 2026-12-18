@@ -54,20 +54,20 @@ def host_account_home(home: Path) -> Generator[None]:
 
 APPROVED_MODEL_PROFILES = """
 [roles]
-producer.model=claude:fable:high
-showrunner.model=claude:opus:high
-unit.model=claude:opus:xhigh
-worker.implement.model=codex:sol:high
-worker.test.model=codex:sol:high
-worker.fix.model=codex:sol:high
-worker.review.model=codex:sol:high
-designer.model=codex:astra:xhigh
-reviewer.model=codex:astra:xhigh
+producer=claude:fable:high
+showrunner=claude:opus:high
+unit=claude:opus:xhigh
+worker.implement=codex:sol:high
+worker.test=codex:sol:high
+worker.fix=codex:sol:high
+worker.review=codex:sol:high
+designer=codex:astra:xhigh
+design_reviewer=codex:astra:xhigh
 """
 
 APPROVED_CLI_CHOICES = """
 # one of: claude, codex
-family=claude
+interactive.family=claude
 
 # one of: claude, codex
 merge_branch.family=codex
@@ -111,9 +111,8 @@ TEST_CONFIG_DEFAULTS = {
         "codex_update_timeout_seconds=30\n"
         "login_probe_timeout_seconds=30\n"
         "role_map_timeout_seconds=20\n"
-        "login_peer_read_timeout_seconds=30\n"
         "codex_credit_accounts=none\n"
-        "no_worker_mode_fyi=morty dwight\n"
+        "no_worker_mode_fyi=no-worker-mode-notices\n"
         "no_worker_mode_on=Codex workers have no capacity. Send no assign. Do your current work yourself: write the code, run the tests and do the reviews directly. Keep to this rule until the workers-back notice arrives.\n"
         "no_worker_mode_off=Codex workers are up again. Use workers again. This notice ends no-worker mode.\n"
         "login_probe_directory=/tmp\n"
@@ -132,6 +131,7 @@ TEST_CONFIG_DEFAULTS = {
     "aws_target.conf": (
         "gpu_size_trial_preflight_timeout_s=30\n"
         "notification_timeout_s=30\n"
+        "notification_settings_read_attempts=3\n"
         "aws_timeout_s=30\n"
         "snapshot_notification_timeout_s=30\n"
         "deployment_timeout_s=30\n"
@@ -140,6 +140,7 @@ TEST_CONFIG_DEFAULTS = {
         "limit_action=drain\n"
         "accounting_zone=UTC\n"
         "cost_explorer_change_recipient=aws-cost-changes\n"
+        "cost_explorer_request_retries=1\n"
         "cost_explorer_tag_key=BuildTarget\n"
         "cost_explorer_tag_value=aws-build\n"
         "instance_type=m7a.4xlarge\n"
@@ -189,6 +190,8 @@ TEST_CONFIG_DEFAULTS = {
         "roots.session=~/session\n"
         "prefixes.verify-hold=verify-hold.{owner}.\n"
         "roots.scratch=/tmp/claude/scratch\n"
+        "roots.archive=~/build/archive\n"
+        "roots.archive.natedev=/build/archive\n"
         "roots.temporary=${TMPDIR}/builds\n"
         "patterns.editable={repository}-{owner}/{purpose}\n"
         "prefixes.verify-copy=verify-copy.{owner}.\n"
@@ -337,7 +340,6 @@ TEST_CONFIG_DEFAULTS = {
         "lanes.mac.case=1\n"
         "lanes.mac.peer=1\n"
         "lanes.mac-linux.claude_commands=1\n"
-        "lanes.exempt_unit=natemerge\n"
         "enabled.mac-linux=on\n"
         "hold_sender_timeout_seconds=30\n"
         "sync.connect_timeout_s=10\n"
@@ -360,6 +362,8 @@ TEST_CONFIG_DEFAULTS = {
         "lists_directory=~/rust/hanadocs/change-review\n"
         "# whole: 1..\n"
         "git_step_timeout_seconds=300\n"
+        "change_record_count_since=\n"
+        "change_record_alert_recipient=change-record-alerts\n"
     ),
     "cloud_gate.conf": (
         "execution_transport=hana-gpu\n"
@@ -494,13 +498,6 @@ TEST_CONFIG_DEFAULTS = {
         "owner.style=style\n"
         "owner.verify=verify\n"
     ),
-    "design_roles.conf": (
-        "host=natedev\n"
-        "new_open=true\n"
-        "# Interrupt a document job after this many minutes without transcript activity.\n"
-        "# whole: 1..\n"
-        "document_job_idle_limit_minutes=30\n"
-    ),
     "dev_shell.conf": (
         "timeout_s=30\n"
         "cache=.local/state/build-target/shells\n"
@@ -631,8 +628,9 @@ TEST_CONFIG_DEFAULTS = {
         "natedev.hosts=natedev\n"
         "mac.platform=darwin\n"
         "mac.hosts=Nates-MacBook-Pro-2023\n"
+        "peer.connect_seconds=5\n"
+        "peer.not_reached_seconds=60\n"
     ),
-    "merge_checkpoint.conf": "mac_pull_retry_seconds=2\n",
     "memory_feed.conf": (
         "remote_memory_light=626a78\n"
         "output_folder=~/.local/share/review-links/h7uj5c\n"
@@ -645,27 +643,15 @@ TEST_CONFIG_DEFAULTS = {
         "machine_aws_dark=dbaa7d\n"
     ),
     "models.conf": (
-        "[assignments]\n"
-        "direct=codex\n"
-        "cli=codex\n"
-        "production=claude\n"
-        "design_roles=codex\n\n"
-        "[producer_defaults]\n"
-        "model=claude:fable:high\n\n"
+        "[roles]\n"
+        "producer=claude:fable:high\n"
+        "unit=claude:opus:xhigh\n"
+        "showrunner=claude:opus:high\n"
+        "designer=codex:astra:xhigh\n"
+        "design_reviewer=codex:astra:xhigh\n"
+        "worker=codex:sol:high\n\n"
         "[compact_windows]\n"
         "producer=300000\n\n"
-        "[production.claude]\n"
-        "director=opus:xhigh\n"
-        "showrunner=opus:high\n\n"
-        "[production.codex]\n\n"
-        "[design_roles.codex]\n"
-        "designer=astra:xhigh\n"
-        "reviewer=astra:xhigh\n\n"
-        "[direct.codex]\n"
-        "impl=sol:high\n"
-        "test=sol:high\n"
-        "fix=sol:high\n"
-        "review=sol:high\n\n"
         "[codex.agents]\n"
         "gpt-6.1-sol=low,medium,high,xhigh,max,ultra\n"
         "gpt-6-astra=low,medium,high,xhigh,max,ultra\n"
@@ -721,6 +707,8 @@ TEST_CONFIG_DEFAULTS = {
         "e46c8ba2-9fde-4b71-b1ee-c1d87ad1f850=01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a\n"
     ),
     "production.conf": (
+        "document_job_idle_limit_minutes=30\n"
+        "review_part_bytes=524288\n"
         "retire_term_wait_seconds=10\n"
         "retire_command_timeout_seconds=30\n"
         "mac_run_example_seconds=20\n"
@@ -797,7 +785,7 @@ TEST_CONFIG_DEFAULTS = {
         "token_expiry.hana_macos_runner_query.ends=2027-11-22\n"
         "mac_token.account=claude2\n"
         "mac_token.gpg_recipient=7E1AAF076B73678BCD8FB72C633FE655092420F1\n"
-        "always=96b016bf-87cf-4a19-af7a-77425852c2e2\n"
+        "always=quota-notices\n"
     ),
     "shutdown.conf": (
         "stop_grace_seconds=2\n"
@@ -836,8 +824,6 @@ TEST_CONFIG_DEFAULTS = {
         "role.showrunner=#a379fd\n"
         "role.unit-director=#ffaf02\n"
         "role.producer=#90fe42\n"
-        "role.astra-designer=mauve\n"
-        "role.astra-reviewer=bright-green\n"
         "role.worker=#ff9898\n"
         "account.claude1=#53d5fd\n"
         "account.claude2=#d64fff\n"

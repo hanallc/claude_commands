@@ -17,6 +17,7 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from scripts.production.development_roles import base_kind
 from scripts.lib.transcripts import open_transcript, transcript_paths
 from typing import Literal, TypedDict, cast
 
@@ -27,7 +28,7 @@ from scripts.agents import remote
 from scripts.lib import unit_runs
 from scripts.lib.probe_session import PROBE_ENV
 from scripts.lib.showrunner_state import Showrunner
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.message import sessions
 from scripts.message.sessions import process_start as _process_start
 from scripts.production import staff, session_staff
@@ -406,7 +407,7 @@ def _active_run_directories() -> dict[str, list[Path]]:
 
 def _worker_owners(run_directories: dict[str, list[Path]], session_ids: set[str]) -> dict[str, str]:
     membership = staff.local_snapshot()
-    return {row.current_session: parent.current_session for row in membership.find(kind="worker")
+    return {row.current_session: parent.current_session for row in (*membership.find(kind="worker"), *membership.find(kind="test_worker"))
             if row.current_session in session_ids and (parent := membership.parent_of(row)) is not None
             and parent.current_session in run_directories}
 
@@ -432,7 +433,7 @@ def _newest_unit_plans() -> dict[str, str]:
         event = cast(dict[str, object], value)
         reference = event.get(unit_runs.OWNER_FIELD)
         owner = record.by_id(staff.StaffId(reference)) if isinstance(reference, str) else None
-        if owner is None or owner.kind != "unit":
+        if owner is None or base_kind(owner.kind) != "unit":
             continue
         session_id = owner.current_session
         plan = _string(event.get("plan_doc")) or _string(event.get("plan"))
@@ -446,7 +447,7 @@ def _newest_unit_plans() -> dict[str, str]:
 def _process_environment(pid: int) -> dict[str, str]:
     if sys.platform == "darwin":
         try:
-            return herdr.darwin_process_environment(pid)
+            return pane_reader.darwin_process_environment(pid)
         except (herdr_types.HerdrFailure, subprocess.TimeoutExpired):
             return {}
     try:
@@ -568,12 +569,12 @@ def _host(
             ),
         }
 
-    place = herdr.herdr_place_of(session.get("pid", 0))
+    place = pane_reader.herdr_place_of(session.get("pid", 0))
     if isinstance(place, herdr.HerdrPlace):
         clients = herdr.attached_clients(place.session)
         return {"kind": "herdr", "herdr_session": place.session, "pane_id": place.pane,
                 "presentation": "attached window" if isinstance(clients, herdr.ClientsAttached) else "detached"}
-    if isinstance(place, herdr.UnprovedHerdrPlacement):
+    if isinstance(place, pane_reader.UnprovedHerdrPlacement):
         return {"kind": "unknown"}
     desktop: Desktop = {"kind": "not in snapshot"}
     return _terminal_host(session.get("pid", 0), desktop)
@@ -727,7 +728,7 @@ def _launcher_command(pid: int) -> list[str]:
     """Read the nearest live launcher ancestor and preserve argument boundaries."""
     visited: set[int] = set()
     try:
-        darwin = {process.pid: process for process in herdr._darwin_processes()} if sys.platform == "darwin" and pid > 1 else {}  # pyright: ignore[reportPrivateUsage]
+        darwin = {process.pid: process for process in pane_reader.darwin_processes()} if sys.platform == "darwin" and pid > 1 else {}
         while pid > 1 and pid not in visited and len(visited) < 64 and _pid_alive(pid):
             visited.add(pid)
             if sys.platform == "linux":
@@ -737,7 +738,7 @@ def _launcher_command(pid: int) -> list[str]:
                 parent = int(fields[1])
             else:
                 process = darwin.get(pid)
-                if process is None or isinstance(process.arguments, herdr.UnreadableProcessArguments):
+                if process is None or isinstance(process.arguments, pane_reader.UnreadableProcessArguments):
                     return []
                 parent = process.parent
                 argv = list(process.arguments.argv)
@@ -751,7 +752,7 @@ def _launcher_command(pid: int) -> list[str]:
 
 def worker_resumes(parent: staff.StaffRow, membership: staff.StaffSnapshot) -> list[WorkerResume]:
     """Return one resume result for each Claude child."""
-    children = [child for child in membership.find(kind="worker", parent=parent.id)
+    children = [child for child in membership.children(parent.id, "worker")
                 if isinstance(membership.backends.get(child.id), staff.ClaudeBackend)]
     if not children:
         return []
@@ -811,7 +812,7 @@ def _listed_session(
         "worker" if record.get("kind") == "bg" else "top-level")
     name = member.name if member is not None else ""
     owner = member
-    while owner is not None and owner.kind != "showrunner":
+    while owner is not None and base_kind(owner.kind) != "showrunner":
         owner = membership.parent_of(owner)
     production = owner.name if owner is not None else ""
     doc = str(owner.doc.path) if owner is not None and isinstance(owner.doc, (staff.LiveDoc, staff.WrappedDoc)) else ""
@@ -930,8 +931,8 @@ def _session_details(record: SessionFile, entry: ListedSession, *, directories: 
         "timers": timers, "host": host,
         "kind": entry.kind,
     }
-    if entry.kind == "showrunner":
+    if entry.kind in ("showrunner", "test_showrunner"):
         common.update(production=entry.production, doc=entry.doc)
-    elif entry.kind == "worker":
+    elif entry.kind in ("worker", "test_worker"):
         common["owner"] = worker_owner
     return parse_session(common, "observed session")

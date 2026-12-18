@@ -19,8 +19,7 @@ from scripts.review_links import change_page, console_theme, console_tune, page_
 PAGE_PATH = f"/{change_page.CONSOLE_FOLDER}/alerts.html"
 # These alerts keep the on/off setting that nate set before the page: (file, key). Every other switch is in alerts.conf.
 OWN_SETTINGS = {18: ("gate", "nightly_result_push")}
-# The class of the Notice text in an open row.
-QUOTE = ' class="quote"'
+DETAIL_CLASSES = {"What happened": ' class="happened"', "Notice": ' class="quote"'}
 
 
 class State(enum.Enum):
@@ -238,7 +237,7 @@ def detail(row: Row) -> str:
         return ""
     cells: list[str] = []
     for name, value in items:
-        text = html.escape(value)
+        text = html.escape(value or "—")
         if name == "Action" and alert.number == registry.DISKS_REPORT_ALERT:
             try:
                 url = disks_page.repair_url()
@@ -246,7 +245,7 @@ def detail(row: Row) -> str:
                 print(f"alerts Disks link: {error}", file=sys.stderr)
             else:
                 text = f'<a href="{html.escape(url)}" target="_top">{text}</a>'
-        cells.append(f'<dt>{html.escape(name)}</dt><dd{QUOTE if name == "Notice" else ""}>{text}</dd>')
+        cells.append(f'<dt>{html.escape(name)}</dt><dd{DETAIL_CLASSES.get(name, "")}>{text}</dd>')
     return (f'<tr class="detail" data-detail="{alert.number}" hidden><td colspan="{len(HEADS)}">'
             f'<dl class="alert-detail">{"".join(cells)}</dl></td></tr>')
 
@@ -379,7 +378,7 @@ STYLE = '''<style>[hidden]{display:none!important}
 main.page-wide{max-width:none}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;flex:none}
 .dot.green{background:#4fb477}.dot.yellow{background:var(--warning)}.dot.red{background:var(--error)}
-.alerts-roll{list-style:none;margin:0 0 18px;padding:0;border:1px solid var(--line);background:var(--card);border-radius:8px;max-width:420px}
+.alerts-roll{list-style:none;margin:0 0 18px;padding:0;border:1px solid var(--line);background:var(--card);border-radius:8px;box-sizing:border-box;max-width:/* Page list width */}
 .alerts-roll li{border-bottom:1px solid var(--line)}.alerts-roll li:last-child{border-bottom:0}
 .alerts-roll .overall,.alerts-roll .line{display:flex;align-items:center;gap:10px;padding:8px 14px;font-size:13.5px}
 .alerts-roll .overall{font-weight:600;font-size:14px}
@@ -428,6 +427,7 @@ td.name .opener[aria-expanded=true] svg.chev{transform:rotate(90deg)}
 tr.detail td{background:var(--hover);padding:12px 16px 14px 86px}
 dl.alert-detail{display:grid;grid-template-columns:150px 1fr;gap:6px 18px;margin:0;max-width:110ch;font-size:13px}
 dl.alert-detail dt{color:var(--ink-3)}dl.alert-detail dd{margin:0;color:var(--ink)}
+dl.alert-detail dd.happened,dl.alert-detail dd.quote{white-space:pre-line}
 dl.alert-detail dd.quote{font-family:ui-monospace,monospace;font-size:12px;background:var(--card);border:1px solid var(--line);
  border-radius:6px;padding:6px 10px}
 col.c-dot{width:3%}col.c-num{width:5%}col.c-name{width:11%}col.c-start{width:15%}col.c-value{width:11%}col.c-to{width:10%}
@@ -464,11 +464,11 @@ col.c-rep{width:9%}col.c-clear{width:11%}col.c-prog{width:18%}col.c-on{width:7%}
 .receiver-tip{position:fixed;z-index:6;width:max-content;max-width:calc(100vw - 16px);box-sizing:border-box;
  pointer-events:none;padding:7px 11px;background:var(--receiver-tip-bg);color:var(--receiver-tip-ink);
  border-radius:6px;font-size:12px;font-weight:500;box-shadow:0 3px 12px #0002}
-''' + console_theme.palette("--receiver-tip-bg:#192339;--receiver-tip-ink:#fff",
+'''.replace("/* Page list width */", console_theme.PAGE_LIST_WIDTH) + console_theme.palette("--receiver-tip-bg:#192339;--receiver-tip-ink:#fff",
                             "--receiver-tip-bg:#e4eaf4;--receiver-tip-ink:#10151e",
                             "--receiver-tip-bg:#fff;--receiver-tip-ink:#000") + setting_controls.SWITCH_STYLE + '</style>'
 
-SCRIPT = page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + r'''(() => {
+SCRIPT = page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.PAGE_SAVE_SCRIPT + r'''(() => {
 const ICONS=''' + "{none:" + repr(UPDOWN) + ",ascending:" + repr(ARROW_UP) + ",descending:" + repr(ARROW_DOWN) + "}" + r''';
 const FOLD={expand:''' + repr(EXPAND_ALL + "Expand all") + ",collapse:" + repr(COLLAPSE_ALL + "Collapse all") + r'''};
 let content=document.querySelector('[data-alerts]'),active=false,generation=0,saving=0;
@@ -559,10 +559,9 @@ async function saveAlert(values,update,status=document.getElementById('alert-act
  let saved=false;
  try{
   const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),body:new URLSearchParams(values)});
-  const reply=await response.json();
-  if(!response.ok) throw new Error(reply.reason || 'HTTP '+response.status);
-  update(reply);saved=true;
- }catch(error){showActionFailure(status,saveTimeoutWords(error) || 'Not saved: '+error.message);}
+  const reply=await pageSaveReply(response);
+  update(reply);saved=true;noteSaveSuccess('Alerts');
+ }catch(error){showSaveFailure(status,'Alerts',error);}
  finally{saving--;pageRefresh.changed();if(saved) void pageRefresh.refresh(true);}
 }
 // What the user chose stays across each refresh: the filter, the sort, the open sections and the open rows.

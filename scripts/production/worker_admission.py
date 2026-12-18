@@ -21,7 +21,7 @@ from scripts.herdr import pane_launch
 from scripts.lib import unit_runs
 from scripts.lib.transcripts import open_transcript, transcript_paths, uncompressed_path
 from scripts.production import staff, session_staff
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.agents.stop_results import ReleaseSource, SourceReleased
 
 
@@ -86,7 +86,6 @@ class WorkerStartAllowed:
     parent: staff.StaffId
     run: Path
     slot: NewWorkerSlot | ExistingWorkerSlot
-    design_claim: staff.DesignWorkerClaim | staff.NoDesignWorkerClaim = staff.NO_DESIGN_WORKER_CLAIM
 
     @property
     def lock_reference(self) -> staff.StaffId:
@@ -150,7 +149,7 @@ def parent(record: staff.StaffSnapshot, sources: session_staff.MemberSources | N
             unit_runs.report_anomaly(f"anomaly: {error}".replace("\n", " "))
             state = {}
         owner = unit_runs.run_owner(state, record)
-        if isinstance(owner, staff.StaffRow) and owner.kind in ("unit", "showrunner"):
+        if isinstance(owner, staff.StaffRow) and base_kind(owner.kind) in ("unit", "showrunner"):
             return owner
     if unit:
         found = session_staff.unit_match(session_staff.ObservedUnit(unit), record)
@@ -162,7 +161,7 @@ def parent(record: staff.StaffSnapshot, sources: session_staff.MemberSources | N
             if isinstance(found, session_staff.MemberFound):
                 return found.row
     row = record.owner_of(staff_id) if staff_id else None
-    if row is not None and row.kind in ("unit", "showrunner"):
+    if row is not None and base_kind(row.kind) in ("unit", "showrunner"):
         return row
     if production:
         sources = sources if sources is not None else session_staff.member_sources()
@@ -185,25 +184,14 @@ def cleanup_parent(record: staff.StaffSnapshot, run: Path,
             or any(unit_runs.points_to_run(row, run) for row in record.rows)):
         raise RunOwnerUnavailable(f"{run}: the prepared run changed before cleanup")
     owner = record.by_id(prepared.owner)
-    if owner is None or owner.kind not in ("unit", "showrunner"):
+    if owner is None or base_kind(owner.kind) not in ("unit", "showrunner"):
         raise RunOwnerUnavailable(f"{run}: the verified cleanup owner is unavailable")
     return owner
 
 
 def find_worker(record: staff.StaffSnapshot, owner: staff.StaffId, name: str) -> staff.StaffRow | None:
     """Find the named worker under its staff parent."""
-    return next((row for row in record.find(kind="worker", parent=owner) if name in (row.name, row.id)), None)
-
-
-def document_job_caller(record: staff.StaffSnapshot, native: str) -> staff.StaffRow:
-    """Admit an active test producer, showrunner or unit director."""
-    from scripts.production.development_roles import is_test_role
-
-    owner = staff.resolve_native_owner(record, native)
-    if (isinstance(owner, (staff.StaffOwner, staff.LegacyOwner)) and is_test_role(owner.row.name)
-            and owner.row.kind in ("producer", "showrunner", "unit")):
-        return owner.row
-    raise AdmissionRefused("The caller has no active test producer, showrunner or unit record.")
+    return next((row for row in record.children(owner, "worker") if name in (row.name, row.id)), None)
 
 
 def admit(name: str, run: Path, *, reference: str = "") -> WorkerStartAllowed:
@@ -212,7 +200,7 @@ def admit(name: str, run: Path, *, reference: str = "") -> WorkerStartAllowed:
         record = staff.snapshot()
         if reference:
             existing = record.by_id(staff.StaffId(reference))
-            if existing is None or existing.kind != "worker" or not isinstance(existing.parent, staff.ReportsTo):
+            if existing is None or base_kind(existing.kind) != "worker" or not isinstance(existing.parent, staff.ReportsTo):
                 raise AdmissionRefused(f"{reference}: no worker staff row")
             return WorkerStartAllowed(existing.name, existing.parent.id, run, ExistingWorkerSlot(existing))
         owner = parent(record, staff_id=staff.runtime_id(), run=run)
@@ -229,17 +217,17 @@ def admit(name: str, run: Path, *, reference: str = "") -> WorkerStartAllowed:
 
 def admit_switch_worker(expected: staff.StaffRow, run: Path) -> WorkerStartAllowed:
     """Check the continuing worker and its run before stopping its source."""
-    if expected.kind != "worker" or not is_test_role(expected.name):
+    if expected.kind != "test_worker":
         raise AdmissionRefused(f"{expected.id}: the member is outside the test worker switch")
     try:
         record = staff.authority_snapshot()
         row = record.by_id(expected.id)
-        if (row is None or row.kind != "worker"
-                or (row.name, row.current_session, row.ownership, row.role, row.parent, row.design_claim, row.paused, row.exited)
+        if (row is None or row.kind != expected.kind
+                or (row.name, row.current_session, row.ownership, row.role, row.parent, row.paused, row.exited)
                 != (expected.name, expected.current_session, expected.ownership, expected.role, expected.parent,
-                    expected.design_claim, expected.paused, expected.exited)):
+                    expected.paused, expected.exited)):
             raise AdmissionRefused(f"{expected.id}: worker owner changed")
-        if (isinstance(row.job_binding, staff.DocumentJobBinding) or isinstance(row.design_claim, staff.DesignWorkerClaim)
+        if (isinstance(row.job_binding, staff.DocumentJobBinding)
                 or isinstance(row.role, staff.KnownWorkerRole) and row.role.value in ("astra-designer", "astra-reviewer")):
             raise AdmissionRefused(f"{row.name}: document jobs keep their family\n" +
                                    "The saved launch and document access rules use that family.")
@@ -262,7 +250,7 @@ def publish_switch_worker(allowed: WorkerStartAllowed, fenced: staff.StaffRow, d
     """Publish the verified worker before its controller releases work."""
     if (not isinstance(allowed.slot, ExistingWorkerSlot)
             or (fenced.id, fenced.kind, fenced.name, fenced.parent, fenced.role, fenced.current_session)
-            != (allowed.slot.row.id, "worker", allowed.name, staff.ReportsTo(allowed.parent),
+            != (allowed.slot.row.id, allowed.slot.row.kind, allowed.name, staff.ReportsTo(allowed.parent),
                 allowed.slot.row.role, allowed.slot.row.current_session)):
         raise AdmissionRefused(f"{allowed.name}: the fenced worker does not match admission")
     row = staff.publish_switch_owner(fenced, staff.native_id(destination), proof, home=launch_home)
@@ -360,11 +348,16 @@ def transcript_records(source: Path, *, offset: int = 0,
 
 
 def transcript_stream_records(stream: BinaryIO, *, offset: int = 0,
-                              boundary: TranscriptRecordBoundary = TranscriptRecordBoundary.ALL_RECORDS
+                              boundary: TranscriptRecordBoundary = TranscriptRecordBoundary.ALL_RECORDS,
+                              checkpoint: Callable[[int], None] | None = None,
                               ) -> Generator[dict[str, object] | TornTranscriptRecord]:
     """Read records from the supplied byte boundary in an open transcript."""
     _ = stream.seek(offset)
     for line in stream:
+        if checkpoint is not None:
+            checkpoint(offset)
+            if line.endswith(b"\n"):
+                offset += len(line)
         if boundary is not TranscriptRecordBoundary.ALL_RECORDS and not line.endswith(b"\n"):
             if boundary is TranscriptRecordBoundary.COMPLETE_LINES_WITH_TAIL:
                 yield IncompleteTranscriptTail()
@@ -376,6 +369,8 @@ def transcript_stream_records(stream: BinaryIO, *, offset: int = 0,
             continue
         if isinstance(fields, dict):
             yield cast(dict[str, object], fields)
+    if checkpoint is not None:
+        checkpoint(offset)
 
 
 def transcript_entries(source: Path, changed: set[str]) -> Generator[str | TornTranscriptRecord]:
@@ -403,7 +398,8 @@ class NoRestoredAssignment(Enum):
     NONE = "no restored assignment"
 
 
-def _restored_handoff(run: Path, worker: staff.StaffId) -> CatchUpHandoff | NoFamilyHandoff | NoRestoredAssignment:
+def restored_handoff(run: Path, worker: staff.StaffId) -> CatchUpHandoff | NoFamilyHandoff | NoRestoredAssignment:
+    """Read the handoff for the worker's restored assignment."""
     from scripts.direct import pass_record, recorder_state
 
     try:
@@ -436,7 +432,7 @@ def catch_up_context(row: staff.StaffRow) -> bytes:
     from scripts.lib import conf
     from scripts.lib.user_zone import user_zone
 
-    if not is_test_role(row.name) or not isinstance(row.ownership, staff.RecordedOwnership):
+    if not is_test_kind(row.kind) or not isinstance(row.ownership, staff.RecordedOwnership):
         return b""
     prefix = "codex" if row.ownership.family == "codex" else "session"
     try:
@@ -626,7 +622,7 @@ def switch_worker(allowed: WorkerStartAllowed, family: staff.NativeFamily, *,
         prior = dispatch_record(allowed.run, allowed.name)
         request = request or (hashlib.sha256(f"{allowed.slot.row.id}:{family}".encode()).hexdigest()
                               if isinstance(allowed.slot, ExistingWorkerSlot) else "")
-        restored = (_restored_handoff(allowed.run, row.id) if row is not None and is_test_role(row.name)
+        restored = (restored_handoff(allowed.run, row.id) if row is not None and is_test_kind(row.kind)
                     else NoRestoredAssignment.NONE)
         if isinstance(restored, CatchUpHandoff):
             handoff = restored
@@ -688,8 +684,6 @@ def publish(allowed: WorkerStartAllowed, runtime_id: str, *,
                                                        expected_owner=source, owner_start=owner_start)
                 else:
                     row = staff.update_current_session(source.current_session, identity)
-            elif isinstance(allowed.design_claim, staff.DesignWorkerClaim):
-                row = staff.ensure_worker(identity, allowed.name, allowed.parent, design_claim=allowed.design_claim)
             else:
                 row = staff.ensure_worker(identity, allowed.name, allowed.parent)
             if isinstance(launch_home, staff.SessionHome):

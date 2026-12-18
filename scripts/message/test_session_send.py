@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import inspect
+import io
 import os
 from pathlib import Path
 import subprocess
@@ -12,7 +13,7 @@ from unittest import mock
 
 from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.message import session_send
+from scripts.message import send, session_send
 from scripts.message.session_send_test_support import forbid_real_sender
 
 
@@ -247,6 +248,16 @@ class SessionSendTests(unittest.TestCase):
                 default_command = session_send.session_send_argv("natedev", urgent=False)
         self.assertEqual(command, [sys.executable, str(sender), "--to", "natedev", "--from", "build-admission", "--timeout", "17"])
         self.assertEqual(default_command, [sys.executable, str(sender), "--to", "natedev", "--from", "disk_floor", "--timeout", "17"])
+
+    def test_keyed_send_passes_the_sender_argument_check(self) -> None:
+        """send.py accepts the exact keyed command, urgent or not; it refuses --once-per-key with --urgent (List 2893)."""
+        for urgent in (True, False):
+            with self.subTest(urgent=urgent):
+                command = session_send.session_send_argv("session:fixture", sender="build-admission", urgent=urgent,
+                                                         once_key="machine-ask-fixture")
+                with mock.patch.object(sys, "stdin", io.StringIO("Build queue: fixture ask\n")):
+                    options = send.parse(command[2:])
+                self.assertEqual((options.key, options.urgent, options.once_per_key), ("machine-ask-fixture", urgent, not urgent))
 
 
 if __name__ == "__main__":

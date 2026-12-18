@@ -22,17 +22,20 @@ from contextlib import AbstractContextManager, ExitStack, redirect_stderr
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum, StrEnum
+from functools import cache
 from pathlib import Path
 from typing import Callable, Literal, TypeGuard, cast
 
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.agents import detached_runs, remote, shutdown_record, worker_lifecycle
 from scripts.direct import pass_record as pass_recorder
 from scripts.direct import progress_history, recorder_state
 from scripts.herdr import herdr_types
+from scripts.lib.script_envelope import script_prompt
 from scripts.lib import atomic_file, conf, scratch, unit_runs
-from scripts.herdr import herdr, pass_notices, worker_panes
+from scripts.herdr import pane_reader, herdr, pass_notices, worker_panes
 from scripts.herdr.worker_panes import StoppedDiagnosticRecovery
-from scripts.message import send, session_send
+from scripts.message import review_hold, send, session_send
 from scripts.production import staff, worker, worker_admission
 
 
@@ -92,23 +95,35 @@ def _friend_pending(client: herdr.Herdr, state: worker_panes.WorkerPane | worker
                     row: staff.StaffRow) -> bool:
     if not isinstance(state, worker_panes.OpenWorker):
         return False
-    panes = client.panes()
+    try:
+        panes = client.panes()
+    except herdr_types.HerdrFailure:
+        return False
     tab = next((pane.get("tab_id") for pane in panes if pane["pane_id"] == state.pane), "")
     kind = "codex" if isinstance(staff.backend(row), staff.CodexBackend) else "claude"
     address = ("codex:" if kind == "codex" else "session:") + str(row.current_session)
     for pane in panes:
-        if not (pane.get("tab_id") == tab and pane["pane_id"] != state.pane
-                and client.readiness(pane["pane_id"])["agent_status"] == herdr.AgentStatus.WORKING):
+        if pane.get("tab_id") != tab or pane["pane_id"] == state.pane:
             continue
         try:
-            native = client.native_pane_process(pane["pane_id"], kind, herdr.PROGRAM_TIMEOUT_SECONDS, pane_row=pane)
-        except herdr_types.HerdrFailure:
+            # A pane with no agent, such as a shell, cannot be a friend.
+            if client.readiness(pane["pane_id"])["agent_status"] != herdr.AgentStatus.WORKING:
+                continue
+            native = client.native_pane_process(pane["pane_id"], kind, pane_reader.PROGRAM_TIMEOUT_SECONDS, pane_row=pane)
+            backend = (staff.CodexBackend(Path(native.environment["CODEX_HOME"])) if kind == "codex"
+                       else staff.ClaudeBackend())
+            source = worker_admission.transcript_source(
+                replace(row, current_session=staff.native_id(native.current_identity)), backend)
+            prompts = [entry for entry in worker_admission.transcript_entries(source, set())
+                       if isinstance(entry, str) and entry.startswith("user:\n")]
+        except (herdr_types.HerdrFailure, pane_reader.CodexPaneStarting):
+            # A pane with no agent, such as a shell, or a pane that starts is not a friend.
             continue
-        backend = (staff.CodexBackend(Path(native.environment["CODEX_HOME"])) if kind == "codex"
-                   else staff.ClaudeBackend())
-        source = worker_admission.transcript_source(replace(row, current_session=staff.native_id(native.current_identity)), backend)
-        prompts = [entry for entry in worker_admission.transcript_entries(source, set())
-                   if isinstance(entry, str) and entry.startswith("user:\n")]
+        except (KeyError, OSError, ValueError) as error:
+            # A failed read makes the turn a "no DONE" turn, not a hook failure. Keep a record of the defect.
+            _log_hook_event(WorkerEvent(str(row.current_session)),
+                            f"friend pane {pane['pane_id']} read failed: {type(error).__name__}: {error}", row.name)
+            continue
         if prompts and f"--to {address} --text " in prompts[-1]:
             return True
     return False
@@ -168,8 +183,10 @@ def _prepare_notice(worker_name: str, parent: staff.StaffRow, run: Path, passed:
         launcher = passed.get("launcher_command")
         if isinstance(launcher, list) and launcher and all(isinstance(arg, str) for arg in cast(list[object], launcher)):
             message += "\nSaved launcher: " + shlex.join(cast(list[str], launcher))
+        offset = passed.get("compact_offset")
         message += "\nRetry this delivery: " + shlex.join(
-            worker.finish_dispatch_command(parent.id, identity, run, instance, completion_id))
+            worker.finish_dispatch_command(parent.id, identity, run, instance, completion_id,
+                                           offset if isinstance(offset, int) else None))
     if details:
         message += "\n" + details
     completion = progress_history.hook_completion(passed)
@@ -257,10 +274,9 @@ def _latest_turn_notice(run: Path, parent: staff.StaffRow, identity: staff.Staff
 
 
 def _native_sender(row: staff.StaffRow) -> str:
-    from scripts.production.development_roles import is_test_role
 
     family = row.ownership
-    claude = (family.family == "claude" if isinstance(family, staff.RecordedOwnership) and is_test_role(row.name)
+    claude = (family.family == "claude" if isinstance(family, staff.RecordedOwnership) and is_test_kind(row.kind)
               else isinstance(staff.backend(row), staff.ClaudeBackend))
     prefix = "session:" if claude else "codex:"
     return prefix + str(row.current_session)
@@ -358,7 +374,7 @@ def stop_pass(run: Path, stopped: detached_runs.RunRecord,
         return worker_panes.Kept("the stop reason is unavailable")
     record = staff.snapshot()
     row = record.by_id(staff.StaffId(stopped["staff_id"]))
-    if row is None or row.kind != "worker":
+    if row is None or base_kind(row.kind) != "worker":
         return worker_panes.NoOwningPanePass.UNRECORDED
     parent = record.parent_of(row)
     if parent is None:
@@ -485,8 +501,7 @@ def _submit_stage(parent: staff.StaffRow, row: staff.StaffRow, state: worker_pan
     outcome = TurnOutcome.BUSY if result == worker.ExitCode.BUSY else TurnOutcome.UNCERTAIN
     passed = {**passed, "delivery": asdict(delivery)}
     details = diagnostics.getvalue().strip() or f"Stage 2 submission returned {result}"
-    path = Path(delivery.reply_file)
-    path = path.with_name(path.stem + "_turn" + path.suffix)
+    path = _turn_reply_path(_reply_destination(row, run, delivery.reply_file))
     worker.CompletionArtifacts(parent, run).reply(path, details)
     return _prepare_notice(row.name, parent, run, passed, instance, outcome, path, details, details)
 
@@ -503,6 +518,23 @@ def _clear_pending_done(run: Path, row: staff.StaffRow, instance: str,
     pending = worker_lifecycle.read_json_object(path)
     if pending.get("instance") == instance and pending.get("stage") == (delivery.completion_id or instance):
         path.unlink(missing_ok=True)
+
+
+def start_pass_end_list(unit: str, run: Path) -> None:
+    """Write the pass-end removal list in a separate process, so a pass close loads no copy modules.
+
+    The list is advice for removal by hand. A failure never changes the pass result. A test run starts no process.
+    """
+    from scripts.lib import testing_marker
+
+    if testing_marker.active_test_run_folder() is not None:
+        return
+    try:
+        _ = subprocess.Popen([sys.executable, str(Path(scratch.__file__).resolve().with_name("pass_end.py")), "--unit", unit,
+                              "--session-dir", str(run)], start_new_session=True, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as error:
+        print(f"pass end removal list did not start for {unit}: {error}", file=sys.stderr)
 
 
 def _finish_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path, passed: dict[str, object],
@@ -536,6 +568,7 @@ def _finish_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path, p
         if diagnostic not in completion.details:
             completion = replace(completion, details=(*completion.details, diagnostic))
             progress_history.save_hook_completion(run, instance, completion)
+    start_pass_end_list(parent.name, run)
     reply = _completion_reply(completion)
 
     decision = _prepare_notice(row.name, parent, run, {**passed, "hook_completion": asdict(completion)},
@@ -592,10 +625,6 @@ def _finalize_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
 
     try:
         name = staff.WorkerName.parse(row.name)
-        if (isinstance(pane, worker_panes.ReuseCompletedPane) and not completion.role_released
-                and delivery.actions.held_role == pane.held_role):
-            completion = replace(completion, role_released=True)
-            progress_history.save_hook_completion(run, instance, completion)
         if isinstance(pane, worker_panes.ReuseCompletedPane) and not completion.pane_closed:
             if completion.outcome in (TurnOutcome.DONE, TurnOutcome.LATE_DONE):
                 evidence = worker.completion_close_evidence(row, delivery, run=run, reply_file=completion.reply_file)
@@ -620,12 +649,6 @@ def _finalize_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
             else:
                 reason = closed.blocker if isinstance(closed, worker_panes.Kept) else closed.reason
                 diagnostics.append(_kept_pane_anomaly(row, state, reason))
-        if completion.pane_closed and not completion.role_released:
-            if delivery.actions.held_role:
-                from scripts.astra import astra_roles
-                astra_roles.release(delivery.actions.held_role)
-            completion = replace(completion, role_released=True)
-            progress_history.save_hook_completion(run, instance, completion)
     except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError,
             staff.StaffRefused, staff.StaffUnreadable) as error:
         diagnostics.append(_kept_pane_anomaly(row, state, str(error)))
@@ -638,7 +661,7 @@ def _finalize_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
     artifacts = worker.CompletionArtifacts(parent, run)
     stopped = outcome == TurnOutcome.STOPPED
     needs_recording_after_close = stopped or delivery.actions.finish_run and artifacts.protected
-    closed = completion.pane_closed and completion.role_released
+    closed = completion.pane_closed
     recording_done = completion.recording_done
     if not recording_done and (closed or not needs_recording_after_close):
         status = "stopped" if stopped else "completed" if outcome == TurnOutcome.DONE and completion.pane_closed else "error"
@@ -815,7 +838,7 @@ def _report_missing_worker(event: WorkerEvent, record: staff.StaffSnapshot) -> N
         run = Path(supplied_run)
     else:
         directory_owner = record.by_worktree(remote.local_machine(), directory)
-        if directory_owner is None or directory_owner.kind not in ("unit", "showrunner"):
+        if directory_owner is None or base_kind(directory_owner.kind) not in ("unit", "showrunner"):
             return
         run = worker_panes.worker_run(directory_owner, record=record)
     state = worker_panes.run_state(run)
@@ -824,7 +847,7 @@ def _report_missing_worker(event: WorkerEvent, record: staff.StaffSnapshot) -> N
     owner = unit_runs.run_owner(state, record)
     if not isinstance(owner, staff.StaffRow):
         return
-    while owner is not None and owner.kind != "showrunner":
+    while owner is not None and base_kind(owner.kind) != "showrunner":
         owner = record.parent_of(owner)
     if owner is None:
         _log_hook_event(event, f"no showrunner owns the worker directory {directory}", "unknown")
@@ -842,45 +865,36 @@ def _report_missing_worker(event: WorkerEvent, record: staff.StaffSnapshot) -> N
         _log_hook_event(event, f"missing worker notice failed: {result.detail}", "unknown")
 
 
+def _report_hook_failure(event: WorkerEvent, error: Exception) -> None:
+    """Save a failed turn hook and tell the worker's director."""
+    text = " ".join(f"turn hook failed: {type(error).__name__}: {error}".splitlines())[:1600]
+    try:
+        _log_hook_event(event, text, "unknown")
+        record = staff.snapshot()
+        row = record.by_current_session(event.thread_id) if event.thread_id else None
+        director = record.parent_of(row) if row is not None else None
+        if row is None or director is None:
+            return
+        # A Claude Stop input has no source event id. One --handle-hook child handles one Stop,
+        # so a new id gives each failed Stop one notice. Other event kinds key on their content.
+        source = (event.source_event_id or (f"stop:{uuid.uuid4()}" if event.kind == EventKind.TURN_END
+                  else hashlib.sha256(json.dumps((event.kind, event.reply, text)).encode()).hexdigest()))
+        options = send.parse(session_send.send_arguments(
+            "--to", str(director.id), "--from", "worker-turn-end", "--text", f"{row.name}: {text}",
+            "--key", f"worker-turn-hook-failed:{event.thread_id}:{source}",
+            "--recipient-key", f"staff:{director.id}",
+            "--repeat-minutes", str(pass_notices.REPEAT_MINUTES), urgent=False,
+        ))
+        result = send.send(options)
+        if result.outcome not in ("sent", "queued", "skipped"):
+            _log_hook_event(event, f"hook failure notice failed: {result.detail}", row.name)
+    except Exception as failure:  # A failed report must not hide the hook failure.
+        print(f"turn_end: {text}; the report failed: {type(failure).__name__}: {failure}", file=sys.stderr)
+
+
 class WorkerByThread(Enum):
     LOOKUP = "resolve the worker from the hook thread"
 
-
-class ResultWaitTarget(Enum):
-    CURRENT = "the event has not selected a pane for a wait"
-
-
-@dataclass(frozen=True)
-class ResultInputWait:
-    pane: worker_panes.OpenWorker
-    run: Path
-    instance: str
-    stage: str
-
-
-def _wait_for_result_input(target: ResultInputWait) -> bool:
-    """Wait without the worker lock or the result delivery lock."""
-    pane = target.pane.pane
-    client = herdr.Herdr(herdr.shared_session())
-    timeout = conf.read("send").number("delivery_timeout")
-    deadline = time.monotonic() + timeout
-    try:
-        readiness = client.readiness(pane)
-        if readiness["agent_status"] is herdr.AgentStatus.WORKING:
-            if isinstance(client.wait_turn_end(pane, int(timeout * 1000)), herdr.WaitTimedOut):
-                return False
-            readiness = client.readiness(pane)
-        if not readiness["agent_status"].idle:
-            return False
-        if readiness["interactive_ready"]:
-            return True
-        remaining_ms = int((deadline - time.monotonic()) * 1000)
-        if remaining_ms <= 0:
-            return False
-        ready = client.wait_for_prompt_input(pane, remaining_ms)
-        return isinstance(ready, herdr.PromptInputReady) and ready.idle
-    except (OSError, subprocess.SubprocessError, herdr_types.HerdrFailure):
-        return False
 
 
 def handle(event: WorkerEvent, *, owner: staff.StaffId | WorkerByThread = WorkerByThread.LOOKUP) -> TurnOutcome:
@@ -920,13 +934,6 @@ def _handle_event(event: WorkerEvent, owner: staff.StaffId | WorkerByThread, *,
                   ) -> TurnOutcome:
     try:
         decision = _handle_locked(event, owner, result_pass=result_pass, retry_run=retry_run, pane_wait=pane_wait)
-        if isinstance(decision, ResultInputWait):
-            target = decision
-            decision = (_handle_locked(event, target.pane.row.id, result_pass=result_pass, result_target=target)
-                        if _wait_for_result_input(target) else TurnOutcome.RETRY_EVIDENCE)
-            assert not isinstance(decision, ResultInputWait)
-            if event.kind == EventKind.TURN_END and decision is not TurnOutcome.SUBMITTED:
-                detached_runs.resume_pending_worker_results(target.run, target.pane.row.id)
         if isinstance(decision, TurnDecision):
             return decision.send_notice() or decision.outcome
     except recorder_state.OldRecorderState as error:
@@ -939,8 +946,17 @@ class NoLateDone(Enum):
     UNRECORDED = "no late DONE for the recorded pass"
 
 
+def _reply_destination(row: staff.StaffRow, run: Path, reply_file: str) -> Path:
+    """The recorded reply file, or the run's reply file of the worker when the pass records none."""
+    return Path(reply_file) if reply_file else run / f"{row.name}_reply.txt"
+
+
+def _turn_reply_path(path: Path) -> Path:
+    return path.with_name(path.stem + "_turn" + path.suffix)
+
+
 def _late_reply_path(row: staff.StaffRow, run: Path, reply_file: str, instance: str) -> Path:
-    destination = Path(reply_file) if reply_file else run / f"{row.name}_reply.txt"
+    destination = _reply_destination(row, run, reply_file)
     return destination.with_name(f"{destination.stem}_late_{instance}{destination.suffix}")
 
 
@@ -1185,8 +1201,7 @@ def _stopped_pane_use(row: staff.StaffRow, run: Path, receipt: progress_history.
         if (isinstance(current_instance, str) and current_instance and current_instance != receipt.instance_id
                 and isinstance(current_start, (int, float)) and isinstance(stopped_start, (int, float))
                 and current_start > stopped_start):
-            held = progress_history.dispatch_delivery(current).actions.held_role
-            return worker_panes.ReuseCompletedPane(held), StoppedPassPane.REPLACED
+            return worker_panes.ReuseCompletedPane(), StoppedPassPane.REPLACED
         if (current_run.resolve() == run.resolve() and current_instance == receipt.instance_id
                 and (not receipt.worker_session or receipt.worker_session == row.current_session)):
             return worker_panes.CloseCompletedPane.CLOSE, StoppedPassPane.CURRENT
@@ -1272,7 +1287,7 @@ def close_interrupted_worker(run: Path, identity: staff.StaffId) -> None:
     recovery = recover_stopped_in_run(run, identity)
     record = staff.snapshot()
     row = record.by_id(identity)
-    if row is None or row.kind != "worker":
+    if row is None or base_kind(row.kind) != "worker":
         return
     parent = record.parent_of(row)
     if parent is None:
@@ -1546,7 +1561,8 @@ def _recover_pass(event: WorkerEvent, row: staff.StaffRow, parent: staff.StaffRo
                                       require_transcript=require_transcript, verify=verify)
     if (not isinstance(receipt, worker.DispatchComplete) or stage_one
             or (event.kind == EventKind.TURN_END and not isinstance(event.native_stop, dict)
-                and receipt.reply != event.reply and not _result_proves_done(event, receipt))):
+                and (receipt.worker_reply or receipt.reply) != event.reply
+                and not _result_proves_done(event, receipt))):
         return receipt
     path = Path(delivery.reply_file)
     artifacts.reply(path, receipt.reply)
@@ -1571,9 +1587,8 @@ def _stale_done_detail(reply: str, expected: str) -> str:
 def _handle_locked(event: WorkerEvent,
                    owner: staff.StaffId | WorkerByThread = WorkerByThread.LOOKUP, *, result_pass: str = "",
                    retry_run: Path | worker_panes.HolderRun = worker_panes.HolderRun.CURRENT,
-                   result_target: ResultInputWait | ResultWaitTarget = ResultWaitTarget.CURRENT,
                    pane_wait: detached_runs.CompletionPaneWait = detached_runs.CompletionPaneWait.ALLOW,
-                   ) -> TurnOutcome | TurnDecision | ResultInputWait:
+                   ) -> TurnOutcome | TurnDecision:
     """Recover completion records under the worker lock."""
     record = staff.snapshot()
     row = (record.by_current_session(event.thread_id) if isinstance(owner, WorkerByThread)
@@ -1583,7 +1598,7 @@ def _handle_locked(event: WorkerEvent,
             return TurnOutcome.RETRY_EVIDENCE
         _report_missing_worker(event, record)
         return _ignored(event, "no staff row for the current thread")
-    if row.kind != "worker":
+    if base_kind(row.kind) != "worker":
         return _ignored(event, "the staff row is not a worker", row.name)
     if event.kind is EventKind.TURN_END and isinstance(row.job_binding, staff.DocumentJobBinding):
         from scripts.astra import astra_work
@@ -1630,16 +1645,6 @@ def _handle_locked(event: WorkerEvent,
         marker = _done_marker(event.reply) if event.kind == EventKind.TURN_END else ""
         stage = delivery.completion_id or instance
         state = None
-        if isinstance(result_target, ResultInputWait):
-            original = result_target.pane
-            if ((run, instance, stage) != (result_target.run, result_target.instance, result_target.stage)
-                    or (row.current_session, row.parent, row.name) !=
-                       (original.row.current_session, original.row.parent, original.row.name)):
-                return TurnOutcome.RETRY_EVIDENCE
-            state = worker_panes.observe_worker(parent.id, row, record)
-            if (not isinstance(state, worker_panes.OpenWorker) or not state.status.idle
-                    or (state.pane, state.terminal) != (original.pane, original.terminal)):
-                return TurnOutcome.RETRY_EVIDENCE
         pending_path = worker.pending_done_path(run, row.id)
         pending = worker_lifecycle.read_json_object(pending_path)
         needs_verification = pending.get("instance") == instance and pending.get("stage") == stage
@@ -1737,35 +1742,6 @@ def _handle_locked(event: WorkerEvent,
             needs_verification = True
         if needs_verification and isinstance(receipt, (worker.DispatchEvidenceUnknown, worker.DispatchNotSubmitted)):
             return TurnOutcome.RETRY_EVIDENCE
-        if not verified_done and event.kind in (EventKind.TURN_END, EventKind.RUN_FINISHED):
-            if ready_now or isinstance(result_target, ResultInputWait):
-                worker_input = detached_runs.WorkerResultInput.TYPE
-            elif event.kind == EventKind.TURN_END or needs_verification:
-                worker_input = detached_runs.WorkerResultInput.TURN_ENDED
-            else:
-                worker_input = detached_runs.WorkerResultInput.WAIT_FOR_READINESS
-            parked = progress_history.parked_worker_pass(passed)
-            resume = ((lambda: worker.restore_parked_worker(row, parent.id, hold))
-                      if parked and not ready_now else detached_runs.ParkedWorkerDelivery.DEFER)
-            replay = detached_runs.submit_finished_worker_result(
-                run, row, worker_input=worker_input, resume_parked=resume, input_lock=hold, pane_wait=pane_wait)
-            if isinstance(replay, detached_runs.ConfirmedPaneResult):
-                if replay.ownership is detached_runs.ResultPassOwnership.CURRENT:
-                    if parked and not worker.clear_result_park(row, worker_panes.ParkWaitingPass(
-                            run, instance, delivery.completion_id)):
-                        return TurnOutcome.RETRY_EVIDENCE
-                return TurnOutcome.SUBMITTED
-            if replay is detached_runs.WorkerResultReplay.WAIT_FOR_INPUT:
-                if state is None:
-                    state = worker_panes.observe_worker(parent.id, row, record)
-                if isinstance(state, worker_panes.OpenWorker):
-                    return ResultInputWait(state, run, instance, stage)
-                if event.kind == EventKind.TURN_END:
-                    hold.defer_until_unlock((run, "resume pending results"),
-                                            lambda: detached_runs.resume_pending_worker_results(run, row.id))
-                return TurnOutcome.RETRY_EVIDENCE
-            if replay in (detached_runs.WorkerResultReplay.RETRY, detached_runs.WorkerResultReplay.DUPLICATE):
-                return TurnOutcome.RETRY_EVIDENCE
         if not instance:
             return ignore_turn("no active dispatch or recoverable completion exists")
         if ready_now:
@@ -1871,7 +1847,8 @@ def _handle_locked(event: WorkerEvent,
                 return TurnOutcome.SUBMITTED
             return ignore_turn("the submitted dispatch has no final reply", close_pane=False)
         anomalies = receipt.anomalies if isinstance(receipt, worker.DispatchComplete) else ()
-        if (event.kind == EventKind.TURN_END and (not reply or reply != event.reply)
+        own_reply = (turn_reply.worker_reply or reply) if isinstance(turn_reply, worker.DispatchComplete) else reply
+        if (event.kind == EventKind.TURN_END and (not reply or own_reply != event.reply)
                 and not isinstance(event.native_stop, dict)
                 and not isinstance(turn_cursor, worker.TranscriptCursor)
                 and not _result_proves_done(event, receipt)
@@ -1882,17 +1859,6 @@ def _handle_locked(event: WorkerEvent,
                          and not reply and not event.reply)):
             reason = "the transcript reply is empty" if not reply else "the transcript reply differs from the turn reply"
             return ignore_turn(reason, close_pane=False)
-        park_event = event.kind == EventKind.TURN_END or (
-            event.kind == EventKind.RUN_FINISHED and progress_history.parked_worker_pass(passed))
-        if (park_event and isinstance(receipt, worker.DispatchWaitingForRuns)
-                and receipt.can_park and passed.get("status") in ("active", "refused")
-                and not (delivery.early_ready and delivery.completion_id == instance)
-                and isinstance(state, worker_panes.OpenWorker) and state.status.idle):
-            closed = worker.park_waiting_worker(row, hold, worker_panes.ParkWaitingPass(run, instance, delivery.completion_id),
-                                               delivery, receipt)
-            if not isinstance(closed, worker_panes.Closed):
-                _log_hook_event(event, _kept_pane_anomaly(row, state,
-                    closed.blocker if isinstance(closed, worker_panes.Kept) else closed.reason), row.name)
         stale_done = _stale_done_detail(reply, delivery.completion_id)
         if isinstance(receipt, worker.DispatchComplete):
             progress_history.confirm_assignment_submission(run, instance, delivery.completion_id,
@@ -1902,14 +1868,13 @@ def _handle_locked(event: WorkerEvent,
                 path = Path(delivery.reply_file)
                 worker.save_reply(path.with_name(f"{path.stem}_stage1_{instance}{path.suffix}"), reply)
             if delivery.early_ready and Path(delivery.early_ready).exists():
-                from scripts.production.development_roles import is_test_role
 
                 completion_id = worker_panes.stage_two_completion_id(instance)
                 diff = delivery.early_ready.removesuffix(".ready") + ".diff"
                 line = (f"Stage 2: the final diff is at {json.dumps(diff)}. "
                         + delivery.line.replace(f"DONE {instance}", f"DONE {completion_id}"))
                 delivery = replace(delivery, line=line, completion_id=completion_id)
-                if is_test_role(row.name):
+                if is_test_kind(row.kind):
                     try:
                         progress_history.prepare_assignment_delivery(run, row.id, instance, delivery)
                     except (OSError, ValueError) as error:
@@ -1926,21 +1891,35 @@ def _handle_locked(event: WorkerEvent,
             outcome = TurnOutcome.WAITING_ON_RUNS if receipt.has_live_run else TurnOutcome.WAITING_ON_REPLY
         elif isinstance(receipt, worker.DispatchAwaitingReply):
             outcome = TurnOutcome.WAITING_ON_REPLY
-        elif (not stale_done and (reply or not isinstance(turn_cursor, worker.TranscriptCursor))
-              and _friend_pending(client, state, row)):
-            outcome = TurnOutcome.WAITING_ON_FRIEND
         else:
             outcome = TurnOutcome.NO_DONE
-        path = Path(delivery.reply_file)
+        path = _reply_destination(row, run, delivery.reply_file)
         if reply or not isinstance(turn_cursor, worker.TranscriptCursor):
-            path = path.with_name(path.stem + "_turn" + path.suffix)
+            path = _turn_reply_path(path)
+        # Save the reply before the other panes are read, so a pane read failure keeps the reply.
+        if reply:
+            worker.CompletionArtifacts(parent, run).reply(path, reply)
+        # Park the pane after the save: closing a pane can fail.
+        park_event = event.kind == EventKind.TURN_END or (
+            event.kind == EventKind.RUN_FINISHED and progress_history.parked_worker_pass(passed))
+        if (park_event and isinstance(receipt, worker.DispatchWaitingForRuns)
+                and receipt.can_park and passed.get("status") in ("active", "refused")
+                and not (delivery.early_ready and delivery.completion_id == instance)
+                and isinstance(state, worker_panes.OpenWorker) and state.status.idle):
+            closed = worker.park_waiting_worker(row, hold, worker_panes.ParkWaitingPass(run, instance, delivery.completion_id),
+                                               delivery, receipt)
+            if not isinstance(closed, worker_panes.Closed):
+                _log_hook_event(event, _kept_pane_anomaly(row, state,
+                    closed.blocker if isinstance(closed, worker_panes.Kept) else closed.reason), row.name)
+        if (outcome == TurnOutcome.NO_DONE and not stale_done
+                and (reply or not isinstance(turn_cursor, worker.TranscriptCursor))
+                and _friend_pending(client, state, row)):
+            outcome = TurnOutcome.WAITING_ON_FRIEND
         if outcome == TurnOutcome.NO_DONE and isinstance(turn_cursor, worker.TranscriptCursor):
             if pending.get("delivered_notice") == asdict(turn_cursor):
                 return TurnOutcome.NO_DONE
         else:
             turn_cursor = worker.NoTranscriptTurn.UNRECORDED
-        if reply:
-            worker.CompletionArtifacts(parent, run).reply(path, reply)
         if outcome == TurnOutcome.NO_DONE and delivery.actions.end_worker and not stale_done and not needs_verification:
             completion = progress_history.HookCompletion(outcome, str(path), anomalies)
             progress_history.save_hook_completion(run, instance, completion)
@@ -1954,28 +1933,49 @@ def _handle_locked(event: WorkerEvent,
                                source_event_id=event.source_event_id, turn_cursor=turn_cursor)
 
 
+def _open_codex_passes(record: staff.StaffSnapshot, lines: list[str], *, manual: bool, quota: bool,
+                       read: Callable[[Path], dict[str, object]],
+                       ) -> Generator[tuple[staff.StaffRow, staff.StaffRow, Path, staff.CodexBackend, dict[str, object]]]:
+    rows = [row for row in record.rows if (base_kind(row.kind) == "worker" if quota else row.kind == "worker")
+            and (not manual or is_test_kind(row.kind))]
+    links = progress_history.recorded_dispatch_runs(row.id for row in rows)
+
+    @cache
+    def passes(run: Path) -> dict[staff.StaffId, dict[str, object]]:
+        return worker_panes.worker_passes(run, record, read=read)
+
+    for row in rows:
+        parent = record.parent_of(row)
+        recorded = links.get(row.id)
+        if parent is None or recorded is None:
+            continue
+        backend = record.backends.get(row.id)
+        if not isinstance(backend, staff.CodexBackend):
+            continue
+        try:
+            passed = passes(recorded.directory).get(row.id)
+        except (OSError, ValueError, staff.StaffUnreadable) as error:
+            lines.append(f"anomaly: {row.name}: cannot read the worker pass: {' '.join(str(error).splitlines())}")
+            continue
+        if passed and passed.get("status") in ("active", "refused"):
+            yield row, parent, recorded.directory, backend, passed
+
+
 def report_quota_refusals() -> list[str]:
     """Report a pane Codex worker's quota refusal once per pass; Codex runs no Stop hook for that turn."""
     from scripts.accounts import refusal_watch
-    from scripts.production.development_roles import is_test_role
     from scripts.whoami import agent_accounts, note_file, quota_alert
 
     record = staff.local_snapshot()
     lines: list[str] = []
     manual = bool(quota_alert.quota_test_role())
-    for row in record.rows:
-        if manual and not is_test_role(row.name):
+    read = cache(worker_panes.run_state)
+    codex = refusal_watch.CodexTranscripts()
+    for row, parent, run, backend, passed in _open_codex_passes(record, lines, manual=manual, quota=True, read=read):
+        active = progress_history.active_dispatch(row.id, run, record=record, read=read)
+        if not isinstance(active, progress_history.ActiveDispatch) or passed.get("quota_refusal"):
             continue
-        parent = record.parent_of(row)
-        recorded = progress_history.recorded_dispatch_run(row.id)
-        if row.kind != "worker" or parent is None or not isinstance(recorded, progress_history.RecordedDispatchRun):
-            continue
-        active = progress_history.active_dispatch(row.id, recorded.directory)
-        backend = staff.backend(row)
-        if (not isinstance(active, progress_history.ActiveDispatch) or not isinstance(backend, staff.CodexBackend)
-                or worker_panes.worker_pass(row, recorded.directory).get("quota_refusal")):
-            continue
-        refusal = refusal_watch.transcript_refusal(str(row.current_session), config_dir=backend.codex_home)
+        refusal = refusal_watch.transcript_refusal(str(row.current_session), config_dir=backend.codex_home, codex=codex)
         if not isinstance(refusal, refusal_watch.TranscriptRefusal):
             continue
         try:
@@ -1984,9 +1984,81 @@ def report_quota_refusals() -> list[str]:
                                         window=refusal.window, refused_at=refusal.refused_at, stopped=stopped)
             lines.extend(result.lines)
             if not manual or isinstance(result, quota_alert.RefusalRecordedAndRouted):
-                progress_history.record_quota_refusal(recorded.directory, active.instance_id, refusal.entry_id)
+                progress_history.record_quota_refusal(run, active.instance_id, refusal.entry_id)
         except (OSError, ValueError) as error:
             lines.append(f"anomaly: {row.name}: quota refusal not reported: {' '.join(str(error).splitlines())}")
+    return lines
+
+
+def _possible_missing_reply(source: Path, line: str, chunk_bytes: int) -> bool:
+    """Check the full receipt for a turn with an error or no reply."""
+    from scripts.accounts import refusal_watch
+
+    prompts = (line.strip(), script_prompt(line).strip())
+    ended = False
+    for fields in refusal_watch.entries_newest_first(source, chunk_bytes):
+        if fields.get("isMeta") is True:
+            continue
+        entry = worker_admission.transcript_entry(fields, set())
+        if entry.startswith("assistant:\n"):
+            return not entry.removeprefix("assistant:\n").strip()
+        if entry.startswith("user:\n"):
+            if ended or entry.removeprefix("user:\n").strip() in prompts:
+                return ended
+        elif worker_panes.transcript_turn_boundary(fields):
+            if not ended and worker_panes.transcript_turn_error(fields):
+                return True
+            ended = True
+    return ended
+
+
+def report_ended_turns() -> list[str]:
+    """Tell the director once when the last turn of an open Codex pass ended with no reply (List 2830).
+
+    Codex runs no Stop hook for a turn that ends with an error, so no completion notice follows.
+    The Stop hook already reports a turn that left reply text with no DONE.
+    """
+    from scripts.accounts import refusal_watch
+
+    codex = refusal_watch.CodexTranscripts()
+    chunk_bytes = conf.read("accounts").whole("transcript_chunk_bytes")
+    record = staff.local_snapshot()
+    lines: list[str] = []
+    for row, parent, run, backend, passed in _open_codex_passes(
+            record, lines, manual=False, quota=False, read=worker_panes.run_state):
+        try:
+            instance = pass_recorder.string(passed.get("instance_id"))
+            delivery = pass_recorder.dispatch_delivery(passed)
+            if not instance or not delivery.line:
+                continue
+            sources = codex.paths(backend.codex_home, row.current_session)
+            if not sources or not _possible_missing_reply(sources[0], delivery.line, chunk_bytes):
+                continue
+            receipt = worker.dispatch_receipt(row, delivery.line, delivery.completion_id, run=run,
+                                              require_transcript=True)
+            if isinstance(receipt, worker.DispatchWaitingForRuns) and isinstance(receipt.reply, worker.DispatchAwaitingReply):
+                receipt = receipt.reply
+            if isinstance(receipt, worker.DispatchAwaitingReply):
+                if not receipt.turn_error or not isinstance(receipt.turn, worker.TranscriptTurn):
+                    continue
+                reason = f"Detached run {', '.join(receipt.runs)}. {worker.TURN_ERROR_LINE}{receipt.turn_error}"
+            elif (isinstance(receipt, worker.DispatchSubmitted) and not receipt.reply.strip()
+                  and isinstance(receipt.turn, worker.TranscriptTurn)):
+                reason = " ".join(worker.turn_left(receipt))
+            else:
+                continue
+            text = (f"{row.name}: the last turn of pass {instance} ended with no DONE. {send.one_line(reason)}\n"
+                    f"Run worker.py end {row.name} to save this in the reply file and end the pass.")
+            options = send.parse(session_send.send_arguments(
+                "--to", str(parent.id), "--from", "worker-turn-end", "--text", text,
+                "--key", f"worker-turn-ended:{row.id}:{instance}", "--once-per-key",
+                "--recipient-key", f"staff:{parent.id}", urgent=False,
+            ))
+            result = send.send(options)
+            if result.outcome not in ("sent", "queued", "kept", "skipped"):
+                lines.append(f"anomaly: {row.name}: ended turn notice {result.outcome}: {result.detail}")
+        except (OSError, ValueError, subprocess.SubprocessError, staff.StaffUnreadable) as error:
+            lines.append(f"anomaly: {row.name}: ended turn not reported: {' '.join(str(error).splitlines())}")
     return lines
 
 
@@ -1994,7 +2066,7 @@ def completion_close_pending(owner: staff.StaffId, run: Path | worker_panes.Hold
                              *, result_pass: str = "") -> bool:
     record = staff.snapshot()
     row = record.by_id(owner)
-    if row is None or row.kind != "worker":
+    if row is None or base_kind(row.kind) != "worker":
         return False
     directory = worker_panes.worker_run(row, record=record) if isinstance(run, worker_panes.HolderRun) else run
     passed = worker_panes.worker_pass(row, directory, record=record)
@@ -2029,7 +2101,7 @@ def retry_pending_done(run: Path, worker_name: str = "") -> None:
     for path in paths:
         identity = staff.StaffId(path.name.removeprefix(".").removesuffix(".pending-done.json"))
         row = record.by_id(identity)
-        if row is None or row.kind != "worker" or (worker_name and worker_name != row.name):
+        if row is None or base_kind(row.kind) != "worker" or (worker_name and worker_name != row.name):
             continue
         try:
             _ = _handle_event(WorkerEvent("", EventKind.RUN_FINISHED), identity, retry_run=run.resolve())
@@ -2057,7 +2129,14 @@ def main(arguments: list[str] | None = None) -> int:
         payload = args[0] if args and not separate else sys.stdin.read()
         value = cast(dict[str, object], json.loads(payload))
         if separate:
-            _ = handle(hook_event(value))
+            event = hook_event(value)
+            if event.kind is EventKind.TURN_END and event.thread_id:
+                review_hold.wake_kept_at_turn_end("codex:" + event.thread_id)
+            try:
+                _ = handle(event)
+            except Exception as error:  # The detached child has no stderr, so each failure goes to the director.
+                _report_hook_failure(event, error)
+                raise
         else:
             child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--handle-hook"],
                 start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

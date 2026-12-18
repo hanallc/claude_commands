@@ -17,13 +17,14 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Callable, cast, final, override
 from unittest import mock
 
 
-from scripts.production import add_showrunner
+from scripts.production import add_showrunner, add_unit
 from scripts.production import promote_showrunner
 from scripts.production import showrunners, worker
 from scripts.lint.memory_test_support import write_config_fixture
@@ -31,7 +32,7 @@ from scripts.agents import stop_resume
 from scripts.production import showrunner_tree
 from scripts.production import unit_effort
 from scripts.production import unit_lookup
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.message import sessions
 from scripts.production.production_doc import ProductionDocument, Refusal, read_new_production, read_production
 from scripts.accounts import accounts
@@ -54,8 +55,8 @@ ORIGINAL_CHECKED = add_showrunner.checked
 START_SHOWRUNNER = add_showrunner.main
 
 
-def pane_identity(pane: str, label: str) -> herdr.PaneIdentity:
-    return herdr.PaneIdentity(pane_id=pane, label=label, workspace_id=pane.split(":", 1)[0], session_id=None)
+def pane_identity(pane: str, label: str) -> pane_reader.PaneIdentity:
+    return pane_reader.PaneIdentity(pane_id=pane, label=label, workspace_id=pane.split(":", 1)[0], session_id=None)
 
 
 def setUpModule() -> None:
@@ -83,6 +84,33 @@ def commit_all(path: Path) -> None:
 
 @final
 class PromoteShowrunnerTests(unittest.TestCase):
+    def test_promotion_retains_a_bound_run_by_staff_kind(self) -> None:
+        from scripts.direct import phase_reservation
+
+        unit = self.staff_unit()
+        record = staff.snapshot()
+        parent = record.parent_of(unit)
+        assert parent is not None
+        run = staff.OpenRun(self.root / "open-run")
+        test = replace(unit, kind="test_unit", run=run, ownership=staff.RecordedOwnership(1, "claude", "natedev"))
+        live = replace(unit, run=run)
+        for member, owner, destination, retained in (
+            (test, replace(parent, kind="test_showrunner"), "child", run),
+            (live, parent, "i1716-child", staff.NoRun()),
+        ):
+            with (self.subTest(kind=member.kind),
+                  mock.patch.object(phase_reservation, "retained_phase_home", return_value=self.worktree) as binding,
+                  mock.patch.object(promote_showrunner, "check_director") as check):
+                promotion = promote_showrunner.checked(unit.name, destination, self.child_doc,
+                                                        record=staff.StaffSnapshot((owner, member)),
+                                                        log=staff.ShowrunnerLog(Path("child-log.md")))
+                check.assert_called_once_with(unit.name, promotion.marked, promotion.native, self.worktree,
+                                              retained_run=retained)
+                if member.kind == "test_unit":
+                    binding.assert_called_once_with(member)
+                else:
+                    binding.assert_not_called()
+
     def test_promotion_closes_other_workers_after_one_native_lookup_fails(self) -> None:
         from scripts.herdr import pane_launch
 
@@ -103,7 +131,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
                 raise ValueError("native lookup failed")
             return lookup(reference, staff.snapshot(), world, pane_launch.read(pane_launch.record_directory() / f"{world.session}.json"))
         with (mock.patch.object(herdr, "Herdr", return_value=world),
-              mock.patch.object(herdr, "native_process", side_effect=world.native_process),
+              mock.patch.object(pane_reader, "native_process", side_effect=world.native_process),
               mock.patch.object(herdr, "_startup_processes", side_effect=world.descendants),
               mock.patch.object(stop_resume, "stop_unit_workers", return_value=[]),
               mock.patch.object(stop_resume, "stop", return_value=stop_resume.Stopped(SESSION, PID)),
@@ -147,12 +175,12 @@ class PromoteShowrunnerTests(unittest.TestCase):
                 return True
             with (self.subTest(stopped_director=stopped_director, unresolved=unresolved, close_result=close_result),
                   mock.patch.object(worker_panes, "_client", return_value=world),
-                  mock.patch.object(herdr.Herdr, "panes", side_effect=world.panes),
-                  mock.patch.object(herdr.Herdr, "result", side_effect=world.result),
+                  mock.patch.object(pane_reader.HerdrReader, "panes", side_effect=world.panes),
+                  mock.patch.object(pane_reader.HerdrReader, "result", side_effect=world.result),
                   mock.patch.object(herdr.Herdr, "startup_processes", side_effect=world.startup_processes),
                   mock.patch.object(herdr.Herdr, "pane_activity", side_effect=world.pane_activity),
                   mock.patch.object(stop_resume, "stop", side_effect=stop),
-                  mock.patch.object(herdr, "native_process", side_effect=world.native_process),
+                  mock.patch.object(pane_reader, "native_process", side_effect=world.native_process),
                   mock.patch.object(herdr, "_startup_processes", side_effect=world.descendants),
                   mock.patch.object(stop_resume, "stop_unit_workers", return_value=unresolved),
                   mock.patch.object(herdr.Herdr, "close_tab_confirmed", side_effect=close) as closed,
@@ -187,7 +215,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
         world.add(retained, "w7:p3", live=False, tab="w1:t2")
         before = staff.snapshot()
         with (mock.patch.object(worker_panes, "_client", return_value=world),
-              mock.patch.object(herdr.Herdr, "panes", side_effect=world.panes),
+              mock.patch.object(pane_reader.HerdrReader, "panes", side_effect=world.panes),
               mock.patch.object(herdr.Herdr, "pane_activity", side_effect=world.pane_activity),
               mock.patch.object(herdr.Herdr, "close_tab_confirmed", return_value=True) as close):
             self.assertTrue(promote_showrunner.stop(promotion))
@@ -206,7 +234,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
     def test_promotion_continues_after_a_failed_pane_read(self) -> None:
         promotion = promote_showrunner.checked("demo", "child", self.child_doc)
         with (mock.patch.object(stop_resume, "stop_unit_workers", return_value=[]),
-              mock.patch.object(herdr.Herdr, "panes", side_effect=herdr_types.HerdrFailure("unreadable")),
+              mock.patch.object(pane_reader.HerdrReader, "panes", side_effect=herdr_types.HerdrFailure("unreadable")),
               mock.patch.object(herdr.Herdr, "close_tab_confirmed", return_value=True) as close,
               redirect_stderr(io.StringIO()) as errors):
             self.assertTrue(promote_showrunner.stop(promotion))
@@ -257,7 +285,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.staff.setUp()
         self.addCleanup(self.staff.doCleanups)
         configuration = Path(os.environ["CONF_DIR"])
-        _ = write_config_fixture(configuration / "showrunners.conf", "faults_to=showrunner-faults\nalways=\n")
+        _ = write_config_fixture(configuration / "showrunners.conf", "faults_to=showrunner-faults\nalways=quota-notices\n")
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = self.enterContext(private_publication_peer(self.root))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
@@ -344,7 +372,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
                 return {"process_info": {"shell_pid": 998040, "foreground_process_group_id": PID,
                     "foreground_processes": [{"pid": PID, "name": "claude", "argv": ["claude"]}]}}
             raise AssertionError(arguments)
-        _ = self.enterContext(mock.patch.object(herdr.Herdr, "result", pane_result))
+        _ = self.enterContext(mock.patch.object(pane_reader.HerdrReader, "result", pane_result))
         _ = self.enterContext(mock.patch.object(herdr.Herdr, "composer", return_value=herdr.ComposerInput("")))
         _ = self.enterContext(mock.patch.object(herdr.Herdr, "close_tab_confirmed", return_value=True))
         for module, name, stand_in in (
@@ -515,8 +543,12 @@ class PromoteShowrunnerTests(unittest.TestCase):
                         *, identity: add_showrunner.ShowrunnerLaunch,
                         before_prompt: Callable[[herdr.SessionTranscript], object],
                         configuration: models_registry.LaunchModelConfiguration,
-                        profile: models_registry.ResolvedProfile | None) -> herdr.PromptSubmitted:
-            _ = configuration, profile
+                        profile: models_registry.ResolvedProfile | None,
+                        bind_recipient: Callable[[herdr.ClaimedPromptRecipient], None],
+                        before_type: Callable[[], None],
+                        opening_receipt: herdr.PromptSubmitted | None) -> herdr.PromptSubmitted:
+            _ = configuration, profile, bind_recipient, before_type
+            self.assertIsNone(opening_receipt)
             self.assertEqual((resume, cwd), (SESSION, self.worktree))
             self.assertEqual(identity.session_id, SESSION)
             _ = before_prompt(herdr.SessionTranscript(_selected.dir, SESSION))
@@ -529,6 +561,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
         with (mock.patch.object(add_showrunner, "main", START_SHOWRUNNER),
               mock.patch("scripts.message.sessions.live_sessions", return_value=[]),
               mock.patch.object(add_showrunner, "launch", side_effect=start_child) as started,
+              mock.patch.object(add_unit, "prove_claude_director"),
               mock.patch.object(add_showrunner, "showrunner_appeared", side_effect=RuntimeError("stopped before timer"))):
             with self.assertRaisesRegex(RuntimeError, "stopped before timer"):
                 _ = self.run_main()
@@ -538,8 +571,8 @@ class PromoteShowrunnerTests(unittest.TestCase):
         place = herdr.HerdrPlace("agents", "w8:p1")
         with (mock.patch.object(showrunners, "current_name", return_value=""),
               mock.patch.object(sessions, "session_liveness", return_value=sessions.LiveSessionProcess(5151)),
-              mock.patch.object(herdr, "process_placement", return_value=place),
-              mock.patch.object(herdr.Herdr, "panes", return_value=[pane_identity(place.pane, "child")]),
+              mock.patch.object(pane_reader, "process_placement", return_value=place),
+              mock.patch.object(pane_reader.HerdrReader, "panes", return_value=[pane_identity(place.pane, "child")]),
               mock.patch.object(herdr.Herdr, "native_session", return_value=SESSION),
               mock.patch.object(herdr, "submitted_prompt", return_value=submitted),
               mock.patch.object(herdr.Herdr, "submit_opening_prompt") as prompt,
@@ -602,9 +635,9 @@ class PromoteShowrunnerTests(unittest.TestCase):
         pending = promote_showrunner.promotion_record(parent, "demo")
         errors = io.StringIO()
 
-        with (mock.patch.object(herdr, "process_placement", return_value=herdr.HerdrPlace("agents", "w8:p1")),
+        with (mock.patch.object(pane_reader, "process_placement", return_value=herdr.HerdrPlace("agents", "w8:p1")),
               mock.patch.object(herdr.Herdr, "native_session", return_value=SESSION),
-              mock.patch.object(herdr.Herdr, "run", return_value="────────\n❯ \n────────"),
+              mock.patch.object(pane_reader.HerdrReader, "run", return_value="────────\n❯ \n────────"),
               mock.patch.object(herdr.Herdr, "_wait_for_submit", return_value=None),
               mock.patch.object(herdr.Herdr, "_prompt") as typed,
               mock.patch.object(herdr.Herdr, "_send_keys") as keys,
@@ -958,7 +991,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
               mock.patch.object(herdr, "shared_session", return_value="agents"),
               mock.patch.object(herdr, "live_sessions", return_value=[herdr.SessionEntry(
                   name="agents", running=True, default=False, session_dir="/fixture", socket_path="/sock")]),
-              mock.patch.object(herdr.Herdr, "panes", return_value=[{"pane_id": PANE, "label": "child"}]),
+              mock.patch.object(pane_reader.HerdrReader, "panes", return_value=[{"pane_id": PANE, "label": "child"}]),
               mock.patch.object(trust_reader, "claude_trust", return_value=trust_reader.Trusted(
                   self.worktree, self.root / ".claude.json", self.worktree))):
             code, out, err = self.run_main("--check")
@@ -972,9 +1005,9 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("demo is stopped and did not start as a showrunner.", out)
         self.assertIn("~/.claude/scripts/lib/py ~/.claude/scripts/production/add_unit.py --production "
-                      + f"parent demo --unit-type direct --plan docs/demo.md --resume {SESSION} --cwd {self.worktree}", out)
+                      + f"parent demo --unit-type direct --resume {SESSION} --cwd {self.worktree}", out)
 
-    def child_with_open_tabs(self, panes: list[herdr.PaneIdentity]) -> ProductionDocument:
+    def child_with_open_tabs(self, panes: list[pane_reader.PaneIdentity]) -> ProductionDocument:
         child_doc = self.worktree / "builds-production.md"
         self.write_child_doc(child_doc)
         child = read_new_production(child_doc, "child")
@@ -983,8 +1016,8 @@ class PromoteShowrunnerTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(herdr, "shared_session", return_value="agents"))
         _ = self.enterContext(mock.patch.object(herdr, "live_sessions", return_value=[herdr.SessionEntry(
             name="agents", running=True, default=False, session_dir="/fixture", socket_path="/sock")]))
-        _ = self.enterContext(mock.patch.object(herdr.Herdr, "panes", return_value=panes))
-        _ = self.enterContext(mock.patch.object(herdr.Herdr, "result", return_value={"process_info": {
+        _ = self.enterContext(mock.patch.object(pane_reader.HerdrReader, "panes", return_value=panes))
+        _ = self.enterContext(mock.patch.object(pane_reader.HerdrReader, "result", return_value={"process_info": {
             "shell_pid": 998040, "foreground_process_group_id": 998040,
             "foreground_processes": [{"pid": 998040, "argv": ["zsh"]}]}}))
         from scripts.herdr import pane_launch

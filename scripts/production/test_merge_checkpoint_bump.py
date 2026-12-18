@@ -333,7 +333,8 @@ class CheckpointBumpTests(MergeCheckpointFixture):
         log = self.notice_log(self.notice_text(notices[0]))
         self.assertIn("fixture send failed", log.read_text())
 
-    def test_slot_failure_before_the_first_step_is_red_for_both_recipients(self) -> None:
+    def test_slot_failure_before_the_first_step_is_blocked_for_both_recipients(self) -> None:
+        # L2915: a gate that ends before its first test step ran no test, so it is blocked and can run once more.
         self.prepare_bump_gate()
         self.refuse_bump_slot()
         checkpoint = self.checkpoint()
@@ -341,7 +342,7 @@ class CheckpointBumpTests(MergeCheckpointFixture):
         self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
         tip = self.assert_pushed(checkpoint)
         record = self.wait_bump_result(tip)
-        self.assertEqual(record["result"], "red")
+        self.assertEqual((record["result"], record.get("tests_started")), ("blocked", False))
         self.assertEqual(self.bump_gate_runs(), [])
         self.assertEqual(self.events("checkpoint-test"), [])
         notices = self.bump_notices()

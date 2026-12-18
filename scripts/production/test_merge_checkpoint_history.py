@@ -258,11 +258,12 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         code_rerun = self.run_checkpoint(code)
         self.assertEqual(code_rerun.process.returncode, 0,
                          code_rerun.process.stderr + code_rerun.process.stdout)
-        self.assertIn(f"send alpha: phase 2 merged and pushed as {code_merge}", code_rerun.process.stdout)
+        self.assertIn(f"send alpha: phase 2 published to production as {code_merge}, not on main;",
+                      code_rerun.process.stdout)
         shrink_rerun = self.run_checkpoint(shrink, "--shrink", review=False, delivers=None)
         self.assertEqual(shrink_rerun.process.returncode, 0,
                          shrink_rerun.process.stderr + shrink_rerun.process.stdout)
-        self.assertIn(f"send alpha: phase 2 merged and pushed as {shrink_merge}",
+        self.assertIn(f"send alpha: phase 2 published to production as {shrink_merge}, not on main;",
                       shrink_rerun.process.stdout)
     def test_shrink_holds_before_code_checkpoint(self) -> None:
         code = self.checkpoint()

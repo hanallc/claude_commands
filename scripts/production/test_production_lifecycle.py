@@ -1939,8 +1939,9 @@ esac
                         mirror = self.root / "mac-backup.git"
                         document_bytes, log_bytes = live.read_bytes(), self.log.read_bytes()
 
-                        def backup_mirror(_identity: str) -> log_backup.BackupMirror:
-                            return log_backup.BackupMirror(str(mirror), lambda _repack: "fixture", lambda: None)
+                        backup_mirror = log_backup.MacPeer(lambda _identity: log_backup.BackupMirror(str(mirror), lambda: None),
+                                                           lambda ready: log_backup.MirrorSetup(frozenset(ready), {}),
+                                                           lambda _identities: "fixture")
 
                         def run_backup_command(command: Sequence[str], *, timeout: float,
                                                env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -2286,13 +2287,12 @@ esac
 
         codex_child = f"i1716-{uuid4().hex[:8]}-1-codex-child"
         self.showrunner(codex_child)
-        _ = self.reports_to(codex_child, "example")
         owner = staff.by_id(self.owner_id(codex_child))
         assert owner is not None
         _ = staff.publish_owner(owner, owner.current_session, "codex", remote.local_machine(),
                                 started_at=datetime.now(timezone.utc))
         membership = staff.snapshot()
-        cases = ((herdr.LiveConversation("codex", (200,)), f"{codex_child}, kid still report"),
+        cases = ((herdr.LiveConversation("codex", (200,)), "kid still reports"),
                  (herdr.StoppedConversation(), "kid still reports"))
         for reach, reason in cases:
             with (self.subTest(reach=reach),
@@ -2304,7 +2304,6 @@ esac
 
         peer_child = f"i1716-{uuid4().hex[:8]}-1-claude-child"
         self.showrunner(peer_child)
-        _ = self.reports_to(peer_child, "example")
         peer_owner = staff.by_id(self.owner_id(peer_child))
         assert peer_owner is not None
         peer_host = remote.other_machine()
@@ -2315,7 +2314,8 @@ esac
             roster.Messageable(f"session:{peer_owner.current_session}"), str(self.root),
             roster.RunsProduction(peer_child), roster.NoDirector(), roster.NotAWorker(),
             session=roster.ClaudeSession(peer_owner.current_session))
-        for entries, reason in (([peer_entry], f"{peer_child}, kid still report"), ([], "kid still reports")):
+        for entries in ([peer_entry], []):
+            reason = "kid still reports"
             with (self.subTest(peer_entries=entries),
                   mock.patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
                   mock.patch.object(roster, "peer_roster", return_value=roster.Roster(entries, [])),

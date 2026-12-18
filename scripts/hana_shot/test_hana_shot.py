@@ -32,7 +32,7 @@ import zlib
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.buildlog import store
 from scripts.hana_shot import hana_shot
-from scripts.lib import conf, process_group, process_start
+from scripts.lib import conf, process_group, process_start, process_stop
 from scripts.lib import scratch as scratch_folders
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -44,6 +44,27 @@ from scripts.production.staff_test_support import fixture_member, fixture_runtim
 
 
 LAUNCH_RECORDING_PURPOSE = "launch recovery"
+STRIPPED_SCENE = """(
+  resources: {
+    "hana_catalyst::graph::Graph": (
+      input_jacks: [],
+    ),
+  },
+  entities: {
+  },
+)
+"""
+SAVED_SCENE = STRIPPED_SCENE.replace("  entities: {\n", """\
+  entities: {
+    1: (
+      components: {
+        "hana_catalyst::identity::Tool<Fixture>": (
+          id: (1),
+          definition: "hana.output",
+        ),
+      },
+    ),
+""")
 
 SCRIPT = Path(__file__).with_name("hana_shot.py")
 MAC_IOREG_UNLOCKED = SCRIPT.parent / "testdata" / "mac_ioreg_unlocked.plist"
@@ -179,6 +200,7 @@ class Fake:
         self.ray_cast_backfaces_registered: bool = False
         self.fit_moves_camera: bool = False
         self.fit_animation_reads: int = 0
+        self.g_fit_radius: float = 4.0
         self.camera_yaw: float = 0.0
         self.camera_pitch: float = 0.3
         self.camera_radius: float = 6.0
@@ -233,6 +255,14 @@ class Fake:
                 self.camera_yaw = cast(float, fit["yaw"])
                 self.camera_pitch = cast(float, fit["pitch"])
                 self.camera_radius = 6.0 * (1.0 + cast(float, fit["margin"]))
+                self.camera_moving_reads = self.fit_animation_reads
+            if method == "world.mutate_components" and params.get("component") == ORBIT_CAM:
+                orbit = cast(hana_shot.OrbitCamValue, params["value"])
+                self.camera_yaw = orbit["orbit"]["current"]["yaw"]
+                self.camera_pitch = orbit["orbit"]["current"]["pitch"]
+                self.camera_radius = orbit["zoom"]["current"]
+            if method == "hana/invoke_command" and params.get("command") == "camera::focus_target":
+                self.camera_radius = self.g_fit_radius
                 self.camera_moving_reads = self.fit_animation_reads
             if method == "brp_extras/move_mouse":
                 if self.camera_moving_reads:
@@ -346,6 +376,8 @@ def query(fake: Fake, params: dict[str, object]) -> list[SceneEntityFixture]:
             {"entity": entity, "components": {path: {"id": tool_id, "definition": definition}}, "has": {AABB: False}}
             for entity, path, tool_id, definition in fake.tool_entities
         ]
+    elif hana_shot.SELECTED in with_types:
+        rows = [row for row in fake.named_entities if hana_shot.SELECTED in row["components"]]
     elif any(path in data.get("components", []) for path in (NAME, GLOBAL_TRANSFORM, CHILD_OF, hana_shot.DRAWN_BY_SHOW)):
         if fake.named_entity_snapshots:
             fake.named_entities = fake.named_entity_snapshots.pop(0)
@@ -494,6 +526,7 @@ class HanaShotTest(BuildLogIsolatedTest):
             environment.update(interpreter_cache_environment(cache_home))
         for name in ("CLAUDE_SESSION_ID", "CODEX_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"):
             _ = environment.pop(name, None)
+        _ = environment.pop(process_stop.DETACHED_SLICE_ENV, None)
         if session_variables is not None:
             environment.update(session_variables)
         return environment
@@ -633,6 +666,7 @@ class FaceShotTests(HanaShotTest):
 
     def test_face_fit_event_uses_target_axis_and_preserves_margin_and_record(self) -> None:
         self.fake.fit_moves_camera = True
+        self.fake.named_entities.append({"entity": 102, "components": {NAME: "Other", hana_shot.SELECTED: {}}})
         result = self.shot("--target", "name:Panel", "--face", "+z", "--mode", "fit", "--margin", "0.2")
 
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -641,10 +675,59 @@ class FaceShotTests(HanaShotTest):
         self.assertAlmostEqual(cast(float, event["yaw"]), math.pi / 4)
         self.assertAlmostEqual(cast(float, event["pitch"]), -math.asin(1 / math.sqrt(3)))
         self.assertEqual(event["margin"], 0.2)
+        self.assertEqual(self.fake.methods("hana/invoke_command"), [])
         [line] = self.timing_lines()
         self.assertEqual(line["face"], "+z")
         [attempt] = cast(list[dict[str, object]], line["attempts"])
         self.assertEqual(attempt["face"], "+z")
+
+    def test_selected_face_fit_sets_orbit_before_invoking_g(self) -> None:
+        self.fake.named_entities[0]["components"][hana_shot.SELECTED] = {}
+        self.fake.fit_animation_reads = 2
+        result = self.shot("--target", "name:Panel", "--face", "+z", "--margin", "0.2")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.fit_events(), [])
+        mutation, focus = [call for call in self.fake.calls
+                           if call["method"] in ("world.mutate_components", "hana/invoke_command")]
+        self.assertEqual(mutation["method"], "world.mutate_components")
+        self.assertEqual(mutation["params"]["component"], ORBIT_CAM)
+        pose = cast(hana_shot.OrbitCamValue, mutation["params"]["value"])
+        angles = pose["orbit"]["target"]
+        self.assertAlmostEqual(angles["yaw"], math.pi / 4)
+        self.assertAlmostEqual(angles["pitch"], -math.asin(1 / math.sqrt(3)))
+        self.assertEqual(pose["orbit"]["current"], angles)
+        self.assertEqual(pose["pan"]["current"], [0, 1, 0])
+        self.assertEqual(pose["zoom"]["current"], 6)
+        self.assertEqual(focus, {"method": "hana/invoke_command", "params": {"command": "camera::focus_target"}})
+        self.assertEqual(self.fake.camera_radius, self.fake.g_fit_radius)
+        self.assertEqual(len(self.fake.methods("brp_extras/screenshot")), 1)
+
+    def test_face_fit_uses_animate_to_fit_for_a_target_in_a_multi_selection(self) -> None:
+        self.fake.named_entities[0]["components"][hana_shot.SELECTED] = {}
+        self.fake.named_entities.append({"entity": 102, "components": {NAME: "Other", hana_shot.SELECTED: {}}})
+        self.fake.fit_moves_camera = True
+        result = self.shot("--target", "name:Panel", "--face", "+z", "--margin", "0.2")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        [event] = self.fit_events()
+        self.assertEqual(event["target"], 101)
+        self.assertAlmostEqual(cast(float, event["yaw"]), math.pi / 4)
+        self.assertAlmostEqual(cast(float, event["pitch"]), -math.asin(1 / math.sqrt(3)))
+        self.assertEqual(event["margin"], 0.2)
+        self.assertEqual(self.fake.methods("hana/invoke_command"), [])
+
+    def test_selected_fit_captures_when_g_already_holds_the_view(self) -> None:
+        self.fake.named_entities[0]["components"][hana_shot.SELECTED] = {}
+        self.fake.camera_radius = self.fake.g_fit_radius
+        self.fake.camera_pitch = 0.0
+        result = self.shot("--target", "name:Panel")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.fit_events(), [])
+        self.assertEqual(self.fake.methods("world.mutate_components"), [])
+        self.assertEqual(self.fake.methods("hana/invoke_command"), [{"command": "camera::focus_target"}])
+        self.assertEqual(len(self.fake.methods("brp_extras/screenshot")), 1)
 
     def test_face_pose_defaults_focus_to_translation_and_keeps_radius(self) -> None:
         result = self.shot("--target", "name:Panel", "--face", "-z", "--mode", "pose", "--radius", "9")
@@ -1191,9 +1274,9 @@ class LaunchRecordRecoveryTests(HanaShotTest):
         saved = self.saved_scene()
         launch_scratch = self.launch_scene(saved, hana_log="ready\n")
         config = launch_scratch / "config" / "Hana"
-        self.assertEqual((config / "scene.hana.ron").read_text(), "stripped scene")
+        self.assertEqual((config / "scene.hana.ron").read_text(), STRIPPED_SCENE)
         self.assertEqual((config / "toolbox.hana.ron").read_text(), "toolbox")
-        self.assertEqual((saved / "scene.hana.ron").read_text(), "scene")
+        self.assertEqual((saved / "scene.hana.ron").read_text(), SAVED_SCENE)
         self.assertIn(f"HOME={launch_scratch}", self.launch_command)
         self.assertIn(f"XDG_CONFIG_HOME={launch_scratch / 'config'}", self.launch_command)
 
@@ -1232,23 +1315,18 @@ class LaunchRecordRecoveryTests(HanaShotTest):
         self.assertFalse([part for part in self.launch_command if part.startswith("HOME=")])
 
     def saved_scene(self) -> Path:
-        """Write a saved scene, its toolbox and a fake strip tool under a fixture home."""
+        """Write a saved scene and its toolbox."""
         home = self.scratch / "home"
         saved = self.scratch / "saved config" / "Hana"
         saved.mkdir(parents=True)
-        _ = (saved / "scene.hana.ron").write_text("scene")
+        _ = (saved / "scene.hana.ron").write_text(SAVED_SCENE)
         _ = (saved / "toolbox.hana.ron").write_text("toolbox")
-        strip = home / hana_shot.STRIP_SCENE_TOOL
-        strip.parent.mkdir(parents=True)
-        _ = strip.write_text(
-            "import sys\nfrom pathlib import Path\n"
-            + "Path(sys.argv[2]).write_text('stripped ' + Path(sys.argv[1]).read_text())\n"
-        )
+        home.mkdir(exist_ok=True)
         self.enterContext(mock.patch.dict(os.environ, {"HOME": str(home)}))
         return saved
 
     def launch_scene(self, saved: Path, *, hana_log: str, kept: Path | None = None) -> Path:
-        """Launch with --scene; the strip tool runs, the Hana start writes hana_log, and a kept log goes to kept."""
+        """Use the repository stripper and record the log from the fake launch."""
         launch_scratch = Path(os.environ["SCRATCH_ROOT"]) / f"hana-shot-{self.port}"
         launch_scratch.mkdir(parents=True)
         folders = iter((launch_scratch, kept))
@@ -1260,6 +1338,7 @@ class LaunchRecordRecoveryTests(HanaShotTest):
 
         def start(command: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
             if command[0] == sys.executable:
+                self.assertEqual(Path(command[1]), SCRIPT.resolve().with_name("strip_scene.py"))
                 return start_process(command, **kwargs)  # pyright: ignore[reportCallIssue, reportArgumentType]
             if command[-1] == str(self.executable):
                 self.launch_command = command
@@ -1697,6 +1776,63 @@ class PortGuardTests(HanaShotTest):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"camera  entity:{CAMERA_ENTITY}", result.stdout)
         self.assertTrue(self.fake.calls)
+
+    def test_detached_launch_warns_once_and_runs(self) -> None:
+        output = self.scratch / "shot.png"
+        state = {"pid": 424242, "port": self.port}
+        warning = "hana_shot: this Hana ends when the detached run ends. To keep Hana open, run launch from your session."
+        for command in (["launch"], ["shot", "--launch", "--mode", "home", "--out", str(output)]):
+            with (
+                self.subTest(command=command),
+                mock.patch.object(hana_shot, "launch", return_value=(state, mock.Mock())) as launch,
+                mock.patch.object(hana_shot, "shutdown") as shutdown,
+            ):
+                result = self.run_script(
+                    *command, "--port", str(self.port), "--purpose", "test launch",
+                    session_variables={process_stop.DETACHED_SLICE_ENV: "builds-detached-test.slice"},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr.splitlines().count(warning), 1, result.stderr)
+                launch.assert_called_once()
+                shutdown.assert_not_called()
+                if command[0] == "launch":
+                    self.assertEqual(json.loads(result.stdout), state)
+                else:
+                    self.assertTrue(output.is_file())
+
+    def test_detached_shot_can_launch_and_stop_hana(self) -> None:
+        output = self.scratch / "shot.png"
+        folder = self.scratch / "launch"
+        folder.mkdir()
+        process = mock.Mock()
+        with (
+            mock.patch.object(hana_shot, "launch", return_value=({"scratch": str(folder)}, process)) as launch,
+            mock.patch.object(hana_shot, "shutdown") as shutdown,
+        ):
+            result = self.run_script(
+                "shot", "--launch", "--shutdown", "--mode", "home", "--out", str(output),
+                "--port", str(self.port), "--purpose", "test launch",
+                session_variables={process_stop.DETACHED_SLICE_ENV: "builds-detached-test.slice"},
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("detached run", result.stderr)
+        launch.assert_called_once()
+        self.assertTrue(output.is_file())
+        shutdown.assert_called_once()
+        self.assertEqual(shutdown.call_args.args, (self.port, process))
+
+    def test_attached_launch_keeps_hana_open(self) -> None:
+        state = {"pid": 424242, "port": self.port}
+        with (
+            mock.patch.object(hana_shot, "launch", return_value=(state, mock.Mock())) as launch,
+            mock.patch.object(hana_shot, "shutdown") as shutdown,
+        ):
+            result = self.run_script("launch", "--port", str(self.port), "--purpose", "test launch")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), state)
+        self.assertNotIn("detached run", result.stderr)
+        launch.assert_called_once()
+        shutdown.assert_not_called()
 
     def test_launch_command_without_purpose_names_the_required_flag(self) -> None:
         result = self.run_script("launch", "--port", "15797")
@@ -2247,10 +2383,10 @@ class LocateTests(HanaShotTest):
 
 class SelectorTests(HanaShotTest):
     def target_queries(self) -> list[dict[str, object]]:
+        other_filters = {EDITOR_CAMERA, PRIMARY_WINDOW, hana_shot.SELECTED}
         return [
             request for request in self.fake.methods("world.query")
-            if EDITOR_CAMERA not in cast(dict[str, list[str]], request.get("filter") or {}).get("with", [])
-            and PRIMARY_WINDOW not in cast(dict[str, list[str]], request.get("filter") or {}).get("with", [])
+            if other_filters.isdisjoint(cast(dict[str, list[str]], request.get("filter") or {}).get("with", []))
         ]
 
     def test_malformed_selectors_are_refused_before_any_call(self) -> None:

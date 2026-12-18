@@ -43,14 +43,13 @@ from xml.parsers.expat import ExpatError
 
 from scripts.alerts import switch
 from scripts.lib import build_folders
-from scripts.lib import cancellation, conf, process_group, process_start, scratch
+from scripts.lib import cancellation, conf, process_group, process_start, process_stop, scratch
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.process_failure import failure_detail
 from scripts.notify import push_texts
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-# hana's strip tool; it removes the parts of a saved scene that a test copy must not load.
-STRIP_SCENE_TOOL = Path(".local/share/hana-tools/strip_scene.py")
+STRIP_SCENE_TOOL = Path("scripts/hana_shot/strip_scene.py")
 # Hana writes these when it replaces a saved scene instead of loading it.
 SCENE_LOST_MARKERS = ("Created Screen", "SavedReferencesDropped")
 # The startup warm-up creates each tool kind and logs its result under this target, so its lines are not scene loss.
@@ -65,6 +64,7 @@ AABB = "bevy_camera::primitives::Aabb"
 PICKABLE = "bevy_picking::Pickable"
 RAY_CAST_BACKFACES = "bevy_picking::mesh_picking::ray_cast::RayCastBackfaces"
 CHILD_OF = "bevy_ecs::hierarchy::ChildOf"
+SELECTED = "hana::movable::state::Selected"
 DRAWN_BY_SHOW = "hana_mimesis_tools::show::DrawnByShow"
 NAME = "bevy_ecs::name::Name"
 VIEW_VISIBILITY = "bevy_camera::visibility::ViewVisibility"
@@ -78,6 +78,7 @@ WINDOW = "bevy_window::window::Window"
 PRIMARY_WINDOW = "bevy_window::window::PrimaryWindow"
 ANIMATE_TO_FIT = "hana_lagrange::fit::triggers::animate::AnimateToFit"
 ZOOM_TO_TARGET = "hana::camera::zoom_to_target::ZoomToTarget"
+FOCUS_TARGET_COMMAND = "camera::focus_target"
 RESET_HOME_COMMAND = "camera::reset_home"
 CAMERA_SETTINGS = "hana::camera::settings::CameraSettings"
 HOME_DURATION = ".home.animation_duration_milliseconds"
@@ -1190,12 +1191,23 @@ def same_view(first: CameraState, second: CameraState) -> bool:
     return first.transform == second.transform and first.pose == second.pose and first.size == second.size
 
 
-def move(session: Session, shot: Shot, target: Target | None, before: CameraState) -> Settled:
+def move(session: Session, shot: Shot, target: Target | None, before: CameraState, *,
+         selected_fit: bool) -> Settled:
     """Send the shot's camera move and wait for it to settle."""
     hana_shot_settings = session.settings
     extra = shot.settle
     if shot.mode == "fit":
         assert target is not None
+        if selected_fit:
+            angles = {"yaw": shot.yaw, "pitch": shot.pitch}
+            orbit = before.orbit_cam["orbit"]
+            oriented = Settled(before, False, 0)
+            if angles != orbit["current"] or angles != orbit["target"]:
+                session.set_pose(before, Pose(before.pose.focus, shot.yaw, shot.pitch, before.pose.radius))
+                oriented = session.settle(before, 0)
+            session.brp.invoke(FOCUS_TARGET_COMMAND)
+            settled = session.settle(oriented.state, extra)
+            return Settled(settled.state, oriented.moved or settled.moved, oriented.frames + settled.frames)
         session.fit(target.entity, shot, shot.margin)
         settled = session.settle(before, extra)
         if settled.moved:
@@ -2015,14 +2027,20 @@ def take(session: Session, shot: Shot, final: Path) -> Result:
     shot = resolve_face(session, shot, target)
     phases["resolve_ms"] = elapsed_ms(start)
 
-    move_key = (shot.mode, target.entity if target else None, shot.yaw, shot.pitch, shot.margin, shot.focus, shot.radius)
+    selected_fit = shot.mode == "fit" and target is not None and {
+        row["entity"]
+        for row in session.brp.query({"data": {}, "filter": {"with": [SELECTED]}})
+    } == {target.entity}
+    move_key = (shot.mode, target.entity if target else None, shot.yaw, shot.pitch, shot.margin,
+                shot.focus, shot.radius, selected_fit)
     start = time.perf_counter()
-    if move_key == session.last_move and session.last_state is not None and same_view(before, session.last_state):
+    if (not selected_fit and move_key == session.last_move and session.last_state is not None
+            and same_view(before, session.last_state)):
         settled = Settled(before, False, 0)
         phases["move_ms"] = 0.0
         phases["settle_ms"] = 0.0
     else:
-        settled = move(session, shot, target, before)
+        settled = move(session, shot, target, before, selected_fit=selected_fit)
         phases["move_ms"] = 0.0
         phases["settle_ms"] = elapsed_ms(start)
     session.last_move = move_key
@@ -2718,7 +2736,8 @@ class SavedScene:
 
     @classmethod
     def at(cls, scene: Path) -> SavedScene:
-        saved = cls(scene, scene.with_name("toolbox.hana.ron"), Path.home() / STRIP_SCENE_TOOL)
+        strip_tool = Path(__file__).resolve().parents[2] / STRIP_SCENE_TOOL
+        saved = cls(scene, scene.with_name("toolbox.hana.ron"), strip_tool)
         for path in (saved.scene, saved.toolbox, saved.strip_tool):
             if not path.is_file():
                 raise Refused(f"--scene needs {path}")
@@ -3029,6 +3048,12 @@ def shutdown(port: int, process: subprocess.Popen[bytes] | None = None, *,
         )
 
 
+def warn_detached_launch() -> None:
+    if process_stop.DETACHED_SLICE_ENV in os.environ:
+        print("hana_shot: this Hana ends when the detached run ends. To keep Hana open, run launch from your session.",
+              file=sys.stderr)
+
+
 @contextmanager
 def instance(port: int, launch_first: bool, shutdown_after: bool, worktree: str | None, binary: str | None, purpose: str = "", owner: str = "", *,
     scene: Path | None = None,
@@ -3038,6 +3063,8 @@ def instance(port: int, launch_first: bool, shutdown_after: bool, worktree: str 
     if isinstance(hana_shot_settings, UseConfiguredValue):
         hana_shot_settings = conf.read("hana_shot")
     check_port(port, hana_shot_settings=hana_shot_settings)
+    if launch_first and not shutdown_after:
+        warn_detached_launch()
     with ExitStack() as shutdown_actions, ExitStack() as capture_cleanup:
         if isinstance(capture_session, Session):
             _ = capture_cleanup.callback(capture_session.close)
@@ -3580,6 +3607,7 @@ def views_check(args: Arguments, path: Path, invocation: InProgressCaptureInvoca
 def command_launch(args: Arguments, *,
     hana_shot_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
 ) -> int:
+    warn_detached_launch()
     state, _ = launch(args.port, args.worktree, args.binary, args.purpose, args.owner, scene=args.scene, hana_shot_settings=hana_shot_settings)
     print(json.dumps(state))
     return 0
@@ -3602,7 +3630,11 @@ def add_shot_flags(parser: argparse.ArgumentParser, *,
     _ = parser.add_argument("--face", choices=FACES, help="target-local side to face in fit or pose; replaces --yaw/--pitch")
     _ = parser.add_argument("--yaw", type=float)
     _ = parser.add_argument("--pitch", type=float)
-    _ = parser.add_argument("--margin", type=float, help=f"0 to {hana_shot_settings.number('max_margin')}; fraction of the viewport reserved on each side of a fit (0.1 = 10%%)")
+    _ = parser.add_argument(
+        "--margin", type=float,
+        help=(f"0 to {hana_shot_settings.number('max_margin')}; viewport fraction to reserve for a fit. "
+              + "Selected targets use Hana's G margin."),
+    )
     _ = parser.add_argument("--focus", help="x,y,z (pose mode)")
     _ = parser.add_argument("--radius", type=float)
     _ = parser.add_argument("--crop", choices=CROPS)

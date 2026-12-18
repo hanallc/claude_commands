@@ -14,7 +14,7 @@ import unittest
 from unittest import mock
 
 from scripts.build_queue import admission_records
-from scripts.copies import copies
+from scripts.copies import caller_env
 from scripts.production import gate
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.lib import build_folders
@@ -38,7 +38,7 @@ class TargetedTestTests(MergeGateFixture):
     def setUp(self) -> None:
         super().setUp()
         self.environment["BUILDLOG_PREPARED_COPY"] = str(self.checkout)
-        _ = self.enterContext(mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True))
+        _ = self.enterContext(mock.patch.object(caller_env, "take_prepared_gate_handoff", return_value=True))
         _ = self.enterContext(mock.patch.object(gate, "checked_gate_target", return_value="natedev"))
         # The fixture's main branch has no full gate pass.
         _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "gate.conf",
@@ -172,9 +172,10 @@ argparse.ArgumentParser.exit = checked_exit
         modules: list[dict[str, object]] = []
         for path in sorted((self.checkout / "scripts").glob("*/test_*.py")):
             config_reads: list[str] = ["fixture_settings"] if path.name == "test_second.py" else []
-            modules.append({"suite": path.parent.name, "module": path.name, "attempt": 1, "config_reads": config_reads})
+            modules.append({"suite": path.parent.name, "module": path.name, "attempt": 1, "content_reads": [], "config_reads": config_reads})
         reads: dict[str, object] = {
             **gate_run(), "kind": "gate_run", "v": 1, "id": "fixture-config-reads", "host": "fixture-host",
+            "sha": self.git(self.checkout, "rev-parse", "HEAD"),
             "started_at": "2100-01-01T00:00:00.000Z", "selection": "full", "aborted": False, "modules": modules}
         self.write(caller_log / "fixture-host/config-reads.jsonl", json.dumps(reads) + "\n")
         self.write(self.checkout / "config/fixture_settings.conf", "value=changed\n")
@@ -264,20 +265,66 @@ argparse.ArgumentParser.exit = checked_exit
         self.assertEqual(record["dirty_paths"], ["scripts/hooks/affected_subject.py"])
         self.assertEqual(record["dirty_path_count"], 1)
 
-    def test_unrelated_change_can_pass_with_zero_selected_modules(self) -> None:
+    def test_unrelated_change_with_zero_selected_modules_says_no_test_ran_and_writes_no_pass(self) -> None:
         first = self.run_gate()
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        passes = self.pass_records()
         self.write(self.checkout / "subject.txt", "unrelated document\n")
         _ = self.commit(self.checkout, "documentation changed")
         self.clear_gate_events()
         result = self.run_gate()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f"affected: 0 of {self.module_count} modules", result.stdout)
+        last = result.stdout.strip().splitlines()[-1]
+        self.assertTrue(last.startswith(f"NO TESTS: no test ran. 0 of {self.module_count} modules are affected"), last)
+        self.assertTrue(last.endswith("This is not a pass."), last)
         self.assertEqual(self.module_events(), [])
-        self.assertEqual(self.pass_records()[-1]["kind"], "affected")
+        self.assertEqual(self.pass_records(), passes)
+
+    def test_a_run_with_no_test_ends_no_tests_in_its_record(self) -> None:
+        self.assertEqual(gate.gate_run_end(0, tests_ran=False), "no-tests")
+        self.assertEqual(gate.gate_run_end(1, tests_ran=False), "red")
+        self.assertEqual(gate.gate_run_end(0), "normal")
 
 
 class SelectionReportTests(unittest.TestCase):
+    def test_placement_retry_keeps_the_first_selection(self) -> None:
+        from scripts.production.test_affected_modules import AffectedModulesTests
+
+        fixture = AffectedModulesTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        repo = fixture.repo
+        fixture.add_test("checks/test_one.py", "VALUE = 1\n")
+        fixture.add_test("checks/test_two.py", "VALUE = 1\n")
+        fixture.certify()
+        fixture.record_configs({"test_one.py": ["limits"]})
+        fixture.write("config/limits.conf", "value=changed\n")
+        _ = fixture.commit()
+        tree = gate.head_test_tree(repo)
+        modules = [(path.parent.name, path) for path in fixture.modules]
+        assignment = repo / ".git/assignment"
+        with (mock.patch.dict(os.environ, {"BUILDLOG_PLACEMENT_FILE": str(assignment),
+                                          "BUILDLOG_PLACEMENT_EPISODE": "fixture"}),
+              mock.patch.object(gate.PassedTreeLedger, "certified_base", return_value=fixture.base),
+              mock.patch.object(gate, "gate_state_dir", return_value=repo / ".git/state"),
+              mock.patch.object(gate, "report_selection")):
+            def attempt() -> tuple[Path, ...]:
+                token = gate.ACTIVE_ROUTED_GATE_TREE.set(gate.RoutedGateTree(repo, tree.tree))
+                try:
+                    selection, _ = gate.select_targeted_modules(repo, tree, modules)
+                    assert isinstance(selection, AffectedSelection), selection
+                    return selection.modules
+                finally:
+                    gate.ACTIVE_ROUTED_GATE_TREE.reset(token)
+
+            first = attempt()
+            self.assertEqual(first, (repo / "scripts/checks/test_one.py",))
+            fixture.record_configs({"test_two.py": ["limits"]})
+            self.assertEqual(attempt(), first)
+            os.environ["BUILDLOG_PLACEMENT_FILE"] = str(assignment.with_name("next"))
+            self.assertEqual(attempt(), (repo / "scripts/checks/test_two.py",))
+
     def test_the_selection_report_names_the_read_record_age(self) -> None:
         newest = datetime.now(UTC) - timedelta(hours=5, minutes=10)
         selection = AffectedSelection(CertifiedBase("a" * 40, "2026-12-01T00:00:00+00:00"), ("x.py",), (),

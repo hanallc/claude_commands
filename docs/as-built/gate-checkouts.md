@@ -147,13 +147,13 @@ This example applies the source worktree's uncommitted changes before the merge.
 Every `{tree}` occurrence in an argument becomes the checkout's absolute path.
 The command's exit status is returned, and its output passes through.
 
-`copies.live_worktree_capture()` leases one numbered folder for a selection comparison or measurement.
+`copies.live_worktree_capture()` leases one numbered folder for a worktree capture.
 The capture keeps the original paths of linked worktrees and their Git directories.
 It saves refs, indexes, tracked files, and untracked files that Git does not ignore.
 It also saves the requested plan files and leaves out the live staff record.
 Each trial gets writable files and Git metadata from that capture.
 Trials share the captured Git objects through read-only mounts.
-The selection command releases the lease and removes the folder on exit, including after a handled signal.
+When the capture ends, it releases the lease and removes the folder.
 
 `--publish PATH` copies a built file out of the checkout after the command returns.
 The option can repeat. Each PATH is relative to the checkout.
@@ -165,7 +165,7 @@ Stdout prints `published: <absolute path> <full commit>` for each file.
 A path that does not exist prints `copies: publish: <path> not built` on stderr.
 A copy failure ends the scratch folder and prints `copies: publish: <error>` on stderr.
 Publication never changes the exit status of `run`.
-After the scratch deadline, the hourly sweep lists the eligible folder for vetted manual removal.
+After the scratch deadline, the daily scratch sweep lists the eligible folder for nate's approval of the kind `scratch`.
 The default scratch task has a random suffix.
 `scratch.end()` records task completion and keeps the folder for vetted manual removal.
 The folder is outside the cache root, so a unit reads it with no permission prompt.

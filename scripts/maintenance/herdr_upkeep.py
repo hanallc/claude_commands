@@ -17,10 +17,15 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 ROOT = Path(__file__).resolve().parents[2]
 from scripts.lib import conf, operation_deadline, process_group
 from scripts.maintenance.settings import Schedule, schedule
+
+
+if TYPE_CHECKING:
+    from scripts.production import staff
 
 
 def _cadence() -> Schedule:
@@ -28,16 +33,49 @@ def _cadence() -> Schedule:
 
 
 def upkeep() -> None:
+    try:
+        _upkeep_herdr()
+    finally:
+        from scripts.production import gate
+        from scripts.production.gate_modules import GateRefused
+
+        try:
+            _ = gate.check_nightly_assignments()
+        except (GateRefused, OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"herdr-upkeep: nightly result check: {error}", file=sys.stderr)
+
+
+def _already_running(row: staff.StaffRow) -> bool:
+    """Skip resume only when the current process needs no repair."""
+    from scripts.agents import code_mode, producer_creation, shutdown_record, stop_resume
+    from scripts.herdr import herdr
+    from scripts.lib import models_registry
+    from scripts.production import staff
+    from scripts.whoami import account
+
+    if (not isinstance(row.home, staff.SessionHome) or isinstance(row.resume_pending, staff.ResumePending)
+            or row.id in shutdown_record.read() or stop_resume.producer_admission_record(row.name).exists()
+            or isinstance(stop_resume.pending_director_opening(row), code_mode.PendingDirectorOpening)):
+        return False
+    saved = producer_creation.read_record(producer_creation.record_path(row.name))
+    if saved and not isinstance(saved.get("opening_confirmed"), str):
+        return False
+    kind = models_registry.producer_launch_settings(name=row.name, staff_id=row.id, kind=row.kind).kind
+    live = herdr.read_conversation(row.current_session, kind)
+    if not isinstance(live, herdr.LiveConversation) or live.kind != kind or len(live.pids) != 1:
+        return False
+    if kind == "codex":
+        home = account.process_codex_home(live.pids[0])
+        return isinstance(home, account.ProcessCodexHome) and home.home == row.home.path
+    folder = account.process_config_dir(live.pids[0])
+    return isinstance(folder, account.ConfiguredClaudeFolder) and folder.path == row.home.path
+
+
+def _upkeep_herdr() -> None:
     from scripts.accounts import accounts
     from scripts.agents import shutdown_record, stop_resume
-    from scripts.herdr import detection_rules, herdr
-    from scripts.production import gate, staff, the_list
-    from scripts.production.gate_modules import GateRefused
-
-    try:
-        _ = gate.check_nightly_assignments()
-    except (GateRefused, OSError, ValueError, subprocess.SubprocessError) as error:
-        print(f"herdr-upkeep: nightly result check: {error}", file=sys.stderr)
+    from scripts.herdr import pane_reader, detection_rules, herdr
+    from scripts.production import staff, the_list
 
     if shutdown_record.active():
         return
@@ -46,7 +84,7 @@ def upkeep() -> None:
                    float(os.environ.get("HERDR_UPKEEP_DEADLINE", "inf")))
     with operation_deadline.within(deadline), accounts.settings_report_scope():
         _ = herdr.restore_server(herdr.shared_session(),
-            int(operation_deadline.remaining(herdr.PROGRAM_TIMEOUT_SECONDS) * 1000),
+            int(operation_deadline.remaining(pane_reader.PROGRAM_TIMEOUT_SECONDS) * 1000),
             session_kind=herdr.security_session())
         if unavailable := herdr.refresh_pane_shell():
             print(f"herdr-upkeep: pane shell wrapper: {unavailable}", file=sys.stderr)
@@ -70,7 +108,12 @@ def upkeep() -> None:
                 break
             try:
                 with operation_deadline.within(min(deadline, time.monotonic() + start_seconds)):
-                    result = stop_resume.resume_for_upkeep(row.id)
+                    if isinstance(row.exited, staff.Exited):
+                        result = stop_resume.StoppedOnPurpose(row.name)
+                    elif _already_running(row):
+                        continue
+                    else:
+                        result = stop_resume.resume_for_upkeep(row.id)
                 if result is None:
                     break
                 if isinstance(result, stop_resume.StoppedOnPurpose):

@@ -22,7 +22,7 @@ from unittest import mock
 
 from scripts.accounts import accounts, moves
 from scripts.agents import remote
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader
 from scripts.lib import agent_program, conf, process_start
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.lint.memory_test_support import write_config_fixture
@@ -50,7 +50,7 @@ class CodexHardStopTests(unittest.TestCase):
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"STAFF_FILE": str(directory / "staff.json")})))
         _ = self.enterContext(mock.patch.object(moves, "store_file", return_value=directory / "moves.jsonl"))
         _ = self.enterContext(mock.patch.object(codex_hard_stop, "start_new_thread", side_effect=self._inline_probe))
-        _ = self.enterContext(mock.patch.object(herdr, "native_process", side_effect=OSError("no fixture session")))
+        _ = self.enterContext(mock.patch.object(pane_reader, "native_process", side_effect=OSError("no fixture session")))
 
     @staticmethod
     def _inline_probe(target: Callable[[], None], args: tuple[()]) -> int:
@@ -108,7 +108,7 @@ class CodexHardStopTests(unittest.TestCase):
 
     def test_bad_move_claim_refuses_one_process_and_continues(self) -> None:
         identity = staff.StaffId("01a145de-ed00-7000-8000-000000000001")
-        row = staff.StaffRow(identity, "producer", "i1716-fixture-producer", staff.STAFF_ROOT,
+        row = staff.StaffRow(identity, "test_producer", "i1716-fixture-producer", staff.STAFF_ROOT,
                              current_session=identity, ownership=staff.RecordedOwnership(1, "codex", "natedev"))
         leader = ProcessLifetime(41, "fixture-start")
         processes = tuple(codex_hard_stop.AccountStopProcess(
@@ -609,13 +609,13 @@ class CodexHardStopTests(unittest.TestCase):
         zero = codex_hard_stop.WeeklyZero("Codex", login, datetime(2026, 11, 29, tzinfo=timezone.utc))
         request = codex_hard_stop.MacCodexStopRequest(zero)
         identity = staff.StaffId("01a145de-ed00-7000-8000-000000000001")
-        test = staff.StaffRow(identity, "producer", "i1716-fixture-producer", staff.STAFF_ROOT,
+        test = staff.StaffRow(identity, "test_producer", "i1716-fixture-producer", staff.STAFF_ROOT,
                               current_session=identity, ownership=staff.RecordedOwnership(1, "codex", "mac"))
         for close_after, expected in ((None, pids), (0, ()), (1, pids[:1])):
             read, write = os.pipe()
             self.addCleanup(os.close, read)
             with self.subTest(close_after=close_after), os.fdopen(write, "wb") as sender:
-                def timeout_identity(_pid: int, _agent: str) -> herdr.NativeAgentProcess:
+                def timeout_identity(_pid: int, _agent: str) -> pane_reader.NativeAgentProcess:
                     sender.close()
                     raise subprocess.TimeoutExpired("fixture identity", 0.25)
 
@@ -636,7 +636,7 @@ class CodexHardStopTests(unittest.TestCase):
                       mock.patch.object(agent_accounts, "observe_workers_home", return_value=home),
                       mock.patch.object(agent_accounts, "codex_email_on_disk", return_value=login) as read_login,
                       mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((test,))),
-                      mock.patch.object(herdr, "native_process", side_effect=timeout_identity) as native):
+                      mock.patch.object(pane_reader, "native_process", side_effect=timeout_identity) as native):
                     if close_after == 0:
                         sender.close()
                         with self.assertRaisesRegex(PermissionError, "request channel closed"):
@@ -692,7 +692,7 @@ class CodexHardStopTests(unittest.TestCase):
     def _move_claim(self, *, pending: bool = False, retain: bool = False, machine: str = "mac") -> str:
         identity = staff.StaffId("01a145de-ed00-7000-8000-000000000001")
         member = staff.StaffId("01a145de-ed00-7000-8000-000000000002")
-        row = staff.StaffRow(member, "producer", "i1716-fixture-producer", staff.STAFF_ROOT,
+        row = staff.StaffRow(member, "test_producer", "i1716-fixture-producer", staff.STAFF_ROOT,
                              current_session=identity, ownership=staff.RecordedOwnership(1, "codex", machine))
         request = moves.MemberMoveRequest("fixture", "revision", "codex2",
                                         moves.NativeGroupMove(member, identity) if retain else moves.ProfileFamilyMove.SWITCH)
@@ -713,11 +713,11 @@ class CodexHardStopTests(unittest.TestCase):
             read, write = os.pipe()
             self.addCleanup(os.close, read)
             self.addCleanup(os.close, write)
-            native = herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "fixture", {})
+            native = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), "fixture", {})
             for age, expected in ((30, (31002,)), (31, (31001, 31002, 31003))):
                 with (self.subTest(retained=retained, age=age),
                       mock.patch.object(time, "time", return_value=stamp + age),
-                      mock.patch.object(herdr, "native_process", side_effect=[native, OSError("no session")])):
+                      mock.patch.object(pane_reader, "native_process", side_effect=[native, OSError("no session")])):
                     report, signals = self._mac_codex_claim_stop(read, claim_check_seconds=5)
                     self.assertEqual(signals, expected)
                     self.assertEqual(report.killed, expected)
@@ -737,17 +737,17 @@ class CodexHardStopTests(unittest.TestCase):
         identity = self._move_claim()
         now = 10.0
 
-        def native(pid: int, _agent: str) -> herdr.NativeAgentProcess:
+        def native(pid: int, _agent: str) -> pane_reader.NativeAgentProcess:
             nonlocal now
             if pid == 31001:
                 now += 0.1875
-            return herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "fixture", {})
+            return pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), "fixture", {})
 
         read, write = os.pipe()
         self.addCleanup(os.close, read)
         self.addCleanup(os.close, write)
         with (mock.patch.object(time, "monotonic", side_effect=lambda: now),
-              mock.patch.object(herdr, "native_process", side_effect=native) as read_identity):
+              mock.patch.object(pane_reader, "native_process", side_effect=native) as read_identity):
             report, signals = self._mac_codex_claim_stop(read, claim_check_seconds=0.125)
         self.assertEqual(signals, (31001, 31003))
         self.assertEqual(report.killed, signals)
@@ -766,12 +766,12 @@ class CodexHardStopTests(unittest.TestCase):
             return len(queued)
 
         with os.fdopen(write, "wb") as sender:
-            def timeout(_pid: int, _agent: str) -> herdr.NativeAgentProcess:
+            def timeout(_pid: int, _agent: str) -> pane_reader.NativeAgentProcess:
                 sender.close()
                 raise subprocess.TimeoutExpired("fixture identity", 0.25)
 
             with (mock.patch.object(codex_hard_stop, "start_new_thread", side_effect=queue_probe),
-                  mock.patch.object(herdr, "native_process", side_effect=timeout) as read_identity):
+                  mock.patch.object(pane_reader, "native_process", side_effect=timeout) as read_identity):
                 report, signals = self._mac_codex_claim_stop(read)
                 self.assertEqual(signals, (31001, 31002, 31003))
                 self.assertEqual(report.killed, signals)
@@ -800,8 +800,8 @@ class CodexHardStopTests(unittest.TestCase):
                 read, write = os.pipe()
                 self.addCleanup(os.close, read)
                 self.addCleanup(os.close, write)
-                with mock.patch.object(herdr, "native_process", side_effect=[
-                    herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "fixture", {}), OSError("no session"),
+                with mock.patch.object(pane_reader, "native_process", side_effect=[
+                    pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), "fixture", {}), OSError("no session"),
                 ]):
                     report, signals = self._mac_codex_claim_stop(read, claim_check_seconds=5)
                 self.assertEqual(signals, (31001, 31002, 31003) if pending else (31002,))
@@ -851,10 +851,10 @@ class CodexHardStopTests(unittest.TestCase):
             queued.append(probe)
             return len(queued)
 
-        def native(pid: int, _agent: str) -> herdr.NativeAgentProcess:
+        def native(pid: int, _agent: str) -> pane_reader.NativeAgentProcess:
             if pid != 31001:
                 raise OSError("no fixture session")
-            return herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "fixture", {})
+            return pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), "fixture", {})
 
         def after_signal(pid: int) -> None:
             if pid == 31001:
@@ -863,7 +863,7 @@ class CodexHardStopTests(unittest.TestCase):
 
         with (mock.patch.object(time, "monotonic", return_value=10.0),
               mock.patch.object(codex_hard_stop, "start_new_thread", side_effect=submit),
-              mock.patch.object(herdr, "native_process", side_effect=native)):
+              mock.patch.object(pane_reader, "native_process", side_effect=native)):
             report, signals = self._mac_codex_claim_stop(read, on_signal=after_signal)
         self.assertEqual(signals, (31001, 31002))
         self.assertEqual(report.killed, signals)
@@ -886,8 +886,8 @@ class CodexHardStopTests(unittest.TestCase):
                 _ = replacement.replace(claim_file)
             return "fixture@example.invalid"
 
-        with mock.patch.object(herdr, "native_process", side_effect=[
-            herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "fixture", {}), OSError("no session"),
+        with mock.patch.object(pane_reader, "native_process", side_effect=[
+            pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), "fixture", {}), OSError("no session"),
         ]):
             report, signals = self._mac_codex_claim_stop(read, read_login=read_login)
         self.assertEqual(signals, (31001, 31002, 31003))
@@ -901,10 +901,10 @@ class CodexHardStopTests(unittest.TestCase):
         self.addCleanup(os.close, write)
         now = 10.0
 
-        def native(pid: int, _agent: str) -> herdr.NativeAgentProcess:
+        def native(pid: int, _agent: str) -> pane_reader.NativeAgentProcess:
             if pid == 31001:
-                return herdr.NativeAgentProcess(herdr.PaneSessionReport("other-session"), "fixture", {})
-            return herdr.NativeAgentProcess(herdr.PaneSessionReport(identity), "fixture", {})
+                return pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport("other-session"), "fixture", {})
+            return pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), "fixture", {})
 
         @contextmanager
         def busy_claim_lock() -> Generator[None]:
@@ -914,7 +914,7 @@ class CodexHardStopTests(unittest.TestCase):
 
         with (mock.patch.object(time, "monotonic", side_effect=lambda: now),
               mock.patch.object(moves, "claim_lock", side_effect=busy_claim_lock) as claim_lock,
-              mock.patch.object(herdr, "native_process", side_effect=native)):
+              mock.patch.object(pane_reader, "native_process", side_effect=native)):
             report, signals = self._mac_codex_claim_stop(read)
         self.assertEqual(signals, (31001, 31003))
         self.assertEqual(report.killed, signals)

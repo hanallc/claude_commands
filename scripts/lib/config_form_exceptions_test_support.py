@@ -84,8 +84,8 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
         ExceptionLifetime.PERMANENT,
     ),
     ReaderException(
-        "scripts/astra/design_roles.py", ("designer.md",),
-        "Read config/design_roles/designer.md as data.", ExceptionLifetime.PERMANENT,
+        "scripts/production/document_job.py", ("designer.md",),
+        "Read config/designer.md as data.", ExceptionLifetime.PERMANENT,
     ),
     ReaderException(
         "scripts/direct/pass_record.py", ("direct.conf",),
@@ -95,6 +95,11 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
     ReaderException(
         "scripts/lint/lint_config.sh", ("lint.conf",),
         "Read config/lint.conf without a subshell and preserve its rows during edits.",
+        ExceptionLifetime.PERMANENT,
+    ),
+    ReaderException(
+        "scripts/statusline/codex_footer.py", ("statusline.conf",),
+        "Read codex.render_timeout with the standard library: the Codex footer server loads no conf module.",
         ExceptionLifetime.PERMANENT,
     ),
     ReaderException(
@@ -138,8 +143,8 @@ VARIABLE_EXCEPTIONS: tuple[VariableException, ...] = (
 
 LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...] = (
     InternalLiteral(
-        "scripts/agents/detached_runs.py", "LIVE_RUN_LIMIT_REACHED",
-        "The detached runner returns this status when it reaches the live run limit.",
+        "scripts/production/fast_track.py", "CHECK_LIMIT_STATUS",
+        "The check-gate child and its fast-track parent share this exit status for the time limit.",
     ),
     InternalLiteral(
         "scripts/agents/pane_record.py", "ANCESTOR_LIMIT",
@@ -165,6 +170,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "scripts/aws_target/gpu_size_trial.py", "GPU_CLOSURE_COPY_PART_BYTES",
         "The regional copy uses 1 GiB parts, raised to stay within the 10,000-part S3 limit.",
     ),
+    InternalLiteral(
+        "scripts/aws_target/launch_watch.py", "ANCHOR_WINDOW_BYTES",
+        "The journal anchor uses a fixed hash window in the saved format.",
+    ),
     ExternalLiteral(
         "scripts/aws_target/ledger.py", "SPOT_PLACEMENT_AWS_24_HOUR_CONFIGURATION_LIMIT",
         "AWS sets the daily Spot placement configuration limit.",
@@ -176,10 +185,6 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     InternalLiteral(
         "scripts/aws_target/ledger.py", "_JOURNAL_BLOCK_BYTES",
         "Read the gate journal in 1 MiB blocks to bound the memory of one read.",
-    ),
-    InternalLiteral(
-        "scripts/aws_target/ledger.py", "_GATE_INDEX_SEGMENT_BYTES",
-        "Start a new gate index segment at 4 MiB to bound the bytes that one append rewrites.",
     ),
     ExternalLiteral(
         "scripts/aws_target/plan_run.py", "INLINE_TEMPLATE_LIMIT",
@@ -196,6 +201,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     ExternalLiteral(
         "scripts/build_hold/build_hold.py", "RELEASE_NOTICE_RUN_LIMIT",
         "Linux limits one argv string to 128 KiB; 500 run lines keep one release notice under it.",
+    ),
+    InternalLiteral(
+        "scripts/buildlog/store.py", "_READ_BLOCK_BYTES",
+        "Read build log rows in 1 MiB blocks to bound the memory of one read.",
     ),
     InternalLiteral(
         "scripts/build_queue/admission_records.py", "FAMILY_LIMIT",
@@ -274,6 +283,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Claude Code caps relay requests at one Mi UTF-16 code units.",
     ),
     ExternalLiteral(
+        "scripts/message/send.py", "SEND_MESSAGE_SUMMARY_LIMIT",
+        "Claude Code measures the SendMessage summary limit in UTF-16 code units.",
+    ),
+    ExternalLiteral(
         "scripts/notify/phone_footer.py", "MESSAGE_MAX",
         "The Pushover Message API sets the message character limit.",
     ),
@@ -312,10 +325,6 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
     InternalLiteral(
         "scripts/review_links/reply_tokens.py", "KEY_BYTES",
         "Reply tokens use a fixed 32-byte key.",
-    ),
-    InternalLiteral(
-        "scripts/review_links/studio_cache.py", "MAX_QUERY_SLOTS",
-        "Keep a fixed number of Studio query pages (morty, List 713: a fixed number in code).",
     ),
     InternalLiteral(
         "scripts/review_links/studio_page.py", "MAX_AVATAR_BYTES",
@@ -490,8 +499,6 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
             "model.claude-opus-5-5",
             "model.gpt-6.2-astra",
             "model.gpt-6.2-sol",
-            "role.astra-designer",
-            "role.astra-reviewer",
             "role.unit-director",
         )),
     )

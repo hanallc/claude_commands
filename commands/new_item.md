@@ -20,6 +20,8 @@ If Send loses its reply, reopen New item in the same tab. Select Retry to recove
 ## Title
 
 A Bug or Enhancement has no title line. Its List title uses the first line of the requester's words. It ends at a full word within 120 characters.
+The producer then writes a short summary title that starts with "Fix:".
+For the other types, the producer then writes a short summary title in plain words.
 For the other types, a title states the work to do. Put results and details in the status.
 Use the first line for the title. The default limit is 200 characters.
 For a Scheduled item, use the instruction as the title.

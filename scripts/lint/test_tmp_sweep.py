@@ -28,11 +28,11 @@ from typing import AnyStr, TextIO, cast, override
 from unittest import mock
 
 from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
-from scripts.lint import tmp_sweep
+from scripts.lint import sweep, tmp_sweep
 from scripts.mac_test import nextest_log
 from scripts.direct import recorder_state
 from scripts.copies.copies_test_support import copies_environment
-from scripts.lib import build_folders, copy_record, removal_guard, scratch, test_hang_guard, time_limit
+from scripts.lib import build_folders, copy_record, removal_approval, removal_guard, scratch, test_hang_guard, time_limit
 from scripts.message import sessions
 from scripts.production import staff
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, isolated_staff_file
@@ -41,7 +41,7 @@ from scripts.lib import conf, unit_runs
 from scripts.herdr import worker_panes
 from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.lib.cargo_output_test_support import fake_cargo_output_roots
 from scripts.lint.memory_test_support import write_config_fixture
 
@@ -157,10 +157,10 @@ class TmpSweepCase(unittest.TestCase):
             "BUILDLOG_DIR": str(base / "buildlog"),
             **environment,
         })))
-        self.addCleanup(self.pane_world.process_directory.cleanup)
+        self.pane_world.bind_process_root(self)
         pane_patches = [
             cast(object, self.enterContext(mock.patch.object(worker_panes, "_client", return_value=self.pane_world))),
-            cast(object, self.enterContext(mock.patch.object(herdr, "native_process", side_effect=self.pane_world.native_process))),
+            cast(object, self.enterContext(mock.patch.object(pane_reader, "native_process", side_effect=self.pane_world.native_process))),
             cast(object, self.enterContext(mock.patch.object(herdr, "_startup_processes", side_effect=self.pane_world.descendants))),
         ]
         self.addCleanup(pane_patches.clear)
@@ -332,7 +332,7 @@ class CopyTests(TmpSweepCase):
 
         result = self.sweep()
 
-        self.assertEqual([entry["path"] for entry in result.deleted], [str(lock)])
+        self.assertEqual([entry["path"] for entry in result.review], [str(lock)])
         self.assertFalse(folder.exists())
         self.assert_reviewed(lock)
         self.assertEqual(lease.read_text(), "fresh lease")
@@ -506,7 +506,7 @@ class CopyTests(TmpSweepCase):
         result = self.sweep(True)
         self.assertTrue(live.is_dir())
         self.assertTrue(unknown.is_dir())
-        self.assertNotIn(str(live), [entry["path"] for entry in result.deleted])
+        self.assertNotIn(str(live), [entry["path"] for entry in result.review])
         self.assertTrue(any("record" in reason and str(unknown) in paths for reason, paths in result.kept.items()))
         _ = progress.write_text("bad progress")
         result = self.sweep()
@@ -559,7 +559,7 @@ class CopyTests(TmpSweepCase):
             result = self.sweep(True)
             query.assert_not_called()
         self.assertTrue(path.is_dir())
-        self.assertNotIn(str(path), [entry["path"] for entry in result.deleted])
+        self.assertNotIn(str(path), [entry["path"] for entry in result.review])
         self.assertTrue(any("a remote check is needed" in reason and str(path) in paths for reason, paths in result.kept.items()))
         self.assertNotIn("built-in: git fetch ", trace.read_text())
         self.assertNotIn("built-in: git ls-remote ", trace.read_text())
@@ -567,7 +567,7 @@ class CopyTests(TmpSweepCase):
               mock.patch.object(time_limit, "capture", wraps=time_limit.capture) as query):
             result = self.sweep()
             query.assert_called_once()
-        self.assertIn(str(path), [entry["path"] for entry in result.deleted])
+        self.assertIn(str(path), [entry["path"] for entry in result.review])
         self.assert_reviewed(path)
         self.assertNotIn("built-in: git fetch ", trace.read_text())
 
@@ -605,7 +605,7 @@ class IdleTests(TmpSweepCase):
         result = self.sweep()
 
         self.assert_reviewed(output.parent)
-        self.assertEqual([entry["path"] for entry in result.deleted], [str(output.parent)])
+        self.assertEqual([entry["path"] for entry in result.review], [str(output.parent)])
 
     def test_dry_run_keeps_stale_removal_evidence_for_a_plain_entry(self) -> None:
         path = self.tmp / "reused"
@@ -624,7 +624,7 @@ class IdleTests(TmpSweepCase):
 
         result = self.sweep(True)
 
-        self.assertIn(str(path), [entry["path"] for entry in result.deleted])
+        self.assertIn(str(path), [entry["path"] for entry in result.review])
         self.assertEqual(mark.read_bytes(), contents)
         self.assertTrue(output.is_file())
 
@@ -653,7 +653,7 @@ class IdleTests(TmpSweepCase):
         self.assert_reviewed(loose)
         self.assertTrue(busy.is_file())
         self.assertEqual(result.kept[tmp_sweep.RECENT], [str(self.tmp / "trace")])
-        self.assertEqual(sorted(entry["path"] for entry in result.deleted),
+        self.assertEqual(sorted(entry["path"] for entry in result.review),
                          [str(self.tmp / "notes.txt"), str(self.tmp / "shots")])
 
     def test_a_folders_own_time_does_not_count_unless_it_is_empty(self) -> None:
@@ -724,7 +724,7 @@ class NextestLogRetentionTests(TmpSweepCase):
         with mock.patch.object(tmp_sweep, "LSOF", scan):
             result = tmp_sweep.Sweep()
             tmp_sweep.remove_expired_nextest_logs(logs, self.now, True, result)
-            self.assertEqual([row["path"] for row in result.deleted], [str(expired)])
+            self.assertEqual([row["path"] for row in result.review], [str(expired)])
             self.assertFalse((Path.home() / removal_guard.LIST_DIRECTORY).exists())
             plan = removal_guard.RemovalList(removal_guard.Tool.TEMPORARY)
             result = tmp_sweep.Sweep()
@@ -831,7 +831,7 @@ class OwnerEndTests(TmpSweepCase):
         self.now = self.now + 8 * DAY
         result = self.sweep()
         self.assert_reviewed(folder)
-        self.assertEqual(result.deleted[0].get("reason"),
+        self.assertEqual(result.review[0].get("reason"),
                          "no record proves its owner ended; unchanged for 7 days and unused")
 
 
@@ -879,7 +879,7 @@ class ProcessUseTests(TmpSweepCase):
         with mock.patch.object(tmp_sweep, "LSOF", (str(self.tmp.parent / "no-lsof"),)):
             result = self.sweep()
         self.assertTrue(idle.is_file())
-        self.assertEqual(result.deleted, [])
+        self.assertEqual(result.review, [])
         self.assertIn(str(self.tmp / "idle"), result.kept[tmp_sweep.NO_PROC])
 
 
@@ -1540,6 +1540,32 @@ thread.join()
 
 
 class ScratchRootTests(TmpSweepCase):
+    def test_dataclass_cache_inside_the_archive_stays_out_of_the_removal_list(self) -> None:
+        archive = copy_record.build_root() / "saved"
+        cache = archive / "x"
+        cache.mkdir(mode=0o700, parents=True)
+        expired = write(cache / "cpython-313" / "code")
+        os.utime(expired, (1, 1))
+        key = build_folders.ARCHIVE_ROOT_KEY
+        _ = write_config_fixture(conf.path("build_folders"), f"{key}={archive}\n{key}.natedev={archive}\n")
+        self.assertEqual(cache.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(cache.stat().st_uid, os.getuid())
+        with mock.patch.object(tmp_sweep, "listing", side_effect=AssertionError("entered the archive")):
+            self.assertEqual(tmp_sweep.prune_dataclass_code(str(cache), 3 * DAY, 1, tmp_sweep.Sweep(), plan=self.plan), 0)
+
+    def test_archive_stays_even_when_selected_as_the_scratch_root(self) -> None:
+        build = copy_record.build_root()
+        archive = build / "archive"
+        (archive / "x").mkdir(parents=True)
+        key = build_folders.ARCHIVE_ROOT_KEY
+        _ = write_config_fixture(conf.path("build_folders"),
+                                 f"{key}={archive}\n{key}.natedev={archive}\n")
+        with mock.patch.dict(os.environ, {copy_record.ROOT_ENV: str(archive)}):
+            self.assertTrue(scratch.protected_build_path(archive / "x"))
+            roots = tmp_sweep.Roots((), (), (), scratch=(str(archive),))
+            with mock.patch.object(tmp_sweep, "listing", side_effect=AssertionError("entered the archive")):
+                self.assertEqual(list(roots.entries(str(archive))), [])
+
     def test_open_tasks_use_the_configured_idle_limit(self) -> None:
         self.now = float(int(self.now))
         idle_seconds = DAY
@@ -1568,7 +1594,7 @@ class ScratchRootTests(TmpSweepCase):
         self.assertTrue(live.is_dir())
         self.assert_reviewed(due)
         self.assertIn(str(live), result.kept[tmp_sweep.TASK_OPEN])
-        self.assertIn(str(due), [entry["path"] for entry in result.deleted])
+        self.assertIn(str(due), [entry["path"] for entry in result.review])
 
     def test_a_task_folder_stays_while_its_task_is_open_and_goes_when_its_time_passes(self) -> None:
         scratch_root = self.tmp / "scratch"
@@ -1588,7 +1614,7 @@ class ScratchRootTests(TmpSweepCase):
             if recent:
                 self.recent(file)
         planned = self.sweep(dry_run=True)
-        planned_paths = [entry["path"] for entry in planned.deleted]
+        planned_paths = [entry["path"] for entry in planned.review]
         for file, recent in files:
             with self.subTest(file=file.name, recent=recent):
                 self.assertTrue(file.is_file())
@@ -1714,7 +1740,7 @@ class TempFolderTests(TmpSweepCase):
         roots = tmp_sweep.default_roots(str(self.tmp.parent / "plain"), (), (), tuple(parents), (),
                                        tuple(parents), session_temp_roots=())
         result = tmp_sweep.sweep(False, roots, self.now, str(self.proc))
-        reviewed = {entry["path"] for entry in result.deleted}
+        reviewed = {entry["path"] for entry in result.review}
         for kind, previous, allocated in pairs:
             with self.subTest(kind=kind):
                 self.assertEqual(str(allocated) in reviewed, str(previous) in reviewed,
@@ -1743,7 +1769,7 @@ class TempFolderTests(TmpSweepCase):
         self.assertTrue(used.is_dir())
         for other in others:
             self.assertTrue(other.exists(), other)
-        self.assertEqual(sorted(entry["path"] for entry in result.deleted),
+        self.assertEqual(sorted(entry["path"] for entry in result.review),
                          sorted(str(gone) for gone in (idle, idle_mktemp, idle_python)))
         self.assertEqual(result.kept[tmp_sweep.IN_USE], [f"{used}: pid 10 works in it"])
         kept = [path for paths in result.kept.values() for path in paths]
@@ -1776,7 +1802,7 @@ class TempFolderTests(TmpSweepCase):
                                        session_temp_roots=())
 
         def wide_deleted(result: tmp_sweep.Sweep) -> list[str]:
-            return sorted(entry["path"] for entry in result.deleted if Path(entry["path"]).parent == wide)
+            return sorted(entry["path"] for entry in result.review if Path(entry["path"]).parent == wide)
 
         early = tmp_sweep.sweep(False, roots, time.time() + 5 * 3600, str(self.proc))
         self.assertEqual(wide_deleted(early), sorted([str(tempfile_folder), *map(str, logs)]))
@@ -1787,6 +1813,44 @@ class TempFolderTests(TmpSweepCase):
         self.assertEqual(late.kept[tmp_sweep.IN_USE], [f"{used}: pid 11 works in it"])
         for path in [full, nix_full, deep_file, other_file, used, *kept]:
             self.assertTrue(path.exists(), path)
+
+    def test_a_memory_root_lists_idle_hand_folders_this_user_owns(self) -> None:
+        memory = self.tmp.parent / "shm"
+        idle = write(memory / "l2608d-pass10.d0cBVL" / "proof.json").parent
+        idle_file = write(memory / "notes.json")
+        recent = write(memory / "i334-solo.e6MbOV" / "out.log").parent
+        used = write(memory / "l1120-proof.Q0LoWJ" / "a").parent
+        fake_process(self.proc, 12, cwd=str(used))
+        system = [write(memory / "lttng-ust-wait-8-1000"), write(memory / "sem.queue")]
+        link = memory / "linked"
+        link.symlink_to(idle)
+        for path in (idle, idle_file, used, *system):
+            os.utime(path, (1000, 1000))
+        for path in (idle / "proof.json", used / "a"):
+            os.utime(path, (1000, 1000))
+        self.recent(recent / "out.log")
+        roots = tmp_sweep.default_roots(str(self.tmp.parent / "plain"), (), (), (), (), (), (),
+                                        memory_roots=(str(memory),))
+        self.assertEqual(roots.memory, (str(memory),))
+        result = tmp_sweep.sweep(False, roots, self.now, str(self.proc))
+        listed = sorted(entry["path"] for entry in result.review if Path(entry["path"]).parent == memory)
+        self.assertEqual(listed, sorted([str(idle), str(idle_file)]))
+        self.assertEqual(result.kept[tmp_sweep.IN_USE], [f"{used}: pid 12 works in it"])
+        self.assertIn(str(recent), result.kept[tmp_sweep.RECENT])
+        for path in (idle, idle_file, recent, used, link, *system):
+            self.assertTrue(os.path.lexists(path), path)
+
+    def test_only_the_live_tmp_root_adds_the_memory_root(self) -> None:
+        self.assertEqual(tmp_sweep.default_roots(str(self.tmp), (), (), (), (), (), ()).memory, ())
+        memory = self.tmp.parent / "shm"
+        memory.mkdir()
+        with mock.patch.object(tmp_sweep, "MEMORY_ROOT", str(memory)):
+            live = tmp_sweep.default_roots(tmp_sweep.TMP_ROOT, (), (), (), (), (), ())
+            absent = tmp_sweep.default_roots(tmp_sweep.TMP_ROOT, (), (), (), (), (), (),
+                                             memory_roots=(str(self.tmp.parent / "none"),))
+        self.assertEqual(live.memory, (str(memory),))
+        self.assertIn(str(memory), live.all())
+        self.assertEqual(absent.memory, ())
 
     def test_a_verify_folder_stays_only_while_the_run_that_made_it_runs(self) -> None:
         wide = self.tmp.parent / "wide"
@@ -1807,13 +1871,13 @@ class TempFolderTests(TmpSweepCase):
         soon_plan = removal_guard.RemovalList(removal_guard.Tool.TEMPORARY)
         soon = tmp_sweep.sweep(False, roots, time.time() + 60, str(self.proc), plan=soon_plan)
         self.assertCountEqual(soon_plan.rows, (reused, other, gone))
-        self.assertEqual(sorted(entry["path"] for entry in soon.deleted), sorted(map(str, (reused, other, gone))))
+        self.assertEqual(sorted(entry["path"] for entry in soon.review), sorted(map(str, (reused, other, gone))))
         self.assertEqual(soon.kept[tmp_sweep.VERIFY_RUNS], [str(live)])
         self.assertEqual(soon.kept[tmp_sweep.RECENT], [str(old_name)])
         later_plan = removal_guard.RemovalList(removal_guard.Tool.TEMPORARY)
         later = tmp_sweep.sweep(False, roots, time.time() + 8 * DAY, str(self.proc), plan=later_plan)
         self.assertCountEqual(later_plan.rows, (old_name, reused, other, gone))
-        self.assertCountEqual([entry["path"] for entry in later.deleted], map(str, (old_name, reused, other, gone)))
+        self.assertCountEqual([entry["path"] for entry in later.review], map(str, (old_name, reused, other, gone)))
         for row in (*soon_plan.rows.values(), *later_plan.rows.values()):
             self.assertEqual((row.tool, row.anchor, row.fingerprint), (removal_guard.Tool.TEMPORARY, wide, ""))
         self.assertTrue(all(folder.is_dir() for folder in (old_name, reused, other, gone)))
@@ -1833,13 +1897,13 @@ class TempFolderTests(TmpSweepCase):
                 roots = tmp_sweep.default_roots(str(self.tmp.parent / "plain"), (), (), (str(parent),), (),
                                                (str(parent),), session_temp_roots=())
                 soon = tmp_sweep.sweep(False, roots, time.time() + 60, str(self.proc))
-                self.assertEqual([entry["path"] for entry in soon.deleted], [str(ended)])
+                self.assertEqual([entry["path"] for entry in soon.review], [str(ended)])
                 self.assertEqual(soon.kept[tmp_sweep.VERIFY_RUNS], [str(live)])
                 self.assertEqual(soon.kept[tmp_sweep.RECENT], [str(unnamed)])
                 self.assertTrue((live / "output").is_file())
                 self.assertTrue(ended.exists())
                 later = tmp_sweep.sweep(False, roots, time.time() + 8 * DAY, str(self.proc))
-                self.assertEqual({entry["path"] for entry in later.deleted}, {str(unnamed), str(ended)})
+                self.assertEqual({entry["path"] for entry in later.review}, {str(unnamed), str(ended)})
                 self.assertTrue((live / "output").is_file())
 
     def test_ps_elapsed_time_reads_in_seconds(self) -> None:
@@ -1943,7 +2007,62 @@ class OwnerTests(TmpSweepCase):
         self.assert_reviewed(other.parent)
         self.assertEqual(result.kept[tmp_sweep.SESSION_RUNS], [str(live)])
         self.assertEqual(sorted(result.kept[tmp_sweep.SMALL_IN_LIVE_SESSION]), [str(small), str(output)])
-        self.assertIn(str(large), [entry["path"] for entry in result.deleted])
+        self.assertIn(str(large), [entry["path"] for entry in result.review])
+
+    def session_parent_roots(self) -> tuple[Path, Path]:
+        """A /session parent with one named session root, and a /tmp root, both of this user."""
+        parent = self.tmp.parent / "session-parent"
+        session_root = parent / "natest" / f"claude-{os.getuid()}"
+        system_root = Path(tmp_sweep.SYSTEM_TEMP_ROOT) / f"claude-{os.getuid()}"
+        for folder in (session_root, system_root, parent / "natest" / "claude-other"):
+            folder.mkdir(parents=True)
+        _ = self.enterContext(mock.patch.object(tmp_sweep, "SESSION_ROOT", str(parent)))
+        return session_root, system_root
+
+    def test_session_scratch_roots_read_session_and_tmp_roots_of_this_user(self) -> None:
+        session_root, system_root = self.session_parent_roots()
+        self.assertEqual(sorted(tmp_sweep.session_scratch_roots()), sorted([str(system_root), str(session_root)]))
+        with mock.patch.object(os, "getuid", return_value=os.getuid() + 1):
+            self.assertEqual(tmp_sweep.session_scratch_roots(), ())
+        with mock.patch.object(tmp_sweep, "SESSION_ROOT", str(self.tmp.parent / "no-session-parent")):
+            self.assertEqual(tmp_sweep.session_scratch_roots(), (str(system_root),))
+
+    def test_a_session_root_lists_an_ended_session_and_keeps_a_live_one(self) -> None:
+        session_root, _system_root = self.session_parent_roots()
+        project = session_root / PROJECT
+        ended = write(project / ENDED_SESSION / "scratchpad" / "a").parents[1]
+        live = write(project / LIVE_SESSION / "scratchpad" / "small").parents[1]
+        self.now = time.time() + 8 * DAY
+        roots = tmp_sweep.default_roots(str(self.tmp), (str(self.delegate), str(self.unit)), None, (),
+                                        (str(self.tmp / "scratch"),), (), (str(self.tmp / "session"),))
+        plan = removal_guard.RemovalList(removal_guard.Tool.TEMPORARY)
+        result = tmp_sweep.sweep(False, roots, self.now, str(self.proc), plan=plan)
+        self.assertEqual(plan.rows[ended].fingerprint, "")
+        self.assertIn(f"kept {str(ended)!r}", self.approve(plan.publish()))
+        self.assertTrue(ended.is_dir())
+        self.assertEqual(result.kept[tmp_sweep.SESSION_RUNS], [str(live)])
+        reasons = {entry["path"]: entry["reason"] for entry in result.review}
+        self.assertEqual(reasons[str(ended)], f"idle and unused for 7 days; tier A; session {ENDED_SESSION}")
+
+    def test_session_rows_name_tier_b_and_clone_only_after_7_days(self) -> None:
+        live = self.project / LIVE_SESSION
+        large = live / "scratchpad" / "merge"
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "lint.conf", "tmp_sweep.session_entry_min_mib=1\n")
+        for name in ("a", "b", "c"):
+            _ = write(large / name, "x" * (350 << 10))
+        clone = live / "scratchpad" / "clone"
+        for name in ("a", "b", "c"):
+            _ = write(clone / "data" / name, "x" * (350 << 10))
+        _ = subprocess.run(["git", "init", "-q", str(clone / "repo")], check=True, capture_output=True)
+        for path in (clone, *clone.rglob("*")):
+            os.utime(path, (time.time(), time.time()), follow_symlinks=False)
+        reasons = {entry["path"]: entry["reason"] for entry in self.sweep().review}
+        self.assertEqual(reasons[str(large)], "idle and unused")
+        self.now = time.time() + 8 * DAY
+        reasons = {entry["path"]: entry["reason"] for entry in self.sweep().review}
+        self.assertEqual(reasons[str(large)], f"idle and unused for 7 days; tier B; session {LIVE_SESSION}")
+        self.assertEqual(reasons[str(clone)], f"idle and unused for 7 days; tier clone; session {LIVE_SESSION}")
+        self.assert_reviewed(clone)
 
     def test_an_unreadable_session_record_keeps_session_and_run_folders(self) -> None:
         self.now = time.time() + 8 * DAY
@@ -2019,7 +2138,7 @@ class LogTests(TmpSweepCase):
 
         self.assertEqual(self.log(), [*records[2:], current])
         self.assertLessEqual(path.stat().st_size, 1 << 20)
-        big = tmp_sweep.RunRecord(at=current["at"], dry_run=False, freed_gib=0.0, deleted=[], failed=[],
+        big = tmp_sweep.RunRecord(at=current["at"], dry_run=False, review_gib=0.0, review=[], failed=[],
                                   kept={tmp_sweep.IN_USE: 1}, kept_paths={tmp_sweep.IN_USE: [filler * 4]})
         tmp_sweep.append_log(path, big, now, lint_settings=settings)
         self.assertEqual(self.log(), [big])
@@ -2041,7 +2160,7 @@ class LogTests(TmpSweepCase):
         payload = write(self.tmp / "idle-file")
         with (mock.patch.object(tmp_sweep, "default_roots", return_value=self.roots()),
               mock.patch.object(tmp_sweep, "process_paths", return_value=tmp_sweep.ProcessUsesKnown([])),
-              mock.patch.object(removal_guard.RemovalList, "report", side_effect=OSError("private list failure")) as report,
+              mock.patch.object(removal_guard.RemovalList, "publish", side_effect=OSError("private list failure")) as report,
               redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
             self.assertEqual(tmp_sweep.run_if_due(False, self.now), tmp_sweep.CompletedSweepAssessment(1))
             self.assertTrue(payload.is_file())
@@ -2052,7 +2171,7 @@ class LogTests(TmpSweepCase):
         self.assertEqual(status, 0, output)
         self.assert_reviewed(payload)
 
-    def test_a_run_waits_an_hour_after_the_last(self) -> None:
+    def test_a_run_waits_the_run_interval_after_the_last(self) -> None:
         self.now = time.time() + 8 * DAY
         idle = write(self.tmp / "shots" / "1.png")
         run = tmp_sweep.run
@@ -2068,11 +2187,30 @@ class LogTests(TmpSweepCase):
             self.assertEqual(tmp_sweep.run_if_due(False, self.now), tmp_sweep.CompletedSweepAssessment(0))
             self.assertTrue(idle.exists())
             idle = write(self.tmp / "shots" / "2.png")
-            self.assertEqual(tmp_sweep.run_if_due(False, self.now + 3500), tmp_sweep.SkippedSweepAssessment())
+            self.assertEqual(tmp_sweep.run_if_due(False, self.now + tmp_sweep.RUN_INTERVAL_SECONDS - 100),
+                             tmp_sweep.SkippedSweepAssessment())
             self.assertTrue(idle.is_file())
-            self.assertEqual(tmp_sweep.run_if_due(False, self.now + 3600), tmp_sweep.CompletedSweepAssessment(0))
+            self.assertEqual(tmp_sweep.run_if_due(False, self.now + tmp_sweep.RUN_INTERVAL_SECONDS),
+                             tmp_sweep.CompletedSweepAssessment(0))
             self.assertTrue(idle.exists())
         self.assertEqual(len(list((Path.home() / removal_guard.LIST_DIRECTORY).iterdir())), 2)
+
+
+class ScratchListTests(TmpSweepCase):
+    now: float = 0.0
+
+    def test_a_list_with_rows_goes_to_the_approval_flow_and_asks_nobody(self) -> None:
+        self.now = self.now + 6 * DAY
+        _ = write(self.tmp / "shots" / "1.png")
+        with (mock.patch("scripts.message.session_send.session_send_argv", side_effect=AssertionError("a notice")),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO())):
+            status = tmp_sweep.run(False, self.now, self.roots(), str(self.proc))
+        self.assertEqual(status, 0)
+        listing = Path(next(line.removeprefix("removal list: ") for line in output.getvalue().splitlines()
+                            if line.startswith("removal list: ")))
+        rows = [removal_guard.ListedEntry.parse(line) for line in listing.read_text().splitlines() if line]
+        self.assertTrue(rows)
+        self.assertEqual({sweep.row_kind(row) for row in rows}, {removal_approval.RemovalKind.SCRATCH})
 
 
 class RunFolderTests(TmpSweepCase):
@@ -2157,7 +2295,7 @@ class RunFolderTests(TmpSweepCase):
                 write_text_atomic(run / unit_runs.STATE_FILE, json.dumps({unit_runs.OWNER_FIELD: unit.id}))
                 result = self.sweep()
                 self.assert_reviewed(run)
-                self.assertIn(str(run), [entry["path"] for entry in result.deleted])
+                self.assertIn(str(run), [entry["path"] for entry in result.review])
 
 
     def test_a_run_of_a_retired_owner_is_removed(self) -> None:
@@ -2170,7 +2308,7 @@ class RunFolderTests(TmpSweepCase):
                     write_text_atomic(run / unit_runs.STATE_FILE, json.dumps(
                         {unit_runs.OWNER_FIELD: "da82452f-3640-4dec-b6c5-0c783d77e79f", **fields}))
                     result = self.sweep()
-                    self.assertIn(str(run), [entry["path"] for entry in result.deleted])
+                    self.assertIn(str(run), [entry["path"] for entry in result.review])
                     self.assertNotIn(str(run), result.kept.get(tmp_sweep.RunKeepReason.UNREADABLE_RECORD.value, []))
 
 
@@ -2284,7 +2422,7 @@ class WorkerAndGitTests(TmpSweepCase):
         with mock.patch.object(Path, "iterdir", entries):
             result = tmp_sweep.sweep(False, roots, self.now + 8 * DAY, str(self.proc))
         self.assertEqual(result.failed, [{"path": str(unreadable), "error": f"{unreadable}: permission denied"}])
-        self.assertEqual([entry["path"] for entry in result.deleted], [str(obsolete)])
+        self.assertEqual([entry["path"] for entry in result.review], [str(obsolete)])
         self.assertTrue(unreadable.is_dir())
         self.assertTrue(obsolete.is_file())
 
@@ -2303,7 +2441,7 @@ class WorkerAndGitTests(TmpSweepCase):
                     }))
                 result = self.sweep()
                 self.assertNotIn(str(folder), result.kept.get(tmp_sweep.WORKER_USES, []))
-                self.assertIn(str(folder), [entry["path"] for entry in result.deleted])
+                self.assertIn(str(folder), [entry["path"] for entry in result.review])
                 self.assert_reviewed(folder)
 
     def test_a_killed_numbered_copy_stays_outside_scratch_expiry(self) -> None:
@@ -2362,7 +2500,7 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
                 self.assertEqual(list(roots.entries(build_unit)), [])
                 result = self.sweep()
                 self.assertTrue(folder.exists())
-                self.assertNotIn(str(folder), [entry["path"] for entry in result.deleted])
+                self.assertNotIn(str(folder), [entry["path"] for entry in result.review])
                 self.assertEqual(build_folders.build_folder_state(folder), "free")
 
     def git(self, repo: Path, *arguments: str) -> None:
@@ -2373,7 +2511,7 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
     def clone(self, name: str, *options: str) -> Path:
         source = self.tmp.parent / f"source-{name}"
         source.mkdir()
-        self.git(source, "init", "-q")
+        self.git(source, "init", "-q", "--initial-branch=main")
         _ = write(source / "file", "saved\n")
         self.git(source, "add", "file")
         self.git(source, "commit", "-qm", "saved")
@@ -2421,22 +2559,62 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
                 self.assertTrue((repo / "new").exists())
                 self.assertIn(str(repo.parent), result.kept[tmp_sweep.UNSAVED_WORK])
 
+    def test_symbolic_head_keeps_a_clean_clone(self) -> None:
+        repo = self.clone("linked-head")
+        head = repo / ".git/HEAD"
+        head.unlink()
+        head.symlink_to("refs/heads/main")
+        with mock.patch.object(tmp_sweep, "checked_git", side_effect=AssertionError("Git read a linked HEAD")):
+            self.assertIs(tmp_sweep.git_work(repo), tmp_sweep.GitWork.UNREADABLE)
+        self.assertTrue(head.is_symlink())
+
     def test_clean_pushed_clone_without_worker_is_removed(self) -> None:
         repo = self.clone("pushed")
         result = self.sweep()
         self.assert_reviewed(repo.parent)
-        self.assertIn(str(repo.parent), [entry["path"] for entry in result.deleted])
+        self.assertIn(str(repo.parent), [entry["path"] for entry in result.review])
 
     def test_clone_source_refs_save_a_local_clone_without_remote_tracking_refs(self) -> None:
-        for kind in ("local", "shared"):
-            with self.subTest(kind=kind):
-                repo = self.clone(kind, *(('--shared',) if kind == "shared" else ()))
-                self.git(repo, "remote", "remove", "origin")
-                if kind == "local":
-                    self.git(repo, "remote", "add", "origin", str(self.tmp.parent / f"source-{kind}"))
+        repo = self.clone("local")
+        source = self.tmp.parent / "source-local"
+        self.git(source, "branch", "-M", "master")
+        self.git(source, "commit", "-qm", "new source tip", "--allow-empty")
+        self.git(repo, "remote", "remove", "origin")
+        self.git(repo, "remote", "add", "origin", source.as_uri())
+        result = self.sweep()
+        self.assert_reviewed(repo.parent)
+        self.assertIn(str(repo.parent), [entry["path"] for entry in result.review])
+
+    def test_alternate_refs_without_a_remote_do_not_save_a_shared_clone(self) -> None:
+        repo = self.clone("shared", "--shared")
+        self.git(repo, "remote", "remove", "origin")
+        result = self.sweep()
+        self.assertIn(str(repo.parent), result.kept[tmp_sweep.UNSAVED_WORK])
+
+    def test_file_remote_uses_its_main_instead_of_stale_tracking_refs(self) -> None:
+        repo = self.clone("stale")
+        source = self.tmp.parent / "source-stale"
+        self.git(source, "branch", "-M", "work")
+        result = self.sweep()
+        self.assertIn(str(repo.parent), result.kept[tmp_sweep.UNSAVED_WORK])
+
+    def test_nested_remote_tracking_branch_does_not_save_a_commit(self) -> None:
+        repo = self.clone("nested-main")
+        self.git(repo, "remote", "set-url", "origin", "https://example.invalid/repo.git")
+        self.git(repo, "checkout", "-q", "--detach")
+        self.git(repo, "commit", "-qm", "nested branch", "--allow-empty")
+        self.git(repo, "update-ref", "refs/remotes/origin/feature/main", "HEAD")
+        result = self.sweep()
+        self.assertIn(str(repo.parent), result.kept[tmp_sweep.UNSAVED_WORK])
+
+    def test_index_flags_that_hide_edits_keep_the_clone(self) -> None:
+        for flag in ("assume-unchanged", "skip-worktree"):
+            with self.subTest(flag=flag):
+                repo = self.clone(flag)
+                self.git(repo, "update-index", f"--{flag}", "file")
+                _ = write(repo / "file", "hidden edit\n")
                 result = self.sweep()
-                self.assert_reviewed(repo.parent)
-                self.assertIn(str(repo.parent), [entry["path"] for entry in result.deleted])
+                self.assertIn(str(repo.parent), result.kept[tmp_sweep.UNSAVED_WORK])
 
     def test_git_file_worktree_with_an_unsaved_edit_stays(self) -> None:
         repo = self.clone("linked-source")
@@ -2477,7 +2655,7 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
                 result = self.sweep()
                 if kind == "same-tag":
                     self.assert_reviewed(repo.parent)
-                    self.assertIn(str(repo.parent), [entry["path"] for entry in result.deleted])
+                    self.assertIn(str(repo.parent), [entry["path"] for entry in result.review])
                 else:
                     self.assertTrue(repo.exists())
                     self.assertIn(str(repo.parent), result.kept[tmp_sweep.UNSAVED_WORK])
@@ -2533,7 +2711,7 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
         }))
         result = self.sweep()
         self.assert_reviewed(folder)
-        self.assertIn(str(folder), [entry["path"] for entry in result.deleted])
+        self.assertIn(str(folder), [entry["path"] for entry in result.review])
 
     def test_active_run_detached_record_keeps_its_working_folder_under_any_root(self) -> None:
         folder = write(self.tmp / "copy" / "repo" / "file").parents[1]
@@ -2557,7 +2735,7 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
                 with redirect_stderr(errors):
                     result = self.sweep()
                 self.assert_reviewed(repo.parent)
-                self.assertIn(str(repo.parent), [entry["path"] for entry in result.deleted])
+                self.assertIn(str(repo.parent), [entry["path"] for entry in result.review])
                 self.assertEqual(errors.getvalue(), "")
 
     def test_unreadable_live_worker_record_keeps_scratch_and_plain_entries_and_names_record(self) -> None:
@@ -2572,7 +2750,7 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
         self.assertTrue(folder.exists())
         self.assertTrue(other.exists())
         self.assert_reviewed(temp)
-        self.assertIn(str(temp), [entry["path"] for entry in result.deleted])
+        self.assertIn(str(temp), [entry["path"] for entry in result.review])
         self.assertIn(str(broken), errors.getvalue())
         self.assertIn(str(folder), result.kept[tmp_sweep.UNREADABLE])
         self.assertIn(str(other), result.kept[tmp_sweep.UNREADABLE])

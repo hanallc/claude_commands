@@ -842,7 +842,7 @@ class MacActivityShellTests(unittest.TestCase):
                      + "p103\nn/Users/test/.local/state/mac-test/test-mirror\np104\nn/Users/test/rust/hana\n"),
             "ps": (0, "101 501 /opt/rust/bin/cargo\n105 501 /opt/rust/bin/rustc\n106 501 cargo-nextest\n"
                    + "107 501 /Users/test/rust/hana/target/debug/app\n108 999 /opt/cargo\n"
-                   + "109 501 /bin/zsh\n110 501 /opt/cargo-helper\n112 501 /Users/test/my project/target/debug/app\n"),
+                   + "109 501 /bin/zsh\n110 501 /opt/cargohelper\n112 501 /Users/test/my project/target/debug/app\n"),
         }
         for shell in (["/bin/sh"], ["zsh", "-f"]):
             with self.subTest(shell=shell):

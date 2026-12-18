@@ -1357,7 +1357,9 @@ def floor_scan(free_after_scan: int, floor: int, idle_targets: list[IdleFloorTar
 
 def sweep_trim(folder: str, bytes_freed: int, extent: Literal["whole", "partial"],
                cause: Literal["budget take", "floor take", "abandoned session", "mirror removal",
-                             "finished worktree", "copy release"], at: float, *,
+                             "finished worktree", "copy release", "leftover part", "session clone target",
+                             "ended session folder"],
+               at: float, *,
                outcome: Literal["intent", "failed"] | None = None) -> None:
     host = store.host_name()
     store.append_line(store.host_file(host, at), {

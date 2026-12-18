@@ -99,6 +99,16 @@ def kept_sites(path: str, access: Access, effect: Effect, reason: str,
 
 
 KEPT_PLACES: tuple[KeptPlace, ...] = (
+    *kept_sites("scripts/agents/test_detached_wait.py", Access.PROCESS, Effect.READ,
+                "Read only the children of the fixture waiter whose PID start returned.", (
+        ("test_the_waiter_keeps_only_the_command_and_finishes_without_a_staff_row",
+         'return Path(f"/proc/{pid}/task/{pid}/children").read_text().split()'),
+    )),
+    *kept_sites("scripts/agents/test_detached_wait.py", Access.PROCESS, Effect.READ,
+                "Read the environment of the fixture workload whose PID the run record saved.", (
+        ("test_the_waiter_keeps_only_the_command_and_finishes_without_a_staff_row",
+         'received = Path(f"/proc/{saved.get(\'command_pid\')}/environ").read_bytes().decode()'),
+    )),
     *kept_sites("scripts/agents/test_shutdown.py", Access.CONFIG, Effect.READ,
                 "Read the shutdown fixture’s production settings.", (
         ("test_stop_selects_the_producer_process_with_duplicate_or_unreported_panes",
@@ -154,6 +164,8 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
          'pid = os.getppid()'),
         ("test_reservation_pending_release_does_not_skip_admission",
          'pid = os.getppid()'),
+        ("test_in_reservation_needs_the_scope_that_the_sidecar_names",
+         'pid = os.getppid()'),
     )),
     *kept_sites("scripts/build_queue/test_admission_service.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
                 "Kill the fake ssh child that the service under test started; the child sends its PID on the test socket.", (
@@ -202,15 +214,23 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_armed_attempt_record_round_trip",
          "'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text(encoding='ascii').strip(),"),
     )),
-    *kept_sites("scripts/copies/test_copy_order.py", Access.PROCESS, Effect.READ,
+    *kept_sites("scripts/copies/test_copy_order_verify.py", Access.PROCESS, Effect.READ,
                 "Check the command line of the launcher that reports its PID on the fixture socket.", (
         ("test_cargo_keeps_the_folder_after_its_launcher_dies",
          'arguments = (Path("/proc") / launcher / "cmdline").read_text().split("\\0")'),
     )),
-    *kept_sites("scripts/copies/test_copy_order.py", Access.PROCESS, Effect.READ,
+    *kept_sites("scripts/copies/test_copy_order_wait.py", Access.PROCESS, Effect.READ,
+                "Measure Pss for the launcher and its child while the fixture keeps the command active.", (
+        ("test_copy_wait_preserves_failure_and_stop_statuses",
+         'rollup = Path(f"/proc/{pid}/smaps_rollup").read_text()'),
+    )),
+    *kept_sites("scripts/copies/test_copy_order_verify.py", Access.PROCESS, Effect.READ,
                 "Read a file from the checkout created by the copy fixture.", (
         ("test_older_commit_admits_a_package_absent_from_the_current_checkout",
          'self.assertIn(\'name = "sample"\', (checkout / "Cargo.toml").read_text())'),
+    )),
+    *kept_sites("scripts/copies/test_copy_order_remote.py", Access.PROCESS, Effect.READ,
+                "Read a file from the checkout created by the copy fixture.", (
         ("test_remote_grant_source_key_matches_the_prepared_copy",
          'content = (executed / "src/lib.rs").read_text()'),
     )),
@@ -222,7 +242,7 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     *kept_sites("scripts/copies/test_live_roots_guard.py", Access.TEMPORARY, Effect.READ,
                 "Reads the caller’s temporary root so the assertion can exclude it.", (
         ("test_copy_operations_and_cleanup_use_only_private_roots",
-         'build_folders.inherited_temporary_parent(), copies.remote_registry(),'),
+         'build_folders.inherited_temporary_parent(), remote_copy_records.remote_registry(),'),
     )),
     *kept_sites("scripts/direct/test_end_session.py", Access.TEMPORARY, Effect.READ,
                 "Compare the returned checkout with the runner’s temporary parent.", (
@@ -242,11 +262,6 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
          'for child in Path(f"/proc/{shell}/task/{shell}/children").read_text().split():'),
         ("test_group_signal_that_bash_drops_still_ends_the_step_wait",
          'if b"verify_helper.py" in Path(f"/proc/{child}/cmdline").read_bytes():'),
-    )),
-    *kept_sites("scripts/direct/test_verify_mac_copy_ownership.py", Access.PROCESS, Effect.READ,
-                "Find the watcher that started the fixture copy.", (
-        ("test_natedev_finishing_first_stops_the_copy_and_its_result_stands",
-         'status = (Path("/proc") / str(copy) / "status").read_text().splitlines()'),
     )),
     *kept_sites("scripts/direct/test_verify_token_renew.py", Access.PROCESS, Effect.READ,
                 "Reads the runner parent's PID for a rejected renewal.", (
@@ -452,13 +467,6 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_wrapped_rows_preserve_text_and_remove_only_empty_columns",
          'settings = conf.read_or_repository("production")'),
     )),
-    *kept_sites("scripts/production/test_fast_track.py", Access.PROCESS, Effect.READ,
-                "Check that recovery reaped the stalled module child; the child writes its PID to a private file.", (
-        ("test_check_time_limit_recovers_a_gate_with_relative_state",
-         'state = Path(f"/proc/{pid}/stat").read_text().rpartition(") ")[2].split()[0]'),
-        ("test_check_time_limit_recovers_a_module_group_when_the_gate_stalls",
-         'state = Path(f"/proc/{pid}/stat").read_text().rpartition(") ")[2].split()[0]'),
-    )),
     *kept_sites("scripts/production/test_gate_suites_signals.py", Access.PROCESS, Effect.READ,
                 "Read the state of the child that the fixture gate records.", (
         ("test_termination_signals_roll_back_and_clean_module_groups",
@@ -547,14 +555,7 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_a_caller_watch_failure_after_ready_stops_the_queue_group",
          'os.kill(watchers[0], signal.SIGKILL)'),
     )),
-    *kept_sites("scripts/production/test_fast_track.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
-                "Kill the stalled module child that the fixture gate started; the child writes its PID to a private file.", (
-        ("test_check_time_limit_recovers_a_gate_with_relative_state",
-         "os.kill(int(pid_file.read_text()), signal.SIGKILL)"),
-        ("test_check_time_limit_recovers_a_module_group_when_the_gate_stalls",
-         "os.kill(int(pid_file.read_text()), signal.SIGKILL)"),
-    )),
-    *kept_sites("scripts/production/test_gate.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
+    *kept_sites("scripts/production/test_gate_recovery.py", Access.SIGNAL, Effect.PRIVATE_WRITE,
                 "Kill the gate fixture member by its pidfd; a zombie live-thread leader fails the descendant check.", (
         ("test_tests_only_sigterm_closes_the_active_record",
          'signal.pidfd_send_signal(member_fd, signal.SIGKILL)'),
@@ -619,27 +620,34 @@ BUILD_CONTEXTS = frozenset({"fake_cargo_output_roots"})
 TARGET_STATE_VARIABLES = frozenset({"BUILD_TARGETS_STATE_DIR", "MAC_TEST_STATE_DIR"})
 # These fixtures install environment or staff patches during setup.
 STAFF_CASES = frozenset({
+    "RetireUnitFixture", "StandingCopyFixture",
     "StaffTestCase", "ShutdownTestCase", "ShutdownRepositoryFixture", "RestartTestCase",
-    "WorkerPaneTests", "HeldRolePaneCase", "AddShowrunnerFixture", "AddUnitTestCase",
+    "WorkerPaneTests", "AddShowrunnerFixture", "AddUnitTestCase",
     "AssignClaudeLauncherFixture", "FolderRenameFixture", "ShutdownFolderRenameFixture",
     "UnitRenameFixture", "UnitTransferFixture", "UnitConfigFixture", "ProducerFixture", "ReviewPageTests",
-    "MergeGateFixture", "MergeCheckpointFixture", "LifecycleFixture", "StylePlanFixture",
+    "MergeGateFixture", "MergeCheckpointFixture", "CheckpointMergeFixture", "StallWatchFixture",
+    "LifecycleFixture", "StylePlanFixture",
     "RegistrationFixture", "ReportFixture", "ChangePageTests", "HookAssignmentFixture",
-    "ReviewLinksServerTests", "WorkerCommandTests", "ListPageFixture",
+    "ReviewLinksServerFixture", "ReviewPageFixture",
+    "ReviewLinksServerTests", "WorkerCommandTests", "ListPageFixture", "SendFixture",
 })
 CONFIG_CASES = frozenset({
+    "StallWatchFixture",
+    "RetireUnitFixture", "MemoryFeedFixture", "StandingCopyFixture",
     "AwsSettingsFixture", "CostFixture", "PageCostFixture", "ConfiguredTestCase", "ShutdownRepositoryFixture",
     "WorkerPaneTests", "ChangePageTests", "NixFixture", "CodexZeroEpisodeFixture", "FolderRenameFixture",
+    "ReviewLinksServerFixture", "ReviewPageFixture",
     "ReviewLinksServerTests",
     "AddUnitTestCase", "VerifyStepRoutesFixture", "ReviewPageTests", "HanaSourceTests", "SeededQuotaReminderFixture",
-    "ListPageFixture",
+    "ListPageFixture", "MacLinuxRouteFixture",
 })
 PRIVATE_CASE_PATHS = {
+    "WorktreeLifecycleFixture": ("self.root", "self.home", "self.trees"),
+    "StandingCopyFixture": ("self.base", "self.source"),
     **dict.fromkeys(("NixFixture", "ChangePageTests", "WorkerPaneTests", "FolderRenameFixture"),
                     ("self.root", "self.home", "self.temporary")),
     "MergeGateFixture": ("self.root",),
     "StaffTestCase": ("self.root",),
-    "HeldRolePaneCase": ("self.panes.root",),
     "WorkerCommandTests": ("self.fixture.root",),
 }
 BINDING_CONTEXTS = frozenset({"enterContext", "enterClassContext", "enterModuleContext", "enter_context", "start"})
@@ -658,7 +666,6 @@ ENV_PATHS = {
     "CONF_DIR": Origin.CONFIG, "STAFF_FILE": Origin.STAFF,
 }
 STATE_ROOT_ENV = {
-    "design_roles.state_root": "DESIGN_ROLES_STATE", "astra_roles.state_root": "ASTRA_ROLES_STATE",
     "record_store.state_root": "SHOWRUNNER_STATE_DIR", "showrunner_state.state_root": "SHOWRUNNER_STATE_DIR",
 }
 ENVIRONMENT_PATH_NAMES = FIXTURE_ENV.keys() | TARGET_STATE_VARIABLES | set(STATE_ROOT_ENV.values())
@@ -901,11 +908,16 @@ def case_fixture(qualified: str, frame: Frame, receiver: str = "self") -> None:
     if receiver:
         for path in PRIVATE_CASE_PATHS.get(name, ()):
             frame.paths[receiver + path.removeprefix("self")] = frozenset({Origin.PRIVATE})
-    if name in {"NixFixture", "FolderRenameFixture", "VerifyStepRoutesFixture"}:
+        if name == "WorktreeLifecycleFixture":
+            # The fixture prepares a mapping. Only patch.dict installs the configuration that layout_fixture writes.
+            frame.bindings[receiver + ".environment"] = ast.Dict(keys=[], values=[])
+    if name in {"NixFixture", "FolderRenameFixture", "VerifyStepRoutesFixture", "StandingCopyFixture"}:
         frame.isolation.private_build = True
+    if name == "StandingCopyFixture":
+        frame.isolation.covered.update({Access.HOME, Access.TEMPORARY})
     if name == "NixFixture":
         frame.isolation.covered.update({Access.HOME, Access.STATE})
-    if name in {"StaffTestCase", "HeldRolePaneCase", "ChangePageTests", "WorkerCommandTests"}:
+    if name in {"StaffTestCase", "ChangePageTests", "WorkerCommandTests"}:
         frame.isolation.covered.add(Access.HOME)
     if name == "StaffTestCase":
         frame.isolation.patched["ssh"] = frozenset()
@@ -1458,7 +1470,7 @@ class TestCaseScan:
             frame.isolation.covered.add(Access.STAFF)
         if target == "scripts.accounts.home_test_support.scratch_accounts_config":
             frame.isolation.covered.add(Access.CONFIG)
-        if last == "scratch_account_home":
+        if last == "scratch_account_home" or target == "scripts.accounts.move_test_support.world_home":
             frame.isolation.covered.update({Access.HOME, Access.CONFIG, Access.STATE, Access.STAFF})
         if last in {"director_wait_fixture", "isolated_staff_snapshot"}:
             frame.isolation.covered.add(Access.STAFF)

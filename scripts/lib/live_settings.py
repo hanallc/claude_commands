@@ -14,7 +14,6 @@ import json
 import os
 import platform
 from pathlib import Path, PurePosixPath
-import re
 import shlex
 import sys
 import tempfile
@@ -233,9 +232,9 @@ def stage_credit_use(label: str, enabled: bool, *,
         if (all_claude or label in labels) == enabled:
             return UnchangedSave()
         if all_claude:
-            from scripts.accounts.accounts import claude_status_labels_on_both_machines
+            from scripts.accounts.accounts import claude_status_labels
 
-            labels = set(claude_status_labels_on_both_machines())
+            labels = set(claude_status_labels())
         updated = labels | {label} if enabled else labels - {label}
         value = " ".join(sorted(updated)) or "none"
         check_value_line(stem, key, value)
@@ -300,8 +299,8 @@ def _publish_rows(checkout: Path, pending: LockedJournal, changes: list[WaitingC
     return lines
 
 
-def publish(checkout: Path, *, wait: bool) -> list[str] | None:
-    """Publish waiting changes and request a Mac pull. Return None if the lock is busy and wait is False."""
+def publish(checkout: Path, *, wait: bool, sync_mac: bool = True) -> list[str] | None:
+    """Publish waiting changes. Return None if the lock is busy and wait is False."""
     with ExitStack() as locks:
         try:
             locks.enter_context(main_push_lock.main_push_lock(checkout, wait=wait))
@@ -321,6 +320,8 @@ def publish(checkout: Path, *, wait: bool) -> list[str] | None:
             if retained != pending.changes:
                 pending.changes = retained
                 pending.save()
+    if not sync_mac:
+        return lines
     label = " ".join(f"{change.stem}.{change.key}" for change in changes) or "main"
     return [*lines, pull_mac(checkout, label)]
 
@@ -377,7 +378,8 @@ def publish_in_merge(repository: Path) -> MergePublication:
         with locked_journal(journal_path()) as pending:
             first = next((change for change in pending.changes if change.publish_on_main), None)
         if first is not None and _shares_git(conf.path(first.stem).resolve().parent, common):
-            lines += publish(main_publish.checkout_of(conf.path(first.stem).resolve()), wait=True) or []
+            checkout = main_publish.checkout_of(conf.path(first.stem).resolve())
+            lines += publish(checkout, wait=True, sync_mac=False) or []
     except (OSError, main_publish.Refusal, conf.Unusable) as error:
         lines.append(f"settings not on main yet: {' '.join(str(error).split())}; the notes timer tries again")
         failed = True
@@ -430,69 +432,10 @@ def _seconds(key: str) -> int:
     return conf.read_or_repository("live_settings").whole(key)
 
 
-def _edit_cli_family(family: str, reason: str, *, apply: bool, scope: str,
-                     model_edits: dict[str, str]) -> bool:
-    path = conf.path("cli")
-    with ExitStack() as stack:
-        pending = None
-        if apply:
-            checkout = main_publish.checkout_of(path)
-            pending = stack.enter_context(locked_journal(journal_path()))
-            pending.restore(checkout, "HEAD")
-        settings = conf.settings(live_text(path) or "")
-        keys = [key for key in settings if
-                (scope != "tool-families" and key == "family")
-                or (scope != "family" and re.fullmatch(r"[a-z][a-z0-9_]*\.family", key))]
-        if not keys and scope != "tool-families":
-            raise ValueError(f"{path}: family: exact stored key is missing")
-        changes = [key for key in keys if settings[key].value != family]
-        kept: list[str] = []
-        if scope == "tool-families":
-            if family not in ("claude", "codex"):
-                raise ValueError(f"{path}: invalid CLI family {family!r}")
-            for key in changes:
-                tool = key.removesuffix(".family")
-                model_key = f"{tool}.{family}.model"
-                model = settings.get(model_key)
-                if model is None:
-                    kept.append(key)
-                    continue
-                if tool == "hand_made":
-                    kept.append(key)
-                    continue
-                for saved_key, setting in settings.items():
-                    host = saved_key.removeprefix(f"{model_key}.")
-                    if saved_key == model_key or (host != saved_key and host and "." not in host):
-                        pair = model_edits.get(saved_key, setting.value)
-                        models_registry.check_agent_value(models_registry.registry_path(), f"cli.{tool}", family, pair)
-        if pending is None:
-            return False
-        changed = False
-        for key in changes:
-            setting = settings[key]
-            if key in kept:
-                tool = key.removesuffix(".family")
-                detail = (f"no {family} pair for cli.{tool}" if f"{tool}.{family}.model" not in settings
-                          else f"cli.{tool} runs on Claude")
-                print(f"# kept cli.{tool} on {setting.value}: {detail}")
-                continue
-            message = f"tune(cli): {key} {setting.value} -> {family}\n\n{reason}"
-            change = WaitingChange("cli", key, family, message)
-            _ = _record_save(pending, change, ExistingSetting(setting.line, setting.value))
-            changed = True
-        return changed
-
-
 def _cli_edit(command: str, action_word: str, reason: str, *rows: str) -> int:
     action = SaveAction(action_word)
     if len(rows) < 2 or len(rows) % 2:
         raise ValueError("CLI changes need key and value pairs")
-    family_edit = rows[0] in ("family", "family-sweep", "tool-families")
-    changed = False
-    if family_edit:
-        model_edits = dict(zip(rows[2::2], rows[3::2], strict=True))
-        changed = _edit_cli_family(rows[1], reason, apply=command == "cli-save", scope=rows[0], model_edits=model_edits)
-        rows = rows[2:]
     changes = [WaitingChange("cli", key, value, "", action=action)
                for key, value in zip(rows[::2], rows[1::2], strict=True)]
     if command == "cli-check":
@@ -501,10 +444,8 @@ def _cli_edit(command: str, action_word: str, reason: str, *rows: str) -> int:
         return 0
     for change in changes:
         value_label = change.value if change.action == SaveAction.SET else "inherit"
-        saved = stage_save(change, describe=lambda old: f"tune(cli): {change.key} {old} -> {value_label}\n\n{reason}")
-        changed = isinstance(saved, StagedSave) or changed
-    if changed or not family_edit:
-        print("main: waiting; the next merge or the notes timer adds this row")
+        _ = stage_save(change, describe=lambda old: f"tune(cli): {change.key} {old} -> {value_label}\n\n{reason}")
+    print("main: waiting; the next merge or the notes timer adds this row")
     return 0
 
 

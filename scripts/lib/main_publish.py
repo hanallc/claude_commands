@@ -137,9 +137,11 @@ def readers_for(stems: set[str]) -> list[str]:
 def launch_reader(reader: str) -> None:
     scripts = Path(__file__).resolve().parents[1]
     if reader == "aws-page":
-        command = [str(scripts / "aws_target/aws_page.py"), "publish", "--quiet"]
+        command = [str(scripts / "aws_target/aws_page.py"), "publish", "--quiet", "--notice-route=private"]
     elif reader == "builds-report":
         command = [str(scripts / "build_queue/memory_feed.py"), "refresh-report"]
+    elif reader == "agent-scopes":
+        command = [str(scripts / "lib/agent_scope.py"), "apply"]
     else:
         command = [str(scripts / "maintenance/agent_notes_job.py"), "--now", reader]
     argv = [str(scripts / "lib/py"), *command]
@@ -163,7 +165,7 @@ class ReaderStart(NamedTuple):
 
 
 def reader_start_notice(reader: str) -> ReaderStart:
-    names = {"aws-page": "the AWS page", "builds-report": "the Builds report"}
+    names = {"aws-page": "the AWS page", "builds-report": "the Builds report", "agent-scopes": "the agent scope update"}
     name = names.get(reader, f"the {reader} pass")
     try:
         launch_reader(reader)

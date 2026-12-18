@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from scripts.lib.fixture_test_support import register_fixture_class_cleanup, set_up_fixture
 from scripts.agents import detached_runs
+from scripts.agents.detached_wait_test_support import private_waiter
 from scripts.production import session_staff, staff
 from scripts.production.staff_test_support import (
     build_fixture_sessions, fixture_member, fixture_runtime_id, isolated_staff_file, private_publication_peer, unit_membership,
@@ -45,7 +46,9 @@ def deliver(member, membership, text, **options):
 def deliver_result(path: Path) -> int:
     return detached_runs.main(["deliver", str(path)])
 
-with (patch.object(send, "deliver_worker_text", side_effect=deliver),
+# The folder finisher starts the delivery process from this script.
+with (patch.object(detached_runs, "__file__", __file__),
+      patch.object(send, "deliver_worker_text", side_effect=deliver),
       patch.object(detached_runs, "deliver_in_fresh_process", side_effect=deliver_result)):
     raise SystemExit(detached_runs.main(sys.argv[1:]))
 """
@@ -56,7 +59,8 @@ def setUpModule() -> None:
 
 
 class DetachedTreeCancelTests(VerifyTreeCancelFixture):
-    def start_detached(self, fixture: VerifyTreeCancelFixture, identity: str, *, done_message: bool = False) -> Path:
+    def start_detached(self, fixture: VerifyTreeCancelFixture, identity: str, waiter: Path, *,
+                       done_message: bool = False) -> Path:
         session = fixture.board
         session.mkdir(parents=True, exist_ok=True)
         build_sessions = build_fixture_sessions("")
@@ -64,20 +68,19 @@ class DetachedTreeCancelTests(VerifyTreeCancelFixture):
         environment = {**fixture.environment, "CODEX_THREAD_ID": native,
                        "CLAUDE_CODE_SESSION_ID": "",
                        "CODEX_HOME": str(fixture.root / "codex"), "TEST_FINISH": "1",
-                       "DESIGN_ROLES_STATE": str(fixture.root / "roles")}
+                       "TEST_DETACHED_PACKAGE": str(Path(__file__).resolve().parents[2])}
         done_flags: list[str] = []
         if done_message:
             done = fixture.root / "done-message.txt"
             _ = done.write_text("pass-only completion message")
             done_flags = ["--done-message-file", str(done)]
-        wrapper = fixture.root / "detached-tools/agents/detached_runs.py"
         # Keep the real process handles for fixture cleanup.
         spawn = cast(Callable[..., subprocess.Popen[bytes] | subprocess.Popen[str]], subprocess.Popen)
 
         def capture(command: object, **options: object) -> subprocess.Popen[bytes] | subprocess.Popen[str]:
-            if isinstance(command, list) and cast(list[object], command)[1:3] == [str(wrapper), "supervise"]:
-                # The supervisor passes the runner session to Verify for the build hold.
-                options["env"] = {**os.environ, **build_sessions}
+            if isinstance(command, list) and cast(list[object], command)[:1] == [str(waiter)]:
+                # Keep the admission pipes when Verify inherits the runner session for the build hold.
+                cast(dict[str, str], options["env"]).update(build_sessions)
             process = spawn(command, **options)
             fixture.addCleanup(process.wait, timeout=TEST_HANG_GUARD_SECS)
             return process
@@ -95,17 +98,6 @@ class DetachedTreeCancelTests(VerifyTreeCancelFixture):
             state = cast(dict[str, object], json.loads(state_path.read_text())) if state_path.exists() else {}
             state["owner_staff_id"] = parent.id
             write_text_atomic(state_path, json.dumps(state))
-            wrapper.parent.mkdir(parents=True, exist_ok=True)
-            library = wrapper.parents[1] / "lib"
-            library.mkdir(parents=True, exist_ok=True)
-            if not (library / "py").exists():
-                (library / "py").symlink_to(Path(__file__).resolve().parents[1] / "lib/py")
-            write_text_atomic(wrapper, PRIVATE_DELIVERY)
-            environment["TEST_DETACHED_PACKAGE"] = str(Path(__file__).resolve().parents[2])
-            os.environ["TEST_DETACHED_PACKAGE"] = environment["TEST_DETACHED_PACKAGE"]
-            environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "lib/python_startup")
-            os.environ["PYTHONPATH"] = environment["PYTHONPATH"]
-            _ = self.enterContext(patch.object(detached_runs, "__file__", str(wrapper)))
             status = detached_runs.main(["start", "--session-dir", str(session), "--to", identity,
                                      "--label", identity + " verify test", *done_flags, "--",
                                      "bash", str(VERIFY), "test", "sample"])
@@ -119,10 +111,10 @@ class DetachedTreeCancelTests(VerifyTreeCancelFixture):
 
     def finished_record(self, path: Path) -> detached_runs.RunRecord:
         def finished() -> bool:
-            return cast(dict[str, object], json.loads(path.read_text())).get("status") == "finished"
+            record = cast(dict[str, object], json.loads(path.read_text()))
+            return record.get("status") == "finished" and bool(record.get("delivery"))
 
-        # Directory events, not a status-file polling loop: completion replaces
-        # the run record atomically after it has delivered the message.
+        # The finisher saves the exit before the delivery process writes the inbox.
         wait_until(finished, path.parent, timeout=TEST_HANG_GUARD_SECS)
         return cast(detached_runs.RunRecord, json.loads(path.read_text()))
 
@@ -138,8 +130,11 @@ class DetachedTreeCancelTests(VerifyTreeCancelFixture):
         other = set_up_fixture(self.addCleanup, VerifyTreeCancelFixture())
         self.addCleanup(other.tearDown)
         first_identity, second_identity = "edited-worker", "stable-worker"
-        first_path = self.start_detached(self, first_identity, done_message=True)
-        second_path = self.start_detached(other, second_identity)
+        # Both callers use the same scripts. Each keeps its own workspace, board and inbox.
+        waiter = private_waiter(self.root / "detached-tools/scripts", PRIVATE_DELIVERY)
+        with patch.object(detached_runs, "__file__", str(waiter.with_name("detached_runs.py"))):
+            first_path = self.start_detached(self, first_identity, waiter, done_message=True)
+            second_path = self.start_detached(other, second_identity, waiter)
         # Both must reach Cargo before either tree changes; a sequential run
         # would not prove simultaneous callers are isolated.
         try:

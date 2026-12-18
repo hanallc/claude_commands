@@ -9,10 +9,10 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import staff
-from scripts.production.development_roles import is_test_role
+from scripts.production.development_roles import is_test_kind
 from scripts.production.staff import StaffRow
 
 
@@ -61,46 +61,46 @@ class ProfileSwitchJournal:
 
     @property
     def needs_preflight(self) -> bool:
-        return (self.exported is not None and is_test_role(self.source.name)
+        return (self.exported is not None and is_test_kind(self.source.kind)
                 and self.step in (ProfileSwitchStep.ADMITTED, ProfileSwitchStep.FENCED))
 
     @property
     def needs_export(self) -> bool:
-        return (self.exported is False and is_test_role(self.source.name)
+        return (self.exported is False and is_test_kind(self.source.kind)
                 and self.step in (ProfileSwitchStep.STOPPED, ProfileSwitchStep.PANE_RESERVED, ProfileSwitchStep.DESTINATION_PROVED))
 
     @classmethod
     def read(cls, path: Path, source: StaffRow) -> ProfileSwitchJournal:
         try:
-            fields = herdr.json_object(cast(object, json.loads(path.read_text(encoding="utf-8"))), "profile switch")
+            fields = pane_reader.json_object(cast(object, json.loads(path.read_text(encoding="utf-8"))), "profile switch")
         except FileNotFoundError:
             return cls(source, datetime.now(timezone.utc))
-        raw = herdr.json_object(fields.get("source"), "profile switch source")
+        raw = pane_reader.json_object(fields.get("source"), "profile switch source")
         saved = staff.StaffRow.from_json(raw)
-        if saved.id != source.id or saved.name != source.name or not is_test_role(saved.name):
+        if saved.id != source.id or saved.name != source.name or not is_test_kind(saved.kind):
             raise ValueError("the profile switch source changed")
         rollback_owner = (staff.StaffRow.from_json(fields["rollback_owner"]) if "rollback_owner" in fields
                           else NoProfileRollbackFence.UNFENCED)
         # Main journals omit the export field.
         exported = fields["exported"] is True if "exported" in fields else None
         step = ProfileSwitchStep(fields.get("step"))
-        pane = herdr.json_text(fields.get("pane"), "profile switch pane")
-        rollback_pane = herdr.json_text(fields.get("rollback_pane", ""), "profile switch rollback pane")
+        pane = pane_reader.json_text(fields.get("pane"), "profile switch pane")
+        rollback_pane = pane_reader.json_text(fields.get("rollback_pane", ""), "profile switch rollback pane")
         if step is ProfileSwitchStep.ROLLBACK_RESERVED and "rollback_pane" not in fields:
             rollback_pane, pane = pane, ""
         version = fields.get("version", 0)
         if type(version) is not int or version not in (0, 1):
             raise ValueError("unsupported profile switch journal version")
-        return cls(saved, datetime.fromisoformat(herdr.json_text(fields.get("started"), "profile switch start")),
+        return cls(saved, datetime.fromisoformat(pane_reader.json_text(fields.get("started"), "profile switch start")),
                    step, pane,
-                   herdr.json_text(fields.get("destination"), "profile switch destination"),
-                   herdr.json_text(fields.get("reason", ""), "profile switch reason"), fields.get("account_applied") is True,
+                   pane_reader.json_text(fields.get("destination"), "profile switch destination"),
+                   pane_reader.json_text(fields.get("reason", ""), "profile switch reason"), fields.get("account_applied") is True,
                    rollback_owner, exported, rollback_pane, version,
-                   herdr.json_text(fields.get("herdr_session", ""), "profile switch Herdr session"),
-                   herdr.json_text(fields.get("terminal", ""), "profile switch terminal"),
-                   herdr.json_text(fields.get("launch_marker", ""), "profile switch launch marker"),
-                   herdr.json_text(fields.get("rollback_herdr_session", ""), "profile switch rollback Herdr session"),
-                   herdr.json_text(fields.get("rollback_terminal", ""), "profile switch rollback terminal"))
+                   pane_reader.json_text(fields.get("herdr_session", ""), "profile switch Herdr session"),
+                   pane_reader.json_text(fields.get("terminal", ""), "profile switch terminal"),
+                   pane_reader.json_text(fields.get("launch_marker", ""), "profile switch launch marker"),
+                   pane_reader.json_text(fields.get("rollback_herdr_session", ""), "profile switch rollback Herdr session"),
+                   pane_reader.json_text(fields.get("rollback_terminal", ""), "profile switch rollback terminal"))
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

@@ -8,7 +8,6 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 import os
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -19,15 +18,16 @@ from unittest.mock import PropertyMock, patch
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
+from scripts.accounts import account_colors
 from scripts.accounts import accounts, next_moves, role_map, session_state
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.agents import pane_record, remote
-from scripts.herdr import herdr, herdr_types, pane_launch, worker_panes
+from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch, worker_panes
 from scripts.lib import conf, models_registry, process_start
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import process_table, session_records, sessions
 from scripts.message.codex_test_support import write_codex_account
-from scripts.production import session_staff, staff
+from scripts.production import development_roles, session_staff, staff
 from scripts.whoami import account, agent_accounts
 
 NOW = datetime(2026, 10, 16, 18, tzinfo=timezone.utc)
@@ -78,12 +78,12 @@ def shown_footers(footers: dict[str, tuple[bool, tuple[str, ...]]]) -> Generator
         assert codex == shown_by_codex, pane
         return footer
 
-    def panes() -> list[herdr.PaneIdentity]:
-        return [herdr.PaneIdentity(pane_id=f"pane-{session}", label=None, terminal_id="", workspace_id="w1",
+    def panes() -> list[pane_reader.PaneIdentity]:
+        return [pane_reader.PaneIdentity(pane_id=f"pane-{session}", label=None, terminal_id="", workspace_id="w1",
                                    session_id=session) for session in footers]
 
-    with (patch.object(herdr, "herdr_binary", return_value="herdr"),
-          patch.object(herdr.Herdr, "panes", side_effect=panes), patch.object(herdr.Herdr, "footer", side_effect=read)):
+    with (patch.object(pane_reader, "herdr_binary", return_value="herdr"),
+          patch.object(pane_reader.HerdrReader, "panes", side_effect=panes), patch.object(herdr.Herdr, "footer", side_effect=read)):
         yield
 
 
@@ -161,21 +161,26 @@ class StatusBoardTests(unittest.TestCase):
             self.assertIsInstance(result.first_next_moves, accounts.NextMovesUnavailable)
 
     def test_tones_mark_access_and_low_quota(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "accounts_quota_warning_percent=10\naccounts_quota_urgent_percent=5\n")
         rows = {text(line["cells"]["label"]): line for line in accounts.status_board(fixture())["rows"]}
         self.assertEqual({label: line["cells"]["dot"][0]["tone"] for label, line in rows.items() if line["cells"]["dot"]},
                          {"aLpha": "success", "beta": "error", "Charlie": "success", "Delta": "success", "Echo": "error",
                           "Foxtrot": "success", "Gamma": "success"})
         self.assertEqual({label: line["cells"]["left"][0]["tone"] for label, line in rows.items() if line["cells"]["left"]},
-                         {"aLpha": "success", "beta": "warning", "Charlie": "error", "Delta": "success", "Echo": "default",
+                         {"aLpha": "success", "beta": "warning", "Charlie": "warning", "Delta": "success", "Echo": "default",
                           "Foxtrot": "success", "Gamma": "success"})
         self.assertEqual(rows["total"]["cells"]["label"], [accounts.BoardSpan(text="total", tone="default", kind="bold")])
 
     def test_quota_boundaries_color_the_left_cell_and_keep_the_dot(self) -> None:
-        rows = tuple(row(f"Level {value:02}", ("workers",), (counts(0, 0, 0, 0),), value, None, None) for value in (9, 10, 24, 25))
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "accounts_quota_warning_percent=12\naccounts_quota_urgent_percent=7\n")
+        rows = tuple(row(f"Level {value:02}", ("workers",), (counts(0, 0, 0, 0),), value, None, None)
+                     for value in (6, 7, 12, 24, 25))
         board = accounts.status_board(accounts.StatusReading(rows, (), (), ZONE, NOW))
         cells = [line["cells"] for line in board["rows"][:-1]]
         self.assertEqual([(text(cell["left"]), cell["left"][0]["tone"]) for cell in cells],
-                         [("9%", "error"), ("10%", "warning"), ("24%", "warning"), ("25%", "success")])
+                         [("6%", "error"), ("7%", "warning"), ("12%", "warning"), ("24%", "warning"), ("25%", "success")])
         self.assertEqual({cell["dot"][0]["tone"] for cell in cells}, {"success"})
 
     def test_reset_text_is_the_clock_the_weekday_or_the_date_in_the_zone(self) -> None:
@@ -212,6 +217,30 @@ class StatusBoardTests(unittest.TestCase):
         board = accounts.status_board(accounts.StatusReading((stale,), (), (), ZONE, NOW))
         self.assertEqual(board["rows"][0]["cells"]["dot"][0]["tone"], "error")
 
+    def test_board_omits_a_test_unit_found_through_a_saved_launch(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        home = root / ".claude1"
+        test = staff.StaffRow(staff.StaffId(str(uuid4())), "test_unit", "fixture-test-owner", staff.STAFF_ROOT,
+                              current_session=staff.StaffId(str(uuid4())))
+        old = str(uuid4())
+        session = sessions.SessionRecord(pid=42, sessionId=old, name=test.name, messagingSocketPath="",
+                                         updatedAt=1, tmux="", formerNames=[])
+        (root / "launch.json").touch()
+        read = accounts._read_local_role_sessions  # pyright: ignore[reportPrivateUsage]
+        with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((test,))),
+              patch.object(sessions, "sessions_dir", return_value=root / "registry"),
+              patch.object(sessions, "read_registry", return_value=session_records.RegistryRead((), ())),
+              patch.object(sessions, "running_sessions", return_value=[session]),
+              patch.object(accounts, "_session_counts_machine", return_value="natedev"),
+              patch.object(pane_launch, "record_directory", return_value=root),
+              patch.object(pane_launch, "read_valid_entries", return_value={
+                  old: {"session_id": old, "staff_id": test.id, "written_at": 1}}),
+              patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(home)),
+              patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK)):
+            observed = read(accounts.GroupAccounts(units="claude1"), include_workers=False)
+        self.assertEqual(observed.counts, {})
+        self.assertEqual(observed.members["units"], [])
+
     def test_local_model_counts_use_the_live_footer_of_each_staff_kind(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         claude_home, codex_home, second_codex_home = root / ".claude1", root / ".codex1", root / ".codex2"
@@ -224,17 +253,18 @@ class StatusBoardTests(unittest.TestCase):
                        ownership=staff.RecordedOwnership(2, "claude", workspace.machine, fenced=True))
         parent = staff.ReportsTo(unit.id)
         claude_roles = (unit, make_member("showrunner", "fixture-showrunner"),
-                        make_member("producer", "i1716-fixture-claude-producer"), make_member("worker", "fixture-claude-worker", parent))
+                        make_member("test_producer", "i1716-fixture-claude-producer"), make_member("worker", "fixture-claude-worker", parent),
+                        make_member("test_worker", "fixture-test-worker", parent))
         millisecond = int(NOW.timestamp() * 1000)
         thread_prefix = (millisecond << 80) | (7 << 76) | (2 << 62)
         codex_roles = tuple(replace(member, current_session=staff.StaffId(str(UUID(int=thread_prefix + index))))
                             for index, member in enumerate((
-                                make_member("producer", "i1716-fixture-codex-producer"),
+                                make_member("test_producer", "i1716-fixture-codex-producer"),
                                 make_member("worker", "fixture-codex-worker", parent),
                                 make_member("worker", "fixture-designer", parent),
                                 make_member("worker", "fixture-reviewer", parent),
-                                make_member("unit", "i1716-00e4a339-5-unit"),
-                                make_member("showrunner", "i1716-00e4a339-5-showrunner"))))
+                                make_member("test_unit", "i1716-00e4a339-5-unit"),
+                                make_member("test_showrunner", "i1716-00e4a339-5-showrunner"))))
         codex_roles = (codex_roles[0], codex_roles[1],
                        replace(codex_roles[2], role=staff.KnownWorkerRole("astra-designer")),
                        replace(codex_roles[3], role=staff.KnownWorkerRole("astra-reviewer")),
@@ -245,14 +275,15 @@ class StatusBoardTests(unittest.TestCase):
                               current_session=staff.StaffId(str(UUID(int=thread_prefix + len(codex_roles)))))
         claude_roles = (*claude_roles[:2], replace(claude_roles[2],
             ownership=staff.RecordedOwnership(1, "claude", workspace.machine)), replace(claude_roles[3],
-            ownership=staff.RecordedOwnership(1, "claude", workspace.machine), role=staff.KnownWorkerRole("review")))
+            ownership=staff.RecordedOwnership(1, "claude", workspace.machine), role=staff.KnownWorkerRole("review")),
+            replace(claude_roles[4], ownership=staff.RecordedOwnership(1, "claude", workspace.machine)))
         codex_roles = (replace(codex_roles[0], ownership=staff.RecordedOwnership(1, "codex", workspace.machine)),
                        replace(codex_roles[1], role=staff.KnownWorkerRole("review")),
                        *(replace(member, ownership=staff.RecordedOwnership(1, "codex", workspace.machine))
                          for member in codex_roles[2:4]), *codex_roles[4:])
         members = (*claude_roles, *codex_roles, open_worker)
-        claude_models = ("claude-opus-5-5", "claude-opus-5-5", "claude-fable-5-1", "claude-opus-5-5")
-        claude_labels = ("Opus 5.5", "Opus 5.5", "Fable 5.1", "Opus 5.5")
+        claude_models = ("claude-opus-5-5", "claude-opus-5-5", "claude-fable-5-1", "claude-opus-5-5", "claude-opus-5-5")
+        claude_labels = ("Opus 5.5", "Opus 5.5", "Fable 5.1", "Opus 5.5", "Opus 5.5")
         efforts = ("xhigh", "max", "high", "medium")
         codex_models = ("gpt-6.2-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra")
         codex_labels = ("GPT-6.2-Sol", "GPT-6.2-Sol", "GPT-6.2-Astra", "GPT-6.2-Astra", "GPT-6.2-Sol", "GPT-6.2-Astra")
@@ -268,7 +299,7 @@ class StatusBoardTests(unittest.TestCase):
         codex_efforts = (*efforts, "low", "high")
         footers: dict[str, tuple[bool, tuple[str, ...]]] = {
             **{member.current_session: (False, (f"  fixture | {label} {effort} | 1,000 | weekly 80% left",))
-               for member, label, effort in zip(claude_roles, claude_labels, efforts)},
+               for member, label, effort in zip(claude_roles, claude_labels, (*efforts, "medium"))},
             **{member.current_session: (True, (f"  {label} {effort} · fixture/worktree",))
                for member, label, effort in zip(codex_roles, codex_labels, codex_efforts)},
             open_worker.current_session: (True, ("  gpt-6.2-sol low fast · fixture/worktree",)),
@@ -287,13 +318,12 @@ class StatusBoardTests(unittest.TestCase):
         commands = {pid: process_table.Process(pid, 1, "codex", "/bin/codex --no-daemon")
                     for pid in codex_threads}
         unreadable_pid = 990015
-        repo = Path(accounts.__file__).resolve().parents[2]
+        # A second copy of the module under test, so its patches leave the first copy unchanged (List 2984).
         previous = ModuleType("scripts.accounts.main_accounts_fixture")
         previous.__file__ = accounts.__file__
-        source = subprocess.check_output(["git", "show", "origin/main:scripts/accounts/accounts.py"],
-                                         cwd=repo, timeout=5)
+        source = Path(accounts.__file__).read_bytes()
         _ = cast(object, self.enterContext(patch.dict(sys.modules, {previous.__name__: previous})))
-        exec(compile(source, "origin/main:scripts/accounts/accounts.py", "exec"), previous.__dict__)
+        exec(compile(source, accounts.__file__, "exec"), previous.__dict__)
         read_main = cast(Callable[..., accounts.LocalRoleSessions], getattr(previous, "_read_local_role_sessions"))
 
         def codex_account(pid: int) -> account.ProcessCodexHome:
@@ -325,10 +355,10 @@ class StatusBoardTests(unittest.TestCase):
                     raise PermissionError("fixture process arguments denied")
                 return commands[pid].arguments.split()
 
-            def native(pid: int, _kind: str) -> herdr.NativeAgentProcess:
+            def native(pid: int, _kind: str) -> pane_reader.NativeAgentProcess:
                 if unreadable == "identity" and pid == unreadable_pid:
                     raise ValueError("fixture native identity is unavailable")
-                return herdr.NativeAgentProcess(herdr.EnvironmentThread(codex_threads[pid]), "fixture-start", {})
+                return pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(codex_threads[pid]), "fixture-start", {})
 
             with (scratch_account_home(root, {"AGENT_NOTES_DIR": str(notes)}, clear=True),
                   patch.object(staff, "local_snapshot", return_value=membership) as staff_snapshot,
@@ -348,9 +378,9 @@ class StatusBoardTests(unittest.TestCase):
                   patch.object(process_table, "snapshot", return_value=commands),
                   patch.object(pane_record, "process_arguments", side_effect=arguments),
                   patch.object(process_start, "process_start", return_value=process_start.Started("fixture-start")),
-                  patch.object(herdr, "native_process", side_effect=native),
-                  patch.object(herdr, "codex_launch_identity",
-                               return_value=herdr.CodexLaunchIdentityUnknown("fixture native identity is unavailable")),
+                  patch.object(pane_reader, "native_process", side_effect=native),
+                  patch.object(pane_reader, "codex_launch_identity",
+                               return_value=pane_reader.CodexLaunchIdentityUnknown("fixture native identity is unavailable")),
                   patch.object(account, "process_codex_home", side_effect=codex_account),
                   shown_footers(footers)):
                 groups = accounts.GroupAccounts(units="claude1", showrunners="claude1")
@@ -358,9 +388,11 @@ class StatusBoardTests(unittest.TestCase):
                 after = observed
                 if not unreadable:
                     live_staff = staff.StaffSnapshot(tuple(
-                        replace(member, name=member.name.removeprefix("i1716-"),
-                                ownership=staff.RecordedOwnership(2, "claude", "other-host", fenced=True))
-                        if member.kind == "producer" else member for member in membership.rows))
+                        replace(member, kind=development_roles.base_kind(member.kind),
+                                name=member.name.removeprefix("i1716-"),
+                                ownership=staff.RecordedOwnership(2, "claude", "other-host", fenced=True)
+                                if member.kind == "test_producer" else member.ownership)
+                        if development_roles.is_test_kind(member.kind) else member for member in membership.rows))
                     missing = make_member("producer", "fixture-producer-without-home")
                     if family == "codex":
                         live_staff = replace(live_staff, rows=(*live_staff.rows, missing))
@@ -393,29 +425,29 @@ class StatusBoardTests(unittest.TestCase):
             expected = {
                 (home, member.current_session): accounts.ObservedSessionModel(model, effort)
                 for home, members, models, model_efforts in (
-                    (claude_home, claude_roles, claude_models, efforts),
+                    (claude_home, claude_roles, claude_models, (*efforts, "medium")),
                     (codex_home, codex_roles[:-1], codex_models[:-1], codex_efforts[:-1]),
                     (second_codex_home, codex_roles[-1:], codex_models[-1:], codex_efforts[-1:]),
                 )
                 for member, model, effort in zip(members, models, model_efforts)
+                if not unreadable or member.current_session != codex_threads[unreadable_pid]
             }
             expected[codex_home, open_worker.current_session] = accounts.ObservedSessionModel("gpt-6.2-sol", "low")
-            unit_identity = codex_roles[-2].current_session
-            if unreadable:
-                del expected[codex_home, unit_identity]
-                self.assertTrue(any(unit_identity in line and "unknown: Codex reach is unavailable" in line
-                                    for line in observed.session_lines))
             fixture_names = {member.current_session: member.name for member in membership.rows}
             self.assertEqual(set(observed.models), set(expected),
                              [fixture_names[identity] for _, identity in set(expected) - set(observed.models)])
             self.assertEqual(observed.models, expected)
             self.assertEqual({(address[0], identity) for address, members in observed.counts.items()
                               for identity in members}, set(expected))
-            self.assertEqual(observed.counts.get((codex_home, "units"), {}), {} if unreadable else {unit_identity: "idle"})
-            self.assertEqual(observed.counts[second_codex_home, "showrunners"], {codex_roles[-1].current_session: "idle"})
-            self.assertEqual(set(observed.counts[claude_home, "producers"]), {claude_roles[2].current_session})
-            self.assertEqual(set(observed.counts[codex_home, "producers"]), {codex_roles[0].current_session})
+            self.assertNotIn((codex_home, "units"), observed.counts)
+            self.assertNotIn((second_codex_home, "showrunners"), observed.counts)
+            self.assertNotIn((claude_home, "producers"), observed.counts)
+            self.assertNotIn((codex_home, "producers"), observed.counts)
             self.assertIn(codex_roles[1].current_session, observed.counts[codex_home, "workers"])
+            self.assertEqual(set(observed.counts[claude_home, "test_worker"]), {claude_roles[4].current_session})
+            self.assertEqual(set(observed.counts[claude_home, "test_producer"]), {claude_roles[2].current_session})
+            self.assertEqual(set(observed.counts[codex_home, "test_producer"]), {codex_roles[0].current_session})
+            self.assertEqual(set(observed.counts[second_codex_home, "test_showrunner"]), {codex_roles[-1].current_session})
             if unreadable:
                 continue
             closed_identity = closed_worker.current_session
@@ -479,7 +511,7 @@ class StatusBoardTests(unittest.TestCase):
         with (shown_footers({"fixture": (False, ("  fixture | Opus 5.5 high",))}),
               patch.object(herdr.Herdr, "footer", side_effect=herdr_types.HerdrFailure("no answer"))):
             self.assertEqual(accounts.SessionModelReader().claude("fixture"), unknown)
-        with patch.object(herdr.Herdr, "panes", side_effect=herdr_types.HerdrFailure("no answer")):
+        with patch.object(pane_reader.HerdrReader, "panes", side_effect=herdr_types.HerdrFailure("no answer")):
             self.assertEqual(accounts.SessionModelReader().claude("fixture"), unknown)
 
     def test_model_board_does_not_use_a_host_override_as_a_model_color(self) -> None:
@@ -503,105 +535,48 @@ class StatusBoardTests(unittest.TestCase):
         with (patch.dict(os.environ, {"CONF_DIR": str(config)}),
               patch("socket.gethostname", return_value="fixture.example.invalid")):
             _, value = conf.effective_line(colors, key)
-            table = accounts.models_board(reading, accounts.role_colors())
+            table = accounts.models_board(reading, account_colors.role_colors())
         self.assertEqual(value, "#123456")
         self.assertEqual(table.rows[0]["cells"]["model"], [
             {"text": model.model, "tone": "default", "kind": "bold", "color": value, "color_key": key},
         ])
 
-    def test_unrepresentable_peer_timestamp_keeps_the_local_board_counts(self) -> None:
-        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        cache = home / "peer.json"
-        _ = cache.write_text(json.dumps({"machine": "mac", "at": "9999-12-31T23:59:59+00:00",
-            "accounts": {}}))
-        local = row("claude1", ("units",), (counts(1, 2, 0, 0),), 60, None, None)
-        zone = ZoneInfo("Asia/Tokyo")
-        read_counts = cast(Callable[..., accounts.MachineRoleCounts], getattr(accounts, "_machine_role_counts"))
-        with (patch.object(remote, "other_machine", return_value="mac"),
-              patch.object(accounts, "_session_counts_cache", return_value=cache),
-              patch.object(accounts, "_start_session_counts_fetch", return_value=False)):
-            reading = read_counts((local,), NOW, zone=zone)
-
-        self.assertEqual(reading.problems, ("mac unavailable: counts are natedev only",))
-        self.assertEqual(reading.peer_count_notes, ())
-        board = accounts.status_board(accounts.StatusReading(reading.rows, reading.problems, (), zone, NOW))
-        self.assertEqual(text(board["rows"][-1]["cells"]["total"]), "3")
-
-    def test_model_rows_share_the_local_account_total_with_current_and_older_peer_counts(self) -> None:
-        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+    def test_model_rows_share_the_local_account_total(self) -> None:
         local_model = accounts.ObservedSessionModel("claude-opus-5-5", "high")
         reading = accounts.StatusReading((replace(
             row("claude1", ("units",), (counts(1, 1, 0, 0),), 60, None, None),
             models_by_role={"units": Counter({local_model: 1})}),), (), (), ZONE, NOW)
-        change = cast(Callable[..., tuple[tuple[accounts.StatusRow, ...], tuple[str, ...]]],
-                      getattr(accounts, "_machine_role_counts"))
-        publish = cast(Callable[..., accounts.MachineSessionCounts], getattr(accounts, "_session_counts_document"))
-        folder = home / ".claude1"
-        cache = home / "peer.json"
-        with (patch.object(remote, "other_machine", return_value="mac"),
-              patch.object(accounts, "_session_counts_cache", return_value=cache),
-              patch.object(accounts, "_start_session_counts_fetch", return_value=True)):
-            for current in (True, False):
-                with self.subTest(current=current):
-                    evidence = {(folder, "runner"): accounts.ObservedSessionModel("claude-opus-5-5", "low"),
-                                (folder, "producer"): accounts.ObservedSessionModel("claude-fable-5-1", "high")}
-                    document = publish({(folder, "showrunners"): {"runner": "paused"},
-                                        (folder, "producers"): {"producer": "exited"}}, models=evidence if current else {})
-                    document.update(machine="mac", at=NOW.isoformat())
-                    _ = cache.write_text(json.dumps(document))
-                    rows, problems = change(reading.rows, NOW)
-                    self.assertEqual(problems, ())
-                    both = replace(reading, rows=rows)
-                    table = accounts.models_board(both, {"model.claude-opus-5-5": "#e08a5c"})
-                    self.assertEqual([[text(line["cells"][key]) for key in
-                                       ("model", "effort", *accounts.MODEL_COUNT_COLUMNS)] for line in table.rows],
-                                     [["claude-opus-5-5", "high", "0", "0", "1", "0", "1"],
-                                      ["unknown", "-", "0", "0", "1", "0", "1"],
-                                      ["total", "", "0", "0", "2", "0", "2"]])
-                    self.assertEqual(text(table.rows[-1]["cells"]["total"]),
-                                     text(accounts.status_board(both)["rows"][-1]["cells"]["total"]))
+        table = accounts.models_board(reading, {"model.claude-opus-5-5": "#e08a5c"})
+        self.assertEqual([[text(line["cells"][key]) for key in
+                           ("model", "effort", *accounts.MODEL_COUNT_COLUMNS)] for line in table.rows],
+                         [["claude-opus-5-5", "high", "0", "0", "1", "0", "1"],
+                          ["unknown", "-", "0", "0", "1", "0", "1"],
+                          ["total", "", "0", "0", "2", "0", "2"]])
+        self.assertEqual(text(table.rows[-1]["cells"]["total"]),
+                         text(accounts.status_board(reading)["rows"][-1]["cells"]["total"]))
 
-    def test_peer_jobs_do_not_change_local_counts_models_or_names(self) -> None:
+    def test_local_job_counts_models_and_names(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         folder = root / ".claude1"
         local = accounts.ObservedSessionModel("claude-opus-5-5", "high")
-        peer = accounts.ObservedSessionModel("claude-fable-5-1", "low")
         observed = accounts.LocalRoleSessions({(folder, "designer"): {"local": "busy"}}, {}, (), (), (), False,
             frozenset(), {(folder, "local"): local}, {(folder, "local"): "local designer"})
         count = cast(Callable[..., tuple[tuple[accounts.StatusRow, ...], tuple[str, ...]]],
                      getattr(accounts, "_count_role_sessions"))
-        compare = cast(Callable[..., accounts.MachineRoleCounts], getattr(accounts, "_machine_role_counts"))
-        publish = cast(Callable[..., accounts.MachineSessionCounts], getattr(accounts, "_session_counts_document"))
         local_row = replace(row("claude1", (), (), 60, None, None), folder=str(folder))
         spare = replace(row("claude2", ("spare",), (accounts.NoRoleCount(),), 60, None, None),
                         folder=str(root / ".claude2"))
-        rows, _ = count((local_row, spare), observed)
-        cache = root / "peer.json"
-        with (patch.object(remote, "other_machine", return_value="mac"),
-              patch.object(accounts, "_session_counts_cache", return_value=cache),
-              patch.object(accounts, "_start_session_counts_fetch", return_value=True)):
-            other = publish({(root / ".claude2", "spare"): {"other": "idle"}})
-            other["accounts"]["claude1"] = {"reviewer": accounts.RoleSessionCountsDocument(
-                busy=0, idle=1, paused=0, exited=0, total=1)}
-            other["models"] = {"claude1": {"reviewer": [accounts.SessionModelCountDocument(
-                model=peer.model, effort=peer.effort, count=1, names=["peer reviewer"])]}}
-            for age in (None, 0, 11, -1):
-                with self.subTest(age=age):
-                    if age is None:
-                        cache.unlink(missing_ok=True)
-                    else:
-                        other.update(machine="mac", at=(NOW - timedelta(minutes=age)).isoformat())
-                        _ = cache.write_text(json.dumps(other) if age >= 0 else "unreadable")
-                    counted = compare(rows, NOW).rows
-                    self.assertEqual(counted[0].role_counts, (counts(1, 0, 0, 0),))
-                    self.assertEqual(set(counted[0].role_counts_by_machine), {"natedev"})
-                    self.assertEqual(counted[1].role_counts, (accounts.NoRoleCount(),))
-                    self.assertEqual("mac" in counted[1].role_counts_by_machine, age == 0)
-                    reading = accounts.StatusReading(counted, (), (), ZONE, NOW)
-                    model, total = accounts.models_board(reading, {}).rows
-                    self.assertEqual(text(model["cells"]["model"]), local.model)
-                    self.assertEqual(total["session_names"], {"designer": ("local designer",), "total": ("local designer",)})
-                    self.assertEqual(text(accounts.status_board(reading)["rows"][-1]["cells"]["total"]), "1")
+        with patch.object(accounts, "_session_counts_machine", return_value="natedev"):
+            counted, _ = count((local_row, spare), observed)
+        self.assertEqual(counted[0].role_counts, (counts(1, 0, 0, 0),))
+        self.assertEqual(set(counted[0].role_counts_by_machine), {"natedev"})
+        self.assertEqual(counted[1].role_counts, (accounts.NoRoleCount(),))
+        self.assertEqual(counted[1].role_counts_by_machine, {"natedev": {}})
+        reading = accounts.StatusReading(counted, (), (), ZONE, NOW)
+        model, total = accounts.models_board(reading, {}).rows
+        self.assertEqual(text(model["cells"]["model"]), local.model)
+        self.assertEqual(total["session_names"], {"designer": ("local designer",), "total": ("local designer",)})
+        self.assertEqual(text(accounts.status_board(reading)["rows"][-1]["cells"]["total"]), "1")
 
 
 if __name__ == "__main__":

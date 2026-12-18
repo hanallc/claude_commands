@@ -18,13 +18,14 @@ from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from scripts.lib import autocompact, models_registry
+from scripts.lib.groups_file_test_support import fixture_groups_file
 from scripts.lib.script_envelope import script_prompt
 
 from datetime import datetime, timezone
 from typing import TypedDict, cast, override
 from unittest.mock import patch
 
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.herdr import herdr_sessions
 from scripts.herdr.test_herdr import codex_foreground_cases
 from scripts.message import sessions, codex_daemon
@@ -68,7 +69,7 @@ def pane_process_reply(session_id: str = "") -> CommandResponse:
 
 def setUpModule() -> None:
     """These fixtures supply Linux proc trees and systemd stand-ins."""
-    _ = unittest.enterModuleContext(patch.object(herdr, "_PLATFORM", "linux"))
+    _ = unittest.enterModuleContext(patch.object(pane_reader, "_PLATFORM", "linux"))
 
 
 class HerdrSessionsTests(unittest.TestCase):
@@ -124,16 +125,16 @@ class HerdrSessionsTests(unittest.TestCase):
         write_text_atomic(self.proc / "106/stat", "106 (fixture) S 100 106 100 0 -1 " + "0 " * 14)
         write_text_atomic(self.proc / "108/stat", "108 (fixture) S 100 108 100 0 -1 " + "0 " * 14)
         daemon = codex_daemon.CodexDaemon(self.root / "account", self.root / "socket")
-        arguments = herdr._process_arguments  # pyright: ignore[reportPrivateUsage]
+        arguments = pane_reader.process_arguments
 
         def read_arguments(path: Path) -> list[str]:
             if path.name in ("106", "107"):
                 raise PermissionError("fixture argv")
             return arguments(path)
 
-        def native(pid: int, _kind: str) -> herdr.NativeAgentProcess:
+        def native(pid: int, _kind: str) -> pane_reader.NativeAgentProcess:
             if pid == 108:
-                return herdr.NativeAgentProcess(herdr.LaunchArgument("TEST-old-thread"), "1", {})
+                return pane_reader.NativeAgentProcess(pane_reader.LaunchArgument("TEST-old-thread"), "1", {})
             raise herdr_types.HerdrFailure("fixture unknown")
 
         def display(pid: int) -> str:
@@ -141,10 +142,10 @@ class HerdrSessionsTests(unittest.TestCase):
 
         with (patch.object(codex_daemon, "read_daemons", return_value=[
                   codex_daemon.DaemonRead(daemon, codex_daemon.DaemonUnreadable("fixture"))]),
-              patch.object(herdr, "_process_arguments", side_effect=read_arguments),
-              patch.object(herdr, "native_process", side_effect=native),
+              patch.object(pane_reader, "process_arguments", side_effect=read_arguments),
+              patch.object(pane_reader, "native_process", side_effect=native),
               patch.object(herdr, "_process_display_name", side_effect=display),
-              patch.object(herdr.Herdr, "result", side_effect=AssertionError("no server call"))):
+              patch.object(pane_reader.HerdrReader, "result", side_effect=AssertionError("no server call"))):
             observed = herdr.codex_conversations()
         self.assertCountEqual(observed.unknown, [
             "TEST-pane-103 (Codex thread unknown)", "TEST-pane-104 (Codex thread unknown)",
@@ -152,7 +153,7 @@ class HerdrSessionsTests(unittest.TestCase):
             f"{daemon.home} (Codex daemon unknown: fixture)"])
 
     def test_darwin_unknown_codex_requires_a_foreground_group_and_keeps_failed_reads(self) -> None:
-        processes = [herdr._UserProcess(pid, 1, "codex", herdr.UnreadableProcessArguments("fixture"))  # pyright: ignore[reportPrivateUsage]
+        processes = [pane_reader.UserProcess(pid, 1, "codex", pane_reader.UnreadableProcessArguments("fixture"))
                      for pid in (101, 102, 103)]
 
         def read(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
@@ -162,9 +163,9 @@ class HerdrSessionsTests(unittest.TestCase):
                 raise OSError("fixture stat")
             return subprocess.CompletedProcess(argv, 0, "101 -1" if argv[-1] == "101" else "102 102", "")
 
-        with (patch.object(herdr, "_PLATFORM", "darwin"),
-              patch.object(herdr, "_darwin_processes", return_value=processes),
-              patch.object(herdr, "run_program", side_effect=read),
+        with (patch.object(pane_reader, "_PLATFORM", "darwin"),
+              patch.object(pane_reader, "darwin_processes", return_value=processes),
+              patch.object(pane_reader, "run_program", side_effect=read),
               patch.object(codex_daemon, "read_daemons", return_value=[]),
               patch.object(herdr, "_process_display_name", side_effect=str)):
             observed = herdr.codex_conversations()
@@ -299,8 +300,8 @@ class HerdrSessionsTests(unittest.TestCase):
         self.claude(103, 100, "second", pane="w1:p2")
         self.observe_agent("w1:p1", 101, "claude")
         self.observe_agent("w1:p2", 103, "claude")
-        with (patch.object(herdr, "herdr_places", side_effect=AssertionError("list uses pane ownership")),
-              patch.object(herdr, "herdr_place_of", side_effect=AssertionError("list uses pane ownership"))):
+        with (patch.object(pane_reader, "herdr_places", side_effect=AssertionError("list uses pane ownership")),
+              patch.object(pane_reader, "herdr_place_of", side_effect=AssertionError("list uses pane ownership"))):
             self.assertEqual(self.call("list"), (0, "one\tstandalone\tfirst\ntwo\tstandalone\tsecond\n", ""))
         self.assertEqual([command for command in self.commands() if "process-info" in command], [
             ["--session", "agents", "pane", "process-info", "--pane", pane] for pane in ("w1:p1", "w1:p2")])
@@ -363,22 +364,22 @@ class HerdrSessionsTests(unittest.TestCase):
         self.claude(558, 100, "runner", pane="w1:p3", marks={"CLAUDE_CODE_SESSION_ID":
             fixture_runtime_id("pane-session-557")})
 
-        def read_native(pid: int, kind: str, _report: str = "") -> herdr.NativeAgentProcess:
+        def read_native(pid: int, kind: str, _report: str = "") -> pane_reader.NativeAgentProcess:
             identity = {456: unit.current_session, 457: child.current_session,
                         556: fixture_runtime_id("solo-codex"), 557: fixture_runtime_id("pane-session-557"),
                         558: fixture_runtime_id("pane-session-557")}[pid]
-            return herdr.NativeAgentProcess(
-                herdr.PaneSessionReport(identity) if kind == "codex" else herdr.EnvironmentThread(identity),
+            return pane_reader.NativeAgentProcess(
+                pane_reader.PaneSessionReport(identity) if kind == "codex" else pane_reader.EnvironmentThread(identity),
                 "0", {})
 
-        with (codex_foreground_cases(self.root, proc_has_codex_arguments=True) as cases,
-              patch.object(herdr, "native_process", side_effect=read_native)):
+        with (codex_foreground_cases(self.root, proc=self.proc) as cases,
+              patch.object(pane_reader, "native_process", side_effect=read_native)):
             for case in cases:
                 with self.subTest(case=case.name):
-                    foreground = herdr.json_items(case.info["foreground_processes"], "fixture processes")
+                    foreground = pane_reader.json_items(case.info["foreground_processes"], "fixture processes")
                     moved: list[dict[str, object]] = []
                     for value in foreground:
-                        process = herdr.json_object(value, "fixture process")
+                        process = pane_reader.json_object(value, "fixture process")
                         moved.append({**process, "pid": cast(int, process["pid"]) + 100})
                     self.observe("w1:p1", case.info)
                     self.observe("w1:p2", {**case.info, "foreground_processes": moved})
@@ -650,7 +651,7 @@ class HerdrSessionsTests(unittest.TestCase):
         lock = herdr.reboot_lock_path()
         lock.parent.mkdir(parents=True, exist_ok=True)
         with (lock.open("a") as held, patch.object(herdr, "live_sessions", return_value=[]),
-              patch.object(herdr, "run_program") as command, patch.object(os, "execvp") as execute):
+              patch.object(pane_reader, "run_program") as command, patch.object(os, "execvp") as execute):
             fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.assertEqual(self.call("attach", "target"),
                              (1, "", "A reboot is running; wait for it to end.\n"))
@@ -739,7 +740,7 @@ class HerdrSessionsTests(unittest.TestCase):
         self.assertIn("herdr_sessions:", stderr)
 
     def test_list_timeout_returns_unreadable_status_without_traceback(self) -> None:
-        with patch.object(herdr, "run_program", side_effect=subprocess.TimeoutExpired("fake-herdr", 0.01)):
+        with patch.object(pane_reader, "run_program", side_effect=subprocess.TimeoutExpired("fake-herdr", 0.01)):
             code, stdout, stderr = self.call("list")
         self.assertEqual((code, stdout), (3, ""))
         self.assertIn("herdr_sessions:", stderr)
@@ -827,7 +828,7 @@ class StandaloneLaunchTests(unittest.TestCase):
                 raise herdr_types.HerdrFailure("fixture agent is absent", "agent_not_found")
             return original_result(client, *arguments, **options)
 
-        _ = self.enterContext(patch.object(herdr.Herdr, "result", autospec=True, side_effect=result))
+        _ = self.enterContext(patch.object(pane_reader.HerdrReader, "result", autospec=True, side_effect=result))
         configuration = self.enterContext(scratch_accounts_config())
         _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / "config/script_prompts.conf",
                                      configuration / "script_prompts.conf")
@@ -946,7 +947,7 @@ class StandaloneLaunchTests(unittest.TestCase):
 
     def test_start_after_cutover_uses_showrunners_account_for_pane(self) -> None:
         directory = self.numbered_account()
-        groups = accounts.groups_file()
+        groups = fixture_groups_file(self.root / "home")
         groups.parent.mkdir(parents=True, exist_ok=True)
         _ = groups.write_text(json.dumps({"showrunners": "claude4"}))
         _ = (Path.home() / ".claude.json").write_text("{}")
@@ -1032,19 +1033,19 @@ class StandaloneLaunchTests(unittest.TestCase):
         _ = prompt.write_text("first line\nsecond line\n")
         self.destination()
         transcript = directory / "projects/fixture/recorded-id.jsonl"
-        fake_unit_host.process(os.environ, 101, 100, ["claude"], {}, started="fixture-start")
+        fake_unit_host.process(os.environ, 101, 100, ["claude"], {}, started="101")
         registry = runtime_sessions.sessions_dir() / "101.json"
         self.responses["--session agents pane process-info --pane w1:p1"] = CommandResponse(
             code=0, stdout=json.dumps({"result": {"process_info": {
                 "shell_pid": 100, "foreground_process_group_id": 101,
                 "foreground_processes": [{"pid": 101, "name": "claude", "argv": ["claude"]}]}}}),
-            write_files={str(registry): json.dumps({"pid": 101, "procStart": "fixture-start",
+            write_files={str(registry): json.dumps({"pid": 101, "procStart": "101",
                 "name": "solo", "sessionId": "recorded-id", "updatedAt": 1, "messagingSocketPath": ""})},
         )
-        def native_process(pid: int, kind: str) -> herdr.NativeAgentProcess:
+        def native_process(pid: int, kind: str) -> pane_reader.NativeAgentProcess:
             self.assertEqual((pid, kind), (101, "claude"))
-            return herdr.NativeAgentProcess(herdr.EnvironmentThread("recorded-id"), "fixture-start", {})
-        _ = self.enterContext(patch.object(herdr, "native_process", side_effect=native_process))
+            return pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread("recorded-id"), "101", {})
+        _ = self.enterContext(patch.object(pane_reader, "native_process", side_effect=native_process))
         self.responses["--session agents pane read w1:p1 --source visible --format ansi"] = CommandResponse(
             code=0, stdout="────────\n❯ \n────────")
         # This fixture turn is written by the fake command, after launch, not before it.
@@ -1084,8 +1085,10 @@ class StandaloneLaunchTests(unittest.TestCase):
     def test_resume_uses_the_registered_window_unless_the_caller_supplies_one(self) -> None:
         identity = fixture_runtime_id("registered-producer")
         _ = fixture_member("producer", name="producer", runtime_id=identity)
-        registry = write_registry(self.root / "models.conf", {"compact_windows": {"producer": "300000"},
-                                                              "producer_defaults": {"model": "claude:opus:high"}})
+        registry = write_registry(self.root / "models.conf", {
+            'compact_windows': {'producer': '300000'},
+            'roles': {'producer': 'claude:opus:high'},
+        })
         for explicit, expected in (((), ["--autocompact", "300000"]),
                                    (("--autocompact", "auto"), ["--autocompact", "auto"]),
                                    (("--autocompact=200000",), ["--autocompact=200000"])):
@@ -1192,7 +1195,8 @@ class StandaloneLaunchTests(unittest.TestCase):
     def test_resume_uses_the_configured_model_and_the_loaded_window(self) -> None:
         unit = unit_membership("sdlc", "resume-window")
         caller_registry = write_registry(Path(os.environ["MODELS_CONFIG_FILE"]), {
-            "production.claude": {"director": "sonnet:high"}, "compact_windows": {"unit": "200000"},
+            'compact_windows': {'unit': '200000'},
+            'roles': {'unit': 'claude:sonnet:high'},
         })
         target_registry = write_registry(self.root / "target-models.conf", {
             "compact_windows": {"unit": "300000"},

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from scripts.aws_target import config as aws_config
 from scripts.buildlog import repository
 from scripts.lib import test_phase
 
@@ -49,6 +50,7 @@ from scripts.build_queue import progress_profile as progress
 from scripts.build_queue import admission_client as client, admission_protocol as wire, admission_service as service, queue_view, queue_evidence
 from scripts.build_queue import admission_records as records
 from scripts.build_queue import queue_place as shell_place
+from scripts.build_targets.exempt_test_support import EXEMPT_LINE, EXEMPT_NAME, exempt_staff
 from scripts.build_targets.target_config import MAC_ONLY, PinnedTarget
 from scripts.build_queue.admission_test_support import queue_decision, AdmissionFixture, InjectedCrash, only_admitted, caller_admission
 from scripts.build_queue.queue_fixture import write_memory_config as write_memory_config, fixture_queue_inputs, fixture_reservation, write_process, write_scope, ci_step
@@ -3810,7 +3812,7 @@ class ProgramProfileTests(MemoryQueueFixture):
         for rows, expected in cases:
             with self.subTest(rows=len(rows)):
                 _ = history.write_text("".join(json.dumps(row) + "\n" for row in rows))
-                with (patch.object(step_estimator, "gpu_trial_root", return_value=trials),
+                with (patch.object(aws_config, "gpu_trial_root", return_value=trials),
                       patch.object(store, "host_name", return_value="host"),
                       patch.object(step_estimator, "git_identity", side_effect=AssertionError("the trial inferred a cargo identity"))):
                     result = step_estimator.step_estimate(["build"], str(trials / "new/source"), profile, NOW, self.root,
@@ -5590,32 +5592,6 @@ class ShellTests(unittest.TestCase):
         result = self.shell('buildlog_wait_for_memory', launch=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_wait_line_names_the_head_need_and_never_lists_running_steps(self) -> None:
-        running = (admission_records.RunningStep("one", "first", "nextest", "/tmp/one", 0, admission_records.MeasuredMemory(GIB), pid=123),
-                   admission_records.RunningStep("two", "second", "clippy", "/tmp/two", 0, admission_records.MeasuredMemory(2 * GIB), pid=123))
-        text = self.formatted(admission_records.ExpectedPeak(11_600_000_000, "measured", 5),
-            available=49_000_000_000, reserve=3_000_000_000, measured=3 * GIB, running=running,
-            head_need=11_703_785_881, head_label="clone88ci nextest (verify pid 300)", position=2)
-        self.assertEqual(len(text.splitlines()), 1)
-        self.assertIn("head clone88ci nextest (verify pid 300) needs 10.9 GiB", text)
-        for absent in ("/tmp/one", "/tmp/two", "running steps", "promised", "earlyoom"):
-            self.assertNotIn(absent, text)
-
-    def test_wait_line_shows_the_reason(self) -> None:
-        pressure = admission_records.MemoryPressure(11, condition="full")
-        decision = admission_records.AdmissionDecision("hold", 19_434_727_014, 0, 3 * GIB, 0,
-            room=admission_records.RoomCheck(16_213_501_542, 15 * GIB, False, basis=admission_records.DoesNotFit()))
-        pressure_reason = pressure
-        head_reason = admission_records.HeadAdmissionStatus(decision, 16_213_501_542,
-            18 * GIB, cause=admission_records.NeedsMemory(16_213_501_542, 18 * GIB))
-        for reason, expected in ((pressure_reason, "; memory pressure: full avg10 11.0; "),
-                                 (head_reason, "; head: needs 15.1 GiB; room 15.0 GiB; ")):
-            with self.subTest(reason=reason):
-                text = self.formatted(admission_records.ExpectedPeak(16_213_501_542, "measured", 5),
-                    reserve=3 * GIB, reason=reason)
-                self.assertEqual(len(text.splitlines()), 1)
-                self.assertIn(expected, text)
-
     def test_invoke_twice_with_temporary_home(self) -> None:
         config = self.admission.root / "config.sh"
         _ = config.write_text('lint_config_enabled() { return 0; }\nlint_config_skip_notice() { :; }\n')
@@ -5875,7 +5851,7 @@ class QueueLeaveTests(unittest.TestCase):
         capture = self.root / "capture-width.py"
         _ = capture.write_text("import json\nimport os\nfrom pathlib import Path\n"
             + "from scripts.build_queue.admission_records import RequestedTestWidth\n"
-            + "from scripts.build_queue.admission_service import read_state\n"
+            + "from scripts.build_queue.admission_state import read_state\n"
             + f"record, = read_state(Path({str(self.admission.state_dir)!r})).reservations.values()\n"
             + "reservation_id = os.environ['BUILDLOG_RESERVED_STEP'].split('\\t', 1)[0]\n"
             + "assert record.reservation_id == reservation_id\n"
@@ -6522,8 +6498,9 @@ class QueueExplanationTests(MemoryQueueFixture):
         assert isinstance(head, admission_records.HeadExplanation)
         self.assertEqual(head.cause, held)
         status = cast(admission_records.HeadAdmissionStatus, reading.view.waiting[0].reason)
+        # The line names the step in the slot, so the wait explains itself live (List 2862).
         self.assertEqual(admission_records.head_wait_text(status, ZoneInfo("UTC")),
-                         "head: waiting for the GPU test slot (1 of 1 in use)")
+                         "head: waiting for the GPU test slot (1 of 1 in use: run 100 nextest)")
         released = replace(roomy, reservations=(), running=())
         self.assertEqual(gate.admission_pass(released, roomy.now, policy=gpu).rows[0].decision.state, "admit")
         for name, policy in (("no GPU repository", replace(gpu, gpu_tests=admission_records.NO_GPU_TESTS)),
@@ -6556,8 +6533,11 @@ class QueueExplanationTests(MemoryQueueFixture):
             repository_runs=admission_records.RepositoryRunLimits({f"natedev.{repo}": 2}, "natemerge"))
         rows = gate.admission_pass(inputs, inputs.now, policy).rows
         self.assertEqual([row.decision.state for row in rows], ["hold", "admit"])
-        self.assertEqual(cast(admission_records.HeadAdmissionStatus, rows[0].reason).cause,
-                         admission_records.RunLimitWait(2, 2, repo, "natedev"))
+        cause = cast(admission_records.HeadAdmissionStatus, rows[0].reason).cause
+        self.assertEqual(cause, admission_records.RunLimitWait(2, 2, repo, "natedev"))
+        # The wait names each run that counts against the limit (List 2862).
+        assert isinstance(cause, admission_records.RunLimitWait)
+        self.assertEqual(cause.holders, ("run 100 gate", "run 200 test-affected"))
 
         local, other = inputs.reservations
         for machine in ("mac", "aws"):
@@ -6732,6 +6712,11 @@ class QueueExplanationTests(MemoryQueueFixture):
         assert isinstance(prep.reason, admission_records.HeadAdmissionStatus)
         self.assertIsInstance(prep.reason.cause, placement.CargoFolderWait)
         self.assertIsInstance(prep.admission, gate.NotAdmitted)
+        # The folder wait names the step that holds the folder (List 2862).
+        named = replace(inputs, cargo_folder_holders={str(folder.path): ("p45-merge nextest",)})
+        held = gate.admission_pass(named, named.now, admission_policy_fixture()).rows[0].reason
+        assert isinstance(held, admission_records.HeadAdmissionStatus) and isinstance(held.cause, placement.CargoFolderWait)
+        self.assertEqual(held.cause.holders, ("p45-merge nextest",))
         self.assertIsInstance(following.admission, gate.ProposedAdmission)
 
     def test_rows_behind_a_pending_remote_start_use_the_room_left_after_its_need(self) -> None:
@@ -7070,8 +7055,9 @@ class ConfiguredAdmissionPolicyTests(MemoryQueueFixture):
         registry = self.config.with_name("build_targets.conf")
         for limit in (0, 2, 3):
             _ = write_config_fixture(registry,
-                f"lanes.natedev.claude_commands={limit}\nlanes.natedev.hana=99\nlanes.exempt_unit=natemerge\n")
-            runs = admission_records.read_memory_config().policy.repository_runs
+                f"lanes.natedev.claude_commands={limit}\nlanes.natedev.hana=99\n{EXEMPT_LINE}")
+            with exempt_staff():
+                runs = admission_records.read_memory_config().policy.repository_runs
             self.assertEqual(runs.for_step("natedev", "claude_commands", "gate"),
                              admission_records.RepositoryRunLimit(limit))
             self.assertEqual(runs.for_repository("natedev", "claude_commands"),
@@ -7083,7 +7069,7 @@ class ConfiguredAdmissionPolicyTests(MemoryQueueFixture):
             self.assertTrue(runs.missing_local_lane("no-row"))
             self.assertEqual(runs.for_step("natedev", "claude_commands", "check"),
                              admission_records.RepositoryRunLimit(0) if limit == 0 else admission_records.NoRepositoryRunLimit())
-            self.assertEqual(runs.exempt_unit, "natemerge")
+            self.assertEqual(runs.exempt_unit, EXEMPT_NAME)
 
     def test_missing_or_invalid_test_margin_uses_the_fallback_and_valid_margin_freezes(self) -> None:
         for value in (None, "nan", "inf", "0.9", "1.4"):

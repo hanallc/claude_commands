@@ -823,6 +823,7 @@ class Waiter(TypedDict):
     verify: NotRequired[VerifyCall]
     job: NotRequired[StepJob]
     gate_targets: NotRequired[placement.GateTargets]
+    run_kind: NotRequired[placement.RunKind]
     # The caller's own text for the work, such as the mac_queue_run --what text.
     what: NotRequired[str]
     item: NotRequired[ItemRecord]
@@ -1248,9 +1249,14 @@ class GpuSlotFree(_FieldlessTag):
 
 @dataclass(frozen=True)
 class GpuSlotWait:
-    """A GPU test step waits until a running GPU test step ends."""
+    """A GPU test step waits until a running GPU test step ends.
+
+    holders names each step in the slots as session and step, so the wait explains itself live.
+    """
     used: int
     slots: int
+    # The names explain the wait; they are no part of its identity.
+    holders: tuple[str, ...] = field(default=(), compare=False)
 
 
 class RunLimitFree(_FieldlessTag):
@@ -1259,11 +1265,15 @@ class RunLimitFree(_FieldlessTag):
 
 @dataclass(frozen=True)
 class RunLimitWait:
-    """The step waits for room under its repository run limit."""
+    """The step waits for room under its repository run limit.
+
+    holders names each run that counts against the limit as session and step.
+    """
     used: int
     limit: int
     repository: str
     machine: str
+    holders: tuple[str, ...] = field(default=(), compare=False)
 
 
 @dataclass(frozen=True)
@@ -1351,6 +1361,7 @@ class HomeHeld:
     purpose: str
     words: hold_words.HoldWords | hold_words.WordsNotRecorded = hold_words.WordsNotRecorded()
 
+
 HeadCause = (MemoryPressure | PressureUnavailable | ReadingUnavailable | StartSpacingWait | NeedsMemory | EstimateExpired
              | BehindHead | GpuSlotWait | RunLimitWait | ReadyForAdmission | BuildSpaceHold | placement.CargoFolderWait)
 
@@ -1373,7 +1384,7 @@ class MachineChoiceWait(_FieldlessTag):
 
 
 # Only a queue row waits for a machine choice. An admission reply never carries it.
-WaitingStepReason = WaitReason | MachineChoiceWait
+WaitingStepReason = WaitReason | MachineChoiceWait | placement.AllTargetsExcluded
 
 
 def held_text(wait: HomeHeld) -> str:
@@ -1388,14 +1399,19 @@ def build_space_text(wait: BuildSpaceHold) -> str:
     return f"/build has {wait.free_gib} GiB free, below the {wait.floor_gib} GiB floor"
 
 
+def holders_text(holders: Sequence[str]) -> str:
+    return ": " + ", ".join(holders) if holders else ""
+
+
 def gpu_slot_text(wait: GpuSlotWait) -> str:
-    return f"waiting for the GPU test slot ({wait.used} of {wait.slots} in use)"
+    return f"waiting for the GPU test slot ({wait.used} of {wait.slots} in use{holders_text(wait.holders)})"
 
 
 def run_limit_text(wait: RunLimitWait) -> str:
     if wait.limit == 0:
         return f"the {wait.repository} lane on {wait.machine} is 0"
-    return f"{wait.used} of {wait.limit} {wait.repository} runs on {wait.machine}"
+    held = f" ({', '.join(wait.holders)})" if wait.holders else ""
+    return f"{wait.used} of {wait.limit} {wait.repository} runs on {wait.machine}{held}"
 
 
 def head_wait_text(reason: HeadAdmissionStatus, zone: ZoneInfo) -> str:
@@ -1419,7 +1435,7 @@ def head_wait_text(reason: HeadAdmissionStatus, zone: ZoneInfo) -> str:
     if isinstance(cause, ReadyForAdmission):
         return "head: ready for admission"
     if isinstance(cause, placement.CargoFolderWait):
-        return "head: " + placement.CARGO_FOLDER_WAIT_REASON
+        return "head: " + placement.CARGO_FOLDER_WAIT_REASON + holders_text(cause.holders)
     return f"head: needs {reason.need / GIB:.1f} GiB; room {max(0, reason.decision.room.room) / GIB:.1f} GiB"
 
 
@@ -1899,6 +1915,8 @@ class QueueInputs:
     planned_hold_order: PlannedHoldOrder = field(default_factory=PlannedHoldOrder, kw_only=True)
     cargo_folders: dict[str, placement.CargoFolder] = field(default_factory=dict, kw_only=True)
     occupied_cargo_folders: frozenset[placement.CargoFolder] = field(default=frozenset(), kw_only=True)
+    # The session and step of each admitted step, by Cargo folder path, so a folder wait names its holder (List 2862).
+    cargo_folder_holders: Mapping[str, tuple[str, ...]] = field(default_factory=dict[str, tuple[str, ...]], kw_only=True)
     pending_remote_starts: frozenset[str] = field(default=frozenset(), kw_only=True)
     # Waiting rows whose queue client stopped asking (List 1188). They keep their place but hold no row behind them.
     stopped_clients: frozenset[str] = field(default=frozenset(), kw_only=True)
@@ -1920,7 +1938,8 @@ class QueueInputs:
 
 
 # The test jobs take each other's place (rules 13 and 20); every other job matches on its exact name.
-TEST_JOB_FAMILY = frozenset({"test-affected", "test-modules", "test-all", "verify-test"})
+# A pre-merge test is a test run: its mark changes the label, not the place.
+TEST_JOB_FAMILY = frozenset({"test-affected", "test-modules", "test-all", "pre-merge-test", "verify-test"})
 
 
 def run_job_name(job: StepJob | GateJobNotRecorded, verify: VerifyStep) -> str:
@@ -2195,19 +2214,6 @@ class ReplaceAfterFailNotRead(_FieldlessTag):
     """The configuration has no replace-after-fail settings, so no ended run keeps its place."""
 
 
-NAMED_MACHINE_PERMISSION_KEY = "named_machine_permission.unused_minutes"
-
-
-@dataclass(frozen=True)
-class NamedMachinePermission:
-    """List 2602: how long a producer's machine permission waits for a run to use it."""
-    unused_seconds: float
-
-
-class NamedMachinePermissionNotRead(_FieldlessTag):
-    """The configuration has no machine permission setting, so no producer can give one."""
-
-
 @dataclass(frozen=True)
 class MemoryConfig:
     """The configuration holds admission policy, service timings, and memory estimate settings."""
@@ -2241,8 +2247,6 @@ class MemoryConfig:
     free_floor_gib: int | None = field(default=None, kw_only=True)
     replace_after_fail: ReplaceAfterFail | ReplaceAfterFailNotRead = field(
         default=ReplaceAfterFailNotRead(), kw_only=True)
-    named_machine_permission: NamedMachinePermission | NamedMachinePermissionNotRead = field(
-        default=NamedMachinePermissionNotRead(), kw_only=True)
     diagnostics: tuple[ConfigurationDiagnostic, ...] = field(default=(), compare=False)
 
 
@@ -2334,7 +2338,16 @@ def read_memory_config(*, report: bool = True,
                 gpu_lanes = {name: target_config.lane_count(limit) for name, limit in
                              target_config.repository_lanes(registry, "natedev", gpu_tests=True).items()}
                 gpu_tests = GpuTestSlots(0, frozenset(gpu_lanes), by_repository=gpu_lanes)
-                exempt_unit = registry.value(target_config.LANE_EXEMPT_UNIT_KEY, str, default="")
+                # A local import keeps land_runs out of the modules that a detached run start loads.
+                from scripts.production import land_runs
+
+                try:
+                    merge = land_runs.merge_unit(registry)
+                except target_config.ConfigError as error:
+                    # A bad value stops no build, gate or gate cleanup: the merge unit runs with no exemption.
+                    merge = None
+                    messages.append(f"warning: {error}")
+                exempt_unit = merge.name if merge is not None else ""
                 repository_runs = RepositoryRunLimits(run_limits, exempt_unit, configured=True,
                     enabled=target_config.target_enabled(registry, "natedev"))
             if "cargo" not in first_peaks:
@@ -2370,10 +2383,7 @@ def read_memory_config(*, report: bool = True,
                     if settings_read.effective_key("free_floor_gib") in values else None,
                 replace_after_fail=ReplaceAfterFail(whole(REPLACE_AFTER_FAIL_MAX_KEY),
                                                     whole("replace_after_fail.time_limit_minutes") * 60.0)
-                    if settings_read.effective_key(REPLACE_AFTER_FAIL_MAX_KEY) in values else ReplaceAfterFailNotRead(),
-                named_machine_permission=NamedMachinePermission(whole(NAMED_MACHINE_PERMISSION_KEY) * 60.0)
-                    if settings_read.effective_key(NAMED_MACHINE_PERMISSION_KEY) in values
-                    else NamedMachinePermissionNotRead())
+                    if settings_read.effective_key(REPLACE_AFTER_FAIL_MAX_KEY) in values else ReplaceAfterFailNotRead())
         finally:
             diagnostics = configuration_diagnostics(messages)
     config = replace(config, diagnostics=diagnostics)
@@ -2897,6 +2907,8 @@ def blocking_wait_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingSte
 
 def reason_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep]) -> str:
     match reason:
+        case placement.AllTargetsExcluded():
+            return reason.text()
         case MachineChoiceWait():
             return "waits for a machine choice"
         case TokenWaitingWaiter():
@@ -2922,9 +2934,9 @@ def reason_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep]) -> 
         case NeedsMemory():
             return LOCAL_MEMORY_WAIT
         case placement.CargoFolderWait():
-            return placement.CARGO_FOLDER_WAIT_REASON
+            return placement.CARGO_FOLDER_WAIT_REASON + holders_text(reason.holders)
         case GpuSlotWait():
-            return "GPU test slot"
+            return "GPU test slot" + holders_text(reason.holders)
         case RunLimitWait():
             return run_limit_text(reason)
         case BehindHead():

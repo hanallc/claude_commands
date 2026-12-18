@@ -10,15 +10,17 @@ from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Literal, Required, TypedDict, cast
 
+from scripts.production.development_roles import TEST_KINDS, BaseKind, TestKind, base_kind
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 
 OWNER_MACHINE = "natedev"
 
 GUARD_ENROLLMENT_FIELDS = frozenset(("schema", "rows", "completeness"))
-GUARD_UNRELATED_FIELDS = frozenset(("pending_retire", "inputs", "retirement_cleanup", "priority_request_proofs",
-                                   "design_workers", "sealed_design_starts", "publication_receipts"))
-Kind = Literal["showrunner", "unit", "worker", "producer", "session"]
-STAFF_KINDS: tuple[Kind, ...] = ("showrunner", "unit", "worker", "producer", "session")
+GUARD_UNRELATED_FIELDS = frozenset(("pending_retire", "inputs", "retirement_cleanup", "retired_test_model_keys",
+                                   "priority_request_proofs",
+                                   "publication_receipts"))
+Kind = Literal[BaseKind, TestKind]
+STAFF_KINDS: tuple[Kind, ...] = ("showrunner", "unit", "worker", "producer", "session", *TEST_KINDS)
 UnitType = Literal["direct", "merge", "style"]
 UNIT_TYPES: tuple[UnitType, ...] = ("direct", "merge", "style")
 _STAFF_ID = re.compile(r"(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|s[a-z0-9]{11})")
@@ -67,13 +69,6 @@ def _location(value: object) -> bool:
             return False
 
 
-def _valid_design_claim(value: object) -> bool:
-    if not isinstance(value, str):
-        return False
-    design, _, role = value.partition("/")
-    return role in ("designer", "reviewer") and len(design) == 36 and valid_staff_id(design)
-
-
 def _validate_hold(value: object, label: str) -> None:
     if not isinstance(value, dict):
         raise ValueError(f"{label} must contain since, by and why")
@@ -84,15 +79,17 @@ def _validate_hold(value: object, label: str) -> None:
         raise ValueError("paused keep_workers must be a boolean")
 
 
-def validate_staff_locations(row: dict[str, object], kind: str) -> None:
+def validate_staff_locations(row: dict[str, object], kind: Kind) -> None:
+    role = base_kind(kind)
     if "worktree" in row:
-        _validate_row_location(row["worktree"], "worktree", kind, "unit", ("present", "removed"))
+        _validate_row_location(row["worktree"], "worktree", role, "unit", ("present", "removed"))
     if "doc" in row:
-        _validate_row_location(row["doc"], "doc", kind, "showrunner", ("live", "wrapped"))
+        _validate_row_location(row["doc"], "doc", role, "showrunner", ("live", "wrapped"))
 
 
-def _validate_optional_row_fields(row: dict[str, object], kind: str) -> None:
+def _validate_optional_row_fields(row: dict[str, object], kind: Kind) -> None:
     validate_staff_locations(row, kind)
+    kind = base_kind(kind)
     if kind == "session":
         match row.get("launch_folder"):
             case {"machine": str(), "path": str()} as folder:
@@ -113,8 +110,6 @@ def _validate_optional_row_fields(row: dict[str, object], kind: str) -> None:
         if not isinstance(key, str) or not key:
             raise ValueError("pending resume requires a key")
         _validate_hold(pending.get("original_pause"), "paused")
-    if "design_claim" in row and (kind != "worker" or not _valid_design_claim(row["design_claim"])):
-        raise ValueError("invalid design worker claim")
     if "top_item" in row:
         number = row["top_item"]
         revision = row.get("top_item_revision", "legacy")
@@ -164,12 +159,12 @@ def staff_row_fields(value: object) -> StaffRowFields:
     row = cast(dict[str, object], value)
     if not {"id", "kind", "name", "parent"} <= row.keys():
         raise ValueError("staff row must contain id, kind, name and parent")
-    identity, kind, name, parent = row["id"], row["kind"], row["name"], row["parent"]
+    identity, raw_kind, name, parent = row["id"], row["kind"], row["name"], row["parent"]
     if not valid_staff_id(identity):
         raise ValueError("invalid staff id")
-    if kind not in STAFF_KINDS:
+    if raw_kind not in STAFF_KINDS:
         raise ValueError("invalid staff kind")
-    if kind == "unit" and row.get("unit_type", "direct") not in UNIT_TYPES:
+    if base_kind(raw_kind) == "unit" and row.get("unit_type", "direct") not in UNIT_TYPES:
         raise ValueError("invalid unit_type")
     if not isinstance(name, str):
         raise ValueError("staff name must be a string")
@@ -183,7 +178,7 @@ def staff_row_fields(value: object) -> StaffRowFields:
         names = row["former_names"]
         if not isinstance(names, list) or not all(map(lambda name: isinstance(name, str), cast(list[object], names))):
             raise ValueError("invalid former_names")
-    _validate_optional_row_fields(row, cast(str, kind))
+    _validate_optional_row_fields(row, raw_kind)
     return cast(StaffRowFields, cast(object, row))
 
 

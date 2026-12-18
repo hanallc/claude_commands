@@ -8,7 +8,7 @@ except FileNotFoundError:
 import argparse
 from calendar import monthrange
 from collections import defaultdict
-from collections.abc import Mapping, Sequence, Set
+from collections.abc import Sequence, Set
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 import json
@@ -24,17 +24,21 @@ from enum import Enum, StrEnum
 from fractions import Fraction
 from functools import partial
 from html import escape
+from math import inf
 from pathlib import Path
 from statistics import median
 from typing import Literal, NotRequired, TypedDict
 
 from scripts.alerts import aws_reads
 from scripts.aws_target import (
-    admin_secrets, aws_target, cloud_gate, config as aws_config, console_help, hana_image, ledger,
+    admin_secrets, aws_target, cloud_gate, config as aws_config, console_help, hana_image, ledger, machines, measurement,
     quota_amounts, quota_requests, remote, run_cost, spend as aws_spend, spot_table, teardown,
 )
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable, execute_command
 from scripts.aws_target.aws_target import PLACEMENT_SCORE_ACTION, QUOTA_HISTORY_ACTION, ReadFailure, read_failure
+from scripts.aws_target.launch_evidence import (
+    LAUNCH_REQUEST_RESULTS, LaunchesRefused, LaunchesWorking, NoLaunchEvidence, launch_evidence,
+)
 from scripts.lib import conf, user_zone
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import read_step_names
@@ -109,12 +113,45 @@ class SpendTile(TypedDict):
     label: str
     usd: str
     note: str
+    period: NotRequired[str]
+    readout: NotRequired['DailySpendReadout | MonthlySpendReadout']
+    chart: NotRequired['SpendChart']
+    status: NotRequired[Literal['no spend day yet', 'no billed day yet']]
     # nate's words for the runs outside the daily limit; absent on a day with none.
     title: NotRequired[str]
-    # The label under `usd`, and the amount outside the daily limit beside it; absent on a card with no spend.
+    # Only day tiles label their headline amount as inside the daily limit.
     inside: NotRequired[str]
+    # Tiles with spend carry the amount outside the daily limit.
     outside: NotRequired['OutsidePart']
+    # The Spend card uses these rows on load and refresh.
     breakdown: NotRequired[list['SpendRow']]
+
+
+class DailySpendReadout(TypedDict):
+    kind: Literal['day']
+    inside_runs: int
+    outside_runs: int
+    runs: int
+    total_usd: str
+    per_run: str
+
+
+class MonthlySpendReadout(TypedDict):
+    kind: Literal['month']
+    runs: int
+    total_usd: str
+    per_run: str
+
+
+class SpendChart(TypedDict):
+    # Each point gives the hour since the start and the accrued USD.
+    points: list[tuple[float, float]]
+    end_hour: int
+    limit: float
+    trend_start: float
+    trend_end: float
+    over_limit: bool
+    forecast: str
 
 
 class OutsidePart(TypedDict):
@@ -125,8 +162,8 @@ class OutsidePart(TypedDict):
 class SpendRow(TypedDict):
     label: str
     usd: str
-    # 'sub' is a part of the row above it; 'total' is the sum of the plain rows.
-    kind: Literal['', 'sub', 'total']
+    # A 'sub' row shows part of the preceding cost. The total excludes these rows from its sum.
+    kind: Literal['', 'sub', 'outside', 'total']
 
 
 class LateBillData(TypedDict):
@@ -168,80 +205,6 @@ class SpendData(TypedDict):
     machine_sizes: NotRequired[MachineSizesData]
 
 
-class NormalLaunchRefusal(StrEnum):
-    PRICE = 'SpotMaxPriceTooLow'
-    SPOT_QUOTA = 'MaxSpotInstanceCountExceeded'
-    VCPU_QUOTA = 'VcpuLimitExceeded'
-    INSTANCE_CAPACITY = 'InsufficientInstanceCapacity'
-    SPOT_CAPACITY = 'InsufficientSpotCapacity'
-
-
-class OtherLaunchRefusal(StrEnum):
-    UNKNOWN = 'unknown code'
-    BLOCKED = 'Blocked'
-    AUTH_FAILURE = 'AuthFailure'
-    INVALID_CLIENT_TOKEN = 'InvalidClientTokenId'
-    UNRECOGNIZED_CLIENT = 'UnrecognizedClientException'
-    BAD_SIGNATURE = 'SignatureDoesNotMatch'
-    EXPIRED_TOKEN = 'ExpiredToken'
-    EXPIRED_TOKEN_EXCEPTION = 'ExpiredTokenException'
-    UNAUTHORIZED_OPERATION = 'UnauthorizedOperation'
-    ACCESS_DENIED = 'AccessDenied'
-    ACCESS_DENIED_EXCEPTION = 'AccessDeniedException'
-    UNSUPPORTED = 'Unsupported'
-    INVALID_INSTANCE_TYPE = 'InvalidInstanceType'
-    INSTANCE_TYPE_NOT_FOUND = 'InvalidInstanceType.NotFound'
-    REQUEST_LIMIT = 'RequestLimitExceeded'
-    REQUEST_TIMEOUT = 'RequestTimeout'
-    SERVICE_UNAVAILABLE = 'ServiceUnavailable'
-    INTERNAL_ERROR = 'InternalError'
-    INTERNAL_FAILURE = 'InternalFailure'
-    SERVER_INTERNAL = 'ServerInternal'
-    UNAVAILABLE = 'Unavailable'
-
-
-LAUNCH_REFUSAL_REASONS = {
-    OtherLaunchRefusal.BLOCKED: 'The account is blocked.',
-    OtherLaunchRefusal.AUTH_FAILURE: 'AWS could not authenticate the launch credentials.',
-    OtherLaunchRefusal.INVALID_CLIENT_TOKEN: 'AWS rejected the launch credentials.',
-    OtherLaunchRefusal.UNRECOGNIZED_CLIENT: 'AWS rejected the launch credentials.',
-    OtherLaunchRefusal.BAD_SIGNATURE: 'AWS rejected the request signature.',
-    OtherLaunchRefusal.EXPIRED_TOKEN: 'The launch credentials expired.',
-    OtherLaunchRefusal.EXPIRED_TOKEN_EXCEPTION: 'The launch credentials expired.',
-}
-
-
-class LaunchRowEvidence(Enum):
-    LAUNCHED = 'launched'
-    NO_ATTEMPT = 'no attempt'
-
-
-def classify_launch_row(
-    row: Mapping[str, object], requested_attempts: Set[str],
-) -> LaunchRowEvidence | NormalLaunchRefusal | OtherLaunchRefusal:
-    """A fallback counts only when its ID identifies an attempt without a launch request."""
-    result = row.get('result')
-    match result:
-        case 'launched':
-            return LaunchRowEvidence.LAUNCHED
-        case 'refused' | 'fallback':
-            if result == 'fallback':
-                attempt = row.get('attempt')
-                if not isinstance(attempt, str) or not attempt or attempt in requested_attempts:
-                    return LaunchRowEvidence.NO_ATTEMPT
-            code = row.get('error_code')
-            if code in NormalLaunchRefusal:
-                return NormalLaunchRefusal(code)
-            if code in OtherLaunchRefusal:
-                return OtherLaunchRefusal(code)
-            # A fallback can contain a local reason, such as the end of a capacity search.
-            return OtherLaunchRefusal.UNKNOWN if result == 'refused' else LaunchRowEvidence.NO_ATTEMPT
-        case 'finished':
-            return LaunchRowEvidence.NO_ATTEMPT
-        case _:
-            return LaunchRowEvidence.NO_ATTEMPT
-
-
 class CloudGatesOff(TypedDict):
     kind: Literal['off']
     reason: str
@@ -249,26 +212,6 @@ class CloudGatesOff(TypedDict):
 
 class InvalidCloudGateSetting(TypedDict):
     kind: Literal['invalid']
-
-
-class NoLaunchEvidence(TypedDict):
-    kind: Literal['no-evidence']
-
-
-class LaunchesWorking(TypedDict):
-    kind: Literal['working']
-    last_good_at: float
-    latest_attempt_at: float
-
-
-class LaunchesRefused(TypedDict):
-    kind: Literal['refused']
-    code: OtherLaunchRefusal
-    reason: str
-    first_at: float
-    latest_attempt_at: float
-    count: int
-    last_good_at: NotRequired[float]
 
 
 type LaunchState = CloudGatesOff | InvalidCloudGateSetting | NoLaunchEvidence | LaunchesWorking | LaunchesRefused
@@ -338,6 +281,7 @@ class RegionalImageRead(TypedDict):
     read_at: int
     images: list[StoredImage]
     error: str
+    notice_error: NotRequired[str]
 
 
 SNAPSHOT_READS = {
@@ -479,7 +423,7 @@ def placement_score_table(regions: Sequence[str], readings: Sequence[ledger.Spot
             name = (f'Spot placement score read ({request.scope.value}, {request.type_set.value}, '
                     f'{request.boxes} boxes, {", ".join(request.instance_types)}) in {", ".join(sorted(request.regions))}')
             _ = observed_reads.setdefault(
-                name, read_failure(AwsUnavailable(reading.reason), PLACEMENT_SCORE_ACTION).detail()
+                name, read_failure(AwsUnavailable(reading.reason), PLACEMENT_SCORE_ACTION).notice_detail()
                 if isinstance(reading, ledger.SpotPlacementFailure) else None)
 
     regions_with_zones = {place.region for place in locations if isinstance(place, ledger.SpotPlacementZone)}
@@ -553,21 +497,28 @@ def without_prices(table: spot_table.Table) -> spot_table.Table:
                    rows=tuple(tuple(row[index] for index in keep) for row in table.rows))
 
 
-def card_tile(label: str, card: aws_spend.CardSpend, note: str, words: Sequence[str] = ()) -> SpendTile:
-    """One spend card as nate approved it in picture 58b35fc5f5fd (List 1023)."""
-    used, fixed, booked = (amount.quantize(Decimal('0.01')) for amount in (card.used, card.fixed, card.booked))
-    total = f'${used + fixed + booked:.2f}'
-    tile: SpendTile = {
-        'label': label, 'usd': total, 'note': note, 'inside': 'inside the daily limit',
-        'outside': {'usd': f'${card.outside:.2f}', 'label': 'outside the daily limit'},
-        'breakdown': [{'label': 'Used', 'usd': f'${used:.2f}', 'kind': ''},
-                      {'label': 'Fixed', 'usd': f'${fixed:.2f}', 'kind': ''},
-                      {'label': 'Hana storage', 'usd': f'${card.hana_storage:.2f}', 'kind': 'sub'},
-                      {'label': 'Booked rest of running machines', 'usd': f'${booked:.2f}', 'kind': ''},
-                      {'label': 'Total', 'usd': total, 'kind': 'total'}]}
+def card_tile(label: str, card: aws_spend.CardSpend, note: str, words: Sequence[str] = (), *,
+              month_total: Decimal | None = None) -> SpendTile:
+    """Build a tile from the amounts rounded to cents."""
+    total = f'${card.inside_usd if month_total is None else month_total:.2f}'
+    outside: OutsidePart = {'usd': f'${card.outside:.2f}', 'label': 'outside the daily limit'}
+    breakdown: list[SpendRow] = [
+        {'label': 'Used', 'usd': f'${card.used:.2f}', 'kind': ''},
+        {'label': 'Fixed', 'usd': f'${card.fixed:.2f}', 'kind': ''},
+        {'label': 'Hana storage', 'usd': f'${card.hana_storage:.2f}', 'kind': 'sub'},
+        {'label': 'Booked rest of running machines', 'usd': f'${card.booked:.2f}', 'kind': ''},
+    ]
+    if month_total is not None:
+        breakdown.append({'label': outside['label'], 'usd': outside['usd'], 'kind': 'outside'})
+    breakdown.append({'label': 'Total', 'usd': total, 'kind': 'total'})
+    tile: SpendTile = {'label': label, 'usd': total, 'note': note, 'outside': outside, 'breakdown': breakdown}
     if words:
         tile['title'] = 'Outside the daily limit: ' + '; '.join(words)
     return tile
+
+
+def spend_per_run(total: Decimal, runs: int) -> str:
+    return f'${total / runs:.3f}' if runs else ''
 
 
 def day_tile(label: str, day: str, spend: aws_spend.Spend, *, past: bool = False,
@@ -575,7 +526,8 @@ def day_tile(label: str, day: str, spend: aws_spend.Spend, *, past: bool = False
     """A past day shows the AWS bill so far and the highest daily limit of that day (List 1042)."""
     found = next((row for row in spend.days if row.day == day), None)
     if found is None:
-        return {'label': label, 'usd': '—', 'note': f'UTC {day}: no spend day yet'}
+        return {'label': label, 'period': day, 'usd': '—', 'status': 'no spend day yet',
+                'note': f'UTC {day}: no spend day yet'}
     if found.provisional_bill or (past and found.bill_so_far is not None):
         source = 'AWS bill so far (it can still change), of'
     else:
@@ -585,33 +537,135 @@ def day_tile(label: str, day: str, spend: aws_spend.Spend, *, past: bool = False
     outside = found.outside_daily_limit
     runs = (f'{found.runs} runs.' if not outside.runs
             else f'{found.runs - outside.runs} runs inside the limit, {outside.runs} outside.')
-    return card_tile(label, aws_spend.day_card(found, bill_so_far=past), f'UTC {day}, {of_limit}. {runs}',
-                     outside.words)
+    unrounded = aws_spend.day_card(found, bill_so_far=past)
+    card = unrounded.rounded()
+    tile = card_tile(label, card, f'UTC {day}, {of_limit}. {runs}', outside.words)
+    total_runs = max(found.runs, outside.runs)
+    tile['inside'] = 'inside the daily limit'
+    tile['period'] = day
+    tile['readout'] = {'kind': 'day', 'inside_runs': total_runs - outside.runs, 'outside_runs': outside.runs,
+                       'runs': total_runs, 'total_usd': f'${card.total():.2f}',
+                       'per_run': spend_per_run(unrounded.total(), total_runs)}
+    return tile
+
+
+def hourly_spend_points(charges: Sequence[ledger.ChargedInterval], now: int) -> list[tuple[int, Decimal]]:
+    """Sample accrued USD at elapsed seconds from the start of the UTC day."""
+    start = now - now % 86400
+    if not charges or now == start:
+        return []
+    times = (*range(start, now, 3600), now)
+    return [(at - start, ledger.period_cost(charges, start, at)) for at in times]
+
+
+def month_hourly_spend_points(charges: Sequence[ledger.ChargedInterval], now: int,
+                              outside_sources: frozenset[str], shown_total: Decimal) -> list[tuple[int, Decimal]]:
+    """Round each accrued part as the day card does, up to the shown day total."""
+    if not charges:
+        return []
+    inside = tuple(charge for charge in charges if charge.kind == 'instance' and charge.source not in outside_sources)
+    outside = tuple(charge for charge in charges if charge.kind == 'instance' and charge.source in outside_sources)
+    fixed = tuple(charge for charge in charges if charge.kind != 'instance')
+    start = now - now % 86400
+    points: list[tuple[int, Decimal]] = []
+    zero = Decimal(0)
+    accrued = zero
+    for at in range(start + 3600, now, 3600):
+        card = aws_spend.CardSpend(ledger.period_cost(inside, start, at), ledger.period_cost(fixed, start, at),
+                                  zero, zero, ledger.period_cost(outside, start, at))
+        accrued = min(shown_total, max(accrued, card.rounded().total()))
+        points.append((at - start, accrued))
+    return points
+
+
+def spend_chart(points: list[tuple[int, Decimal]], end_hour: int, limit: Decimal, end_label: str, *,
+                month_forecast: Decimal | None = None) -> SpendChart:
+    """Anchor the forecast line at the last spend point."""
+    last_at, last = points[-1]
+    remaining = end_hour * 3600 - last_at
+    if month_forecast is None:
+        count = len(points)
+        time_sum = sum(at for at, _ in points)
+        amount_sum = sum((usd for _, usd in points), Decimal(0))
+        variance = count * sum(at * at for at, _ in points) - time_sum * time_sum
+        covariance = count * sum((at * usd for at, usd in points), Decimal(0)) - time_sum * amount_sum
+        slope_numerator = max(Decimal(0), covariance)
+        projection = last * variance + slope_numerator * remaining
+        # Compare before division to keep the exact limit check.
+        over_limit = projection >= limit * variance
+        forecast = projection / variance
+        intercept = (last * variance - slope_numerator * last_at) / variance
+    else:
+        forecast = month_forecast
+        over_limit = forecast >= limit
+        intercept = last - (forecast - last) * last_at / remaining
+    words = ' inside the limit' if month_forecast is None and not over_limit else ''
+    over = ', over the limit' if over_limit else ''
+    return {'points': [(at / 3600, float(usd)) for at, usd in points], 'end_hour': end_hour, 'limit': float(limit),
+            'trend_start': float(intercept), 'trend_end': float(forecast), 'over_limit': over_limit,
+            'forecast': f'Forecast ${forecast:.2f}{words} at {end_label}{over}'}
 
 
 def spend_data(spend: aws_spend.Spend | aws_config.MeasurementUnavailable, now: int, pace_days: int,
                limit_changes: Sequence[aws_spend.LimitChange] = ()) -> SpendData:
-    """Today, yesterday and the month to date, each split as nate's List 1023 picture shows."""
+    """Show UTC day amounts and the month to date in the Spend card."""
     if isinstance(spend, aws_config.MeasurementUnavailable):
         return {'unavailable': f'AWS spend unavailable: {spend.reason}.', 'tiles': [], 'forecast': ''}
     today = datetime.fromtimestamp(now, UTC).date()
-    tiles = [day_tile('Today', today.isoformat(), spend),
+    today_key = today.isoformat()
+    tiles = [day_tile('Today', today_key, spend),
              day_tile('Yesterday', (today - timedelta(days=1)).isoformat(), spend, past=True, limit_changes=limit_changes)]
-    month = aws_spend.month_spend(spend.days, today, pace_days)
+    today_charges = tuple(charge for day in spend.days if day.day == today_key
+                          for charge in day.intervals)
+    daily_points = hourly_spend_points(tuple(charge for charge in today_charges
+                                            if charge.source not in spend.outside_daily_limit_sources), now)
+    if daily_points:
+        tiles[0]['chart'] = spend_chart(daily_points, 24, spend.daily_limit, '24:00 UTC')
+    days = tuple(day for day in spend.days if day.day <= today_key)
+    month = aws_spend.month_spend(days, today, pace_days)
+    period = f'{today:%Y-%m}'
     if month is None:
-        tiles.append({'label': 'Month to date', 'usd': '—', 'note': f'UTC {today:%Y-%m}: no billed day yet'})
+        tiles.append({'label': 'Month to date', 'period': period, 'usd': '—', 'status': 'no billed day yet',
+                      'note': f'UTC {period}: no billed day yet'})
         return {'unavailable': '', 'tiles': tiles, 'forecast': ''}
-    words = tuple(dict.fromkeys(words for day in spend.days if day.day.startswith(f'{today:%Y-%m}')
-                                for words in day.outside_daily_limit.words))
-    tiles.append(card_tile('Month to date', aws_spend.month_card(spend.days, today),
-                           f'UTC {today:%Y-%m}, of the ${spend.monthly_limit:.2f} monthly limit. '
-                           + 'The monthly limit counts both amounts.', words))
-    forecast = (f'Month forecast: ${month.forecast:.2f} at ${month.pace:.2f} a day, the average of the last '
-                + f'{month.billed_days} billed days. 32-CPU gate compute is {month.gate_share:.0%} of the spend on those days.')
+    month_days = tuple(day for day in days if day.day.startswith(period))
+    words = tuple(dict.fromkeys(words for day in month_days for words in day.outside_daily_limit.words))
+    tile = card_tile('Month to date', month.card, f'UTC {period}, of the ${spend.monthly_limit:.2f} monthly limit. '
+                     + 'The monthly limit counts both amounts.', words, month_total=month.to_date)
+    runs = sum(max(day.runs, day.outside_daily_limit.runs) for day in month_days)
+    tile['period'] = period
+    unrounded = sum((aws_spend.day_card(day, bill_so_far=day.day < today_key).total() for day in month_days), Decimal(0))
+    tile['readout'] = {'kind': 'month', 'runs': runs, 'total_usd': tile['usd'],
+                       'per_run': spend_per_run(unrounded, runs)}
+    points = [(0, Decimal(0))]
+    accrued = Decimal(0)
+    for day in aws_spend.month_days(month_days, today):
+        day_of_month = date.fromisoformat(day.day).day
+        if day.day < today_key:
+            accrued += day.card.total()
+            points.append((day_of_month * 86400, accrued))
+            continue
+        day_start = (day_of_month - 1) * 86400
+        points.extend((day_start + at, accrued + amount)
+                      for at, amount in month_hourly_spend_points(today_charges, now,
+                          spend.outside_daily_limit_sources, day.card.total()))
+        at = day_start + now % 86400
+        if points[-1][0] == at:
+            points[-1] = (at, month.to_date)
+        else:
+            points.append((at, month.to_date))
+    if len(points) > 1:
+        last_day = today.replace(day=monthrange(today.year, today.month)[1])
+        tile['chart'] = spend_chart(points, last_day.day * 24, spend.monthly_limit, f'{last_day:%b} {last_day.day}',
+                                    month_forecast=month.forecast)
+    tiles.append(tile)
+    sample = 'the last day with a bill' if month.billed_days == 1 else f'the last {month.billed_days} days with a bill'
+    forecast = (f'Month forecast: ${month.forecast:.2f} at ${month.pace:.2f} a day, the average of {sample}. '
+                f'32-CPU gate compute is {month.gate_share:.0%} of the spend on {sample}.')
     return {'unavailable': '', 'tiles': tiles, 'forecast': forecast}
 
 
-def launch_state(records: Sequence[Mapping[str, object]], gate_switch: aws_config.CloudGateSwitch) -> LaunchState:
+def launch_state(journal: ledger.GateLaunchHistory | None, gate_switch: aws_config.CloudGateSwitch) -> LaunchState:
     """Show the switch state or the latest launch evidence."""
     if isinstance(gate_switch, aws_config.CloudGateDisabled):
         return {'kind': 'off', 'reason': f'{gate_switch.setting} in build_targets.conf'}
@@ -619,49 +673,14 @@ def launch_state(records: Sequence[Mapping[str, object]], gate_switch: aws_confi
         return {'kind': 'off', 'reason': f'no lane set for {gate_switch.key} in build_targets.conf'}
     if isinstance(gate_switch, aws_config.AwsSwitchUnusable):
         return {'kind': 'invalid'}
-    return launch_evidence(records)
-
-
-def launch_evidence(records: Sequence[Mapping[str, object]]) -> NoLaunchEvidence | LaunchesWorking | LaunchesRefused:
-    """Read the rows newest first. The newest good launch ends the read; the refusals after it are the current run.
-
-    A capacity or price refusal does not end the run. The run starts at its oldest refusal and shows the newest code.
-    """
-    requested_attempts = {attempt for row in records if row.get('result') in ('launched', 'refused')
-                          and isinstance(attempt := row.get('attempt'), str) and attempt}
-    latest_attempt_at: float | None = None
-    last_good_at: float | None = None
-    refusals: list[tuple[float, OtherLaunchRefusal, object]] = []
-    for row in reversed(sorted(records, key=lambda row: float(str(row['time'])))):
-        evidence = classify_launch_row(row, requested_attempts)
-        if evidence is LaunchRowEvidence.NO_ATTEMPT:
-            continue
-        at = float(str(row['time']))
-        if latest_attempt_at is None:
-            latest_attempt_at = at
-        if evidence is LaunchRowEvidence.LAUNCHED:
-            last_good_at = at
-            break
-        if isinstance(evidence, OtherLaunchRefusal):
-            refusals.append((at, evidence, row.get('attempt')))
-    if latest_attempt_at is None:
+    if journal is None:
         return {'kind': 'no-evidence'}
-    if not refusals:
-        if last_good_at is None:
-            return {'kind': 'no-evidence'}
-        return {'kind': 'working', 'last_good_at': last_good_at, 'latest_attempt_at': latest_attempt_at}
-    # One attempt with several refusal rows counts once. A row without an attempt ID counts by itself.
-    named = {attempt for _, _, attempt in refusals if isinstance(attempt, str) and attempt}
-    count = len(named) + sum(not (isinstance(attempt, str) and attempt) for _, _, attempt in refusals)
-    code = refusals[0][1]
-    refused: LaunchesRefused = {
-        'kind': 'refused', 'code': code, 'latest_attempt_at': latest_attempt_at,
-        'reason': LAUNCH_REFUSAL_REASONS.get(code, 'The launch could not proceed.'),
-        'first_at': refusals[-1][0], 'count': count,
-    }
-    if last_good_at is not None:
-        refused['last_good_at'] = last_good_at
-    return refused
+    newest = journal.newest_launch_at()
+    records = [row for _, row in journal.time_window(-inf if newest is None else newest, inf,
+                                                      results=(*LAUNCH_REQUEST_RESULTS, 'fallback'))]
+    fallbacks = {attempt for row in records if row.get('result') == 'fallback'
+                 and isinstance(attempt := row.get('attempt'), str) and attempt}
+    return launch_evidence(records, journal.attempts_with_results(fallbacks, LAUNCH_REQUEST_RESULTS))
 
 
 class QuotaRequestOutcome(StrEnum):
@@ -764,7 +783,7 @@ def quota_history_data(tables: spot_table.SpotTables, now: int, regions: Set[str
                 if isinstance(reading, quota_requests.QuotaRequest | quota_requests.NoQuotaRequest):
                     observed_reads[name] = None
                 elif (failure := quota_history_failure(reading)) is not None:
-                    observed_reads[name] = failure.detail()
+                    observed_reads[name] = failure.notice_detail()
         if (isinstance(request, quota_requests.QuotaRequest)
                 and request.status not in quota_requests.CLOSED_QUOTA_REQUEST_STATUSES
                 and request.status is not quota_requests.QuotaRequestStatus.UNKNOWN):
@@ -775,10 +794,13 @@ def quota_history_data(tables: spot_table.SpotTables, now: int, regions: Set[str
 GATE_SWITCH_ON = aws_config.AwsOn()
 
 
-def snapshot_failure_detail(failure: aws_target.SnapshotFailure) -> tuple[str, str]:
+def snapshot_failure_detail(failure: aws_target.SnapshotFailure) -> tuple[str, ReadFailure]:
     label, action = SNAPSHOT_READS.get(failure.read, ('AWS snapshot', ''))
-    detail = read_failure(AwsUnavailable(f'{failure.reason}\n{failure.error}'), action).detail()
-    return label, detail
+    diagnostic = read_failure(AwsUnavailable(f'{failure.reason}\n{failure.error}'), action)
+    if failure.error in ('OSError', 'ValueError', 'KeyError', 'TypeError', 'ArithmeticError', 'SubprocessError',
+                         'TimeoutExpired', 'CalledProcessError', 'FileNotFoundError', 'PermissionError'):
+        diagnostic = replace(diagnostic, diagnostic=failure.error)
+    return label, diagnostic
 
 
 def snapshot_notices(tables: spot_table.SpotTables, regions: Set[str],
@@ -790,7 +812,8 @@ def snapshot_notices(tables: spot_table.SpotTables, regions: Set[str],
             continue
         failure = read.failure
         if failure is not None:
-            label, detail = snapshot_failure_detail(failure)
+            label, diagnostic = snapshot_failure_detail(failure)
+            detail = diagnostic.detail()
             stamp = datetime.fromtimestamp(failure.at, UTC).isoformat()
             text = f'{read.region}: {label} read failed: {detail}. Last failure at {stamp}.'
             if read.age_s is not None:
@@ -798,7 +821,7 @@ def snapshot_notices(tables: spot_table.SpotTables, regions: Set[str],
             errors[read.region] = text
             statuses[read.region] = f'read failed: {detail}'
             if observed_reads is not None:
-                observed_reads[f'{label} read in {read.region}'] = detail
+                observed_reads[f'{label} read in {read.region}'] = diagnostic.notice_detail()
         elif read.stale:
             statuses[read.region] = 'old'
         if observed_reads is not None:
@@ -818,7 +841,7 @@ def snapshot_notices(tables: spot_table.SpotTables, regions: Set[str],
 def page_data(tables: spot_table.SpotTables, spend: SpendData, now: int,
               placement_readings: Sequence[ledger.SpotPlacementReading] = (), *,
               configured_regions: Set[str],
-              launch_records: Sequence[Mapping[str, object]] = (), limit_notes: Sequence[str] = (),
+              launch_history: ledger.GateLaunchHistory | None = None, limit_notes: Sequence[str] = (),
               late_bill: LateBillData = NO_LATE_BILL,
               gate_switch: aws_config.CloudGateSwitch = GATE_SWITCH_ON,
               saved_amounts: quota_amounts.Amounts | None = None,
@@ -839,7 +862,7 @@ def page_data(tables: spot_table.SpotTables, spend: SpendData, now: int,
     return {
         'read_at': now,
         'render_seconds': 0.0,
-        'launch_state': launch_state(launch_records, gate_switch),
+        'launch_state': launch_state(launch_history, gate_switch),
         'spend': spend,
         'limit_notes': list(limit_notes),
         'late_bill': late_bill,
@@ -960,35 +983,31 @@ def next_gate_size(directory: Path, inputs: run_cost.GatePricingInputs, now: int
     """Use saved prices to estimate the first offer for the next gate."""
     if not inputs.prices:
         return None
-    timing = run_cost.read_gate_timing(inputs.journal, now, policy)
-    eligibility = run_cost.gate_variant_eligibility(inputs.deployed, timing.evidence, 'gate',
-                                                   max_gate_minutes=values.whole('max_gate_minutes'))
-    placement = run_cost.read_placement_run_history(inputs.journal, now, values, policy, policy.text('region'))
+    placement = run_cost.gate_placement(inputs.placement, inputs.timing, inputs.deployed, 'gate',
+                                       max_gate_minutes=values.whole('max_gate_minutes'))
     try:
-        snapshot = ledger.CostLedger(directory).read_snapshot()
+        snapshot = ledger.CostLedger(directory).read_open_gate_evidence()
     except ledger.LedgerUnavailable:
         snapshot = ledger.LedgerEvidence()
     quotas = cloud_gate.gate_quota_capacity(directory, snapshot, now, max_age=policy.whole('price_max_age_seconds'),
                                           pause_seconds=values.whole('capacity_pause.maximum_seconds'))
     ranked = cloud_gate.rank_live_gate_offers(inputs.deployed, inputs.prices, aws_config.gate_spot_policy(values),
-                                             eligibility, placement, quotas, values)
+                                             placement, placement.capacity_pauses, quotas, values)
     return ranked[0].instance_type if ranked else None
 
 
-def machine_sizes_data(journal: ledger.GateLaunchHistory, prices: Mapping[run_cost.GateLaunchVariant, Decimal],
-                       now: int, values: conf.ConfigRead, policy: conf.ConfigRead,
+def machine_sizes_data(inputs: run_cost.GatePricingInputs, values: conf.ConfigRead, policy: conf.ConfigRead,
                        next_size: str | None) -> MachineSizesData:
     """Summarize finished runs across regions at the cheapest deployed Spot price for each size."""
     days = policy.whole('run_cost_days')
-    start = now - days * 86400
-    sizes = sorted(aws_config.default_gate_types(values), key=lambda size: (ledger.gate_vcpus(size), size))
+    sizes = sorted(aws_config.default_gate_types(values), key=lambda size: (ledger.gate_vcpus(size, values), size))
     step_order = ('test-all', 'test-affected', 'test-modules')
     by_size: dict[tuple[str, str], list[Decimal]] = defaultdict(list)
-    for run in run_cost.recorded_gate_outcomes(journal, start, now, policy.text('region')):
+    for run in inputs.outcomes:
         if run.finished and isinstance(run.box_s, Decimal):
             by_size[run.instance_type, run.step].append(run.box_s)
     cheapest: dict[str, Decimal] = {}
-    for variant, price in prices.items():
+    for variant, price in inputs.prices.items():
         size = variant.instance_type
         cheapest[size] = min(cheapest.get(size, price), price)
     rows: list[MachineSizeRow] = []
@@ -1108,9 +1127,10 @@ def _read_image_region(api: AwsCli, scope: ImageScope, tag: str, now: int) -> Re
                          'size_bytes': sum(sizes[snapshot] for snapshot in snapshots[image])})
         return {'region': scope.region, 'read_at': now, 'images': rows, 'error': ''}
     except (AwsUnavailable, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-        detail = read_failure(error, action).detail()
-        print(f'aws_page: {scope.region}: image storage read failed: {detail}', file=sys.stderr)
-        return {'region': scope.region, 'read_at': now, 'images': [], 'error': detail}
+        failure = read_failure(error, action)
+        print(f'aws_page: {scope.region}: image storage read failed: {failure.notice_detail()}', file=sys.stderr)
+        return {'region': scope.region, 'read_at': now, 'images': [], 'error': failure.detail(),
+                'notice_error': failure.notice_detail()}
 
 
 def _cached_image_reads(path: Path, signature: str, now: int) -> dict[str, RegionalImageRead]:
@@ -1178,7 +1198,7 @@ def _image_storage_data(directory: Path, at: int, now: int, scopes: Sequence[Ima
                         readings: Sequence[RegionalImageRead]) -> ImageStorageData:
     prices: dict[str, Decimal] = {}
     with suppress(ledger.LedgerUnavailable):
-        inventories = ledger.CostLedger(directory).read_snapshot().inventories
+        inventories = ledger.CostLedger(directory).read_account_evidence().inventories
         if inventories:
             prices = {row.name: row.usd_per_month for row in inventories[-1].resources}
     today = datetime.fromtimestamp(now, UTC).date()
@@ -1238,7 +1258,7 @@ def image_storage(directory: Path, now: int, regions: tuple[str, ...], configura
             for read in workers.map(partial(_read_image_region, api, tag=tag, now=now), missing):
                 cached[read['region']] = read
                 if observed_reads is not None:
-                    observed_reads[f"Image storage read in {read['region']}"] = read['error'] or None
+                    observed_reads[f"Image storage read in {read['region']}"] = read.get('notice_error')
         try:
             saved = [read for read in cached.values() if not read['error']]
             write_text_atomic(path, json.dumps({'signature': signature, 'readings': saved}) + '\n')
@@ -1250,58 +1270,73 @@ def image_storage(directory: Path, now: int, regions: tuple[str, ...], configura
 
 
 def publish(directory: Path, now: int | None, folder: Path, *, settings_path: Path | None = None,
-            image_api: AwsCli | None = None, force_image_read: bool = False) -> Path:
+            image_api: AwsCli | None = None, force_image_read: bool = False,
+            notice_sender: aws_reads.NoticeSender | None = None) -> Path:
     """Write the page with the tables of the local snapshot and run ledger."""
     configuration = conf.read(settings_path) if settings_path else conf.read_or_repository('aws_target')
     folder.mkdir(parents=True, exist_ok=True)
     with exclusive(folder / '.aws-page.lock'):
         at = int(time.time()) if now is None else now
-        page_path = _publish(directory, at, folder, configuration, settings_path, image_api, force_image_read)
+        gate_configuration = cloud_gate.settings()
+        journal = ledger.GateSpendingReader(directory).read_page_launch_history()
+        with machines.use_configuration(gate_configuration), ledger.page_ledger_reads(directory):
+            page_path = _publish(directory, at, folder, configuration, gate_configuration, journal,
+                                 settings_path, image_api, force_image_read, private_notices=notice_sender is None)
     if image_api is not None and not force_image_read:
-        aws_reads.deliver(directory, configuration)
+        aws_reads.deliver(directory, configuration, notice_sender=notice_sender)
     return page_path
 
 
-def _publish(directory: Path, now: int, folder: Path, configuration: conf.ConfigRead, settings_path: Path | None,
-             image_api: AwsCli | None, force_image_read: bool) -> Path:
+def _read_spend(settings_path: Path, directory: Path, now: int, today: str, journal: ledger.GateLaunchHistory
+                ) -> aws_spend.Spend | aws_config.MeasurementUnavailable:
+    try:
+        inputs = measurement.read_inputs(aws_config.account_settings_path(), directory, spend_at=now)
+        snapshot = measurement.read_measurement(settings_path, directory, now, inputs=inputs)
+        return aws_spend.spend_from(inputs, snapshot, directory, now, today, journal=journal)
+    except (OSError, ValueError, ArithmeticError) as error:
+        return aws_config.MeasurementUnavailable(str(error))
+
+
+def _publish(directory: Path, now: int, folder: Path, configuration: conf.ConfigRead, gate_configuration: conf.ConfigRead,
+             journal: ledger.GateLaunchHistory, settings_path: Path | None, image_api: AwsCli | None,
+             force_image_read: bool, *, private_notices: bool) -> Path:
     started = time.perf_counter()
     today = datetime.fromtimestamp(now, UTC).date().isoformat()
     source = settings_path or conf.path('aws_target')
-    read = aws_spend.read_spend(source, directory, now, today)
-    # One git log read of the settings file, about 50 ms: the daily limits of Yesterday (List 1042).
-    spend = spend_data(read, now, configuration.whole('spend_pace_days'), aws_spend.daily_limit_changes(source))
-    try:
-        spending = aws_config.read_settings(configuration)
-        watched = ledger.CostLedger(directory).read_charge_watch(spending, now)
-        limit_notes = late_limit_notes(watched, spending.daily_limit_usd)
-    except (OSError, ValueError):
-        watched, limit_notes = (), []
-    try:
-        placement = ledger.read_spot_placement_scores(directory)
-    except (OSError, ValueError, KeyError) as error:
-        print(f'aws_page: Spot placement scores unavailable: {type(error).__name__}', file=sys.stderr)
-        placement = ()
-    gate_configuration = cloud_gate.settings()
-    region_list = tuple(dict.fromkeys(gate_configuration.words('spot_candidate_regions')))
-    configured_regions = frozenset(region_list)
-    gate_pricing = run_cost.read_gate_pricing_inputs(directory, now, gate_configuration, configuration)
-    gate_switch = aws_config.cloud_gate_launch_switch()
-    next_size = (next_gate_size(directory, gate_pricing, now, gate_configuration, configuration)
-                 if isinstance(gate_switch, aws_config.AwsOn) else None)
-    spend['machine_sizes'] = machine_sizes_data(gate_pricing.journal, gate_pricing.prices,
-                                               now, gate_configuration, configuration, next_size)
-    tables = spot_table.spot_tables(directory, now, gate_configuration, configured_regions=region_list,
-                                   settings_path=settings_path, gate_pricing=gate_pricing)
-    try:
-        saved_amounts = quota_amounts.read(directory)
-    except (OSError, ValueError) as error:
-        print(f'aws_page: saved quota request amounts unavailable: {error}', file=sys.stderr)
-        saved_amounts = None
-    observed_reads: dict[str, str | None] | None = {} if image_api is not None else None
-    data = page_data(tables, spend, now, placement, configured_regions=configured_regions,
-                     launch_records=gate_pricing.journal.records,
-                     limit_notes=limit_notes, late_bill=late_bill_data(watched),
-                     gate_switch=gate_switch, saved_amounts=saved_amounts, observed_reads=observed_reads)
+    with journal.report_queries():
+        read = _read_spend(source, directory, now, today, journal)
+        # One git log read of the settings file, about 50 ms: the daily limits of Yesterday (List 1042).
+        spend = spend_data(read, now, configuration.whole('spend_pace_days'), aws_spend.daily_limit_changes(source))
+        try:
+            spending = aws_config.read_settings(configuration)
+            watched = ledger.CostLedger(directory).read_charge_watch(spending, now)
+            limit_notes = late_limit_notes(watched, spending.daily_limit_usd)
+        except (OSError, ValueError):
+            watched, limit_notes = (), []
+        try:
+            placement = ledger.read_spot_placement_scores(directory)
+        except (OSError, ValueError, KeyError) as error:
+            print(f'aws_page: Spot placement scores unavailable: {type(error).__name__}', file=sys.stderr)
+            placement = ()
+        region_list = tuple(dict.fromkeys(gate_configuration.words('spot_candidate_regions')))
+        configured_regions = frozenset(region_list)
+        gate_pricing = run_cost.read_gate_pricing_inputs(directory, now, gate_configuration, configuration, journal=journal)
+        gate_switch = aws_config.cloud_gate_launch_switch()
+        next_size = (next_gate_size(directory, gate_pricing, now, gate_configuration, configuration)
+                     if isinstance(gate_switch, aws_config.AwsOn) else None)
+        spend['machine_sizes'] = machine_sizes_data(gate_pricing, gate_configuration, configuration, next_size)
+        tables = spot_table.spot_tables(directory, now, gate_configuration, configured_regions=region_list,
+                                       settings_path=settings_path, gate_pricing=gate_pricing)
+        try:
+            saved_amounts = quota_amounts.read(directory)
+        except (OSError, ValueError) as error:
+            print(f'aws_page: saved quota request amounts unavailable: {error}', file=sys.stderr)
+            saved_amounts = None
+        observed_reads: dict[str, str | None] | None = {} if image_api is not None else None
+        data = page_data(tables, spend, now, placement, configured_regions=configured_regions,
+                         launch_history=journal,
+                         limit_notes=limit_notes, late_bill=late_bill_data(watched),
+                         gate_switch=gate_switch, saved_amounts=saved_amounts, observed_reads=observed_reads)
     if image_api is not None:
         data['image_storage'] = image_storage(directory, now, region_list, configuration, image_api,
                                               force=force_image_read, observed_reads=observed_reads)
@@ -1321,11 +1356,11 @@ def _publish(directory: Path, now: int, folder: Path, configuration: conf.Config
     page_path = folder / PAGE_NAME
     write_text_atomic(page_path, page, new_file_mode=0o644)
     if observed_reads is not None:
-        aws_reads.record(directory, observed_reads)
+        aws_reads.record(directory, observed_reads, private=private_notices)
     return page_path
 
 
-def publish_configured(*, force_image_read: bool = False) -> int:
+def publish_configured(*, force_image_read: bool = False, notice_sender: aws_reads.NoticeSender | None = None) -> int:
     """Publish the configured AWS page."""
     from scripts.build_targets.target_config import ssh_target_state_directory
 
@@ -1334,7 +1369,7 @@ def publish_configured(*, force_image_read: bool = False) -> int:
     api = aws_target.scaler_snapshot_api(conf.read(settings_path), admin_secrets.credentials_file(),
                                          execute_command, single_attempt=True)
     _ = publish(ssh_target_state_directory('aws'), None, folder, settings_path=settings_path,
-                image_api=api, force_image_read=force_image_read)
+                image_api=api, force_image_read=force_image_read, notice_sender=notice_sender)
     return 0
 
 
@@ -1350,15 +1385,17 @@ def page_url() -> str:
 class Arguments(argparse.Namespace):
     command: str = 'link'
     quiet: bool = False
+    notice_route: Literal['private', 'live'] = 'private'
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Publish the AWS page, or print its link.')
     _ = parser.add_argument('command', choices=('publish', 'link'))
     _ = parser.add_argument('--quiet', action='store_true', help='Publish without printing the link.')
+    _ = parser.add_argument('--notice-route', choices=('private', 'live'), default='private')
     args = parser.parse_args(argv, namespace=Arguments())
     if args.command == 'publish':
-        status = publish_configured()
+        status = publish_configured(notice_sender=aws_reads.send_notice if args.notice_route == 'live' else None)
         if status or args.quiet:
             return status
     print(page_url())

@@ -21,7 +21,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from scripts.herdr import herdr, pane_launch
+from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.message import sessions as native_sessions
 from scripts.herdr import herdr_types
 
@@ -31,6 +31,7 @@ from scripts.production.showrunners import registered_showrunners, require_compl
 
 from scripts.accounts import accounts  # noqa: E402
 from scripts.whoami import account  # noqa: E402
+from scripts.production.development_roles import base_kind
 from scripts.production import staff  # noqa: E402
 from scripts.agents import code_mode, member_launch, remote
 from scripts.lib import claude_flags, models_registry
@@ -91,7 +92,7 @@ def _attach_remote(host: RemoteHost, name: str) -> int:
     if not shared:
         print(f"herdr_sessions: {host.target}: remote session is unknown", file=sys.stderr)
         return 1
-    binary = herdr.herdr_binary()
+    binary = pane_reader.herdr_binary()
     os.execvp(binary, [binary, "--remote", host.target, "--session", shared, "--remote-keybindings", "local"])
 
 
@@ -150,7 +151,7 @@ def _launch(verb: str, arguments: list[str]) -> int:
     if not folder.is_dir():
         raise ValueError(f"{folder}: not a directory")
     if options.name is not None:
-        _ = herdr.server_unit(options.name)
+        _ = pane_reader.server_unit(options.name)
     record = staff.initial_snapshot()
     owner = (record.by_member_reference(options.session_id) if verb == "resume"
              else record.unit_by_worktree(remote.local_machine(), folder))
@@ -202,9 +203,10 @@ def _launch(verb: str, arguments: list[str]) -> int:
         if member is not None or values.keys() & pane_launch.MODEL_FLAGS:
             configuration = models_registry.optional_launch_snapshot(prepared.env)
             prepared = replace(prepared, model_configuration=configuration)
-            if member is not None and member.kind != "session":
+            role = base_kind(member.kind) if member is not None else "session"
+            if member is not None and role != "session":
                 claude_arguments.extend(models_registry.compact_window_arguments(
-                    member.kind, member=member, record=record, session_id=options.session_id,
+                    role, member=member, record=record, session_id=options.session_id,
                     configuration=configuration))
         with ExitStack() as locks:
             switch: code_mode.CodeModeSwitch | code_mode.ResumeConversation = code_mode.ResumeConversation.CURRENT

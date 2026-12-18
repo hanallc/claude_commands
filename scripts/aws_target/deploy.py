@@ -39,6 +39,7 @@ from typing import ClassVar, TypedDict, cast, final
 from uuid import uuid4
 
 
+from scripts.aws_target import gpu_trial_records
 from scripts.aws_target.controller_lock import account_stack_lock, control_lock
 from scripts.aws_target import admin_secrets, aws_test_identity, box, gate_probe, gate_retirement, hana_image, ledger, machines, plan_identity, plan_run, quota_requests, remote, teardown
 from scripts.aws_target.quota_amounts import REGION as REGION_NAME
@@ -47,7 +48,7 @@ from scripts.aws_target.aws_target import AwsCli, AwsExecutor, AwsUnavailable, e
 from scripts.aws_target.config import (BudgetNotificationAddress, DeploymentSettings, SpendingSettings, gate_spot_policy, trial_spot_policy,
     deployment_record, gate_deployment, gate_regions, money, positive_seconds,
     read_budget_notification_address, read_deployment_settings, read_settings)
-from scripts.lib import conf, process_stop
+from scripts.lib import build_folders, conf, process_stop
 from scripts.build_targets import target_config
 from scripts.lib.atomic_file import write_bytes_atomic, write_text_atomic
 from scripts.lib.file_lock import LockResult
@@ -193,8 +194,11 @@ class ScalerProbePassed:
 class ScalerProbeFailure:
     operation: str
     code: str
+    advice: str = ''
 
     def next_step(self) -> str:
+        if self.advice:
+            return self.advice
         if self.code in PROBE_DENIED_CODES or self.code in ('AuthFailure', 'TerminationGrantDenied'):
             return 'Check the gate scaler permissions and repeat approved setup.'
         if ((self.operation, self.code) == ('get-cost-and-usage', 'LimitExceededException')
@@ -226,11 +230,19 @@ def run_scaler_probes(label: str, api: AwsCli, probes: Iterable[ScalerProbe], *,
     failures: list[ScalerProbeFailure] = []
     for probe in probes:
         code = ''
+        advice = ''
         try:
             result = probe.call(api)
         except (KeyError, OSError, ValueError, AwsUnavailable, subprocess.SubprocessError) as error:
-            code = aws_error_code(error, allow_status=show_codes) if isinstance(error, AwsUnavailable) else ''
-            code = code or (type(error).__name__ if show_codes else '')
+            cause = error.__cause__ if isinstance(error, ledger.ChargeReadError) else error
+            if isinstance(cause, ledger.CostExplorerDailyLimit):
+                code = 'The Cost Explorer daily read limit is reached'
+                if not isinstance(cause, ledger.CostExplorerReadStoppedAtLimit):
+                    code = 'not run. ' + code
+                advice = str(cause)
+            else:
+                code = aws_error_code(cause, allow_status=show_codes) if isinstance(cause, AwsUnavailable) else ''
+                code = code or (type(error).__name__ if show_codes else '')
             verdict = gate_probe.ProbeVerdict.FAIL
             reason = (gate_probe.ProbeReason.SCALER_IDENTITY_MISMATCH if isinstance(error, ScalerIdentityMismatch)
                       else gate_probe.ProbeReason.CHECK_FAILED)
@@ -246,7 +258,7 @@ def run_scaler_probes(label: str, api: AwsCli, probes: Iterable[ScalerProbe], *,
             checks.append(gate_probe.ProbeCheck(operation, verdict, reason))
             operation = operation.operation
         if verdict is gate_probe.ProbeVerdict.FAIL:
-            failures.append(ScalerProbeFailure(operation, code))
+            failures.append(ScalerProbeFailure(operation, code, advice))
         report = gate_probe.format_verdict(operation, verdict, reason, failure_code=code, show_success_code=show_codes)
         print(f'{label}: {report}', flush=True)
     return ScalerProbeRun(tuple(checks), tuple(failures))
@@ -843,9 +855,9 @@ class Deployment:
         else:
             pin = 'github:NixOS/nixpkgs/' + revision
             nix = ('nix', '--extra-experimental-features', 'nix-command flakes')
-            self.output.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix='cpu-gate-image-', dir=self.output) as folder:
-                raw = Path(folder) / 'image.raw'
+            unit = build_folders.unit_folder('claude', '.aws')
+            with build_folders.tool_folder('cpu-gate-image', parent=unit) as folder:
+                raw = folder / 'image.raw'
                 _ = self.execute([*nix, 'shell', pin + '#qemu_kvm', '--command', 'qemu-img', 'convert',
                     '-f', built.source_format, '-O', 'raw', str(built.file), str(raw)],
                     capture_output=True, text=True, timeout=timeout, check=True)
@@ -923,7 +935,7 @@ class Deployment:
         notification = read_budget_notification_address(self.settings_path)
         parameters = self._parameters(settings, notification)
         book = ledger.CostLedger(self.directory)
-        state = book.read_snapshot() if book.path.exists() else ledger.LedgerEvidence()
+        state = book.read_account_evidence() if book.path.exists() else ledger.LedgerEvidence()
         resources = state.inventories[-1].resources if state.inventories else ()
         if not state.inventories:
             book.record_inventory(ledger.ResourceInventory(now, resources, 'Budget foundation', builder_removed=True))
@@ -2280,12 +2292,11 @@ class Deployment:
         home = regions[0]
         candidates = set(values.words('spot_candidate_regions'))
         subnets = ledger.rows(home, 'subnets')
-        types = gpu_size_trial.string_list(manifest['gpu_instance_types'])
+        types = gpu_trial_records.string_list(manifest['gpu_instance_types'])
         bucket = ledger.text(manifest, 'bucket')
         deployment_id = ledger.text(manifest, 'deployment_id')
         now = int(self.clock())
         started = datetime.fromtimestamp(now, UTC).isoformat()
-        utc_day = now - now % 86400
         nonce = uuid4().hex
         key = gpu_size_trial.GPU_TRIAL_ARTIFACT_PREFIX + 'setup-probe.json'
         input_key = gpu_size_trial.GPU_TRIAL_REQUEST_PREFIX + 'setup-probe.json'
@@ -2394,6 +2405,11 @@ class Deployment:
             reply = api.call('create-multipart-upload', *location, service='s3api')
             _ = api.call('abort-multipart-upload', *location, '--upload-id', ledger.text(reply, 'UploadId'), service='s3api')
 
+        def account_charges(api: AwsCli) -> None:
+            ledger.CostLedger(self.directory).probe_charges(
+                self.settings_path, self.clock,
+                lambda start, end, now, fee: fetch_account_charges(api, start, end, now, fee))
+
         def probes() -> Iterable[ScalerProbe]:
             regional = gate_probe.RegionalCheck
             name = gate_probe.RegionalCheckName
@@ -2402,8 +2418,7 @@ class Deployment:
             yield ScalerProbe(regional(name.SPOT_PRICES, api.region), lambda api: api.call('describe-spot-price-history',
                 '--instance-types', *types, '--product-descriptions', 'Linux/UNIX', '--start-time', started))
             yield ScalerProbe(regional(name.SPOT_QUOTA, api.region), lambda api: spot_quota(api, 'L-3819A6DF'))
-            yield ScalerProbe(gate_probe.AccountCheck(gate_probe.AccountCheckName.ACCOUNT_CHARGES),
-                lambda api: fetch_account_charges(api, utc_day - 86400, utc_day, now, spending.cost_explorer_read_usd))
+            yield ScalerProbe(gate_probe.AccountCheck(gate_probe.AccountCheckName.ACCOUNT_CHARGES), account_charges)
             deadline = time.monotonic() + values.whole('gpu_setup_dry_run_retry_timeout_s')
             for size in types:
                 yield ScalerProbe(gate_probe.GpuLaunchCheck(api.region, size),

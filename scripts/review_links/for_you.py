@@ -20,6 +20,7 @@ from threading import Lock
 from typing import TYPE_CHECKING, cast
 from zoneinfo import ZoneInfo
 
+from scripts.production import list_records
 from scripts.for_you.action import (
     PRICE_READ_REQUESTER, SERVICE_REQUESTER_KEYS, ActionClearCheck, ActionStore, ActionStoreError,
     UserAction, action_id,
@@ -27,19 +28,21 @@ from scripts.for_you.action import (
 from scripts.direct import recorder_state
 from scripts.lib import atomic_file, conf, file_lock, tailscale
 from scripts.lib.user_zone import user_zone
-from scripts.production import list_exchange, record_store, refused_actions, staff, update_registration
+from scripts.production import (
+    change_routing, list_exchange, record_store, refused_actions, staff, update_registration,
+)
 from scripts.rebuild import need
-from scripts.review_links import page_frame, review_items
+from scripts.review_links import page_frame, refusal_answer_index, review_items
 from scripts.review_links.for_you_rows import (
     AWS_PRICE_CARD, GITHUB_ACCESS_CARD as GITHUB_ACCESS_CARD, MANUAL_CARD, REBUILD_CARD,
-    ActionRequesterName as ActionRequesterName, CardKind as CardKind,
-    ForYouRow as ForYouRow, RebuildRequest as RebuildRequest, machine_location as machine_location,
+    ActionRequesterName, CardKind, ForYouRow as ForYouRow, RebuildRequest,
 )
 from scripts.statusline import rebuild_row
 from scripts.whoami import github_unlock
 
 if TYPE_CHECKING:
     from scripts.production.producer_map import ProducerMapSnapshot
+    from scripts.review_links.change_page import DeliveryStatus
 
 
 @dataclass(frozen=True)
@@ -349,7 +352,7 @@ def action_clear_parts(card_id: str) -> tuple[str, str | ActionClearCheck]:
 
 def refusal_close_parts(card_id: str) -> tuple[staff.StaffId, str, str]:
     match = re.fullmatch(r"close-refusal/([A-Za-z0-9][A-Za-z0-9_.-]*)/([^/]+)/(initial|refusal:[a-f0-9]{64})", card_id)
-    if match is None or not update_registration.is_refusal_question_file(match[2]):
+    if match is None or not (update_registration.is_refusal_question_file(match[2]) or re.fullmatch(r"L[1-9][0-9]*[.]md", match[2])):
         raise ValueError("Choose a refusal question to close.")
     return staff.StaffId(match[1]), match[2], match[3]
 
@@ -418,9 +421,16 @@ def _refusal_question_paths(sources: list[Path], unavailable: list[UnavailableSo
         try:
             if not stat.S_ISDIR(owner.stat().st_mode):
                 continue
+            if owner.name == "list-question-links":
+                sources.append(owner)
+                for links in owner.iterdir():
+                    if links.is_dir():
+                        paths.extend(update_registration.list_question_paths(staff.StaffId(links.name), sources))
+                continue
+            # List 2973 phase 5 removes the old refusal folders.
             folder = owner / "questions"
             sources.append(folder)
-            paths.extend(sorted(path for path in folder.iterdir() if path.match("question-*-refusal-*.md")))
+            paths.extend(sorted(path for path in folder.iterdir() if path.match(refusal_answer_index.SOURCE_PATTERN)))
         except FileNotFoundError:
             continue
         except OSError as error:
@@ -429,35 +439,68 @@ def _refusal_question_paths(sources: list[Path], unavailable: list[UnavailableSo
     return paths
 
 
-def _refusal_card_text(item: update_registration.OutstandingItem) -> tuple[str, str]:
-    """Read the session's words from a filed refusal question."""
-    title, body = item["text"], item.get("question", "")
-    lead, _, details = body.partition("\n\n")
-    if not lead.startswith("The permission check refused this "):
-        return title, body
-    if (command := page_frame.CODE_BLOCK.match(details)) is not None:
-        details = details[command.end():]
-    # The filing command indents each command line, including blank lines.
-    _, heading, words = details.partition("\n\nWhy the unit ran the command\n\n")
-    if not heading:
-        return title, body
-    _, _, stopped = title.partition(" is stopped: ")
-    return stopped or title, words
+def _refusal_answer_deliveries(questions: Mapping[Path, update_registration.QuestionRecord],
+                               sources: list[Path], unavailable: list[UnavailableSource],
+                               status: DeliveryStatus | None) -> dict[Path, refusal_answer_index.RefusalAnswerDelivery]:
+    """Read the indexed status of active Studio deliveries."""
+    from scripts.review_links import change_page
+
+    try:
+        if status is None:
+            status = change_page.DeliveryStatus(change_routing.review_root(sources=sources))
+    except (OSError, ValueError) as error:
+        unavailable.append(UnavailableSource("refusal answer delivery", str(error), partial=True))
+        return {}
+    try:
+        if not refusal_answer_index.complete(status.root, sources):
+            unavailable.append(UnavailableSource("refusal answer delivery", "The index needs repair.", partial=True))
+    except OSError as error:
+        unavailable.append(UnavailableSource("refusal answer delivery", str(error), partial=True))
+    entries: list[tuple[Path, Path]] = []
+    for question_path in questions:
+        try:
+            entries.extend((entry, question_path)
+                           for entry in refusal_answer_index.entries(status.root, question_path, sources))
+        except OSError as error:
+            unavailable.append(UnavailableSource("refusal answer delivery", str(error), partial=True))
+    deliveries: dict[Path, refusal_answer_index.RefusalAnswerDelivery] = {}
+    for entry, question_path in sorted(entries, key=lambda pair: pair[0].name):
+        try:
+            answer = refusal_answer_index.read_pending(status.root, entry, sources)
+            if isinstance(answer, refusal_answer_index.RefusalAnswerFailed) or question_path not in deliveries:
+                deliveries[question_path] = answer
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
+            unavailable.append(UnavailableSource("refusal answer delivery", str(error), partial=True))
+    return deliveries
 
 
 def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
-                           unavailable: list[UnavailableSource]) -> list[ForYouRow]:
+                           unavailable: list[UnavailableSource], status: DeliveryStatus | None, *,
+                           question_headers_only: bool = False) -> list[ForYouRow]:
     from scripts.production import the_list
 
     rows: list[ForYouRow] = []
+    closed: dict[Path, update_registration.QuestionRecord] = {}
     now = the_list.now()
     for path in _refusal_question_paths(sources, unavailable):
         try:
-            question = update_registration.read_question_record(path, path.parent.parent.name)
+            owner = "" if update_registration.list_question_path(path) else path.parent.parent.name
+            # TEMPORARY: removed in List 2973 phase 4
+            question = (update_registration.read_question_record(path, owner, index_only=True)
+                        # TEMPORARY: removed in List 2973 phase 4
+                        if question_headers_only else update_registration.read_question_record(path, owner))
         except (OSError, ValueError, update_registration.RegistrationFailure) as error:
             unavailable.append(UnavailableSource(f"refusal question {path.name}", str(error), partial=True))
             continue
-        if question.status != "open" or "permission_refusals" not in question.item:
+        if "permission_refusals" not in question.item:
+            continue
+        if question.status == "closed":
+            if update_registration.closed_by_nate(question.item):
+                closed[question.path.resolve()] = question
+            continue
+        if question.status != "open":
             continue
         key = update_registration.staff_question_source_key(question)
         episode = update_registration.staff_question_exchange_id(question.item)
@@ -470,7 +513,7 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
             saved = the_list.refusal_studio_item(question, sources=sources, require_receipt=False)
             if saved is not None:
                 destination, item = saved
-                if (item.state is the_list.ItemState.CLOSED or (isinstance(item.parked_until, datetime)
+                if (item.state is list_records.ItemState.CLOSED or (isinstance(item.parked_until, datetime)
                         and the_list.parking_active(item.parked_until, now))):
                     continue
                 exchanges = frozenset(exchange for exchange in item.filed_exchanges if exchange.source_key == key)
@@ -483,13 +526,19 @@ def _refusal_question_rows(names: Mapping[str, str], sources: list[Path],
         except (OSError, ValueError) as error:
             reason = update_registration.studio_filing_reason(error, reading=True)
             unavailable.append(UnavailableSource("Studio", "The question link could not be read."))
-        card_title, card_words = _refusal_card_text(question.item)
-        rows.append(ForYouRow(key, "action", card_title, "", "", "",
-                              names.get(question.asker, question.asker), card_words,
+        rows.append(ForYouRow(key, "action", question.item["text"], "", "", "",
+                              names.get(question.asker, question.asker), question.item.get("question", ""),
                               "", question.item["since"], "open", "automatic", "",
-                              requester_reference=question.asker, question_href=href, refusal_episode=episode,
-                              filing_failures=0 if href else refused_actions.filing_failures(question, sources=sources),
-                              studio_filing_error=reason))
+                              requester_reference=question.asker, question_href=href, studio_filing_error=reason,
+                              refusal=update_registration.refusal_card(question.item), refusal_episode=episode,
+                              filing_failures=0 if href else refused_actions.filing_failures(question, sources=sources)))
+    if closed:
+        for path, delivery in _refusal_answer_deliveries(closed, sources, unavailable, status).items():
+            question = closed[path]
+            rows.append(ForYouRow(update_registration.staff_question_source_key(question), "action", question.item["text"],
+                                  "", "", "", names.get(question.asker, question.asker), question.item.get("question", ""),
+                                  "", question.item["since"], "open", "automatic", "", requester_reference=question.asker,
+                                  refusal=update_registration.refusal_card(question.item), refusal_delivery=delivery))
     return rows
 
 
@@ -694,7 +743,9 @@ def read(config: Path | None = None, *,
          include_running_revision: bool = True, include_status_reasons: bool = False,
          watch: need.SourceWatch | None = None,
          skipped_action: Callable[[Path, Exception], None] | None = None, for_console: bool = False,
+         delivery_status: DeliveryStatus | None = None,
          read_only: bool = False,
+         question_headers_only: bool = False,
          ) -> ForYouSnapshot:
     """Read both stores and the comparison cache."""
     config = conf.path(rebuild_row.DEFAULT_CONFIG) if config is None else config
@@ -742,7 +793,8 @@ def read(config: Path | None = None, *,
     rows = [action_row(record, names.get(record.requested_by, record.requested_by)) for record in records]
     sources: list[Path] = []
     refusal_failures: list[UnavailableSource] = []
-    refusal_rows = _refusal_question_rows(names, sources, refusal_failures)
+    refusal_rows = _refusal_question_rows(names, sources, refusal_failures, delivery_status,
+                                         question_headers_only=question_headers_only)
     unavailable.extend(refusal_failures)
     if watch is not None:
         for path in sources:
@@ -850,9 +902,10 @@ def read(config: Path | None = None, *,
                           uses_retained_store_count=uses_retained_store_count)
 
 
-def read_for_console(*, include_running_revision: bool = False) -> ForYouSnapshot:
+def read_for_console(*, include_running_revision: bool = False,
+                     delivery_status: DeliveryStatus | None = None) -> ForYouSnapshot:
     """Read the cards and count for the console. Skip unreadable action records."""
-    return read(include_running_revision=include_running_revision, for_console=True)
+    return read(include_running_revision=include_running_revision, for_console=True, delivery_status=delivery_status)
 
 
 def read_for_status_line(config: Path | None = None, *,

@@ -19,7 +19,7 @@ from unittest import mock
 
 from scripts.build_targets.target_config import SshTarget
 from scripts.disks import cleanup_old_folders
-from scripts.lib import build_folders, build_folders_test_support, cargo_output, conf, removal_guard, scratch, session_move
+from scripts.lib import build_folders, build_folders_test_support, cargo_output, conf, finished_output, removal_guard, scratch, session_move
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.mac_test import eligibility, offload
@@ -198,6 +198,34 @@ class RemovalGuardTests(unittest.TestCase):
         self.assertFalse(self.target.exists())
         self.assertEqual(keep.read_text(), "outside")
 
+    def test_part_check_removes_only_a_part_inside_a_form(self) -> None:
+        part = self.target / "debug" / ".fingerprint"
+        (part / "unit").mkdir(parents=True)
+        keep = self.target / "debug" / "deps"
+        keep.mkdir()
+        with self.guard().check_part(self.target, part) as checked:
+            removal_guard.remove(checked)
+        self.assertFalse(part.exists())
+        self.assertTrue(keep.is_dir())
+
+    def test_part_check_refuses_a_link_an_outside_path_and_an_empty_form(self) -> None:
+        outside = self.home / "outside"
+        (outside / "deps").mkdir(parents=True)
+        (self.target / "debug").symlink_to(outside)
+        parent = self.root / "sample" / "unit"
+        cases = (
+            (self.target, self.target / "debug" / "deps"),
+            (self.target, self.root / "sample" / "other" / "deps"),
+            (self.target, self.target),
+            (self.target, self.target / ".." / "short"),
+            (parent, self.target / "deps"),
+        )
+        for anchor, path in cases:
+            with self.subTest(path=path), self.assertRaises((removal_guard.Refused, OSError)):
+                with self.guard().check_part(anchor, path):
+                    self.fail("the guard approved the part")
+        self.assertTrue((outside / "deps").is_dir())
+
     def test_mount_at_between_or_below_candidate_refuses(self) -> None:
         inner = self.target / "mounted"
         inner.mkdir()
@@ -258,6 +286,98 @@ class RemovalGuardTests(unittest.TestCase):
             with self.assertRaisesRegex(removal_guard.ChangedEntry, "Git metadata"):
                 removal_guard.remove(checked)
         self.assertEqual(git.read_text(), "keep Git metadata")
+
+    def configure_archive(self, name: str) -> Path:
+        archive = self.root / name
+        with self.config.open("a") as settings:
+            _ = settings.write(f"{build_folders.ARCHIVE_ROOT_KEY}={archive}\n")
+        (archive / "x/1").mkdir(parents=True)
+        return archive
+
+    def test_archive_refuses_even_an_approved_repository_and_unit(self) -> None:
+        archive = self.configure_archive("archive")
+        self.names = removal_guard.KnownNames(frozenset({"archive"}), frozenset({"x"}))
+        for path in (archive, archive / "x", archive / "x/1", self.root / "Archive/x/1"):
+            self.assert_refused(path, removal_guard.RefusalReason.OUTSIDE_ROOT)
+        self.assertFalse(build_folders.may_remove_build_path(archive / "x"))
+        with self.assertRaises(build_folders.RemovalTreeChanged):
+            with build_folders.authorized_removal_parent(archive / "x"):
+                self.fail("the archive has a removal parent")
+
+    def test_copy_inventories_skip_the_configured_archive(self) -> None:
+        archive = self.configure_archive("saved")
+        self.assertTrue(build_folders.excluded_build_root_child(archive.name))
+        self.assertFalse(build_folders.excluded_build_root_child("sample"))
+        self.assertEqual(list(build_folders.copy_unit_folders(self.root)), [self.target.parent])
+        self.assertEqual({path for path, _ in build_folders.form_folders(self.root, removal_guard.PROTECTED_TOP)},
+                         {self.target})
+        names = frozenset({"sample", "saved"})
+        self.assertEqual(names - build_folders.BUILD_ROOT_EXCEPTIONS, {"sample"})
+        self.assertEqual(names - removal_guard.PROTECTED_TOP, {"sample"})
+
+    def test_named_copy_release_skips_the_archive(self) -> None:
+        from scripts.copies import copies
+
+        archive = self.configure_archive("saved")
+        source = self.checkout_with_origin(self.home / archive.name, archive.name)
+        self.assertEqual(build_folders.repo_word(source), archive.name)
+        with mock.patch.object(build_folders, "unit_folder", side_effect=AssertionError("entered the archive")):
+            self.assertEqual(copies.unit_copy_folders("x", source), [])
+
+    def test_copy_release_skips_links_to_the_archive(self) -> None:
+        from scripts.copies import copies
+
+        archive = self.configure_archive("saved")
+        source = self.checkout_with_origin(self.home / "alias", "alias")
+        (self.root / "alias").symlink_to(archive, target_is_directory=True)
+        (self.root / "sample/x").symlink_to(archive / "x", target_is_directory=True)
+        self.assertEqual(copies.unit_copy_folders("x", source), [])
+        self.assertEqual(copies.unit_copy_folders("x", None), [])
+        self.assertEqual(copies.unit_copy_folders("unit", None), [self.target.parent])
+
+    def test_many_repositories_need_one_archive_read_per_scan(self) -> None:
+        from scripts.lib import folder_publication
+        from scripts.lint import sweep
+        from scripts.worktree import worktrees
+
+        build = self.home / "build"
+        names = {f"repo{i}" for i in range(32)}
+        for name in names | {"saved"}:
+            (build / name / "main").mkdir(parents=True)
+            (build / name / "x").mkdir()
+        with self.config.open("a") as settings:
+            _ = settings.write(f"{build_folders.ARCHIVE_ROOT_KEY}={build / 'saved'}\n")
+        with mock.patch.object(folder_publication, "archive_root", wraps=folder_publication.archive_root) as read:
+            outputs = sweep.mac_build_outputs(self.home / "mirror")
+            self.assertEqual({output.repository for output in outputs}, names)
+            read.assert_called_once_with()
+            read.reset_mock()
+            with (mock.patch.object(build_folders, "build_root", return_value=build),
+                  mock.patch.object(worktrees, "report_retained_folder") as report):
+                worktrees.retire("x")
+                self.assertEqual(report.call_count, len(names))
+            read.assert_called_once_with()
+
+    def test_form_scan_reads_the_archive_once_and_refreshes_it_next_time(self) -> None:
+        from scripts.lib import folder_publication
+
+        archive = self.configure_archive("saved")
+        with mock.patch.object(folder_publication, "archive_root", wraps=folder_publication.archive_root) as read:
+            self.assertEqual({path for path, _ in build_folders.form_folders(self.root, removal_guard.PROTECTED_TOP)},
+                             {self.target})
+            read.assert_called_once_with()
+        _ = self.config.write_text(self.config.read_text().replace(str(archive), str(self.root / "sample")))
+        self.assertEqual({path for path, _ in build_folders.form_folders(self.root, removal_guard.PROTECTED_TOP)},
+                         {archive / "x/1"})
+
+    def test_finished_output_skips_the_archive_in_a_repository_sweep(self) -> None:
+        archive = self.configure_archive("archive")
+        source = self.checkout_with_origin(self.home / archive.name, archive.name)
+        with self.config.open("a") as settings:
+            _ = settings.write(f"main_checkout.{archive.name}={source}\n")
+        scope = finished_output.RepositorySweep(source)
+        self.assertEqual(scope.word, archive.name)
+        self.assertEqual(list(finished_output.scoped_build_units(self.root, scope)), [])
 
     def test_session_root_stays(self) -> None:
         path = self.root / "session"

@@ -71,13 +71,30 @@ def placement_request(fixture: AdmissionFixture, *, session: placement.Submittin
     local = replace(local, run=wire.RunIdentity(local.owner.pid, local.owner.start_time))
     destination = placement.PlacementDestination("mac", "mac", "fixture-mac", scope)
     constraints = placement.PlacementConstraints(execution_identity.SourceKeyKnown("source-a"), ("cargo", "nextest", "run"), "hana", "hana", session,
-                                                 (placement.PlacementCandidate(destination),))
+                                                 (placement.PlacementCandidate(destination),), command_kind="test")
     owner = placement.SubmittingOwner(fixture.server.host, local.owner.pid, local.owner.start_time)
     return wire.PlacementRequest(local.episode, owner, local.since, local.profile, constraints,
                                  identity=local.identity, run=local.run,
                                  local=wire.LocalAdmissionContext(constraints.command, local.cwd, local.sidecar,
                                      local.call, local.test_width, local.fresh_test),
                                  code_version=local.code_version)
+
+
+def gate_names(names: tuple[str, ...]) -> placement.GateTargets:
+    """Gate targets with these names and no exclusion, as a test's configuration gives them (L2602 part a)."""
+    return placement.GateTargets(names, ())
+
+
+def with_route_fields(request: wire.PlacementRequest, route: target_config.StepRoute) -> wire.PlacementRequest:
+    """The request with the fields that give the route: a Mac-only route claims macOS.
+
+    The queue builds the route from the facts field, never from the route the caller sends (List 2760).
+    A pin comes only from a producer permission, so a pinned route sends no field (L2602 part a).
+    """
+    identity = request.identity
+    if isinstance(route, target_config.MacOnly):
+        identity = replace(identity, facts=("macos",))
+    return replace(request, route=route, identity=identity)
 
 
 def mac_claim_request(fixture: AdmissionFixture) -> tuple[wire.PlacementRequest, Path]:
@@ -326,6 +343,8 @@ def scoped_cargo_request(fixture: PlacementFixture, folder: placement.CargoFolde
 def aws_gate_request(fixture: PlacementFixture, *, enabled: bool = True, daily_room: bool = True
                      ) -> wire.PlacementRequest:
     """Prepare an AWS request and read the scaler's local evidence."""
+    # A spending limit refusal sends its notice at once; the fixture keeps the real sender from running.
+    _ = fixture.enter_context(mock.patch.object(aws_ledger, "send_limit_event", return_value=True))
     install_aws_fixture_settings(fixture.root)
     _ = write_config_fixture(fixture.root / "build_targets.conf",
         "targets=natedev,claude-aws\nkind.claude-aws=scaler\nsettings.claude-aws=cloud_gate.conf\n"

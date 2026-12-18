@@ -368,7 +368,8 @@ else:
         self.assertNotEqual(checkout, self.repo)
         self.assertTrue(checkout.is_relative_to(self.root / "build"))
         self.assertEqual(build_folders.build_folder_state(checkout), "free")
-        self.assertEqual(len(list((self.root / "build").glob("*/*/*.lease.json"))), 1)
+        self.assertEqual(list((self.root / "build").glob("*/*/[0-9]*.lease.json")),
+                         [build_folders.lease_path(checkout)])
 
     def test_doc_with_an_old_copy_call_reports_that_verify_must_run_again(self) -> None:
         verify = self.root / "home/.claude/scripts/direct/verify.sh"
@@ -447,8 +448,8 @@ else:
         self.assertEqual(second["cwd"], first["cwd"])
         self.assertTrue(all(Path(call["cwd"]).exists() for call in (first, second)))
         self.assertEqual({build_folders.build_folder_state(Path(call["cwd"])) for call in (first, second)}, {"free"})
-        records = list((self.root / "build").glob("*/*/*.lease.json"))
-        self.assertEqual(len(records), 1)
+        records = list((self.root / "build").glob("*/*/[0-9]*.lease.json"))
+        self.assertEqual(records, [build_folders.lease_path(Path(first["cwd"]))])
         self.assertTrue((Path(first["cwd"]) / "target").is_dir())
 
 

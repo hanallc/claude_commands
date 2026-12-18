@@ -92,6 +92,22 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
             _ = self.refresh([note], "natedev", self.now + timedelta(minutes=1))
             self.assertEqual(len(self.broadcasts), 1)
 
+    def test_private_quota_notice_stays_private_without_its_staff_row(self) -> None:
+        recipient = fixture_member("producer", name="live-notice-recipient")
+        _ = staff.move_duty(staff.Duty.NO_WORKER_MODE_NOTICES, recipient.id)
+        note = self.note("codex1.md", "active", "100")
+        for error in (None, staff.StaffUnreadable("fixture staff is unreadable")):
+            with self.subTest(error=error), mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": "missing-test-unit"}):
+                with quota_alert.state_file() as state:
+                    state["no_worker_mode"] = True
+                self.broadcasts.commands.clear()
+                with mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(()), side_effect=error):
+                    _ = self.refresh([note], "natedev", self.now)
+                command, = self.broadcasts.commands
+                self.assertIn("--here", command)
+                self.assertTrue(any(arg.startswith("--setenv=BROADCAST_DELIVERY_ID=") for arg in command))
+                self.assertEqual(self.broadcasts.fyi, [])
+
     def test_refresh_reports_a_failed_workers_back_notice_start(self) -> None:
         with quota_alert.state_file() as state:
             state["no_worker_mode"] = True

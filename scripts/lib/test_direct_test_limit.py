@@ -27,7 +27,6 @@ CASE_LIMIT = 2
 LIMIT_LINE = (f"stopped at the {CASE_LIMIT}-second direct test limit. "
               "Run longer tests with copies.py run and gate.py --affected --module.")
 LIMIT_REQUEST = f"scope requested: {CASE_LIMIT}"
-SELECTION_REFUSAL = "more than one test: run it with copies.py --affected or --module"
 FIXTURE_SCOPE = "claude-direct-test-" + "0" * 32 + ".scope"
 CALLER_REGISTRY_PIN = "/home/worker/.claude/config/models.conf"
 DIRECT_TEST_STARTUP = STANDALONE_TEST_STARTUP + """
@@ -227,7 +226,7 @@ assert runner.run(Example("test_first")).wasSuccessful()
 runner.run({selection})
 """, cwd=checkout)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertTrue(result.stderr.endswith(SELECTION_REFUSAL + "\n"), result.stderr)
+                self.assertTrue(result.stderr.endswith(startup.MULTI_TEST_REFUSAL + "\n"), result.stderr)
                 self.assertTrue(first.exists())
                 self.assertFalse(second.exists())
                 first.unlink()
@@ -272,7 +271,7 @@ class Parent(unittest.TestCase):
 
 suite = unittest.defaultTestLoader.loadTestsFromTestCase(Parent)
 before = child()
-assert before.returncode == 1 and before.stderr == {SELECTION_REFUSAL + "\n"!r}, before
+assert before.returncode == 1 and before.stderr == {startup.MULTI_TEST_REFUSAL + "\n"!r}, before
 raise SystemExit(not unittest.TextTestRunner().run(suite).wasSuccessful())
 """, str(checkout), str(self.root), cwd=REPO)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -311,7 +310,7 @@ raise SystemExit(os.waitstatus_to_exitcode(status))
         checkout = self.selection_checkout()
         result = self.invoke(sys.executable, "-m", "unittest", "scripts.berth.tests.test_two_cases", cwd=checkout)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(result.stderr, SELECTION_REFUSAL + "\n")
+        self.assertEqual(result.stderr, startup.MULTI_TEST_REFUSAL + "\n")
         if sys.platform == "linux":
             self.assertIn(LIMIT_REQUEST, result.stdout)
         self.assertEqual(list((self.root / "test-runs").glob("*")), [])
@@ -334,7 +333,7 @@ spec.loader.exec_module(module)
 unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromModule(module))
 """, str(alias / "scripts/berth/tests/test_two_cases.py"), cwd=checkout)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertEqual(result.stderr, SELECTION_REFUSAL + "\n")
+        self.assertEqual(result.stderr, startup.MULTI_TEST_REFUSAL + "\n")
         self.assertFalse((checkout / "scripts/berth/tests/first-ran").exists())
         self.assertFalse((checkout / "scripts/berth/tests/second-ran").exists())
 

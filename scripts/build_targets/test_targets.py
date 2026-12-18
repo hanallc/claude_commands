@@ -261,7 +261,7 @@ class ConfigurationTests(IsolatedTargetTest):
         _ = self.write_config("targets=mac,home\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n"
                               + "kind.home=local\nplatform.home=linux\n")
         with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}):
-            self.assertEqual(build_targets.local_target(), targets.LocalTarget("home", "linux"))
+            self.assertEqual(target_config.local_target(), targets.LocalTarget("home", "linux"))
         for content, count in (("targets=mac\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac_test.conf\n", 0),
                                ("targets=one,two\nkind.one=local\nplatform.one=linux\n"
                                 + "kind.two=local\nplatform.two=linux\n", 2)):
@@ -269,7 +269,7 @@ class ConfigurationTests(IsolatedTargetTest):
                 _ = self.write_config(content)
                 with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}):
                     with self.assertRaisesRegex(targets.ConfigError, f"expected one local target, found {count}"):
-                        _ = build_targets.local_target()
+                        _ = target_config.local_target()
 
     def test_explicit_path_wins_over_environment(self) -> None:
         config = self.write_config("targets=fixture\nkind.fixture=local\nplatform.fixture=linux\n")
@@ -888,19 +888,6 @@ class ValueTests(unittest.TestCase):
             with self.subTest(expected=expected):
                 self.assertEqual(targets.end_text(end, timezone.utc), expected)
 
-    def test_step_route_follows_the_placement_client_order(self) -> None:
-        # Each case: local, mac_only, target, writes_tree, then the route.
-        cases: tuple[tuple[bool, bool, str, bool, target_config.StepRoute], ...] = (
-            (True, True, "mac", True, target_config.WRITES_TREE),
-            (True, True, "mac", False, target_config.LOCAL_CALLER),
-            (False, True, "natedev", False, target_config.MAC_ONLY),
-            (False, False, "natedev", False, target_config.PinnedTarget("natedev")),
-            (False, False, "", False, target_config.ANY_ELIGIBLE_TARGET),
-        )
-        for local, mac_only, target, writes_tree, expected in cases:
-            with self.subTest(expected=expected):
-                self.assertEqual(target_config.step_route(local=local, mac_only=mac_only, target=target,
-                                                          writes_tree=writes_tree), expected)
 
 if __name__ == "__main__":
     _ = unittest.main()

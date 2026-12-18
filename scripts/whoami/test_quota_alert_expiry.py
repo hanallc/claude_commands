@@ -23,6 +23,7 @@ from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import push_texts, pushover, review, silence
 from scripts.notify.user_action import ActionRequired
 from scripts.review_links import accounts_page
+from scripts.whoami import agent_notes
 from scripts.whoami import agent_accounts, note_file, quota_alert, quota_alert_test_support as support, run_out, usage_store
 from scripts.whoami.account_test_support import store_usage
 
@@ -357,7 +358,7 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         self.configure_reminder_models()
         _ = write_registry(conf.path("models"), {
             "claude.families": {"sonnet": "sonnet"},
-            "roles": {"unit.fixture.model": "claude:sonnet:high"},
+            "roles": {"unit.fixture": "claude:sonnet:high"},
         }, update=True)
         self.assertEqual(accounts.group_model_families("units"),
                          frozenset({refusals.ModelFamily("opus"), refusals.ModelFamily("sonnet")}))
@@ -489,9 +490,12 @@ class ClaudeExpiryTests(support.SeededQuotaReminderFixture):
         with config.open("a", encoding="utf-8") as settings:
             _ = settings.write("\n# whole: 1..100\nclaude_expiry.alert_percent.natedev=100\n")
         reset = self.now - timedelta(minutes=2) + run_out.WEEK
-        history = ({"account": "claude2", "at": (self.now - timedelta(minutes=age)).isoformat(), "remaining": left}
-                   for age, left in ((60, 25), (48, 23), (36, 21), (24, 19), (12, 17), (2, 100)))
-        _ = run_out.READINGS_LOG.write_text("".join(json.dumps(record) + "\n" for record in history), encoding="utf-8")
+        history: list[agent_notes.StoredReading] = [
+            {"account": "claude2", "at": (self.now - timedelta(minutes=age)).isoformat(), "remaining": left}
+            for age, left in ((60, 25), (48, 23), (36, 21), (24, 19), (12, 17), (2, 100))
+        ]
+        with mock.patch.object(agent_notes, "READINGS_LOG", self.root / "readings.jsonl"):
+            agent_notes.append_readings(history, self.now)
         note = self.recorded_note(self.now, 98, reset.isoformat())
         row = accounts.StatusRow(
             label="claude2", tool="claude", folder="~/.claude2", login="", roles=(),

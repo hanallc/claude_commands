@@ -15,7 +15,8 @@ from unittest.mock import patch
 
 from scripts.agents import detached_run_process
 from scripts.direct import workers
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
+from scripts.lib import process_start, process_supervisor
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.message import sessions
@@ -63,7 +64,7 @@ class DirectorResolutionTests(StaffTestCase):
         _ = self.enterContext(isolated_source_readers())
         _ = self.enterContext(patch.object(herdr, "live_sessions", return_value=[]))
         _ = self.enterContext(patch.object(herdr, "herdr_processes", return_value=[]))
-        _ = self.enterContext(patch.object(herdr, "process_environment", return_value={}))
+        _ = self.enterContext(patch.object(pane_reader, "process_environment", return_value={}))
         _ = self.enterContext(cast(AbstractContextManager[object], patch.dict(
             os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown")},
         )))
@@ -90,7 +91,7 @@ class DirectorResolutionTests(StaffTestCase):
         self.write_json(run / workers.STATE, {**json_object(run / workers.STATE), "owner_staff_id": parent.id})
         self.assertEqual(json_object(registry)["messagingSocketPath"], "")
 
-        with patch.object(herdr, "process_placement", wraps=herdr.process_placement) as placement:
+        with patch.object(pane_reader, "process_placement", wraps=pane_reader.process_placement) as placement:
             self.assertEqual(workers.live_unit_director(run), workers.LiveUnitDirector(parent.current_session, os.getpid()))
         placement.assert_called_once_with(os.getpid())
 
@@ -131,7 +132,7 @@ class DirectorResolutionTests(StaffTestCase):
         parent = unit_membership("demo", "builders")
         _ = self.session_record(parent.current_session, parent.name)
         run = self.worker_run("demo", "builders", parent.current_session)
-        with patch.object(herdr, "process_placement", return_value=herdr.UnprovedHerdrPlacement("placement denied")):
+        with patch.object(pane_reader, "process_placement", return_value=pane_reader.UnprovedHerdrPlacement("placement denied")):
             result = workers.live_unit_director(run)
             self.assertEqual(result, workers.UnknownUnitDirector("placement denied"))
             self.assertEqual(workers.run_has_live_director(run), result)
@@ -191,15 +192,23 @@ class DetachedWorkerSafetyTests(StaffTestCase):
         record = records / "linked-command.json"
         checkout = run / "phases" / "5" / "gate"
         checkout.mkdir(parents=True)
-        child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()",
-            "detached_runs.py", "supervise", str(linked / "detached_runs" / record.name)], stdin=subprocess.PIPE)
-        self.addCleanup(child.communicate, timeout=TEST_HANG_GUARD_SECS)
-        located = staff.set_worktree(parent.id, staff.PresentWorktree("natedev", checkout), expected=parent.worktree)
-        assert isinstance(located.worktree, staff.PresentWorktree)
-        write_text_atomic(record, json.dumps({"staff_id": member.id, "worker": member.name,
-                                              "status": "running", "pid": child.pid}))
-        self.assertEqual([entry[0] for entry in workers.live_detached_runs(run.resolve())], [record])
-        self.assertEqual(workers.protected_working_directories(run.resolve()), (located.worktree.path.resolve(),))
+        with process_supervisor.launch([
+            sys.executable, "-c", "import sys; sys.stdin.read()",
+            "detached_runs.py", "supervise", str(linked / "detached_runs" / record.name),
+        ], stdin=subprocess.PIPE) as child:
+            located = staff.set_worktree(parent.id, staff.PresentWorktree("natedev", checkout), expected=parent.worktree)
+            assert isinstance(located.worktree, staff.PresentWorktree)
+            write_text_atomic(record, json.dumps({"staff_id": member.id, "worker": member.name,
+                                                  "status": "running", "pid": child.pid}))
+            self.assertEqual([entry[0] for entry in workers.live_detached_runs(run.resolve())], [record])
+            self.assertEqual(workers.protected_working_directories(run.resolve()), (located.worktree.path.resolve(),))
+            started = process_start.process_start(child.pid)
+            assert isinstance(started, process_start.Started)
+            write_text_atomic(record, json.dumps({
+                "staff_id": member.id, "worker": member.name, "status": "running", "pid": 0,
+                "command_pid": child.pid, "command_group": os.getpgid(child.pid), "command_started": started.start,
+            }))
+            self.assertEqual(workers.protected_working_directories(run.resolve()), (located.worktree.path.resolve(),))
 
 
 if __name__ == "__main__":

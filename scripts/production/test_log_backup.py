@@ -10,10 +10,11 @@ import shutil
 import signal
 import socket
 from dataclasses import replace
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from types import FrameType
+from typing import NoReturn
 import subprocess
 
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -59,8 +60,10 @@ class LogBackupTests(unittest.TestCase):
                 backup_root = production_backup_root()
                 migrated = backup_root / owner.id / LEGACY_COPIES
 
-                def no_mirror(identity: staff.StaffId) -> log_backup.BackupMirror:
-                    raise AssertionError(f"{identity}: no Git history to publish")
+                def no_history(identities: object) -> NoReturn:
+                    raise AssertionError(f"{identities}: no Git history to publish")
+
+                no_mirror = log_backup.MacPeer(no_history, no_history, no_history)
 
                 cases = (("before migration", "running", 0, 1),
                          ("migration conflict", "running", 0, 2),
@@ -143,14 +146,21 @@ class LogBackupTests(unittest.TestCase):
             mirror.mkdir()
             _ = log_backup.git(mirror, "init", "--bare", "--initial-branch=main")
 
-            def measure(repack: bool) -> str:
-                if repack:
-                    _ = log_backup.git(mirror, "gc", "--no-prune")
+            def collect() -> None:
+                _ = log_backup.git(mirror, "gc", "--no-prune")
+
+            def measure(identities: Sequence[staff.StaffId]) -> str:
+                self.assertEqual(identities, [owner.id])
                 return log_backup.command("du", "-sk", str(mirror))
 
-            def destination(identity: staff.StaffId) -> log_backup.BackupMirror:
+            def all_ready(identities: Sequence[staff.StaffId]) -> log_backup.MirrorSetup:
+                return log_backup.MirrorSetup(frozenset(identities), {})
+
+            def bare_mirror(identity: staff.StaffId) -> log_backup.BackupMirror:
                 self.assertEqual(identity, owner.id)
-                return log_backup.BackupMirror(str(mirror), measure, lambda: None)
+                return log_backup.BackupMirror(str(mirror), collect)
+
+            destination = log_backup.MacPeer(bare_mirror, all_ready, measure)
 
             with isolated_staff_file(root / "staff.json", {}), patch.dict(os.environ, {"HOME": str(root)}):
                 owner = fixture_member("showrunner", name="backup-owner",
@@ -329,7 +339,9 @@ class MirrorSetupTests(unittest.TestCase):
             identities = [str(uuid.UUID(int=index)) for index in range(1, 4)]
             for identity in identities:
                 (root / identity).mkdir()
-            mirror = log_backup.BackupMirror("mac:backup.git", lambda _repack: "1\tmirror", lambda: None)
+            mirror = log_backup.BackupMirror("mac:backup.git", lambda: None)
+            peer = log_backup.MacPeer(lambda _identity: mirror, lambda ready: log_backup.MirrorSetup(frozenset(ready), {}),
+                                      lambda _identities: "1\tmirror")
             errors = io.StringIO()
 
             def checkout(identity: staff.StaffId) -> Path:
@@ -345,32 +357,107 @@ class MirrorSetupTests(unittest.TestCase):
                   redirect_stderr(errors), redirect_stdout(io.StringIO())):
                 for identity in identities:
                     (root / identity / "backup" / ".git").mkdir(parents=True)
-                result = log_backup.backup_all(root, root / "state", staff.StaffSnapshot(()), lambda _identity: mirror, 1000)
+                result = log_backup.backup_all(root, root / "state", staff.StaffSnapshot(()), peer, 1000)
         self.assertEqual(result, 0)
         self.assertEqual(len(pushes), 1)
         self.assertEqual(errors.getvalue().count("Mac mirror skipped"), 2)
 
-    def test_publish_prepares_the_mirror_before_the_push(self) -> None:
+    def test_one_mac_setup_call_and_one_size_call_cover_all_pushes(self) -> None:
         events: list[str] = []
 
-        def git(_repository: Path, *arguments: str) -> str:
+        def git(repository: Path, *arguments: str) -> str:
             if arguments[:1] == ("log",):
                 return "tip"
             if arguments[:1] == ("rev-list",):
                 return "1"
             if "push" in arguments:
-                events.append("push")
+                events.append(f"push {repository.name}")
+            return ""
+
+        def prepare(identities: Sequence[staff.StaffId]) -> log_backup.MirrorSetup:
+            events.append(f"prepare {len(identities)}")
+            return log_backup.MirrorSetup(frozenset(identities), {})
+
+        def measure(identities: Sequence[staff.StaffId]) -> str:
+            events.append(f"measure {len(identities)}")
+            return "\n".join(f"1\t{identity}" for identity in identities)
+
+        with TemporaryDirectory() as folder:
+            published = [(staff.StaffId(f"id{index}"), Path(folder) / f"repository{index}") for index in range(2)]
+            peer = log_backup.MacPeer(lambda _identity: log_backup.BackupMirror("mac:backup.git", lambda: None),
+                                      prepare, measure)
+            with (patch.object(log_backup, "_check_backup_checkout"), patch.object(log_backup, "git", side_effect=git),
+                  redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(log_backup.publish_all_mac(published, peer, 1000), 0)
+        self.assertEqual(events, ["prepare 2", "push repository0", "push repository1", "measure 2"])
+        self.assertEqual(output.getvalue(), "mac: 1\tid0\nmac: 1\tid1\n")
+
+    def test_a_failed_setup_stops_only_its_own_push(self) -> None:
+        pushes: list[str] = []
+        measured: list[Sequence[staff.StaffId]] = []
+
+        def git(repository: Path, *arguments: str) -> str:
+            if arguments[:1] == ("log",):
+                return "tip"
+            if arguments[:1] == ("rev-list",):
+                return "1"
+            if "push" in arguments:
+                pushes.append(repository.name)
             return ""
 
         with TemporaryDirectory() as folder:
-            repository = Path(folder)
-            (repository / ".git").mkdir()
-            mirror = log_backup.BackupMirror("mac:backup.git", lambda _repack: "1\tmirror",
-                                             lambda: events.append("prepare"))
+            home = Path(folder)
+            root = PurePosixPath("state/backups")
+            identities = [staff.StaffId(str(uuid.UUID(int=index))) for index in range(1, 4)]
+            (home / root).mkdir(parents=True)
+            # The symbolic link check refuses the second setup; the other two still run.
+            (home / root / identities[1]).symlink_to(home, target_is_directory=True)
+
+            def prepare(chosen: Sequence[staff.StaffId]) -> log_backup.MirrorSetup:
+                script = "\n".join(log_backup.isolated_setup(log_backup.mirror_setup(shlex.quote(folder), root, identity),
+                                                             identity) for identity in chosen)
+                ran = subprocess.run(("sh", "-c", script), capture_output=True, text=True, check=True)
+                return log_backup.read_mirror_setup(ran.stdout)
+
+            def measure(chosen: Sequence[staff.StaffId]) -> str:
+                measured.append(chosen)
+                return ""
+
+            peer = log_backup.MacPeer(lambda _identity: log_backup.BackupMirror("mac:backup.git", lambda: None),
+                                      prepare, measure)
+            published = [(identity, home / identity) for identity in identities]
             with (patch.object(log_backup, "_check_backup_checkout"), patch.object(log_backup, "git", side_effect=git),
-                  patch.object(log_backup, "command", return_value="1\tlocal"), patch("builtins.print")):
-                log_backup.publish(repository, mirror, 1000)
-        self.assertEqual(events, ["prepare", "push"])
+                  redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(log_backup.publish_all_mac(published, peer, 1000), 0)
+        self.assertEqual(pushes, [identities[0], identities[2]])
+        self.assertEqual(measured, [[identities[0], identities[2]]])
+        self.assertIn(f"{identities[1]}: Mac mirror: setup: log_backup: ", errors.getvalue())
+        self.assertIn("is a symbolic link", errors.getvalue())
+
+    def test_the_mac_steps_share_one_connection_that_closes_at_the_end(self) -> None:
+        commands: list[tuple[str, ...]] = []
+
+        def run(arguments: tuple[str, ...], env: object = None) -> subprocess.CompletedProcess[str]:
+            del env
+            commands.append(arguments)
+            return subprocess.CompletedProcess(arguments, 0, f"\n{log_backup.PEER_STATUS}0\n", "")
+
+        with patch.object(log_backup, "limited", side_effect=run), patch.object(log_backup, "step_timeout", return_value=600):
+            with log_backup.shared_connection("mac") as ssh:
+                peer = log_backup.mac_peer("mac", ssh)
+                identity = staff.StaffId(str(uuid.UUID(int=1)))
+                _ = peer.prepare([identity])
+                _ = peer.measure([identity])
+                mirror = peer.mirror(identity)
+                path = next(option for option in ssh if option.startswith("ControlPath="))
+                self.assertTrue(Path(path.removeprefix("ControlPath=")).parent.is_dir())
+        self.assertEqual(mirror.ssh, ssh)
+        self.assertIn("ControlMaster=auto", ssh)
+        self.assertIn("ControlPersist=600", ssh)
+        self.assertTrue(all(command[:len(ssh)] == ssh for command in commands[:2]))
+        self.assertEqual(commands[-1][-3:], ("-O", "exit", "mac"))
+        self.assertIn(path, commands[-1])
+        self.assertFalse(Path(path.removeprefix("ControlPath=")).parent.exists())
 
     def test_a_late_hourly_run_alerts_once_and_finishes(self) -> None:
         finished: list[int] = []

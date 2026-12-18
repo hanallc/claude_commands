@@ -270,6 +270,28 @@ _RULE_BODIES: dict[RuleRepositoryIdentity, ValidatedRuleHistory] = {}
 _RULE_BODIES_LOCK = threading.Lock()
 
 
+def _validated_rule_history(repo: Path, repository: RuleRepositoryIdentity) -> ValidatedRuleHistory:
+    with _RULE_BODIES_LOCK:
+        if repository not in _RULE_BODIES:
+            _RULE_BODIES[repository] = ValidatedRuleHistory(repo)
+        return _RULE_BODIES[repository]
+
+
+def historical_judgment_identity(blob: str, rule: Rule) -> str:
+    """Read the validated identity of one rule pin. An empty identity gives no proof."""
+    if blob == rule.blob:
+        return rule.judgment_identity
+    repo = next((parent for parent in rule.path.parents if (parent / ".git").exists()), None)
+    if repo is None:
+        return ""
+    try:
+        repository = RuleRepositoryIdentity.at(repo)
+        identity = _validated_rule_history(repo, repository).identity(blob, rule)
+        return identity if repository == RuleRepositoryIdentity.at(repo) else ""
+    except OSError:
+        return ""
+
+
 def judged_text_unchanged(judged_blob: str, rule: Rule, *, compared_blob: str = "") -> bool:
     """Whether validated snapshots differ only in canonical administrative lines.
 
@@ -285,10 +307,7 @@ def judged_text_unchanged(judged_blob: str, rule: Rule, *, compared_blob: str = 
         return False
     try:
         repository = RuleRepositoryIdentity.at(repo)
-        with _RULE_BODIES_LOCK:
-            if repository not in _RULE_BODIES:
-                _RULE_BODIES[repository] = ValidatedRuleHistory(repo)
-            history = _RULE_BODIES[repository]
+        history = _validated_rule_history(repo, repository)
         old = rule.judgment_identity if judged_blob == rule.blob else history.identity(judged_blob, rule)
         body = rule.judgment_identity if current == rule.blob else history.identity(current, rule)
         return bool(old and body and old == body and repository == RuleRepositoryIdentity.at(repo))
