@@ -319,6 +319,38 @@ def _unit_admission_kind(production: Production, name: str, record: staff.StaffS
     return staff.admission_kind("unit", name, parent_kind=production.owner.kind)
 
 
+def is_plan_path(remit: str) -> bool:
+    """A remit with no space that contains a slash or ends in .md is a plan path. Other words are a brief."""
+    return not any(character.isspace() for character in remit) and ("/" in remit or remit.endswith(".md"))
+
+
+def recorded_plan(production: Production, name: str, record: staff.StaffSnapshot, session: str | None, *,
+                  allow_namesakes: bool) -> PlanGiven | Standby:
+    """Read the launch mode from the unit record. A unit with no record waits on standby."""
+    member = checked_unit_member(production, name, record,
+                                 identity=session_staff.LiveSession(session) if session is not None
+                                 else session_staff.NO_SESSION,
+                                 allow_namesakes=allow_namesakes)
+    folder = default_worktree(production, name)
+    if isinstance(member, staff_sources.MemberFound) and isinstance(member.row.worktree, staff.PresentWorktree):
+        if session is not None and member.row.worktree.machine != remote.local_machine():
+            raise Refusal(f"unit {name}: resume worktree is on {member.row.worktree.machine}")
+        folder = member.row.worktree.path
+    try:
+        saved = unit_config.read(folder, cleanup=False)
+    except unit_config.ConfigRefused as error:
+        raise Refusal(str(error)) from error
+    if isinstance(saved, unit_config.ConfigMissing):
+        return Standby()
+    match saved.plan:
+        case unit_config.PlanFile(path):
+            return PlanGiven(relative_plan(production, str(path)))
+        case unit_config.StandbyPlan():
+            return Standby()
+        case unit_config.PermanentPlan():
+            return Standby(permanent=True)
+
+
 def launch_request(args: argparse.Namespace, *,
                    record: staff.StaffSnapshot | None = None, allow_namesakes: bool = False,
                    profile_snapshot: models_registry.RegistryEditBase | None = None) -> RequestedUnitLaunch:
@@ -338,61 +370,20 @@ def launch_request(args: argparse.Namespace, *,
         allow_namesakes = (bool(cast(str, args.profile))
                            or has_unit_launch_profile(production, name, record, profile_snapshot)
                            or unit_intent_path(production, name).exists())
-    given_plan = cast(str | None, args.plan)
-    given_brief = cast(str | None, args.brief)
-    standby = cast(bool, args.standby)
-    permanent = cast(bool, args.permanent)
-    if (not any((given_plan is not None, given_brief is not None, standby, permanent))
-            and (resumed is not None or attached is not None)):
-        member = checked_unit_member(production, name, record,
-                                     identity=session_staff.LiveSession(resumed or attached or ""),
-                                     allow_namesakes=allow_namesakes)
-        if not isinstance(member, staff_sources.MemberFound) or not isinstance(member.row.worktree, staff.PresentWorktree):
-            raise Refusal(f"unit {name}: resume needs a filled present worktree")
-        if member.row.worktree.machine != remote.local_machine():
-            raise Refusal(f"unit {name}: resume worktree is on {member.row.worktree.machine}")
-        saved = unit_config.read(member.row.worktree.path, cleanup=False)
-        if isinstance(saved, unit_config.ConfigMissing):
-            raise Refusal(saved.reason)
-        if isinstance(saved.plan, unit_config.PlanFile):
-            given_plan = str(saved.plan.path)
-        else:
-            standby = isinstance(saved.plan, unit_config.StandbyPlan)
-            permanent = isinstance(saved.plan, unit_config.PermanentPlan)
-    if not any((given_plan is not None, given_brief is not None, standby, permanent)):
-        member = checked_unit_member(production, name, record, allow_namesakes=allow_namesakes)
-        folder = (member.row.worktree.path if isinstance(member, staff_sources.MemberFound)
-                  and isinstance(member.row.worktree, staff.PresentWorktree)
-                  else default_worktree(production, name))
-        try:
-            saved = unit_config.read(folder, cleanup=False)
-        except unit_config.ConfigRefused as error:
-            raise Refusal(str(error)) from error
-        if isinstance(saved, unit_config.ConfigMissing):
-            raise Refusal(f"plan default is missing from {folder / '.unit.toml'}")
-        saved_plan = saved.plan
-        if isinstance(saved_plan, unit_config.PlanFile):
-            given_plan = str(saved_plan.path)
-        else:
-            standby = isinstance(saved_plan, unit_config.StandbyPlan)
-            permanent = isinstance(saved_plan, unit_config.PermanentPlan)
-    if sum((given_plan is not None, given_brief is not None, standby, permanent)) != 1:
-        raise Refusal("give exactly one of --plan, --brief, --standby, or --permanent")
+    remit = cast(str | None, args.remit)
     plan: PlanGiven | BriefGiven | Standby
-    if given_plan is not None:
-        plan = PlanGiven(relative_plan(production, given_plan))
-    elif given_brief is not None:
-        assert given_brief is not None
-        plan = BriefGiven(given_brief, stub_plan(production, name))
+    if remit is not None and remit.strip():
+        plan = (PlanGiven(relative_plan(production, remit)) if is_plan_path(remit)
+                else BriefGiven(remit, stub_plan(production, name)))
     else:
-        plan = Standby(permanent)
+        plan = recorded_plan(production, name, record, resumed or attached, allow_namesakes=allow_namesakes)
     identity = attached if attached is not None else resumed
     session_flag = "--attach" if attached is not None else "--resume"
     cwd = cast(str | None, args.cwd)
     if (identity is None) != (cwd is None):
         raise Refusal(f"{session_flag} and --cwd must be given together")
     if identity is not None and isinstance(plan, BriefGiven):
-        raise Refusal(f"{session_flag} requires --plan, --standby, or --permanent")
+        raise Refusal(f"{session_flag} cannot take a brief; give a plan path or no remit")
     session: NewSession | ResumedSession = (
         ResumedSession(identity, Path(cwd).expanduser().resolve(),
                        AttachRunningSession() if attached is not None else ResumeStoppedSession())
@@ -1236,7 +1227,8 @@ def preflight(request: RequestedUnitLaunch, selected: ClaudeLaunchAccount | Code
     if isinstance(existing, ExistingUnitRow):
         mode = recorded_mode(launch, existing.plan)
         if mode != launch.mode_name and not (mode == "brief" and isinstance(launch.plan, PlanGiven)):
-            retry = ["add_unit.py", "--production", production.name, launch.identity.unit, f"--{mode}"]
+            # A standby or permanent unit takes no remit; it reads its mode from its record.
+            retry = ["add_unit.py", "--production", production.name, launch.identity.unit]
             if mode == "plan":
                 retry.append(existing.plan)
             elif mode == "brief":
@@ -2697,10 +2689,8 @@ def _main(argv: list[str]) -> int:
     _ = parser.add_argument("--production", required=True)
     _ = parser.add_argument("--unit-type", choices=staff.UNIT_TYPES)
     _ = parser.add_argument("name")
-    _ = parser.add_argument("--plan")
-    _ = parser.add_argument("--brief")
-    _ = parser.add_argument("--standby", action="store_true")
-    _ = parser.add_argument("--permanent", action="store_true")
+    _ = parser.add_argument("remit", nargs="?",
+                            help="a plan path (no space, with a slash or .md) or brief words; none uses the unit record")
     _ = parser.add_argument("--port", type=int)
     _ = parser.add_argument("--responsibility", action="append", default=[], metavar="NAME")
     _ = parser.add_argument("--timeout", type=float, default=90.0)
