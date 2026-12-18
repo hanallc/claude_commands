@@ -449,17 +449,16 @@ Send feedback asks the showrunner to act on the text.
 Open feedback removes the row from every waiting count until the showrunner records its action.
 A direct link shows **The showrunner will act on this** without answer buttons.
 The recorded note shows **Showrunner: <note>**, and the row returns to the count.
-Feedback uses the existing question delivery record, retry budget, and startup recovery.
+Feedback uses the existing question delivery record and startup recovery.
 Works and Does not work save the text from **Comment, question or feedback** as their comment.
 The server retains its verdict rules for text that starts with `works` or `fine`.
 The server manages delivery; the page shows no delivery notes, links, or resend controls.
-The server reads `delivery_tries` and `delivery_pause_seconds` from `config/review_links.conf` when delivery starts.
-The initial values are 3 tries and a 5 second pause.
-Each round sends to all remaining recipients before one pause; later rounds retry only failed recipients.
+The server sends each message once to each recipient through `send.py`.
+`send.py` retries a failed relay up to `delivery_tries` times from `config/review_links.conf`, including the first send.
 A `QUEUED:` result counts as kept and needs no retry.
-After all tries fail, the server alerts the tab's showrunner once to pass the saved answer on by hand.
+After the send fails, the server alerts the tab's showrunner once to pass the saved answer on by hand.
 The server resolves every staff recipient ID to its current session for each send.
-At startup, the server scans the review lists and resumes pending records with the same retry budget.
+At startup, the server scans the review lists and resumes pending records.
 It ignores legacy page context and reads the current owner and production document through the same function as the browser.
 Recovery skips records that a live request owns.
 It ignores legacy failed records and preserves validation ownership and open questions.
