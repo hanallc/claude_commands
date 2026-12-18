@@ -253,6 +253,13 @@ class SaveFaultTests(unittest.TestCase):
         _ = faults.save_failed(faults.SavePage.STUDIO, "keeper/L2878", "offline", "a", now=NOW)
         self.assertIn("Card: keeper/L2878.", self.alert(0))
 
+    def test_a_console_page_alert_names_the_page_and_no_card(self) -> None:
+        notice = faults.save_failed(faults.SavePage.ACCOUNTS, "", "Not saved: HTTP 503", "a", now=NOW)
+        self.assertEqual(notice, {"save_fault": "Save failed at Jun 03, 2026, 08:00 EDT; sent to receiver",
+                                  "alert_pending": False})
+        self.assertIn("Page: Accounts.", self.alert(0))
+        self.assertNotIn("Card:", self.alert(0))
+
     def test_load_names_the_stage_source_and_error_class_only(self) -> None:
         error = PermissionError(13, "private value")
         sources = review_items.ReviewSourceStamps(faults.file_source_failure)
