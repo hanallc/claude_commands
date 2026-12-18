@@ -270,6 +270,14 @@ class SaveFaultTests(unittest.TestCase):
         self.assertNotIn("private value", self.alert(0))
         self.assertNotIn("report is unreadable", self.alert(0))
 
+    def test_load_names_the_machine_that_staff_did_not_reach(self) -> None:
+        sources = review_items.ReviewSourceStamps(faults.file_source_failure)
+        with patch.object(review_items, "state_root", return_value=record_store.state_root()):
+            sources.skipped(Path("/tmp/hana.md"), "C144", staff.StaffUnreachable("natedev"), stage="change assignment")
+        self.assertIn("Stage: change assignment. Error: StaffUnreachable.", self.alert(0))
+        self.assertIn("natedev not reached.", self.alert(0))
+        self.assertNotIn("Check the failed operation on the page.", self.alert(0))
+
     def test_damaged_state_does_not_stop_a_save_or_a_new_alert(self) -> None:
         root = record_store.state_root() / ".review-save-faults"
         root.mkdir()
