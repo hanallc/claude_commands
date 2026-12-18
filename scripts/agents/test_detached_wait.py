@@ -3,6 +3,7 @@
 from collections.abc import Generator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
+import ctypes
 import fcntl
 import json
 import os
@@ -26,7 +27,8 @@ from scripts.lib import conf, module_budget, process_group, process_start
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lint.memory_test_support import copy_config_file_fixture
-from scripts.message.process_test_support import fixture_descendant_programs
+from scripts.message import darwin_test_processes
+from scripts.message.process_test_support import OWNERS, direct_children, fixture_descendant_programs
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 
@@ -53,6 +55,75 @@ def fixture_launchers() -> Generator[None]:
 
         with patch.object(subprocess, "Popen", new=launch):
             yield
+
+
+def wait_for_launchers(directory: str, before: dict[int, process_start.ProcessStart]) -> None:
+    """Check again after each generation exits. A launcher can leave a standby or a retry."""
+    deadline = time.monotonic() + 30
+    while True:
+        if sys.platform == "linux":
+            children = direct_children()
+        else:
+            children = {pid for pid in darwin_test_processes.user_processes()
+                        if pid != os.getpid() and darwin_test_processes.has_owner(pid, directory)}
+        found = False
+        for pid in children:
+            identity = process_start.process_start(pid)
+            if isinstance(identity, process_start.Unreadable):
+                raise AssertionError(f"Cannot identify waiter or finisher {pid}: {identity.reason}")
+            if isinstance(identity, process_start.Gone):
+                continue
+            original = before.get(pid)
+            if isinstance(original, (process_start.Started, process_start.Zombie)) and original.start == identity.start:
+                continue
+            name = f"waiter or finisher PID {pid} started {identity.start} in {directory}"
+            if isinstance(identity, process_start.Started):
+                found = True
+                try:
+                    with process_group.watch_process_exit(pid, name) as exited:
+                        if process_start.process_start(pid) != identity:
+                            continue
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(name, 30)
+                        exited(remaining)
+                except ProcessLookupError:
+                    continue
+                except subprocess.TimeoutExpired as error:
+                    command = detached_run_process.process_args(pid)
+                    raise AssertionError(f"Still alive after 30 seconds: {name}, {str(command)[-250:]}") from error
+            try:
+                if sys.platform == "linux" and os.waitpid(pid, os.WNOHANG)[0]:
+                    found = True
+            except ChildProcessError:
+                pass  # The cleanup thread owns the exit status.
+        if not found:
+            return
+
+
+@contextmanager
+def waiter_directory(*, prefix: str) -> Generator[str]:
+    """Keep the directory until the waiter and all detached finishers exit."""
+    with tempfile.TemporaryDirectory(prefix=prefix, dir="/tmp") as directory, ExitStack() as cleanup:
+        before: dict[int, process_start.ProcessStart] = {}
+        if sys.platform == "linux":
+            # Adopt the shell's orphan launcher even before it calls exec.
+            libc = ctypes.CDLL(None, use_errno=True)
+            previous = ctypes.c_int()
+            # PR_GET_CHILD_SUBREAPER and PR_SET_CHILD_SUBREAPER in the Linux ABI.
+            if libc.prctl(37, ctypes.byref(previous), 0, 0, 0) != 0:
+                raise OSError(ctypes.get_errno(), "cannot read child adoption state")
+            if not previous.value:
+                if libc.prctl(36, 1, 0, 0, 0) != 0:
+                    raise OSError(ctypes.get_errno(), "cannot adopt the detached finisher")
+                _ = cleanup.callback(libc.prctl, 36, 0, 0, 0, 0)
+            before = {pid: process_start.process_start(pid) for pid in direct_children()}
+        else:
+            # macOS reparents the launcher to launchd. Keep a private marker across exec.
+            marker = os.environ.get(OWNERS, "") + ":" + directory
+            cleanup.enter_context(patch.dict(os.environ, {OWNERS: marker}))
+        _ = cleanup.callback(wait_for_launchers, directory, before)
+        yield directory
 
 
 class DetachedWaitTests(unittest.TestCase):
@@ -101,7 +172,7 @@ class DetachedWaitTests(unittest.TestCase):
                 self.check_waiter(locale)
 
     def check_waiter(self, locale: str | None) -> None:
-        with tempfile.TemporaryDirectory(prefix="waiter-", dir="/tmp") as directory:
+        with waiter_directory(prefix="waiter-") as directory:
             root = Path(directory)
             environment = {**os.environ, **private_run_roots(root), "BUILDLOG_SCOPE": "0"}
             _ = environment.pop("LC_ALL", None)
@@ -212,7 +283,7 @@ class DetachedWaitTests(unittest.TestCase):
                 self.check_verify_waiter_stop(number, command)
 
     def check_verify_waiter_stop(self, number: signal.Signals, command: str) -> None:
-        with tempfile.TemporaryDirectory(prefix="waiter-pin-", dir="/tmp") as directory:
+        with waiter_directory(prefix="waiter-pin-") as directory:
             root = Path(directory)
             pin = root / "verify-scripts.fixture"
             source = root / "source"
@@ -848,7 +919,7 @@ raise SystemExit(detached_runs.main(sys.argv[1:]))
         return path
 
     def check_folder_finisher(self, *, interrupt: bool) -> None:
-        with tempfile.TemporaryDirectory(prefix="waiter-", dir="/tmp") as directory:
+        with waiter_directory(prefix="waiter-") as directory:
             root = Path(directory)
             queue = root / "state" / detached_runs.FINISH_QUEUE_NAME
             queue.mkdir(parents=True)
@@ -927,7 +998,7 @@ raise SystemExit(detached_runs.main(sys.argv[1:]))
             self.fail(f"{error}\n{logs}\n{getattr(self, 'seen_dbg', '')}")
 
     def test_director_start_module_budget(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="waiter-", dir="/tmp") as directory:
+        with waiter_directory(prefix="waiter-") as directory:
             root = Path(directory)
             environment = {**os.environ, **private_run_roots(root), "BUILDLOG_SCOPE": "0"}
             with isolated_staff_file(root / "staff.json", environment):
