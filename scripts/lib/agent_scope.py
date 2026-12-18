@@ -278,12 +278,17 @@ def _protected_move(scope: Path, limits: list[str]) -> None:
                 _ = signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
 
-def _move_scope(scope: Path, limits: list[str], dry_run: bool, caller: Path) -> None:
+def _move_scope(scope: Path, limits: list[str], dry_run: bool, caller: Path, *, named: bool) -> None:
+    def skip(reason: str) -> None:
+        if named:
+            _report_refusal(f"skipped: {reason}", scope.name)
+
     members = _members(scope)
     if caller.is_relative_to(scope) or os.getpid() in members:
         print(f"agent_scope: {scope.name}: skipped the caller's scope", file=sys.stderr)
         return
     if not members:
+        skip("no running processes")
         return
     result = _run(["systemctl", "--user", "show",
                    "--property=SubState,Slice,ControlGroup,OOMPolicy,ActiveEnterTimestamp",
@@ -291,14 +296,23 @@ def _move_scope(scope: Path, limits: list[str], dry_run: bool, caller: Path) -> 
     if result.returncode:
         if _members(scope):
             raise OSError(failure_detail(result, lines=1))
+        skip("no running processes")
         return
     info = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
     expected = "/" + str(scope.relative_to(process_stop.SYSTEM_CGROUP_ROOT))
-    if (info.get("SubState") != "running" or info.get("OOMPolicy") != "stop"
-            or info.get("Slice") != scope.parent.name or info.get("ControlGroup") != expected):
+    if info.get("SubState") != "running":
+        skip("the scope is not running")
+        return
+    if info.get("Slice") != scope.parent.name or info.get("ControlGroup") != expected:
+        if named:
+            raise OSError("not a pane scope in the agents slice")
+        return
+    if info.get("OOMPolicy") != "stop":
+        skip(f"OOMPolicy={info.get('OOMPolicy', 'unknown')}")
         return
     pids = _members(scope)
     if not pids:
+        skip("no running processes")
         return
     if os.getpid() in pids:
         print(f"agent_scope: {scope.name}: skipped the caller's scope", file=sys.stderr)
@@ -309,7 +323,7 @@ def _move_scope(scope: Path, limits: list[str], dry_run: bool, caller: Path) -> 
     _protected_move(scope, limits)
 
 
-def migrate_oom(*, dry_run: bool) -> int:
+def migrate_oom(*, dry_run: bool, scope_name: str | None = None) -> int:
     """Move each running pane with OOMPolicy=stop to a new scope that survives an OOM kill."""
     if sys.platform != "linux":
         return 0
@@ -323,15 +337,20 @@ def migrate_oom(*, dry_run: bool) -> int:
             if result is file_lock.LockResult.BUSY:
                 _report_refusal(f"another migration holds {lock}")
                 return 1
-            return _migrate_locked(dry_run=dry_run)
+            return _migrate_locked(dry_run=dry_run, scope_name=scope_name)
     except (OSError, conf.Unusable, UnicodeError, subprocess.TimeoutExpired) as error:
         _report_refusal(str(error))
         return 1
 
 
-def _migrate_locked(*, dry_run: bool) -> int:
+def _migrate_locked(*, dry_run: bool, scope_name: str | None = None) -> int:
     settings = conf.read("codex_daemon")
     scopes = _scopes(agents_slice(settings))
+    if scope_name is not None:
+        scopes = [scope for scope in scopes if scope.name == scope_name]
+        if not scopes or not _PANE_SCOPE_NAME.fullmatch(scope_name):
+            _report_refusal(f"{scope_name!r} is not a pane scope in the agents slice")
+            return 1
     caller = process_stop.SYSTEM_CGROUP_ROOT / process_stop.cgroup_path(os.getpid()).relative_to("/")
     limits = agent_memory_properties(settings, runtime=True)
     status = 0
@@ -355,7 +374,7 @@ def _migrate_locked(*, dry_run: bool) -> int:
             status = 1
     for scope in candidates:
         try:
-            _move_scope(scope, limits, dry_run, caller)
+            _move_scope(scope, limits, dry_run, caller, named=scope_name is not None)
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:
             _report_refusal(str(error), scope.name)
             status = 1
@@ -384,21 +403,29 @@ def apply() -> int:
 
 def main(argv: list[str]) -> int:
     """Start a command in an agent scope or update the running scopes."""
-    if argv in (["migrate-oom"], ["migrate-oom", "--dry-run"]):
-        return migrate_oom(dry_run="--dry-run" in argv)
-    if argv == ["apply"]:
-        return apply()
-    if argv == ["apply-current"]:
-        apply_current()
-        return 0
-    if len(argv) < 3 or argv[:2] != ["run", "--"]:
-        print("usage: agent_scope.py {apply | apply-current | migrate-oom [--dry-run] | run -- <command> [args...]}", file=sys.stderr)
-        return 2
+    match argv:
+        case ["migrate-oom"] | ["migrate-oom", "--dry-run"]:
+            return migrate_oom(dry_run="--dry-run" in argv)
+        case ["migrate-oom", "--scope", name]:
+            return migrate_oom(dry_run=False, scope_name=name)
+        case ["migrate-oom", "--dry-run", "--scope", name]:
+            return migrate_oom(dry_run=True, scope_name=name)
+        case ["apply"]:
+            return apply()
+        case ["apply-current"]:
+            apply_current()
+            return 0
+        case ["run", "--", command, *args]:
+            pass
+        case _:
+            print("usage: agent_scope.py {apply | apply-current | migrate-oom [--dry-run] [--scope <name>] "
+                  + "| run -- <command> [args...]}", file=sys.stderr)
+            return 2
     prefix, reason = agent_scope_prefix()
     if not prefix:
         print(f"agent_scope: no agent scope: {reason}", file=sys.stderr)
         return 1
-    os.execvp(prefix[0], [*prefix, *argv[2:]])
+    os.execvp(prefix[0], [*prefix, command, *args])
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ from typing import override
 import unittest
 from unittest.mock import patch
 
-from scripts.lib import agent_scope, conf, process_stop
+from scripts.lib import agent_scope, conf, file_lock, process_stop
 
 
 def _memory(swap_gib: str = "2") -> str:
@@ -278,6 +278,68 @@ class MigrateAgentScopesTests(unittest.TestCase):
             self.assertIn(limit.replace("=", " t "), " ".join(bus))
         self.assertEqual(start[-1], bus[bus.index("StartTransientUnit") + 2])
         self.assertEqual((old / "cgroup.procs").read_text(), "")
+
+    def test_scope_moves_only_the_named_pane(self) -> None:
+        other = self.pane("old.scope", "42")
+        target = self.pane("working.scope", "43")
+        frozen = self.pane("owned.scope", "44")
+        _ = (frozen / "cgroup.events").write_text("frozen 1")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(agent_scope.main(["migrate-oom", "--scope", target.name]), 0)
+        self.assertEqual((target / "cgroup.procs").read_text(), "")
+        self.assertEqual((other / "cgroup.procs").read_text(), "42")
+        self.assertEqual((frozen / "cgroup.events").read_text(), "frozen 1")
+        self.assertEqual(sum(command[0] == "busctl" for command in self.writes), 1)
+
+    def test_scope_refuses_unknown_and_non_pane_names(self) -> None:
+        pane = self.pane("old.scope", "42")
+        custom = self.scope("custom.scope", "43")
+        outside = self.pane("other.scope", "44")
+        for name in ("run-p999-i123.scope", custom.name, outside.name, "../" + pane.name):
+            with self.subTest(name=name), redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(agent_scope.main(["migrate-oom", "--scope", name]), 1)
+                self.assertIn(name, errors.getvalue())
+                self.assertEqual(self.writes, [])
+
+    def test_scope_refuses_a_busy_lock(self) -> None:
+        pane = self.pane("old.scope", "42")
+        lock = self.root / "agent-scope-migrate-oom.lock"
+        with (file_lock.exclusive(lock, wait=False), redirect_stderr(io.StringIO()) as errors,
+              patch.object(agent_scope, "_scopes") as scan):
+            self.assertEqual(agent_scope.main(["migrate-oom", "--scope", pane.name]), 1)
+        self.assertIn(str(lock), errors.getvalue())
+        scan.assert_not_called()
+        self.assertEqual(self.writes, [])
+
+    def test_scope_dry_run_lists_only_the_named_pane(self) -> None:
+        _ = self.pane("old.scope", "42")
+        target = self.pane("working.scope", "43")
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(agent_scope.main(["migrate-oom", "--dry-run", "--scope", target.name]), 0)
+        line, = output.getvalue().splitlines()
+        self.assertTrue(line.startswith(target.name + "  "))
+        self.assertEqual(self.writes, [])
+
+    def test_scope_reports_each_skip_reason(self) -> None:
+        for scenario, members, reason in (("empty.scope", "", "no running processes"),
+                                          ("safe.scope", "42", "OOMPolicy=continue"),
+                                          ("caller.scope", str(os.getpid()), "caller")):
+            pane = self.pane(scenario, members)
+            with self.subTest(scenario=scenario), redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(agent_scope.main(["migrate-oom", "--scope", pane.name]), 0)
+                line, = errors.getvalue().splitlines()
+                self.assertIn(pane.name, line)
+                self.assertIn("skipped", line)
+                self.assertIn(reason, line)
+                self.assertEqual(self.writes, [])
+
+    def test_scope_reports_move_failure(self) -> None:
+        pane = self.pane("bad.scope", "42")
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(agent_scope.main(["migrate-oom", "--scope", pane.name]), 1)
+        self.assertIn(pane.name, errors.getvalue())
+        self.assertIn("refused", errors.getvalue())
+        self.assertEqual((pane / "cgroup.freeze").read_text(), "0")
 
     def test_second_command_refuses_before_recovery_in_both_modes(self) -> None:
         pane = self.pane("old.scope", "42")
