@@ -4930,8 +4930,13 @@ def deliver_go_no(closed: GoNo) -> None:
             + "Drop this step. Do not do it.")
     failures = change_page.send_once(change_page.SENDER, (staff.StaffId(team),), text,
                                      key=change_page.review_delivery_key(source, item.id, ask.ask_id + "-no"))
-    for failure in failures:
-        print(f"review-links List No {item.id}: not sent to {failure.recipient}", file=sys.stderr)
+    failed = [failure for failure in failures if not isinstance(failure, change_page.UnconfirmedDelivery)]
+    if failed:
+        print(f"review-links List No {item.id}: not sent to {team}", file=sys.stderr)
+        owners = tuple(owner.id for owner in alert_showrunners(item, staff.snapshot()) if owner.id != team)
+        _ = change_page.alert_delivery_failures(failed, 1, source=source, row=item.id, message=text,
+                                                recipients=owners, attempt=ask.ask_id + "-no",
+                                                title="List No needs attention")
 
 
 def saved_go_words(root: Path, ledger: Path, body: str) -> str:

@@ -2706,6 +2706,7 @@ class UnprovedDelivery:
     """The sender answered, but its answer does not prove that the session has the words."""
 
     reason: str
+    held: bool = False
 
 
 ConsoleWordsOutcome = send_result.ConfirmedSendOutcome | send_result.UnconfirmedSendOutcome | UnprovedDelivery
@@ -2730,7 +2731,7 @@ def console_words_outcome(recipient: str, sender: str, message: str, key: str, r
             if accept_handoff:
                 return outcome, error
             if wait is not send_result.HandoffWait.QUEUED:
-                return UnprovedDelivery("The message is still held."), error
+                return UnprovedDelivery("The message is still held.", held=True), error
         detail = header.detail.partition(": ")[2] if header.detail.startswith("on ") else header.detail
         if header.outcome == "failed" and relay_failed(detail):
             raise FinalSendFailure(detail)
@@ -3371,9 +3372,11 @@ def send_once(sender: str, recipients: tuple[staff.StaffId, ...], message: str |
                 ended.append(DeliveryFailure(target, str(error)))
             else:
                 failures.append(failure(target, str(error)))
-    if failures:
-        delivery_stops.record(1, f"Review delivery {key}", len(failures))
-    return failures + ended
+    failures.extend(ended)
+    for missed in failures:
+        if not isinstance(missed, UnconfirmedDelivery):
+            delivery_stops.record(1, f"Review delivery {key}", 1)
+    return failures
 
 
 def staff_showrunner(owner: staff.StaffId, members: staff.StaffSnapshot) -> tuple[staff.StaffRow, ...]:
@@ -4105,6 +4108,7 @@ def alert_delivery_failures(failures: list[DeliveryFailure], tries: int, *, sour
             if question:
                 raise
             print(f"review-links delivery alert {row}: {error}", file=sys.stderr)
+    question_error: Exception | None = None
     for failure in failures:
         alert = delivery_failure_alert(failure, tries, source, row, message, title)
         targets = tuple(route for route in routes if alert_route_allowed(route, failure.recipient))
@@ -4121,11 +4125,12 @@ def alert_delivery_failures(failures: list[DeliveryFailure], tries: int, *, sour
                 if not isinstance(send_to_staff(route.staff_id, SENDER, route.message(alert), key=key,
                                                 purpose="alert"), DeliveryUnconfirmed):
                     reached = True
-            except errors as failure:
+            except errors as error:
                 if question:
-                    raise
-                print(f"review-links delivery alert {row}: " + " ".join(str(failure).splitlines()), file=sys.stderr)
-                return reached
+                    question_error = error
+                print(f"review-links delivery alert {row}: " + " ".join(str(error).splitlines()), file=sys.stderr)
+    if question_error is not None:
+        raise question_error
     return reached
 
 

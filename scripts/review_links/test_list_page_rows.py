@@ -1085,6 +1085,19 @@ class ListPageTests(ListPageFixture):
         self.assertIn(f'data-go-card="{ask.ask_id}"', markup)
         self.assertIn("alpha-copy, a standalone session", re.sub(r"<[^>]+>", "", without_role_colors(markup)))
 
+    def test_failed_no_alerts_the_showrunner(self) -> None:
+        item = self.add("Push the branch")
+        ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id,
+                               what="Push the branch.", why="The push needs approval.", config=False,
+                               requester=MORTY.id, source="morty", details=list_records.GoRequestDetails(OTHER.id, "Push."))
+        closed = the_list.close_go_no(MORTY.id, item.id, ask.ask_id, source="nate")
+        with (patch.object(change_page, "send_to_staff", side_effect=[OSError("offline"), change_page.DeliveryConfirmed()]) as sender,
+              redirect_stderr(io.StringIO())):
+            list_page.deliver_go_no(list_page.GoNo(MORTY.id, item, closed))
+        self.assertEqual([attempt.args[0] for attempt in sender.call_args_list], [OTHER.id, OWNER.id])
+        self.assertEqual(sender.call_args.kwargs["purpose"], "alert")
+        self.assertIn("Drop this step.", cast(str, sender.call_args.args[2]))
+
     def test_go_requests_show_in_the_studio_box_and_no_closes_one(self) -> None:
         # List 678: open Go requests show oldest first in a box above the filters. Needs me does not count them.
         newer = self.add("Merge the needsme unit", number=1)
@@ -1119,8 +1132,10 @@ class ListPageTests(ListPageFixture):
         with self.assertRaisesRegex(ValueError, "no longer open"):
             _ = list_page.save_go_no(root, body)
         with (patch.object(change_page, "send_to_staff", side_effect=OSError("offline")) as delivery,
+              patch.object(change_page, "alert_delivery_failures") as alert,
               redirect_stderr(io.StringIO()) as errors):
             list_page.deliver_go_no(closed)
+        alert.assert_called_once()
         delivery.assert_called_once()
         self.assertIn("not sent to", errors.getvalue())
         self.assertEqual(delivery.call_args.args[0], OTHER.id)

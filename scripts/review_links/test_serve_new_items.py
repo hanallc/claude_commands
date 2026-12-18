@@ -6360,12 +6360,18 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertIn(producer, cast(str, alert.call_args.args[2]))
 
     def test_exhausted_notice_alerts_and_sends_the_other_notice(self) -> None:
+        self.check_exhausted_notice(send_result.OutcomeHeader("sent", "", ""))
+
+    def test_kept_notice_needs_no_alert_after_an_exhausted_relay(self) -> None:
+        self.check_exhausted_notice(send_result.OutcomeHeader("kept", "The sender has the words.", ""))
+
+    def check_exhausted_notice(self, other: send_result.OutcomeHeader) -> None:
         from scripts.message.send import RELAY_FAILED
         from scripts.review_links import delivery_stops
 
         body, producer, showrunner, receipt = self.scheduled_notice_fixture()
         failed = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("failed", RELAY_FAILED, ""))
-        sent = send_result.ConfirmedSendOutcome(send_result.OutcomeHeader("sent", "", ""))
+        sent = send_result.ConfirmedSendOutcome(other)
         with (patch.object(unrouted_alert, "message_outcome", side_effect=[(failed, RELAY_FAILED), (sent, "")]) as send,
               patch.object(delivery_stops, "record") as stop,
               patch.object(unrouted_alert, "send_message") as alert):

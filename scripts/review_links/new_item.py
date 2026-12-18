@@ -958,9 +958,11 @@ def _deliver_scheduled_notice(notice: review_submissions.ListAssignmentNotice, i
         error = str(failure)
     else:
         if isinstance(outcome, change_page.UnprovedDelivery):
+            if outcome.held:
+                return True
             error = outcome.reason
         elif isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome in {
-                "sent", "queued", "skipped"}:
+                "sent", "queued", "kept", "skipped"}:
             return True
     print(f"new_item: {identity} notice to {notice.recipient}: {error}", file=sys.stderr)
     return False

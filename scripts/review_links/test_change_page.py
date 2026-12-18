@@ -2953,6 +2953,20 @@ class ChangePageTests(unittest.TestCase):
         transport.assert_called_once_with(f"staff:{member.id}", "fixture", "Saved words.", "saved-action",
                                           member.id, staff_delivery=True, urgent=True)
 
+    def test_failed_alert_does_not_stop_the_next_alert(self) -> None:
+        failures = [change_page.DeliveryFailure(staff.StaffId(name), "offline") for name in ("producer", "owner")]
+        outcomes = [change_page.FinalSendFailure(send.RELAY_FAILED), change_page.DeliveryConfirmed()]
+        with (patch.object(change_page, "send_to_staff", side_effect=outcomes) as sender,
+              redirect_stderr(StringIO()) as journal):
+            reached = change_page.alert_delivery_failures(
+                failures, 1, source=self.review_list, row="C1", message="Saved answer",
+                recipients=(staff.StaffId("another-showrunner"),), attempt="fixture")
+        self.assertIn(send.RELAY_FAILED, journal.getvalue())
+        self.assertEqual(sender.call_count, 2)
+        for attempt, failure in zip(sender.call_args_list, failures, strict=True):
+            self.assertIn(f"Recipient: {failure.recipient}", cast(str, attempt.args[2]))
+        self.assertTrue(reached)
+
     def test_an_alert_that_stays_pending_has_not_reached_anyone(self) -> None:
         failure = change_page.DeliveryFailure(staff.StaffId("page-owner"), "recipient is offline")
         for result, reached in ((change_page.DeliveryUnconfirmed(), False), (change_page.DeliveryConfirmed(), True)):

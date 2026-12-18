@@ -2283,8 +2283,8 @@ def deliver_list_notices(root: Path, draft_id: new_item_dialog.ScheduledDraftId,
             if deliver(notice, saved.id, f"new-item:{draft_id.value}:{notice.role}"):
                 saved = replace(saved, confirmed=(*saved.confirmed, notice.recipient))
                 _write_location(receipt, saved)
-        if saved.pending_notices:
-            delivery_stops.record(1, f"New item notice {draft_id.value}", len(saved.pending_notices))
+        for missed in saved.pending_notices:
+            delivery_stops.record(1, f"New item notice {draft_id.value}:{missed.role}", 1)
         for notice in saved.pending_notices:
             unrouted_alert.notify(
                 root, f"List of {saved.claim.keeper}", {"#": saved.id, "Change": notice.text},

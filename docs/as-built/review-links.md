@@ -3237,7 +3237,8 @@ Each card shows:
 
 Go sends a signed POST to `/console/list-go`, as the row Go did. The card changes to the “Go sent to” line.
 No sends a signed POST to `/console/list-go-no`. `the_list.close_go_no` closes the request.
-The server then tells the team (or the target when the request has no team) to drop the step.
+The server tells the team to drop the step. If the request has no team, the server tells the target.
+If delivery fails, the server alerts the item owner’s showrunner unless that showrunner was the failed recipient.
 The card changes to “No sent to <agent>. The team drops this step.” The next refresh drops the card.
 The Show line says “Go requests are not counted here and do not show in this list.” while a request is open.
 The List projection keeps What and Why of an open Go request, so the box needs no full read of the record.
@@ -5227,8 +5228,10 @@ The scripts read `config/review_links.conf` through `scripts/lib/conf.py` when e
 `snapshot_sweep_seconds` and `tailscale_check_seconds` control the server checks.
 `snapshot_allocation_tries` limits folder allocation attempts.
 `delivery_tries` limits relay attempts in `send.py`. Review makes one call per recipient.
-When the last try leaves recipients, `review_links/delivery_stops.py` writes one line to the shared limit record (`limit_stops.py --since` shows it, List 1124).
-It names the send and counts the recipients not reached.
+For each final failure in `send_once`, `review_links/delivery_stops.py` writes one line to the shared limit record (List 1124).
+Use `limit_stops.py --since` to read the record.
+The server records each failed scheduled notice separately. It excludes kept and queued notices.
+The server tries each alert even if an earlier alert fails.
 `feedback_rows` sets the textarea height from 1 to 20 rows and starts at 5.
 `undo_seconds` sets how long a send waits for Undo, from 0 to 60 seconds, and starts at 10. Zero turns Undo off. Each send reads it.
 Each picture delete reads `undo_seconds.remove`. It accepts 1 to 60 seconds and starts at 5.

@@ -457,7 +457,7 @@ The server calls `send.py` once per recipient.
 For an unconfirmed relay, `send.py` counts the first send and later attempts up to `delivery_tries` in `config/review_links.conf`.
 Later attempts check for a receipt without another relay.
 `send.py` does not retry an ordinary failure.
-A `QUEUED:` result counts as kept and needs no retry.
+The sender keeps messages with a `QUEUED:` or `KEPT:` result. These messages need no alert.
 After the send fails, the server alerts the tab's showrunner once to pass the saved answer on by hand.
 The server resolves every staff recipient ID to its current session for each send.
 At startup, the server scans the review lists and resumes pending records.

@@ -466,6 +466,7 @@ For Review, `send.py` counts unconfirmed relay attempts up to `delivery_tries` i
 The default is three attempts, including the first send.
 `send.py` does not retry an ordinary failure.
 The Review server alerts the showrunner after an ordinary failure or when the relay reaches the limit.
+A `KEPT` or `QUEUED` result needs no failure alert.
 Other sends allow `result_push_retries` from `detached_runs.conf` after the first send.
 The sender counts an older claim without a count as one send.
 At the limit, the sender saves a resolved failure and blocks later sends for that key and recipient.

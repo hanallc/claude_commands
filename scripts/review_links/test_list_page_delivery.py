@@ -759,6 +759,14 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                                             done_page))
 
     def test_repair_alerts_only_the_failed_producer_when_the_owner_is_held(self) -> None:
+        self.check_failed_producer(OSError("The producer is unavailable."))
+
+    def test_exhausted_relay_records_one_stop_with_a_held_owner(self) -> None:
+        from scripts.message.send import RELAY_FAILED
+
+        self.check_failed_producer(change_page.FinalSendFailure(RELAY_FAILED))
+
+    def check_failed_producer(self, failure: Exception) -> None:
         from scripts.review_links import delivery_stops
 
         item = self.file_repaired_report("Check the menu")
@@ -767,7 +775,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
         def send(recipient: staff.StaffId, *_args: str, **_options: str) -> change_page.DeliveryOutcome:
             if recipient == DWIGHT.id:
-                raise OSError("The producer is unavailable.")
+                raise failure
             return change_page.DeliveryUnconfirmed(held=True)
 
         with (patch.object(change_page, "send_to_staff", side_effect=send) as sender,
@@ -778,7 +786,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         self.assertCountEqual([attempt.args[0] for attempt in sender.call_args_list], [DWIGHT.id, OWNER.id])
         stop.assert_called_once_with(1, mock.ANY, 1)
         alert.assert_called_once()
-        self.assertEqual(alert.call_args.args[0], [change_page.DeliveryFailure(DWIGHT.id, "The producer is unavailable.")])
+        self.assertEqual(alert.call_args.args[0], [change_page.DeliveryFailure(DWIGHT.id, str(failure))])
         self.assertIsInstance(outcome, change_page.FailedDelivery)
 
     def test_repair_feedback_recovers_after_pending_or_partial_delivery(self) -> None:
