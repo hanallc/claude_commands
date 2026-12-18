@@ -257,6 +257,12 @@ class DispatchPrompt:
     include_stage_two: bool = False
 
 
+def _message_content(text: str) -> str:
+    if text.startswith(SCRIPT_ENVELOPE_START) and text.endswith(SCRIPT_ENVELOPE_END):
+        return text.removeprefix(SCRIPT_ENVELOPE_START).removesuffix(SCRIPT_ENVELOPE_END).strip()
+    return text
+
+
 def _prompt_names_completion(text: str, completion_id: str) -> bool:
     return (f"End your final reply with DONE {completion_id}." in text
             or f"End your final reply with this line alone: DONE {completion_id}\n" in text)
@@ -303,9 +309,7 @@ class _TranscriptReceiptState:
         self.received.update(self.turn_results)
         self.latest_reply = NoTranscriptTurn.UNRECORDED
         self.result_message = NoTranscriptTurn.UNRECORDED
-        content = text
-        if text.startswith(SCRIPT_ENVELOPE_START) and text.endswith(SCRIPT_ENVELOPE_END):
-            content = text.removeprefix(SCRIPT_ENVELOPE_START).removesuffix(SCRIPT_ENVELOPE_END).strip()
+        content = _message_content(text)
         first, _, body = content.partition("\n")
         is_result = first.startswith("Detached run: ")
         assignment = (not is_result and "Read the unchanged prompt file" in text and any(instruction in text for instruction in (
@@ -414,15 +418,14 @@ class _TranscriptReceiptState:
                                  latest_reply=self.latest_reply)
 
 
-def _read_transcript(entries: Iterable[str | dict[str, object] | worker_admission.TornTranscriptRecord],
-                     *states: _TranscriptReceiptState, stream: str = "",
+def _read_transcript(records: Iterable[tuple[str | dict[str, object] | worker_admission.TornTranscriptRecord,
+                                             TranscriptCursor | NoMatchingDone]],
+                     *states: _TranscriptReceiptState,
                      previous: tuple[TranscriptCursor, ...] = (),
                      ) -> tuple[str, frozenset[TranscriptCursor]]:
     checkpoints = set(previous)
     matched: set[TranscriptCursor] = set()
     try:
-        records = (worker_panes.transcript_record_cursors(entries, stream) if stream else
-                   ((entry, NoMatchingDone.UNRECORDED) for entry in entries))
         for entry, cursor in records:
             if isinstance(cursor, TranscriptCursor) and cursor in checkpoints:
                 matched.add(cursor)
@@ -434,7 +437,7 @@ def _read_transcript(entries: Iterable[str | dict[str, object] | worker_admissio
             if isinstance(entry, dict):
                 fields = entry
                 timestamp = fields.get("timestamp")
-                entry = worker_admission.transcript_entry(fields, set())
+                entry = worker_admission.transcript_entry(fields, None)
                 if fields.get("isMeta") is not True:
                     if rollouts.is_compaction(cast(rollouts.RolloutRecordJson, cast(object, fields))):
                         for state in states:
@@ -466,7 +469,7 @@ def transcript_receipt(entries: Iterable[str | dict[str, object] | worker_admiss
     """Read prompt acceptance and its reply through the shared transcript parser."""
     state = _TranscriptReceiptState(line, completion, accept_late_done=accept_late_done,
                                     late_result_ids=late_result_ids, other_pass_results=other_pass_results)
-    failure, _ = _read_transcript(entries, state)
+    failure, _ = _read_transcript(((entry, NoMatchingDone.UNRECORDED) for entry in entries), state)
     return state.finish(failure)
 
 
@@ -498,11 +501,11 @@ class CurrentPanePass(Enum):
 
 def _dispatch_transcript(
     row: staff.StaffRow, line: str, done: DoneReply, *, require_transcript: bool,
-    previous: TranscriptCursor | NoMatchingDone = NoMatchingDone.UNRECORDED,
+    previous: TranscriptCursor | LegacyDoneCursor | NoMatchingDone = NoMatchingDone.UNRECORDED,
     notice_positions: NoticePositions = NO_NOTICE_POSITIONS,
     stopped: bool = False, late_result_ids: frozenset[str] = NO_RESULT_IDS,
     other_pass_results: frozenset[str] = NO_RESULT_IDS,
-    exact_prompt: bool = False,
+    exact_prompt: bool = False, pass_id: object = None,
 ) -> TranscriptReceipt:
     backend = staff.backend(row)
     if isinstance(backend, staff.BackendUnavailable):
@@ -523,8 +526,30 @@ def _dispatch_transcript(
     checkpoints = notice_positions.checkpoints(stream)
     if isinstance(previous, TranscriptCursor):
         checkpoints += (previous,)
-    failure, matched = _read_transcript(worker_admission.transcript_records(source), exact, fallback,
-                                        stream=stream, previous=checkpoints)
+    prompts = (line.strip(), script_prompt(line).strip())
+    # Both review stages share the detached results of the pass.
+    first_stage = pass_id if isinstance(pass_id, str) and done.dispatch_id == worker_panes.stage_two_completion_id(pass_id) else ""
+
+    def matches_prompt(text: str) -> worker_panes.PromptMatch:
+        if text in prompts:
+            return worker_panes.PromptMatch.NONE if first_stage else worker_panes.PromptMatch.CURRENT
+        content = _message_content(text)
+        dispatch = re.fullmatch(
+            r'(?:Read the transcript extract: [^\n]+\.\n)?(?:Stage 2: )?'
+            + r'(?:Read the unchanged prompt file "(?:[^"\\]|\\.)*"\. )?'
+            + r'End your final reply with (?:DONE (\S+)\.|this line alone: DONE (\S+)\n'
+            + r'A reply that waits on a detached run is not final\.)', content)
+        if not dispatch:
+            return worker_panes.PromptMatch.NONE
+        identity = dispatch[1] or dispatch[2]
+        if identity == first_stage:
+            return worker_panes.PromptMatch.CURRENT
+        if identity == done.dispatch_id:
+            return worker_panes.PromptMatch.NONE
+        return worker_panes.PromptMatch.OTHER
+
+    records = worker_panes.transcript_record_cursors(source, stream, matches_prompt)
+    failure, matched = _read_transcript(records, exact, fallback, previous=checkpoints)
     receipt = exact.finish(failure, extends_saved=previous in matched,
                            notice_positions=notice_positions, matched_cursors=matched)
     if not exact_prompt and isinstance(receipt.receipt, DispatchNotSubmitted):
@@ -546,11 +571,20 @@ class ReadPassDone(Enum):
 
 
 @dataclass(frozen=True)
+class LegacyDoneCursor:
+    """Keep verified evidence without comparing a record number to a byte offset."""
+
+    stream: str
+    position: int
+    prefix: str
+
+
+@dataclass(frozen=True)
 class VerifiedPassDone:
     """Supply the verified occurrence and its run coverage."""
 
     reply: DispatchComplete
-    cursor: TranscriptCursor
+    cursor: TranscriptCursor | LegacyDoneCursor
     done_at: float | DoneTimeUnknown
     results_before_done: frozenset[str]
 
@@ -575,11 +609,14 @@ def _read_pass_done(path: Path, instance: object, stage: str) -> SavedPassDone |
     if not saved or saved.get("instance") != instance:
         return NoMatchingDone.UNRECORDED
     raw_cursor = saved.get("cursor")
+    fields = pass_recorder.object_dict(raw_cursor) or {}
     if raw_cursor is None:
         return NoMatchingDone.UNRECORDED
-    cursor = TranscriptCursor.from_json(raw_cursor)
-    if not isinstance(cursor, TranscriptCursor):
+    legacy = "prefix" in fields and "digest" not in fields
+    parsed = TranscriptCursor.from_json({**fields, "digest": fields["prefix"]} if legacy else fields)
+    if not isinstance(parsed, TranscriptCursor):
         raise ValueError(f"{path}: invalid DONE cursor")
+    cursor = LegacyDoneCursor(parsed.stream, parsed.position, parsed.digest) if legacy else parsed
     reply = saved.get("reply")
     if not isinstance(reply, str) or not worker_admission.reply_ends_dispatch(reply, stage):
         raise ValueError(f"{path}: invalid saved DONE reply")
@@ -613,13 +650,12 @@ def _select_pass_done(transcript: TranscriptReceipt, saved: SavedPassDone | NoMa
     reply = transcript.receipt
     matching = reply.matching_done if isinstance(reply, DispatchAwaitingReply) else reply
     cursor = transcript.cursor
-    if isinstance(saved, SavedPassDone) and (
-            not transcript.extends_saved or not isinstance(cursor, TranscriptCursor)
-            or cursor.position <= saved.done.cursor.position):
-        return saved.done
-    if isinstance(matching, DispatchComplete) and isinstance(cursor, TranscriptCursor):
-        return VerifiedPassDone(matching, cursor, transcript.done_at, transcript.results_before_done)
-    return NoMatchingDone.UNRECORDED
+    if not isinstance(matching, DispatchComplete) or not isinstance(cursor, TranscriptCursor):
+        return saved.done if isinstance(saved, SavedPassDone) else NoMatchingDone.UNRECORDED
+    if isinstance(saved, SavedPassDone) and isinstance(saved.done.cursor, TranscriptCursor):
+        if not transcript.extends_saved or cursor.position <= saved.done.cursor.position:
+            return saved.done
+    return VerifiedPassDone(matching, cursor, transcript.done_at, transcript.results_before_done)
 
 
 def dispatch_receipt(row: staff.StaffRow, line: str, dispatch_id: str, *,
@@ -633,25 +669,27 @@ def dispatch_receipt(row: staff.StaffRow, line: str, dispatch_id: str, *,
     done = DoneReply(dispatch_id)
     stopped = isinstance(pane_pass, progress_history.StoppedPassReceipt)
     done_path = _pass_done_path(run, row, dispatch_id)
-    passed: dict[str, object] = {}
     saved: SavedPassDone | NoMatchingDone = NoMatchingDone.UNRECORDED
-    if done_path.is_file():
-        if stopped:
-            saved = _read_pass_done(done_path, pane_pass.instance_id, dispatch_id)
-        else:
-            passed = worker_panes.worker_pass(row, run)
-            if pass_recorder.dispatch_delivery(passed).completion_id == dispatch_id:
-                saved = _read_pass_done(done_path, passed.get("instance_id"), dispatch_id)
+    if isinstance(pane_pass, CurrentPanePass):
+        passed = worker_panes.worker_pass(row, run)
+        instance = passed.get("instance_id")
+        matching_stage = pass_recorder.dispatch_delivery(passed).completion_id == dispatch_id
+    else:
+        instance = pane_pass.instance_id
+        matching_stage = True
+    if matching_stage and done_path.is_file():
+        saved = _read_pass_done(done_path, instance, dispatch_id)
     previous = saved.done.cursor if isinstance(saved, SavedPassDone) else NoMatchingDone.UNRECORDED
     notice_positions = verify.notice_positions if isinstance(verify, VerifyPassDone) else NO_NOTICE_POSITIONS
     require_transcript |= require_current_transcript
     transcript = _dispatch_transcript(row, line, done, require_transcript=require_transcript, previous=previous,
-        notice_positions=notice_positions, stopped=stopped)
+        pass_id=instance, notice_positions=notice_positions, stopped=stopped)
     if require_current_transcript and isinstance(transcript.receipt, DispatchEvidenceUnknown):
         return transcript.receipt
     verified = _select_pass_done(transcript, saved)
     if isinstance(verified, VerifiedPassDone):
-        if isinstance(verify, VerifyPassDone):
+        # Keep legacy evidence until a transcript DONE replaces it. Only live runs delay completion.
+        if isinstance(verify, VerifyPassDone) and isinstance(verified.cursor, TranscriptCursor):
             evidence = SavedPassDone(verified, transcript.received_runs, NO_RESULT_IDS)
             if evidence != saved:
                 _save_pass_done(done_path, verify.instance, evidence)
@@ -662,8 +700,6 @@ def dispatch_receipt(row: staff.StaffRow, line: str, dispatch_id: str, *,
             and not (isinstance(pane_pass, worker_panes.PassDetachedResults) and pane_pass.live_runs_checked)):
         live = detached_runs.live_runs(run / detached_runs.DETACHED_RUNS_DIR, row.name, identity=row.id)
         if live:
-            instance = (pane_pass.instance_id if not isinstance(pane_pass, CurrentPanePass)
-                        else (passed or worker_panes.worker_pass(row, run)).get("instance_id"))
             # Older runs can delay completion. Only an explicit pass ID permits parking.
             own = [item for item in live if item.get("pane_dispatch_id", instance) == instance]
             if instance and own:
@@ -2384,11 +2420,12 @@ def _worker_detached_work(record: staff.StaffSnapshot, runs: unit_runs.LauncherR
 def _worker_dispatch_state(row: staff.StaffRow, record: staff.StaffSnapshot, detached: session_state.RunningDetachedWork,
                            lock: worker_panes.WorkerLockHold | worker_panes.WorkerLockAtUse = worker_panes.WorkerLockAtUse.ACQUIRE, *,
                            read: Callable[[Path], dict[str, object]] = worker_panes.run_state,
+                           codex: Callable[[], herdr.CodexConversations] | None = None,
                            ) -> worker_panes.WorkerDispatchState:
     run, *related = detached.launcher_runs.by_worker[row.id]
     try:
         return worker_panes.worker_dispatch_state(row, run, lock, detached=detached, record=record,
-                                                  related_runs=related, read=read)
+                                                  related_runs=related, read=read, codex=codex)
     except (OSError, ValueError) as error:
         detail = " ".join(str(error).splitlines())
         unit_runs.report_anomaly(f"anomaly: {row.name}: {detail}")
@@ -4288,7 +4325,8 @@ def list_all_workers(record: staff.StaffSnapshot, *, selection: WorkerFilter = W
         row.parent.id for row in workers if isinstance(row.parent, staff.ReportsTo))
         for state in worker_panes.observe(parent_id, record)} if selection is not WorkerFilter.ALL or not as_json else {}
     listing: list[dict[str, object]] = []
-    with progress_history.dispatch_reads(record, ()):
+    with herdr.observation_snapshot(), progress_history.dispatch_reads(record, ()):
+        codex = cache(herdr.codex_conversations)
         for row in workers:
             parent = record.parent_of(row)
             saved = dispatches.by_worker.get(row.id, WorkerDispatchRecord({}, 0))
@@ -4303,7 +4341,7 @@ def list_all_workers(record: staff.StaffSnapshot, *, selection: WorkerFilter = W
             elif isinstance(row.paused, staff.Paused):
                 status = "paused"
             work = "busy" if status == "active" else "idle" if status in ("completed", "error", "canceled", "interrupted", "paused", "exited") else "unknown"
-            dispatch = _worker_dispatch_state(row, record, detached, read=read)
+            dispatch = _worker_dispatch_state(row, record, detached, read=read, codex=codex)
             observed = states.get(row.id)
             if observed is None and isinstance(dispatch, worker_panes.DispatchHoldsWorker) and dispatch.parked:
                 found = worker_panes.observe_worker(parent.id, row, record)
@@ -4380,10 +4418,11 @@ def list_workers(parent: StaffId, record: staff.StaffSnapshot, *, as_json: bool 
     dispatches = (_recorded_worker_dispatches(record, runs=observed.runs)
                   if as_json else RecordedWorkerDispatches({}, {}))
     runs = dict.fromkeys((*observed.runs, *(path for paths in directories.by_worker.values() for path in paths)))
-    with progress_history.dispatch_reads(record, runs):
+    with herdr.observation_snapshot(), progress_history.dispatch_reads(record, runs):
+        codex = cache(herdr.codex_conversations)
         states = observed.states if as_json else sorted(observed.states, key=lambda state: not _open_worker(state))
         for state in states:
-            dispatch_state = _worker_dispatch_state(state.row, record, detached)
+            dispatch_state = _worker_dispatch_state(state.row, record, detached, codex=codex)
             pane, displayed_state = _worker_pane_state(state, dispatch_state)
             parked = displayed_state == "parked"
             if not _listed_worker(state, selection, parked=parked):

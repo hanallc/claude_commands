@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from stat import S_ISDIR
 import json
@@ -151,14 +152,53 @@ def claude_transcript_candidates(config_dir: Path, session_id: str) -> Generator
         raise OSError(f"Cannot read the projects folder for {config_dir}. {error}") from error
 
 
-def transcript_stems(root: Path) -> list[str]:
-    """Name each plain or compressed transcript under root once, without a path for each file."""
-    stems: dict[str, None] = {}
-    for _, _, names in os.walk(root):
+def _first_rollout_day(thread_id: str) -> str:
+    """Allow the previous UTC day because Codex uses the local date."""
+    if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}", thread_id):
+        return ""
+    milliseconds = int(thread_id[:13].replace("-", ""), 16)
+    try:
+        day = datetime.fromtimestamp(milliseconds / 1000, timezone.utc).date()
+    except (ValueError, OverflowError, OSError):
+        return ""
+    return (day - timedelta(days=1)).strftime("%Y/%m/%d")
+
+
+def _rollout_files(root: Path, threads: frozenset[str]) -> Generator[tuple[str, str]]:
+    """Skip date folders that precede all requested threads."""
+    first = min((_first_rollout_day(key) for key in threads), default="")
+    for folder, children, names in os.walk(root):
+        if first and children:
+            parts = Path(folder).relative_to(root).parts
+            if len(parts) < 3:
+                width = 4 if not parts else 2
+                length = (4, 7, 10)[len(parts)]
+                children[:] = [child for child in children if len(child) != width or not child.isdigit()
+                               or first[:length] <= "/".join((*parts, child))]
         for name in names:
-            if (logical := name.removesuffix(".zst")).endswith(".jsonl"):
-                stems[logical.removesuffix(".jsonl")] = None
-    return list(stems)
+            logical = name.removesuffix(".zst")
+            if logical.endswith(".jsonl") and (not threads or logical.removesuffix(".jsonl")[-36:] in threads):
+                yield folder, name
+
+
+ALL_THREADS: frozenset[str] = frozenset()
+
+
+def transcript_stems(root: Path, threads: frozenset[str] = ALL_THREADS) -> list[str]:
+    """Name each matching plain or compressed transcript once."""
+    return list(dict.fromkeys(name.removesuffix(".zst").removesuffix(".jsonl")
+                              for _, name in _rollout_files(root, threads)))
+
+
+def codex_rollouts(root: Path, thread_id: str) -> Generator[Path]:
+    """Prefer the plain copy of each matching rollout."""
+    if len(thread_id) != 36:
+        yield from transcript_paths(root, f"**/*{thread_id}.jsonl")
+        return
+    for folder, name in _rollout_files(root, frozenset((thread_id,))):
+        path = Path(folder) / name
+        if path.suffix != ".zst" or not uncompressed_path(path).exists():
+            yield path
 
 
 def distinct_files(paths: Iterable[Path]) -> list[Path]:

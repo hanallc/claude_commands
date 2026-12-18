@@ -1907,6 +1907,7 @@ class RecordedDispatchRun:
 
 class DispatchRunNotRecorded(Enum):
     MISSING = "the worker has no dispatch state link"
+    DELETED_RUN = "the linked run folder no longer exists"
 
 
 @dataclass(frozen=True)
@@ -1929,9 +1930,12 @@ def recorded_dispatch_run(worker_id: staff.StaffId
     try:
         path = link.resolve(strict=True)
     except FileNotFoundError:
-        if link.exists(follow_symlinks=False):
-            return BrokenDispatchRunLink(link)
-        return DispatchRunNotRecorded.MISSING
+        if not link.exists(follow_symlinks=False):
+            return DispatchRunNotRecorded.MISSING
+        # A deleted run holds no dispatch. A run folder without its state stays unknown.
+        if not (link.parent / os.readlink(link)).parent.exists():
+            return DispatchRunNotRecorded.DELETED_RUN
+        return BrokenDispatchRunLink(link)
     return RecordedDispatchRun(path.parent)
 
 

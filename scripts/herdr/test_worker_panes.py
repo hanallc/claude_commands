@@ -41,7 +41,7 @@ from scripts.production.staff_test_support import (
     fixture_session, fixture_worker,
 )
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib import models_registry, process_start, unit_runs
+from scripts.lib import file_lock, models_registry, process_start, unit_runs
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
 from scripts.message import sessions
@@ -1229,6 +1229,90 @@ class WorkerPaneTests(StaffTestCase):
                 expected = (worker_panes.CloseAllowed() if status in ("idle", "done")
                             else worker_panes.Kept(f"agent state is {status}"))
                 self.assertEqual(worker_panes.can_close(observed, run=worker_panes.DispatchRun(run)), expected)
+
+    def test_held_pass_ends_only_when_the_worker_turn_ended_and_its_process_is_gone(self) -> None:
+        from scripts.production import worker
+
+        run = self.run_state()
+        prompt = run / "prompt.md"
+        line = "Continue the task."
+        write_text_atomic(prompt, line + "\n")
+        rows = {family: self.worker(f"held-{family}", family=family) for family in ("codex", "claude")}
+        for row in rows.values():
+            dispatch = progress_history.begin_dispatch(run, slot=row.name, phase="earlier", role="impl",
+                worker_name=row.name, worker_id=row.id, launcher_command=[], prompt=prompt, kind="impl", lens="")
+            progress_history.save_dispatch_delivery(run, dispatch,
+                pass_recorder.DispatchDelivery(line, dispatch, str(run / f"{row.name}-reply.md")))
+        codex = rows["codex"]
+        ended = worker_panes.TranscriptTurnEvent(time.time(), "")
+        running = worker_panes.TranscriptTurnEvent(time.time(), None)
+        stopped = herdr.StoppedConversation()
+        live = herdr.LiveConversation("codex", (os.getpid(),))
+        waiting = "submitted pass awaits completion"
+        cases = ((codex, waiting, ended, stopped, True),
+                 (codex, worker_panes.CompletionRecovery.WAITING_ON_REPLY, ended, stopped, True),
+                 (codex, waiting, running, stopped, False),
+                 (codex, waiting, None, stopped, False),
+                 (codex, waiting, ended, live, False),
+                 (codex, worker_panes.CompletionRecovery.WAITING_ON_RUNS, ended, stopped, False),
+                 (codex, waiting, ended, herdr.UnknownConversation("unknown process"), False),
+                 (rows["claude"], waiting, ended, stopped, False))
+        for row, reason, events, observed, released in cases:
+            with (self.subTest(row=row.name, reason=reason, events=events, observed=type(observed).__name__),
+                  patch.object(worker, "pass_reply_evidence", return_value=worker_panes.Kept(reason)),
+                  patch.object(worker_panes, "last_transcript_turn_event", return_value=events),
+                  patch.object(herdr, "read_conversation", return_value=observed) as process):
+                state = worker_panes.worker_dispatch_state(row, run)
+                self.assertEqual(state, worker_panes.ReleasedWorkerPass.WORKER_ENDED if released
+                                 else worker_panes.DispatchHoldsWorker(reason))
+                # The process is read only after the cheap transcript tail shows a turn end.
+                self.assertEqual(process.called, row is codex and events is ended
+                                 and reason is not worker_panes.CompletionRecovery.WAITING_ON_RUNS)
+
+    def test_reverse_transcript_lines_keep_byte_offsets_across_blocks(self) -> None:
+        data = "α\n\nlong record\ntorn".encode()
+        for size in (1, 3, 7, 64):
+            with self.subTest(size=size), patch.object(worker_panes, "TRANSCRIPT_TAIL_CHUNK", size):
+                self.assertEqual(list(worker_panes.reverse_transcript_lines(io.BytesIO(data))),
+                                 [(4, b"long record"), (3, b""), (0, "α".encode())])
+
+    def test_result_cursor_uses_only_the_line_and_its_end_offset(self) -> None:
+        source = self.root / "results.jsonl"
+        line = b'{"type":"user","message":{"content":"Detached run: test"}}\n'
+        before = b'{"type":"user","message":{"content":"Work."}}\n'
+        _ = source.write_bytes(b'{}\n' + before + line)
+        with patch.object(json, "dumps", side_effect=AssertionError("The reader serialized a transcript record.")):
+            full = list(worker_panes.transcript_record_cursors(source, "test", lambda _: worker_panes.PromptMatch.NONE))
+            tail = list(worker_panes.transcript_record_cursors(source, "test", lambda text:
+                worker_panes.PromptMatch.CURRENT if text == "Work." else worker_panes.PromptMatch.NONE))
+        self.assertEqual(tail, full[1:])
+        self.assertEqual(tail[-1][1], worker_panes.TranscriptCursor("test", source.stat().st_size, sha256(line).hexdigest()))
+        old = {"stream": "test", "position": 3, "prefix": "a" * 64}
+        self.assertEqual(worker_panes.TranscriptCursor.from_json(old), worker_panes.NoTranscriptTurn.UNRECORDED)
+
+    def test_last_transcript_turn_event_reads_back_only_to_the_last_turn_event(self) -> None:
+        source = self.root / "rollout-held.jsonl"
+        start = datetime(2026, 12, 18, tzinfo=timezone.utc)
+
+        def record(seconds: int, kind: str) -> str:
+            stamp = (start + timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z")
+            return json.dumps({"timestamp": stamp, "type": "event_msg", "payload": {"type": kind}}) + "\n"
+
+        cases = (((record(1, "task_started"), record(2, "task_complete"), record(3, "token_count")), 0, ""),
+                 ((record(1, "task_started"), record(2, "task_complete"), record(3, "task_started")), 0, None),
+                 ((record(1, "task_started"), record(2, "turn_aborted")), 0, ""),
+                 ((record(1, "task_started"), record(2, "task_complete")), 5, "none"),
+                 ((record(1, "task_started"), record(2, "task_complete")[:-1]), 0, "none"))
+        for lines, since, error in cases:
+            with self.subTest(lines=lines, since=since), patch.object(worker_panes, "TRANSCRIPT_TAIL_CHUNK", 7):
+                write_text_atomic(source, "".join(lines))
+                found = worker_panes.last_transcript_turn_event(
+                    source, file_lock.device_key(source), start.timestamp() + since)
+                if error == "none":
+                    self.assertIsNone(found)
+                else:
+                    assert found is not None
+                    self.assertEqual(found.error, error)
 
     def test_interrupted_pass_with_a_held_result_releases_the_worker(self) -> None:
         from scripts.production import worker
