@@ -10908,7 +10908,8 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
     return 0
 
 
-def restore_kept_notices(mailboxes: set[staff.StaffId] | None = None) -> dict[staff.StaffId, float]:
+def restore_kept_notices(mailboxes: set[staff.StaffId] | None = None, *,
+                         socket_mailboxes: set[staff.StaffId] | None = None) -> dict[staff.StaffId, float]:
     """Restore the earliest saved deadline for each mailbox, even without a release request."""
     notices: dict[staff.StaffId, float] = {}
     for path in (STATE / "queue").glob("*.jsonl"):
@@ -10928,6 +10929,8 @@ def restore_kept_notices(mailboxes: set[staff.StaffId] | None = None) -> dict[st
             identity = staff.StaffId(owner.removeprefix(STAFF_PREFIX))
             if mailboxes is not None:
                 mailboxes.add(identity)
+            if socket_mailboxes is not None and row.message.get("socket_reply"):
+                socket_mailboxes.add(identity)
             deadline = row.message.get("kept_notice_at")
             if deadline is None or (row.message["key"] or "").startswith(("group-delay:", "missing-recipient:")):
                 continue
@@ -12486,13 +12489,14 @@ def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None) -
         request, _ = review_hold.release_request(review_hold.kept_command(identity))
         request.unlink(missing_ok=True)
         release_kept(identity, retries)
-    notices = restore_kept_notices(mailboxes)
+    socket_mailboxes: set[staff.StaffId] = set()
+    notices = restore_kept_notices(mailboxes, socket_mailboxes=socket_mailboxes)
     for identity in sorted(mailboxes):
         request, _ = review_hold.release_request(review_hold.kept_command(identity))
         try:
             request.unlink()
         except FileNotFoundError:
-            release_kept(identity, retries)
+            release_kept(identity, retries, ready=identity not in socket_mailboxes)
         else:
             release_kept(identity, retries, ready=True)
         # The scan can remove a row or find that its sender needs no notice.
