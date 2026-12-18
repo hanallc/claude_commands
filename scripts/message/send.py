@@ -4145,6 +4145,22 @@ def _native_reply(pid: int, sender: str, membership: staff.StaffSnapshot, *, bef
     return ClaudeRoutingFailed(unit_lookup.ClaudeSocketAbsent("the relay sender has no verified address"))
 
 
+def _live_reply_attempt(message: Message, pid: int, membership: staff.StaffSnapshot,
+                        expected_start: str = "") -> RelayAttempt | None:
+    path = message.to.removeprefix("uds:")
+    if not Path(path).exists():
+        return None
+    started = sessions.process_start(pid)
+    if not started or expected_start and started != expected_start:
+        return None
+    identity = live_relay_identity(pid, STATE / "relay_senders")
+    if not isinstance(identity, RelayIdentity):
+        return None
+    recipient = RelayProcessRecipient(machine(), pid, started, _named_reply(identity.sender, membership))
+    attempt = ClaudeDeliveryAttempt(recipient, pid, started, path)
+    return RelayAttempt(replace(message, claude_attempt=attempt))
+
+
 def _socket_delivery_plan(message: Message, registry: sessions.RegistryRead,
                           records: list[sessions.SessionRecord], membership: staff.StaffSnapshot,
                           mailbox: ClaudeMailbox | NoRelayReplyMailbox) -> RelayPlan | NativeRelayReply:
@@ -4169,14 +4185,9 @@ def _socket_delivery_plan(message: Message, registry: sessions.RegistryRead,
         return ClaudeRoutingFailed(unit_lookup.SocketUnavailable("the Claude registry is unreadable"))
     if isinstance(pid, NoRelaySocketPid):
         return ClaudeRoutingFailed(unit_lookup.SocketUnavailable(dead_socket_reason(message.to)))
-    if Path(path).exists():
-        started = sessions.process_start(pid)
-        identity = live_relay_identity(pid, STATE / "relay_senders")
-        if started and isinstance(identity, RelayIdentity):
-            fallback = _named_reply(identity.sender, membership)
-            recipient = RelayProcessRecipient(machine(), pid, started, fallback)
-            attempt = ClaudeDeliveryAttempt(recipient, pid, started, path)
-            return RelayAttempt(replace(message, claude_attempt=attempt))
+    live = _live_reply_attempt(message, pid, membership)
+    if live is not None:
+        return live
     sender = relay_sender(message.to)
     named = _named_reply(sender, membership)
     if isinstance(named, ConversationRecipient):
@@ -4322,10 +4333,11 @@ class SocketReplyOutcome(Enum):
     FAILED = "failed"
 
 
-def socket_reply_outcomes() -> dict[str, SocketReplyOutcome]:
+def socket_reply_outcomes(attempts: dict[str, int] | None = None) -> dict[str, SocketReplyOutcome]:
     """Each attempt needs a result; counts also distinguish retries with equal timestamps."""
     outcomes: dict[str, SocketReplyOutcome] = {}
-    attempts: dict[str, int] = {}
+    if attempts is None:
+        attempts = {}
     results: dict[str, int] = {}
     for filename, counts in (("socket-recovery-attempts.jsonl", attempts), ("log.jsonl", results)):
         try:
@@ -4543,7 +4555,30 @@ def _recover_relay_reply(path: Path, at: datetime, registry: sessions.RegistryRe
         if isinstance(pid, NoRelaySocketPid) or owners:
             return
         sender = entry["relay_sender"] if "relay_sender" in entry else relay_sender(entry["to"])
-        target = _native_reply(pid, sender, staff.snapshot(), before_ns=path.stat().st_mtime_ns,
+        membership = staff.snapshot()
+        message = Message(entry["to"], entry["from"], entry["summary"], entry["text"], entry["key"],
+                          entry.get("shown_sender", entry["from"]), stamp=read_sender_stamp(entry.get("sender_native_id", "unavailable")),
+                          sent_header=queued_sent_line(entry["time"]), urgent=entry.get("urgent", False))
+        live = _live_reply_attempt(message, pid, membership, entry.get("relay_started", ""))
+        if live is not None:
+            copies = entry.get("prior_copies", 0)
+            if copies >= delivery_copy_limit():
+                _end_relay_reply(path, entry)
+                return
+            entry["prior_copies"] = copies + 1
+            _write_queue(path, [_new_queue_row(entry)])
+            result = relay(live.message, delivery_timeout())
+            if result.outcome == "sent":
+                log(message, result, at)
+                path.unlink(missing_ok=True)
+                return
+            log(message, QueuedHandoff("kept", result.detail), at)
+            if copies + 1 >= delivery_copy_limit():
+                _end_relay_reply(path, entry)
+                return
+            if not isinstance(result, ConfirmedSocketMiss):
+                return
+        target = _native_reply(pid, sender, membership, before_ns=path.stat().st_mtime_ns,
                                expected_start=entry.get("relay_started", ""))
         if not isinstance(target, NativeRelayReply):
             return
@@ -4565,12 +4600,25 @@ def _recover_relay_reply(path: Path, at: datetime, registry: sessions.RegistryRe
     review_hold.request_kept_delivery(staff.StaffId(address))
 
 
+def _archive_socket_reply(checkpoint: SocketQueueCheckpoint, remaining: list[QueueRow],
+                          row: ReadableQueueRow, identity: str) -> None:
+    target = socket_archive_path(f"{file_name(identity)}.jsonl", row.raw)
+    if not target.exists():
+        write_bytes_atomic(target, row.raw)
+    entry = row.message.copy()
+    entry["kept_id"] = identity
+    _reply_notice(entry, "reached the reply delivery limit")
+    finish_socket_reply(checkpoint, remaining, row, f"KEPT: reply reached the copy limit. Archive {target}")
+
+
 def recover_socket_queues(registry: sessions.RegistryRead, at: datetime) -> tuple[int, list[str]]:
     """With the drain lock held, retry bound replies and archive uncertain deliveries."""
     records = sessions.running_records(registry)
     membership = staff.snapshot()
     _recover_relay_replies(at, registry)
-    outcomes = socket_reply_outcomes()
+    attempts: dict[str, int] = {}
+    outcomes = socket_reply_outcomes(attempts)
+    limit = delivery_copy_limit()
     old_files: list[tuple[SocketQueueCheckpoint, list[datetime]]] = []
     lines: list[str] = []
     code = 0
@@ -4616,6 +4664,8 @@ def recover_socket_queues(registry: sessions.RegistryRead, at: datetime) -> tupl
             elif outcome is SocketReplyOutcome.SENT:
                 finish_socket_reply(checkpoint, remaining, row, f"SENT: stuck reply from {entry['time']} to {name}",
                                     delivered=True)
+            elif attempts.get(identity, 0) >= limit:
+                _archive_socket_reply(checkpoint, remaining, row, identity)
             else:
                 retry.append((row, stamp, identity))
         cutoff = at - timedelta(hours=24)
@@ -4686,6 +4736,10 @@ def recover_socket_queues(registry: sessions.RegistryRead, at: datetime) -> tupl
                 with relay_from_staff(sender_staff_id if sender_staff_id else NoStaffSender()):
                     _, result = relay_socket(plan.message, delivery_timeout())
                 transport_fault = isinstance(result, (UncertainRelayDelivery, RelayTransportFailure))
+                if result.outcome != "sent" and attempts.get(identity, 0) + 1 >= limit:
+                    log(message, QueuedHandoff("kept", result.detail), started)
+                    _archive_socket_reply(checkpoint, remaining, row, identity)
+                    continue
                 if transport_fault or result.outcome == "failed":
                     if not transport_fault:
                         code = EXIT["failed"]
@@ -10665,6 +10719,8 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
     limit = 1 if handoff else delivery_copy_limit()
     copies = delivery_copies(keys, owner)
     entry: QueuedMessage = entries[0]
+    if entry.get("socket_reply"):
+        copies += entry.get("prior_copies", 0)
     pending = False
     if len(entries) > 1:
         group: UnkeyedMessage = {
@@ -10703,7 +10759,8 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
     park = False
     if not accepted and entry.get("socket_reply"):
         if copies < limit and result.outcome in ("failed", "refused", "absent", "closed"):
-            copies = record_copy(keys, owner)
+            _ = record_copy(keys, owner)
+            copies += 1
         if copies < limit and now() < datetime.fromisoformat(entry["time"]) + timedelta(minutes=15):
             return EXIT["failed"]
         assert "kept_id" in entry

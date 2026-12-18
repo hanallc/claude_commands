@@ -2853,9 +2853,24 @@ class SendTests(SendFixture):
         self.assertTrue(held["second"].exists())
         self.assertEqual([(m.to, m.text) for m in self.relayed], [(address, "first")])
 
+    def test_recovery_delivers_to_a_live_legacy_relay_without_another_address(self) -> None:
+        address = self.relay_record(os.getpid(), "unregistered", stale=True)
+        unreadable = sessions.RegistryRead((), (self.root / "sessions/broken.json",))
+        with mock.patch.object(sessions, "read_registry", return_value=unreadable):
+            result = self.send("--to", address, "--from", "survey", "--text", "Live reply")
+        self.assertEqual(result.outcome, "kept")
+        held, = (send.STATE / "unresolved-replies").glob("*.jsonl")
+        identity = staff.StaffId(send.RELAY_REPLY_PREFIX + held.stem)
+        retries: dict[staff.StaffId, float] = {}
+        send.release_kept(identity, retries)
+        self.assertEqual(retries, {})
+        self.assertFalse(held.exists())
+        self.assertEqual([(item.to, item.text) for item in self.relayed], [(address, "Live reply")])
+        self.assertEqual([row["outcome"] for row in self.log()], ["kept", "sent"])
+
     def test_relay_reply_timer_retries_until_identity_and_registry_are_readable(self) -> None:
         self.session("original", "Original")
-        address = self.relay_record(os.getpid(), "verify", stale=True)
+        address = self.relay_record(os.getpid(), "verify")
         directory = send.STATE / "relay_senders"
         publish_relay_identity(os.getpid(), "verify", directory, sender_native_id="session:original")
         folder = review_hold.release_inbox()
@@ -3319,6 +3334,27 @@ class SendTests(SendFixture):
             for path in paths:
                 self.assertTrue(any(str(path) in line for line in lines))
             self.assertEqual([path.read_bytes() for path in paths], before)
+
+    def test_legacy_socket_drain_archives_and_notifies_once_at_the_copy_limit(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
+        self.session("verify-session", "verify")
+        path = self.socket_queue(self.relay_record(42, "verify"), (send.now(), "Reply text"), conversation="verify-session")
+        _ = path.write_text(json.dumps({**json.loads(path.read_text()), "sender_native_id": "session:survey"}) + "\n")
+        self.outcome = send.UncertainRelayDelivery("failed", "no receipt")
+        with mock.patch.object(review_hold, "start_kept_delivery") as start:
+            for _ in range(2):
+                self.assertEqual(self.drain()[0], 0)
+                self.assertTrue(path.exists())
+                start.assert_not_called()
+            self.assertEqual(self.drain()[0], 0)
+            self.assertFalse(path.exists())
+            self.assertEqual(self.drain(), (0, []))
+            start.assert_called_once_with("session:survey")
+        self.assertEqual(len(self.relayed), 3)
+        archive, = (self.root / "socket-queue-archive").glob("*.jsonl")
+        self.assertEqual(send.read_queue(archive)[0]["text"], "Reply text")
+        notice, = send.read_queue(send.queue_for("session:survey"))
+        self.assertIn("Reply text", notice["text"])
 
     def test_socket_drain_logs_kept_when_the_replacement_plan_fails(self) -> None:
         self.session("verify-session", "verify")

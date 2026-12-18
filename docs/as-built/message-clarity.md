@@ -398,13 +398,14 @@ Only then can a verified native sender address supply a destination.
 For a group, use the native address in the selected item.
 
 An unreadable registry delays the reply. The sender retains a known conversation address.
-The release timer retries each unresolved reply separately.
+The release timer retries each unresolved reply separately. Recovery checks the verified live relay first.
 At the first check after 15 minutes, the worker archives the unresolved reply in `message/undelivered-replies`.
 It sends the replier one notice with the reply text and instructions to send it again.
 An interruption during timer setup uses the same notice and archive.
 The release worker checks replies without a timer at startup.
 A failed replacement check keeps the reply. Each definite delivery failure counts toward the copy limit.
 At the limit, the worker archives the reply and sends the replier one notice with its text.
+The legacy socket drain uses the same limit and counts attempts across runs.
 
 The sender checks the owner before connecting.
 The private proxy checks the peer PID, process start, registry conversation, and socket immediately before forwarding on the same connection.
