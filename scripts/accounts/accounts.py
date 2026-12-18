@@ -4749,7 +4749,9 @@ def move_sessions(ids: tuple[str, ...], target: str, *, why: str, cause: moves.M
                   initiator: moves.MoveInitiator = moves.MoveInitiator.HAND) -> tuple[SessionMoveOutcome, ...]:
     """Stop and resume each selected local owner through the shared move API.
 
-    Only a user command sets user_command: the move then waits for a busy row and wins over an automatic move.
+    Only a user command sets user_command. It has priority over an automatic move.
+    At move.stuck_seconds, both moves send SIGTERM to the confirmed holder, even if the job still makes progress.
+    They send SIGKILL if the job still holds the row after the grace period.
     By the placeholder (x) default, a newer user command also wins over an older one.
     check_target is False for a session already on the target, which skips the quota check.
     """

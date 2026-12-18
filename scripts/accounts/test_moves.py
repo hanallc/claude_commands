@@ -860,6 +860,26 @@ class MoveRegistryTests(unittest.TestCase):
                                         "name": "fixture", "messagingSocketPath": "", "updatedAt": 1}))
         return path
 
+    def test_clear_keeps_the_original_move_until_its_retry_ends(self) -> None:
+        at = datetime.now(timezone.utc)
+        row = moves.MoveMemberProgress(moves.MoveMember(self.identity, "director"),
+                                       moves.MemberMoveFailed(at, timedelta(), "busy", "claude3"))
+        parent = moves.MoveProgress("a" * 32, "units", "claude3", "", moves.MoveInitiator.AUTOMATIC, at, (row,))
+        owner = moves.own_claim_owner()
+        moves.finish_move_progress(moves.TrackedMove(parent, owner, at))
+        retry = replace(parent, batch_id="b" * 32, retry_of=parent.batch_id, initiator=moves.MoveInitiator.CONSOLE,
+                        members=(replace(row, state=moves.MemberMoving(at, "claude3"), waited_for="the check of the session tabs"),))
+        moves.write_move_progress(moves.TrackedMove(retry, owner, at))
+        self.assertEqual(moves.read_tracked_move(retry.batch_id).progress, retry)
+        with patch.object(moves, "group_batch_live", return_value=True):
+            self.assertEqual(moves.clear_moves(None), 0)
+            with self.assertRaisesRegex(moves.ActiveMoveNotCleared, "A retry is running"):
+                _ = moves.clear_moves(parent.batch_id)
+        done = replace(retry, members=(replace(row, state=moves.MemberMoved(at, timedelta(), target="claude3")),))
+        moves.finish_move_progress(moves.TrackedMove(done, owner, at))
+        self.assertEqual(moves.clear_moves(parent.batch_id), 1)
+        self.assertEqual(moves.read_move_progress(), ())
+
     def test_move_record_reads_step_times_and_legacy_records(self) -> None:
         batch = "b" * 32
         at = datetime(2026, 12, 12, tzinfo=timezone.utc)
@@ -1248,7 +1268,8 @@ class MoveRegistryTests(unittest.TestCase):
                 self.assertEqual([row.state for row in visible.members], expected if recovers else [failure] * len(members))
                 if machine:
                     self.assertEqual(visible, tracked.progress)
-                    self.assertEqual(moves.recorded_retryable_members((visible,)),
+                    checks = moves.recorded_move_retry_checks((visible,))
+                    self.assertEqual({key for key, check in checks.items() if isinstance(check, moves.MoveRetryAllowed)},
                                      {(move.batch_id, row.member.reference) for row in members})
 
     def test_move_progress_reads_machine_settings_once_only_when_a_row_can_recover(self) -> None:

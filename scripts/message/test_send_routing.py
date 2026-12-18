@@ -3196,13 +3196,16 @@ class PaneWorkerMessageTests(unittest.TestCase):
 
         with (mock.patch.object(worker_admission, "transcript_source", return_value=source),
               mock.patch.object(review_hold, "message_state_directory", return_value=self.state)):
-            for hint in ("\x1b[2mAsk Codex to do any\x1b[0m…", "Ask Codex to do any…"):
-                with self.subTest(hint=hint):
-                    world.screens[pane] = f"↓ Back to bottom\n\n› {hint}\n"
-                    before = len(world.commands)
-                    result = send.deliver_worker_text(worker, staff.snapshot(), text, sender="detached-runs",
-                        timeout=60, receipt=send.WorkerResultSubmission(at_boundary=record_input))
-                    self.assertIsInstance(result, send.WorkerResultSubmitted)
+            for full, prefix in (("Ask Codex to do anything", "Ask Codex to do any"),
+                                 ("Ask a follow-up question", "Ask a follow-up ques")):
+                for hint in (full, f"\x1b[2m{full}\x1b[0m", f"\x1b[2m{prefix}…\x1b[0m",
+                             f"\x1b[2m{prefix}\x1b[0m…", f"{prefix}…"):
+                    with self.subTest(hint=hint):
+                        world.screens[pane] = f"↓ Back to bottom\n\n› {hint}\n"
+                        before = len(world.commands)
+                        result = send.deliver_worker_text(worker, staff.snapshot(), text, sender="detached-runs",
+                            timeout=60, receipt=send.WorkerResultSubmission(at_boundary=record_input))
+                        self.assertIsInstance(result, send.WorkerResultSubmitted)
 
     def test_a_codex_result_waits_for_an_empty_input_box(self) -> None:
         worker, pane, _ = self.live_codex_worker()
