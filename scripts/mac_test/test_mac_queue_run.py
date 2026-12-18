@@ -318,6 +318,15 @@ class QueueRunTests(unittest.TestCase):
     def events(self, root: Path) -> list[list[str]]:
         return [line.split("\x1f")[:-1] for line in (root / "events").read_text().splitlines()]
 
+    def test_a_command_with_no_worktree_sends_the_absolute_working_directory(self) -> None:
+        # L3116: the class default of Arguments kept argparse from its default, so the queue read the repository ".".
+        with mock.patch.object(mac_queue_run, "run", return_value=0) as run:
+            self.assertEqual(mac_queue_run.main(["--what", "install", "--kind", "install", "--package", "hana", "--",
+                                                 "/bin/zsh", "-c", "true"]), 0)
+        args = cast(mac_queue_run.Arguments, run.call_args.args[0])
+        self.assertEqual(args.worktree, Path.cwd())
+        self.assertTrue(args.worktree.is_absolute())
+
     def test_clear_smoke_bundle_keeps_a_directory_with_a_nested_mount(self) -> None:
         native_platform = sys.platform
         open_directory_path = build_folders._open_directory_path  # pyright: ignore[reportPrivateUsage]
