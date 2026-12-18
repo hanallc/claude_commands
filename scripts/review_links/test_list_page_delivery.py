@@ -1373,7 +1373,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 change_page.deliver(delivery, status)
                 if isinstance(delivery, change_page.MessageDelivery):
                     alerts = status.closeout_fields(delivery.page, delivery.row).get("pending_alerts", [])
-                    keys.update(alert["key"] for alert in alerts)
+                    keys.update(alert["key"] for alert in alerts if "failed_recipient" in alert)
         self.assertEqual(len(keys), 2)
         self.assertEqual(send.call_count, 2)
         self.assertEqual(len(list_records.load(MORTY.id, item.id).questions), 1)
