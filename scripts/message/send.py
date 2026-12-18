@@ -4642,7 +4642,10 @@ def recover_socket_queues(registry: sessions.RegistryRead, at: datetime) -> tupl
                 sender_staff_id = entry.get("sender_staff_id")
                 with relay_from_staff(sender_staff_id if sender_staff_id else NoStaffSender()):
                     _, result = relay_socket(plan.message, delivery_timeout())
-                if isinstance(result, (UncertainRelayDelivery, RelayTransportFailure)):
+                transport_fault = isinstance(result, (UncertainRelayDelivery, RelayTransportFailure))
+                if transport_fault or result.outcome == "failed":
+                    if not transport_fault:
+                        code = EXIT["failed"]
                     # A result lets the receiver collect the existing row after this attempt.
                     log(message, QueuedHandoff("kept", result.detail), started)
                     lines.append(f"KEPT: socket queue {path}: {result.detail}")

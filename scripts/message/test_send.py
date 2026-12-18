@@ -3283,6 +3283,23 @@ class SendTests(SendFixture):
                 self.assertTrue(any(str(path) in line for line in lines))
             self.assertEqual([path.read_bytes() for path in paths], before)
 
+    def test_socket_drain_logs_kept_when_the_replacement_plan_fails(self) -> None:
+        self.session("verify-session", "verify")
+        path = self.socket_queue(self.relay_record(42, "verify"), (send.now(), "reply"), conversation="verify-session")
+        self.outcome = send.ConfirmedSocketMiss("queued", "ECONNREFUSED")
+        failure = send.ClaudeRoutingFailed(unit_lookup.SocketUnavailable("replacement unavailable"))
+        with mock.patch.object(send, "_ordinary_claude_delivery_plan", return_value=failure) as replacement:
+            code, lines = self.drain()
+            replacement.assert_called_once()
+        self.assertEqual(code, 3)
+        self.assertIn("replacement unavailable", lines[0])
+        self.assertEqual([row["text"] for row in send.read_queue(path)], ["reply"])
+        self.assertEqual([row["outcome"] for row in self.log()], ["kept"])
+        self.outcome = send.Result("sent", "ok")
+        self.assertEqual(self.drain()[0], 0)
+        self.assertFalse(path.exists())
+        self.assertEqual([row["outcome"] for row in self.log()], ["kept", "sent"])
+
     def test_socket_drain_retries_a_failed_delivery_without_an_extra_queued_copy(self) -> None:
         self.session("verify-session", "verify")
         path = self.socket_queue(self.relay_record(42, "verify"), (send.now(), "reply"), conversation="verify-session")
