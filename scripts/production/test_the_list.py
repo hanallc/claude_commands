@@ -3346,7 +3346,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 producer, showrunner = self.notices[(number - 1) * 2:number * 2]
                 self.assertEqual(producer, (OTHER.id, f"You are the producer of item {number}: Build plan. "
                     + f"Its showrunner is show.\nRun `{launcher} list --all --latest-status` to read it. "
-                    + f"Run `{launcher} update --id L{number}` to update it. "
+                    + f"Run `{launcher} update --id L{number} --source dwight` to update it. "
                     + "Use any of `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, "
                     + "`--eta`, `--state`, `--next-check`, `--owner`, `--producer`, `--related-to`, `--blocked-by`, "
                     + "`--evidence`, `--add-evidence`, `--needs-me-sentence`, `--item-type`, `--description`, "
