@@ -2388,9 +2388,9 @@ class PromptSubmissionTests(unittest.TestCase):
         with (patch.object(self.client, "result", return_value={"process_info": info}),
               patch.object(pane_reader, "native_process", return_value=native),
               patch.object(staff, "local_by_current_session", return_value=self.codex_worker_row("worker")) as member):
-            with self.assertRaisesRegex(herdr.HerdrFailure, "would overwrite unsaved input") as failure:
+            with self.assertRaisesRegex(herdr_types.HerdrFailure, "would overwrite unsaved input") as failure:
                 _ = herdr.check_target(self.transcript.session_id, action="keys", place=place, client=self.client)
-            self.assertIs(type(failure.exception), herdr.HerdrFailure)
+            self.assertIs(type(failure.exception), herdr_types.HerdrFailure)
             self.assertEqual(failure.exception.code, "wrong_target")
             member.return_value = self.codex_worker_row("test_worker")
             with self.assertRaisesRegex(herdr.CodexInputOccupied, "would overwrite unsaved input"):
