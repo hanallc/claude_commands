@@ -1937,6 +1937,12 @@ class SendTests(SendFixture):
         self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
 
     def test_producer_batch_recovers_a_transcript_receipt_after_a_send_message_timeout(self) -> None:
+        self.check_producer_receipt(late=False)
+
+    def test_producer_batch_retries_only_complete_misses_and_keeps_the_last_copy(self) -> None:
+        self.check_producer_receipt(late=True)
+
+    def check_producer_receipt(self, *, late: bool) -> None:
         at = self.producer_batch()
         self.assertEqual(self.send_producer("Producer report.").outcome, "kept")
         key = review_hold.BatchRecipientKey("recipient")
@@ -1974,8 +1980,23 @@ class SendTests(SendFixture):
             assert "transcript_receipt" in claim
             self.assertEqual(list(claim["transcript_receipt"].get("offsets", {}).values()), [boundary])
             with mock.patch.object(send, "_owner_released", return_value=True):
+                if late:
+                    original = transcript.read_bytes()
+                    transcript.unlink()
+                    self.assertEqual(send.release_producer_batch(key).outcome, "pending")
+                    relayed.assert_called_once()
+                    for _ in range(send.delivery_copy_limit() - 1):
+                        _ = transcript.write_bytes(original[:boundary])
+                        self.assertIsInstance(send.release_producer_batch(key), send.UncertainRelayDelivery)
+                    _ = transcript.write_bytes(original[:boundary])
+                    self.assertEqual(send.release_producer_batch(key).outcome, "pending")
+                    self.assertEqual(review_hold.reserved_batch(key), saved)
+                    _ = transcript.write_bytes(original)
                 recovered = send.release_producer_batch(key)
-            relayed.assert_called_once()
+            self.assertEqual(relayed.call_count, send.delivery_copy_limit() if late else 1)
+            outcomes = [row["outcome"] for row in self.log() if row["key"] == saved.receipt]
+            self.assertNotIn("failed", outcomes)
+            self.assertEqual(outcomes.count("kept"), relayed.call_count)
             self.assertEqual(send.release_producer_batch(key).outcome, "skipped")
 
         self.assertIsInstance(first, send.UncertainRelayDelivery)
