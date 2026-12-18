@@ -235,7 +235,7 @@ class ReviewRepairsTests(unittest.TestCase):
                         with self.assertRaisesRegex(question_record.AnswerRefused, 'already with the showrunner'):
                             _, _ = review_page.submit(case.root, case.body(key, 'feedback', 'SECOND_REQUEST'), case.status)
                         expected_text, excluded_text = 'FIRST_REQUEST', 'SECOND_REQUEST'
-                        expected_state = review_items.ReviewState.WAITING
+                        expected_state = review_items.ReviewState.OPEN
                     else:
                         _, _ = review_page.submit(case.root, case.body(key, 'feedback', 'SECOND_REQUEST'), case.status)
                         expected_text, excluded_text = 'SECOND_REQUEST', 'FIRST_REQUEST'
@@ -257,6 +257,8 @@ class ReviewRepairsTests(unittest.TestCase):
                     self.assertEqual(tuple(case.fixture.messages), messages)
                     updated = next(item for item in review_items.read(case.root) if item.key == key)
                     self.assertEqual(updated.state, expected_state)
+                    if kind == review_items.ReviewType.CHANGE:
+                        self.assertEqual(updated.actions, ('question',))
                 finally:
                     case.doCleanups()
 

@@ -576,6 +576,9 @@ class ReviewItem:
     moved_report: list_destination.ListDestination | investigation.NoListDestination = investigation.NoListDestination.ABSENT
     question_answer_due: QuestionAnswerStatus | StaffAnswerDue = QuestionAnswerStatus.NO_ANSWER_DUE
 
+    def retry_change_ask(self) -> bool:
+        return self.type == ReviewType.CHANGE and self.state == ReviewState.OPEN and self.actions == ('question',)
+
     def for_you(self, now: datetime) -> bool:
         """Count Open records whose next action belongs to the user."""
         return not on_list(self) and self.queue_at(now) is question_path.Queue.NEEDS_ME
@@ -2619,6 +2622,8 @@ def change_counts(doc: Path, record: staff.StaffSnapshot, *, source: str = '',
         zone = user_zone()
         now = datetime.now(zone)
         items = read_kind(ReviewType.CHANGE,doc,record,sources=sources,show='open',zone=zone)
+        # A fresh Ask is optional. The Change queue counts only items that need a decision.
+        items = [item for item in items if not item.retry_change_ask()]
         return (sum(item.for_you(now) and not isinstance(item.source.assignment.owner,change_routing.UnroutedChange)
                     and (not source or item.source_unit == source) for item in items if isinstance(item.source,ChangeSource)),
                 0 if source else sum(item.for_you(now) and isinstance(item.source.assignment.owner,change_routing.UnroutedChange)
