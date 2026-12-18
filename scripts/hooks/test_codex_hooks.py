@@ -365,6 +365,7 @@ class CodexHookInstallerTests(unittest.TestCase):
         }
         copies_config = self.root / "fixture-config/copies.conf"
         copies_config.parent.mkdir()
+        _ = (copies_config.parent / "transcript_guard.conf").write_text("# one of: on, off\nenabled=on\n")
         _ = copies_config.write_text(
             f"remote_registry={self.root / 'copy-mirrors'}\n"
             + "# range: 0.001..\ngit_timeout_seconds=30\n"
@@ -1049,13 +1050,19 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
                 else:
                     self.assertEqual(result.stdout, "")
 
-    def test_private_shell_check_denies_a_conversation_file_change(self) -> None:
+    def test_transcript_guard_denies_a_conversation_file_change_by_shell_or_patch(self) -> None:
         self.prepare_private_hooks()
-        hook = self.private_registration("PreToolUse", " codex_pre_tool_use", matcher="Bash")
         path = "~/.claude/projects/project/session.jsonl"
-        for command, denied in ((f"rm -f {path}", True), (f"echo x >> {path}", True), (f"cat {path}", False)):
-            with self.subTest(command=command):
-                result = self.replay_hook(hook, {"hook_event_name": "PreToolUse", "tool_name": "Bash",
+        for tool, command, denied in (
+            ("Bash", f"rm -f {path}", True),
+            ("Bash", ["bash", "-lc", f"echo x >> {path}"], True),
+            ("Bash", f"cat {path}", False),
+            ("apply_patch", f"*** Begin Patch\n*** Update File: {path}\n@@\n-a\n+b\n*** End Patch\n", True),
+            ("apply_patch", "*** Begin Patch\n*** Add File: notes.md\n+a\n*** End Patch\n", False),
+        ):
+            hook = self.private_registration("PreToolUse", 'pre-tool-use-transcript-guard.py"', matcher=tool)
+            with self.subTest(tool=tool, command=command):
+                result = self.replay_hook(hook, {"hook_event_name": "PreToolUse", "tool_name": tool,
                                                   "cwd": str(self.root), "tool_input": {"command": command}})
                 self.assertEqual((result.returncode, result.stderr), (0, ""))
                 if denied:
