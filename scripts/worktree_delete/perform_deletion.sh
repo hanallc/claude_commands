@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Verify the checkout and report it for manual removal.
 # Usage: perform_deletion.sh <worktree_path> <branch_name> [<preview_id> [--automatic]]
-#        perform_deletion.sh --branch-only <worktree_path> <repository> <branch_ref> <preview_id>
+#        perform_deletion.sh --branch-only [<worktree_path>] <repository> <branch_ref> <preview_id>
 
 set -euo pipefail
 
@@ -24,17 +24,24 @@ remove_branch_config() {
 }
 
 if [[ "${1:-}" == --branch-only ]]; then
-    if [[ $# -ne 5 ]]; then
-        echo "Usage: perform_deletion.sh --branch-only <worktree_path> <repository> <branch_ref> <preview_id>" >&2
+    if [[ $# -ne 5 && $# -ne 4 ]]; then
+        echo "Usage: perform_deletion.sh --branch-only [<worktree_path>] <repository> <branch_ref> <preview_id>" >&2
         exit 1
     fi
-    REPOSITORY=$3
+    # Omit the path to discard both local and origin refs.
+    shift
+    path_args=()
+    if [[ $# -eq 4 ]]; then
+        path_args=("$1")
+        shift
+    fi
+    REPOSITORY=$1
     if [[ "$REPOSITORY" != /* ]]; then
         REPOSITORY=./$REPOSITORY
     fi
     REPOSITORY=$(cd -P -- "$REPOSITORY" && pwd -P)
-    wt_command delete-branch-only "$WT_CONFIRM_DIR" "$5" "$2" "$REPOSITORY" "$4"
-    remove_branch_config "${4#refs/heads/}" -C "$REPOSITORY"
+    wt_command delete-branch-only "$WT_CONFIRM_DIR" "$3" "${path_args[@]}" "$REPOSITORY" "$2"
+    remove_branch_config "${2#refs/heads/}" -C "$REPOSITORY"
     exit
 fi
 
