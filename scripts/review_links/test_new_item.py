@@ -1305,7 +1305,7 @@ class NewItemServerTests(unittest.TestCase):
                         self.assertEqual(added.schedule.words, words)
                     else:
                         expected = f"Efficiency: {words}" if item_type == new_item.ItemType.EFFICIENCY else words
-                        if item_type in (new_item.ItemType.BUG, new_item.ItemType.ENHANCEMENT):
+                        if item_type in new_item.DESCRIPTION_KINDS:
                             expected += "\n\n" + new_item_dialog.MOCKUP_FIRST
                         self.assertEqual(the_list.item_description(added), expected)
 

@@ -850,7 +850,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.assertIn(title, notice["words"])
         self.assertIn(f"{unit.name} is the assignee.", notice["words"])
         item_id = cache.get().records[key].id.rsplit("/", 1)[-1]
-        label = kind.capitalize() if kind is new_item.ItemType.ENHANCEMENT else kind.value
+        label = kind.capitalize() if kind in (new_item.ItemType.ENHANCEMENT, new_item.ItemType.FEATURE) else kind.value
         expected = f"New {kind.value} {item_id} from Review." if legacy_notice else f"New {label} {item_id}."
         self.assertEqual(notice["words"].splitlines()[0], expected)
         # The notice of a filed item passes the producer's review hold at once.
@@ -868,7 +868,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         else:
             assert isinstance(item.report, list_records.ListReport)
             mockup = (f"\n\n{new_item_dialog.MOCKUP_FIRST}"
-                      if kind in (new_item.ItemType.BUG, new_item.ItemType.ENHANCEMENT) else "")
+                      if kind in new_item.DESCRIPTION_KINDS else "")
             self.assertEqual((item.report.evidence_key, item.report.words), (key, words + mockup))
         return item
 
