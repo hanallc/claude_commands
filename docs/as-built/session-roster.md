@@ -53,6 +53,9 @@ An explicit address prefix names the supplier.
 Without a prefix, a declaration that contains the word `peer` leaves the supplier unresolved.
 For other supplier declarations, the recorder uses the run's showrunner when available.
 A direct reply or a verified postmaster forward from the named supplier ends a supplier wait.
+For a relay, the recorder checks the native sender ID against the supplier's current session.
+It checks each message in a group or a batch of kept messages.
+The run's staff ID identifies the director after a session change.
 Typed input or a verified user relay from the showrunner ends a user wait.
 The prompt hook removes `turn_wait.json` when it ends either wait.
 Unit waits leave phase pause time and ETA unchanged.
