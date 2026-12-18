@@ -83,17 +83,29 @@ def _enabled_servers(checkout: Path, arguments: list[str], environment: dict[str
     from scripts.agents import member_launch
     from scripts.lib.agent_program import resolve_program
 
+    config = conf.read("direct")
+    timeout = config.number("pane_agent_start_seconds")
+    failure = "Codex could not read the MCP server list."
+    invalid = f"{failure} Its output was not a JSON server list."
     try:
         program = resolve_program(tool="codex", environment=environment, include_home_installation=False)
         command = member_launch.codex_command([*arguments, "mcp", "list", "--json"],
                                               program=program, environment=environment)
         result = subprocess.run(command.argv, cwd=checkout, env=command.environment,
-                                capture_output=True, text=True, check=True, timeout=10)
-        servers = cast(object, json.loads(result.stdout))
+                                capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(f"{failure} It took longer than {timeout:g} seconds.") from error
     except (OSError, subprocess.SubprocessError, ValueError) as error:
-        raise ValueError("Codex could not read the MCP server list.") from error
+        raise ValueError(f"{failure} {error}") from error
+    if result.returncode:
+        detail = (result.stderr.strip() or "No error message").splitlines()[-1].removesuffix(".")
+        raise ValueError(f"{failure} It exited with status {result.returncode}: {detail}.")
+    try:
+        servers = cast(object, json.loads(result.stdout))
+    except ValueError as error:
+        raise ValueError(invalid) from error
     if not isinstance(servers, list):
-        raise ValueError("Codex could not read the MCP server list.")
+        raise ValueError(invalid)
     enabled: list[str] = []
     for server in cast(list[object], servers):
         match server:
@@ -102,7 +114,7 @@ def _enabled_servers(checkout: Path, arguments: list[str], environment: dict[str
             case {"enabled": False}:
                 continue
             case _:
-                raise ValueError("Codex could not read the MCP server list.")
+                raise ValueError(invalid)
     return enabled
 
 
@@ -124,8 +136,13 @@ def restrict_servers(home: Path, checkout: Path, arguments: list[str], keep: str
     for name in _enabled_servers(checkout, arguments, environment):
         if name != keep:
             arguments.extend(("-c", _disable_server(name)))
-    if _enabled_servers(checkout, arguments, environment) != [keep]:
-        raise ValueError(f"The Codex account must enable only the {keep} server.")
+    enabled = _enabled_servers(checkout, arguments, environment)
+    if enabled != [keep]:
+        others = ", ".join(name for name in enabled if name != keep)
+        failure = f"The Codex account must enable only the {keep} server."
+        if others:
+            raise ValueError(f"{failure} Still on: {others}. Remove them from the account config.toml.")
+        raise ValueError(f"{failure} Check the {keep} setting in the account config.toml.")
 
 
 def _server_disable(setting: str, keep: str) -> bool:
@@ -198,9 +215,14 @@ def verify_document_job_policy(job: astra_work.DocumentJob, folder: Path, accoun
         if context.is_file() and f"model_instructions_file={json.dumps(str(context))}" not in arguments:
             raise ValueError("The native client did not select the saved document job context.")
         keep, setting = _role_server(job.brief.role, folder)
-        servers = [arg for arg in arguments
-                   if arg.removeprefix("--config=").removeprefix("-c").lstrip(" =").startswith(
-                       ("mcp_servers", '"mcp_servers"', "'mcp_servers'"))]
+        servers: list[str] = []
+        for arg in arguments:
+            option = arg.removeprefix("--config=").removeprefix("-c").lstrip(" =")
+            key = option.partition("=")[0].strip().strip("\"'")
+            if key in ("approval_policy", "approvals_reviewer", "default_tools_approval_mode"):
+                raise ValueError(f"The Codex document job cannot set {key} globally.")
+            if option.startswith(("mcp_servers", '"mcp_servers"', "'mcp_servers'")):
+                servers.append(arg)
         if (servers.count(setting) != 1 or ("-c", setting) not in zip(arguments, arguments[1:])
                 or any(not _server_disable(arg, keep) for arg in servers if arg != setting)):
             raise ValueError(f"The {job.brief.role} requires only the {keep} server for this job.")

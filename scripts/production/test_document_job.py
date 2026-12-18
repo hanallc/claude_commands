@@ -649,15 +649,36 @@ print(json.dumps(servers))
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(plan.read_text(), "Original plan\n")
 
+    def test_codex_server_list_failures(self) -> None:
+        self.install_codex_servers()
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "direct.conf", "pane_agent_start_seconds=7\n")
+        failure = "Codex could not read the MCP server list."
+        invalid = "Its output was not a JSON server list."
+        for result, cause in (
+            (subprocess.TimeoutExpired("codex", 7), "It took longer than 7 seconds."),
+            (subprocess.CompletedProcess(["codex"], 2, "", "first\nlast\n"), "It exited with status 2: last."),
+            (subprocess.CompletedProcess(["codex"], 0, "bad"), invalid),
+            (subprocess.CompletedProcess(["codex"], 0, "{}"), invalid),
+            (subprocess.CompletedProcess(["codex"], 0, "[{}]"), invalid),
+        ):
+            with patch.object(subprocess, "run", side_effect=[result]) as run:
+                with self.assertRaises(ValueError) as caught:
+                    document_job.restrict_servers(self.root, self.root, [], plan_write.SERVER_NAME)
+                self.assertEqual(str(caught.exception), f"{failure} {cause}")
+                self.assertEqual(run.call_args.kwargs["timeout"], 7)
+
     def test_designer_refuses_an_inherited_server_that_stays_enabled(self) -> None:
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "direct.conf", "pane_agent_start_seconds=7\n")
         codex = self.root / "bin" / "codex"
         _ = codex.write_text("""#!/usr/bin/env python3
 print('[{"name":"plan_write","enabled":true},{"name":"other.tools","enabled":true}]')
 """)
         codex.chmod(0o700)
         arguments = ["-c", plan_write.codex_config(self.root)]
-        with self.assertRaisesRegex(ValueError, "must enable only the plan_write server"):
+        with self.assertRaises(ValueError) as caught:
             document_job.restrict_servers(self.root, self.root, arguments, plan_write.SERVER_NAME)
+        self.assertEqual(str(caught.exception), "The Codex account must enable only the plan_write server. "
+                         + "Still on: other.tools. Remove them from the account config.toml.")
         self.assertEqual(arguments[-2:], ["-c", 'mcp_servers."other.tools".enabled=false'])
 
     def test_assign_dispatches_both_document_roles_from_each_test_parent(self) -> None:
@@ -711,8 +732,15 @@ print('[{"name":"plan_write","enabled":true},{"name":"other.tools","enabled":tru
                 self.assertEqual(options[options.index("--ask-for-approval") + 1], "never")
                 unsafe = options.copy()
                 unsafe[sandbox] = "workspace-write"
-                with self.assertRaisesRegex(ValueError, "required --sandbox"):
+                with self.assertRaises(ValueError) as caught:
                     verify_policy(current, folder, prepared.env["CODEX_HOME"], prepared.env, unsafe)
+                self.assertEqual(str(caught.exception), "The native client did not select the required --sandbox.")
+                for key in ("approval_policy", "approvals_reviewer", "default_tools_approval_mode"):
+                    override = f'{key}="approve"'
+                    for flags in (["-c", override], ["--config", override], [f"-c{override}"], [f'--config="{key}"="approve"']):
+                        with self.assertRaises(ValueError) as caught:
+                            verify_policy(current, folder, prepared.env["CODEX_HOME"], prepared.env, [*options, *flags])
+                        self.assertEqual(str(caught.exception), f"The Codex document job cannot set {key} globally.")
                 if current.brief.role == "designer":
                     name, setting = plan_write.SERVER_NAME, plan_write.codex_config(folder)
                 else:
@@ -728,13 +756,16 @@ print('[{"name":"plan_write","enabled":true},{"name":"other.tools","enabled":tru
                 for invalid in (options[:index - 1] + options[index + 1:],
                                 [*options[:index], without_approval, *options[index + 1:]],
                                 [*options, "-c", setting],
+                                [*options, "-c", 'mcp_servers.other.default_tools_approval_mode="approve"'],
                                 [*options, "-c", "mcp_servers={}"],
                                 [*options, "-c", "mcp_servers.x.enabled=true"],
                                 [*options, "-c", f"mcp_servers.{name}.enabled=false"],
                                 [*options, "-c", 'mcp_servers.extra={command="other"}'],
                                 [*options[:index], plan_write.codex_config(folder.parent), *options[index + 1:]]):
-                    with self.assertRaisesRegex(ValueError, name):
+                    with self.assertRaises(ValueError) as caught:
                         verify_policy(current, folder, prepared.env["CODEX_HOME"], prepared.env, invalid)
+                    self.assertEqual(str(caught.exception),
+                                     f"The {current.brief.role} requires only the {name} server for this job.")
                 context = (folder / "context.md").read_text()
                 self.assertIn(large_brief, context)
                 self.assertIn(large_document, context)
