@@ -2306,7 +2306,8 @@ def _record_uncertain_batch(path: Path, batch: ReservedMessageBatch, at: float) 
 
 
 def settle_producer_batch(key: BatchRecipientKey, batch: ReservedMessageBatch, at: float,
-                          settlement: BatchSettlement, *, schedule: bool = True) -> None:
+                          settlement: BatchSettlement, *, schedule: bool = True,
+                          after_archive: Callable[[], None] | None = None) -> None:
     path = key.state_path
     with _locked(path):
         state = _read_state(path)
@@ -2317,6 +2318,8 @@ def settle_producer_batch(key: BatchRecipientKey, batch: ReservedMessageBatch, a
             raise ValueError("the producer batch reservation changed")
         if settlement is BatchSettlement.UNCERTAIN:
             _record_uncertain_batch(path, batch, at)
+            if after_archive is not None:
+                after_archive()
         if settlement is BatchSettlement.STALLED:
             state = replace(state, reservations=tuple(
                 replace(item, stalls=item.stalls + 1) if item == batch else item for item in state.reservations))
