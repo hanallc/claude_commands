@@ -3791,7 +3791,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
             self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
             sender.assert_called_once()
             self.assertEqual(detached_runs.reap_orphans(str(self.run_dir)), [])
-        self.assertEqual(sender.call_count, 2 if outcome == "failed" else 1)
+        sender.assert_called_once()
         options = cast(send.Options, sender.call_args.args[0])
         self.assertEqual(options.to, row.id)
         self.assertEqual(options.sender, "detached-runs")
