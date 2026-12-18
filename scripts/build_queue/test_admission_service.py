@@ -5321,7 +5321,12 @@ class LocalHoldPlacementTests(unittest.TestCase):
                 assignment=replace(saved.assignment, owner=placement.SubmittingOwner(server.host, ended.pid, ended.start_time)),
                 permission=placement.PermissionConsumed(fixture.clock.now()), provider=claim.reference,
                 holder=placement.ClaimHolderIdentity(server.host, ended.pid, ended.start_time))
-            self.assertEqual(server.retained_claim_eligibility(request.episode, destination, evidence, placement.AllowedHost()),
+            unknown = replace(evidence, executions=((claim.reference, execution_identity.ExecutionEvidenceUnavailable(
+                "the process scan failed", fixture.clock.now())),))
+            self.assertEqual(server.retained_claim_eligibility(request.episode, destination, unknown, placement.AllowedHost()),
+                             placement.TemporaryExclusion("busy"))
+            idle = replace(evidence, executions=((claim.reference, execution_identity.ExecutionNotStarted()),))
+            self.assertEqual(server.retained_claim_eligibility(request.episode, destination, idle, placement.AllowedHost()),
                              placement.AllowedHost())
 
     def test_a_kept_claim_waits_only_for_a_step_of_its_own_repository(self) -> None:

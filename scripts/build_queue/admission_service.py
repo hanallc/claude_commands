@@ -8274,10 +8274,11 @@ done
                            and same_remote_resource(saved.assignment.destination, destination))
 
         def taker_open(claim: placement.ProviderClaimReference) -> bool:
-            # The ended step that left the claim is not a taker: it cannot take over its own cleanup (L3119).
+            # The ended step that left the claim is not a taker when the probe shows no start for the claim (L3119).
             # A step of another repository does not take over the claim, so it does not hold the claim (L3119).
             return any(scopes_overlap(saved.assignment.destination.scope, claim.scope, mac=destination.provider == "mac")
-                       and not self._left_claim(saved, claim) for saved in open_steps)
+                       and not (self._left_claim(saved, claim) and self._claim_not_started(evidence, claim))
+                       for saved in open_steps)
 
         if any(scopes_overlap(claim.reference.scope, destination.scope, mac=destination.provider == "mac")
                 and (isinstance(claim, placement.RetainedCleanupClaim)
@@ -8294,6 +8295,11 @@ done
         """True when the step held this claim, and its holder and its owner ended: the claim is left for cleanup."""
         return (saved.provider == claim and self._ended_claim_holder(saved)
                 and not self._placement_owner_live(saved.assignment.owner))
+
+    @staticmethod
+    def _claim_not_started(evidence: placement.FreshHostEvidence, claim: placement.ProviderClaimReference) -> bool:
+        return any(reference == claim and isinstance(execution, execution_identity.ExecutionNotStarted)
+                   for reference, execution in evidence.executions)
 
     @staticmethod
     def _observed_claim_process(evidence: placement.FreshHostEvidence, claim: placement.ProviderClaimReference) -> bool:
