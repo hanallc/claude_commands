@@ -4996,6 +4996,9 @@ The server saves each pending alert before it sends the message outside the stat
 The Alert recovery thread retries pending alerts after a restart and without another failure report.
 After each unsuccessful send, the server waits `unrouted_alert_retry_seconds` from `review_links.conf` before it retries.
 The server keeps the time of the last unsuccessful send across restarts.
+Each message has a send key made from the page, the fault, and the message step. send.py sends each key once.
+A send that passes its time limit has no known result. The page shows the alert as pending.
+The retry uses the same key, so a late delivery and the retry give one copy.
 When alert 79 is off, the server discards the alert. It sends no copy when the switch returns to on.
 The first delivered alert starts the repeat interval.
 `save_fault.repeat_minutes` in `review_links.conf` sets this interval. The default is 1440 minutes.
@@ -5007,6 +5010,8 @@ Each key normally allows three messages in that interval.
 3. If the fault returns, the server sends “fails again” and “Do not make a second List item.”
 
 If the save succeeds before the server sends “fails again”, the server cancels that message.
+If the fault works again before its first message is delivered, the server sends one line with the failure time and the recovery time.
+The next failure is then a new first failure.
 If the save succeeds during delivery of “fails again”, the server confirms recovery with one more “works again” message.
 The server then sends no further messages for that key until the interval ends.
 The page keeps the name of the recipient who received the alert.

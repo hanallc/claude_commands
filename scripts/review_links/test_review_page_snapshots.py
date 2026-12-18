@@ -25,7 +25,7 @@ from scripts.lib import atomic_file, conf, urgency
 from scripts.lib.user_zone import user_zone
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import NAMESPACE_URL, uuid4, uuid5
 from zoneinfo import ZoneInfo
@@ -115,7 +115,7 @@ class ReviewPageTests(ReviewPageFixture):
             self.assertIn('page-owner/C2', snapshot.records)
             self.assertEqual(review_save_bug.failed_sources(), set())
             self.assertEqual(send.call_count, 2)
-            send.assert_called_with('Review loads work again since 7:30 AM.')
+            send.assert_called_with('Review loads work again since 7:30 AM.', ANY)
 
     def test_snapshot_retires_a_bad_row_after_a_second_reader_reports_it(self) -> None:
         self.assert_shared_row_retires(snapshot_first=True)
