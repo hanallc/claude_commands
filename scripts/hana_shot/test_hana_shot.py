@@ -1255,6 +1255,19 @@ class LaunchRecordRecoveryTests(HanaShotTest):
         self.assertEqual(self.launch_command[:len(expected)], expected)
         self.assertEqual(state["pid"], 424242)
 
+    def test_attached_launch_keeps_the_callers_scope_when_a_user_scope_is_available(self) -> None:
+        self.stop_fake_listener()
+        (self.root / ".envrc").touch()
+        with (
+            mock.patch.dict(os.environ),
+            mock.patch.object(process_stop, "user_scope_available", return_value=True),
+            mock.patch.object(shutil, "which", return_value="/fake/direnv"),
+        ):
+            _ = os.environ.pop(process_stop.DETACHED_SLICE_ENV, None)
+            state = self.launch_without_starting_hana(owner="fixture")
+        self.assertEqual(self.launch_command[:4], ["/fake/direnv", "exec", str(self.root.resolve()), "env"])
+        self.assertEqual(state["pid"], 424242)
+
     def test_explicit_launch_owner_takes_precedence_over_the_callers_unit(self) -> None:
         self.stop_fake_listener()
         self.enterContext(isolated_staff_file(self.scratch / "staff.json", {}))

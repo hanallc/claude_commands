@@ -2820,13 +2820,15 @@ def launch(port: int, worktree: str | None, binary: str | None, purpose: str = "
         direnv = shutil.which("direnv")
         if direnv is not None and (root / ".envrc").exists():
             command = [direnv, "exec", str(root), *command]
+        if os.environ.get(process_stop.DETACHED_SLICE_ENV):
+            command = [*process_stop.own_scope_prefix(), *command]
         if sys.platform == "darwin":
             print("hana_shot: macOS ignores XDG_CONFIG_HOME; this Hana reads your real config", file=sys.stderr)
         process: subprocess.Popen[bytes] | None = None
         try:
             with log.open("wb") as handle:
                 process = subprocess.Popen(
-                    [*process_stop.own_scope_prefix(), *command], cwd=root,
+                    command, cwd=root,
                     stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT,
                     start_new_session=True,
                 )
