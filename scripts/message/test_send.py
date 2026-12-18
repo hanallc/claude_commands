@@ -2922,9 +2922,9 @@ class SendTests(SendFixture):
         _ = saved.rename(directory)
         self.assertEqual(send.recover_socket_queues(registry, later)[0], 0)
         self.assertFalse(held.exists())
-        row = json.loads(send.queue_for("codex:original").read_text())
+        row, = send.read_queue(send.queue_for("codex:original"))
         self.assertEqual((row["to"], row["text"], row["from"]), ("codex:original", "reply", "survey"))
-        self.assertTrue(row["kept_after_busy"])
+        self.assertTrue(row.get("kept_after_busy"))
         self.assertEqual(self.relayed, [])
 
     def test_a_live_relay_uses_the_native_address_for_sends_and_drains(self) -> None:
