@@ -2347,6 +2347,18 @@ class PromptSubmissionTests(unittest.TestCase):
             current_session=staff.StaffId(self.transcript.session_id),
         )
 
+    def test_codex_placeholder_must_fill_the_composer(self) -> None:
+        for hint in ("Ask Codex to do anything", "\x1b[2mAsk Codex to do anything\x1b[0m",
+                     "\x1b[2mAsk Codex to do any…\x1b[0m", "Ask Codex…"):
+            with self.subTest(hint=hint):
+                self.screen = f"› {hint}\n\n  model"
+                self.assertEqual(self.client.composer("destination:p1", codex=True), herdr.ComposerInput(""))
+        for draft in ("…", "Ask Codex", "Ask Codex to do anything else", "Ask Codex…\n   keep this"):
+            with self.subTest(draft=draft):
+                self.screen = f"› {draft}\n\n  model"
+                self.assertEqual(self.client.composer("destination:p1", codex=True),
+                                 herdr.ComposerInput(draft.replace("\n   ", "\n")))
+
     def test_codex_opening_retains_an_indented_draft_after_a_blank_row(self) -> None:
         pane = "destination:p1"
         self.screen = "› \n   \n   unsent Codex text\n\n  model"
