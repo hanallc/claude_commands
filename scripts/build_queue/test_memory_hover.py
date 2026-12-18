@@ -2550,9 +2550,10 @@ document.querySelector('#result').textContent = JSON.stringify(
         self.assertEqual(step_text(table, "./th[@class='step']"), "mend")
         self.assertEqual(len(table), len(grid.findall(".//tr[@class='queue-head']/th")))
         self.assertEqual(sum(int(cell.get("colspan", "1")) for cell in table), len(grid.findall(".//thead/tr/th")))
-        action = table.find("./td[@class='row-action']")
-        assert action is not None
-        self.assertEqual(len(action), 0)
+        # List 595: a kept place has a New item button, as a queue row has.
+        button = table.find("./td[@class='row-action']/button[@class='row-add']")
+        assert button is not None
+        self.assertEqual(button.get("aria-label"), "New item for queue kept place")
         machine = table.find("./td[@class='machine']")
         waiting_machine = grid.find(".//tr[@data-tip='wait:fixture-wait-0']/td[@class='machine']")
         assert machine is not None and waiting_machine is not None
