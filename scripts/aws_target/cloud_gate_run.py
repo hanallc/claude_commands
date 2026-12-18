@@ -9,7 +9,7 @@ import argparse
 import ast
 from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import partial
 from hashlib import sha256
@@ -84,6 +84,8 @@ class CloudRunIncomplete:
 @dataclass(frozen=True)
 class CloudCompleted:
     run: gate.GateRun
+    # The attempt folder name of the box that gave the verdict.
+    attempt: str = field(default='', kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -904,7 +906,7 @@ def _saved_aws_gate_result(path: Path | None) -> CloudCompleted | None:
     with suppress(FileNotFoundError):
         result = gate_availability.read(path).get('result')
         if result is not None:
-            return CloudCompleted(gate_box.decode_run(result))
+            return CloudCompleted(gate_box.decode_run(result), attempt=str(gate_availability.read(path).get('attempt', '')))
     return None
 
 
@@ -977,7 +979,8 @@ def claim_aws_gate_request(dispatch: AssignedCloudGate, identity: dict[str, obje
 def save_aws_gate_result(current: Path, dispatch: AssignedCloudGate) -> None:
     # The caller may have a verified result even if the buildlog import fails.
     if isinstance(dispatch.outcome, CloudCompleted):
-        cloud_gate.save(current, {**gate_availability.read(current), 'result': gate_box.encode_run(dispatch.outcome.run)})
+        cloud_gate.save(current, {**gate_availability.read(current), 'result': gate_box.encode_run(dispatch.outcome.run),
+                                  'attempt': dispatch.outcome.attempt})
 
 
 def release_aws_gate_request(dispatch: AssignedCloudGate) -> None:
@@ -1053,7 +1056,7 @@ def complete_split_gate(folder: Path, first: CloudPartCompleted, second: CloudPa
     result: dict[str, object] = {'attempt': folder.name, 'commit': commit, 'tree': tree, 'host': host,
                                 'verdict': 'pass' if run.passed else 'fail', 'gate_s': run.seconds,
                                 'gate': gate_box.encode_run(run), 'record': record, 'boxes': boxes}
-    completed = CloudCompleted(run)
+    completed = CloudCompleted(run, attempt=folder.name)
     if isinstance(dispatch, AssignedCloudGate):
         dispatch.outcome = completed
     import_record(folder, result)
@@ -1574,7 +1577,7 @@ def _complete_outcome(repo: Path, folder: Path, request: dict[str, object],
             selection = gate_box.completion_selection(ledger.text(request, 'mode'), split=request.get('split') is True)
             run, box_record = join_kept_passes(request, gate_box.decode_run(row['gate']), ledger.mapping(row['record']))
             record = {**box_record, 'selection': selection}
-        completed = CloudCompleted(run)
+        completed = CloudCompleted(run, attempt=folder.name)
     except (OSError, ValueError, KeyError, TypeError) as error:
         return retry_missing_verdict(folder, book, str(error))
     if gate.checked_git(repo, 'rev-parse', 'HEAD') != head:
@@ -1692,11 +1695,11 @@ def route(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: 
         if isinstance(outcome, CloudCompleted):
             reason = ' '.join(settlement.reason.split())
             print(f'AWS gate settlement remains open. {reason}', file=sys.stderr, flush=True)
-            return outcome.run
+            return replace(outcome.run, aws_attempt=outcome.attempt)
         alert_unknown_verdict(dispatch)
         raise gate.AwsGateLaunchPending(f'{settlement.reason}. {outcome.reason}')
     if isinstance(outcome, CloudCompleted):
-        return outcome.run
+        return replace(outcome.run, aws_attempt=outcome.attempt)
     if settlement == 'no launch':
         raise gate.AwsGateTookNoRun(f'AWS gate took no run. {outcome.reason}')
     alert_unknown_verdict(dispatch)

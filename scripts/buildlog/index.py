@@ -36,7 +36,7 @@ from scripts.lib import conf
 if TYPE_CHECKING:
     from scripts.test_times.gate_record import ReadSetField
 
-SCHEMA_VERSION = 47
+SCHEMA_VERSION = 48
 
 
 # These indexes support repeated queries over the current schema.
@@ -237,6 +237,8 @@ GATE_RUN_COLUMNS: list[Column] = [
     ("modules_run", "INTEGER", "distinct test modules; excludes the type job"),
     ("tests_run", "INTEGER", "recorded sum of tests across module attempts"),
     ("slow_test_s", "REAL", "threshold used to retain passing test times"),
+    ("reused_attempt", "TEXT", "AWS attempt of the pass a reused run used; NULL for other runs"),
+    ("reused_at", "TEXT", "UTC ISO time of the pass a reused AWS run used; NULL for other runs"),
 ]
 
 GATE_SUITE_COLUMNS: list[Column] = [

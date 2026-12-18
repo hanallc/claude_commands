@@ -120,6 +120,9 @@ class GateRun(TypedDict):
     boot_id: NotRequired[str]
     suite_folders: NotRequired[list[str]]
     end: NotRequired[GateEnd]
+    # A reused AWS run names the attempt and the UTC time of the pass it reused.
+    reused_attempt: NotRequired[str]
+    reused_at: NotRequired[str]
     step: str
     dirty_paths: list[str]
     dirty_path_count: int

@@ -127,6 +127,8 @@ class GateRun:
     executions: tuple[GateJobResult, ...] = ()
     time_limit_report: str = ""
     coverage: ModuleCoverage = field(default=ModuleCoverage.COMPLETE, kw_only=True)
+    # The AWS attempt that ran the tests; empty for any other run.
+    aws_attempt: str = field(default="", kw_only=True)
 
     @property
     def passed(self) -> bool:

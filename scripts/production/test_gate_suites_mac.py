@@ -1245,16 +1245,21 @@ class GateRouteSuitesTests(GateSuitesFixture):
         self.write(selected, selected.read_text() + "\n# Change the module.\n")
         _ = self.commit(self.checkout, "Change one test module")
         tree = self.git(self.checkout, "rev-parse", "HEAD^{tree}")
-        self.cloud_route.return_value = gate.GateRun((gate.GateJobResult("hooks", "test_first.py", 0, 1, ""),), 1, 0)
+        self.cloud_route.return_value = gate.GateRun((gate.GateJobResult("hooks", "test_first.py", 0, 1, ""),), 1, 0,
+                                                     aws_attempt="attempt-1")
         first = gate.run_gate_suites(self.checkout, mode=SuiteMode.TARGETED, target=self.aws_assignment())
         self.assertTrue(first.passed, self.output.getvalue())
         *_, record = self.pass_records()
-        self.assertEqual((record["host"], record["kind"], record["tree"], record["modules"]),
-                         (self.aws_assignment().assignment.destination.target, "affected", tree, [HOOKS]))
+        self.assertEqual((record["host"], record["kind"], record["tree"], record["modules"], record["attempt"]),
+                         (self.aws_assignment().assignment.destination.target, "affected", tree, [HOOKS], "attempt-1"))
 
         again = gate.run_gate_suites(self.checkout, mode=SuiteMode.TARGETED, target=self.aws_assignment())
         self.assertTrue(again.tests_reused, self.output.getvalue())
         self.cloud_route.assert_called_once()
+        # The reused run writes its own record, which names the pass it reused.
+        *_, reused = self.gate_run_records()
+        self.assertEqual((reused["selection"], reused.get("reused_attempt"), reused.get("reused_at")),
+                         ("reused", "attempt-1", record["at"]))
 
         # A full gate of the same tree needs each module, so the affected pass does not cover it.
         self.cloud_route.return_value = gate.GateRun((gate.GateJobResult("hooks", "test_first.py", 0, 1, ""),

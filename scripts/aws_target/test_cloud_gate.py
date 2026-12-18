@@ -8324,12 +8324,14 @@ print('200', end='')
         outcome, boxes, _ = self.run_gate_with_slow_history(600)
         assert isinstance(outcome, cloud_gate_run.CloudCompleted)
         self.assertTrue(outcome.run.passed)
+        self.assertNotEqual(outcome.attempt, '')
         self.assertEqual([len(box) for box in boxes], [24])
 
     def test_l890_splits_with_estimate_headroom(self) -> None:
         outcome, boxes, _ = self.run_gate_with_slow_history(898.10 * 16 / 24, initial_test_budget_s=980.21)
         assert isinstance(outcome, cloud_gate_run.CloudCompleted)
         self.assertTrue(outcome.run.passed)
+        self.assertNotEqual(outcome.attempt, '')
         self.assertEqual([len(box) for box in boxes], [12, 12])
 
     def test_l890_uses_one_box_with_zero_estimate_headroom(self) -> None:

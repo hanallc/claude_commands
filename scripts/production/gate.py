@@ -1951,6 +1951,8 @@ class PassedTreeLedger:
     unavailable: bool = False
     # The machine a pass record names. Empty names this machine; reuse and the certified base read only this machine.
     pass_host: str = ""
+    # The AWS attempt that ran the tests, written into an AWS pass record.
+    pass_attempt: str = ""
 
     @property
     def path(self) -> Path:
@@ -1992,12 +1994,15 @@ class PassedTreeLedger:
         return records
 
     def reuse(self, *, report: bool = True, modules: Sequence[str] = ()) -> bool:
+        return self.reused_pass(report=report, modules=modules) is not None
+
+    def reused_pass(self, *, report: bool = True, modules: Sequence[str] = ()) -> dict[str, object] | None:
         """Find a pass of this tree on this ledger's machine that covers the run.
 
         A full pass covers each run. An AWS affected pass covers a run whose modules it all ran.
         """
         if isinstance(self.tree, UnrecordableTestTree) or not matches_routed_gate_tree(self.repo, self.tree.tree):
-            return False
+            return None
         try:
             records = reversed(self.records())
             with cancellation.deferred_stops():
@@ -2010,10 +2015,10 @@ class PassedTreeLedger:
                             when = at.astimezone(user_zone()).strftime("%Y-%m-%d %H:%M:%S %Z")
                             place = f", {record['host']}" if self.pass_host else ""
                             print(f"tests reused from {self.tree.tree[:12]} ({when}, {record['source']}, {record['checkout']}{place})", flush=True)
-                        return True
+                        return record
         except (OSError, ValueError) as error:
             self.report_error(error)
-        return False
+        return None
 
     def certified_base(self) -> CertifiedBase | NoCertifiedBase:
         try:
@@ -2056,6 +2061,8 @@ class PassedTreeLedger:
                 record["reason"] = passed.selection.reason
             elif self.pass_host:
                 record["modules"] = sorted(path.relative_to(self.repo).as_posix() for path in passed.selection.modules)
+            if self.pass_attempt:
+                record["attempt"] = self.pass_attempt
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self.path.open("a", encoding="utf-8") as ledger:
                 line = (json.dumps(record) + "\n").encode("utf-8")
@@ -2228,7 +2235,7 @@ def record_gate_run(ledger: PassedTreeLedger, executions: Sequence[GateJobResult
                     reason: str, status: int, max_jobs: int, peak_mib: float, cap_mib: float,
                     aborted: bool, mode: SuiteMode,
                     folder_start: gate_record.GateFolderStart | GateFolderAllocation = GateFolderAllocation.NOT_ALLOCATED,
-                    tests_ran: bool = True) -> None:
+                    tests_ran: bool = True, reused_from: Mapping[str, object] | None = None) -> None:
     """Build one gate record without changing the gate verdict."""
     end = gate_run_end(status, tests_ran=tests_ran)
     try:
@@ -2270,6 +2277,9 @@ def record_gate_run(ledger: PassedTreeLedger, executions: Sequence[GateJobResult
             "dirty_path_count": len(tested.dirty_paths) if isinstance(tested, UnrecordableTestTree) else 0,
             "suites": suites, "modules": modules, "slow_test_s": slow_test_s,
         }
+        if reused_from is not None:
+            # The run names the AWS pass it reused: the attempt of that box and the time of the pass.
+            run.update(reused_attempt=str(reused_from.get("attempt", "")), reused_at=str(reused_from["at"]))
         if not isinstance(folder_start, GateFolderAllocation):
             run.update(pid=folder_start["pid"], suite_folders=[folder_start["folder"]])
             if "process_start" in folder_start:
@@ -5675,7 +5685,7 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
             raise
         if isinstance(outcome, str):
             raise GateRefused(f"AWS gate failed: {outcome}")
-        return finish_remote(outcome)
+        return replace(finish_remote(outcome), aws_attempt=outcome.aws_attempt)
 
     def run_guest(assignment: placement.PlacementAssignment, selection: AllModules | TreeSelection,
                   record: RecordSelection | NoGateRecord) -> GateRun:
@@ -5819,10 +5829,18 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
                    record: RecordSelection) -> GateRun:
         """Reuse an AWS pass of this tree that ran each selected module, or run and hold the pass for finalize_gate."""
         paths = (selection.modules if isinstance(selection, AffectedSelection) else tuple(path for _, path in modules))
-        if ledger.reuse(report=not type_dirs, modules=[path.relative_to(repo).as_posix() for path in paths]):
+        started_at = time.time()
+        passed = ledger.reused_pass(report=not type_dirs, modules=[path.relative_to(repo).as_posix() for path in paths])
+        if passed is not None:
+            # No box runs, so natedev writes the run record that names the reused pass.
+            record_gate_run(ledger, (), (), {}, {}, started_at=started_at, wall_s=0.0, hold_wait_s=0.0,
+                            selection=selection, reused=True, reason="", status=0, max_jobs=0, peak_mib=0.0,
+                            cap_mib=0.0, aborted=False, mode=mode, reused_from=passed)
             return finish_remote(GateRun((), 0.0, 0.0, tests_reused=True))
         routed.pending_pass = PendingTestPass(ledger, selection, modules, NO_FULL_RUN_REQUIRED)
-        return run_selected(selected, record)
+        run = run_selected(selected, record)
+        ledger.pass_attempt = run.aws_attempt
+        return run
 
     def select_and_run(routed: RoutedGateTree, dirty: set[str]) -> GateRun:
         if types_only:
