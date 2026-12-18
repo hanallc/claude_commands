@@ -3101,10 +3101,46 @@ def _answer_request(path: Path, row: staff.StaffRow, backend: staff.ClaudeBacken
             next_request = True
     if not number or number < boundary:
         return AnswerBlocked.UNAVAILABLE
-    if saved and not next_request:
+    # List 571: a box answer that never reached the worker leaves its question open; a new answer may replace it.
+    lost = (not accepted and status is herdr.AgentStatus.BLOCKED and isinstance(backend, staff.CodexBackend)
+            and bool(question_call) and question_call == saved.get("question_call"))
+    if saved and not next_request and not lost:
         return AnswerBlocked.PENDING
     return PendingAnswer(session, number, _answer_digest(json.dumps(last, sort_keys=True)),
                          _answer_digest(script_prompt(text)), question_call if status is herdr.AgentStatus.BLOCKED else "")
+
+
+def _box_answer_seen(row: staff.StaffRow, backend: staff.CodexBackend, request: PendingAnswer) -> bool:
+    """Whether the transcript after the question shows the output of its call or the answer text."""
+    source = worker_admission.transcript_source(row, backend)
+    records = worker_admission.transcript_records(
+        source, boundary=worker_admission.TranscriptRecordBoundary.COMPLETE_LINES_WITH_TAIL)
+    for number, fields in enumerate(records, start=1):
+        if number <= request.record_number or isinstance(fields, worker_admission.TornTranscriptRecord):
+            continue
+        raw = fields.get("payload")
+        payload = cast(dict[str, object], raw) if isinstance(raw, dict) else {}
+        if payload.get("type") == "function_call_output" and payload.get("call_id") == request.question_call:
+            return True
+        entry = worker_admission.transcript_entry(fields, set())
+        if entry.startswith("user:\n") and _answer_digest(script_prompt(entry.removeprefix("user:\n"))) == request.answer_digest:
+            return True
+    return False
+
+
+def _box_answer_proved(row: staff.StaffRow, backend: staff.CodexBackend, request: PendingAnswer) -> bool:
+    """Wait up to worker_settle_seconds for transcript proof that the box answer reached the worker."""
+    deadline = time.monotonic() + conf.read("direct").number("worker_settle_seconds")
+    while True:
+        try:
+            if _box_answer_seen(row, backend, request):
+                return True
+        except OSError:
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.1, remaining))
 
 
 def _submit_answer(parent: StaffId, row: staff.StaffRow, run: Path, record: staff.StaffSnapshot,
@@ -3146,13 +3182,16 @@ def _submit_answer(parent: StaffId, row: staff.StaffRow, run: Path, record: staf
         request = replace(request, answer_digest=_answer_digest(script_prompt(submitted)))
     artifacts = CompletionArtifacts(owner, run)
     artifacts.write(path, json.dumps(asdict(request)))
-    if use_box:
+    if use_box and isinstance(backend, staff.CodexBackend):
         try:
             client.answer_question(state.pane, submitted, target=str(row.current_session))
         except pane_reader.HerdrCommandNotStarted:
             artifacts.unlink(path)
             raise
-        return ExitCode.OK
+        if _box_answer_proved(row, backend, request):
+            return ExitCode.OK
+        return _refuse_answer(name, "answer delivery unknown: the worker transcript does not show the answer",
+                              ExitCode.UNCERTAIN)
     submission = herdr.TrackedPromptSubmission(lambda: None)
     try:
         client.prompt(state.pane, submitted, target=str(row.current_session), on_submission=submission)
