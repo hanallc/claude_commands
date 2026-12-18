@@ -530,7 +530,7 @@ def _begin_direct_test() -> str | None:
 
                 seconds = direct_limit("direct_test.time_limit_seconds")
                 if _user_test_manager_available():
-                    _adopt_direct_test_scope(seconds, direct_limit("direct_test.memory_max_mib") * 1_048_576)
+                    _adopt_direct_test_scope(seconds, direct_limit("direct_test.memory_limit_mib") * 1_048_576)
                 else:
                     _start_direct_test_watchdog(seconds)
             if has_test_folder:

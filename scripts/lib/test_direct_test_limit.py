@@ -162,7 +162,7 @@ class DirectTestLimitTests(unittest.TestCase):
         _ = (self.root / "direct_case.py").write_text(CASE)
         _ = (self.root / "two_cases.py").write_text(TWO_CASES)
         self.environment = direct_test_fixture_environment(self.root, seconds=CASE_LIMIT)
-        _ = write_config_fixture(self.root / "config/test_times.conf", "direct_test.memory_max_mib=2048\n")
+        _ = write_config_fixture(self.root / "config/test_times.conf", "direct_test.memory_limit_mib=2048\n")
         self.environment["HOME"] = str(self.root / "home")
         hooks = self.root / "startup"
         hooks.mkdir()
@@ -189,7 +189,7 @@ class DirectTestLimitTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "Direct test scopes use Linux cgroups")
     def test_scope_uses_the_configured_memory_in_bytes(self) -> None:
-        _ = write_config_fixture(self.root / "config/test_times.conf", "direct_test.memory_max_mib=512\n")
+        _ = write_config_fixture(self.root / "config/test_times.conf", "direct_test.memory_limit_mib=512\n")
         result = self.run_case("test_short")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"scope requested: {CASE_LIMIT} 536870912", result.stdout.splitlines())
