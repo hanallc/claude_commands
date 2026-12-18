@@ -16,10 +16,8 @@ from unittest.mock import patch
 from scripts.agents import codex_test_support as codex_fixture
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
-from scripts.astra import astra_roles
-from scripts.astra.design_role_test_support import HeldRolePaneCase
 from scripts.direct import assign, progress_history, recorder_state
-from scripts.production import staff, worker
+from scripts.production import staff, test_worker, worker
 from scripts.production.production_doc import EnrolledPaths
 from scripts.production.staff_test_support import fixture_member
 from scripts.herdr import turn_end, worker_panes
@@ -90,20 +88,30 @@ class AssignmentFixtureIsolationTests(unittest.TestCase):
 
 
 @final
-class PaneAstraReviewTests(HeldRolePaneCase):
+class PaneAstraReviewTests(unittest.TestCase):
     """Run the assignment entry point with real worker and transcript paths."""
+
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.command_case = test_worker.WorkerCommandTests("runTest")
 
     @override
     def setUp(self) -> None:
         bytecode_setting = os.environ.get("PYTHONDONTWRITEBYTECODE", "")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"HERDR_BIN": sys.executable})))
+
+        self.command_case.setUp()
+        self.addCleanup(self.command_case.doCleanups)
+        root = self.command_case.fixture.root
+        test_worker.PaneCommandRouter().setup(self, root)
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CODEX_HOME": str(root / "codex")})))
         super().setUp()
         _ = self.enterContext(assignment_environment(bytecode_setting))
-        _ = self.enterContext(patch.object(unit_runs, "ASTRA_RUN_ROOT", self.panes.root))
-        _ = cast(object, self.enterContext(patch.dict(os.environ, {"ASTRA_REVIEW_DIR": str(self.panes.root)})))
+        _ = self.enterContext(patch.object(unit_runs, "ASTRA_RUN_ROOT", self.command_case.fixture.root))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"ASTRA_REVIEW_DIR": str(self.command_case.fixture.root)})))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": ""})))
-        self.panes.command_case.agent.final = "Verdict: clear."
-        _ = self.enterContext(self.panes.world.process_starts())
+        self.command_case.agent.final = "Verdict: clear."
+        _ = self.enterContext(self.command_case.fixture.world.process_starts())
         run_process = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
 
         def run_worker_command(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
@@ -119,15 +127,15 @@ class PaneAstraReviewTests(HeldRolePaneCase):
         _ = self.enterContext(patch.object(assign, "require_live_director"))
 
     def run_review(self, run_name: str = "astra-run") -> subprocess.CompletedProcess[str]:
-        run = self.panes.root / run_name
+        run = self.command_case.fixture.root / run_name
         run.mkdir(exist_ok=True)
         return invoke_cli(assign, assign.main, ["--role", "review", "--operation", "astra-review",
-            "--new-worker", "astra-reviewer", "--session-dir", str(run), "--cwd", str(self.panes.root),
-            "--prompt", str(self.panes.command_case.prompt), "--reply-file", str(run / "review.md")],
+            "--new-worker", "astra-reviewer", "--session-dir", str(run), "--cwd", str(self.command_case.fixture.root),
+            "--prompt", str(self.command_case.prompt), "--reply-file", str(run / "review.md")],
             os.environ.copy(), ROOT)
 
     def test_named_review_refuses_an_unreadable_staff_reread(self) -> None:
-        case = self.panes.command_case
+        case = self.command_case
         begin = assign.execute_herdr
 
         def lose_staff(args: assign.Arguments, run: Path, phase: str, prompt: Path,
@@ -139,7 +147,7 @@ class PaneAstraReviewTests(HeldRolePaneCase):
         with patch.object(assign, "execute_herdr", side_effect=lose_staff):
             result = invoke_cli(assign, assign.main, ["--role", "review",
                 "--to", "models-review-adversary", "--lens", "adversary", "--phase", "8",
-                "--session-dir", str(case.run_dir), "--cwd", str(self.panes.root), "--prompt", str(case.prompt)],
+                "--session-dir", str(case.run_dir), "--cwd", str(self.command_case.fixture.root), "--prompt", str(case.prompt)],
                 os.environ.copy(), ROOT)
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
         self.assertIn("staff: review: not opened: private reread failure", result.stderr)
@@ -148,13 +156,13 @@ class PaneAstraReviewTests(HeldRolePaneCase):
     def test_named_review_done_records_the_status_style_and_one_notice(self) -> None:
         _ = self.enterContext(patch.object(remote, "local_machine", new=local_machine))
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "lint.conf", "style_review=on\n")
-        project = self.panes.root / "project"
+        project = self.command_case.fixture.root / "project"
         project.mkdir()
         _ = subprocess.run(["git", "init", "-q", str(project)], check=True, capture_output=True)
         write_text_atomic(project / "design.md", "The first design.\n")
         baseline = commit_repository(project, "Record the first design.", "design.md")
         write_text_atomic(project / "design.md", "The next design.\n")
-        case = self.panes.command_case
+        case = self.command_case
         write_text_atomic(case.prompt, "Phase 8 — Workers\nReview the assigned change.\n")
         opened = case.opened()
         _ = progress_history.begin_dispatch(case.run_dir, slot="impl", phase="8", role="impl",
@@ -166,7 +174,7 @@ class PaneAstraReviewTests(HeldRolePaneCase):
                 name = "models-review-" + lens + ("-enrolled" if enrolled else "")
                 environment = os.environ.copy()
                 if enrolled:
-                    integration = self.panes.root / "style-integration"
+                    integration = self.command_case.fixture.root / "style-integration"
                     integration.mkdir()
                     enrolled_paths = EnrolledPaths(project, project / "production.md", project / "LOG.md",
                                                   project / "notes", integration)
@@ -179,14 +187,14 @@ class PaneAstraReviewTests(HeldRolePaneCase):
                     _ = staff.clear_run(unit.id, case.run_dir)
                     owner = staff.set_run(owner.id, staff.OpenRun(case.run_dir))
                     case.fixture.parent_id = owner.id
-                    self.panes.world.add(owner, "w2:p0", workspace="w2", tab="w2:t0")
+                    self.command_case.fixture.world.add(owner, "w2:p0", workspace="w2", tab="w2:t0")
                     state_path = case.run_dir / unit_runs.STATE_FILE
                     state = read_object(state_path)
                     state[unit_runs.OWNER_FIELD] = owner.id
                     write_text_atomic(state_path, json.dumps(state))
                     _ = self.enterContext(patch.object(worker_panes, "resolve_production_paths", return_value=enrolled_paths))
                     environment["CODEX_THREAD_ID"] = owner.current_session
-                    path_bin = self.panes.root / "fixture-admission"
+                    path_bin = self.command_case.fixture.root / "fixture-admission"
                     path_bin.mkdir()
                     ps = path_bin / "ps"
                     write_text_atomic(ps, f"#!/bin/sh\nprintf '%s\\n' '1 python3 {ROOT}/scripts/direct/assign.py'\n")
@@ -215,7 +223,7 @@ class PaneAstraReviewTests(HeldRolePaneCase):
                 if style:
                     arguments += ["--style-since", baseline]
                 if enrolled:
-                    stale = self.panes.root / "stale-review.md"
+                    stale = self.command_case.fixture.root / "stale-review.md"
                     write_text_atomic(stale, "Phase 7 — Earlier work\nReview the assigned change.\n")
                     submitted = list(case.agent.submitted)
                     refused = invoke_cli(assign, assign.main, [*arguments, "--prompt", str(stale)], environment, project)
@@ -236,7 +244,7 @@ class PaneAstraReviewTests(HeldRolePaneCase):
                     self.assertTrue(directory.is_relative_to(phase_dir))
                     original = directory.with_name(directory.name + "-original")
                     report = directory / "report.md"
-                    trees = (project, self.panes.root / "style-integration")
+                    trees = (project, self.command_case.fixture.root / "style-integration")
                     for tree in trees:
                         write_text_atomic(tree / report.name, "Keep the checkout report.\n")
                     replace_file = os.replace
@@ -277,37 +285,29 @@ class PaneAstraReviewTests(HeldRolePaneCase):
                     self.assertEqual((directory / "style-review-additions.txt").read_text(), "+The next design.\n")
 
     def assert_review_lifetime(self, failed: bool) -> None:
-        records: list[dict[str, object]] = []
         rows: list[staff.StaffRow] = []
-        self.panes.command_case.agent.without_done = failed
+        self.command_case.agent.without_done = failed
 
         def observe() -> None:
             rows.extend(staff.find(kind="worker"))
-            records.extend(cast(dict[str, object], json.loads(path.read_text()))
-                           for path in (self.panes.root / "holds").glob("*.json"))
 
-        self.panes.command_case.agent.during_prompt = observe
+        self.command_case.agent.during_prompt = observe
         if failed:
             def exit_after_reply(pane: str) -> None:
-                _ = self.panes.world.foreground.pop(pane)
-            self.panes.command_case.agent.after_complete = exit_after_reply
-        holder_state = (self.panes.command_case.run_dir / "progress_history_state.json").read_bytes()
+                _ = self.command_case.fixture.world.foreground.pop(pane)
+            self.command_case.agent.after_complete = exit_after_reply
+        holder_state = (self.command_case.run_dir / "progress_history_state.json").read_bytes()
         result = self.run_review()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(rows), 1)
-        self.assertEqual(len(records), 1)
         row = rows[0]
         self.assertEqual((row.name, row.parent), (
-            "astra-reviewer", staff.ReportsTo(self.panes.command_case.fixture.parent.id)))
-        self.assertEqual({key: value for key, value in records[0].items() if key not in ("held_at", "pid_start")}, {
-            "staff_id": row.id, "pid": next(pid for pid, process in self.panes.world.processes.items()
-                                            if process.identity.id == row.current_session)})
-        self.assertEqual(len(self.panes.world.launches), 1)
-        self.assertEqual(len(self.panes.command_case.agent.submitted), 1)
-        run = self.panes.root / "astra-run"
+            "astra-reviewer", staff.ReportsTo(self.command_case.fixture.parent.id)))
+        self.assertEqual(len(self.command_case.fixture.world.launches), 1)
+        self.assertEqual(len(self.command_case.agent.submitted), 1)
+        run = self.command_case.fixture.root / "astra-run"
         self.assertEqual(staff.by_id(row.id), row)
-        self.assertEqual(self.panes.world.closed, [])
-        self.assertEqual(len(list((self.panes.root / "holds").glob("*.json"))), 1)
+        self.assertEqual(self.command_case.fixture.world.closed, [])
         self.assertIsInstance(progress_history.active_dispatch(row.id, run), progress_history.ActiveDispatch)
         end = worker.end
         endings: list[str] = []
@@ -315,22 +315,20 @@ class PaneAstraReviewTests(HeldRolePaneCase):
         def check_end(parent: staff.StaffId, name: staff.WorkerName, *,
                       lock: worker_panes.WorkerLockHold | worker_panes.WorkerLockAtUse = worker_panes.WorkerLockAtUse.ACQUIRE,
                       retire: bool = True) -> worker.ExitCode:
-            passed = read_object(self.panes.root / "astra-run/progress_history_state.json")
+            passed = read_object(self.command_case.fixture.root / "astra-run/progress_history_state.json")
             status = assign.object_map(assign.object_map(passed["pass"])[row.name])["status"]
             endings.append(str(status))
             self.assertEqual(status, "error" if failed else "completed")
-            self.assertEqual(len(list((self.panes.root / "holds").glob("*.json"))), 1)
             return end(parent, name, lock=lock, retire=retire)
 
         with patch.object(worker, "end", side_effect=check_end):
-            outcome = self.panes.command_case.finish(row.name)
+            outcome = self.command_case.finish(row.name)
         self.assertEqual(endings, ["error" if failed else "completed"])
         self.assertEqual(outcome, turn_end.TurnOutcome.NO_DONE if failed else turn_end.TurnOutcome.DONE)
-        self.assertFalse(list((self.panes.root / "holds").glob("*.json")))
         self.assertIsNone(staff.by_id(row.id))
-        self.assertEqual(len(self.panes.world.closed), 1)
-        self.assertEqual((self.panes.command_case.run_dir / "progress_history_state.json").read_bytes(), holder_state)
-        state = read_object(self.panes.root / "astra-run/progress_history_state.json")
+        self.assertEqual(len(self.command_case.fixture.world.closed), 1)
+        self.assertEqual((self.command_case.run_dir / "progress_history_state.json").read_bytes(), holder_state)
+        state = read_object(self.command_case.fixture.root / "astra-run/progress_history_state.json")
         status = assign.object_map(assign.object_map(state["pass"])[row.name])["status"]
         run_status = "error" if failed else "completed"
         self.assertEqual(recorder_state.open_phase_ids(state), [])
@@ -343,93 +341,24 @@ class PaneAstraReviewTests(HeldRolePaneCase):
         self.assertEqual([event["status"] for event in events if event["event_type"] == "pass_finished"],
                          [run_status])
         if not failed:
-            reply = (self.panes.root / "astra-run/review.md").read_text().splitlines()
+            reply = (self.command_case.fixture.root / "astra-run/review.md").read_text().splitlines()
             self.assertEqual(reply[0], "Verdict: clear.")
             self.assertTrue(reply[-1].startswith("DONE "))
             self.assertEqual(status, "completed")
             repeated = self.run_review()
             self.assertEqual(repeated.returncode, 0, repeated.stdout + repeated.stderr)
-            self.assertEqual(len(self.panes.world.launches), 1)
-            self.assertEqual(len(self.panes.command_case.agent.submitted), 1)
+            self.assertEqual(len(self.command_case.fixture.world.launches), 1)
+            self.assertEqual(len(self.command_case.agent.submitted), 1)
             self.assertEqual(staff.snapshot().find(kind="worker"), [])
-            self.assertFalse(list((self.panes.root / "holds").glob("*.json")))
         else:
             self.assertEqual(status, "error")
-            self.assertIn("no DONE", self.panes.command_case.agent.notices[-1])
+            self.assertIn("no DONE", self.command_case.agent.notices[-1])
 
-    def test_pane_reviewer_writes_the_reply_and_ends_its_row_and_hold(self) -> None:
+    def test_pane_reviewer_writes_the_reply_and_ends_its_row(self) -> None:
         self.assert_review_lifetime(False)
 
-    def test_failed_pane_review_ends_its_row_and_hold(self) -> None:
+    def test_failed_pane_review_ends_its_row(self) -> None:
         self.assert_review_lifetime(True)
-
-    def test_failed_reviewer_setup_closes_only_its_new_pane(self) -> None:
-        for failure, existing in (("hold error", False), ("hold unavailable", False),
-                                  ("hold error", True), ("hold unavailable", True),
-                                  ("close", False), ("dispatch", False), ("dispatch", True), ("incomplete", False)):
-            with self.subTest(failure=failure, existing=existing):
-                case = PaneAstraReviewTests("runTest")
-                case.setUp()
-                try:
-                    commands = case.panes.command_case
-                    world = case.panes.world
-                    if existing:
-                        opened = commands.opened("astra-reviewer", "astra-reviewer")
-                        case.assertIsNotNone(staff.by_id(opened.row.id))
-                    before = staff.snapshot()
-                    rows: list[staff.StaffRow] = []
-                    def hold(role: astra_roles.AstraRole, lifetime: astra_roles.ExecProcess,
-                             staff_id: str = "") -> astra_roles.HeldRole | astra_roles.HoldWorkerUnavailable:
-                        rows.extend(staff.find(kind="worker"))
-                        if failure == "dispatch":
-                            return real_hold(role, lifetime, staff_id)
-                        if failure == "hold unavailable":
-                            print("TEST hold unavailable", file=sys.stderr)
-                            return astra_roles.HoldWorkerUnavailable("TEST hold unavailable")
-                        raise ValueError("TEST hold unavailable")
-                    real_hold = astra_roles.hold
-                    real_launch = assign.launch
-                    def launch(target: worker_panes.StaffWorker | worker_panes.DurableDesignRole,
-                               policy: worker_panes.LaunchPolicy, *,
-                               lock: worker_panes.WorkerLockHold | worker_panes.WorkerLockAtUse = worker_panes.WorkerLockAtUse.ACQUIRE,
-                               phase: str | None = None,
-                               ) -> worker_panes.WorkerStart:
-                        result = real_launch(target, policy, lock=lock, phase=phase)
-                        if failure == "incomplete":
-                            assert isinstance(result, worker_panes.OpenWorker)
-                            rows.append(result.row)
-                            return worker_panes.IncompleteStart(result.row, result.pane, "TEST hold unavailable", result.created_pane)
-                        return result
-                    with (patch.object(astra_roles, "hold", side_effect=hold),
-                          patch.object(assign, "launch", side_effect=launch)):
-                        if failure == "close":
-                            with (patch.object(world, "close_tab_confirmed", return_value=False),
-                                  patch.object(world, "close_terminal_pane", return_value=False)):
-                                result = case.run_review()
-                        elif failure == "dispatch":
-                            with patch.object(worker, "dispatch", return_value=worker.ExitCode.REFUSED):
-                                result = case.run_review()
-                        else:
-                            result = case.run_review()
-                    case.assertEqual(result.returncode, 2 if failure == "dispatch" else 8 if failure == "incomplete" else 1, result.stdout + result.stderr)
-                    row, = rows
-                    case.assertEqual(commands.agent.submitted, [])
-                    if existing or failure == "close":
-                        case.assertEqual(staff.by_id(row.id), before.by_id(row.id) if existing else row)
-                        case.assertEqual(world.closed, [])
-                    else:
-                        case.assertIsNone(staff.by_id(row.id))
-                        case.assertEqual(len(world.closed), 1)
-                    if failure != "dispatch":
-                        case.assertIn("TEST hold unavailable", result.stderr)
-                    if failure == "close":
-                        state = worker_panes.observe_worker(commands.fixture.parent.id, row, staff.snapshot())
-                        assert isinstance(state, worker_panes.OpenWorker)
-                        case.assertIn(f"anomaly: {state.pane}: cleanup failed:", result.stderr)
-                        case.assertEqual(result.stderr.count("anomaly:"), 1)
-                        case.assertIn("pane close is incomplete", result.stderr)
-                finally:
-                    case.doCleanups()
 
     def test_recording_failure_returns_an_error_and_attempts_remaining_finishes(self) -> None:
         run_process = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
@@ -443,33 +372,31 @@ class PaneAstraReviewTests(HeldRolePaneCase):
 
                 def complete(pane: str) -> None:
                     if dispatch_failed:
-                        _ = self.panes.world.foreground.pop(pane)
+                        _ = self.command_case.fixture.world.foreground.pop(pane)
 
-                self.panes.command_case.agent.without_done = dispatch_failed
-                self.panes.command_case.agent.after_complete = complete
+                self.command_case.agent.without_done = dispatch_failed
+                self.command_case.agent.after_complete = complete
                 run_name = operation + ("-dispatch-error" if dispatch_failed else "-review")
                 with patch.object(subprocess, "run", side_effect=refuse_record):
                     result = self.run_review(run_name)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    self.assertEqual(self.panes.command_case.finish("astra-reviewer"), turn_end.TurnOutcome.ERROR)
-                self.assertIn("recording-refused", self.panes.command_case.agent.notices[-1])
+                    self.assertEqual(self.command_case.finish("astra-reviewer"), turn_end.TurnOutcome.ERROR)
+                self.assertIn("recording-refused", self.command_case.agent.notices[-1])
                 if dispatch_failed:
-                    self.assertIn("no DONE", self.panes.command_case.agent.notices[-1])
-                state = read_object(self.panes.root / run_name / "progress_history_state.json")
+                    self.assertIn("no DONE", self.command_case.agent.notices[-1])
+                state = read_object(self.command_case.fixture.root / run_name / "progress_history_state.json")
                 self.assertEqual(recorder_state.open_phase_ids(state), [])
                 self.assertEqual(state.get("status"), None if operation == "finish-run" else "error")
 
-    def test_failed_pane_end_returns_one_and_keeps_the_hold(self) -> None:
+    def test_failed_pane_end_returns_one_and_reports_the_failure(self) -> None:
         result = self.run_review()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         row, = staff.snapshot().find(kind="worker")
-        with patch.object(self.panes.world, "close_terminal_pane", return_value=False):
-            self.assertEqual(self.panes.command_case.finish(row.name), turn_end.TurnOutcome.DONE)
-        record = read_object(self.panes.root / "holds" / (str(row.id) + ".json"))
-        self.assertEqual(record["staff_id"], row.id)
-        self.assertEqual(self.panes.world.closed, [])
-        self.assertEqual(len(self.panes.command_case.agent.submitted), 1)
-        state = read_object(self.panes.root / "astra-run/progress_history_state.json")
+        with patch.object(self.command_case.fixture.world, "close_terminal_pane", return_value=False):
+            self.assertEqual(self.command_case.finish(row.name), turn_end.TurnOutcome.DONE)
+        self.assertEqual(self.command_case.fixture.world.closed, [])
+        self.assertEqual(len(self.command_case.agent.submitted), 1)
+        state = read_object(self.command_case.fixture.root / "astra-run/progress_history_state.json")
         self.assertEqual(recorder_state.open_phase_ids(state), [])
         self.assertEqual(state["status"], "error")
-        self.assertIn("pane close is incomplete", self.panes.command_case.agent.notices[-1])
+        self.assertIn("pane close is incomplete", self.command_case.agent.notices[-1])

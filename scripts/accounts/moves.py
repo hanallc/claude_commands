@@ -1034,8 +1034,8 @@ PROFILE_ROLES: tuple[tuple[str, str, str, str], ...] = (
     ("test", "workers", "test worker", "workers · test"),
     ("fix", "workers", "repair worker", "workers · fix"),
     ("review", "workers", "review worker", "workers · review"),
-    ("designer", "", "", "held designer"),
-    ("reviewer", "", "", "held reviewer"),
+    ("designer", "", "", "designer"),
+    ("reviewer", "", "", "reviewer"),
 )
 
 
@@ -1068,8 +1068,7 @@ def is_test_profile_member(row: staff.StaffRow, kind: str) -> bool:
     return (isinstance(row.role, staff.KnownWorkerRole)
             and any(group == "workers" and role == row.role.value and kind in ("worker", role)
                     for role, group, _, _ in PROFILE_ROLES)
-            and not isinstance(row.job_binding, staff.DocumentJobBinding)
-            and not isinstance(row.design_claim, staff.DesignWorkerClaim))
+            and not isinstance(row.job_binding, staff.DocumentJobBinding))
 
 
 def profile_preview_digest(preview_id: str) -> str:

@@ -392,22 +392,10 @@ When you have no text for nate, end the turn with `—` alone.
 
 ---
 
-<HeldProductionDesign>
-Production design jobs start fresh by default.
-`assign.sh` and `/astra_review` use a held role only with `--resume`.
-`design_roles.py resume <instance_id> --prompt-file <file>` sends a brief directly to one held role.
-Use `assign.sh --role designer|reviewer --resume --document <path> --prompt <file>` or `/astra_review --resume <document>`.
-A held role keeps its native conversation across rounds, restarts and account moves.
-It uses a worker pane under the showrunner through `worker.py`.
-Configured `design_roles` models and explicit access policies apply. A writer needs an authorized
-production-design phase with exact output paths, baseline and reservation; until
-that phase exists, hold read-only roles only. New writing scope needs an idle
-rebind. Saved headed prompts and replies stay with the role; pending messages are
-added only to an authorized assignment. A busy, fenced or uncertain role blocks
-new work; never substitute a thread. Finish turns and unbind after reservation
-release; end only through the lifecycle. Existing DesignAuthority, DesignCheck,
-screenshot and visual acceptance duties remain.
-</HeldProductionDesign>
+<ProductionDesign>
+Start a fresh designer or reviewer job. Follow `docs/direct/ad_hoc_design_roles.md`.
+Keep the DesignAuthority, DesignCheck, screenshot and visual acceptance duties.
+</ProductionDesign>
 
 <ExecutionSteps>
 **EXECUTE IN ORDER:**

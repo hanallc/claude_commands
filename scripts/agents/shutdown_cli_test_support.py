@@ -793,9 +793,7 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
 
         self.enterContext(mock.patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown"),
                                                        "RETIRE_UNIT_RUN_ROOT": str(runs),
-                                                       "BUILD_HOLD_DIR": str(holds),
-                                                       "DESIGN_ROLES_STATE": str(self.root / "design-roles"),
-                                                       "DESIGN_OWNERSHIP_STATE": str(self.root / "design-ownership")}))
+                                                       "BUILD_HOLD_DIR": str(holds)}))
         _ = self.enterContext(mock.patch.object(shutdown, "MAC_CLAIMS", self.root / "claims"))
         _ = self.enterContext(mock.patch.object(shutdown, "retirement_production_of", production_of))
         _ = self.enterContext(mock.patch.object(shutdown, "retirement_run", self.fake_run))

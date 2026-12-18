@@ -587,7 +587,6 @@ def remove_retired_test_models(members: Sequence[staff.StaffRow] | None,
             raise ValueError("the staff record is incomplete")
         enrolled = record.all_rows
         enrolled_ids = {row.id for row in enrolled} | {row.current_session for row in enrolled}
-        enrolled_ids.update(record.design_workers.values())
         retired = () if members is None else tuple(
             row for row in members if is_test_kind(row.kind) and row.id not in enrolled_ids)
         retired_names = {(base_kind(row.kind), name) for row in retired for name in row.current_and_former_names}
@@ -1416,7 +1415,7 @@ def launch_settings(section: str, key: str, family: Literal["claude", "codex", "
 
 def worker_launch_settings(role: str, family: Literal["claude", "codex", "assigned"] = "assigned", *,
                            configuration: LaunchModelConfiguration) -> LaunchSettings:
-    """Read the configured worker pass or held design role."""
+    """Read the configured worker pass or document role."""
     section, key = ("design_roles", role.removeprefix("astra-")) if role.startswith("astra-") else ("direct", role)
     return launch_settings(section, key, family, configuration=configuration)
 

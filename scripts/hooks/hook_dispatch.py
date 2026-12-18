@@ -56,7 +56,7 @@ from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Literal, NoReturn, TextIO, TypedDict, cast
+from typing import BinaryIO, NoReturn, TextIO, TypedDict, cast
 from scripts.production.development_roles import base_kind
 
 DISPATCH_OVERHEAD_SECONDS = 30
@@ -559,21 +559,6 @@ def deny_tool(reason: str) -> NoReturn:
         "hookEventName": "PreToolUse", "permissionDecision": "deny",
         "permissionDecisionReason": reason,
     }}))
-    raise SystemExit(0)
-
-
-def role_tool(family: Literal["claude", "codex"]) -> NoReturn:
-    try:
-        payload = cast(object, json.load(sys.stdin))
-        if not isinstance(payload, dict):
-            deny_tool("The role tool check received invalid input.")
-        native_role_tool_denial = cast(Callable[[dict[str, object], Literal["claude", "codex"]], str],
-                                      importlib.import_module("scripts.herdr.worker_panes").native_role_tool_denial)
-        reason = native_role_tool_denial(_mapping(cast(object, payload)), family)
-    except Exception as error:
-        deny_tool(f"The role tool check failed. {type(error).__name__}: {error}")
-    if reason:
-        deny_tool(reason)
     raise SystemExit(0)
 
 

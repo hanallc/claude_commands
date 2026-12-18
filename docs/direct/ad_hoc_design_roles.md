@@ -1,11 +1,6 @@
 # Fresh designer and reviewer jobs
 
-Producers, showrunners and unit directors start a fresh job by default. This includes test callers.
-A fresh job leaves existing held roles intact.
-Use `/astra_review --resume <document>` for a held reviewer.
-Use `assign.sh --role designer --resume --document <path> --prompt <file>` for a held designer.
-Use `--role reviewer` for a held reviewer. Supply exactly one document.
-Both commands refuse the request if the document lacks the requested held role.
+Producers, showrunners and unit directors start a fresh job. This includes test callers.
 The caller can start a job with or without an open unit phase.
 A call for a designer or a reviewer asks for a high end design or a high end review.
 Use `worker.review` for the normal code review of a unit.
@@ -47,7 +42,8 @@ The job checks the content of each input on retry.
 One open designer job can hold each canonical plan path.
 When a turn ends without the completion marker, the job sends one reminder.
 The job records an interruption if the transcript stays idle and the job has no final reply.
-Set `document_job_idle_limit_minutes` in `config/design_roles.conf` to change the idle limit.
+An account move restarts the saved brief on the new account.
+Set `document_job_idle_limit_minutes` in `config/production.conf` to change the idle limit.
 The receipt folder keeps the outcome, transcript, and numeric usage receipt.
 The account home keeps the native transcript.
 Use a new request ID to authorize another job from the saved documents.

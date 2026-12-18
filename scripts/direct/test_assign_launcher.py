@@ -475,7 +475,7 @@ sys.setprofile(enter)
                      "--cwd", str(self.fixture.fixture.root), "--session-dir", str(run),
                      "--prompt", str(prompt), "--reply-file", str(run / "review.md")]
         world = self.fixture.fixture.world
-        with patch.dict(os.environ, {"ASTRA_ROLES_STATE": str(world.process_root / "roles")}), world.process_starts():
+        with world.process_starts():
             return invoke_cli(assign, assign.main, arguments, os.environ.copy(), ROOT)
 
     @contextmanager
@@ -528,18 +528,6 @@ sys.setprofile(enter)
         self.assertIn(f"pid {os.getpid()}: unit move", result.stderr)
         self.assertEqual(self.fixture.agent.submitted, [])
 
-    def test_durable_design_dispatch_without_a_summary_saves_the_reply_beside_the_prompt(self) -> None:
-        arguments = ["--role", "review", "--target", "durable-design-role", "--policy", "astra-reviewer",
-                     "--parent", str(self.fixture.fixture.parent.id), "--new-worker", "TEST-astra-reviewer",
-                     "--cwd", str(self.fixture.fixture.root), "--phase", "8",
-                     "--session-dir", str(self.fixture.run_dir), "--prompt", str(self.fixture.prompt)]
-        result = invoke_cli(assign, assign.main, arguments, os.environ.copy(), ROOT)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.fixture.finish("TEST-astra-reviewer"), turn_end.TurnOutcome.DONE)
-        reply = self.fixture.prompt.with_name(self.fixture.prompt.stem + "_reply.txt")
-        self.assertTrue(reply.read_text().startswith(self.fixture.agent.final))
-        self.assertEqual(len(self.fixture.agent.submitted), 1)
-
     def test_astra_launch_refusals_do_not_start_a_pane(self) -> None:
         _ = self.fixture.fixture.staff_config(lock_seconds=0.1)
         parent = self.fixture.fixture.parent
@@ -547,12 +535,6 @@ sys.setprofile(enter)
         world = self.fixture.fixture.world
         launches = world.launches.copy()
         before = staff.snapshot().rows
-        durable = ["--target", "durable-design-role", "--policy", "astra-reviewer", "--parent", parent.id]
-        with self.subTest(refusal="missing name"):
-            result = invoke_cli(assign, assign.main, ["--role", "review", *durable], os.environ.copy(), ROOT)
-            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-            self.assertIn("durable-design-role requires --to or --new-worker", result.stderr)
-            self.assertNotIn("Traceback", result.stderr)
         for locked in (parent, member):
             run = self.fixture.fixture.root / f"busy-astra-{locked.name}"
             base = ["--role", "review", "--new-worker", member.name, "--session-dir", str(run)]
@@ -560,7 +542,7 @@ sys.setprofile(enter)
                         "--prompt", str(self.fixture.prompt), "--reply-file", str(run / "astra-review.md")]
             with patch.object(sys, "argv", ["holder", "first part\nlast part"]), staff.row_operation(locked.id):
                 env = staff.child_environment(os.environ)
-                for target, options in (("durable", durable), ("one-shot", one_shot)):
+                for target, options in (("one-shot", one_shot),):
                     with self.subTest(locked=locked.name, target=target):
                         result = invoke_cli(assign, assign.main, [*base, *options], env, ROOT)
                         self.assertEqual(result.returncode, worker.ExitCode.REFUSED, result.stdout + result.stderr)
@@ -724,8 +706,7 @@ with ExitStack() as cleanup:
                     arguments = ["--role", "review", "--operation", "astra-review", "--new-worker", "astra-reviewer",
                                  "--cwd", str(case.fixture.fixture.root), "--session-dir", str(case.fixture.run_dir),
                                  "--prompt", str(case.fixture.prompt), "--reply-file", str(reply)]
-                    with patch.dict(os.environ, {"ASTRA_ROLES_STATE": str(case.fixture.fixture.root / "roles")}), \
-                            case.fixture.fixture.world.process_starts():
+                    with case.fixture.fixture.world.process_starts():
                         result = invoke_cli(assign, assign.main, arguments, os.environ.copy(), ROOT)
                         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                         self.assertEqual(len(case.fixture.agent.submitted), 1)

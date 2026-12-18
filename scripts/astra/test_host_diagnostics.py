@@ -9,7 +9,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from dataclasses import replace
 from pathlib import Path
 from typing import cast
 from unittest import mock
@@ -110,13 +109,10 @@ class HostDiagnosticsTests(unittest.TestCase):
         with mock.patch.object(worker_panes, "role_launch_settings", return_value=settings):
             unit_route = worker_panes.launch_policy("astra-reviewer")
             code_reviewer = worker_panes.launch_policy("review")
-        held = replace(unit_route, tools=worker_panes.ToolAccess.DOCUMENT_REVIEW)
-        for name, policy in (("unit route", unit_route), ("held reviewer", held)):
-            with self.subTest(name):
-                arguments = worker_panes.launch_arguments(policy, "", Path.cwd())
-                pairs = [arguments[index:index + 2] for index in range(len(arguments) - 1)]
-                self.assertIn(["-c", host_diagnostics.codex_config()], pairs)
-                self.assertIn(["--sandbox", "read-only"], pairs)
+        arguments = worker_panes.launch_arguments(unit_route, "", Path.cwd())
+        pairs = [arguments[index:index + 2] for index in range(len(arguments) - 1)]
+        self.assertIn(["-c", host_diagnostics.codex_config()], pairs)
+        self.assertIn(["--sandbox", "read-only"], pairs)
         self.assertNotIn(host_diagnostics.codex_config(),
                          worker_panes.launch_arguments(code_reviewer, "", Path.cwd()))
 

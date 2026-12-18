@@ -4450,8 +4450,6 @@ class AccountDaemonRoutingTests(unittest.TestCase):
             "NOTIFIER_SESSIONS_DIR": str(self.root / "claude-sessions"),
             "NOTIFIER_STATE_DIR": str(self.root / "notifier"),
             "ROSTER_RUN_ROOT": str(self.root / "runs"),
-            "DESIGN_ROLES_STATE": str(self.root / "design-roles"),
-            "DESIGN_OWNERSHIP_STATE": str(self.root / "design-ownership"),
             "UNIT_HISTORY_DIR": str(self.root / "history"),
         }, clear=True)))
 

@@ -49,7 +49,6 @@ from scripts.lib.signal_test_support import install_signal_pid_guard
 from scripts.agents import detached_run_process, detached_run_record, detached_runs, pane_record, worker_lifecycle
 from scripts.agents.detached_runs import deliver_in_fresh_process
 from scripts.agents import detached_wait_test_support as waiter_fixture
-from scripts.astra import astra_roles
 from scripts.build_hold import build_hold, hold_enforcer, shared_state_defaults
 from scripts.direct import progress_history, recorder_state
 from scripts.direct.wait_for_test_state import wait_until
@@ -201,7 +200,6 @@ class DetachedRunsTests(unittest.TestCase):
                                                         "DEVTOOLS_TEST_RUN_FOLDER": str(self.root),
                                                         "HOME": str(self.root),
                                                         "XDG_STATE_HOME": str(self.root / "state"),
-                                                        "DESIGN_ROLES_STATE": str(self.root / "astra/design-roles"),
                                                         "UNIT_RUN_DIR": str(self.session),
                                                         "BUILDLOG_SCOPE": "0",
                                                         "BUILDLOG_ITEM": "L2467",
@@ -222,7 +220,6 @@ class DetachedRunsTests(unittest.TestCase):
             "HOME": str(self.root),
             "XDG_STATE_HOME": str(self.root / "state"),
             "UNIT_RUN_DIR": str(self.session),
-            "DESIGN_ROLES_STATE": str(self.root / "astra/design-roles"),
             "AGENT_NOTES_DIR": str(self.root / "notes"),
         }))
         write_text_atomic(self.session / unit_runs.STATE_FILE, json.dumps({"owner_staff_id": self.unit.id}))
@@ -7234,9 +7231,9 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.assertEqual(case.agent.notices[1:], [message])
 
     def test_late_done_after_reassignment_uses_the_stopped_pass_receipt(self) -> None:
-        for status, shared_role in (("idle", False), ("done", False), ("working", True)):
-            with self.subTest(status=status, shared_role=shared_role):
-                self.check_late_done_after_reassignment(include_reply=True, pane_status=status, shared_role=shared_role)
+        for status in ("idle", "done", "working"):
+            with self.subTest(status=status):
+                self.check_late_done_after_reassignment(include_reply=True, pane_status=status)
 
     def test_stop_hook_without_reply_recovers_late_done_after_reassignment(self) -> None:
         self.check_late_done_after_reassignment(include_reply=False)
@@ -7260,7 +7257,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
                                            replacement_reply: str = "", detached_result: bool = False,
                                            pane_status: str = "idle",
                                            archive_error: Literal["", "directory", "invalid UTF-8"] = "",
-                                           native_hook: bool = False, shared_role: bool = False) -> None:
+                                           native_hook: bool = False) -> None:
         agent = test_worker.DispatchAgent(self.fixture)
         agent.pane_commands(self)
         row = self.fixture.worker("impl", family="codex")
@@ -7268,9 +7265,6 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.fixture.world.add(row, pane, family="codex")
         dispatch, reply = self.begin_pane_pass(row)
         old_delivery = progress_history.dispatch_delivery(worker_panes.worker_pass(row, self.run_dir))
-        if shared_role:
-            old_delivery = replace(old_delivery, actions=progress_history.CompletionActions(held_role=row.id))
-            progress_history.save_dispatch_delivery(self.run_dir, dispatch, old_delivery)
         agent.append(pane, "user", old_delivery.line)
         self.fixture.world.locations[pane]["agent_status"] = "working"
         path = self.create_stopped_run(row, dispatch)
@@ -7294,10 +7288,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
             hook["last_assistant_message"] = result
         event = turn_end.hook_event(hook)
         late_reply = reply.with_name(f"reply_late_{dispatch}.txt")
-        with patch.object(astra_roles, "release", wraps=astra_roles.release) as release:
-            self.assertEqual(turn_end.handle(event), turn_end.TurnOutcome.IGNORED)
-        if shared_role:
-            release.assert_not_called()
+        self.assertEqual(turn_end.handle(event), turn_end.TurnOutcome.IGNORED)
         self.assertFalse(late_reply.exists())
         agent.append(pane, "assistant", result)
         if detached_result:
@@ -7498,10 +7489,10 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 self.assertEqual(detached_runs.main(["deliver", str(path)]), 0)
                 self.assertEqual(len(self.notices), 1)
 
-    def test_finish_delivers_the_worker_result_and_releases_its_held_role(self) -> None:
+    def test_finish_delivers_the_worker_result(self) -> None:
         agent = test_worker.DispatchAgent(self.fixture)
         agent.pane_commands(self)
-        with self.held_worker_result(agent) as (row, pane, dispatch, path, hold):
+        with self.worker_result(agent) as (row, pane, dispatch, path):
             def deliver_and_reply(result_path: Path) -> int:
                 status = deliver_in_fixture(result_path)
                 self.assertEqual(status, 0)
@@ -7513,38 +7504,25 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 self.fixture.world.locations[pane]["agent_status"] = "done"
                 return status
 
-            with (patch.object(detached_runs, "deliver_in_fresh_process", new=deliver_and_reply),
-                  patch.object(astra_roles, "release", wraps=astra_roles.release) as release):
+            with patch.object(detached_runs, "deliver_in_fresh_process", new=deliver_and_reply):
                 self.assertEqual(waiter_fixture.finish(path, 0), 0)
-            release.assert_called_once_with(row.id)
-            self.assertFalse(hold.exists())
         self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], f"sent: worker {row.name} at {pane}")
         self.assertIn("phase 40: done", agent.notices[-1])
 
     @contextlib.contextmanager
-    def held_worker_result(self, agent: test_worker.DispatchAgent) -> Generator[tuple[staff.StaffRow, str, str, Path, Path]]:
+    def worker_result(self, agent: test_worker.DispatchAgent) -> Generator[tuple[staff.StaffRow, str, str, Path]]:
         row = self.fixture.worker("finish-held", family="codex")
         pane = "w1:p1"
         self.fixture.world.add(row, pane, family="codex")
         dispatch, _ = self.begin_pane_pass(row)
         delivery = progress_history.dispatch_delivery(worker_panes.worker_pass(row, self.run_dir))
-        progress_history.save_dispatch_delivery(self.run_dir, dispatch,
-            replace(delivery, actions=progress_history.CompletionActions(held_role=row.id)))
         agent.append(pane, "user", delivery.line)
         record = self.record(row, "finish-held-result")
         record.update(pane_dispatch_id=dispatch, shell_waiter=True)
         path = Path(record["log"]).with_suffix(".json")
         write_text_atomic(path, json.dumps(record))
-        hold_root = self.fixture.root / "held-finish"
-        pid = self.fixture.world.foreground[pane][0]
-        with (patch.dict(os.environ, {"ASTRA_ROLES_STATE": str(hold_root)}),
-              self.fixture.world.process_starts()):
-            started = process_start.Started(self.fixture.world.processes[pid].started)
-            held = astra_roles.hold("reviewer", astra_roles.ExecProcess(pid, started), row.id)
-            self.assertNotIsInstance(held, astra_roles.HoldWorkerUnavailable)
-            hold = hold_root / f"{row.id}.json"
-            self.assertTrue(hold.is_file())
-            yield row, pane, dispatch, path, hold
+        with self.fixture.world.process_starts():
+            yield row, pane, dispatch, path
 
     def test_worker_finish_and_fresh_deliver_module_budgets(self) -> None:
         agent = test_worker.DispatchAgent(self.fixture)
@@ -7557,7 +7535,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
         _ = write_config_fixture(config / "build_folders.conf",
             f"roots.scratch={scratch}\nroots.workspace={copies}\nroots.copies={copies}\n")
         _ = write_config_fixture(config / "scratch.conf", f"holds_file={scratch / 'holds.json'}\n")
-        with self.held_worker_result(agent) as (row, pane, dispatch, path, hold), short_socket_directory() as sock:
+        with self.worker_result(agent) as (row, pane, dispatch, path), short_socket_directory() as sock:
             address = str(Path(sock) / "fixture")
             exchange = self.worker_finish_exchange(agent, pane, dispatch)
 
@@ -7591,10 +7569,8 @@ class PaneRunDeliveryTests(unittest.TestCase):
             current = worker_lifecycle.read_json_object(path)
             self.assertEqual(current["delivery"], f"sent: worker {row.name} at {pane}")
             self.assertEqual(current["status"], "finished")
-            self.assertFalse(hold.exists())
             self.assertNotIn(pane, world.locations)
             self.assertTrue(any("phase 40: done" in text for _, text in self.notices), self.notices)
-            self.assertIn("scripts.astra.astra_roles", completion)
             for verb, loaded, stated in (("finish", finish, detached_runs.FINISH_MODULES),
                                          ("deliver-finished", completion, detached_runs.FINISH_MODULES),
                                          ("deliver", deliver, detached_runs.DELIVER_MODULES)):

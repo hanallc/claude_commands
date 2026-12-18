@@ -106,9 +106,8 @@ class UnitRunsTest(StaffTestCase):
                 self.write_json(run / unit_runs.STATE_FILE, state)
                 self.assertEqual(unit_runs.director(run, record=record), expected)
 
-        from scripts.astra import design_roles
 
-        for root in (unit_runs.ASTRA_RUN_ROOT, design_roles.state_root(), self.root / "other-helpers"):
+        for root in (unit_runs.ASTRA_RUN_ROOT, self.root / "other-helpers"):
             helper = root / "helper"
             helper.mkdir(parents=True, exist_ok=True)
             for fields, expected in (({}, True), ({unit_runs.OWNER_FIELD: owner.id}, True),

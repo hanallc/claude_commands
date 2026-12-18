@@ -64,7 +64,6 @@ class AssignmentOperation(StrEnum):
 @final
 class Arguments(argparse.Namespace):
     role: str = ""
-    resume: bool = False
     request_id: str = ""
     profile_name: str = ""
     document: list[str] = []
@@ -73,7 +72,6 @@ class Arguments(argparse.Namespace):
     nate_decision: list[str] = []
     target: str = "staff-worker"
     policy: str = ""
-    design_role: str = ""
     parent: str = ""
     to: str = ""
     new_worker: str = ""
@@ -162,17 +160,15 @@ def parse_arguments(arguments: list[str] | None = None) -> Arguments:
     parser = argparse.ArgumentParser(prog="assign.sh", allow_abbrev=False)
     _ = parser.add_argument("--role", required=True,
                             choices=("implement", "test", "fix", "review", "research", "propose", "designer", "reviewer"))
-    _ = parser.add_argument("--resume", action="store_true")
     for option in ("request-id", "profile-name"):
         _ = parser.add_argument("--" + option, default="")
     for option in ("document", "prior-finding", "ruling", "nate-decision"):
         _ = parser.add_argument("--" + option, action="append", default=[])
     _ = parser.add_argument("--operation", type=AssignmentOperation, choices=tuple(AssignmentOperation),
                             default=AssignmentOperation.DISPATCH)
-    _ = parser.add_argument("--target", choices=("staff-worker", "consultation-pane", "durable-design-role"), default="staff-worker")
+    _ = parser.add_argument("--target", choices=("staff-worker", "consultation-pane"), default="staff-worker")
     _ = parser.add_argument("--policy", choices=("astra-reviewer", "astra-designer"), default="")
     _ = parser.add_argument("--parent", default="")
-    _ = parser.add_argument("--design-role", default="")
     choice = parser.add_mutually_exclusive_group()
     _ = choice.add_argument("--to", default="")
     _ = choice.add_argument("--new-worker", default="")
@@ -193,22 +189,12 @@ def parse_arguments(arguments: list[str] | None = None) -> Arguments:
     _ = parser.add_argument("--image", action="append", default=[])
     args = parser.parse_args(argv, namespace=Arguments())
     if args.role in ("designer", "reviewer"):
-        if args.resume:
-            if len(args.document) != 1 or not args.document[0].strip():
-                parser.error("--resume requires exactly one --document")
-            for argument in argv:
-                option = argument.partition("=")[0]
-                if option in ("--request-id", "--profile-name", "--prior-finding", "--ruling", "--nate-decision", "--paths"):
-                    parser.usage = argparse.SUPPRESS
-                    parser.error(f"--resume does not accept {option}")
-        if not args.resume and not args.request_id.strip():
+        if not args.request_id.strip():
             parser.error("a fresh document job requires --request-id")
         if not args.prompt or args.new_worker or args.to or args.parent or args.policy:
             parser.error("a document job requires --prompt and chooses its own worker address")
         if args.target != "staff-worker" or args.operation is not AssignmentOperation.DISPATCH or args.model or args.effort:
             parser.error("a document job uses its configured profile and the staff dispatch route")
-    elif args.resume:
-        parser.error("--resume requires --role designer or --role reviewer")
     elif args.request_id or args.profile_name or args.document or args.prior_finding or args.ruling or args.nate_decision:
         parser.error("document job options require --role designer or --role reviewer")
     if args.role in ("research", "propose"):
@@ -217,11 +203,6 @@ def parse_arguments(arguments: list[str] | None = None) -> Arguments:
         parser.error("--policy is required for this target")
     if args.target == "consultation-pane" and not args.new_worker:
         parser.error("consultation-pane requires --new-worker")
-    if args.target == "durable-design-role":
-        if args.prompt and not args.parent:
-            parser.error("durable-design-role requires --parent and an Astra policy")
-        if not (args.to or args.new_worker or (args.design_role and not args.prompt)):
-            parser.error("durable-design-role requires --to or --new-worker")
     if args.resume_pass or args.dispatch_id:
         try:
             args.resume_pass = str(uuid.UUID(args.resume_pass))
@@ -1093,7 +1074,7 @@ def launch(target: worker_panes.ConsultationPane, policy: worker_panes.LaunchPol
 
 
 @overload
-def launch(target: worker_panes.StaffWorker | worker_panes.DurableDesignRole,
+def launch(target: worker_panes.StaffWorker,
            policy: worker_panes.LaunchPolicy, *,
            lock: worker_panes.WorkerLockHold | worker_panes.WorkerLockAtUse = ...,
            phase: str | None = None,
@@ -1189,87 +1170,13 @@ def execute_consultation(args: Arguments, cwd: Path) -> int:
     return result
 
 
-def execute_durable(args: Arguments) -> int:
-    """Start or dispatch a durable role through its explicit target."""
-    from scripts.direct import pass_record as pass_recorder
-    from scripts.production import staff
-    from scripts.production import worker as staff_worker
-
-    if not args.prompt:
-        try:
-            return start_durable(args)
-        except (OSError, ValueError) as error:
-            refuse(str(error))
-    name = staff.WorkerName.parse(args.to or args.new_worker)
-    role = cast(staff.WorkerRole, args.policy)
-    policy = pane_policy(args.policy, model=args.model, effort=args.effort)
-    prompt = Path(args.prompt).expanduser().resolve()
-    if not prompt.is_file() or not args.session_dir or not args.phase:
-        refuse("durable dispatch requires --prompt, --session-dir, and --phase")
-    result = staff_worker.dispatch(staff.StaffId(args.parent), name, role, prompt, session_dir=Path(args.session_dir),
-        slot=name.value, phase=args.phase, kind="astra",
-        reply=Path(args.reply_file) if args.reply_file else staff_worker.REPLY_BESIDE_PROMPT, policy=policy,
-        completion_actions=pass_recorder.dispatch_delivery({"delivery": {"actions": cast(object, json.loads(args.completion_actions))}}).actions,
-        launcher_command=launcher_command())
-    return result
-
-
-def start_durable(args: Arguments) -> int:
-    """Read the recorded parent before starting a held role."""
-    from scripts.astra import design_roles
-    from scripts.herdr import worker_panes
-    from scripts.production import staff, worker_admission
-    from scripts.production import worker as staff_worker
-
-    name_arg = args.to or args.new_worker
-    claim = (staff.DesignWorkerClaim.parse(args.design_role) if args.design_role
-             else design_roles.claim_for_worker_name(name_arg))
-    with ExitStack() as locks:
-        run = Path(args.session_dir).expanduser().resolve() if args.session_dir else None
-        if isinstance(claim, staff.DesignWorkerClaim):
-            if args.policy != f"astra-{claim.role}":
-                refuse("the design role differs from the launch policy")
-            startup = locks.enter_context(design_roles.start_claim(claim))
-            instance = startup.instance
-            if not isinstance(instance.parent, str):
-                refuse("the design role has no recorded parent")
-            if args.parent and args.parent != instance.parent:
-                refuse(f"{startup.run}: the run is not owned by {args.parent}")
-            owner = staff.snapshot().by_id(instance.parent)
-            if owner is None or owner.current_session != staff.runtime_id():
-                refuse("only the recorded parent may start the design role")
-            if run is not None and run != startup.run:
-                refuse("the supplied run is not the recorded design run")
-            parent, name_arg = instance.parent, instance.name
-            run = startup.run if isinstance(startup.binding, design_roles.DesignUnbound) else None
-        else:
-            record = staff.snapshot()
-            if args.parent:
-                owner = record.by_id(staff.StaffId(args.parent))
-                if owner is None or base_kind(owner.kind) not in ("unit", "showrunner"):
-                    refuse("the specified parent is not a unit or showrunner")
-                parent = owner.id
-            else:
-                parent = worker_admission.parent(record, staff_id=staff.runtime_id(), run=run).id
-        name = staff.WorkerName.parse(name_arg)
-        role = cast(staff.WorkerRole, args.policy)
-        policy = pane_policy(args.policy, model=args.model, effort=args.effort)
-        dispatch_run = worker_panes.DispatchRun(run) if run is not None else worker_panes.HolderRun.CURRENT
-        target = worker_panes.DurableDesignRole(parent, name, role, dispatch_run, claim=claim)
-        current = launch(target, policy, phase=args.phase or None)
-        if not isinstance(current, worker_panes.OpenWorker):
-            return staff_worker.startup_result(name, current)
-        print(json.dumps(current.row.to_json()))
-        return 0
-
-
 def execute_astra_review_herdr(args: Arguments, run: Path, cwd: Path, prompt: Path,
                               env: dict[str, str]) -> int:
-    """Submit one held reviewer and retain its role until completion."""
+    """Submit one managed review."""
     from scripts.agents import worker_lifecycle
     from scripts.direct import pass_record as pass_recorder
     from scripts.direct import progress_history
-    from scripts.herdr import herdr, worker_panes
+    from scripts.herdr import worker_panes
     from scripts.lib import conf, unit_runs
     from scripts.production import staff, worker_admission
     from scripts.production import worker as staff_worker
@@ -1316,17 +1223,10 @@ def execute_astra_review_herdr(args: Arguments, run: Path, cwd: Path, prompt: Pa
         if not isinstance(current, worker_panes.OpenWorker):
             return staff_worker.startup_result(target.name, current)
         try:
-            client = herdr.Herdr(herdr.shared_session())
-            process = client.pane_agent_process(current.pane, current.terminal)
-            # Only an astra launch reads the held roles; other launches skip this import.
-            from scripts.astra import astra_roles
-            role = astra_roles.hold("reviewer", astra_roles.ExecProcess(process.pid), str(current.row.id))
-            if isinstance(role, astra_roles.HoldWorkerUnavailable):
-                return 1
             result = staff_worker.dispatch(target.parent, target.name, target.role, prompt,
                 session_dir=run, slot=args.new_worker, phase="astra-review", kind="astra",
                 reply=Path(args.reply_file), policy=policy, started=current,
-                completion_actions=progress_history.CompletionActions(end_worker=True, held_role=role["staff_id"],
+                completion_actions=progress_history.CompletionActions(end_worker=True,
                     finish_phase="astra-review" if private_helper else "", finish_run=private_helper),
                 launcher_command=launcher_command(), on_submission=cleanup.pop_all, lock=hold, notices=notices)
             if result is staff_worker.DispatchSubmission.SUBMITTED:
@@ -1338,7 +1238,7 @@ def execute_astra_review_herdr(args: Arguments, run: Path, cwd: Path, prompt: Pa
 
 
 def execute_astra_review(args: Arguments, cwd: Path, prompt: Path, env: dict[str, str]) -> int:
-    """Publish, hold, review, and close one managed Astra worker."""
+    """Publish, review, and close one managed Astra worker."""
     run = Path(args.session_dir).expanduser().absolute()
     return execute_astra_review_herdr(args, run, cwd, prompt, env)
 
@@ -1539,8 +1439,6 @@ def main() -> int:
         if not cwd.is_dir():
             refuse("--cwd must be a directory")
         return execute_consultation(args, cwd)
-    if args.target == "durable-design-role":
-        return submission_result(execute_durable(args))
     cwd = Path(args.cwd).expanduser().resolve()
     prompt = resolve_saved_path(Path(args.prompt).expanduser().absolute()).resolve()
     if not cwd.is_dir() or not prompt.is_file():
@@ -1567,16 +1465,6 @@ def execute_document_job(args: Arguments, role: staff.DocumentJobRole) -> int:
         paths_file = os.path.abspath(Path(args.paths).expanduser()) if args.paths else ""
         if not checkout.is_dir():
             raise ValueError("--cwd must be a directory")
-        if args.resume:
-            from scripts.astra import astra_review, design_roles
-
-            document = astra_work.job_path(checkout, args.document[0])
-            design = design_roles.require_held_role(document, role)
-            if role == "reviewer":
-                return astra_review.held_review(design, prompt_path.read_text(encoding="utf-8"), astra_work.StandaloneWork())
-            submitted = design_roles.resume(design.placement.design_id + "/designer", prompt_path)
-            design_roles.submitted_review(submitted.reply, submitted.run)
-            return 0
         identity = astra_work.document_job_id(parent.id, args.request_id)
         folder = astra_work.job_folder(identity)
         prompt_bytes = prompt_path.read_bytes()

@@ -65,7 +65,6 @@ Unit waits leave phase pause time and ETA unchanged.
 | Run heartbeats | `<run>/heartbeat.log` | a run is live if written within `unit_runs.LIVE_HEARTBEAT_SECS` (600 s) |
 | Staff worker rows | `staff.json`, through `staff.local_snapshot()`: rows of kind `worker` under the run's director whose backend reads `ClaudeBackend`. A running registry record counts as Claude evidence when no transcript exists yet | Claude workers |
 | Staff workers | Staff membership and backend evidence | Fixed staff id, current native session and pane state |
-| Held role store | `~/.local/state/astra/design-roles/<design id>/design.json` | Held Astra role lifecycle and staff reference |
 | Review state | `<run>/<worker>_status[_<lens>]`, `<run>/<worker>_pid[_<lens>]` | running blind reviewers |
 | Codex account daemons | each account home from `agent_accounts.codex_homes`, at `<home>/app-server-control/app-server-control.sock` (`ROSTER_CODEX_SOCKET` replaces the list for tests) | loaded threads: native id, cwd, status, owning daemon |
 | Process table | `ps -eo pid=,ppid=,comm=,args=` (`PROCESS_TABLE_PS`) | Codex exec processes and reviewer descendants |
@@ -73,7 +72,6 @@ Unit waits leave phase pause time and ETA unchanged.
 The roster reads staff membership and pane evidence.
 
 The worker command preserves staff identity when it closes a worker.
-The held assignment launcher retains its thread and allocation helpers until round 2b.
 The roster uses the staff row's current native session.
 Each roster name comes from the staff row that owns the native session.
 A native session without a staff row has an empty roster name.
@@ -106,14 +104,6 @@ Codex rows:
   Closed workers use an unrecorded assignment without a slot or launch-file lookup.
   `session_staff.worker_directory` supplies the working directory.
   Staff parents supply the director and showrunner relationships.
-- **Held Astra role.** `_durable_roles` lists opened roles that have not ended.
-  Staff supplies the current thread, worker name, role parent, and owned checkout path.
-  The role store supplies lifecycle and checkout ownership.
-  Independent checkouts retain their stored paths.
-  A missing backend prints an anomaly and skips that role.
-  The row uses `astra-designer` or `astra-reviewer` and cannot receive direct messages.
-  The holder adds pending messages through `design_roles.py`.
-  The [held-role design](long-lived-workers.md#lasting-roles) defines its authority.
 - **Blind reviewer.** `<worker>_status[_<lens>]` reads `reviewing` with a live `<worker>_pid[_<lens>]`.
   A `codex exec` descendant supplies kind `codex`.
   Otherwise, a `claude` descendant supplies kind `claude`.
@@ -121,7 +111,7 @@ Codex rows:
   A known native registry identity supplies its current staff name.
   Other reviewers have an empty name.
   The assignment shows `review`.
-- **freestanding** — each daemon thread that is not a worker's or held role's thread (such a thread is listed once, as the worker or held role).
+- **Freestanding.** The roster lists each daemon thread once. Worker threads appear under their workers.
   A native Codex pane uses its reported session when available.
   Without a report, `native_pane_process(...).current_identity` supplies its thread.
   An unreadable process keeps the pane visible without a messaging address.
@@ -135,7 +125,6 @@ Codex rows:
   - Codex worker: `worker:<parent>/<worker name>` uses the current native session and pane evidence.
   - Daemon session: `codex:<thread id>`.
   - Blind reviewer: `CannotReceiveMessages("blind reviewer")`.
-  - Held Astra role: `CannotReceiveMessages("held role; its holder adds pending messages to an authorized assignment")`.
 - `ShowrunnerRelationship = RunsProduction | UnderShowrunner | ProductionWithoutRunningShowrunner | NoShowrunner`; `DirectorRelationship = DirectsUnit | UnderDirector | NoDirector`; `Assignment = WorkerAssignment | NotAWorker`.
 - `thread: CodexThread | NoCodexThread` (staff current session or daemon thread); `session: ClaudeSession | NoClaudeSession` (the Claude identity, kept even without a socket).
 - Link addresses, text nesting, sort and `--of` use `_session_address(entry)` on `session`, so a socketless unit director still owns its workers.
@@ -833,7 +822,8 @@ Release recalculates the priority of a kept decision.
 
 - Live checks never message a real session: they use a scratch background Claude session, a private pane worker and a scratch daemon thread, all removed afterwards. The postmaster check uses throwaway recipients and leaves only the service session running for the trial. Listing real sessions is allowed.
 
-- `commands/message.md` and `codex/AGENTS-messaging.md` share roster discovery, outcome/recovery rules and `<HeldRoleMessages>` (a held Astra role takes no direct message; its text is queued for the holder's next authorized assignment, `docs/as-built/long-lived-workers.md#lasting-roles`). Only the Claude receiving rules describe postmaster; Codex recipients bypass it.
+- `commands/message.md` and `codex/AGENTS-messaging.md` describe roster discovery, delivery results and recovery.
+  Only Claude recipients use postmaster.
 
 ## Calibration / gotchas
 

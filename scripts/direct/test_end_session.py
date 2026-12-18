@@ -68,7 +68,6 @@ class EndSessionTests(unittest.TestCase):
         (scripts / "production").mkdir()
         (scripts / "production/staff.py").symlink_to(Path(staff.__file__))
         (scripts / "astra").mkdir()
-        (scripts / "astra/design_roles.py").symlink_to(END_SESSION.parent.parent / "astra/design_roles.py")
         _ = shutil.copy2(UNIT_RUNS, scripts / "lib" / "unit_runs.py")
         self.script = direct_dir / "end_session.sh"
         _ = shutil.copy2(END_SESSION, self.script)
@@ -82,8 +81,6 @@ class EndSessionTests(unittest.TestCase):
             "#!/usr/bin/env bash\ncase \"$1\" in */remove_run_scratch.py)"
             + " printf '%s\\n' \"$*\" >> \"${END_SESSION_CALLS}\";"
             + f" exec {sys.executable} \"$@\";; -c|*/staff.py|*/unit_runs.py)"
-            + f" exec {sys.executable} \"$@\";;"
-            + " */design_roles.py) printf '%s\\n' \"$*\" >> \"${END_SESSION_CALLS}\";"
             + f" exec {sys.executable} \"$@\";; esac\n"
             + "printf '%s\\n' \"$*\" >> \"${END_SESSION_CALLS}\"\n",
             encoding="utf-8",
@@ -114,7 +111,6 @@ class EndSessionTests(unittest.TestCase):
             "UNIT_RUN_ROOT": str(self.runs),
             "NOTIFIER_SESSIONS_DIR": str(self.root / "sessions"),
             "SHUTDOWN_STATE_DIR": str(self.root / "shutdown"),
-            "DESIGN_ROLES_STATE": str(self.root / "designs"),
             "SCRATCH_ROOT": str(self.root / "tracked-scratch"),
             "SCRATCH_HOLDS": str(self.root / "scratch-holds.json"),
         })
@@ -242,29 +238,6 @@ class EndSessionTests(unittest.TestCase):
             json.dumps({"owner_staff_id": parent.id}), encoding="utf-8")
         return run
 
-    def test_failed_role_cleanup_still_clears_only_its_run_pointer(self) -> None:
-        directory = self.root / "designs" / "20000000-0000-4000-8000-000000000001"
-        directory.mkdir(parents=True)
-        _ = (directory / "design.json").write_text(json.dumps({
-            "binding": {"run_directory": str(self.session_dir)},
-            "schema": 1,
-            "placement": {"design_id": directory.name},
-            "roles": [],
-        }))
-        side = self.make_run("run-side", self.session_id)
-        other = self.make_run("run-other", "another-director")
-        other_owner = next(row for row in staff.local_snapshot().rows if row.name == "other")
-        _ = staff.set_run(other_owner.id, staff.OpenRun(other))
-        result = self.run_end(self.environment())
-        self.assertNotEqual(result.returncode, 0, result.stderr)
-        self.assertIn("design_roles.py unbind-run", result.stderr)
-        calls = self.calls.read_text()
-        self.assertIn(f"unbind-run {side}", calls)
-        self.assertIn("remove_workers.py", calls)
-        self.assertIn("remove_run_scratch.py", calls)
-        self.assertIsNone(self.run_pointer())
-        self.assertEqual(unit_runs.open_run(other_owner.current_session), other)
-
     def test_end_reports_scratch_from_each_run_the_director_holds(self) -> None:
         marked = self.make_run("run-marked", self.session_id)
         side = self.make_run("run-side", self.session_id)
@@ -275,10 +248,6 @@ class EndSessionTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.calls.read_text(encoding="utf-8").splitlines()
-        unbinds = [line for line in calls if "astra/design_roles.py unbind-run" in line]
-        self.assertEqual([line.split()[-1] for line in unbinds], [str(marked), str(side)])
-        self.assertTrue(all(calls.index(line) < next(index for index, call in enumerate(calls)
-                                                    if "remove_workers.py" in call) for line in unbinds))
         removal = next(line for line in calls if "remove_workers.py" in line)
         self.assertEqual(removal.split()[1:], ["--session-dir", str(marked), "--session-dir", str(side)])
         self.assertNotIn(str(other), "\n".join(calls))
@@ -306,10 +275,7 @@ class EndSessionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("No active unit run pointer", result.stdout)
         calls = self.calls.read_text(encoding="utf-8").splitlines()
-        unbind = next(line for line in calls if "roles.py unbind-run" in line)
         removal = next(line for line in calls if "remove_workers.py" in line)
-        self.assertLess(calls.index(unbind), calls.index(removal))
-        self.assertEqual(unbind.split()[-1], str(side))
         self.assertEqual(removal.split()[1:], ["--session-dir", str(side)])
         self.assertNotIn(str(other), "\n".join(calls))
         cache = side / "verify_cache"
