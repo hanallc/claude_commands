@@ -638,7 +638,6 @@ TEST_CONFIG_DEFAULTS = {
         "peer.connect_seconds=5\n"
         "peer.not_reached_seconds=60\n"
     ),
-    "merge_checkpoint.conf": "mac_pull_retry_seconds=2\n",
     "memory_feed.conf": (
         "remote_memory_light=626a78\n"
         "output_folder=~/.local/share/review-links/h7uj5c\n"
