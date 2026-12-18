@@ -2100,7 +2100,10 @@ class SendTests(SendFixture):
     def test_producer_receipt_survives_a_definite_retry_failure_and_an_urgent_send(self) -> None:
         self.check_producer_receipt(late=False, failed_retry=True)
 
-    def check_producer_receipt(self, *, late: bool, failed_retry: bool = False,
+    def test_three_producer_sends_do_not_archive_a_live_workers_group(self) -> None:
+        self.check_producer_receipt(late=False, live_worker=True)
+
+    def check_producer_receipt(self, *, late: bool, failed_retry: bool = False, live_worker: bool = False,
                                torn: bool = False, recovered_at_limit: bool = False) -> None:
         at = self.producer_batch()
         self.assertEqual(self.send_producer("Producer report.").outcome, "kept")
@@ -2138,6 +2141,20 @@ class SendTests(SendFixture):
             assert claim is not None and claim["stage"] == "relay-unconfirmed"
             assert "transcript_receipt" in claim
             self.assertEqual(list(claim["transcript_receipt"].get("offsets", {}).values()), [boundary])
+            if live_worker:
+                with (mock.patch.object(send, "_owns_attempt", return_value=False),
+                      mock.patch.object(send, "_owner_released", return_value=False),
+                      mock.patch.object(send, "relay_transcript_received") as scan,
+                      mock.patch.object(send, "release_reserved_batch", wraps=send.release_reserved_batch) as release):
+                    for number in range(3):
+                        self.assertEqual(self.send_producer(f"New report {number}.").outcome, "kept")
+                    scan.assert_not_called()
+                    self.assertEqual(release.call_count, 3)
+                pending = review_hold.reserved_batch(key)
+                assert isinstance(pending, review_hold.ReservedMessageBatch)
+                self.assertEqual(pending.stalls, 0)
+                self.assertEqual(pending, saved)
+                self.assertFalse(review_hold.uncertain_batch_log(key.state_path).exists())
             with mock.patch.object(send, "_owner_released", return_value=True):
                 if failed_retry:
                     original = transcript.read_bytes()
