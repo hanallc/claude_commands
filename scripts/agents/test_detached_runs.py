@@ -3117,9 +3117,12 @@ exit 143
         for name in ("package_root.py", "python_startup"):
             (library / name).symlink_to(script.parents[1] / "lib" / name)
         launcher = library / "py"
-        _ = launcher.write_text(f"""#!{sys.executable}
+        _ = launcher.write_text(f"""#!{sys.executable} -IS
 import sys
+from pathlib import Path
 from unittest.mock import patch
+sys.argv = sys.argv[1:]
+sys.argv[0] = str(Path(sys.argv[0]).resolve())
 sys.path.insert(0, {str(script.parents[2])!r})
 from scripts.agents import detached_runs
 from scripts.message import send
@@ -3129,7 +3132,7 @@ def accept(options):
     return send.Result("queued", "private fixture")
 
 with patch.object(send, "send", side_effect=accept):
-    sys.exit(detached_runs.main(sys.argv[2:]))
+    sys.exit(detached_runs.main(sys.argv[1:]))
 """)
         launcher.chmod(0o755)
         path = self.record(["true"], run_id="old-waiter")
