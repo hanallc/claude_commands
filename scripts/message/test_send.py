@@ -4446,6 +4446,7 @@ class SendTests(SendFixture):
         self.assertEqual(self.kept_entries(member), [])
 
     def test_release_request_retries_a_timeout_with_the_same_live_recipient(self) -> None:
+        _ = self.enterContext(mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("fixture")))
         self.session("recipient", "Recipient")
         folder = review_hold.release_inbox()
         socket_address = f"uds:{self.root / 'recipient.sock'}"

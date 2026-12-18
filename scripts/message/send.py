@@ -12092,9 +12092,9 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
         elif isinstance(route, QueuedStaffRecipient):
             if pause_delivery is not PauseDelivery.ORDINARY:
                 return RecipientNotReached("failed", f"no live director answers to {route.name} ({route.session_id})")
-            if (no_notice := reply_without_notice()) is not None:
-                return no_notice
             if route.incomplete_name_lookup:
+                if (no_notice := reply_without_notice()) is not None:
+                    return no_notice
                 result = QueuedHandoff("kept", f"The roster is incomplete. The staff queue for {route.name} has the message.")
             else:
                 result = Result("queued", f"no live Claude or Codex session answers to {route.name} ({route.session_id}),"
@@ -12141,12 +12141,13 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                 assert isinstance(attempt, ClaudeDeliveryAttempt)
                 if options.director_release:
                     return delivery_message, relayed_result._replace(outcome="failed")
-                if (no_notice := reply_without_notice()) is not None:
-                    return delivery_message, no_notice
                 queue_recipient = attempt.recipient
                 if (isinstance(queue_recipient, RelayProcessRecipient)
                         and isinstance(queue_recipient.reply_to, ConversationRecipient)):
                     queue_recipient = queue_recipient.reply_to
+                if relayed_result.outcome == "kept" or isinstance(queue_recipient, RelayProcessRecipient):
+                    if (no_notice := reply_without_notice()) is not None:
+                        return delivery_message, no_notice
                 if isinstance(queue_recipient, RelayProcessRecipient):
                     return delivery_message, _keep_relay_reply(
                         replace(delivery_message, review_queue_recipient=stable.value), started, submitted=submitted)
@@ -12185,8 +12186,6 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             if isinstance(plan, SessionIdWithoutLiveRecipient):
                 if pause_delivery is not PauseDelivery.ORDINARY:
                     return RecipientNotReached("failed", f"no live director answers to {plan.address}")
-                if (no_notice := reply_without_notice()) is not None:
-                    return no_notice
                 result = Result(
                     "queued",
                     f"no live session answers to {plan.address}, so it is kept under that name",
