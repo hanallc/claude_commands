@@ -266,7 +266,10 @@ class RefusedActionTests(RefusedActionFixture):
                 self.assertIn("--once-per-key", words)
                 self.assertIn(refused, message)
                 self.assertIn("[Git Destructive].", message)
-                self.assertIn(f"\n{notice_command} resumed {identity}\n", message)
+                resumed_lines = (f"run this command alone, in its own call, in the {UNIT.name} session.",
+                                 f"{notice_command} resumed {identity}",
+                                 'The card gets a "work resumed" entry and closes. Review keeps the closed card.')
+                self.assertIn("\n".join(resumed_lines) + "\n", message)
                 self.assertIn(f"\n{notice_command} file {identity} --question", message)
                 self.assertIn("Put the exact command in backticks in an answer that asks Nate to run it.", message)
 
