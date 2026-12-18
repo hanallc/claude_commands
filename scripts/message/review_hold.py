@@ -1046,9 +1046,32 @@ def clear_kept_mark(identity: StaffId) -> None:
     kept_marker(identity).unlink(missing_ok=True)
 
 
+def kept_command(identity: StaffId) -> list[str]:
+    return [sys.executable, str(Path(__file__).resolve().with_name("send.py")), "deliver-kept", identity]
+
+
 def start_kept_delivery(identity: StaffId) -> None:
-    send = Path(__file__).resolve().with_name("send.py")
-    _start_release([sys.executable, str(send), "deliver-kept", identity])
+    _start_release(kept_command(identity))
+
+
+def wake_kept_at_turn_end(address: str) -> None:
+    """Wake the native mailbox and the staff mailbox without delaying the hook for delivery."""
+    from scripts.production import staff
+
+    native = staff.StaffId(address)
+    if kept_marker(native).exists():
+        start_kept_delivery(native)
+    with suppress(OSError, staff.StaffUnreadable, staff.StaffRefused):
+        row = staff.local_by_current_session(address.partition(":")[2])
+        if row is not None and kept_marker(row.id).exists():
+            start_kept_delivery(row.id)
+
+
+def mark_native_waiter(lock_id: StaffId, identity: StaffId) -> None:
+    """A native mailbox can wait for the lock of its staff member."""
+    folder = _director_release_marks(lock_id)
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    (folder / ("kept-" + quote(identity, safe=""))).touch()
 
 
 def _director_release_marks(identity: StaffId) -> Path:
@@ -1110,6 +1133,12 @@ def _after_pause_lock_release(identity: StaffId) -> None:
             _start_release(_release_command(key))
     if kept_marker(identity).exists():
         start_kept_delivery(identity)
+    for mark in _director_release_marks(identity).glob("kept-*"):
+        with suppress(OSError):
+            mark.unlink()
+            native = cast("StaffId", unquote(mark.name.removeprefix("kept-")))
+            if kept_marker(native).exists():
+                start_kept_delivery(native)
 
 
 class NoDirectorPause:
@@ -1565,7 +1594,7 @@ def timer_gate(command: list[str]) -> list[str]:
 
 def arm_kept_timer(identity: StaffId, deadline: float) -> bool:
     """Wake the release inbox once. The next result determines the next deadline."""
-    command = [sys.executable, str(Path(__file__).with_name("send.py")), "deliver-kept", identity]
+    command = [*kept_command(identity), "timer"]
     invocation, environment = _timer_invocation(timer_gate(command))
     unit = "message-kept-" + hashlib.sha256(f"{release_inbox()}:{identity}:{deadline}".encode()).hexdigest()[:32]
     return _run_timer(["systemd-run", "--user", "--collect", f"--unit={unit}",

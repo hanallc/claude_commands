@@ -10475,6 +10475,8 @@ def deliver_kept(identity: staff.StaffId) -> int:
             return 0
         row = member if isinstance(member, staff.StaffRow) else staff.authority_snapshot().by_current_session(member.conversation)
         lock_id = row.id if row is not None else identity
+        if lock_id != identity:
+            review_hold.mark_native_waiter(lock_id, identity)
         with review_hold.try_pause_lock(lock_id) as available:
             if available:
                 review_hold.clear_kept_mark(identity)
@@ -12136,15 +12138,15 @@ def attempt_repeat_notice(state: repeat_guard.SenderState, notice: repeat_guard.
     return "unknown"
 
 
-def release_kept(identity: staff.StaffId, retries: dict[staff.StaffId, float] | None) -> None:
-    """Make one delivery per deadline, even after a worker restart."""
+def release_kept(identity: staff.StaffId, retries: dict[staff.StaffId, float] | None, *, ready: bool = False) -> None:
+    """An unlock or turn end takes priority over the fallback timer."""
     at = now().timestamp()
-    if retries is not None and retries.get(identity, 0) > at:
+    if not ready and retries is not None and retries.get(identity, 0) > at:
         return
     path = review_hold.kept_marker(identity).with_suffix(".retry")
     previous = 0.0
     try:
-        if path.exists():
+        if not ready and path.exists():
             deadline, previous = map(float, path.read_text().split())
             if deadline > at:
                 if retries is not None:
@@ -12168,7 +12170,9 @@ def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None) -
     mailboxes: set[staff.StaffId] = set()
     notices = restore_kept_notices(mailboxes)
     for identity in sorted(mailboxes):
-        release_kept(identity, retries)
+        request, _ = review_hold.release_request(review_hold.kept_command(identity))
+        if not request.exists():
+            release_kept(identity, retries)
     for key in review_hold.batches_without_timers():
         try:
             if review_hold.wait_for_release_turn(key):
@@ -12196,7 +12200,7 @@ def drain_release_requests(folder: Path, owner_unit: str = "",
             if args[0] == "deliver-kept":
                 identity = staff.StaffId(key.value)
                 notices.add(identity)
-                release_kept(identity, retries)
+                release_kept(identity, retries, ready=len(args) == 2)
                 continue
             unit = args[2] if len(args) == 3 else ""
             try:

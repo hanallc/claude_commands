@@ -3436,6 +3436,48 @@ class SendTests(SendFixture):
             self.assertEqual(submit.call_count, 3)
         self.assertEqual(send.delivery_copies(["peer-copy:lost"], options.to), 3)
 
+    def test_unlock_precedes_the_timer_for_staff_and_native_mailboxes(self) -> None:
+        self.session("recipient", "Recipient")
+        member = self.staff_rows["recipient"]
+        folder = review_hold.release_inbox()
+        at = send.now()
+        with ((folder / "owner").open("a") as lock, mock.patch.object(send, "now", return_value=at)):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for identity, owner in ((member.id, send.staff_queue_key(member.id)),
+                                    (staff.StaffId("session:recipient"), "session:recipient")):
+                retries: dict[staff.StaffId, float] = {}
+                with review_hold.try_pause_lock(member.id) as acquired:
+                    self.assertTrue(acquired)
+                    send.enqueue(send.Message(owner, "fixture", "", owner, None), "busy", at,
+                                 recipient=send.StableRecipient(owner), kept_after_busy=True)
+                    review_hold.request_kept_delivery(identity)
+                    _ = send.drain_release_requests(folder, retries=retries)
+                    self.assertGreater(retries[identity], at.timestamp())
+                _ = send.drain_release_requests(folder, retries=retries)
+                self.assertEqual(retries, {})
+                self.assertEqual(self.relayed[-1].text, owner)
+        self.assertEqual(len(self.relayed), 2)
+
+    def test_codex_turn_end_precedes_the_timer(self) -> None:
+        address = staff.StaffId("codex:thread-one")
+        folder = review_hold.release_inbox()
+        at = send.now()
+        retries: dict[staff.StaffId, float] = {}
+        with ((folder / "owner").open("a") as lock, mock.patch.object(send, "now", return_value=at),
+              mock.patch.object(roster, "roster", return_value=self.recipient_roster([self.daemon_row("thread-one")], [])),
+              mock.patch.object(codex_daemon, "queue", side_effect=[codex_daemon.QueueTimedOut(1), codex_daemon.Queued()]) as queue,
+              mock.patch.object(staff, "local_by_current_session", return_value=None), redirect_stderr(io.StringIO())):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            send.enqueue(send.Message(address, "fixture", "", "Ready now.", None), "busy", at,
+                         recipient=send.StableRecipient(address), kept_after_busy=True)
+            send.release_kept(address, retries)
+            self.assertGreater(retries[address], at.timestamp())
+            review_hold.wake_kept_at_turn_end(address)
+            _ = send.drain_release_requests(folder, retries=retries)
+            self.assertEqual(retries, {})
+            self.assertEqual(queue.call_count, 2)
+            self.assertEqual(send.read_queue(send.queue_path(address)), [])
+
     def test_busy_timer_fires_and_sends_one_copy(self) -> None:
         self.session("recipient", "Recipient")
         member = self.staff_rows["recipient"]
