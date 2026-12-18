@@ -217,6 +217,8 @@ Durable-role warnings print once on stderr with `warning:`. JSON and snapshots c
 
 ### `send.py`: one recipient
 
+`KEPT` confirms that Send saved the message. A later release can still need a receipt.
+
 ```
 send.py --to NAME|uds:<path>|session:<id>|worker:<parent>/<worker>|codex:<thread>
         [--from NAME] [--summary TEXT] [--key KEY [--repeat-minutes N]]
@@ -280,12 +282,17 @@ The hook never sends a message. Successes, socket misses, and unrelated failures
 
 Every ssh send runs `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/message/send.py" --here ...` with the text on stdin. `remote()` reads the outcome word from the last stdout line there, prefixing the detail `on <host>: `; a run that prints no outcome line (usage errors, `cannot take messages`, ambiguity, `no roster session has address`, which go to stderr) returns `FAILED: ssh <host>: <reason>`. Action flags are forwarded only for `--to user`.
 
-Outcomes print as one line and log with the full text to `$XDG_STATE_HOME/message/log.jsonl` (default `~/.local/state/message`). Once Review has made `message/review-asks.jsonl`, a Review Ask entry also goes to that file under the same lock (see [review-links.md](review-links.md)):
+Send prints an outcome header and logs the full text in `$XDG_STATE_HOME/message/log.jsonl` (default directory `~/.local/state/message`).
+After Review creates `message/review-asks.jsonl`, Send also logs Review Asks there under the same lock (see [review-links.md](review-links.md)).
+Exclude every row with `kept_event` when you count send outcomes. Separate send attempts still count separately.
 
 | Line | Exit | Meaning |
 |---|---|---|
 | `SENT: <how>` | 0 | delivered; the outbox path reports `postmaster; verbatim` or `postmaster; NOT VERBATIM`, then `session:<id>` |
 | `SKIPPED: <why>` | 0 | key acknowledged, or inside its repeat window |
+| `KEPT: <why>` | 0 | Send saved the message for later delivery |
+| `PENDING: <why>` | 5 | A previous send still needs confirmation |
+| `RETRY: <why>` | 6 | Another send holds the key |
 | `QUEUED: <why>` | 1 | a Claude recipient or staff member without a live transport; kept under its native session id |
 | `REFUSED: <why>` | 2 | `pushover.py` refused before sending; nothing kept |
 | `HELD: <why>` | 4 | a user push not sent: it failed review (revise and resend), or another sender's claim on a legacy hold is live |
@@ -521,7 +528,16 @@ The unit director runs this on natedev, from main, since the session loads `~/.c
 
 **Log checks for step 2**
 
-`STATE/log.jsonl` keeps its fields (`time`, `machine`, `from`, `to`, `key`, `summary`, `text`, `outcome`, `detail`); a local Claude branch adds `via` (`postmaster`, `relay` or `queue`), `postmaster` (`delivered`, a miss reason or `unresolved`) and `seconds` (monotonic elapsed branch time rounded to three decimals). A `session:` address with no live registry record is queued without any send and logged as `via: queue`, `postmaster: unresolved`. `via: relay` always means a relay ran. Other transports and skipped messages have none of these fields. The `seconds` value includes any relay fallback. Replies are recorded separately under `replies/`.
+`STATE/log.jsonl` records `time`, `machine`, `from`, `to`, `key`, `summary`, `text`, `outcome` and `detail`.
+A local Claude send adds `via` (postmaster, relay or queue), `postmaster` (delivered, a miss reason or unresolved) and `seconds`.
+The elapsed time includes relay fallback. Send rounds it to three decimal places.
+For a session without a live registry record, Send logs `via: queue` and `postmaster: unresolved`.
+Only a relay attempt uses `via: relay`. Other transports and skipped sends omit these fields.
+Send stores replies separately under `replies/`.
+
+Use `kept_id` to trace one queue entry.
+Rows with `kept_event` record later checks and changes, including replacement, removal, handoff, delivery, parking and unconfirmed delivery.
+A producer release logs `kept` while the reservation or archive holds the bodies, even after a refusal.
 
 From the repo root, define `pm_rows` once; it selects today's local Claude rows using the user's zone, without computing the trial's results here:
 
