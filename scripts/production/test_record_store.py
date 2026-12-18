@@ -230,19 +230,22 @@ class NumberedRecordsTests(unittest.TestCase):
                         timeout: int) -> subprocess.CompletedProcess[str]:
             if "log" in command:
                 timeouts.append(timeout)
-                raise subprocess.TimeoutExpired(command, timeout)
+                raise subprocess.TimeoutExpired("git log\n--all", timeout)
             return run(command, capture_output=capture_output, text=text, timeout=timeout)
 
         run = subprocess.run
-        with patch.object(subprocess, "run", side_effect=timeout_log):
+        with patch.object(subprocess, "run", side_effect=timeout_log), redirect_stderr(StringIO()) as output:
             sources = record_store.DerivedSources()
             self.assertEqual(tuple(record_store.historical_issue_folders(doc, sources=sources)), (folder,))
             self.assertIn(doc.parent / ".git/refs/heads/review", sources)
             self.assertEqual(timeouts, [5])
+        self.assertEqual(output.getvalue(), f"kept history used for {doc}: Cannot read folder history for {doc}: "
+                         + "Command 'git log --all' timed out after 5 seconds\n")
         _ = self.commit_folder(doc, doc.parent / "new")
-        with patch.object(subprocess, "run", side_effect=timeout_log):
+        with patch.object(subprocess, "run", side_effect=timeout_log), redirect_stderr(StringIO()) as output:
             with self.assertRaises(record_store.GitHistoryUnreadable):
                 _ = tuple(record_store.historical_issue_folders(doc))
+        self.assertEqual(output.getvalue(), "")
 
     def test_live_history_ignores_a_checkpoint_move_during_a_timeout(self) -> None:
         home = self.git_history_fixture().parent
