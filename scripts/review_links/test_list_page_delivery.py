@@ -1366,9 +1366,15 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         first = list_records.PageRequest(uuid4().hex, "question", "Which check finished?")
         second = replace(first, request=uuid4().hex)
         with (patch.object(change_page, "send_question", return_value=question_outcome("refused")) as send,
-              patch.object(status, "alert_studio_failure"), redirect_stderr(io.StringIO())):
+              patch.object(status, "send_pending_alerts"), redirect_stderr(io.StringIO())):
+            keys: set[str] = set()
             for request in (first, second, second):
-                change_page.deliver(list_question_delivery.ask_question(MORTY.id, item.id, request, status), status)
+                delivery = list_question_delivery.ask_question(MORTY.id, item.id, request, status)
+                change_page.deliver(delivery, status)
+                if isinstance(delivery, change_page.MessageDelivery):
+                    alerts = status.closeout_fields(delivery.page, delivery.row).get("pending_alerts", [])
+                    keys.update(alert["key"] for alert in alerts)
+        self.assertEqual(len(keys), 2)
         self.assertEqual(send.call_count, 2)
         self.assertEqual(len(list_records.load(MORTY.id, item.id).questions), 1)
 

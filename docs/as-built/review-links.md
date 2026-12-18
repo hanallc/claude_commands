@@ -2775,7 +2775,7 @@ The saved attempt ID names the sender lock.
 List, Mockups, and Review send a question once to each recipient.
 Send, answer, Close and replacement use the same question lock.
 The sender releases the Review and store locks before it calls `send.py`.
-Startup sends no question. An unsent question gets one failure line and an alert.
+At startup, the server reports each unsent question once. It sends one alert even if the showrunner is the only recipient.
 A repeated Ask during or after a successful send starts no new send.
 A kept or queued copy can arrive after the answer.
 The server sends the refusal alert before it writes the result. It reports the refusal and any write error on one line.
@@ -3076,7 +3076,7 @@ Console words use the urgent send route, so a producer gets them at once and not
 A kept message, a queued message, a batched message, a send with no result header and a busy key leave delivery unconfirmed.
 For a staff recipient, such a result is held: the sender has the words of the key.
 A held send gets no second try, and it stays held until the staff receipt of the key (List 3052).
-Only `send.py` manages a pending question after the first send. Startup never sends a question.
+Only `send.py` manages a pending question after the first send. Each new Ask after a refusal has a new attempt ID and alert key.
 When the relay reports that it used all tries without a receipt, the review server records a failure.
 It alerts once and removes the delivery from recovery.
 A restart cannot start another round for that delivery.
@@ -4618,7 +4618,8 @@ An open question stores `question_id`, `text`, and `delivery`.
 The delivery contains its attempt ID and state or `null` after delivery.
 An answered question stores `question_id`, `text`, and `answer`.
 The command replaces the open question with the answered question under the delivery lock.
-After a final failure, a new Ask with the same words starts one send. The same request ID cannot start another send.
+After a final failure, Change shows the question and the Ask form again. The queue count stays the same.
+A new Ask with the same words starts one send. A repeat of a saved List request ID starts no send.
 A fresh question after an answer gets a new ID.
 Before the verdict write, the server stores a pending intent with a new attempt ID.
 If this intent write fails, the server refuses the verdict write.
@@ -4696,7 +4697,8 @@ If only the destination changed, startup recovery keeps that copy.
 If both copies changed or a digest is missing, recovery reports the refusal and keeps both copies and the journal.
 The completed move retains the original delivery path if the filing receipt is missing.
 Recovery preserves attempts that a live request owns.
-Recovery never sends a question. It reports an unsent question once and alerts the team.
+Recovery never sends a question. Recovery and live sends use the same function to alert the team before the result write.
+If the write fails, the server includes the write error in the failure line.
 Recovery scans each review list once and finds each record through `change_routing.delivery_path`.
 It ignores the `page` field in legacy records.
 The browser and recovery use `StaffRouting.owner_and_production` for the same owner and production document.

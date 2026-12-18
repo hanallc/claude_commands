@@ -5204,11 +5204,11 @@ class ChangePageTests(unittest.TestCase):
         self.assertNotIn("page-owner/C1", [item.key for item in prepared.changes if item.waiting])
         self.assertNotIn("C1", [entry.key for entry in prepared.queues["page-owner"].entries])
         self.assertIn("Which &lt;groups&gt;?", content)
-        self.assertIn("The showrunner will answer this", content)
+        self.assertNotIn("The showrunner will answer this", content)
         current = change_page.DeliveryStatus(self.root)
         question = current.slots(self.page, "C1").question
         self.assertTrue(change_page.review_question_failed(current, self.page, "C1", question))
-        self.assertEqual(refreshed.outcomes["page-owner/C1"], [])
+        self.assertEqual(refreshed.outcomes["page-owner/C1"], ["question"])
         self.assertEqual(footer_counts.changes(self.production), refreshed.counts["page-owner"])
         self.assert_no_delivery_controls(content)
 
@@ -5318,7 +5318,7 @@ class ChangePageTests(unittest.TestCase):
         self.assertNotIn("C1", [entry.key for entry in next_item.change_queue(self.production).entries])
         self.assert_no_delivery_controls(content)
 
-    def test_a_fresh_question_post_cannot_retry_a_failed_question(self) -> None:
+    def test_a_fresh_question_post_can_retry_a_failed_question(self) -> None:
         path, forms, body = self.browser()
         del body
         fields = self.browser_fields(forms, "page-owner/C1", "question", "Which groups?")
@@ -5326,15 +5326,17 @@ class ChangePageTests(unittest.TestCase):
             self.delivery_done.clear()
             self.assertEqual(self.http_request(path, fields).status, 200)
             self.assertTrue(self.delivery_done.wait(TEST_HANG_GUARD_SECS))
-        record = change_page.DeliveryStatus(self.root).path(self.page, "C1")
-        failed = (record.read_bytes(), record.stat().st_mtime_ns)
+        refreshed = BrowserForms()
+        refreshed.feed(self.legacy_browser_reply(path).body)
+        self.assertIn("question", refreshed.outcomes["page-owner/C1"])
+        self.messages.clear()
         self.delivery_done.clear()
-        refused = self.http_request(path, fields)
-        self.assertEqual(refused.status, 400)
-        self.assertEqual(json.loads(refused.body), {"reason": change_page.WITH_SHOWRUNNER})
-        self.assertFalse(self.delivery_done.is_set())
-        self.assertEqual((record.read_bytes(), record.stat().st_mtime_ns), failed)
-        self.assertEqual(self.messages, [])
+        fresh = self.browser_fields(refreshed, "page-owner/C1", "question", "Which groups?")
+        self.assertEqual(self.http_request(path, fresh).status, 200)
+        self.assertTrue(self.delivery_done.wait(TEST_HANG_GUARD_SECS))
+        self.assertEqual(self.http_request(path, fresh).status, 400)
+        self.assertEqual(len(self.messages), 1)
+        self.assertIn("Which groups?", self.messages[0][2])
 
     def test_review_question_checks_the_change_list_before_sending(self) -> None:
         status = change_page.DeliveryStatus(self.root)
@@ -5464,6 +5466,33 @@ class ChangePageTests(unittest.TestCase):
               patch.object(change_page, "send_to_staff", side_effect=[OSError("Refused"), None]) as sender,
               patch.object(change_page, "studio_alert_targets", return_value=(duty_alert.Recipient(self.showrunner_id),)),
               patch.object(status, "record_studio_failure_locked", side_effect=OSError("Disk full")),
+              patch.object(status, "record_result_locked", side_effect=OSError("Disk full")),
+              redirect_stderr(StringIO()) as errors):
+            result = change_page.deliver_with_outcome(delivery, status)
+        self.assertEqual(sender.call_count, 2)
+        self.assertEqual(sender.call_args.kwargs["purpose"], "alert")
+        self.assertIsInstance(result, change_page.FailedDelivery)
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertIn("Refused", errors.getvalue())
+        self.assertIn("Disk full", errors.getvalue())
+
+    def test_restart_alerts_the_only_showrunner_once(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        _ = status.ask(self.page, "C1", "Which groups?")
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sender,
+              redirect_stderr(StringIO()) as errors):
+            change_page.recover_pending(change_page.DeliveryStatus(self.root))
+            change_page.recover_pending(change_page.DeliveryStatus(self.root))
+        sender.assert_called_once()
+        self.assertEqual(sender.call_args.args[0], self.showrunner_id)
+        self.assertEqual(sender.call_args.kwargs["purpose"], "alert")
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+
+    def test_review_refusal_survives_a_failed_result_write(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.submit(self.page, urlencode(self.answer(outcome="question", feedback="Which groups?")), status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        with (patch.object(change_page, "send_to_staff", side_effect=[OSError("Refused"), None]) as sender,
               patch.object(status, "record_result_locked", side_effect=OSError("Disk full")),
               redirect_stderr(StringIO()) as errors):
             result = change_page.deliver_with_outcome(delivery, status)
