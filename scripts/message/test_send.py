@@ -3188,18 +3188,29 @@ class SendTests(SendFixture):
                     self.assertEqual(send.pending(target).count("Native queue body"), 1)
                     self.assertEqual(send.pending(target), "")
 
+    def test_incomplete_roster_checks_the_peer_only_for_the_same_member(self) -> None:
+        member = self.staff_rows["recipient"]
+        observed = roster.Roster([], ["The local roster is incomplete."])
+        entry = replace(self.claude_row("recipient", "Other name"), machine="mac",
+                        session=roster.ClaudeSession("recipient"))
+        with mock.patch.object(roster, "peer_roster", return_value=roster.Roster([entry], [])) as peer:
+            route = send.resolve_recipient(member.name, send.LocalThenPeer(), observed, membership=staff.snapshot())
+            self.assertIsInstance(route, send.RemoteDelivery)
+            _ = send.resolve_recipient(member.name, send.LocalOnly(), observed, membership=staff.snapshot())
+            peer.assert_called_once()
+
     def test_incomplete_roster_keeps_a_staff_message_until_the_next_session(self) -> None:
         self.staff_member("director-id", "sdlc")
         member = self.staff_rows["director-id"]
         observed = roster.Roster([], ["herdr agents:w2C:p3F: pane evidence is unknown"])
         body = "Check the merge."
         with (mock.patch.object(roster, "roster", return_value=observed),
-              mock.patch.object(roster, "peer_roster") as peer,
+              mock.patch.object(roster, "peer_roster", return_value=roster.Roster([], [])) as peer,
               redirect_stdout(io.StringIO()) as output):
             code = send.main(["--to", member.name, "--from", "natemerge", "--text", body])
         self.assertEqual(code, 0, output.getvalue())
         self.assertTrue(output.getvalue().startswith("KEPT: "), output.getvalue())
-        peer.assert_not_called()
+        peer.assert_called_once()
         self.assertEqual(self.relayed, [])
         owner = send.staff_queue_key(member.id)
         entry, = send.read_queue(send.queue_path(owner))
@@ -3255,6 +3266,71 @@ class SendTests(SendFixture):
         self.assertEqual(len(self.relayed), 1)
         # The once key left with the message.
         self.assertFalse([key for key in send.read_key_states() if key.startswith("kept:")])
+
+    def test_director_retry_limits_copies_and_checks_the_late_receipt(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Original report.").outcome, "kept")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        self.outcome = send.UncertainRelayDelivery("failed", "The socket timed out.")
+        with mock.patch.object(send, "now", return_value=at) as clock:
+            self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "kept")
+            self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "kept")
+            self.assertEqual(len(self.relayed), 1)
+            self.assertTrue(review_hold.has_producer_batch(key))
+            clock.return_value = at + timedelta(seconds=review_hold.batch_retry_seconds())
+            with mock.patch.object(send, "director_relay_transcript_received", return_value=True) as scan:
+                self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "skipped")
+                scan.assert_called_once()
+            self.assertEqual(len(self.relayed), 1)
+            self.assertFalse(review_hold.has_producer_batch(key))
+
+    def test_release_request_retries_a_timeout_with_the_same_live_recipient(self) -> None:
+        self.session("recipient", "Recipient")
+        folder = review_hold.release_inbox()
+        socket_address = f"uds:{self.root / 'recipient.sock'}"
+        with (folder / "owner").open("a") as owner:
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            for target in ("recipient", "session:recipient", socket_address):
+                for once in (False, True):
+                    with self.subTest(target=target, once=once):
+                        key = f"timeout-{target}"
+                        flags = ["--key", key, "--once-per-key"] if once else []
+                        body = f"Retry this message for {target} with once={once}."
+                        self.outcome = send.UncertainRelayDelivery("failed", "The socket timed out.")
+                        result = send.send(local_options(["--to", target, "--from", "fixture", "--text", body, *flags]))
+                        self.assertEqual(result.outcome, "kept", result.detail)
+                        native = target != "recipient"
+                        path = send.queue_path("session-recipient" if native else "staff:recipient")
+                        entry, = send.read_queue(path)
+                        self.assertTrue(entry.get("kept_after_busy"))
+                        self.relayed.clear()
+                        self.outcome = send.Result("sent", "accepted")
+                        self.assertEqual(send.drain_release_requests(folder), {"session:recipient" if native else "recipient"})
+                        delivered, = self.relayed
+                        self.assertEqual((delivered.to, delivered.text), (socket_address, body))
+                        self.assertNotEqual(delivered.key, key)
+                        self.assertEqual(send.read_queue(path), [])
+
+    def test_release_worker_retries_a_failed_native_delivery_without_another_request(self) -> None:
+        self.session("recipient", "Recipient")
+        body = "Send this report again."
+        folder = review_hold.release_inbox()
+        retries: dict[staff.StaffId, float] = {}
+        with (folder / "owner").open("a") as owner, redirect_stderr(io.StringIO()):
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            self.outcome = send.UncertainRelayDelivery("failed", "The socket timed out.")
+            result = send.send(local_options(["--to", "session:recipient", "--from", "fixture", "--text", body]))
+            self.assertEqual(result.outcome, "kept")
+            self.outcome = send.RelayNotStarted("failed", "connect ENOENT")
+            _ = send.drain_release_requests(folder, retries=retries)
+            identity, = retries
+            self.relayed.clear()
+            self.outcome = send.Result("sent", "accepted")
+            with mock.patch.object(send, "now", return_value=datetime.fromtimestamp(retries[identity], timezone.utc)):
+                send.release_kept(identity, retries)
+            self.assertEqual(retries, {})
+            self.assertEqual([item.text for item in self.relayed], [body])
+            self.assertEqual(send.read_queue(send.queue_path("session-recipient")), [])
 
     def test_release_start_delivers_old_kept_rows_without_a_request(self) -> None:
         member = self.staff_rows["recipient"]
@@ -4507,6 +4583,12 @@ class ReadRelayTests(ShutdownTestCase):
         refused = answer('{"success":false,"message":"No agent named bogus is reachable. Use ListAgents."}')
         result = self.read_relay(stream(INIT, call(STAND_IN), refused), no_write)
         self.assertEqual(result, send.Result("queued", "No agent named bogus is reachable. Use ListAgents."))
+
+    def test_socket_errors_allow_another_relay_attempt(self) -> None:
+        for reason in ("connect ECONNREFUSED", "write EPIPE", "connect ENOENT /tmp/relay.sock", "[Errno 2] missing"):
+            with self.subTest(reason=reason):
+                events = stream(INIT, call(STAND_IN), answer(f"Failed to send to uds:/tmp/relay.sock: {reason}", error=True))
+                self.assertIsInstance(self.read_relay(events, send.RelayRequestNotForwarded()), send.RelayNotStarted)
 
     def test_explicit_denials_do_not_enter_the_transport_queue(self) -> None:
         for reason in ("approval denied", "Failed to send to uds:/tmp/relay.sock: payload rejected"):
