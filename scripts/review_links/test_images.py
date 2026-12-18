@@ -95,7 +95,7 @@ class ImagesFixture(unittest.TestCase):
         write_session_retries_fixture(configuration)
         settings = configuration / "review_links.conf"
         _ = write_config_fixture(
-            settings, "delivery_pause_seconds=0\ndelivery_tries=3\nserver_port=8765\nmax_chars.image_title=80\n")
+            settings, "server_port=8765\nmax_chars.image_title=80\n")
         self.root = self.temporary / "snapshots"
         self.status = change_page.DeliveryStatus(self.root)
         # A private showrunner state root keeps server startup recovery off the live List.
@@ -3867,11 +3867,12 @@ class ImagesServerTests(ImagesFixture):
             finally:
                 finished.set()
 
-        with (patch.object(change_page, "send_message", side_effect=change_page.FinalSendFailure("Offline.")),
+        with (patch.object(change_page, "send_message", side_effect=change_page.FinalSendFailure("Offline.")) as send,
               patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as alert,
               patch.object(images, "deliver_saved_answer", side_effect=deliver)):
             self.assertEqual(self.http("POST", images.PAGE_PATH, body)[0], 200)
             self.assertTrue(finished.wait(TEST_HANG_GUARD_SECS))
+            send.assert_called_once()
             self.assertEqual(self.http("POST", images.PAGE_PATH, body)[0], 200)
             self.recover_mockups_feedback(due=True)
         alert.assert_called_once()
@@ -5720,7 +5721,6 @@ function refreshImages() {
         self.assertEqual(firefox_probe_results(page.replace(b"</body>", probe.encode() + b"</body>")), [[]])
 
     def test_retry_reports_the_wait_from_an_earlier_recipient(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         _, producer, item = self.list_item()
         record = images.register(self.shot, "Check", self.owner_id(), "Phase check", list_item=item.id)
         identity = record["id"]

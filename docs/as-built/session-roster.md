@@ -461,7 +461,8 @@ The key file replacement syncs its content and directory before the next step st
 | `resolved` | The sender saves a definite postmaster outcome before receipt cleanup. Confirmed delivery completes the claim. A proved miss permits fallback. |
 
 For an unconfirmed agent relay, each retry checks for a receipt without another relay.
-Review uses `delivery_tries` from `review_links.conf`, including the first send.
+Review calls `send.py` once per recipient.
+For Review, `send.py` uses `delivery_tries` from `review_links.conf`. The default is three attempts, including the first send.
 Other sends allow `result_push_retries` from `detached_runs.conf` after the first send.
 The sender counts an older claim without a count as one send.
 At the limit, the sender saves a resolved failure and blocks later sends for that key and recipient.

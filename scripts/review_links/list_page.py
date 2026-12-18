@@ -4744,8 +4744,6 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
 
     def send(item: list_records.ListItem, feedback: list_records.PageFeedback) -> list_records.PageFeedback:
         nonlocal outcome, attempted
-        settings = conf.read("review_links")
-        tries = settings.whole("delivery_tries")
         heading = {list_records.ReportVerdict.NOT_FIXED: "Not fixed",
                    "tell": "nate's words"}.get(feedback.action)
         message = feedback.words
@@ -4759,11 +4757,10 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         attempted = True
         separate_words = feedback.action in ("action-words", "scheduled-assignee")
         pending_recipients: set[staff.StaffId] = set()
-        failures = change_page.send_with_retries(change_page.SENDER, recipients, message,
-                                                 tries, settings.number("delivery_pause_seconds"), key=key,
-                                                 confirm=repair or separate_words or feedback.studio_save_notice
-                                                 or feedback.action == "unpause",
-                                                 pending_recipients=pending_recipients if feedback.carries_action_words else None)
+        failures = change_page.send_once(change_page.SENDER, recipients, message, key=key,
+                                         confirm=repair or separate_words or feedback.studio_save_notice
+                                         or feedback.action == "unpause",
+                                         pending_recipients=pending_recipients if feedback.carries_action_words else None)
         if any(isinstance(failure, change_page.UnconfirmedDelivery) for failure in failures):
             if isinstance(delivery, review_actions.StudioNoticeDelivery) and feedback.state == "alerted":
                 outcome = change_page.FailedDelivery(
@@ -4779,7 +4776,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
                 if feedback.state == "alerted":
                     return feedback
                 owner = None if isinstance(item.owner, list_records.UnassignedOwner) else item.owner
-                alerted = status.alert_studio_failure(saved, failures, tries, item_owner=owner,
+                alerted = status.alert_studio_failure(saved, failures, 1, item_owner=owner,
                                                       title="List feedback needs attention")
                 if alerted:
                     members = staff.snapshot()
@@ -4797,7 +4794,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         if feedback.state == "sent":
             return feedback
         owners = tuple(owner for owner in alert_showrunners(item, staff.snapshot()) if owner.id not in recipients)
-        reached = change_page.alert_delivery_failures(failures, tries, source=source, row=item.id, message=message,
+        reached = change_page.alert_delivery_failures(failures, 1, source=source, row=item.id, message=message,
             recipients=tuple(owner.id for owner in owners), attempt=feedback.request, title="List feedback needs attention")
         if reached and not separate_words:
             return replace(feedback, state="alerted", alerted_to=", ".join(owner.name for owner in owners))
@@ -4926,13 +4923,11 @@ def deliver_go_no(closed: GoNo) -> None:
     """Tell the team of a Go request that nate pressed No, so that it drops the step."""
     keeper, item, ask = closed
     team = ask.target if isinstance(ask.team, list_records.NoGoDetails) else ask.team
-    settings = conf.read("review_links")
     source = list_records.folder(keeper) / f"{item.id}.md"
     text = (f"nate pressed No on the Go request {ask.ask_id} of {item.id} ({item.title}): {ask.what}\n"
             + "Drop this step. Do not do it.")
-    failures = change_page.send_with_retries(change_page.SENDER, (staff.StaffId(team),), text,
-                                             settings.whole("delivery_tries"), settings.number("delivery_pause_seconds"),
-                                             key=change_page.review_delivery_key(source, item.id, ask.ask_id + "-no"))
+    failures = change_page.send_once(change_page.SENDER, (staff.StaffId(team),), text,
+                                     key=change_page.review_delivery_key(source, item.id, ask.ask_id + "-no"))
     for failure in failures:
         print(f"review-links List No {item.id}: not sent to {failure.recipient}", file=sys.stderr)
 
@@ -4983,9 +4978,6 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     keeper, item, ask = found
     members = staff.snapshot()
     target = members.by_id(ask.target)
-    settings = conf.read("review_links")
-    tries = settings.whole("delivery_tries")
-    pause = settings.number("delivery_pause_seconds")
     message = go_ledger.message(item, ask, entry, target.name if target is not None else ask.target)
     source = list_records.folder(keeper) / f"{item.id}.md"
     key = change_page.review_delivery_key(source, item.id, go_id)
@@ -4998,8 +4990,8 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     copy_fallback = entry.get("copy_fallback")
 
     def send_go(targets: tuple[staff.StaffId, ...], text: str) -> list[change_page.DeliveryFailure]:
-        failures = change_page.send_with_retries(change_page.SENDER, targets, text, tries, pause, key=key,
-                                                 pending_recipients=pending_words if entry.get("feedback") else None)
+        failures = change_page.send_once(change_page.SENDER, targets, text, key=key,
+                                         pending_recipients=pending_words if entry.get("feedback") else None)
         unconfirmed.update(failure.recipient for failure in failures
                            if isinstance(failure, change_page.UnconfirmedDelivery)
                            and failure.needs_staff_receipt and isinstance(failure.recipient, str))
@@ -5042,7 +5034,7 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
             return change_page.DeliveryUnconfirmed()
         return change_page.DeliveryConfirmed()
     owners = tuple(owner.id for owner in alert_showrunners(item, members) if owner.id not in pending)
-    _ = change_page.alert_delivery_failures(new, tries, source=source, row=item.id, message=message,
+    _ = change_page.alert_delivery_failures(new, 1, source=source, row=item.id, message=message,
                                             recipients=owners, attempt=go_id, title="List Go needs attention")
     reported = tuple(staff.StaffId(failure.recipient) for failure in new if isinstance(failure.recipient, str))
     for recipient in reported:

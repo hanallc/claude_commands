@@ -154,7 +154,7 @@ class ReviewSubmissionTests(unittest.TestCase):
 
     def test_scheduled_alert_asks_the_showrunner_to_relay_the_notice_after_retry(self) -> None:
         _ = write_config_fixture(conf.path("review_links"),
-            "review_attachments_root=attachments\ndelivery_tries=1\ndelivery_pause_seconds=0\n"
+            "review_attachments_root=attachments\n"
             + "unrouted_alert_recipient=unrouted-alerts\nunrouted_alert_retry_seconds=5\n")
         root = self.root / "review"
         draft = new_item_dialog.ScheduledDraftId("s1-" + "a" * 32)

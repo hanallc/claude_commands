@@ -4108,8 +4108,8 @@ Feedback changes Delivered to Working. Approval leaves Delivered for the produce
 The answer keeps the existing ETA.
 The server sends the answer to the item's saved producer and the picture owner.
 One staff id receives one message if it serves both roles.
-The server resolves each recipient to its current session at each try.
-The send uses `delivery_tries` and `delivery_pause_seconds` from `config/review_links.conf`.
+The server resolves each recipient to its current session and calls `send.py` once.
+Only `send.py` controls relay retries.
 An answer message gives the verdict and any feedback.
 **Send Feedback** asks the recipients to show the user a new picture unless the feedback asks them to skip it.
 Words with **Approved** add a change line: if the words imply a change, the owner answers with a changed picture.
@@ -4663,6 +4663,7 @@ After a final failure, Change shows the question and the Ask form again. The leg
 In Review, the Change card moves from Waiting to Open. It shows the failure and only the Ask action.
 If the result write fails, Review saves the refusal in the question dispatch record.
 The card still shows the failure after a restart.
+Open limit for Review answers (List 3082). If both result writes fail, Review cannot retain the refusal across a restart.
 A successful new Ask returns the card to Waiting.
 A new Ask with the same words starts one send. A repeat of a saved List request ID starts no send.
 A fresh question after an answer gets a new ID.
@@ -4677,15 +4678,12 @@ The page shows the recorded verdict or the current state in the card.
 The shared question renderer shows “Question not delivered.” after a confirmed failure.
 The page has no Resend or Retry buttons.
 
-The server reads `config/review_links.conf` through `scripts/lib/conf.py` when delivery starts.
-Each page render reads `feedback_rows` once to set every feedback box's height.
-`delivery_tries` starts at 3; `delivery_pause_seconds` starts at 5.
-Tests use a zero pause.
-Each round sends once to every recipient that has not succeeded.
-The server pauses once between rounds.
-These retry settings exclude questions.
-A kept, queued, batch, in-flight or unknown result for a staff recipient is held and gets no second try.
-The showrunner receives its first attempt before any recipient receives a second attempt.
+Each page render reads `feedback_rows` once to set the height of the feedback boxes.
+Review calls `send.py` once per recipient for each delivery, including new questions, List feedback, Go decisions, and scheduled notices.
+Only `send.py` checks an unconfirmed relay again.
+The `delivery_tries` limit in `config/review_links.conf` defaults to three attempts, including the first send.
+Later attempts check the receipt without another relay.
+Review does not use `delivery_pause_seconds`.
 Review uses the record and saved attempt to identify each message.
 Retries and recovery use the same key for each staff recipient.
 List feedback uses its saved request ID.
@@ -4699,7 +4697,7 @@ For a Review send, `PENDING` means the message may have arrived.
 Codex queue retries reuse the same client message ID.
 A timeout before the queue request reaches the socket is a definite failure.
 The server stops delivery for that recipient.
-After all tries fail, the server alerts the showrunner who owns the item's tab.
+After a final failure, the server alerts the showrunner who owns the item's tab.
 For a Review producer tab without a showrunner, the server uses the configured routing alert duty.
 For a List question, the item owner determines the alert route.
 If the showrunner is the failed recipient, the server records the failure without sending an alert.
@@ -5227,7 +5225,7 @@ The scripts read `config/review_links.conf` through `scripts/lib/conf.py` when e
 `snapshot_retention_seconds` controls snapshot age.
 `snapshot_sweep_seconds` and `tailscale_check_seconds` control the server checks.
 `snapshot_allocation_tries` limits folder allocation attempts.
-`delivery_tries` and `delivery_pause_seconds` control message attempts.
+`delivery_tries` limits relay attempts in `send.py`. Review makes one call per recipient.
 When the last try leaves recipients, `review_links/delivery_stops.py` writes one line to the shared limit record (`limit_stops.py --since` shows it, List 1124).
 It names the send and counts the recipients not reached.
 `feedback_rows` sets the textarea height from 1 to 20 rows and starts at 5.

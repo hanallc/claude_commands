@@ -346,13 +346,11 @@ class ListPageDeliveryTests(ListPageFixture):
         item = self.studio_team_question()
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
         pending = threading.Event()
-        tries = conf.read("review_links").whole("delivery_tries")
         keys: list[str] = []
 
         def send_pending(_recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: str) -> change_page.DeliveryOutcome:
             keys.append(key)
-            if len(keys) == tries:
-                pending.set()
+            pending.set()
             return change_page.DeliveryUnconfirmed()
 
         with (patch.object(change_page, "send_to_staff", side_effect=send_pending),
@@ -762,7 +760,6 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
     def test_repair_feedback_recovers_after_pending_or_partial_delivery(self) -> None:
         root = self.root / "reviews"
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
         words = "The menu still hides the last choice."
         for scenario in ("both pending", "owner pending", "owner failed", "owner failed and alerted"):
             with self.subTest(scenario=scenario):
@@ -879,7 +876,6 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             origin=list_records.PageNoticeOrigin.STUDIO))
         status = change_page.DeliveryStatus(self.root / "reviews")
         delivery = review_actions.StudioNoticeDelivery(MORTY.id, item.id, request, status)
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         with (patch.object(change_page, "studio_alert_targets", return_value=(OWNER.id,)),
               patch.object(change_page, "send_to_staff", side_effect=[RuntimeError("Offline"), None, change_page.DeliveryUnconfirmed()]) as send):
             self.assertIsInstance(list_page.deliver_with_outcome(delivery), change_page.FailedDelivery)
@@ -2062,7 +2058,6 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         root = self.root / "reviews"
         words = "The menu shows the choice again."
         reason = "The owner is still offline."
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
         # Reload the detail while the card retains its notice.
         script = (list_page.SCRIPT.removesuffix("})();")
                   + "\nwindow.reloadLinkedListDetail=()=>loadListDetail(activeListCard().item,activeListCard().view);\n})();")
@@ -2171,7 +2166,6 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
     def test_blank_actions_keep_the_original_delivery_rules(self) -> None:
         root = self.root / "reviews"
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=3\ndelivery_pause_seconds=0\n")
         for action in ("park", "unpark", "read", "tell", "remove"):
             for box in ("", " \n "):
                 for transport, alert_ok in ((None, True), ("pending", True), ("uncertain", True),
@@ -2191,8 +2185,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                                            return_value=transport, side_effect=error) as send,
                               patch.object(change_page, "alert_delivery_failures", return_value=alert_ok) as alert):
                             list_page.deliver(submission)
-                        count = 3 if error is not None else 1
-                        self.assertEqual(send.call_count, count)
+                        send.assert_called_once()
                         self.assertEqual(alert.call_count, int(error is not None))
                         saved = list_records.load(MORTY.id, item.id)
                         notice, = the_list.feedback_requests(saved).values()
@@ -2220,7 +2213,6 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
     def test_go_words_keep_the_original_delivery_rules(self) -> None:
         root = self.root / "reviews"
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=3\ndelivery_pause_seconds=0\n")
         for words in ("", " \n ", "Check the result."):
             for transport, alert_ok in ((None, True), ("pending", True), ("uncertain", True),
                                         ("offline", True), ("offline", False), ("uncertain", False)):
@@ -2243,7 +2235,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                         _ = list_page.deliver_go(root, go_id)
                     recipients = (OWNER.id, MORTY.id)
                     self.assertEqual([attempt.args[0] for attempt in send.call_args_list],
-                                     list(recipients) * (1 if error is None else 3))
+                                     list(recipients))
                     self.assertEqual(alert.call_count, int(error is not None))
                     entry = go_ledger.read(root, go_id)
                     self.assertEqual(entry["sent"], dict.fromkeys(recipients, error is None))

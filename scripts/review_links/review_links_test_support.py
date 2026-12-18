@@ -1375,7 +1375,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         _ = write_config_fixture(conf.path("the_list"), "series_run_limit=730\n# whole: 1..\nmax_tags=3\n")
         _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, case.fixture.showrunner_id)
         _ = write_config_fixture(conf.path("review_links"),
-                                 "delivery_tries=3\ndelivery_pause_seconds=0\nunrouted_alert_recipient=unrouted-alerts\n")
+                                 "unrouted_alert_recipient=unrouted-alerts\n")
         draft = "s1-" + uuid4().hex
         body = json.dumps({"token": self.server.new_item_token, "kind": "scheduled", "page": "list",
                            "page_recipient": "producer", "request_id": draft, "recipient_id": producer.id,
@@ -1783,7 +1783,6 @@ class ReviewLinksServerFixture(unittest.TestCase):
 
     def check_studio_ask_recovery(self, mode: Literal["open", "new-alert", "pending-alert"]) -> None:
         case, key, row = self.filed_studio_team_question()
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         first_words = "Does the wide layout fit on a laptop?"
         current_words = "Does the compact layout fit on a phone?"
 
@@ -2135,7 +2134,6 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
             _ = canonical.write_text(json.dumps({"user_answer": saved, "verdict": {
                 "attempt": attempt, "state": "pending", "recipients": [question.owner],
             }}))
-            _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\n")
             read_fields = delivery_state.read_fields
 
             def read_for_migration(path: Path) -> dict[str, object]:
@@ -2390,7 +2388,7 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=members))
         _ = self.enterContext(patch.object(staff, "authority_snapshot", return_value=members))
         _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\ndelivery_tries=1\n")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
         native = investigation.write_record(owner.id, "Check the menu", "The menu hides a choice.",
                                     waiting_why="The owner checks the menu.")
         report = list_records.ListReport(list_records.ReportKind.BUG, review_items.investigation_record_key(native), native.question)
@@ -2418,7 +2416,6 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
         The test client is a loopback address on natedev; a Go from natedev counts (List 1083).
         With waiting, the item waits for nate. With a producer, that row produces the item; else morty does.
         """
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=3\ndelivery_pause_seconds=0\n")
         _ = self.enterContext(patch.object(review_link, "tailscale_ip",
                                           side_effect={4: "192.0.2.1", 6: "2001:db8::1"}.__getitem__))
         morty, item = self.list_keeper_item("Merge the needsme unit")

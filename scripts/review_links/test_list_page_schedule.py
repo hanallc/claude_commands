@@ -2031,7 +2031,7 @@ window.fetch=(url,options)=>{
                 self.assertEqual(state.get("item_marks"), "[]")
                 self.assertNotIn('value="unpause"', state.get("detail_html", ""))
                 self.assertEqual(list_page.submit(root, request), submission)
-                with patch.object(change_page, "send_with_retries", return_value=[]) as send:
+                with patch.object(change_page, "send_once", return_value=[]) as send:
                     list_page.deliver(submission)
                     list_page.deliver(list_page.submit(root, request))
                 send.assert_called_once()
@@ -2048,7 +2048,7 @@ window.fetch=(url,options)=>{
     def test_browser_unpause_sends_the_box_words_to_the_producer(self) -> None:
         item = self.add("Resume the work", number=1, marks=frozenset({list_records.ItemMark.PAUSED}))
         _ = staff.set_producer_top_item(item.producer, staff.TopItem(item.number))
-        with (patch.object(change_page, "send_with_retries", return_value=[]) as send,
+        with (patch.object(change_page, "send_once", return_value=[]) as send,
               self.studio_review_server() as origin):
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
@@ -2090,7 +2090,7 @@ window.fetch=(url,options)=>{
     def test_mark_read_alert_leaves_out_the_producer_and_keeps_morty(self) -> None:
         item, fields = self.waiting_dwight_item()
         delivery = list_page.submit(self.root / "reviews", urlencode(fields))
-        with (patch.object(change_page, "send_with_retries",
+        with (patch.object(change_page, "send_once",
                            return_value=[change_page.DeliveryFailure(DWIGHT.id, "offline")]),
               patch.object(change_page, "staff_showrunner", return_value=(DWIGHT, MORTY)),
               patch.object(change_page, "send_to_staff", return_value=None) as alert):
@@ -2116,7 +2116,6 @@ window.fetch=(url,options)=>{
         status = change_page.DeliveryStatus(self.root / "reviews")
         notice = review_actions.StudioNoticeDelivery(MORTY.id, item.id, request, status)
         members = staff.StaffSnapshot((MORTY, OWNER, replace(DWIGHT, parent=staff.ReportsTo(OWNER.id))))
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         with (patch.object(staff, "snapshot", return_value=members),
               patch.object(change_page, "send_to_staff", side_effect=[RuntimeError("Offline"), None]) as send):
             list_page.deliver(notice)
