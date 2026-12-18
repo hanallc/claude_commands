@@ -7806,9 +7806,12 @@ def director_attempt_receipt(key: str, session: str, address: str, attempt: Pend
 
 def save_director_retry(state: KeyState, key: str, session: str, address: str, attempt: PendingDelivery,
                         entry_id: str) -> None:
+    # Allow one immediate retry. Limit later copies to one per retry interval.
+    retry_at = 0.0
+    if "director_retry" in state:
+        retry_at = datetime.fromisoformat(attempt["started"]).timestamp() + review_hold.batch_retry_seconds()
     state["director_retry"] = DirectorRetry(
-        receipt=director_attempt_receipt(key, session, address, attempt, entry_id),
-        retry_at=datetime.fromisoformat(attempt["started"]).timestamp() + review_hold.batch_retry_seconds())
+        receipt=director_attempt_receipt(key, session, address, attempt, entry_id), retry_at=retry_at)
 
 
 def once_relay_status(key: str, *, require_readable: bool = False, receipt_query: bool = False,

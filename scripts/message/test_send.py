@@ -3277,13 +3277,14 @@ class SendTests(SendFixture):
         with mock.patch.object(send, "now", return_value=at) as clock:
             self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "kept")
             self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "kept")
-            self.assertEqual(len(self.relayed), 1)
+            self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "kept")
+            self.assertEqual(len(self.relayed), 2)
             self.assertTrue(review_hold.has_producer_batch(key))
             clock.return_value = at + timedelta(seconds=review_hold.batch_retry_seconds())
             with mock.patch.object(send, "director_relay_transcript_received", return_value=True) as scan:
                 self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "skipped")
                 scan.assert_called_once()
-            self.assertEqual(len(self.relayed), 1)
+            self.assertEqual(len(self.relayed), 2)
             self.assertFalse(review_hold.has_producer_batch(key))
 
     def test_release_request_retries_a_timeout_with_the_same_live_recipient(self) -> None:
