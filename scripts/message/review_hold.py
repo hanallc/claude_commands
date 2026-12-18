@@ -2006,12 +2006,12 @@ def stop_producer_timer(unit: str) -> None:
     _ = _stop_timer(unit)
 
 
-def producer_key_is_saved(key: BatchRecipientKey, message_key: str) -> bool:
+def producer_key_is_saved(key: BatchRecipientKey, message_key: str, text: str | None = None) -> bool:
     path = key.state_path
     if not path.exists():
         return False
     with _locked(path):
-        return any(item.key == message_key for item in _read_state(path).saved)
+        return any(item.key == message_key and (text is None or item.text == text) for item in _read_state(path).saved)
 
 
 def typing_recent(key: BatchRecipientKey, at: float) -> bool:
