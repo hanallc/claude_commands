@@ -1949,6 +1949,8 @@ class PassedTreeLedger:
     tree: CleanTestTree | UnrecordableTestTree
     suites: list[str]
     unavailable: bool = False
+    # The machine a pass record names. Empty names this machine; reuse and the certified base read only this machine.
+    pass_host: str = ""
 
     @property
     def path(self) -> Path:
@@ -1989,7 +1991,11 @@ class PassedTreeLedger:
                 records.append(record)
         return records
 
-    def reuse(self, *, report: bool = True) -> bool:
+    def reuse(self, *, report: bool = True, modules: Sequence[str] = ()) -> bool:
+        """Find a pass of this tree on this ledger's machine that covers the run.
+
+        A full pass covers each run. An AWS affected pass covers a run whose modules it all ran.
+        """
         if isinstance(self.tree, UnrecordableTestTree) or not matches_routed_gate_tree(self.repo, self.tree.tree):
             return False
         try:
@@ -1997,13 +2003,13 @@ class PassedTreeLedger:
             with cancellation.deferred_stops():
                 for record in records:
                     cancellation.check()
-                    if (record.get("kind", "full") == "full"
-                            and record["tree"] == self.tree.tree and record["host"] == host_name()
-                            and record["suites"] == self.suites):
+                    if (record["tree"] == self.tree.tree and record["host"] == (self.pass_host or host_name())
+                            and record["suites"] == self.suites and self.covers(record, modules)):
                         if report:
                             at = datetime.fromisoformat(cast(str, record["at"]))
                             when = at.astimezone(user_zone()).strftime("%Y-%m-%d %H:%M:%S %Z")
-                            print(f"tests reused from {self.tree.tree[:12]} ({when}, {record['source']}, {record['checkout']})", flush=True)
+                            place = f", {record['host']}" if self.pass_host else ""
+                            print(f"tests reused from {self.tree.tree[:12]} ({when}, {record['source']}, {record['checkout']}{place})", flush=True)
                         return True
         except (OSError, ValueError) as error:
             self.report_error(error)
@@ -2031,16 +2037,25 @@ class PassedTreeLedger:
                     required: FullSuite | NoFullRunRequired = NO_FULL_RUN_REQUIRED) -> None:
         PendingTestPass(self, selection, discovered, required).publish_local()
 
+    def covers(self, record: dict[str, object], modules: Sequence[str]) -> bool:
+        if record.get("kind", "full") == "full":
+            return True
+        passed = record.get("modules")
+        return (bool(self.pass_host) and bool(modules) and isinstance(passed, list)
+                and set(modules) <= set(cast(list[object], passed)))
+
     def append_pass(self, passed: ValidatedTestPass) -> None:
         if self.unavailable:
             return
         try:
             record = {"tree": passed.tree.tree, "commit": passed.tree.commit,
-                      "at": datetime.now(UTC).isoformat(), "host": host_name(),
+                      "at": datetime.now(UTC).isoformat(), "host": self.pass_host or host_name(),
                       "checkout": str(self.repo.resolve()), "suites": self.suites, "source": self.source,
                       "kind": "full" if isinstance(passed.selection, FullSuite) else "affected"}
             if isinstance(passed.selection, FullSuite):
                 record["reason"] = passed.selection.reason
+            elif self.pass_host:
+                record["modules"] = sorted(path.relative_to(self.repo).as_posix() for path in passed.selection.modules)
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self.path.open("a", encoding="utf-8") as ledger:
                 line = (json.dumps(record) + "\n").encode("utf-8")
@@ -4516,6 +4531,8 @@ class NightlyUnitDiagnostic:
 
 
 AWS_GATE_REPO_ROOT = Path("/var/lib/gate-trial/repo")
+# The host of a pass record for a run on AWS. No natedev run reuses it.
+AWS_PASS_HOST = "aws"
 QUEUED_TYPE_RECHECK = ("Commit locally, then run `~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run "
                        "--repo <worktree> --commit <sha> -- ./scripts/lib/py scripts/production/gate.py --types-only`.")
 
@@ -5790,6 +5807,24 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
         case _:
             raise GateRefused(f"The gate does not support the assigned target {target}")
 
+    def aws_pass_ledger(tested_tree: CleanTestTree | UnrecordableTestTree,
+                        modules: Sequence[tuple[str, Path]]) -> PassedTreeLedger | None:
+        """The ledger of AWS passes for an AWS run; None for any other target."""
+        if not isinstance(target, AwsGateAssignment):
+            return None
+        return PassedTreeLedger(repo, source, tested_tree, sorted({suite for suite, _ in modules}),
+                                pass_host=AWS_PASS_HOST)
+
+    def run_on_aws(routed: RoutedGateTree, ledger: PassedTreeLedger, modules: Sequence[tuple[str, Path]],
+                   selection: AffectedSelection | FullSuite, selected: AllModules | TreeSelection,
+                   record: RecordSelection) -> GateRun:
+        """Reuse an AWS pass of this tree that ran each selected module, or run and hold the pass for finalize_gate."""
+        paths = (selection.modules if isinstance(selection, AffectedSelection) else tuple(path for _, path in modules))
+        if ledger.reuse(report=not type_dirs, modules=[path.relative_to(repo).as_posix() for path in paths]):
+            return finish_remote(GateRun((), 0.0, 0.0, tests_reused=True))
+        routed.pending_pass = PendingTestPass(ledger, selection, modules, NO_FULL_RUN_REQUIRED)
+        return run_selected(selected, record)
+
     def select_and_run(routed: RoutedGateTree, dirty: set[str]) -> GateRun:
         if types_only:
             return run_selected(TreeSelection((), routed.tree), NoGateRecord())
@@ -5798,35 +5833,44 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
             # A named run writes no gate_run on any machine, as run_suites does for NamedModules.
             run = run_selected(selection, NoGateRecord())
             return replace(run, selection_certified=False, coverage=ModuleCoverage.SUBSET)
-        if mode is SuiteMode.GATE:
-            return run_selected(ALL_MODULES, RecordSelection("full"))
+        tested_tree = (UnrecordableTestTree("checkout is dirty", tuple(sorted(dirty))) if dirty
+                       else head_test_tree(repo))
+        if isinstance(tested_tree, CleanTestTree) and tested_tree.tree != routed.tree:
+            raise GateRefused("The checkout changed before test selection")
+        modules = discover_test_modules(repo)
+        if mode is SuiteMode.GATE or full:
+            aws = aws_pass_ledger(tested_tree, modules)
+            if aws is None:
+                return run_selected(ALL_MODULES, RecordSelection("full"))
+            if full:
+                # --full asks for a new run, as it does on natedev.
+                routed.pending_pass = PendingTestPass(aws, FullSuite("--full"), modules, NO_FULL_RUN_REQUIRED)
+                return run_selected(ALL_MODULES, RecordSelection("full"))
+            reason = f"{read_step_names().prose(mode.value)} runs all modules"
+            if isinstance(required := full_required(), FullSuite):
+                routed.pending_pass = PendingTestPass(aws, required, modules, NO_FULL_RUN_REQUIRED)
+                return run_selected(ALL_MODULES, RecordSelection("full"))
+            return run_on_aws(routed, aws, modules, FullSuite(reason), ALL_MODULES, RecordSelection("full"))
 
-        selected: AllModules | TreeSelection = ALL_MODULES
-        record = RecordSelection("full")
-        if not full:
-            tested_tree = (UnrecordableTestTree("checkout is dirty", tuple(sorted(dirty))) if dirty
-                           else head_test_tree(repo))
-            if isinstance(tested_tree, CleanTestTree) and tested_tree.tree != routed.tree:
-                raise GateRefused("The checkout changed before test selection")
-            modules = discover_test_modules(repo)
-            selection, ledger = select_targeted_modules(repo, tested_tree, modules, source=source)
-            if ledger.reuse(report=not type_dirs):
-                if type_dirs and isinstance(target, MacLinuxAssignment):
-                    return run_selected(TreeSelection((), routed.tree), NoGateRecord())
-                return finish_remote(GateRun((), 0.0, 0.0, tests_reused=True))
-            paths = selection.modules if isinstance(selection, AffectedSelection) else tuple(path for _, path in modules)
-            selected = TreeSelection(tuple(str(path.relative_to(repo)) for path in paths), routed.tree)
-            if isinstance(selection, AffectedSelection):
-                record = RecordSelection("affected")
-            if isinstance(selection, AffectedSelection) and not selection.modules:
-                if type_dirs:
-                    if isinstance(target, MacLinuxAssignment):
-                        return run_selected(selected, NoGateRecord())
-                    return finish_remote(GateRun((), 0.0, 0.0, selection_certified=True))
-                routed.pending_pass = PendingEmptyAffectedPass(ledger, selection, modules, NO_FULL_RUN_REQUIRED,
-                                                              started_at=time.time())
-                return GateRun((), 0.0, 0.0, selection_certified=True)
-
+        selection, ledger = select_targeted_modules(repo, tested_tree, modules, source=source)
+        if ledger.reuse(report=not type_dirs):
+            if type_dirs and isinstance(target, MacLinuxAssignment):
+                return run_selected(TreeSelection((), routed.tree), NoGateRecord())
+            return finish_remote(GateRun((), 0.0, 0.0, tests_reused=True))
+        paths = selection.modules if isinstance(selection, AffectedSelection) else tuple(path for _, path in modules)
+        selected = TreeSelection(tuple(str(path.relative_to(repo)) for path in paths), routed.tree)
+        record = RecordSelection("affected" if isinstance(selection, AffectedSelection) else "full")
+        if isinstance(selection, AffectedSelection) and not selection.modules:
+            if type_dirs:
+                if isinstance(target, MacLinuxAssignment):
+                    return run_selected(selected, NoGateRecord())
+                return finish_remote(GateRun((), 0.0, 0.0, selection_certified=True))
+            routed.pending_pass = PendingEmptyAffectedPass(ledger, selection, modules, NO_FULL_RUN_REQUIRED,
+                                                          started_at=time.time())
+            return GateRun((), 0.0, 0.0, selection_certified=True)
+        aws = aws_pass_ledger(tested_tree, modules)
+        if aws is not None:
+            return run_on_aws(routed, aws, modules, selection, selected, record)
         return run_selected(selected, record)
 
     return run_routed(select_and_run)

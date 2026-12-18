@@ -1198,13 +1198,73 @@ class GateRouteSuitesTests(GateSuitesFixture):
                               fixture_type_folders(self.suites))
         limit.assert_called_once()
         self.assertTrue(limit.call_args.args[3])
-        self.assertEqual(self.pass_records(), passes)
+        *before, aws = self.pass_records()
+        self.assertEqual(before, passes)
+        self.assertEqual((aws["host"], aws["kind"], aws["tree"]), (gate.AWS_PASS_HOST, "affected", tree))
         self.clear_gate_events()
         later = gate.run_gate_suites(self.checkout, target="natedev")
         self.assertTrue(later.passed, self.output.getvalue())
+        # natedev reads only its own records, so the AWS pass is not reused.
         self.assertFalse(later.tests_reused)
         self.assert_all_modules_started()
         self.assertEqual(self.pass_records()[-1]["tree"], tree)
+
+    @gate_suites("lib")
+    def test_a_passed_aws_gate_records_its_full_pass_and_a_red_one_records_none(self) -> None:
+        tree = self.git(self.checkout, "rev-parse", "HEAD^{tree}")
+        for returncode in (1, 0):
+            with self.subTest(returncode=returncode):
+                jobs = (gate.GateJobResult("lib", "test_first.py", returncode, 1, ""),
+                        gate.GateJobResult("lib", "test_second.py", 0, 1, ""))
+                self.cloud_route.return_value = gate.GateRun(jobs, 1, 0)
+                run = gate.run_gate_suites(self.checkout, gate_job=StepJob("test-all"), target=self.aws_assignment())
+                self.assertEqual(run.passed, not returncode, self.output.getvalue())
+        record, = self.pass_records()
+        self.assertEqual((record["host"], record["kind"], record["tree"]), (gate.AWS_PASS_HOST, "full", tree))
+        self.assertEqual(record["suites"], ["lib"])
+        self.assertEqual(self.cloud_route.call_args.kwargs["mode"], SuiteMode.GATE)
+        self.assertEqual(self.cloud_route.call_count, 2)
+
+        reused = gate.run_gate_suites(self.checkout, gate_job=StepJob("test-all"), target=self.aws_assignment())
+        self.assertTrue(reused.tests_reused, self.output.getvalue())
+        self.assertIn(f"tests reused from {tree[:12]}", self.output.getvalue())
+        self.assertEqual(self.cloud_route.call_count, 2)
+        affected = gate.run_gate_suites(self.checkout, mode=SuiteMode.TARGETED, target=self.aws_assignment())
+        self.assertTrue(affected.tests_reused, self.output.getvalue())
+        self.assertEqual(self.cloud_route.call_count, 2)
+        local = gate.run_gate_suites(self.checkout, mode=SuiteMode.TARGETED, target="natedev")
+        self.assertFalse(local.tests_reused)
+        full = gate.run_gate_suites(self.checkout, full=True, gate_job=StepJob("test-all"), target=self.aws_assignment())
+        self.assertFalse(full.tests_reused)
+        self.assertEqual(self.cloud_route.call_count, 3)
+
+    @gate_suites("hooks", "message")
+    def test_an_aws_affected_pass_covers_only_the_modules_it_ran(self) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "gate.conf", "scan_roots=\n")
+        baseline = gate.run_suites(self.checkout)
+        self.assertTrue(baseline.passed, self.output.getvalue())
+        self.clear_gate_events()
+        selected = self.checkout / HOOKS
+        self.write(selected, selected.read_text() + "\n# Change the module.\n")
+        _ = self.commit(self.checkout, "Change one test module")
+        tree = self.git(self.checkout, "rev-parse", "HEAD^{tree}")
+        self.cloud_route.return_value = gate.GateRun((gate.GateJobResult("hooks", "test_first.py", 0, 1, ""),), 1, 0)
+        first = gate.run_gate_suites(self.checkout, mode=SuiteMode.TARGETED, target=self.aws_assignment())
+        self.assertTrue(first.passed, self.output.getvalue())
+        *_, record = self.pass_records()
+        self.assertEqual((record["host"], record["kind"], record["tree"], record["modules"]),
+                         (gate.AWS_PASS_HOST, "affected", tree, [HOOKS]))
+
+        again = gate.run_gate_suites(self.checkout, mode=SuiteMode.TARGETED, target=self.aws_assignment())
+        self.assertTrue(again.tests_reused, self.output.getvalue())
+        self.cloud_route.assert_called_once()
+
+        # A full gate of the same tree needs each module, so the affected pass does not cover it.
+        self.cloud_route.return_value = gate.GateRun((gate.GateJobResult("hooks", "test_first.py", 0, 1, ""),
+                                                      gate.GateJobResult("message", "test_first.py", 0, 1, "")), 1, 0)
+        whole = gate.run_gate_suites(self.checkout, gate_job=StepJob("test-all"), target=self.aws_assignment())
+        self.assertFalse(whole.tests_reused)
+        self.assertEqual(self.cloud_route.call_count, 2)
 
     @gate_suites("lib")
     def test_cloud_receives_all_modules_and_natedev_adds_the_type_check(self) -> None:
