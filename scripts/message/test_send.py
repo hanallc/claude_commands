@@ -1801,7 +1801,8 @@ class SendTests(SendFixture):
         self.assertEqual(replay.count("Shown sender: sdlc · roles · worker test"), 2)
         self.assertRegex(replay, r"(?:\A|\n\n)Queued message \d+ of 3, from sender-address at "
                          + r"[^\n]+:\nSender native id: session:sender" + SENT_HEADER + r"\nlegacy body(?:\n\n|\Z)")
-        self.assertEqual([entry["from"] for entry in self.log()], ["sender-address", "sender-address"])
+        self.assertEqual([entry["from"] for entry in self.log()], ["sender-address"] * 5)
+        self.assertEqual([entry["kept_event"] for entry in self.log()[2:]], ["delivered"] * 3)
 
     def test_daemon_payload_shows_sender_without_changing_address_thread_or_log(self) -> None:
         for sender_rows, shown, zone, sent_header in (
@@ -3708,7 +3709,7 @@ class SendTests(SendFixture):
             notice, = self.relayed
             self.relayed.clear()
             self.assertEqual(notice.text, "not delivered: session:recipient has no usable messaging socket"
-                             + "\nMessage: " + (summary or "Report."))
+                             + "\nMessage: " + reason)
             self.assertIn(reason, send.pending(identity))
 
     def test_staff_returns_with_a_new_session_after_the_absence_window(self) -> None:
