@@ -674,16 +674,16 @@ The stop command checks the identity again before it sends KILL after the grace 
 The waiter saves the exit status with an atomic rename.
 The launcher waits for the waiter to exit and starts `finish` from the saved source checkout.
 The command cleans the slice and marks the run finished under the record lock.
-Only the process that marks the run finished sends the result.
+The same write marks the result pending before the sender calls `send.py`.
 If the supervisor dies, the reaper uses the same rule after the command ends.
-The sender calls `send.py` once with the staff ID from the record.
+Each attempt uses the recorded staff ID and the same key, `detached-run:<run_id>`.
 The sender restores the pane if the worker parked for this run.
 The sender does not wait for idle or a transcript receipt.
 If Codex shows a draft, the sender leaves it intact and sends the message to the holder.
 For a stopped or closed worker, `send.py` routes the message to the holder.
 The run record saves only the outcome line from `send.py`.
-New runs create no delivery job, retry, or director alert.
-The reaper removes old queue links. It retries old pending results with the same key.
+New runs create no delivery job or director alert.
+The reaper removes old queue links. It retries pending results after a send failure or exception.
 It stops when the sender accepts the result or reports `closed`, `absent`, or `refused`.
 The worker can complete its pass without a run result.
 The memory test samples the waiter and its descendants. It excludes the workload and stops when the waiter exits.
