@@ -190,7 +190,7 @@ def image_reference(fields: dict[str, object], identity: str) -> ImageReference:
         keeper = fields["list_keeper"]
         if (not isinstance(keeper, str) or not keeper or keeper in (".", "..")
                 or Path(keeper).name != keeper or "list_item" not in fields):
-            raise ValueError(f"{identity}: invalid List keeper id")
+            raise ValueError(f"{identity}: invalid List producer id")
         reference["list_keeper"] = keeper
     return reference
 

@@ -1715,7 +1715,7 @@ class TheListTests(unittest.TestCase):
         list_config.parent.mkdir(parents=True)
         _ = shutil.copyfile(self.list_config.with_name("console.conf"), list_config.with_name("console.conf"))
         _ = list_config.write_text(config)
-        # The case HOME needs the console file that names the List keeper.
+        # The case HOME needs the console file that names the List producer.
         console = self.list_config.with_name("console.conf")
         _ = list_config.with_name(console.name).write_bytes(console.read_bytes())
         sender = root / "send.py"

@@ -1214,7 +1214,7 @@ LogContent = str | ListEvent
 
 
 class UnallocatedQuestions(record_store.NumberedRecords):
-    """Use the private Q number until a List keeper can allocate a public number."""
+    """Use the private Q number until a List producer can allocate a public number."""
 
     def __init__(self, owner: staff.StaffId) -> None:
         super().__init__(owner, "unallocated-list", "L", "List question", ListError)

@@ -85,8 +85,8 @@ The conversation gives the recipient the turn until the reply arrives.
 An open question on another card can keep the turn with its recipient.
 
 Ask checks live availability before it saves a new question.
-It uses the producer when available and the List keeper otherwise.
-Ask a follow-up sends to the item owner. If the owner is unavailable, it sends to the List keeper.
+It uses the producer when available and the List producer otherwise.
+Ask a follow-up sends to the item owner. If the owner is unavailable, it sends to the List producer.
 Mark read with words and Tell use the same recipient in the same box.
 A question stays Working while it waits for the reply.
 The saved recipient can answer from the List command.
@@ -215,7 +215,7 @@ The item stores the Q number and the first message together.
 If the system cannot assign a Q number, the refusal command reports the error and stops.
 The refusal stays pending. Retry the command after you correct the error.
 The owner index at `list-question-links/<owner>/Q<number>` contains the store owner and filename.
-Without a List keeper, Review saves the List item in the recipient’s `unallocated-list` folder under its Q number.
+Without a List producer, Review saves the List item in the recipient’s `unallocated-list` folder under its Q number.
 The same writer records replies there. Review gives no public List receipt while the keeper is absent.
 When the keeper returns, recovery publishes the conversation under one reserved List number and updates the Q number link.
 A retry keeps public messages and adds missing private messages.
@@ -357,7 +357,7 @@ It writes `<holder>.md` for each showrunner or producer that owns open items.
 It writes `producers.md`: each open item whose producer field disagrees with `producer_map.producer_for` of the owner after the move.
 Each holder corrects its Owner and State cells. morty settles the producer rows.
 
-`owner_move.py --write <folder> --backup <file>` applies the corrected lists, except `producers.md`, as the List keeper.
+`owner_move.py --write <folder> --backup <file>` applies the corrected lists, except `producers.md`, as the List producer.
 - It checks every row first. One bad owner or state refuses the write, and no record changes.
 - Before the first change, it saves the owner, state and work group of each row, and the queue order of each owner, to the new backup file. A file that exists refuses the write.
 - `owner_move.py --restore <file>` puts back each owner and queue order. It puts back a state only when the item is still Queued; the result names each other row.
@@ -399,8 +399,8 @@ Only `done` and `refused` store `result` and `result_at`.
 ### Commands and callers
 
 - `the_list.py ask <item> --kind go --target <staff id> --what <step> --why <reason> --team <staff id> --stops <line> [--command <line>]` opens a Go request.
-  The List keeper, the item producer, or the named team that owns the item can open it.
-  The CLI reads the List keeper from `page.list.owner`.
+  The List producer, the item producer, or the named team that owns the item can open it.
+  The CLI reads the List producer from `page.list.owner`.
   The existing Go command form without the three new flags still works for producers.
 - The existing Go button calls `give_go` to save the grant. Approval uses the existing Approved button.
 - `undo_go` reopens the request with the current grant ID during the first 10 seconds.
