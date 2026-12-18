@@ -1001,6 +1001,18 @@ SUBMISSION_TYPES = {new_item_dialog.SubmissionKind.BUG: list_records.ItemType.BU
                     new_item_dialog.SubmissionKind.INVESTIGATION: list_records.ItemType.INVESTIGATION}
 
 
+def _summary_title_line(saved: review_submissions.SavedSubmission) -> str:
+    """Ask the producer of the List row that a New item filed for its summary title."""
+    reserved = the_list.review_reservation(review_submissions.list_filing_reservation(saved))
+    if not isinstance(reserved, list_destination.ListDestination):
+        return ""
+    try:
+        item = list_records.load(reserved.keeper, f"L{reserved.number}")
+    except list_records.ListError:
+        return ""  # The filing was skipped: no List row has a title to change.
+    return "\n\n" + the_list.summary_title_request(item.id, item.item_type) if item.producer == saved.owner else ""
+
+
 def _add_submission_list_row(saved: review_submissions.SavedSubmission, route: review_submissions.ListFilingRoute,
                              reservation: Path, members: staff.StaffSnapshot) -> list_destination.ListDestination:
     key = review_items.submission_review_key(saved)
@@ -1214,7 +1226,9 @@ def _claim_submission_delivery(address: review_submissions.SubmissionAddress, st
                 assignment_line = f"\n{name} is the assignee."
             elif (recipient := staff.by_id(saved.owner)) is not None and base_kind(recipient.kind) == "producer":
                 assignment_line = "\nYou assign it."
-            message = (f'New {label} {saved.id}{source}.{assignment_line}\n\n{words or saved.words}{evidence}\n\n'
+            # The evidence stays last: the List report delivery rewrites it in place.
+            title_line = _summary_title_line(saved)
+            message = (f'New {label} {saved.id}{source}.{assignment_line}\n\n{words or saved.words}{title_line}{evidence}\n\n'
                        + change_page.reply_command(saved.key))
             record: change_page.StoredReviewMessage = {
                 'source': str(path), 'row': row, 'saved': True, 'owner': saved.owner,

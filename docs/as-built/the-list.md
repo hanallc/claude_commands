@@ -180,6 +180,7 @@ An Enhancement title states the new ability. Put results and details in the stat
 The List checks new and changed titles against `max_chars.title`. The default limit is 200 characters.
 New item checks the first line with words before it creates a Review record.
 A List item from Review uses at most 120 characters from that line.
+The New item message asks the producer to replace that title with a short summary title. A Scheduled item keeps its instruction.
 A Scheduled item uses the instruction as its title.
 
 | Type | Bad title | Good title |
