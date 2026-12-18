@@ -357,8 +357,9 @@ def item_reply(item: list_records.ListItem, *, parked: bool, unread_reply: bool,
         return ListReply(chip, reply_pill(item, pill))
     if open_followup is None:
         open_followup = the_list.has_open_followup(item)
+    # List 680: delivered Tell words put the item in Answering until its producer writes.
     state_reply = ListChip.CLOSED if item.state is list_records.ItemState.CLOSED else the_list.reply_chip(
-        open_question=open_question, open_followup=open_followup, parked=parked, open_ask=open_ask,
+        open_question=open_question or the_list.delivered_tell(item) is not None, open_followup=open_followup, parked=parked, open_ask=open_ask,
         question_to_nate=agent_question, question_state=question_state,
     )
     answered = unread_reply and (parked or not open_followup)
@@ -1636,6 +1637,16 @@ def question_answering_note(entry: ListRecord, names: staff_names.StaffNames, *,
             recipients[label] = None
     labels = ", ".join(recipients)
     return f'<small data-open-question-note>{labels} answering</small>' if labels else producer_answering_note(names)
+
+
+def words_note(entry: ListRecord, names: staff_names.StaffNames, today: datetime) -> str:
+    """List 680: name who has nate's delivered Tell words, and since when, until that person writes."""
+    tell = the_list.delivered_tell(entry.item)
+    if tell is None:
+        return ""
+    recipient = tell.feedback.recipient_id(entry.keeper)
+    return (f'<small data-words-note>{names.html(recipient, owner_name(names.members, recipient))} has your words since '
+            + time_html(tell.since, today) + '</small>')
 
 
 def question_time_html(stamp: str, today: datetime) -> str:
@@ -3615,6 +3626,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         state += '<small data-list-state-time>Since ' + time_html(datetime.fromisoformat(facts["state_entered"]), today) + '</small>'
     if open_question:
         state += question_answering_note(entry, names, followup=open_followup)
+    state += words_note(entry, names, today)
     state += check_row_html(item, today, parked=parked or scheduled)
     if scheduled:
         state += '<small data-scheduled-note>' + html.escape(schedule_label(schedule, today)) + '</small>'
@@ -3790,6 +3802,7 @@ class SavedActionState(TypedDict):
     waiting_for_answer: str
     open_question: str
     question_note_html: NotRequired[str]
+    words_note_html: str
     reply_chip: str
     reply_pill: str
     unpark_reply_chip: NotRequired[str]
@@ -3895,6 +3908,7 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
                                "check_html": check_row_html(item, local_today, parked=parked or scheduled),
                                "waiting_for_answer": str(waiting).lower(),
                                "open_question": str(open_question).lower(),
+                               "words_note_html": words_note(entry, staff_names.StaffNames(members), local_today),
                                "reply_chip": reply.chip.value, "reply_pill": reply.state_pill or "",
                                "unpark_reply_chip": unparked_reply.chip.value,
                                "unpark_reply_pill": unparked_reply.state_pill or "",
@@ -8960,11 +8974,21 @@ function bindFeedbackForm(form,view=tableView){
      else anchor.after(content.querySelector('[data-producer-answering-template]').content.cloneNode(true));
     }
    }else questionNote?.remove();
+   // List 680: the note names who has the delivered Tell words, and since when.
+   if(typeof result.words_note_html==='string'){
+    const wordsNote=item.querySelector('[data-words-note]');
+    if(wordsNote) wordsNote.outerHTML=result.words_note_html;
+    else if(result.words_note_html){
+     const notes=stateCell.querySelectorAll('[data-open-question-note],[data-list-waits]:not([hidden]),'
+      +'[data-new-answer],[data-state-note]:not([hidden]),[data-list-state-time]');
+     (Array.from(notes).at(-1) ?? lastPill).insertAdjacentHTML('afterend',result.words_note_html);
+    }
+   }
    if(typeof result.check_html==='string'){
     const check=item.querySelector('[data-list-check]');
     if(check) check.outerHTML=result.check_html;
     else if(result.check_html){
-     const notes=stateCell.querySelectorAll('[data-open-question-note],[data-list-waits]:not([hidden]),'
+     const notes=stateCell.querySelectorAll('[data-open-question-note],[data-words-note],[data-list-waits]:not([hidden]),'
       +'[data-new-answer],[data-state-note]:not([hidden]),[data-list-state-time]');
      (Array.from(notes).at(-1) ?? lastPill).insertAdjacentHTML('afterend',result.check_html);
     }
