@@ -41,7 +41,7 @@ from scripts.herdr.place import HerdrPlace
 from scripts.lib import file_lock, session_folder
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.socket_test_support import ShortUnixSocket, short_socket_directory
-from scripts.message import review_hold, send
+from scripts.message import codex_daemon, review_hold, send
 from scripts.message import repeat_guard
 from scripts.message.relay_identity import publish_relay_identity, relay_session_name
 from scripts.lib import conf, names, process_start, models_registry
@@ -122,7 +122,7 @@ class RelayAccountTests(unittest.TestCase):
             assert started
             program = """
 import os, re, signal, sys
-from scripts.message import review_hold, send, send_later
+from scripts.message import codex_daemon, review_hold, send, send_later
 
 def killed(_command, prompt, _timeout, _environment, _cwd):
     print(re.search(r'uds:(/tmp/claude-send-[^"]+/delivery.sock)', prompt)[1], flush=True)
@@ -3287,9 +3287,9 @@ class SendTests(SendFixture):
             self.assertEqual(len(self.relayed), 2)
             self.assertFalse(review_hold.has_producer_batch(key))
 
-    def test_director_group_stops_after_three_copies_and_notifies_the_user_once(self) -> None:
+    def test_director_group_records_three_unconfirmed_copies_without_a_push(self) -> None:
         at = self.director_batch()
-        _ = write_config_fixture(self.root / "config/send.conf", "delivery_attempt_limit=3")
+        _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
         self.assertEqual(self.send_director("Original report.").outcome, "kept")
         key = review_hold.BatchRecipientKey.director("recipient")
         self.outcome = send.UncertainRelayDelivery("failed", "The socket timed out.")
@@ -3300,14 +3300,13 @@ class SendTests(SendFixture):
                 clock.return_value = at + timedelta(seconds=step * review_hold.batch_retry_seconds())
                 result = send.release_director_batch("recipient", force=True)
                 self.assertIn(result.outcome, ("kept", "skipped"), result.detail)
-            notice.assert_called_once()
+            notice.assert_not_called()
         self.assertEqual(len(self.relayed), 3)
         self.assertFalse(review_hold.has_producer_batch(key))
-        archive, = key.state_path.with_suffix(".undeliverable").iterdir()
-        self.assertIn("Original report.", archive.read_text())
+        self.assertIn("Original report.", review_hold.uncertain_batch_log(key.state_path).read_text())
 
     def test_kept_message_stops_after_three_copies_and_reaches_the_director_once(self) -> None:
-        _ = write_config_fixture(self.root / "config/send.conf", "delivery_attempt_limit=3")
+        _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
         self.session("recipient", "Recipient")
         self.session("director", "Director")
         member = replace(self.staff_rows["recipient"], parent=staff.ReportsTo(staff.StaffId("director")))
@@ -3345,42 +3344,106 @@ class SendTests(SendFixture):
         self.assertIn(body, forwarded.text)
         self.assertEqual(self.kept_entries(member), [])
 
-    def test_recipient_without_a_director_reads_its_queue_on_the_next_turn(self) -> None:
-        _ = write_config_fixture(self.root / "config/send.conf", "delivery_attempt_limit=2")
-        for live in (False, True):
-            with self.subTest(live=live), redirect_stderr(io.StringIO()):
-                if live:
-                    self.session("recipient", "Recipient")
-                member = self.staff_rows["recipient"]
-                owner = send.staff_queue_key(member.id)
-                send.enqueue(send.Message(owner, "fixture", "", "Read this next turn.", None), "busy", send.now(),
-                             recipient=send.StableRecipient(owner), kept_after_busy=True)
-                retries: dict[staff.StaffId, float] = {}
-                self.outcome = send.UncertainRelayDelivery("failed", "The socket timed out.")
+    def test_director_group_survives_transport_failures_without_submitted_copies(self) -> None:
+        at = self.director_batch()
+        self.assertEqual(self.send_director("Original report.").outcome, "kept")
+        key = review_hold.BatchRecipientKey.director("recipient")
+        self.outcome = send.RelayNotStarted("failed", "busy")
+        with (mock.patch.object(send, "now", return_value=at) as clock,
+              mock.patch.object(send, "director_relay_transcript_received", return_value=False)):
+            for step in range(5):
+                clock.return_value = at + timedelta(seconds=step * review_hold.batch_retry_seconds())
+                _ = send.release_director_batch("recipient", force=True)
+                self.assertTrue(review_hold.has_producer_batch(key))
+            self.outcome = send.Result("sent", "accepted")
+            clock.return_value = at + timedelta(seconds=6 * review_hold.batch_retry_seconds())
+            self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "sent")
+        self.assertFalse(review_hold.has_producer_batch(key))
+        self.assertFalse(review_hold.uncertain_batch_log(key.state_path).exists())
+
+    def test_recipient_without_a_director_retains_the_unconfirmed_row_at_the_limit(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=2")
+        self.session("recipient", "Recipient")
+        member = self.staff_rows["recipient"]
+        owner = send.staff_queue_key(member.id)
+        send.enqueue(send.Message(owner, "fixture", "", "Read this.", None), "busy", send.now(),
+                     recipient=send.StableRecipient(owner), kept_after_busy=True)
+        self.outcome = send.UncertainRelayDelivery("failed", "The socket timed out.")
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(send.deliver_kept(member.id), send.EXIT["failed"])
+            self.assertEqual(send.deliver_kept(member.id), 0)
+            _ = send.release_waiting_batches({})
+        self.assertEqual(len(self.relayed), 2)
+        row, = self.kept_entries(member)
+        self.assertTrue(row.get("delivered_unconfirmed"))
+        self.assertTrue(row.get("kept_after_busy"))
+        self.assertEqual(send.pending(member.name), "")
+
+    def test_offline_recipient_gets_the_message_on_the_timer_after_a_worker_restart(self) -> None:
+        member = self.staff_rows["recipient"]
+        owner = send.staff_queue_key(member.id)
+        send.enqueue(send.Message(owner, "fixture", "", "Read this.", None), "busy", send.now(),
+                     recipient=send.StableRecipient(owner), kept_after_busy=True)
+        retries: dict[staff.StaffId, float] = {}
+        with redirect_stderr(io.StringIO()):
+            send.release_kept(member.id, retries)
+        self.session("recipient", "Recipient")
+        restored: dict[staff.StaffId, float] = {}
+        _ = send.release_waiting_batches(restored)
+        self.assertEqual(restored, retries)
+        self.assertEqual(self.relayed, [])
+        with mock.patch.object(send, "now", return_value=datetime.fromtimestamp(restored[member.id], timezone.utc)):
+            send.release_kept(member.id, restored)
+        self.assertEqual(restored, {})
+        self.assertEqual([item.text for item in self.relayed], ["Read this."])
+
+    def test_codex_timeout_keeps_a_timer_until_the_thread_accepts(self) -> None:
+        identity = staff.StaffId("codex:thread-one")
+        with (mock.patch.object(roster, "roster", return_value=self.recipient_roster([self.daemon_row("thread-one")], [])),
+              mock.patch.object(review_hold, "start_kept_delivery") as start,
+              mock.patch.object(codex_daemon, "queue", side_effect=[codex_daemon.QueueTimedOut(0.5), codex_daemon.Queued()]) as queue):
+            result = send.send(local_options(["--to", identity, "--from", "fixture", "--text", "Thread report."]))
+            self.assertEqual(result.outcome, "kept")
+            start.assert_called_once_with(identity)
+            self.assertEqual(send.deliver_kept(identity), 0)
+            self.assertEqual(queue.call_count, 2)
+        self.assertEqual(send.pending(identity), "")
+
+    def test_ten_busy_timer_releases_cost_no_copies(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=15")
+        self.session("recipient", "Recipient")
+        member = self.staff_rows["recipient"]
+        owner = send.staff_queue_key(member.id)
+        send.enqueue(send.Message(owner, "fixture", "", "Wait for me.", None), "busy", send.now(),
+                     recipient=send.StableRecipient(owner), kept_after_busy=True)
+        retries: dict[staff.StaffId, float] = {}
+        at = send.now()
+        with (mock.patch.object(send, "now", return_value=at) as clock, redirect_stderr(io.StringIO()),
+              mock.patch.object(send, "_send_kept", side_effect=[send.Result("failed", "busy")] * 7
+                                + [send.Result("retry", "busy"), send.Result("pending", "busy"), OSError("busy")]) as attempt):
+            for step in range(10):
                 send.release_kept(member.id, retries)
-                if live:
-                    with mock.patch.object(send, "now", return_value=datetime.fromtimestamp(retries[member.id], timezone.utc)):
-                        send.release_kept(member.id, retries)
-                self.assertEqual(retries, {})
-                self.assertEqual(len(self.kept_entries(member)), 1)
-                self.assertEqual(send.deliver_kept(member.id), 0)
-                self.assertLessEqual(len(self.relayed), 2 if live else 0)
-                if not live:
-                    self.session("recipient", "Recipient")
-                with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "recipient"}):
-                    self.assertEqual(send.pending(None).count("Read this next turn."), 1)
-                    self.assertEqual(send.pending(None), "")
+                send.release_kept(member.id, retries)
+                self.assertEqual(attempt.call_count, step + 1)
+                self.assertEqual(retries[member.id], at.timestamp() + min(240, 60 * 2**step))
+                at = datetime.fromtimestamp(retries[member.id], timezone.utc)
+                clock.return_value = at
+        with mock.patch.object(send, "now", return_value=at):
+            send.release_kept(member.id, retries)
+        self.assertEqual(retries, {})
+        self.assertEqual([item.text for item in self.relayed], ["Wait for me."])
 
     def test_kept_message_for_a_dead_session_goes_to_the_director_once(self) -> None:
         self.session("director", "Director")
-        member = replace(self.staff_rows["recipient"], parent=staff.ReportsTo(staff.StaffId("director")))
+        member = replace(self.staff_rows["recipient"], kind="worker", parent=staff.ReportsTo(staff.StaffId("director")))
         self.staff_rows["recipient"] = member
         owner = send.staff_queue_key(member.id)
         send.enqueue(send.Message(owner, "fixture", "", "Offline report.", None), "busy", send.now(),
                      recipient=send.StableRecipient(owner), kept_after_busy=True)
         retries: dict[staff.StaffId, float] = {}
-        for _ in range(2):
-            send.release_kept(member.id, retries)
+        with mock.patch.object(send, "_send_kept", return_value=send.KeptRecipientOffline("retry", "closed")):
+            for _ in range(2):
+                send.release_kept(member.id, retries)
         self.assertEqual(retries, {})
         forwarded, = self.relayed
         self.assertTrue(forwarded.to.endswith("director.sock"))
@@ -3397,6 +3460,12 @@ class SendTests(SendFixture):
               mock.patch.object(send, "remote", return_value=send.Result("sent", "accepted")) as remote_send):
             result = send.send(send.parse(["--to", member.name, "--from", "fixture", "--text", "Peer report."]))
             self.assertEqual(result.outcome, "kept")
+            lookup.return_value = roster.Roster([], ["peer not reached"])
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(send.deliver_kept(member.id), send.EXIT["failed"])
+            row, = self.kept_entries(member)
+            self.assertTrue(row.get("kept_after_busy"))
+            remote_send.assert_not_called()
             lookup.return_value = roster.Roster([peer], [])
             self.assertEqual(send.deliver_kept(member.id), 0)
             remote_send.assert_called_once()
@@ -3892,7 +3961,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")
         self.session("id-1", "id-1")
-        _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=1\ndelivery_attempt_limit=3")
+        _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=1\ndelivery_copy_limit=3")
         at = send.now()
         owner = send.StableRecipient(send.staff_queue_key(member.id))
         for text in ("First report.", "Second report."):
@@ -3904,7 +3973,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
             self.assertEqual(self.relayed, [])
             with mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)):
                 self.assertEqual(send.deliver_kept(member.id), send.EXIT["failed"])
-                self.assertEqual(send.deliver_kept(member.id), 0)
+                self.assertEqual(send.deliver_kept(member.id), send.EXIT["failed"])
         self.assertEqual(len(self.relayed), 2)
         self.assertIn("First report.", self.relayed[0].text)
         self.assertIn("Second report.", self.relayed[1].text)

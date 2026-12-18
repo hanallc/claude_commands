@@ -1563,6 +1563,17 @@ def timer_gate(command: list[str]) -> list[str]:
     return [perl, "-e", _TIMER_GATE, str(path.parent), str(path), payload, *command]
 
 
+def arm_kept_timer(identity: StaffId, deadline: float) -> bool:
+    """Wake the release inbox once. The next result determines the next deadline."""
+    command = [sys.executable, str(Path(__file__).with_name("send.py")), "deliver-kept", identity]
+    invocation, environment = _timer_invocation(timer_gate(command))
+    unit = "message-kept-" + hashlib.sha256(f"{release_inbox()}:{identity}:{deadline}".encode()).hexdigest()[:32]
+    return _run_timer(["systemd-run", "--user", "--collect", f"--unit={unit}",
+                       f"--on-active={max(0.001, deadline - time()):.6f}s",
+                       "--timer-property=AccuracySec=1ms", *environment, *invocation],
+                      report_failure=False) or _timer_active(unit)
+
+
 def wait_for_release_turn(key: BatchRecipientKey) -> bool:
     """Wait for one conversation at a time without the message lock."""
     identity = key.value
