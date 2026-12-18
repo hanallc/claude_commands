@@ -7655,7 +7655,7 @@ def remote(message: Message, host: str, options: Options) -> Result:
                 and not isinstance(message.acceptance, MovePromptAcceptance)):
             queued_at = now()
             if (no_notice := reply_without_notice(message, queued_at)) is not None:
-                return no_notice
+                return UncertainRelayDelivery("failed", no_notice.detail)
             owner = "peer:" + peer_receipt
             enqueue(replace(message, to=target), f"ssh {host}: {why}", queued_at, recipient=StableRecipient(owner),
                     order=new_queue_order(), kept_after_busy=True, peer_host=host)

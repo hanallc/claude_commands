@@ -4245,6 +4245,35 @@ class SendTests(SendFixture):
         self.assertEqual(retries, {})
         self.assertEqual([item.text for item in self.relayed], ["Original."])
 
+    def test_keyed_remote_reply_reports_the_archive_and_keeps_the_peer_receipt(self) -> None:
+        native = str(uuid4())
+        peer = replace(self.claude_row(native, "Peer"), machine="mac")
+        (self.root / f"sessions/{native}.json").unlink()
+        del self.staff_rows[native]
+        address = self.relay_record(os.getpid(), "verify")
+        target = "session:" + native
+        publish_relay_identity(os.getpid(), "verify", send.STATE / "relay_senders", sender_native_id=target)
+        key = "remote-reply"
+        args = ["--to", address, "--from", "unknown", "--text", "Reply.", "--key", key, "--once-per-key"]
+        with (mock.patch.object(send, "sender_stamp", return_value=send.UnavailableSender()),
+              mock.patch.object(roster, "peer_roster", return_value=roster.Roster([peer], [])),
+              mock.patch.object(send, "run", return_value=(255, "", "connection lost")) as ssh,
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO())):
+            self.assertEqual(send.main(args), 3, output.getvalue())
+            self.assertTrue(output.getvalue().startswith("FAILED:"), output.getvalue())
+            archive, = (send.STATE / "undelivered-replies").glob("*.jsonl")
+            self.assertIn(str(archive), output.getvalue())
+            self.assertEqual(send.read_queue(archive)[0]["text"], "Reply.")
+            self.assertFalse(any((send.STATE / "queue").glob("*.jsonl")))
+            destination = send.read_key_states()[key].get("once_remote")
+            self.assertEqual(destination, {"host": "mac", "recipient": target})
+            ssh.assert_called_once()
+            with mock.patch.object(send, "remote_once_receipt", return_value=True) as receipt:
+                self.assertEqual(send.main(args), 0)
+                receipt.assert_called_once_with(destination, key)
+            ssh.assert_called_once()
+            self.assertTrue(send.once_accepted(key))
+
     def test_unconfirmed_remote_socket_reply_requires_a_notice_address(self) -> None:
         target = "session:remote"
         options = send.parse(["--machine", "mac", "--to", target, "--from", "unknown", "--text", "Reply."])
