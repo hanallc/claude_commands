@@ -2754,9 +2754,12 @@ def _send_result(path: Path, record: RunRecord, text: str) -> None:
             if not _old_result_pending(record):
                 return
             record["delivery"] = delivery
-            if _result_delivery_accepted(delivery):
+            ended = sent.outcome in ("closed", "absent", "refused")
+            if ended or _result_delivery_accepted(delivery):
                 del record["completion_pending"]
             write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
+            if ended:
+                print(f"detached_runs: {path.stem}: {sent.outcome}", file=sys.stderr)
     else:
         record["delivery"] = delivery
         _ = _write_record(path, record)

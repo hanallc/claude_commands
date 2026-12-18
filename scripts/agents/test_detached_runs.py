@@ -3090,6 +3090,21 @@ exit 143
         self.assertEqual(list(queue.iterdir()), [])
         self.assertEqual(self.sent, [])
 
+    def test_reap_ends_an_old_result_for_a_closed_absent_or_refusing_recipient(self) -> None:
+        for result in (send.Result("closed", "stopped"), send.Result("absent", "gone"), send.Result("refused", "no route")):
+            with self.subTest(outcome=result.outcome):
+                path = self.finished_run("legacy", completion_pending=True)
+                with (patch.object(send, "send", return_value=result) as sender,
+                      contextlib.redirect_stderr(io.StringIO()) as errors):
+                    detached_runs.reap_orphan(path)
+                    detached_runs.reap_orphan(path)
+                sender.assert_called_once()
+                self.assertEqual(errors.getvalue().splitlines(), [f"detached_runs: legacy: {result.outcome}"])
+                saved = worker_lifecycle.read_json_object(path)
+                self.assertNotIn("completion_pending", saved)
+                self.assertEqual(saved["delivery"], f"{result.outcome}: {result.detail}")
+                self.assertEqual(detached_runs.prune_finished(path.parent), ["legacy"])
+
     def test_failed_old_result_survives_pruning_and_retries_with_the_same_key(self) -> None:
         path = self.finished_run("retry", completion_pending=True)
         attempts = [send.Result("failed", "offline"), OSError("offline"), send.Result("kept", "worker")]
