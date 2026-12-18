@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, override
@@ -134,6 +134,11 @@ class GateRun:
     def passed(self) -> bool:
         return ((bool(self.jobs) or self.tests_reused or self.selection_certified)
                 and not self.time_limit_report and all(job.returncode == 0 for job in self.jobs))
+
+
+def with_aws_attempt(run: GateRun, attempt: str) -> GateRun:
+    """Name the AWS attempt of a run; return the same run when the name does not change."""
+    return run if run.aws_attempt == attempt else replace(run, aws_attempt=attempt)
 
 
 def validate_import_job(run: GateRun, *, expected: bool) -> None:

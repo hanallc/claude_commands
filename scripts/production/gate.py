@@ -105,7 +105,7 @@ from scripts.production.gate_routes import (
     ALL_MODULES as ALL_MODULES, AllModules as AllModules, GatePlacementIncomplete, GateResultUnknown, GateTookNoRun,
     GateJobKind as GateJobKind, GateJobResult as GateJobResult, GateRun as GateRun, GuestGateBlocked,
     IMPORT_CHECK_JOB, ModuleCoverage, NoGateRecord, RecordSelection, SelectedModules as SelectedModules,
-    SuiteMode as SuiteMode, TreeSelection as TreeSelection,
+    SuiteMode as SuiteMode, TreeSelection as TreeSelection, with_aws_attempt,
 )
 from scripts.production.affected_modules import (  # noqa: E402
     AffectedSelection, CertifiedBase, FullSuite, NoCertifiedBase, RecordsFresh, RecordsTooOld, SelectionRun,
@@ -5685,7 +5685,7 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
             raise
         if isinstance(outcome, str):
             raise GateRefused(f"AWS gate failed: {outcome}")
-        return replace(finish_remote(outcome), aws_attempt=outcome.aws_attempt)
+        return with_aws_attempt(finish_remote(outcome), outcome.aws_attempt)
 
     def run_guest(assignment: placement.PlacementAssignment, selection: AllModules | TreeSelection,
                   record: RecordSelection | NoGateRecord) -> GateRun:

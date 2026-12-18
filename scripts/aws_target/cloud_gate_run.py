@@ -49,7 +49,7 @@ from scripts.lib.file_lock import LockResult, exclusive
 from scripts.build_queue import admission_records
 from scripts.production import affected_modules
 from scripts.production.gate_modules import GateRefused, is_test_module
-from scripts.production.gate_routes import GatePlacementIncomplete
+from scripts.production.gate_routes import GatePlacementIncomplete, with_aws_attempt
 from scripts.production import gate
 from scripts.style.git_process import parse_tree_listing
 from scripts.test_times import gate_record
@@ -1695,11 +1695,11 @@ def route(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit_s: 
         if isinstance(outcome, CloudCompleted):
             reason = ' '.join(settlement.reason.split())
             print(f'AWS gate settlement remains open. {reason}', file=sys.stderr, flush=True)
-            return replace(outcome.run, aws_attempt=outcome.attempt)
+            return with_aws_attempt(outcome.run, outcome.attempt)
         alert_unknown_verdict(dispatch)
         raise gate.AwsGateLaunchPending(f'{settlement.reason}. {outcome.reason}')
     if isinstance(outcome, CloudCompleted):
-        return replace(outcome.run, aws_attempt=outcome.attempt)
+        return with_aws_attempt(outcome.run, outcome.attempt)
     if settlement == 'no launch':
         raise gate.AwsGateTookNoRun(f'AWS gate took no run. {outcome.reason}')
     alert_unknown_verdict(dispatch)
