@@ -156,10 +156,10 @@ tr[aria-expanded="true"] .twist svg { transform: rotate(90deg); }
   __PAGE_TITLE__
   <p class="action-failure" id="measure-failure" role="alert" hidden></p>
   <section class="card report-fault" id="disks-repair" aria-labelledby="report-fault-title" hidden>
-    <h2 id="report-fault-title">Size report missing on natedev</h2>
+    <h2 id="report-fault-title">Size report missing on __REPORT_HOST__</h2>
     <p>Disks cannot read a valid report. Disks keeps the last folder sizes when available.</p>
     <ol>
-      <li>Check cargo-tonnage.service and its journal on natedev.</li>
+      <li>Check cargo-tonnage.service and its journal on __REPORT_HOST__.</li>
       <li>Correct the error in the journal and restart the service.</li>
       <li>Check that the service writes a fresh version 2 report.</li>
     </ol>

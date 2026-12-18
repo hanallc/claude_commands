@@ -3397,6 +3397,7 @@ class ServerAddressHealthTests(unittest.TestCase):
         folder = Path(root)
         configuration = folder / "config"
         _ = write_config_fixture(configuration / "review_links.conf", "tailscale_check_seconds=60\n")
+        _ = write_config_fixture(configuration / "disks.conf", "page.poll_seconds=5\n")
         _ = write_config_fixture(configuration / "statusline.conf", f"rebuild.cache={folder / 'rebuilds'}\n")
         staff_file = folder / "staff.json"
         _ = staff_file.write_text('{"schema":2,"rows":[]}', encoding="utf-8")
@@ -3408,6 +3409,7 @@ class ServerAddressHealthTests(unittest.TestCase):
         _ = self.enterContext(redirect_stdout(StringIO()))
         _ = cast(dict[str, str], self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(configuration),
+            "XDG_STATE_HOME": str(folder / "key-state"),
             "REVIEW_LINKS_ROOT": root,
             "STAFF_FILE": str(staff_file),
             "CHANGE_REVIEW_DIR": str(folder / "changes"),
@@ -4178,6 +4180,8 @@ class ReviewLinksConfigTests(unittest.TestCase):
         server.mode = serve.ServerMode.LIVE
         server.next_attachment_retry = 105.0
         server.next_list_projection_check = 500.0
+        server.watch_disks = True
+        server.next_disks_check = 500.0
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         server.page_captures = serve.PageCaptures(root / "captures")
         server.send_holds = serve.StudioSendHolds(root / send_hold.HOLD_FOLDER, send_hold.replay_to("127.0.0.1", 1))

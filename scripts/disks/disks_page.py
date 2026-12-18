@@ -100,6 +100,7 @@ def publish(folder: Path, settings: PageSettings) -> Path:
     title = page_frame.title("Disks", "disks").replace('<span class="page-status-state">',
                                                     '<span class="page-status-state">' + button)
     source = source.replace("__PAGE_TITLE__", title)
+    source = source.replace("__REPORT_HOST__", html.escape(conf.local_host_key_name()))
     # A '</' in a name must not end the script element.
     page = (page_frame.template(source, "Disks", "disks")
             .replace("__STEP_TIP_STYLE__", tip.style).replace("__STEP_TIP_SCRIPT__", tip.script)

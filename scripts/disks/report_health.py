@@ -58,10 +58,11 @@ class SizeReportWatch:
     def _missing(self, now: float, alert_exists: bool) -> bool:
         if alert_exists:
             return True
+        host = conf.local_host_key_name()
         try:
             active.record(registry.DISKS_REPORT_ALERT, active.ActiveAlert(
-                "Disks cannot read a valid size report on natedev.", now,
-                "Open the Disks repair steps", "The Disks size report is missing on natedev.",
+                f"Disks cannot read a valid size report on {host}.", now,
+                "Open the Disks repair steps", f"The Disks size report is missing on {host}.",
                 "Alerts", registry.DISKS_REPORT_CLEARS,
             ))
         except OSError as error:
