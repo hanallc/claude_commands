@@ -3034,10 +3034,17 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
     attempt = ''
     with status.locked():
         slots = status.slots(page, row_id)
+        superseded = ''
         if linked is None:
-            require_user_turn(slots)
+            if (defer_verdict_cleanup and not slots.validation_requested
+                    and isinstance(slots.question, OpenQuestion) and not isinstance(slots.question, OpenFeedback)):
+                superseded = wait_supersession(row, outcome, slots)
+            else:
+                require_user_turn(slots)
         if isinstance(slots.verdict, DeliveryIntent):
             raise AnswerRefused("A verdict for this change is being saved.")
+        if superseded and recipients:
+            attempt = status.begin_locked(page, row_id, slots, "verdict", recipients=recipients)
 
     def cancel_preparation() -> None:
         with status.locked():
@@ -3048,7 +3055,7 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
     if recipients and not defer_verdict_cleanup:
         attempt = status.begin(page, row_id, "verdict", recipients=recipients, user_verdict=True)
     try:
-        if recipients and defer_verdict_cleanup:
+        if recipients and defer_verdict_cleanup and not superseded:
             attempt = status.begin(page, row_id, "verdict", recipients=recipients, user_verdict=True,
                                    linked_verdict=linked is not None)
         review = ('' if linked is not None and outcome == 'not works'
@@ -3073,11 +3080,15 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
                     fault_words=feedback if outcome == 'not works' else '')
             cleanup = replace(change_review.PendingVerdictCleanup.for_row(status.root, page.review_list, row_id),
                               verdict=verdict, feature_review=review, require_git_commit=defer_verdict_cleanup or bool(review),
-                              list_target=list_target)
+                              list_target=list_target, superseded_wait=superseded)
             destination = file_work(current)
             try:
                 cleanup.save()
-                result = change_review.save_verdict(page.review_list, row_id, verdict, production, cleanup=cleanup)
+                if superseded:
+                    result = change_review.save_verdict(page.review_list, row_id, verdict, production,
+                                                        cleanup=cleanup, superseded=superseded)
+                else:
+                    result = change_review.save_verdict(page.review_list, row_id, verdict, production, cleanup=cleanup)
             except (change_review.ChangeReviewError, OSError):
                 cleanup.intent.unlink(missing_ok=True)
                 raise

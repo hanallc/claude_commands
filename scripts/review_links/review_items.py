@@ -933,6 +933,8 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
     return ReviewItem(prefix+'/'+row['#'], shown, ReviewType.CHANGE, identity, source,
         row['Change'], state, ReviewTimes(filed, max(event.time for event in logs)), tuple(logs),
         ('question',) if retry_ask else ('works', 'not works', 'validate', 'feedback', 'question') if state == ReviewState.OPEN
+        else ('works', 'not works', 'feedback') if state == ReviewState.WAITING and isinstance(
+            request, delivery_state.OpenQuestion) and not isinstance(request, OpenFeedback) and not change_on_list(row)
         else ('question',) if state == ReviewState.VALIDATING and identity else (),
         ChangeSource(path, row, assignment, slots, handed_at, validators, answered_by, answered_at),
         entry.urgency, after, queue,
