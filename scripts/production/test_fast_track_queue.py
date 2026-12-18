@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import final
+import threading
+import time
 import unittest
 
 from scripts.production.checkpoint_run_test_support import FastTrackFixture, MODULE
@@ -44,17 +46,26 @@ class FastTrackTests(FastTrackFixture):
         self.assertEqual(result.stderr, "fast-track: No eligible gate target. The queue is closed.\n")
 
     @process_boundary
-    def test_check_limit_cancels_the_queue_wait(self) -> None:
-        self.settings["check_time_limit_seconds"] = 10
-        self.save_config()
-        (self.control / "hold-placement").touch()
+    def test_a_held_placement_is_not_cancelled(self) -> None:
+        # List 3065: the wait in the build line has no fast-track limit. CheckLimitClockTests proves the limit start.
+        hold = self.control / "hold-placement"
+        hold.touch()
+        waiting = self.control / "waiting-episode"
+
+        def release() -> None:
+            while not waiting.exists():
+                time.sleep(0.05)
+            hold.unlink()
+
+        releaser = threading.Thread(target=release, daemon=True)
+        releaser.start()
         self.change_module()
         result = self.fast_track()
-        self.assert_refused(result)
-        self.assertEqual(result.stderr, "fast-track: over the fast-track time limit; use the normal path\n")
-        episode = (self.control / "waiting-episode").read_text()
-        self.assertEqual((self.control / "cancelled-episode").read_text(), episode)
-        self.assertEqual(self.observations("gate"), [])
+        releaser.join(timeout=1)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.control / "cancelled-episode").exists())
+        run, = self.observations("gate")
+        self.assertEqual(run["modules"], ["sample/test_item.py", "sample/test_item_extra.py"])
 
     @process_boundary
     def test_check_limit_stops_test_modules_without_imports(self) -> None:
