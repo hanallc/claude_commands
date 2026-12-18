@@ -1946,10 +1946,39 @@ class SendTests(SendFixture):
     def test_producer_batch_reaches_the_copy_limit_and_allows_the_next_group(self) -> None:
         self.check_producer_receipt(late=True)
 
+    def test_producer_finds_the_first_receipt_on_the_final_scan(self) -> None:
+        self.check_producer_receipt(late=True, recovered_at_limit=True)
+
+    def test_producer_archives_after_repeated_incomplete_writes(self) -> None:
+        self.check_producer_receipt(late=False, torn=True)
+
+    def test_producer_archives_refused_urgent_text_and_stops_the_timer(self) -> None:
+        at = self.producer_batch()
+        key = review_hold.BatchRecipientKey("recipient")
+        self.assertEqual(self.send_producer("Normal report.").outcome, "kept")
+        with (mock.patch.object(send, "relay", return_value=send.Result("failed", "relay refused")) as refused,
+              mock.patch.object(staff, "require_duty_holder", return_value=self.staff_rows["recipient"]),
+              mock.patch.object(review_hold, "request_kept_delivery") as requested,
+              mock.patch.object(send, "now", return_value=at + timedelta(seconds=10))):
+            self.assertEqual(self.send_producer("Urgent report.", "--urgent").outcome, "kept")
+            for _ in range(send.delivery_copy_limit() - 1):
+                self.assertEqual(send.release_producer_batch(key).outcome, "failed")
+            self.assertEqual(send.release_producer_batch(key).outcome, "skipped")
+            self.assertEqual(refused.call_count, send.delivery_copy_limit())
+            requested.assert_called_once()
+        archive = review_hold.uncertain_batch_log(key.state_path)
+        record = json.loads(archive.read_text())
+        self.assertEqual([item["text"] for item in record["messages"]], ["Normal report.", "URGENT: Urgent report."])
+        notice, = send.read_queue(send.queue_path(send.staff_queue_key(self.staff_rows["recipient"].id)))
+        self.assertIn(str(archive), notice["text"])
+        self.assertEqual(FakeProducerTimers(self.root).active_callbacks(), [])
+        self.assertNotIn("failed", [row["outcome"] for row in self.log()])
+
     def test_producer_receipt_survives_a_definite_retry_failure_and_an_urgent_send(self) -> None:
         self.check_producer_receipt(late=False, failed_retry=True)
 
-    def check_producer_receipt(self, *, late: bool, failed_retry: bool = False) -> None:
+    def check_producer_receipt(self, *, late: bool, failed_retry: bool = False,
+                               torn: bool = False, recovered_at_limit: bool = False) -> None:
         at = self.producer_batch()
         self.assertEqual(self.send_producer("Producer report.").outcome, "kept")
         key = review_hold.BatchRecipientKey("recipient")
@@ -2004,30 +2033,43 @@ class SendTests(SendFixture):
                     transcript.unlink()
                     self.assertEqual(send.release_producer_batch(key).outcome, "pending")
                     _ = transcript.write_bytes(original)
-                if late:
+                if late or torn:
                     original = transcript.read_bytes()
-                    transcript.unlink()
+                    _ = transcript.write_bytes(original[:boundary] + b'{"type":')
                     self.assertEqual(send.release_producer_batch(key).outcome, "pending")
                     relayed.assert_called_once()
-                    for _ in range(send.delivery_copy_limit() - 1):
-                        _ = transcript.write_bytes(original[:boundary])
-                        self.assertIsInstance(send.release_producer_batch(key), send.UncertainRelayDelivery)
-                    _ = transcript.write_bytes(original[:boundary])
-                    self.assertEqual(send.release_producer_batch(key).outcome, "pending")
-                    self.assertEqual(review_hold.reserved_batch(key), saved)
+                    if late:
+                        for _ in range(send.delivery_copy_limit() - 1):
+                            _ = transcript.write_bytes(original[:boundary] + b'bad json\n')
+                            self.assertIsInstance(send.release_producer_batch(key), send.UncertainRelayDelivery)
+                        _ = transcript.write_bytes(original if recovered_at_limit else original[:boundary])
+                if late and not recovered_at_limit or torn:
+                    with (mock.patch.object(staff, "require_duty_holder", return_value=self.staff_rows["recipient"]),
+                          mock.patch.object(review_hold, "request_kept_delivery") as requested):
+                        for _ in range(1 if late else send.delivery_copy_limit() - 1):
+                            self.assertEqual(send.release_producer_batch(key).outcome, "pending")
+                        self.assertEqual(send.release_producer_batch(key).outcome, "skipped")
+                        requested.assert_called_once()
+                    self.assertEqual(relayed.call_count, send.delivery_copy_limit() if late else 1)
+                    self.assertIs(review_hold.reserved_batch(key), review_hold.NoReservedMessageBatch.EMPTY)
+                    self.assertEqual(FakeProducerTimers(self.root).active_callbacks(), [])
+                    archive = review_hold.uncertain_batch_log(key.state_path)
+                    self.assertIn("Producer report.", archive.read_text())
+                    rows = [row for row in self.log() if row["key"] == saved.receipt]
+                    self.assertEqual({row["outcome"] for row in rows}, {"kept"})
+                    self.assertIn(str(archive), rows[-1]["detail"])
                     with mock.patch.object(send, "relay", new=self.relay):
                         self.assertEqual(self.send_producer("Second report.").outcome, "kept")
                         self.release_producer_batch(at + timedelta(minutes=4))
                     second, = self.relayed
                     self.assertIn("Second report.", self.batch_text(second))
                     self.assertNotIn("Producer report.", self.batch_text(second))
-                    self.assertEqual(review_hold.reserved_batch(key), saved)
-                    _ = transcript.write_bytes(original)
+                    return
                 recovered = send.release_producer_batch(key)
             self.assertEqual(relayed.call_count, send.delivery_copy_limit() if late else 1)
             outcomes = [row["outcome"] for row in self.log() if row["key"] == saved.receipt]
-            self.assertEqual(outcomes.count("failed"), int(failed_retry))
-            self.assertEqual(outcomes.count("kept"), relayed.call_count)
+            self.assertEqual(outcomes.count("failed"), 0)
+            self.assertEqual(outcomes.count("kept"), relayed.call_count + int(failed_retry))
             self.assertEqual(send.release_producer_batch(key).outcome, "skipped")
 
         self.assertIsInstance(first, send.UncertainRelayDelivery)
