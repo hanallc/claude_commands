@@ -56,6 +56,20 @@ def setUpModule() -> None:
 
 @final
 class MergeCheckpointTests(MergeCheckpointFixture):
+    def test_showrunner_send_uses_the_delivery_timeout_and_caller_margin(self) -> None:
+        _ = (self.root / "send.conf").write_text(
+            "# range: 0.001..\ndelivery_timeout=27\n# range: 0.001..\ncaller_margin_seconds=6\n")
+        with (mock.patch.dict(os.environ, self.env, clear=True),
+              mock.patch.object(checkpoint_gate, "tool", return_value="send.py"),
+              mock.patch.object(merge_checkpoint, "child_runner", return_value="session:test"),
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run):
+            self.assertTrue(merge_checkpoint.send_showrunner_message("example", "unit", "published", "notice", urgent=True))
+        run.assert_called_once_with(
+            [str(merge_checkpoint.PYTHON), "send.py", "--to", "session:test", "--from", "unit",
+             "--text", "published", "--timeout", "27", "--urgent"],
+            capture_output=True, text=True, check=False, timeout=33,
+        )
+
     def test_checkpoint_promotes_from_the_enrolled_integration_checkout(self) -> None:
         _ = self.git("switch", "--detach", "main", cwd=self.promote)
         _ = self.git("switch", "main")
