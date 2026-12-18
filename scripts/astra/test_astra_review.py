@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
-import io
 import json
 import os
 import subprocess
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import cast, override
@@ -17,19 +17,21 @@ from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.agents import codex_test_support as codex_fixture
 from scripts.agents import detached_runs, remote
 from scripts.astra import astra_review  # noqa: E402
-from scripts.astra import astra_roles, astra_work, design_roles  # noqa: E402
-from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, transcript_fixture, unit_membership
-from scripts.production import staff, worker, worker_admission, worker_capacity  # noqa: E402
+from scripts.astra import astra_work  # noqa: E402
+from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, transcript_fixture
+from scripts.production import document_job, staff, worker, worker_admission, worker_capacity  # noqa: E402
+from scripts.production.development_roles import document_job_caller_kind
 from scripts.production.production_doc import EnrolledPaths
 from scripts.direct.recorder_fixture import invoke_recorder
 from scripts.production import test_worker as worker_tests
 from scripts.production.cli_fixture import invoke_cli
 from scripts.herdr.test_worker_panes import PaneWorld
-from scripts.herdr import herdr, pass_notices, side_pane, turn_end, worker_panes
-from scripts.direct import assign, pass_record, progress_history, remove_run_scratch, workers
+from scripts.herdr import pane_reader, herdr, pass_notices, side_pane, turn_end, worker_panes
+from scripts.direct import assign, progress_history, remove_run_scratch, workers
 from scripts.message import send
 from scripts.lib.signal_test_support import install_signal_pid_guard  # noqa: E402
-from scripts.lib import unit_runs
+from scripts.lib import conf, models_registry, unit_runs
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.test_models_registry import write_registry
 
 STUB = """#!/usr/bin/env python3
@@ -79,10 +81,6 @@ class AstraReviewTests(StaffTestCase):
         self.document = self.root / "proposal.md"
         _ = self.document.write_text("# Proposal\n", encoding="utf-8")
         self.environment = {**os.environ,
-                            "DESIGN_ROLES_STATE": str(self.root / "design-roles"),
-                            "DESIGN_OWNERSHIP_STATE": str(self.root / "design-ownership"),
-                            "DESIGN_ROLES_HOST": "fixture-host",
-                            "ASTRA_ROLES_STATE": str(self.root / "roles"),
                             "HERDR_PANE_ID": "w1:p0",
                             "CLAUDE_CODE_SESSION_ID": "",
                             "CODEX_THREAD_ID": fixture_runtime_id("unregistered-review-caller")}
@@ -97,83 +95,116 @@ class AstraReviewTests(StaffTestCase):
     def saved_prompt(self) -> Path:
         return max((self.root / "runs").glob("*/prompt.md"), key=lambda path: path.stat().st_mtime_ns)
 
-    def held_reviewer(self, *, busy: bool = False) -> design_roles.HeldDesign:
-        parent = unit_membership("demo", "proposal-unit")
-        worker = fixture_worker("demo-proposal-astra-reviewer", parent.id,
-                                runtime_id=fixture_runtime_id("held-thread"),
-                                backend=staff.CodexBackend(self.root / "codex-home"))
-        if busy:
-            self.world.add(worker, "w1:p1", family="codex")
-            self.world.locations["w1:p1"]["agent_status"] = "working"
-        design_id = "00000000-0000-4000-8000-000000000016"
-        design = design_roles.HeldDesign(design_roles.DesignPlacement(design_id, "fixture-host", 1), "fixture-repo",
-                                  str(self.root), str(self.document), "proposal", "2026-10-21T12:00:00+00:00",
-                                  design_roles.DesignUnbound(),
-                                  (design_roles.RoleInstance("designer", "demo-proposal-astra-designer", design_roles.RoleNotOpened()),
-                                   design_roles.RoleInstance("reviewer", "demo-proposal-astra-reviewer", design_roles.RoleOpen(worker.id),
-                                                          assignment_claim="active-dispatch" if busy else "")))
-        design_roles._save(design)  # pyright: ignore[reportPrivateUsage]
-        run = design_roles.design_directory(design_id)
+    def test_fresh_review_holds_staff_open_lock(self) -> None:
+        from threading import Lock
+
+        lock = Lock()
+        caller = fixture_member("producer", name="document-review-lock")
+
+        def check(*_args: object, **_kwargs: object) -> int:
+            self.assertTrue(lock.locked())
+            return 0
+
+        with patch.object(astra_review, "fresh_review", side_effect=check) as fresh:
+            result = astra_review.run_review(self.root / "review.md", "Review.", self.root / "log",
+                                             staff_open_lock=lock, caller=caller)
+        fresh.assert_called_once()
+        self.assertEqual(result, 0)
+        self.assertFalse(lock.locked())
+
+    def test_review_starts_fresh_for_producers(self) -> None:
+        live = fixture_member("producer", name="document-review-producer")
+        test = fixture_member("test_producer", name="i1716-document-review-producer")
+        for caller in (live, test):
+            with self.subTest(caller=caller.kind):
+                self.environment["CODEX_THREAD_ID"] = caller.current_session
+                with patch.object(astra_review, "fresh_review", return_value=worker.DispatchSubmission.SUBMITTED) as fresh:
+                    result = self.run_script(str(self.document))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                fresh.assert_called_once()
+                self.assertEqual(fresh.call_args.args[3], caller)
+
+    def test_live_fresh_review_keeps_the_phase_header(self) -> None:
+        caller = fixture_member("producer", name="phase-review-producer")
+        self.environment["CODEX_THREAD_ID"] = caller.current_session
+        run = self.root / "phase-run"
+        run.mkdir()
         history = run / "history.jsonl"
-        state: dict[str, object] = {
-            "run_id": run.name,
-            "history_file": str(history),
-            unit_runs.OWNER_FIELD: parent.id,
-            "pass": {worker.name: {"worker_id": worker.id, "confirmed_delivery_ids": ["earlier-review"]}},
-        }
-        _ = (run / unit_runs.STATE_FILE).write_text(json.dumps(state))
-        _ = history.write_text(json.dumps(pass_record.record_event(state, "run_started", 1)) + "\n")
-        return design
+        _ = (run / unit_runs.STATE_FILE).write_text(json.dumps({
+            "run_id": "fixture-run", "history_file": str(history),
+            "open_phases": [{"id": "2", "instance_id": "fixture-instance", "status": "active"}],
+        }))
+        profile = astra_work.JobProfile("codex", "gpt-6-astra", "xhigh", "", "codex1")
 
-    def test_document_with_a_held_reviewer_resumes_that_thread_and_saves_each_reply(self) -> None:
-        assignments: list[tuple[str, design_roles.ThreadAccessPolicy]] = []
+        def read_reserved_job(folder: Path, _: staff.StaffRow) -> astra_work.DocumentJob:
+            return astra_work.read_document_job(folder)
 
-        def dispatch(design: design_roles.HeldDesign, role: design_roles.Role, prompt: Path, reply: Path) -> design_roles.SubmittedRoleTurn:
-            instance = next(item for item in design.roles if item.role == role)
-            self.assertIsInstance(instance.lifecycle, design_roles.RoleOpen)
-            self.assertTrue(prompt.is_file())
-            if isinstance(instance.lifecycle, design_roles.RoleOpen):
-                assignments.append((instance.lifecycle.thread_id, design_roles.access_policy(design, role)))
-            _ = reply.write_text("Held reviewer evidence.\n")
-            return design_roles.SubmittedRoleTurn(reply, design_roles.design_directory(design.placement.design_id))
+        with (patch.object(document_job, "document_job_profile", return_value=profile),
+              patch.object(document_job, "start_document_job", side_effect=read_reserved_job)):
+            result = self.run_script("--run-directory", str(run), "--phase", "2", str(self.document), "Check the evidence.")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        folder = Path(result.stdout.removeprefix("Review run ").strip())
+        header = astra_work.read_header(folder / "brief.md")
+        assert isinstance(header, astra_work.AstraWork)
+        self.assertEqual(header.work, astra_work.PhaseWork(str(run), "fixture-run", "2", "fixture-instance", str(history)))
+        self.assertEqual(header.document, str(self.document))
+        self.assertIn("Check the evidence.", (folder / "brief.md").read_text())
 
-        with patch.dict(os.environ, {**self.environment, "CLAUDE_CODE_SESSION_ID": "fixture-holder"}), \
-                patch.object(staff, "runtime_id", return_value="fixture-holder"), \
-                patch.object(design_roles, "dispatch_turn", side_effect=dispatch), \
-                patch.object(astra_review, "workers_label", side_effect=AssertionError("held review started a fresh exec")), \
-                contextlib.redirect_stdout(io.StringIO()) as output:
-            design = self.held_reviewer()
-            for focus in ("first round", "repair round"):
-                self.assertEqual(astra_review.main([str(self.document), focus]), 0)
-            prompts = sorted(design_roles.design_directory(design.placement.design_id).glob("prompts/*.md"))
-            self.assertEqual(len(prompts), 2)
-            replies: list[str] = []
-            for prompt in prompts:
-                header = astra_work.read_header(prompt)
-                self.assertIsInstance(header, astra_work.AstraWork)
-                if isinstance(header, astra_work.AstraWork):
-                    self.assertEqual((header.role, header.member), ("astra-reviewer", "demo-proposal-astra-reviewer"))
-                    self.assertEqual(Path(header.reply_path).read_text(), "Held reviewer evidence.\n")
-                    replies.append(header.reply_path)
-        self.assertEqual(assignments, [(fixture_runtime_id("held-thread"), design_roles.ReadOnlyReviewer()), (fixture_runtime_id("held-thread"), design_roles.ReadOnlyReviewer())])
-        self.assertEqual(len(set(replies)), 2)
-        self.assertIn("Submitted:", output.getvalue())
-        self.assertNotIn("Held reviewer evidence.", output.getvalue())
-        self.assertEqual(self.router.commands, [])
-        self.assertEqual(self.world.requests, [])
+    def test_review_retry_starts_a_live_job(self) -> None:
+        _ = write_config_fixture(conf.path("direct"), "worker_split_ratio=0.5\npane_agent_start_seconds=1\n")
+        caller = fixture_member("producer", name="document-review-retry-start")
+        self.environment["CODEX_THREAD_ID"] = caller.current_session
+        folder = unit_runs.ASTRA_RUN_ROOT / "retry-start-review"
+        brief = astra_work.DocumentBrief(caller.id, str(folder), "reviewer", "", str(self.root), "Review.", (), ())
+        identity = astra_work.document_job_id(caller.id, str(folder))
+        _ = staff.reserve_document_job_host(caller, identity, brief.digest, "natedev")
+        settings = models_registry.LaunchSettings("codex", "gpt-6-astra", "xhigh", "")
+        profile = astra_work.JobProfile(*settings, "codex1")
+        _ = astra_work.reserve_document_job(folder, brief, profile)
+        _ = (folder / "brief.md").write_text("Review.")
+        home = self.root / "codex1"
+        environment = {"CODEX_HOME": str(home)}
+        pane: pane_reader.PaneIdentity = {"pane_id": "w1:p0", "workspace_id": "w1", "session_id": caller.current_session}
+        with (patch.object(document_job, "explicit_astra_review_settings", return_value=settings),
+              patch.object(document_job, "_document_job_launch", return_value=(profile, environment, [])),
+              patch.object(herdr, "prepare_agent_environment", return_value=herdr.PreparedAgentEnvironment(self.root, environment)),
+              patch.object(herdr, "shared_session", return_value="fixture-herdr"),
+              patch.object(pane_reader.HerdrReader, "pane_row", return_value=pane),
+              patch.object(pane_reader.HerdrReader, "panes", return_value=[]),
+              patch.object(worker_panes, "start_hold", return_value=None),
+              patch.object(herdr, "launch_prepared_agent", return_value=herdr.AgentLaunched(
+                  "w1:p1", herdr.PromptNotSubmitted("Fixture acknowledgment lost."))) as start):
+            first = self.run_script("--retry", str(folder))
+            second = self.run_script("--retry", str(folder))
+        self.assertEqual((first.returncode, first.stdout, first.stderr), (0, f"Review pending in {folder}.\n", ""))
+        self.assertEqual((second.returncode, second.stdout, second.stderr), (0, first.stdout, ""))
+        start.assert_called_once()
+        launch = astra_work.read_document_job(folder).launch
+        assert isinstance(launch, astra_work.JobLaunchUnproved)
+        self.assertEqual(launch.account_home, str(home))
 
-    def test_busy_held_reviewer_is_reported_without_a_fresh_thread_or_prompt(self) -> None:
-        with patch.dict(os.environ, {**self.environment, "CLAUDE_CODE_SESSION_ID": "fixture-holder"}), \
-                patch.object(staff, "runtime_id", return_value="fixture-holder"), \
-                patch.object(design_roles, "dispatch_turn", side_effect=AssertionError("busy role dispatched")), \
-                patch.object(astra_review, "workers_label", side_effect=AssertionError("busy role used fresh exec")), \
-                contextlib.redirect_stderr(io.StringIO()) as errors:
-            design = self.held_reviewer(busy=True)
-            self.assertEqual(astra_review.main([str(self.document)]), 1)
-            self.assertEqual(list(design_roles.design_directory(design.placement.design_id).glob("prompts/*.md")), [])
-        self.assertIn("role is busy; finish its turn first", errors.getvalue())
-        self.assertEqual(self.router.commands, [])
-        self.assertEqual(self.world.requests, [])
+    def test_review_retry_reads_a_live_reply(self) -> None:
+        caller = fixture_member("producer", name="document-review-retry")
+        self.environment["CODEX_THREAD_ID"] = caller.current_session
+        folder = unit_runs.ASTRA_RUN_ROOT / "admitted-review"
+        brief = astra_work.DocumentBrief(caller.id, str(folder), "reviewer", "", str(self.root), "Review.", (), ())
+        job_id = astra_work.document_job_id(caller.id, str(folder))
+        _ = staff.reserve_document_job_host(caller, job_id, brief.digest, "natedev")
+        settings = models_registry.LaunchSettings("codex", "gpt-6-astra", "xhigh", "")
+        job = astra_work.reserve_document_job(folder, brief, astra_work.JobProfile(*settings, "codex1"))
+        outcome = astra_work.DocumentJobOutcome("completed", "Saved review.", f"document-job:{job_id}", True, True)
+        astra_work.write_document_job(folder, replace(job, outcome=outcome))
+
+        with (patch.object(models_registry, "preview_snapshot", side_effect=AssertionError("read the model registry")),
+              patch.object(document_job, "start_document_job", side_effect=AssertionError("job restarted"))):
+            result = self.run_script("--retry", str(folder))
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "Saved review.\n", ""))
+
+    def test_document_job_admission_does_not_read_config(self) -> None:
+        with patch.object(conf, "read", side_effect=AssertionError("read config for a test role or a worker")):
+            self.assertTrue(document_job_caller_kind("producer"))
+            self.assertTrue(document_job_caller_kind("test_producer"))
+            self.assertFalse(document_job_caller_kind("worker"))
 
     def header(self) -> dict[str, object]:
         path = self.saved_prompt()
@@ -195,6 +226,24 @@ class AstraReviewTests(StaffTestCase):
         })
         stamp = datetime.fromisoformat(cast(str, saved["assigned_at_utc"]).replace("Z", "+00:00"))
         self.assertEqual(stamp.utcoffset(), timedelta(0))
+
+    def test_unregistered_caller_waits_for_the_legacy_review_and_prints_it(self) -> None:
+        self.assertIsNone(staff.snapshot().by_current_session(self.environment["CODEX_THREAD_ID"]))
+        with (patch.object(astra_review, "fresh_review", side_effect=AssertionError("started a document job")),
+              patch.object(astra_review, "read_review_caller", wraps=astra_review.read_review_caller) as read):
+            result = self.run_script(str(self.document))
+        read.assert_called_once_with()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(self.fixture.agent.final, result.stdout)
+        self.assertIn(("agent", "wait"), [entry[:2] for entry in self.world.commands])
+
+    def test_staff_read_failure_keeps_the_original_error(self) -> None:
+        failure = staff.StaffUnreadable("fixture staff read failed")
+        with (patch.object(staff, "snapshot", side_effect=failure) as snapshot,
+              self.assertRaises(staff.StaffUnreadable) as caught):
+            _ = self.run_script(str(self.document))
+        self.assertIs(caught.exception, failure)
+        snapshot.assert_called_once_with()
 
     def test_phase_prompt_copies_the_selected_open_phase_and_history_identity(self) -> None:
         unit = self.root / "unit-run"
@@ -225,8 +274,7 @@ class AstraReviewTests(StaffTestCase):
 
     def test_the_review_runs_astra_read_only_on_the_workers_account_and_is_printed(self) -> None:
         _ = write_registry((Path(os.environ["CONF_DIR"]) / "models.conf"), {
-            "assignments": {"design_roles": "claude"},
-            "design_roles.claude": {"designer": "sonnet:high", "reviewer": "opus:high"},
+            "roles": {"designer": "claude:sonnet:high", "design_reviewer": "claude:opus:high"},
         })
         result = self.run_script(str(self.document), "the", "rollout order")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -238,7 +286,7 @@ class AstraReviewTests(StaffTestCase):
         self.assertIn('model_reasoning_effort="xhigh"', settings)
         self.assertFalse(any("model_auto_compact_token_limit" in argument for argument in argv))
         self.assertEqual(argv[argv.index("--ask-for-approval") + 1], "never")
-        self.assertEqual(environment["CODEX_HOME"], str(self.root / "codex"))
+        self.assertEqual(environment["CODEX_HOME"], str(Path.home() / ".codex1"))
         self.assertNotIn("STAFF_ID", environment)
         command = self.router.commands[-1]
         self.assertEqual(command[command.index("--cwd") + 1], str(self.root))
@@ -278,7 +326,7 @@ class AstraReviewTests(StaffTestCase):
 
     def test_consultation_that_never_accepts_the_question_fails_and_closes_without_a_report(self) -> None:
         self.fixture.agent.consultation_delivery = "never"
-        with patch.object(herdr, "PROGRAM_TIMEOUT_SECONDS", 0.05):
+        with patch.object(pane_reader, "PROGRAM_TIMEOUT_SECONDS", 0.05):
             result = self.run_script(str(self.document))
         self.assertEqual(result.returncode, 1)
         self.assertIn("question was not accepted", result.stderr)
@@ -375,24 +423,14 @@ class AstraReviewTests(StaffTestCase):
                 self.world.report_reads_at_wait.clear()
                 self.world.closed.clear()
                 during: list[tuple[staff.StaffRow, ...]] = []
-                role_records: list[list[Path]] = []
-
-                def observe_roles() -> None:
-                    role_records.append(list(astra_roles.state_root().glob("*.json")))
-
                 def observe_prompt() -> None:
                     during.append(staff.snapshot().rows)
-                    observe_roles()
 
                 self.fixture.agent.during_prompt = observe_prompt
-                self.fixture.agent.after_complete = lambda pane: observe_roles()
                 result = self.run_script(str(self.document))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(during, [before])
                 self.assertEqual(staff.snapshot().rows, before)
-                self.assertEqual(role_records, [[], []])
-                with patch.dict(os.environ, self.environment):
-                    self.assertEqual(list(astra_roles.state_root().glob("*.json")), [])
                 self.assertIn(self.fixture.agent.final, result.stdout)
                 self.assertEqual(self.router.worker_commands, [])
                 command = self.router.commands[-1]
@@ -405,7 +443,34 @@ class AstraReviewTests(StaffTestCase):
                 self.assertEqual(len(self.world.closed), 1)
                 self.assertIn("w1:p0", self.world.locations)
 
-    def test_staff_review_uses_its_staff_target_and_saves_the_report(self) -> None:
+    def test_enrolled_showrunner_without_a_run_gets_a_consultation(self) -> None:
+        _ = self.enterContext(patch.object(astra_review, "fresh_review_route", return_value=None))
+        main = self.root / "main"
+        integration = self.root / "integration"
+        main.mkdir()
+        integration.mkdir()
+        paths = EnrolledPaths(main, main / "production.md", main / "LOG.md", main / "notes", integration)
+        _ = paths.live_doc.write_text("# Production\n")
+        owner = fixture_member("showrunner", name="astra-showrunner",
+                               doc=staff.LiveDoc(remote.local_machine(), paths.live_doc))
+        self.assertIsInstance(owner.run, staff.NoRun)
+        self.environment["CODEX_THREAD_ID"] = str(owner.current_session)
+        self.world.activate(str(owner.current_session), "w1:p0", "codex")
+        before = staff.snapshot().rows
+
+        with patch.object(worker_panes, "resolve_production_paths", return_value=paths):
+            result = self.run_script(str(self.document))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        command = self.router.commands[-1]
+        self.assertEqual(command[command.index("--target") + 1], "consultation-pane")
+        self.assertEqual(self.router.recorder_commands, [])
+        self.assertEqual(staff.snapshot().rows, before)
+        self.assertIn(self.fixture.agent.final, result.stdout)
+        self.assertEqual(self.saved_prompt().with_name("review.md").read_text().strip(), self.fixture.agent.final)
+
+    def test_staff_review_saves_the_report_for_units_and_explicit_showrunner_assignments(self) -> None:
+        _ = self.enterContext(patch.object(astra_review, "fresh_review_route", return_value=None))
         ordinary_owner = self.fixture.fixture.parent
         for scenario in ("unit", "enrolled", "end prepared run", "end prepared run during admission",
                          "recorder state appears during start", "recover after release", "release interrupted",
@@ -430,7 +495,6 @@ class AstraReviewTests(StaffTestCase):
                     reviewed_run.mkdir(parents=True)
                     owner = staff.set_run(owner.id, staff.OpenRun(reviewed_run))
                     _ = context.enter_context(patch.object(worker_panes, "resolve_production_paths", return_value=paths))
-                    _ = context.enter_context(patch.object(astra_review, "run_folder", return_value=reviewed_run))
                 self.environment["CODEX_THREAD_ID"] = str(owner.current_session)
                 self.world.activate(self.environment["CODEX_THREAD_ID"], "w1:p0", "codex")
                 state_file = reviewed_run / unit_runs.STATE_FILE
@@ -497,15 +561,27 @@ class AstraReviewTests(StaffTestCase):
                 self.fixture.agent.without_done = False
                 self.fixture.agent.finish_after = 1
                 with self.world.process_starts():
-                    result = self.run_script(str(self.document))
+                    if scenario == "unit":
+                        result = self.run_script(str(self.document))
+                        command = self.router.commands[-1]
+                        self.assertEqual(command[command.index("--target") + 1], "staff-worker")
+                        self.assertEqual(command[command.index("--policy") + 1], "astra-reviewer")
+                        run = Path(command[command.index("--session-dir") + 1])
+                        review = run / "review.md"
+                        self.assertIn(f"Submitted: {review}", result.stdout)
+                    else:
+                        run = reviewed_run
+                        review = run / "review.md"
+                        prompt = run / "prompt.md"
+                        _ = prompt.write_text(astra_review.review_prompt(self.document, ""))
+                        arguments = ["--role", "review", "--operation", "astra-review", "--target", "staff-worker",
+                                     "--policy", "astra-reviewer", "--new-worker", "astra-reviewer",
+                                     "--session-dir", str(run), "--cwd", str(self.root), "--prompt", str(prompt),
+                                     "--reply-file", str(review)]
+                        result = invoke_cli(assign, assign.main, arguments, self.environment, self.root)
+                        self.assertIn("submitted", result.stdout.splitlines(), result.stderr)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                command = self.router.commands[-1]
-                self.assertEqual(command[command.index("--target") + 1], "staff-worker")
-                self.assertEqual(command[command.index("--policy") + 1], "astra-reviewer")
-                run = Path(command[command.index("--session-dir") + 1])
-                review = run / "review.md"
                 self.assertFalse(review.exists())
-                self.assertIn(f"Submitted: {review}", result.stdout)
                 self.assertNotIn(self.fixture.agent.final, result.stdout)
                 pending = self.run_script("--read", str(review), "--run-directory", str(run))
                 self.assertEqual(pending.returncode, 1)
@@ -561,7 +637,7 @@ class AstraReviewTests(StaffTestCase):
                             assert isinstance(saved, progress_history.HookCompletion)
                             self.assertEqual(saved.outcome, turn_end.TurnOutcome.STOPPED)
                             self.assertEqual(saved.stopped_reply, progress_history.StoppedReplyDisposition.ENDED_WITHOUT_DONE)
-                            self.assertTrue(saved.finished and saved.pane_closed and saved.role_released and saved.recording_done)
+                            self.assertTrue(saved.finished and saved.pane_closed and saved.recording_done)
                             self.assertNotIn(second_pane, self.world.locations)
                         else:
                             if scenario == "run end while a reviewer runs":
@@ -616,6 +692,7 @@ class AstraReviewTests(StaffTestCase):
                 self.assertEqual(self.world.requests[-1][1][self.world.requests[-1][1].index("--sandbox") + 1], "read-only")
 
     def test_read_delivers_late_done_after_launcher_error_before_the_notice_stamp(self) -> None:
+        _ = self.enterContext(patch.object(astra_review, "fresh_review_route", return_value=None))
         self.environment["CODEX_THREAD_ID"] = str(self.fixture.fixture.parent.current_session)
         self.world.activate(self.environment["CODEX_THREAD_ID"], "w1:p0", "codex")
         self.fixture.agent.without_done = False
@@ -660,6 +737,7 @@ class AstraReviewTests(StaffTestCase):
         self.assertEqual(tuple(self.fixture.agent.submitted), prompts)
 
     def test_read_prints_the_validated_reply_when_the_file_changes(self) -> None:
+        _ = self.enterContext(patch.object(astra_review, "fresh_review_route", return_value=None))
         self.environment["CODEX_THREAD_ID"] = str(self.fixture.fixture.parent.current_session)
         self.world.activate(self.environment["CODEX_THREAD_ID"], "w1:p0", "codex")
         self.fixture.agent.without_done = False
@@ -698,6 +776,7 @@ class AstraReviewTests(StaffTestCase):
                     self.assertIn("DONE stale-id", reply.read_text(encoding="utf-8"))
 
     def test_showrunner_review_opens_a_worker_under_the_calling_showrunner(self) -> None:
+        _ = self.enterContext(patch.object(astra_review, "fresh_review_route", return_value=None))
         record = staff.snapshot()
         owner = record.parent_of(self.fixture.fixture.parent)
         assert owner is not None
@@ -746,7 +825,7 @@ class AstraReviewTests(StaffTestCase):
         reply = run / "review.md"
         log = run / "codex.log"
         with patch.dict(os.environ, self.environment, clear=True), self.world.process_starts():
-            result = astra_review.run_review(reply, "Review these test changes.\n", log, cwd=self.root)
+            result = astra_review.run_review(reply, "Review these test changes.\n", log, cwd=self.root, allow_fresh=False)
         self.assertIs(result, worker.DispatchSubmission.SUBMITTED, log.read_text())
         reviewer, = staff.snapshot().find(kind="worker", parent=owner.id)
         self.assertEqual(worker_panes.worker_run(reviewer), run)

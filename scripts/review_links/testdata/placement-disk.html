@@ -1,0 +1,840 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Placement disk · Transporter study</title>
+<style>
+:root { color-scheme:dark; }
+* { box-sizing:border-box; }
+body { margin:0; overflow:hidden; background:var(--page); color:var(--text); font:var(--type)/var(--leading) system-ui,sans-serif; }
+button,input,select,summary { font:inherit; }
+button { color:var(--text); background:var(--page); border:1px solid var(--rule); border-radius:calc(var(--radius)/2); padding:calc(var(--space)/2); cursor:pointer; }
+button:hover { border-color:var(--accent); }
+button:disabled { opacity:var(--disabled-opacity); cursor:default; }
+button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+#spawn { background:var(--accent); color:var(--page); border-color:var(--accent); font-weight:var(--weight-button); }
+#panel { position:fixed; inset:var(--space) auto var(--space) var(--space); width:var(--panel-width); padding:var(--space); border:1px solid var(--rule); border-radius:var(--radius); background:var(--panel); overflow-y:auto; scrollbar-width:thin; scrollbar-color:var(--rule) transparent; }
+h1 { font-size:calc(var(--type)*var(--type-title)); line-height:var(--title-leading); margin:calc(var(--space)/2) 0; letter-spacing:var(--tracking-title); font-weight:var(--weight-title); }
+.eyebrow { color:var(--accent); letter-spacing:var(--tracking-caption); font-size:calc(var(--type)*var(--type-caption)); text-transform:uppercase; }
+p { margin:calc(var(--space)/2) 0 var(--space); color:var(--muted); }
+.actions { display:grid; grid-template-columns:1fr 1fr; gap:calc(var(--space)/2); }
+#pause { grid-column:1/-1; }
+#pause[aria-pressed="true"] { color:var(--accent); border-color:var(--accent); }
+#readout { border-block:1px solid var(--rule); margin:var(--space) 0; padding:var(--space) 0; }
+#step { font-weight:var(--weight-step); }
+#clock { float:right; color:var(--muted); font-variant-numeric:tabular-nums; }
+#track { height:calc(var(--space)/4); background:var(--rule); border-radius:var(--space); overflow:hidden; margin:calc(var(--space)/2) 0; }
+#progress { display:block; height:100%; width:0; background:var(--accent); }
+#route { color:var(--muted); font-size:calc(var(--type)*var(--type-small)); }
+#scrub { width:100%; margin:calc(var(--space)/2) 0 0; accent-color:var(--accent); }
+details { border-bottom:1px solid var(--rule); padding:calc(var(--space)/2) 0; }
+summary { color:var(--text); cursor:pointer; padding:calc(var(--space)/2) 0; font-weight:var(--weight-title); }
+.setting { display:block; margin:calc(var(--space)/2) 0 var(--space); }
+.setting-title { display:flex; justify-content:space-between; gap:calc(var(--space)/2); margin-bottom:calc(var(--space)/4); }
+.setting-title span { color:var(--text); }
+.setting-title output { color:var(--muted); font-variant-numeric:tabular-nums; }
+[hidden] { display:none!important; }
+.setting select { width:100%; padding:calc(var(--space)/2); color:var(--text); background:var(--page); border:1px solid var(--rule); border-radius:calc(var(--radius)/2); }
+.setting input[type="range"] { width:100%; accent-color:var(--accent); }
+.setting input[type="color"] { width:100%; height:calc(var(--type)*2); padding:0; border:1px solid var(--rule); background:transparent; cursor:pointer; }
+.components { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:calc(var(--space)/2); }
+.component { color:var(--muted); font-size:calc(var(--type)*var(--type-small)); }
+.component input { width:100%; padding:calc(var(--space)/4); background:var(--page); color:var(--text); border:1px solid var(--rule); border-radius:calc(var(--radius)/2); font-variant-numeric:tabular-nums; }
+#reset { width:100%; margin-top:var(--space); }
+#stage { position:fixed; top:0; right:0; bottom:0; left:calc(var(--panel-width) + var(--space)*2); touch-action:none; }
+#stage canvas { display:block; width:100%; height:100%; }
+#stage-note { position:fixed; right:var(--space); bottom:var(--space); color:var(--muted); pointer-events:none; }
+#scene-title { position:fixed; left:calc(var(--panel-width) + var(--space)*3); top:calc(var(--space)*2); color:var(--muted); pointer-events:none; }
+#scene-title strong { display:block; color:var(--text); font-weight:var(--weight-scene); font-size:calc(var(--type)*var(--type-scene)); }
+#fault { position:fixed; left:calc(var(--panel-width) + var(--space)*3); right:var(--space); top:calc(var(--space)*6); color:var(--accent); background:var(--panel); padding:var(--space); z-index:2; }
+body.compact #panel { width:calc(100% - var(--space)*2); bottom:auto; max-height:var(--compact-panel); }
+body.compact #stage { left:0; top:var(--compact-scene); }
+body.compact #scene-title { display:none; }
+</style>
+</head>
+<body>
+<main id="stage" aria-label="Placement disk scene. Drag to orbit. Scroll to zoom."></main>
+<aside id="panel" aria-label="Placement disk controls">
+  <div class="eyebrow">Hana / Motion study</div>
+  <h1>Placement disk</h1>
+  <p>Set the arrival timing. Move the disk to its next position.</p>
+  <div class="actions">
+    <button id="spawn" type="button">Spawn tool</button>
+    <button id="replay" type="button">Replay</button>
+    <button id="delete-tool" type="button">Delete tool</button>
+    <button id="delete-group" type="button">Delete group</button>
+    <button id="pause" type="button" aria-pressed="false">Pause</button>
+  </div>
+  <div id="readout" role="status" aria-live="polite">
+    <span id="clock">0.00 s</span><span id="step">Idle cylinder</span>
+    <div id="track"><span id="progress"></span></div>
+    <div id="route">Elastic settle · 1.20 s disk slide</div>
+    <input id="scrub" type="range" min="0" max="1" step="0.001" value="0" aria-label="Sequence time">
+  </div>
+  <div id="settings"></div>
+  <button id="reset" type="button">Reset all settings</button>
+</aside>
+<div id="scene-title"><span class="eyebrow">Placement / Transport / Departure</span><strong id="scene-name">One complete arrival</strong></div>
+<div id="stage-note">Drag to orbit. Scroll to zoom.</div>
+<div id="fault" role="alert" hidden></div>
+<script>
+// PANEL is the only source of scene, appearance, camera, and timing settings.
+// Hash coefficients and easing polynomials below define the ported algorithms.
+const row = (key,label,value,min,max,step,hint,parts=[],kind='number',apply='look') => ({key,label,value,min,max,step,hint,parts,kind,apply});
+const PANEL = [
+ ['Timing',true,[
+  {...row('spawnSeconds','Spawn duration',6.76,.1,30,.01,'Sets the time from Spawn to Ready, in seconds.',[],'number','sequence'),hidden:false},
+  {...row('beamDropSeconds','Beam drop',.35,0,10,.01,'Sets the downward beam travel time, in seconds.',[],'number','sequence'),hidden:false},
+  {...row('beamAppearSeconds','Beam hangs',1.96,0,10,.01,'Sets the empty beam hang time before the tool forms, in seconds.',[],'number','sequence'),hidden:false},
+  {...row('toolFadeSeconds','Tool fades in',1.41,0,10,.01,'Sets the whole tool fade time inside the full beam, in seconds.',[],'number','sequence'),hidden:false},
+  {...row('beamDisappearSeconds','Beam disappears',1.36,0,10,.01,'Sets the beam disappearance time after the tool is solid, in seconds.',[],'number','sequence'),hidden:false},
+  {...row('slideSeconds','Disk slide',1.20,.01,20,.01,'Sets the whole disk movement time, in seconds.',[],'number','sequence'),hidden:false},
+  {...row('slideEasing','Disk slide easing','elastic',0,0,0,'Sets the disk movement curve.',[],'select','sequence'),hidden:false,choices:[['elastic','Elastic settle'],['smoother','SmootherStep'],['out-cubic','Ease out cubic'],['in-out-cubic','Ease in-out cubic'],['out-back','Ease out back'],['linear','Linear']]}
+ ]],
+ ['Transporter',true,[
+  {...row('exteriorGlow','Exterior glow',.50,0,1.5,.01,'Sets the light outside the beam radius.'),hidden:false},
+  {...row('heightVariation','Beam height variation',.50,0,1,.01,'Sets the variation of the strand heights.'),hidden:false},
+  {...row('materialization','Materialization',.70,0,1,.01,'Sets the number of particles inside the tool.'),hidden:false}
+ ]],
+ ['Delete',true,[
+  {...row('deleteSeconds','Delete duration',2.75,.1,30,.01,'Sets the total delete time, in seconds.',[],'number','sequence'),hidden:false},
+  {...row('deleteAppearSeconds','Beam appears',.6,0,10,.01,'Sets the delete beam appearance time, in seconds.',[],'number','sequence'),hidden:false},
+  {...row('deleteFadeSeconds','Tool fades out',1,0,10,.01,'Sets the tool fade time during a delete, in seconds.',[],'number','sequence'),hidden:false},
+  {...row('deleteDisappearSeconds','Beam hangs',.8,0,10,.01,'Sets the empty beam hang time before the lift, in seconds.',[],'number','sequence'),hidden:false},
+  {...row('beamLiftSeconds','Beam lift',.35,0,10,.01,'Sets the upward beam travel time, in seconds.',[],'number','sequence'),hidden:false},
+  {...row('deleteStagger','Group delay',.2,0,2,.01,'Sets the start delay between tools in a group delete, in seconds.',[],'number','sequence'),hidden:false}
+ ]],
+ ['Playback',true,[
+  {...row('timeScale','Time scale',1,.1,2,.05,'Sets the simulation speed.'),hidden:true},
+  {...row('fadeSeconds','Cylinder fade',.18,.01,2,.01,'Sets the warm cylinder fade time, in seconds.',[],'number','sequence'),hidden:true},
+  {...row('beamTimes','Beam timing',[1.96,3.37,4.73],[.01,.01,.01],[2,3,5],[.01,.01,.01],'Sets the beam appearance, solid tool, and hang end times after the drop ends.',['Appear s','Solid s','End s'],'number','sequence'),hidden:true},
+  {...row('glideTimes','Disk glide',[.80,.40],[.01,.01],[4,3],[.01,.01],'Sets departure and elastic settling time.',['Depart s','Settle s'],'number','sequence'),hidden:true},
+  {...row('riseSeconds','Cylinder return',.30,.01,2,.01,'Sets the cylinder rise time, in seconds.',[],'number','sequence'),hidden:true},
+  {...row('holdSeconds','Minimum disk hold',.30,0,4,.01,'Keeps the disk still until this time after Spawn.',[],'number','sequence'),hidden:true},
+  {...row('deleteTimes','Beam out timing',[.6,1.6,2.4],[0,0,0],[30,30,30],[.01,.01,.01],'Sets the beam appearance, clear tool, and hang end times of a delete.',['Appear s','Clear s','End s'],'number','sequence'),hidden:true}
+ ]],
+ ['Glide clearance',true,[
+  {...row('elastic','Elastic curve',[.10,10,.30,1.4],[0,1,.1,1],[.1,20,1,2],[.01,.5,.01,.01],'Sets elastic share, decay, period, and the conservative curve bound.',['Share','Decay','Period','Bound'],'number','sequence'),hidden:true},
+  {...row('clearance','Tool clearance',[.06,.03],[0,0],[.2,.15],[.005,.005],'Sets the arrangement gap and clearance padding, in meters.',['Gap m','Padding m'],'number','sequence'),hidden:true},
+  {...row('restOffsets','Rest offsets',[.01,3],[.001,0],[.03,8],[.001,1],'Tests these outward offset steps before reducing the elastic share.',['Step m','Count'],'number','sequence'),hidden:true},
+  {...row('edgeRoom','Room beyond clearance',.06,0,.2,.005,'Set zero to use the edge fallback without elastic movement.',[],'number','sequence'),hidden:true}
+ ]],
+ ['Disk',false,[
+  {...row('diskSize','Disk size',[.20,.008],[.08,.002],[.5,.03],[.01,.001],'Sets the disk diameter and thickness, in meters.',['Diameter m','Height m'],'number','sequence'),hidden:true},
+  {...row('warmTint','Warm light',[1,.95,.85],[0,0,0],[1,1,1],[.01,.01,.01],'Sets the linear RGB color of the disk and idle cylinder.',['Red','Green','Blue']),hidden:true},
+  {...row('diskRim','Disk rim',[2,.06,3],[0,.005,1],[6,.2,6],[.05,.005,.1],'Sets rim light, rim width, and interior clearance from the rim.',['Gain','Width','Clearance']),hidden:true},
+  {...row('diskInterior','Disk interior',[.006,.045],[0,0],[.05,.3],[.001,.005],'Sets the faint base light and the wisp light.',['Base','Wisps']),hidden:true},
+  {...row('diskFlash','Disk flash',3,1,6,.1,'Sets the disk glow at the start of the arrival.'),hidden:true}
+ ]],
+ ['Cylinder',false,[
+  {...row('heightRatio','Idle cylinder height',1.25,.25,3,.05,'Sets cylinder height as a multiple of disk diameter.',[],'number','sequence'),hidden:true},
+  {...row('columnLight','Cylinder light',[.006,.035,.5],[0,0,0],[.1,.3,1],[.001,.005,.05],'Sets idle base light, wisp light, and light per side.',['Base','Wisps','Per side']),hidden:true},
+  {...row('topFade','Upper edge fade',.08,.01,.5,.01,'Sets the soft upper edge as a fraction of cylinder height.'),hidden:true},
+  {...row('segments','Cylinder sides',96,24,192,8,'Sets the cached cylinder mesh resolution.',[],'number','geometry'),hidden:true},
+  {...row('spinRate','Pattern rotation',.35,-2,2,.01,'Rotates the pattern around the central axis, in radians per second.'),hidden:true}
+ ]],
+ ['Moving noise',false,[
+  {...row('noiseMotion','Noise field',[2,.15,.37],[.2,0,0],[10,1,3],[.1,.01,.01],'Sets noise scale, independent drift speed, and the initial noise slice.',['Scale','Drift','Slice']),hidden:true},
+  {...row('noiseContour','Wisp contour',[.5,.08],[0,.01],[1,.3],[.01,.005],'Sets the noise level and width of the luminous contours.',['Level','Width']),hidden:true},
+  {...row('noiseDetail','Second octave',[2.03,.35,.73],[1,0,0],[5,1,6.28],[.01,.01,.01],'Sets the detail frequency, blend weight, and rotation angle.',['Frequency','Weight','Angle']),hidden:true}
+ ]],
+ ['Transporter light',false,[
+  {...row('beamTint','Outer streak light',[.62,.78,1],[0,0,0],[1,1,1],[.01,.01,.01],'Sets the linear RGB color of the cool outer streaks.',['Red','Green','Blue']),hidden:true},
+  {...row('beamCore','Core light',[1,.80,.52],[0,0,0],[1,1,1],[.01,.01,.01],'Sets the linear RGB color of the warm white-gold core.',['Red','Green','Blue']),hidden:true},
+  {...row('beamLight','Beam intensity',[1.0,.04,.18],[0,0,0],[8,.5,3],[.1,.01,.05],'Sets peak intensity, haze between streaks, and the diffuse core glow.',['Peak','Haze','Core glow']),hidden:true},
+  {...row('beamEnvelope','Beam envelope',[.03,.03],[0,.01],[.15,.3],[.005,.005],'Sets tool padding and minimum beam height, in meters.',['Padding m','Minimum m'],'number','sequence'),hidden:true},
+  {...row('streakShape','Streak shape',[24,.34,1.6,.3],[4,.05,.2,.05],[80,1,6,1],[1,.01,.1,.01],'Sets streak count across the beam, streak width as a cell fraction, brightness contrast, and core width as a beam fraction.',['Count','Width','Contrast','Core']),hidden:true},
+  {...row('streakMotion','Streak shimmer',[.7,.5,.45],[0,0,0],[4,1,1],[.05,.01,.01],'Sets shimmer rate, shimmer depth, and brightness change along each streak.',['Hz','Depth','Along']),hidden:true},
+  {...row('bloomLight','Beam glow shell',[0,1.8,.35],[0,1,.1],[2,4,2],[.01,.05,.01],'Keeps the unused gain, shell radius multiple, and radial falloff width.',['Unused','Radius','Falloff']),hidden:true},
+  {...row('figureSmear','Tool in the light',[.8,.85,.25,.85],[0,0,.02,0],[1,1,1,1],[.01,.01,.01,.01],'Sets how strongly tool colors fill the streaks, how far they stretch vertically, the softness of the streak-by-streak forming, and how brightly the forming strips glow in their own colors.',['Strength','Stretch','Form soft','Form glow']),hidden:true},
+  {...row('glintTint','Speck light',[1,.96,.88],[0,0,0],[1,1,1],[.01,.01,.01],'Sets the linear RGB color of the materialization particles.',['Red','Green','Blue']),hidden:true},
+  {...row('glintShape','Materialization cells',[22,0,.09,.7],[4,0,.02,0],[64,8,.4,1],[1,.1,.01,.01],'Sets field columns. The old beam gain, size, and core bias remain stored.',['Columns','Gain','Size','Core bias']),hidden:true},
+  {...row('glintHeights','Speck height range',[.04,.96],[0,0],[1,1],[.01,.01],'Retains the old height limits. The field uses the tool bounds.',['Lower','Upper']),hidden:true},
+  {...row('glintMotion','Speck motion',[.18,.3,.42],[-1,0,0],[1,1,1],[.01,.01,.01],'Retains the old motion settings. Particles drift upward at 0.02 meters per second.',['Drift /s','Sway','Presence']),hidden:true},
+  {...row('glintFlicker','Speck fade and twinkle',[.08,.7,3],[.01,0,0],[.45,1,10],[.01,.01,.1],'Retains the old flicker settings. The field uses lifetime fades without twinkle.',['Fade','Depth','Hz']),hidden:true}
+ ]],
+ ['Tool',false,[
+  {...row('toolSize','Tool size',[.20,.25,.15],[.08,.08,.06],[.5,.6,.4],[.01,.01,.01],'Sets the whole tool width, height, and depth, in meters.',['Width m','Height m','Depth m'],'number','sequence'),hidden:true},
+  {...row('toolBody','Tool body','#223244',0,0,0,'Sets the body color.',[],'color'),hidden:true},
+  {...row('toolPanel','Tool front','#293c50',0,0,0,'Sets the front panel color.',[],'color'),hidden:true},
+  {...row('toolInk','Tool title and border','#bfd4eb',0,0,0,'Sets the title and border color.',[],'color'),hidden:true},
+  {...row('toolInkSize','Tool lettering',[.085,.008],[.04,.002],[.16,.03],[.005,.001],'Sets title size and border width as panel fractions.',['Title','Border']),hidden:true},
+  {...row('toolDepthBias','Body depth bias',1,0,4,.1,'Keeps the body border clear of the body surface.'),hidden:true},
+  {...row('toolSurface','Tool roughness',1,0,1,.05,'Sets the body surface roughness.'),hidden:true},
+  {...row('toolLabel','Tool label layout',[2,3,.5],[1,1,.25],[4,5,1],[.1,.1,.05],'Sets title height, divider height, and small text size relative to the title.',['Title Y','Divider Y','Small type']),hidden:true},
+  {...row('toolFront','Tool panel fit',[.92,.001],[.6,.0001],[1,.01],[.01,.0001],'Sets panel size and its distance from the body face.',['Size','Offset m']),hidden:true}
+ ]],
+ ['Scene',false,[
+  {...row('background','Scene background','#080d15',0,0,0,'Sets the scene background color.',[],'color'),hidden:true},
+  {...row('gridTint','Floor grid','#6d7f91',0,0,0,'Sets the floor grid color.',[],'color'),hidden:true},
+  {...row('gridLook','Floor grid',[.10,10,.42,.19,1.5,.8],[.02,2,0,0,.5,.3],[.5,20,1,1,5,2],[.01,1,.01,.01,.1,.1],'Sets cell size, major interval, major/minor light, fade distance, and pixel width.',['Cell m','Major cells','Major light','Minor light','Fade m','Width px']),hidden:true},
+  {...row('gridFeather','Grid edge softness',1,.1,2,.1,'Sets the grid edge fade width, in pixels.'),hidden:true},
+  {...row('floorSize','Floor extent',4,1,10,.5,'Sets the width and depth of the floor, in meters.',[],'number','geometry'),hidden:true},
+  {...row('sceneLight','Tool lighting',[.8,1.6],[0,0],[3,5],[.1,.1],'Sets the ambient and directional tool light.',['Ambient','Key']),hidden:true},
+  {...row('lightPosition','Key light position',[2,3,4],[-5,-5,-5],[5,5,5],[.1,.1,.1],'Sets the directional light position.',['X','Y','Z']),hidden:true}
+ ]],
+ ['Camera and drawing',false,[
+  {...row('view','Orbit view',[.60,.42,1.45],[-3.14,.08,.4],[3.14,1.48,4],[.01,.01,.01],'Sets the initial yaw, pitch, and distance.',['Yaw','Pitch','Distance m'],'number','camera'),hidden:true},
+  {...row('focus','Camera focus',[0,.25,.10],[-1,0,-1],[1,1,1],[.01,.01,.01],'Sets the camera focus point.',['X m','Y m','Z m'],'number','camera'),hidden:true},
+  {...row('lens','Camera lens',[40,.01,30],[20,.001,5],[80,.1,100],[1,.001,1],'Sets field of view, near plane, and far plane.',['Degrees','Near m','Far m'],'number','camera'),hidden:true},
+  {...row('pitchLimits','Orbit pitch limits',[.08,1.48],[.01,.05],[1.4,1.56],[.01,.01],'Sets the lower and upper orbit pitch.',['Lower','Upper']),hidden:true},
+  {...row('zoomLimits','Zoom limits',[.4,4],[.2,.5],[2,10],[.05,.1],'Sets the nearest and farthest camera distance.',['Near m','Far m']),hidden:true},
+  {...row('cameraInput','Camera input',[.006,.001],[.001,.0001],[.02,.005],[.001,.0001],'Sets drag rotation and wheel zoom sensitivity.',['Drag','Wheel']),hidden:true},
+  {...row('renderQuality','Drawing quality',[2,1.1,512],[1,.2,128],[2,3,1024],[.25,.1,128],'Sets pixel ratio limit, exposure, and label texture resolution.',['Ratio','Exposure','Texels']),hidden:true}
+ ]],
+ ['Page',false,[
+  {...row('pageSize','Panel layout',[320,16,14,8,1.4],[260,8,11,0,1],[480,32,20,20,2],[4,1,1,1,.1],'Sets panel width, spacing, type size, corner radius, and line height.',['Width px','Space px','Type px','Radius px','Leading']),hidden:true},
+  {...row('pageType','Type proportions',[1.5,1.2,.8,.85,1.3],[1,1,.6,.6,1],[2,2,1,1,2],[.05,.05,.05,.05,.05],'Sets title size, title leading, caption size, small text size, and scene title size.',['Title','Leading','Caption','Small','Scene title']),hidden:true},
+  {...row('pageWeight','Type weights',[650,550,600,450],[100,100,100,100],[900,900,900,900],[50,50,50,50],'Sets button, title, step, and scene title font weights.',['Button','Title','Step','Scene']),hidden:true},
+  {...row('pageTracking','Letter spacing',[-.02,.12],[-.1,0],[.1,.3],[.01,.01],'Sets title and caption letter spacing, in em.',['Title','Caption']),hidden:true},
+  {...row('compactLayout','Compact layout',[.42,.44],[.2,.3],[.6,.7],[.01,.01],'Sets the control panel height limit and scene start in narrow windows.',['Panel','Scene']),hidden:true},
+  {...row('disabledOpacity','Disabled button opacity',.5,.1,1,.05,'Sets the opacity of a disabled button.'),hidden:true},
+  {...row('pageBackground','Page background','#090e15',0,0,0,'Sets the page background color.',[],'color'),hidden:true},
+  {...row('pagePanel','Control panel','#111b27',0,0,0,'Sets the control panel background.',[],'color'),hidden:true},
+  {...row('pageText','Control text','#e1e8f0',0,0,0,'Sets the control text color.',[],'color'),hidden:true},
+  {...row('pageMuted','Secondary text','#8397ac',0,0,0,'Sets the secondary text color.',[],'color'),hidden:true},
+  {...row('pageAccent','Control accent','#e9c68b',0,0,0,'Sets the buttons, sliders, and progress color.',[],'color'),hidden:true},
+  {...row('pageRule','Control borders','#293c50',0,0,0,'Sets the control border color.',[],'color'),hidden:true}
+ ]]
+];
+const defaults = Object.fromEntries(PANEL.flatMap(group=>group[2]).map(entry=>[entry.key,structuredClone(entry.value)]));
+const settings = structuredClone(defaults);
+const entries = new Map(PANEL.flatMap(group=>group[2]).map(entry=>[entry.key,entry]));
+const $ = id=>document.getElementById(id);
+function pageStyle(){
+ const root=document.documentElement.style, [width,space,type,radius,leading]=settings.pageSize;
+ for(const [key,value] of Object.entries({'--panel-width':width+'px','--space':space+'px','--type':type+'px','--radius':radius+'px','--leading':leading,'--page':settings.pageBackground,'--panel':settings.pagePanel,'--text':settings.pageText,'--muted':settings.pageMuted,'--accent':settings.pageAccent,'--rule':settings.pageRule}))root.setProperty(key,value);
+ const [title,titleLeading,caption,small,scene]=settings.pageType;
+ const values={'type-title':title,'title-leading':titleLeading,'type-caption':caption,'type-small':small,'type-scene':scene,'tracking-title':settings.pageTracking[0]+'em','tracking-caption':settings.pageTracking[1]+'em','compact-panel':settings.compactLayout[0]*100+'%','compact-scene':settings.compactLayout[1]*100+'%','disabled-opacity':settings.disabledOpacity};
+ ['button','title','step','scene'].forEach((name,index)=>values['weight-'+name]=settings.pageWeight[index]);
+ for(const [key,value] of Object.entries(values))root.setProperty('--'+key,value);
+ document.body.classList.toggle('compact',innerWidth<width*2+space*3);
+}
+function buildPanel(){
+ $('settings').replaceChildren();
+ for(const [title,open,controls] of PANEL){
+  const group=document.createElement('details');group.open=open;group.hidden=controls.every(entry=>entry.hidden);
+  const summary=document.createElement('summary');summary.textContent=title;group.append(summary);
+  for(const entry of controls){
+   const block=document.createElement('div');block.className='setting';block.dataset.key=entry.key;block.title=entry.hint;block.hidden=entry.hidden;
+   const head=document.createElement('div');head.className='setting-title';
+   const label=document.createElement('span');label.textContent=entry.label;head.append(label);block.append(head);
+   if(entry.kind==='select'){
+    const input=document.createElement('select');input.setAttribute('aria-label',entry.label);
+    for(const [value,label] of entry.choices){const option=document.createElement('option');option.value=value;option.textContent=label;input.append(option);}
+    input.value=settings[entry.key];input.addEventListener('change',()=>window.poc?.set(entry.key,input.value));block.append(input);
+   }else if(Array.isArray(entry.value)){
+    const components=document.createElement('div');components.className='components';
+    entry.value.forEach((_,index)=>{
+     const part=document.createElement('label');part.className='component';part.append(document.createTextNode(entry.parts[index]));
+     const input=document.createElement('input');input.type='number';input.min=entry.min[index];input.max=entry.max[index];input.step=entry.step[index];input.value=settings[entry.key][index];input.dataset.index=index;
+     input.setAttribute('aria-label',entry.label+' '+entry.parts[index]);
+     input.addEventListener('input',()=>{if(input.value==='')return;const value=Number(input.value);if(!Number.isFinite(value))return;const next=[...settings[entry.key]];next[index]=Math.min(entry.max[index],Math.max(entry.min[index],value));window.poc?.set(entry.key,next);});
+     part.append(input);components.append(part);
+    });block.append(components);
+   }else{
+    const input=document.createElement('input');input.type=entry.kind==='color'?'color':'range';input.value=settings[entry.key];input.setAttribute('aria-label',entry.label);
+    if(entry.kind!=='color'){input.min=entry.min;input.max=entry.max;input.step=entry.step;const value=document.createElement('output');value.textContent=entry.key.endsWith('Seconds')?settings[entry.key].toFixed(2)+' s':String(settings[entry.key]);head.append(value);}
+    input.addEventListener('input',()=>window.poc?.set(entry.key,entry.kind==='color'?input.value:Number(input.value)));
+    block.append(input);
+   }
+   group.append(block);
+  }
+  $('settings').append(group);
+ }
+}
+function syncControl(key){
+ const block=document.querySelector(`[data-key="${key}"]`);if(!block)return;
+ const value=settings[key],entry=entries.get(key);
+ if(Array.isArray(value)){block.querySelectorAll('input').forEach((input,i)=>{input.min=Math.min(entry.min[i],value[i]);input.max=Math.max(entry.max[i],value[i]);input.value=value[i];});}
+ else{
+  const input=block.querySelector('input,select');
+  if(entry.kind==='number'){input.min=Math.min(entry.min,value);input.max=Math.max(entry.max,value);}
+  input.value=value;const out=block.querySelector('output');if(out)out.textContent=key.endsWith('Seconds')?value.toFixed(2)+' s':value;
+ }
+}
+pageStyle();buildPanel();
+window.addEventListener('error',event=>{$('fault').hidden=false;$('fault').textContent=event.message;});
+</script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js" crossorigin="anonymous"></script>
+<script>
+(()=>{
+'use strict';
+if(!window.THREE)throw new Error('The pinned three.js library did not load.');
+const V=(x,y,z)=>new THREE.Vector3(x,y,z);
+const clamp=value=>Math.max(0,Math.min(1,value));
+const smoother=value=>{const t=clamp(value);return t*t*t*(t*(t*6-15)+10);};
+const fraction=(time,duration)=>duration>0?clamp(time/duration):1;
+const linear=hex=>new THREE.Color(hex).convertSRGBToLinear();
+function elasticOut(t){if(t<=0)return 0;if(t>=1)return 1;const [,decay,period]=settings.elastic;return 1+Math.pow(2,-decay*t)*Math.sin((t-period/4)*Math.PI*2/period);}
+function elasticUpperBound(){
+ const [,decay,period,bound]=settings.elastic, omega=Math.PI*2/period, lambda=decay*Math.LN2;
+ let peak=1; const first=period/4+Math.atan(omega/lambda)/omega;
+ for(let t=first;t<1;t+=period)peak=Math.max(peak,elasticOut(t));
+ return Math.max(bound,peak);
+}
+const cubicOut=t=>1-Math.pow(1-t,3);
+const backOut=t=>1+2.70158*Math.pow(t-1,3)+1.70158*Math.pow(t-1,2);
+function route(){
+ const radius=settings.diskSize[0]/2;
+ const clear=settings.toolSize[2]/2+radius+settings.clearance[0]+settings.clearance[1];
+ const limit=clear+settings.edgeRoom,[step,count]=settings.restOffsets;
+ if(settings.slideEasing!=='elastic'){
+  const distance=Math.min(clear+Math.floor(count)*step,limit);
+  if(settings.slideEasing!=='out-back')return {distance,share:0,clear,limit,bound:1,overshoots:false};
+  const peak=1-2*1.70158/(3*2.70158),bound=backOut(peak);
+  const share=Math.max(0,Math.min(1,(limit/distance-1)/(bound-1)));
+  return {distance,share,clear,limit,bound,overshoots:true};
+ }
+ const maxShare=settings.elastic[0],bound=elasticUpperBound();
+ let best={distance:clear,share:0,clear,limit,bound,overshoots:true};
+ for(let index=0;index<=Math.floor(count);index++){
+  const distance=clear+index*step;if(distance>limit)continue;
+  const approach=1-clear/distance;
+  const extension=bound>1?(limit/distance-1)/(bound-1):maxShare;
+  const share=Math.max(0,Math.min(maxShare,approach,extension));
+  if(share>best.share)best={distance,share,clear,limit,bound,overshoots:true};
+  if(share>=maxShare)return best;
+ }
+ return best;
+}
+function slideFraction(time,plan,path){
+ const t=fraction(time,plan.slideSeconds);if(t>=1)return 1;
+ switch(settings.slideEasing){
+  case 'elastic':
+   if(path.share===0)return smoother(t);
+   return time<plan.depart?(1-path.share)*smoother(fraction(time,plan.depart)):
+    1-path.share+path.share*elasticOut(smoother(fraction(time-plan.depart,plan.settle)));
+  case 'smoother':return smoother(t);
+  case 'out-cubic':return cubicOut(t);
+  case 'in-out-cubic':return t<.5?4*t*t*t:1-Math.pow(-2*t+2,3)/2;
+  case 'out-back':return cubicOut(t)+path.share*(backOut(t)-cubicOut(t));
+  case 'linear':return t;
+ }
+ throw new Error('Unknown disk slide curve.');
+}
+function schedule(){
+ const fade=settings.fadeSeconds,drop=settings.beamDropSeconds,[ramp,release,end]=settings.beamTimes,[depart,settle]=settings.glideTimes;
+ const toolFade=release-ramp,disappear=end-release,toolAt=fade+drop+ramp,disappearAt=fade+drop+release,beamEnd=fade+drop+end;
+ const glide=Math.max(beamEnd,settings.holdSeconds),hold=glide-beamEnd,slideSeconds=depart+settle;
+ const rise=glide+slideSeconds,total=rise+settings.riseSeconds;
+ const phases=[{key:'fade',name:'Cylinder fade',at:0},{key:'beam-drops',name:'Beam drops',at:fade},{key:'beam-appears',name:'Beam hangs',at:fade+drop},{key:'tool-fades-in',name:'Tool fades in',at:toolAt},{key:'beam-disappears',name:'Beam disappears',at:disappearAt}];
+ if(hold>0)phases.push({key:'hold',name:'Minimum disk hold',at:beamEnd});
+ phases.push({key:'slide',name:'Disk slide',at:glide},{key:'return',name:'Cylinder return',at:rise},{key:'complete',name:'Ready',at:total});
+ return {fade,drop,ramp,release,end,toolFade,disappear,toolAt,disappearAt,beamEnd,hold,depart,settle,slideSeconds,glide,rise,total,phases};
+}
+const renderer=new THREE.WebGLRenderer({antialias:true,preserveDrawingBuffer:true});
+if(!renderer.capabilities.isWebGL2)throw new Error('This noise port needs WebGL 2.');
+renderer.outputEncoding=THREE.sRGBEncoding;renderer.toneMapping=THREE.ACESFilmicToneMapping;
+$('stage').append(renderer.domElement);
+const scene=new THREE.Scene();
+const camera=new THREE.PerspectiveCamera();
+const ambient=new THREE.AmbientLight();const keyLight=new THREE.DirectionalLight();scene.add(ambient,keyLight);
+// The page keeps three tools: the spawned tool in the middle and two neighbours for the group delete.
+function makeTool(name){
+ const group=new THREE.Group();group.name=name;scene.add(group);
+ const body=new THREE.Mesh(new THREE.BoxGeometry(1,1,1),new THREE.MeshStandardMaterial({roughness:1}));body.name='Body';
+ const front=new THREE.Mesh(new THREE.PlaneGeometry(1,1),new THREE.MeshBasicMaterial());front.name='Front panel and title';
+ const outline=new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(1,1,1)),new THREE.LineBasicMaterial());outline.name='Body border';
+ group.add(body,front,outline);return group;
+}
+const tools=[makeTool('Left group tool'),makeTool('Whole tool'),makeTool('Right group tool')],tool=tools[1];
+let labelTexture;
+const shaderVertex=`varying vec3 vPosition;varying vec3 vNormal;varying vec2 vUv;varying vec3 vWorld;
+void main(){vPosition=position;vNormal=normal;vUv=uv;vec4 world=modelMatrix*vec4(position,1.0);vWorld=world.xyz;gl_Position=projectionMatrix*viewMatrix*world;}`;
+// The axial plane supplies horizontal strand coordinates.
+// The forming mask uses the same strand columns.
+const beamPlane=`
+uniform vec3 uCamPos,uCamRight,uAxis;uniform vec2 uBeamSize;
+vec2 beamPlane(vec3 world){
+ vec3 normal=normalize(cross(uCamRight,vec3(0.0,1.0,0.0)));vec3 ray=world-uCamPos;
+ float denominator=dot(ray,normal);
+ float t=dot(uAxis-uCamPos,normal)/(abs(denominator)<0.00001?0.00001:denominator);vec3 point=uCamPos+ray*t;
+ return vec2(dot(point-uAxis,uCamRight)/uBeamSize.x,(point.y-uAxis.y)/uBeamSize.y+0.5);
+}`;
+const shaderFragment=`
+precision highp float;precision highp int;
+varying vec3 vPosition;varying vec3 vNormal;varying vec2 vUv;varying vec3 vWorld;
+out vec4 outColor;
+uniform float uTime,uSpin,uTopFade,uExposure,uGlow,uBrightness,uHeight,uTransport,uForm,uBodyHalf,uExteriorGlow,uHeightVariation,uMaterialization,uPadding,uBeamOut,uSweep,uSweepDir;
+uniform int uMode;
+uniform vec3 uWarm,uRim,uNoise,uDetail,uColumn,uBeamTint,uBeamLight,uGlintTint,uGlintMotion,uGlintFlicker,uCore,uStreakMotion,uBloom,uPanelMap,uBodyColor,uToolSize;
+uniform vec2 uInterior,uContour,uHeights,uPanelV;
+uniform vec4 uGlintShape,uStreak,uFigure;
+uniform sampler2D uLabel;
+${beamPlane}
+float lattice_value(ivec3 cell){
+ uvec3 key=uvec3(cell);
+ uint hash=(key.x*0x8da6b343u)^(key.y*0xd8163841u)^(key.z*0xcb1ab31fu);
+ hash=(hash^(hash>>16u))*0x7feb352du;hash=(hash^(hash>>15u))*0x846ca68bu;hash=hash^(hash>>16u);
+ return float(hash>>8u)/16777216.0;
+}
+float smooth_noise(vec3 point){
+ ivec3 cell=ivec3(floor(point));vec3 f=fract(point);vec3 w=f*f*f*(f*(f*6.0-15.0)+10.0);
+ float x00=mix(lattice_value(cell),lattice_value(cell+ivec3(1,0,0)),w.x);
+ float x10=mix(lattice_value(cell+ivec3(0,1,0)),lattice_value(cell+ivec3(1,1,0)),w.x);
+ float x01=mix(lattice_value(cell+ivec3(0,0,1)),lattice_value(cell+ivec3(1,0,1)),w.x);
+ float x11=mix(lattice_value(cell+ivec3(0,1,1)),lattice_value(cell+ivec3(1,1,1)),w.x);
+ return mix(mix(x00,x10,w.y),mix(x01,x11,w.y),w.z);
+}
+float S(float t){t=clamp(t,0.0,1.0);return t*t*t*(t*(t*6.0-15.0)+10.0);}
+mat2 turn(float angle){return mat2(cos(angle),sin(angle),-sin(angle),cos(angle));}
+float wisps(vec2 point,float vertical){
+ vec2 turned=turn(uTime*uSpin)*point;
+ float drift=uNoise.z+uTime*uNoise.y*uNoise.x;
+ float dust=mix(smooth_noise(vec3(turned*uNoise.x,vertical*uNoise.x+drift)),smooth_noise(vec3(turn(uDetail.z)*turned*uNoise.x*uDetail.x,vertical*uNoise.x+drift)),uDetail.y);
+ float distance=(dust-uContour.x)/uContour.y;return exp(-distance*distance);
+}
+float cellHash(float cell,int layer,int salt){return lattice_value(ivec3(int(cell),layer,salt));}
+// Each strand has a dome height and a soft tip.
+float dome(float a){return 1.0-0.55*pow(smoothstep(0.0,1.0,abs(a)),1.3);}
+float strandTop(float a,float cell,int layer){
+ float phase=cellHash(cell,layer,79)*6.2831853;
+ float top=dome(a)+uHeightVariation*(0.40*(cellHash(cell,layer,71)*2.0-1.0)
+  +0.06*sin(6.2831853*0.4*uTime+phase));
+ if(abs(a)<=uBodyHalf&&uForm>0.0&&uForm<1.0)
+  top=max(top,(uToolSize.y+uPadding)/uBeamSize.y);
+ return max(0.05,top);
+}
+float sweepOffset(float cell,int layer,float polar){
+ if(uSweepDir==0.0)return 0.0;
+ float progress=clamp((uSweep-0.25*cellHash(cell,layer,83))/0.75,0.0,1.0);
+ float eased=uSweepDir>0.0?1.0-pow(1.0-progress,3.0):pow(progress,3.0);
+ return (uSweepDir>0.0?1.0-eased:eased)*(1.06+0.40*uHeightVariation)*(1.0-polar);
+}
+float sweepLight(){return uSweepDir>0.0?uSweep:uSweepDir<0.0?1.0-uSweep:1.0;}
+float streaks(float s,float height,float across,float polar,out float haze,out vec2 movingGlow){
+ float total=0.0;haze=0.0;movingGlow=vec2(0.0);
+ float pixelWidth=fwidth(s);
+ for(int layer=0;layer<3;layer++){
+  float l=float(layer),frequency=uStreak.x*(0.5+0.37*l);
+  float x=s*frequency+17.3*l,cell=floor(x),local=fract(x);
+  float place=cellHash(cell,layer,11),size=cellHash(cell,layer,23),level=cellHash(cell,layer,37);
+  float width=uStreak.y*mix(0.18,1.0,size)/(1.0+0.6*l);
+  float originalHalfWidth=max(width,0.01)/frequency;
+  float halfWidth=max(originalHalfWidth,0.75*pixelWidth);
+  float energy=originalHalfWidth/halfWidth;
+  float d=(local-mix(0.3,0.7,place))/(halfWidth*frequency);
+  float strandProfile=energy*exp(-2.0*d*d);
+  float strandAcross=mix((cell+mix(0.3,0.7,place)-17.3*l)/frequency,across,polar);
+  float top=strandTop(strandAcross,cell,layer);
+  if(uSweepDir==0.0){
+   float tip=1.0-smoothstep(0.85*top,top,height);
+   float shimmer=1.0-uStreakMotion.y*0.5+uStreakMotion.y*0.5*sin(6.2831853*(uStreakMotion.x*(0.5+level)*uTime+7.0*place));
+   float along=mix(1.0,2.0*smooth_noise(vec3(cell*3.1+40.0*l,height*2.5,uTime*0.4)),uStreakMotion.z);
+   total+=strandProfile*pow(level,uStreak.z)*shimmer*along*tip/(1.0+0.6*l);
+   haze+=strandProfile*tip/(1.0+0.6*l);
+  }else{
+   float offset=sweepOffset(cell,layer,polar);
+   float shiftedHeight=height-offset;
+   float foot=offset>0.0?smoothstep(0.0,0.15*top,shiftedHeight):step(0.0,shiftedHeight);
+   float tip=1.0-smoothstep(0.85*top,top,shiftedHeight);
+   float shimmer=1.0-uStreakMotion.y*0.5+uStreakMotion.y*0.5*sin(6.2831853*(uStreakMotion.x*(0.5+level)*uTime+7.0*place));
+   float along=mix(1.0,2.0*smooth_noise(vec3(cell*3.1+40.0*l,shiftedHeight*2.5,uTime*0.4)),uStreakMotion.z);
+   float strand=strandProfile*tip*foot/(1.0+0.6*l);
+   total+=strand*pow(level,uStreak.z)*shimmer*along;
+   haze+=strand;
+   float profile=dome(across);
+   movingGlow.x+=strand*(1.0-smoothstep(0.55,1.0,shiftedHeight/profile));
+   movingGlow.y=max(movingGlow.y,foot*(1.0-smoothstep(0.6,1.0,shiftedHeight/profile)));
+  }
+ }
+ return total;
+}
+// The field uses tool cells and finite lifetimes. It adds no light outside the tool.
+bool rayMeetsTool(){
+ vec3 center=vec3(uAxis.x,uAxis.y-uBeamSize.y*0.5+uToolSize.y*0.5,uAxis.z);
+ vec3 direction=normalize(vWorld-uCamPos),origin=uCamPos-center;
+ vec3 safeDirection=mix(vec3(0.000001),direction,step(vec3(0.000001),abs(direction)));
+ vec3 first=(-uToolSize*0.5-origin)/safeDirection,last=(uToolSize*0.5-origin)/safeDirection;
+ vec3 nearPoint=min(first,last),farPoint=max(first,last);
+ return max(max(nearPoint.x,nearPoint.y),nearPoint.z)<=min(min(farPoint.x,farPoint.y),farPoint.z);
+}
+vec2 specks(vec2 plane){
+ float width=2.0*uBodyHalf*uBeamSize.x,height=uToolSize.y;
+ vec2 point=vec2(plane.x*uBeamSize.x,plane.y*uBeamSize.y);
+ if(!rayMeetsTool()||uMaterialization<=0.0||uForm<=0.0||uForm>=1.0||abs(point.x)>width*0.5||point.y<0.0||point.y>height)return vec2(0.0);
+ float columns=max(4.0,uGlintShape.x),cellSize=width/columns,rows=ceil(height/cellSize);
+ vec2 cell=floor(vec2(point.x+width*0.5,point.y)/cellSize);
+ vec2 total=vec2(0.0);
+ // The previous row can drift into this row during its lifetime.
+ for(int row=0;row<2;row++){
+  vec2 source=cell-vec2(0.0,float(row));
+  if(source.y<0.0||source.y>=rows)continue;
+  ivec3 key=ivec3(ivec2(source),97);
+  if(lattice_value(key)>uMaterialization*150.0/(columns*rows))continue;
+  float life=mix(0.3,0.6,lattice_value(key+ivec3(0,0,7)));
+  float clock=uTime+life*lattice_value(key+ivec3(0,0,13));
+  float age=mod(clock,life),phase=age/life;
+  vec2 place=0.2+0.6*vec2(lattice_value(key+ivec3(0,0,19)),lattice_value(key+ivec3(0,0,23)));
+  vec2 center=(source+place)*cellSize-vec2(width*0.5,0.0)+vec2(0.0,0.02*age);
+  float radius=mix(0.003,0.005,lattice_value(key+ivec3(0,0,29)));
+  float r=length(point-center)/radius;
+  float brightness=0.45+0.55*lattice_value(key+ivec3(0,0,31));
+  float fade=smoothstep(0.0,0.08,phase)*(1.0-smoothstep(2.0/3.0,1.0,phase));
+  total+=vec2(exp(-pow(r/0.35,2.0)),0.25*exp(-r*r))*brightness*fade;
+ }
+ return total*4.0*uForm*(1.0-uForm);
+}
+// Polar coordinates keep the projected column round near a vertical view.
+vec4 beamCoordinates(){
+ vec2 plane=beamPlane(vWorld);
+ vec3 ray=normalize(vWorld-uCamPos),normal=normalize(cross(uCamRight,vec3(0.0,1.0,0.0)));
+ float weight=smoothstep(0.15,0.35,abs(dot(ray,normal)));
+ float axisWeight=smoothstep(0.15,0.35,abs(dot(normalize(uAxis-uCamPos),normal)));
+ weight=min(weight,axisWeight);
+ bool cap=abs(vNormal.y)>0.5;
+ float baseY=uAxis.y-uBeamSize.y*0.5;
+ float rayY=abs(ray.y)<0.00001?0.00001:ray.y;
+ vec3 diskPoint=uCamPos+ray*((baseY-uCamPos.y)/rayY);
+ vec3 point=mix(vWorld,diskPoint,1.0-weight);
+ float radial=length(point.xz-uAxis.xz)/uBeamSize.x;
+ float angle=atan(point.z-uAxis.z,point.x-uAxis.x)/3.14159265;
+ float polar=cap?1.0:1.0-weight;
+ // The overhead sample represents light integrated toward the disk plane.
+ float projectedHeight=0.25*dome(radial);
+ float height=mix(plane.y,projectedHeight,1.0-weight);
+ return vec4(mix(plane.x,radial,polar),height,mix(plane.x,angle,polar),polar);
+}
+vec3 decode(vec3 color){return mix(color/12.92,pow((color+0.055)/1.055,vec3(2.4)),step(vec3(0.04045),color));}
+// The tool's own colors, stretched up and down its columns, fill the streaks while it forms.
+vec3 figureColor(float s,float height,out float weight){
+ weight=0.0;float across=abs(s);
+ if(uForm<=0.0||across>uBodyHalf)return vec3(0.0);
+ vec3 color=uBodyColor;float u=s*uPanelMap.x+uPanelMap.y;
+ if(uPanelMap.z>0.5&&u>0.0&&u<1.0){
+  vec3 column=vec3(0.0);for(int k=0;k<8;k++)column+=decode(texture(uLabel,vec2(u,(float(k)+0.5)/8.0)).rgb);
+  vec3 local=decode(texture(uLabel,vec2(u,clamp((height*uBeamSize.y-uPanelV.x)/uPanelV.y,0.0,1.0))).rgb);
+  color=mix(local,column/8.0,uFigure.y);
+ }
+ weight=uFigure.x*uForm*(1.0-smoothstep(0.85*uBodyHalf,uBodyHalf,across));
+ return color;
+}
+// Khronos PBR Neutral keeps the faint disk interior close to Hana's response.
+vec3 neutral(vec3 color){
+ float low=min(color.r,min(color.g,color.b));float offset=low<0.08?low-6.25*low*low:0.04;
+ color=max(vec3(0.0),color-offset);float peak=max(color.r,max(color.g,color.b));
+ if(peak<0.76)return color;
+ float d=1.0-0.76;float next=1.0-d*d/(peak+d-0.76);
+ vec3 compressed=color*(next/peak);float desaturate=1.0-1.0/(0.15*(peak-next)+1.0);
+ return mix(compressed,vec3(next),desaturate);
+}
+vec3 encode(vec3 color){return mix(color*12.92,1.055*pow(max(color,vec3(0.0)),vec3(1.0/2.4))-0.055,step(vec3(0.0031308),color));}
+void main(){
+ if(uMode==3){
+  vec2 profile=clamp(uBrightness*specks(beamPlane(vWorld))*(1.0-beamCoordinates().w),0.0,1.0);
+  float opacity=profile.x+profile.y*(1.0-profile.x);
+  if(opacity<=0.0)discard;
+  vec3 halo=encode(neutral(uGlintTint*uBeamLight.x*uExposure));
+  halo*=min(1.0,(235.0/255.0)/max(halo.r,max(halo.g,halo.b)));
+  vec3 particle=vec3(profile.x)+halo*profile.y*(1.0-profile.x);
+  outColor=vec4(particle,opacity);return;
+ }
+ vec3 light;
+ if(uMode==0){
+  if(!gl_FrontFacing)discard;
+  bool cap=abs(vNormal.y)>0.5;
+  float edgeDistance=max(0.0,1.0-length(vPosition.xz));
+  float edge=cap?1.0-smoothstep(0.0,uRim.y,edgeDistance):1.0;
+  float interior=(uInterior.x+uInterior.y*wisps(vPosition.xz,0.0))*smoothstep(uRim.y,uRim.y*uRim.z,edgeDistance);
+  light=uWarm*(uRim.x*edge+(cap?interior:0.0))*uGlow;
+ }else if(uMode==1){
+  float height=vPosition.y+0.5;
+  if(uHeight<=0.0||height>uHeight)discard;
+  float edge=1.0-S((height-uHeight+uTopFade)/uTopFade);
+  if(uTransport<0.5){
+   float theta=atan(vPosition.z,vPosition.x);
+   light=uColumn.z*uBrightness*edge*uWarm*(uColumn.x+uColumn.y*wisps(vec2(cos(theta),sin(theta)),height));
+  }else{
+   vec4 coords=beamCoordinates();float s=coords.x,across=abs(s);
+   float surfaceHeight=(vWorld.y-uAxis.y)/uBeamSize.y+0.5;
+   float y=mix(surfaceHeight,coords.y,coords.w);
+   if(across>1.0)discard;
+   float core=exp(-pow(across/uStreak.w,2.0));
+   float outer=1.0-smoothstep(0.5,1.0,across);
+   vec3 tint=mix(uBeamTint,uCore,core);
+   float haze;vec2 movingGlow;float field=streaks(coords.z,y,across,coords.w,haze,movingGlow);
+   if(uForm>0.0&&uForm<1.0&&across<=uBodyHalf)field*=1.0+0.4*sin(3.14159265*uForm);
+   float figureWeight;vec3 figure=figureColor(s,y,figureWeight);
+   float figureValue=max(figure.r,max(figure.g,figure.b));
+   tint=mix(tint,figure/max(figureValue,0.001),figureWeight*0.8);
+   field*=mix(1.0,0.35+3.0*sqrt(dot(figure,vec3(0.2126,0.7152,0.0722))),figureWeight);
+   float profile=dome(across);
+   float hazeTip=(1.0-smoothstep(0.55,1.0,y/profile))*min(haze,1.0);
+   float diffuse=1.0-smoothstep(0.6,1.0,y/profile);
+   if(uSweepDir!=0.0){
+    hazeTip=mix(movingGlow.x*sweepLight(),hazeTip,coords.w);
+    diffuse=mix(movingGlow.y,diffuse,coords.w);
+   }
+   float lit=(uBeamLight.y*hazeTip+field*(0.55+1.45*core))*outer+uBeamLight.z*core*diffuse;
+   if(uSweepDir!=0.0)lit*=1.0-smoothstep(0.90,1.0,surfaceHeight/(1.06+0.40*uHeightVariation));
+   if(uSweepDir==0.0)light=uBrightness*uBeamLight.x*tint*lit*smoothstep(0.0,0.02,surfaceHeight);
+   else light=uBrightness*uBeamLight.x*tint*lit*mix(1.0,sweepLight(),coords.w)*smoothstep(0.0,0.02,surfaceHeight);
+  }
+ }else{
+  if(vNormal.y< -0.5)discard;
+  float d=min(abs(beamPlane(vWorld).x),uBloom.y);
+  float y=vPosition.y+0.5;
+  float radial=d<=1.0?1.0:exp(-pow((d-1.0)/uBloom.z,2.0))*(1.0-smoothstep(uBloom.y-0.3,uBloom.y,d));
+  float vertical=1.0-smoothstep(0.55,1.0,y/dome(d));
+  float bottom=smoothstep(0.0,0.25,y);
+  if(uSweepDir!=0.0){
+   vec2 plane=beamPlane(vWorld);
+   vec3 ray=normalize(vWorld-uCamPos),normal=normalize(cross(uCamRight,vec3(0.0,1.0,0.0)));
+   float frontDepth=sqrt(max(0.0,1.0-plane.x*plane.x))*uBeamSize.x;
+   float frontHeight=plane.y-ray.y*frontDepth/(max(0.00001,abs(dot(ray,normal)))*uBeamSize.y);
+   float movingFoot=0.0;
+   for(int layer=0;layer<3;layer++){
+    float cell=floor(plane.x*uStreak.x*(0.5+0.37*float(layer))+17.3*float(layer));
+    float offset=sweepOffset(cell,layer,0.0);
+    movingFoot=max(movingFoot,smoothstep(0.0,0.15*dome(abs(plane.x)),frontHeight-offset));
+   }
+   bottom*=movingFoot;
+  }
+  light=uExteriorGlow*0.12*uBeamLight.x*uBrightness*sweepLight()*mix(uBeamTint,uCore,exp(-2.0*d*d))*radial*vertical*bottom;
+ }
+ vec3 color=encode(neutral(light*uExposure));
+ outColor=vec4(color,uMode==1?0.0:1.0);
+}`;
+const uniforms={uTime:{value:0},uSpin:{value:0},uTopFade:{value:0},uExposure:{value:0},uGlow:{value:1},uBrightness:{value:1},uHeight:{value:1},uTransport:{value:0},uExteriorGlow:{value:.5},uHeightVariation:{value:.5},uMaterialization:{value:.70},uPadding:{value:.03},uBeamOut:{value:0},uSweep:{value:1},uSweepDir:{value:0}};
+for(const name of ['uWarm','uRim','uNoise','uDetail','uColumn','uBeamTint','uBeamLight','uGlintTint','uGlintMotion','uGlintFlicker'])uniforms[name]={value:new THREE.Vector3()};
+for(const name of ['uInterior','uContour','uHeights'])uniforms[name]={value:new THREE.Vector2()};
+uniforms.uGlintShape={value:new THREE.Vector4()};
+for(const name of ['uCamPos','uCamRight','uAxis','uCore','uStreakMotion','uBloom','uPanelMap','uBodyColor','uToolSize'])uniforms[name]={value:new THREE.Vector3()};
+for(const name of ['uBeamSize','uPanelV'])uniforms[name]={value:new THREE.Vector2(1,1)};
+Object.assign(uniforms,{uStreak:{value:new THREE.Vector4()},uFigure:{value:new THREE.Vector4()},uForm:{value:0},uBodyHalf:{value:0},uLabel:{value:null}});
+// Each beam-out beam and its tool read their own copy of these values; the spawn beam reads the shared set.
+function beamUniforms(){return {uAxis:{value:new THREE.Vector3()},uBeamSize:{value:new THREE.Vector2(1,1)},uForm:{value:1},uBodyHalf:{value:0},uPanelMap:{value:new THREE.Vector3()},uBrightness:{value:0},uHeight:{value:1},uTransport:{value:1},uBeamOut:{value:1},uSweep:{value:1},uSweepDir:{value:0}};}
+function lightMaterial(mode,own={}){return new THREE.ShaderMaterial({glslVersion:THREE.GLSL3,vertexShader:shaderVertex,fragmentShader:shaderFragment,uniforms:{...uniforms,...own,uMode:{value:mode}},transparent:true,depthWrite:false,depthTest:true,side:THREE.DoubleSide,blending:(mode===1||mode===3)?THREE.CustomBlending:THREE.AdditiveBlending,blendSrc:THREE.OneFactor,blendDst:THREE.OneMinusSrcAlphaFactor,toneMapped:false});}
+let diskGeometry,columnGeometry,beamGeometry;
+const disk=new THREE.Mesh(undefined,lightMaterial(0));disk.name='Placement disk';scene.add(disk);
+const column=new THREE.Mesh(undefined,lightMaterial(1));column.name='Cylinder and transporter';scene.add(column);
+const shell=new THREE.Mesh(undefined,lightMaterial(2));shell.name='Cylindrical exterior glow';shell.material.side=THREE.FrontSide;scene.add(shell);
+const particles=new THREE.Mesh(undefined,lightMaterial(3));particles.name='Tool materialization sparks';particles.material.side=THREE.FrontSide;particles.visible=false;scene.add(particles);
+const exits=tools.map((group,index)=>{
+ const own=beamUniforms(),beam=new THREE.Mesh(undefined,lightMaterial(1,own)),shell=new THREE.Mesh(undefined,lightMaterial(2,own)),particles=new THREE.Mesh(undefined,lightMaterial(3,own));
+ beam.name=`Beam out ${index+1}`;shell.name=`Beam out shell ${index+1}`;beam.material.side=shell.material.side=THREE.FrontSide;beam.visible=shell.visible=false;scene.add(beam,shell);
+ particles.name=`Tool delete sparks ${index+1}`;particles.material.side=THREE.FrontSide;particles.visible=false;scene.add(particles);
+ return {own,beam,shell,particles};
+});
+// The tool forms streak by streak: each bar of the beam opens at its own moment, then the bars widen until the tool is solid.
+// The forming strips glow in the tool's own hue, because a dark tool cannot show against an additive beam.
+const formMask=`
+uniform float uForm;uniform vec4 uStreak,uFigure;varying vec3 vFormWorld;
+${beamPlane}
+float formHash(float n){return fract(sin(n*12.9898)*43758.5453);}
+float formMask(){
+ vec2 plane=beamPlane(vFormWorld);float x=plane.x*uStreak.x*0.5,cell=floor(x);
+ float soft=uFigure.z,reveal=clamp((sqrt(uForm)*(1.0+soft)-formHash(cell))/soft,0.0,1.0);
+ float d=(fract(x)-0.5)/max(uStreak.y,0.05);
+ return reveal*reveal*(3.0-2.0*reveal)*mix(exp(-2.0*d*d),1.0,uForm*uForm);
+}`;
+tools.forEach((group,index)=>{const own=exits[index].own;for(const part of group.children)part.material.onBeforeCompile=shader=>{
+ for(const name of ['uStreak','uFigure','uCamPos','uCamRight'])shader.uniforms[name]=uniforms[name];
+ for(const name of ['uForm','uAxis','uBeamSize'])shader.uniforms[name]=own[name];
+ shader.vertexShader='varying vec3 vFormWorld;\n'+shader.vertexShader.replace('#include <project_vertex>','#include <project_vertex>\n vFormWorld=(modelMatrix*vec4(transformed,1.0)).xyz;');
+ shader.fragmentShader=formMask+'\n'+shader.fragmentShader.replace('#include <dithering_fragment>','#include <dithering_fragment>\n if(uForm<1.0){vec3 own=gl_FragColor.rgb;gl_FragColor.rgb=mix(own,own/max(max(own.r,max(own.g,own.b)),0.001)*uFigure.w,1.0-uForm);gl_FragColor.a=formMask();}');
+};});
+const gridUniforms={uLook:{value:new THREE.Vector4()},uFade:{value:0},uWidth:{value:0},uFeather:{value:0},uSize:{value:0},uTint:{value:new THREE.Color()}};
+const gridMaterial=new THREE.ShaderMaterial({glslVersion:THREE.GLSL3,uniforms:gridUniforms,transparent:true,depthWrite:false,side:THREE.DoubleSide,vertexShader:shaderVertex,fragmentShader:`
+ precision highp float;varying vec2 vUv;out vec4 outColor;
+ uniform vec4 uLook;uniform float uFade,uWidth,uFeather,uSize;uniform vec3 uTint;
+ float lineAt(vec2 point,float stepSize){vec2 cell=point/stepSize;vec2 distance=abs(fract(cell-0.5)-0.5)/max(fwidth(cell),vec2(0.000001));return 1.0-smoothstep(uWidth/2.0,uWidth/2.0+uFeather,min(distance.x,distance.y));}
+ void main(){vec2 point=(vUv-0.5)*uSize;float light=max(lineAt(point,uLook.x)*uLook.w,lineAt(point,uLook.x*uLook.y)*uLook.z);float fade=1.0-smoothstep(0.0,uFade,length(point));outColor=vec4(uTint,light*fade);}`});
+const grid=new THREE.Mesh(new THREE.PlaneGeometry(1,1),gridMaterial);grid.rotation.x=-Math.PI/2;scene.add(grid);
+let mode='spawn', orbit=[...settings.view], clockTime=0, elapsed=0, started=false, completed=false, paused=false, history=[],lastFrame=performance.now(), sceneSegments;
+function resize(){pageStyle();const box=$('stage').getBoundingClientRect();renderer.setPixelRatio(Math.min(devicePixelRatio,settings.renderQuality[0]));renderer.setSize(box.width,box.height);camera.aspect=box.width/box.height;camera.updateProjectionMatrix();draw();}
+function updateCamera(){
+ const [yaw,pitch,radius]=orbit, focus=V(...settings.focus);
+ camera.position.copy(focus).add(V(Math.sin(yaw)*Math.cos(pitch)*radius,Math.sin(pitch)*radius,Math.cos(yaw)*Math.cos(pitch)*radius));camera.lookAt(focus);
+}
+function updateLabel(){
+ const size=Math.round(settings.renderQuality[2]),canvas=document.createElement('canvas');canvas.width=canvas.height=size;
+ const context=canvas.getContext('2d');context.fillStyle=settings.toolPanel;context.fillRect(0,0,size,size);
+ context.strokeStyle=context.fillStyle=settings.toolInk;context.lineWidth=size*settings.toolInkSize[1];context.strokeRect(context.lineWidth/2,context.lineWidth/2,size-context.lineWidth,size-context.lineWidth);
+ context.font=`500 ${size*settings.toolInkSize[0]}px system-ui`;context.textBaseline='middle';context.fillText('Shape',size*settings.toolInkSize[0],size*settings.toolInkSize[0]*settings.toolLabel[0]);
+ const titleEdge=size*settings.toolInkSize[0]*settings.toolLabel[1];context.beginPath();context.moveTo(0,titleEdge);context.lineTo(size,titleEdge);context.stroke();
+ context.font=`${size*settings.toolInkSize[0]*settings.toolLabel[2]}px system-ui`;context.fillText('READY',size*settings.toolInkSize[0],size-titleEdge/2);
+ if(labelTexture)labelTexture.dispose();labelTexture=new THREE.CanvasTexture(canvas);labelTexture.encoding=THREE.sRGBEncoding;for(const group of tools){const panel=group.children[1].material;panel.map=labelTexture;panel.needsUpdate=true;}uniforms.uLabel.value=labelTexture;
+}
+function applyScene(){
+ if(sceneSegments!==settings.segments){diskGeometry?.dispose();columnGeometry?.dispose();beamGeometry?.dispose();beamGeometry=new THREE.CylinderGeometry(1,1,1,settings.segments,1,false);diskGeometry=new THREE.CylinderGeometry(1,1,1,settings.segments,1,false);columnGeometry=new THREE.CylinderGeometry(1,1,1,settings.segments,1,true);disk.geometry=diskGeometry;column.geometry=columnGeometry;shell.geometry=particles.geometry=beamGeometry;for(const exit of exits)exit.beam.geometry=exit.shell.geometry=exit.particles.geometry=beamGeometry;sceneSegments=settings.segments;}
+ const [diameter,height]=settings.diskSize,[width,toolHeight,depth]=settings.toolSize;
+ disk.scale.set(diameter/2,height,diameter/2);
+ tools.forEach((group,index)=>{
+  const [body,front,outline]=group.children;group.position.x=(index-1)*(width+settings.clearance[0]);
+  body.scale.set(width,toolHeight,depth);outline.scale.copy(body.scale);body.position.y=outline.position.y=height+toolHeight/2;
+  front.scale.set(width*settings.toolFront[0],toolHeight*settings.toolFront[0],1);front.position.set(0,height+toolHeight/2,depth/2+settings.toolFront[1]);
+  body.material.polygonOffset=true;body.material.polygonOffsetFactor=settings.toolDepthBias;body.material.polygonOffsetUnits=settings.toolDepthBias;body.material.roughness=settings.toolSurface;body.material.color.copy(linear(settings.toolBody));outline.material.color.copy(linear(settings.toolInk));
+ });
+ updateLabel();
+ ambient.intensity=settings.sceneLight[0];keyLight.intensity=settings.sceneLight[1];keyLight.position.set(...settings.lightPosition);
+ renderer.toneMappingExposure=settings.renderQuality[1];scene.background=new THREE.Color(settings.background);
+ grid.scale.setScalar(settings.floorSize);gridUniforms.uSize.value=settings.floorSize;gridUniforms.uTint.value.set(settings.gridTint);gridUniforms.uLook.value.fromArray(settings.gridLook);gridUniforms.uFade.value=settings.gridLook[4];gridUniforms.uWidth.value=settings.gridLook[5];gridUniforms.uFeather.value=settings.gridFeather;
+ camera.fov=settings.lens[0];camera.near=settings.lens[1];camera.far=settings.lens[2];camera.updateProjectionMatrix();
+ const maps={uWarm:'warmTint',uRim:'diskRim',uNoise:'noiseMotion',uDetail:'noiseDetail',uColumn:'columnLight',uBeamTint:'beamTint',uBeamLight:'beamLight',uGlintTint:'glintTint',uGlintMotion:'glintMotion',uGlintFlicker:'glintFlicker',uInterior:'diskInterior',uContour:'noiseContour',uHeights:'glintHeights',uGlintShape:'glintShape',uCore:'beamCore',uStreak:'streakShape',uStreakMotion:'streakMotion',uBloom:'bloomLight',uFigure:'figureSmear'};
+ for(const [name,key]of Object.entries(maps))uniforms[name].value.fromArray(settings[key]);
+ uniforms.uToolSize.value.fromArray(settings.toolSize);uniforms.uPadding.value=settings.beamEnvelope[0];
+ uniforms.uExteriorGlow.value=settings.exteriorGlow;uniforms.uHeightVariation.value=settings.heightVariation;uniforms.uMaterialization.value=settings.materialization;
+ {const color=linear(settings.toolBody);uniforms.uBodyColor.value.set(color.r,color.g,color.b);}uniforms.uSpin.value=settings.spinRate;uniforms.uTopFade.value=settings.topFade;uniforms.uExposure.value=settings.renderQuality[1];
+}
+function toolOpacity(opacity,group=tool){
+ group.visible=opacity>0;
+ group.children.forEach((part,index)=>{
+  const material=part.material,transparent=opacity<1;
+  if(material.transparent!==transparent){material.transparent=transparent;material.needsUpdate=true;}
+  material.opacity=opacity;material.depthWrite=!transparent;part.renderOrder=index+1;
+ });
+}
+function deletePlan(){
+ const [appear,clear,end]=settings.deleteTimes,lift=settings.beamLiftSeconds,count=mode==='group'?tools.length:1,stagger=settings.deleteStagger,last=(count-1)*stagger,total=end+lift+last;
+ const phases=[{key:'beam-appears',name:'Beam appears',at:0},{key:'tool-fades-out',name:'Tool fades out',at:appear},{key:'beam-hangs',name:'Beam hangs',at:clear+last},{key:'beam-lifts',name:'Beam lifts',at:end},{key:'deleted',name:'Deleted',at:total}];
+ return {appear,clear,end,lift,count,stagger,total,phases};
+}
+const sequenceTotal=()=>mode==='spawn'?schedule().total:deletePlan().total;
+function beamSize(){const [width,toolHeight,depth]=settings.toolSize,[padding,minimum]=settings.beamEnvelope;return [Math.hypot(width,depth)/2+padding,Math.max(minimum,1.7*(toolHeight+padding))];}
+// Sets where a beam stands and how its streaks map onto the tool and the front panel.
+function beamFrame(own,x,z,radius,columnHeight,right){
+ const [width,toolHeight,depth]=settings.toolSize,panelWidth=width*settings.toolFront[0],panelZ=depth/2+settings.toolFront[1]-z;
+ own.uAxis.value.set(x,settings.diskSize[1]+columnHeight/2,z);own.uBeamSize.value.set(radius,columnHeight);
+ own.uBodyHalf.value=(Math.abs(right.x)*width/2+Math.abs(right.z)*depth/2)/radius;
+ own.uPanelMap.value.set(radius/(right.x*panelWidth),.5-panelZ*right.z/(right.x*panelWidth),Math.abs(right.x)>.25&&camera.position.z>panelZ+z?1:0);
+}
+function record(phases,time){
+ for(const phase of phases){if(time>=phase.at&&!history.some(event=>event.key===phase.key))history.push({...phase});}
+ return phases.filter(phase=>time>=phase.at).at(-1);
+}
+function updateState(){
+ // A delete starts from the finished spawn: the tool is solid and the disk rests beside it.
+ const plan=schedule(),path=route(),spawning=mode==='spawn',exit=spawning?null:deletePlan(),live=spawning?started:true,time=spawning?elapsed:plan.total;
+ let brightness=1,height=1,transport=0,position=0,opacity=0,sweep=1,sweepDir=0,step='idle',name='Idle cylinder';
+ if(live){
+  if(spawning){const current=record(plan.phases,elapsed);step=current.key;name=current.name;}
+  if(time<plan.fade)brightness=1-smoother(fraction(time,plan.fade));
+  else if(time<plan.toolAt){transport=1;brightness=1;if(time<plan.fade+plan.drop){sweep=fraction(time-plan.fade,plan.drop);sweepDir=1;}}
+  else if(time<plan.disappearAt){transport=1;brightness=1;}
+  else if(time<plan.beamEnd){transport=1;brightness=1-smoother(fraction(time-plan.disappearAt,plan.disappear));}
+  else if(time<plan.rise){brightness=0;transport=1;}
+  else if(time<plan.total){const rise=fraction(time-plan.rise,settings.riseSeconds);brightness=smoother(rise);height=1-Math.pow(1-rise,3);}
+  if(time>=plan.glide)position=path.distance*slideFraction(time-plan.glide,plan,path);
+  if(time>=plan.disappearAt)opacity=1;else if(time>=plan.toolAt)opacity=smoother(fraction(time-plan.toolAt,plan.toolFade));
+  if(spawning)completed=elapsed>=plan.total;
+ }
+ if(exit){
+  if(started){const current=record(exit.phases,elapsed);step=current.key;name=current.name;completed=elapsed>=exit.total;}
+  else{step='ready';name='Ready';}
+ }
+ disk.position.set(0,settings.diskSize[1]/2,position);
+ const beamDimensions=spawning&&started&&elapsed>=plan.fade&&elapsed<plan.rise,[beamRadius,beamHeight]=beamSize();
+ const radius=beamDimensions?beamRadius:settings.diskSize[0]/2;
+ const columnHeight=beamDimensions?beamHeight:settings.diskSize[0]*settings.heightRatio;
+ const meshHeight=transport>0?columnHeight*(1.06+.40*settings.heightVariation):columnHeight;
+ column.position.set(0,settings.diskSize[1]+meshHeight/2,position);column.scale.set(radius,meshHeight,radius);column.visible=brightness>0&&height>0;column.renderOrder=tool.children.length+2;
+ // The beam draws one closed, front-facing layer, so each pixel inside its outline receives its light once.
+ column.geometry=transport>0?beamGeometry:columnGeometry;column.material.side=transport>0?THREE.FrontSide:THREE.DoubleSide;
+ const beaming=column.visible&&transport>0&&beamDimensions;
+ shell.position.set(0,settings.diskSize[1]+columnHeight*1.15/2,position);shell.scale.set(radius*settings.bloomLight[1],columnHeight*1.15,radius*settings.bloomLight[1]);shell.visible=beaming&&settings.exteriorGlow>0;shell.renderOrder=column.renderOrder-1;
+ particles.position.copy(column.position);particles.scale.copy(column.scale);particles.visible=beaming&&settings.materialization>0&&opacity>0&&opacity<1;particles.renderOrder=column.renderOrder+1;
+ const right=V(1,0,0).applyQuaternion(camera.quaternion),[,toolHeight]=settings.toolSize;
+ uniforms.uCamPos.value.copy(camera.position);uniforms.uCamRight.value.copy(right);
+ beamFrame(uniforms,0,position,radius,columnHeight,right);uniforms.uForm.value=opacity;
+ uniforms.uPanelV.value.set(toolHeight*(1-settings.toolFront[0])/2,toolHeight*settings.toolFront[0]);
+ uniforms.uSweep.value=sweep;uniforms.uSweepDir.value=sweepDir;uniforms.uBrightness.value=brightness;uniforms.uHeight.value=height;uniforms.uTransport.value=transport;uniforms.uTime.value=clockTime;
+ uniforms.uGlow.value=spawning&&started&&!completed?1+(settings.diskFlash-1)*(1-smoother(fraction(elapsed,plan.glide))):1;
+ // The delete beam surrounds the tool, hangs after the fade, then lifts away.
+ tools.forEach((group,index)=>{
+  const {own,beam,shell,particles}=exits[index],active=exit&&(mode==='group'||group===tool);
+  let form=group===tool&&spawning?opacity:0,light=0,sweep=1,sweepDir=0;
+  if(active){
+   const t=started?elapsed-(mode==='group'?index*exit.stagger:0):-1;
+   form=t<exit.appear?1:1-smoother(fraction(t-exit.appear,exit.clear-exit.appear));
+   light=t<0||t>=exit.end+exit.lift?0:t<exit.appear?smoother(fraction(t,exit.appear)):1;
+   if(t>=exit.end&&t<exit.end+exit.lift){sweep=fraction(t-exit.end,exit.lift);sweepDir=-1;}
+  }
+  toolOpacity(form,group);
+  if(group===tool&&spawning){for(const key of ['uAxis','uBeamSize'])own[key].value.copy(uniforms[key].value);}
+  else beamFrame(own,group.position.x,0,beamRadius,beamHeight,right);
+  own.uForm.value=form;own.uBrightness.value=light;own.uSweep.value=sweep;own.uSweepDir.value=sweepDir;
+  const meshHeight=beamHeight*(1.06+.40*settings.heightVariation);
+  beam.position.set(group.position.x,settings.diskSize[1]+meshHeight/2,0);beam.scale.set(beamRadius,meshHeight,beamRadius);beam.visible=light>0;beam.renderOrder=group.children.length+2;
+  shell.position.set(group.position.x,settings.diskSize[1]+beamHeight*1.15/2,0);shell.scale.set(beamRadius*settings.bloomLight[1],beamHeight*1.15,beamRadius*settings.bloomLight[1]);shell.visible=beam.visible&&settings.exteriorGlow>0;shell.renderOrder=beam.renderOrder-1;
+  particles.position.copy(beam.position);particles.scale.copy(beam.scale);particles.visible=beam.visible&&settings.materialization>0&&form>0&&form<1;particles.renderOrder=beam.renderOrder+1;
+ });
+ const total=exit?exit.total:plan.total;
+ $('step').textContent=name;$('scene-name').textContent=exit?(exit.count===1?'One tool beams out':'A group beams out'):'One complete arrival';$('clock').textContent=`${Math.min(elapsed,total).toFixed(2)} s`;$('progress').style.width=(started?clamp(elapsed/total)*100:0)+'%';$('scrub').value=started?clamp(elapsed/total):0;
+ const curve=entries.get('slideEasing').choices.find(([key])=>key===settings.slideEasing)[1];
+ $('route').textContent=exit?`${exit.count===1?'One tool':`${exit.count} tools`} · ${exit.total.toFixed(2)} s beam out`:`${curve}${path.overshoots&&path.share===0?' · clearance fallback':''} · ${plan.slideSeconds.toFixed(2)} s disk slide`;
+ for(const id of ['spawn','delete-tool','delete-group'])$(id).disabled=started&&!completed;
+ return {step,name,brightness,height,transport,position,opacity,plan,path,exit,total};
+}
+function draw(){updateCamera();updateState();renderer.render(scene,camera);}
+function advance(seconds,render=true){clockTime+=seconds;if(started&&!completed)elapsed+=seconds;if(render)draw();else updateState();}
+function setPaused(value){paused=value;$('pause').textContent=paused?'Resume':'Pause';$('pause').setAttribute('aria-pressed',String(paused));}
+function reset(){started=false;completed=false;elapsed=clockTime=0;history=[];draw();}
+function start(next=mode){mode=next;reset();started=true;draw();}
+function syncTiming(){
+ const plan=schedule();
+ Object.assign(settings,{spawnSeconds:plan.total,beamAppearSeconds:plan.ramp,toolFadeSeconds:plan.toolFade,beamDisappearSeconds:plan.disappear,slideSeconds:plan.slideSeconds});
+ const [appear,clear,end]=settings.deleteTimes;
+ Object.assign(settings,{deleteSeconds:end+settings.beamLiftSeconds,deleteAppearSeconds:appear,deleteFadeSeconds:clear-appear,deleteDisappearSeconds:end-clear});
+ for(const key of ['spawnSeconds','beamDropSeconds','beamAppearSeconds','toolFadeSeconds','beamDisappearSeconds','slideSeconds','beamTimes','glideTimes','fadeSeconds','riseSeconds','holdSeconds','deleteSeconds','deleteAppearSeconds','deleteFadeSeconds','deleteDisappearSeconds','deleteTimes','beamLiftSeconds','deleteStagger'])syncControl(key);
+}
+function set(key,value){
+ const entry=entries.get(key);if(!entry)throw new Error('Unknown PANEL setting: '+key);
+ const previous=schedule(),previousDelete=settings.deleteTimes[2]+settings.beamLiftSeconds;
+ if(entry.kind==='select'){if(!entry.choices.some(([key])=>key===value))throw new Error('Invalid disk slide curve.');settings[key]=value;}
+ else if(entry.kind==='color'){if(!/^#[0-9a-f]{6}$/i.test(value))throw new Error('Invalid color.');settings[key]=value;}
+ else if(Array.isArray(entry.value)){if(!Array.isArray(value)||value.length!==entry.value.length||value.some(v=>!Number.isFinite(v)))throw new Error('Invalid vector setting.');settings[key]=value.map((v,i)=>Math.max(entry.min[i],Math.min(entry.max[i],v)));}
+ else{if(!Number.isFinite(value))throw new Error('Invalid number setting.');settings[key]=Math.max(entry.min,Math.min(entry.max,value));}
+ if(key==='spawnSeconds'){
+  const scale=settings.spawnSeconds/previous.total;
+  for(const part of ['fadeSeconds','riseSeconds','holdSeconds','beamDropSeconds'])settings[part]*=scale;
+  for(const part of ['beamTimes','glideTimes'])settings[part]=settings[part].map(seconds=>seconds*scale);
+ }else if(['beamAppearSeconds','toolFadeSeconds','beamDisappearSeconds'].includes(key)){
+  const appear=key==='beamAppearSeconds'?settings[key]:previous.ramp;
+  const fade=key==='toolFadeSeconds'?settings[key]:previous.toolFade;
+  const disappear=key==='beamDisappearSeconds'?settings[key]:previous.disappear;
+  settings.beamTimes=[appear,appear+fade,appear+fade+disappear];
+ }else if(key==='deleteSeconds'){
+  const scale=previousDelete>0?settings.deleteSeconds/previousDelete:0;
+  if(previousDelete>0){settings.deleteTimes=settings.deleteTimes.map(seconds=>seconds*scale);settings.beamLiftSeconds*=scale;}
+  else{settings.deleteTimes=[settings.deleteSeconds*.6/2.75,settings.deleteSeconds*1.6/2.75,settings.deleteSeconds*2.4/2.75];settings.beamLiftSeconds=settings.deleteSeconds*.35/2.75;}
+ }else if(['deleteAppearSeconds','deleteFadeSeconds','deleteDisappearSeconds'].includes(key)){
+  const appear=settings.deleteAppearSeconds,clear=appear+settings.deleteFadeSeconds;
+  settings.deleteTimes=[appear,clear,clear+settings.deleteDisappearSeconds];
+ }else if(key==='slideSeconds'){
+  const proportion=previous.slideSeconds>0?previous.depart/previous.slideSeconds:2/3;
+  settings.glideTimes=[settings.slideSeconds*proportion,settings.slideSeconds*(1-proportion)];
+ }
+ if(key==='beamTimes'||key==='deleteTimes'){const times=settings[key];times[1]=Math.max(times[0],times[1]);times[2]=Math.max(times[1],times[2]);}
+ if(key==='glintHeights')settings.glintHeights.sort((a,b)=>a-b);
+ if(key==='segments')settings.segments=Math.round(settings.segments);
+ if(key==='glintShape')settings.glintShape[0]=Math.round(settings.glintShape[0]);
+ syncControl(key);syncTiming();applyScene();
+ if(entry.apply==='camera'){orbit=[...settings.view];resize();}
+ else if(entry.apply==='sequence'||entry.apply==='geometry')reset();
+ else{if(key.startsWith('page')||['compactLayout','disabledOpacity','renderQuality'].includes(key))resize();else draw();}
+}
+function snapshot(){const state=updateState();return {mode,step:state.step,elapsed,clockTime,paused,started,completed,history:history.map(event=>({...event})),toolVisible:tool.visible,toolParts:tool.children.map(part=>({name:part.name,visible:part.visible,opacity:part.material.opacity,transparent:part.material.transparent,depthWrite:part.material.depthWrite,scale:part.scale.toArray()})),disk:disk.position.toArray(),destination:[0,settings.diskSize[1]/2,state.path.distance],beamSize:beamSize(),cylinder:{visible:column.visible,brightness:state.brightness,height:state.height,transport:state.transport,sweep:uniforms.uSweep.value,sweepDir:uniforms.uSweepDir.value,baseY:column.position.y-column.scale.y/2},route:{...state.path},schedule:{...state.plan},deletePlan:state.exit&&structuredClone(state.exit),tools:tools.map(group=>({name:group.name,x:group.position.x,visible:group.visible,opacity:group.children.map(part=>part.material.opacity)})),exits:exits.map(({own,beam,shell})=>({visible:beam.visible,shell:shell.visible,brightness:own.uBrightness.value,sweep:own.uSweep.value,sweepDir:own.uSweepDir.value,form:own.uForm.value,axis:own.uAxis.value.toArray()})),camera:camera.position.toArray(),renderer:renderer.info.render,settings:structuredClone(settings)};}
+window.poc={ready:true,PANEL,settings,scene,tool,tools,exits,disk,column,shell,particles,camera,renderer,start:()=>start('spawn'),replay:()=>start(),deleteTool:()=>start('delete'),deleteGroup:()=>start('group'),reset,pause:()=>setPaused(true),resume:()=>setPaused(false),set,draw,snapshot,advance,seek(time,render=true){setPaused(true);started=true;completed=false;elapsed=Math.max(0,time);clockTime=elapsed;history=[];if(render)draw();else updateState();},resetSettings(){Object.assign(settings,structuredClone(defaults));orbit=[...settings.view];applyScene();buildPanel();syncTiming();reset();resize();}};
+$('spawn').onclick=()=>start('spawn');$('replay').onclick=()=>start();$('delete-tool').onclick=()=>start('delete');$('delete-group').onclick=()=>start('group');$('pause').onclick=()=>setPaused(!paused);$('reset').onclick=()=>window.poc.resetSettings();
+$('scrub').addEventListener('input',event=>window.poc.seek(Number(event.target.value)*sequenceTotal()));
+let pointer=null;
+renderer.domElement.addEventListener('pointerdown',event=>{pointer={id:event.pointerId,x:event.clientX,y:event.clientY};renderer.domElement.setPointerCapture(event.pointerId);});
+renderer.domElement.addEventListener('pointermove',event=>{if(!pointer||event.pointerId!==pointer.id)return;orbit[0]-=(event.clientX-pointer.x)*settings.cameraInput[0];orbit[1]=Math.max(settings.pitchLimits[0],Math.min(settings.pitchLimits[1],orbit[1]+(event.clientY-pointer.y)*settings.cameraInput[0]));pointer.x=event.clientX;pointer.y=event.clientY;draw();});
+renderer.domElement.addEventListener('pointerup',()=>pointer=null);renderer.domElement.addEventListener('pointercancel',()=>pointer=null);
+renderer.domElement.addEventListener('wheel',event=>{event.preventDefault();orbit[2]=Math.max(settings.zoomLimits[0],Math.min(settings.zoomLimits[1],orbit[2]*Math.exp(event.deltaY*settings.cameraInput[1])));draw();},{passive:false});
+window.addEventListener('keydown',event=>{if(event.target.closest('input,select,button,summary'))return;if(event.code==='Space'){event.preventDefault();setPaused(!paused);}if(event.code==='KeyR')start();});
+window.addEventListener('resize',resize);
+syncTiming();applyScene();resize();draw();
+let frameRequest=0;
+function frame(now){if(window.frameElement?.hidden){frameRequest=0;return;}const delta=(now-lastFrame)/1000;lastFrame=now;if(!paused)advance(delta*settings.timeScale);frameRequest=requestAnimationFrame(frame);}
+function syncLoop(){if(document.hidden||window.frameElement?.hidden){cancelAnimationFrame(frameRequest);frameRequest=0;}else if(!frameRequest){frameRequest=requestAnimationFrame(now=>{lastFrame=now;frame(now);});}}
+document.addEventListener('visibilitychange',syncLoop);
+addEventListener('message',event=>{if(event.origin===location.origin&&event.data==='console-shown')syncLoop();});
+syncLoop();
+})();
+</script>
+</body>
+</html>

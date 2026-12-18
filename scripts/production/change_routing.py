@@ -18,7 +18,8 @@ from typing import cast
 
 from scripts.agents import remote
 from scripts.lib import conf
-from scripts.production import delivery_state, record_store, staff, unrouted_alert
+from scripts.production import delivery_state, duty_alert, record_store, staff, unrouted_alert
+from scripts.production.development_roles import base_kind
 from scripts.production.issues import source_paths
 from scripts.production.production_doc import Refusal, production_field
 
@@ -119,7 +120,7 @@ def producer_row(record: staff.StaffSnapshot, identity: staff.StaffId) -> staff.
     producer = record.by_id(identity)
     if producer is None:
         return UnroutedChange(f"No staff record for {identity}")
-    if producer.kind not in ("showrunner", "unit"):
+    if base_kind(producer.kind) not in ("showrunner", "unit"):
         return UnroutedChange(f"Producer {identity} is not a staff unit or showrunner")
     return producer
 
@@ -128,17 +129,17 @@ def _route_producer(record: staff.StaffSnapshot, identity: staff.StaffId) -> Cha
     producer = producer_row(record, identity)
     if isinstance(producer, UnroutedChange):
         return producer
-    if producer.kind == "showrunner":
+    if base_kind(producer.kind) == "showrunner":
         return ShowrunnerOwnChange(producer.id, producer.name)
     parent = producer
     seen: set[staff.StaffId] = set()
-    while parent.kind != "showrunner" and isinstance(parent.parent, staff.ReportsTo) and parent.id not in seen:
+    while base_kind(parent.kind) != "showrunner" and isinstance(parent.parent, staff.ReportsTo) and parent.id not in seen:
         seen.add(parent.id)
         ancestor = record.by_id(parent.parent.id)
         if ancestor is None:
             break
         parent = ancestor
-    if parent.kind != "showrunner":
+    if base_kind(parent.kind) != "showrunner":
         return UnroutedChange(f"No staff showrunner for {producer.name}")
     return StaffRoutedChange(producer.id, parent.id, parent.name)
 
@@ -222,6 +223,20 @@ def _remote_document_route(document: staff.LiveDoc | staff.WrappedDoc, *,
             else ReviewDocumentRoute.REMOTE_LEGACY)
 
 
+class UnroutedAlertPolicy(Enum):
+    SEND_WHEN_UNTRACKED = "send alerts when routing does not track sources"
+    LOG_ONLY = "log without sending alerts"
+
+
+unrouted_alert_policy: UnroutedAlertPolicy = UnroutedAlertPolicy.SEND_WHEN_UNTRACKED
+
+
+def set_unrouted_alert_policy(policy: UnroutedAlertPolicy) -> None:
+    """Set the alert policy for this process."""
+    global unrouted_alert_policy
+    unrouted_alert_policy = policy
+
+
 class StaffRouting:
     """Read fixed producer identities and staff parent edges."""
 
@@ -231,7 +246,9 @@ class StaffRouting:
         self.record: staff.StaffSnapshot = record
         self.runners: dict[staff.StaffId, staff.StaffRow] = {
             row.id: row for row in record.rows if row.kind == "showrunner"}
-        self.runners_by_name: dict[str, staff.StaffRow] = {row.name: row for row in self.runners.values()}
+        self.runners_by_name: dict[str, staff.StaffRow] = {
+            row.name: row for row in record.rows if row.kind == "test_showrunner"}
+        self.runners_by_name.update((row.name, row) for row in self.runners.values())
         self.supplied_documents: dict[str, Path] = dict(documents)
         self.list_documents: dict[str, list[Path]] = {
             name: _list_document_paths(text) for name, text in lists if name not in documents}
@@ -282,7 +299,7 @@ class StaffRouting:
     def documents(self) -> dict[str, Path]:
         """Read candidates for a legacy list that has no owner in its name."""
         return {name: path for name in dict.fromkeys(
-            (*self.supplied_documents, *self.runners_by_name, *self.list_documents))
+            (*self.supplied_documents, *(row.name for row in self.runners.values()), *self.list_documents))
                 if (path := self.production(name)) is not None}
 
     @cached_property
@@ -295,8 +312,20 @@ class StaffRouting:
 
     @cached_property
     def _root(self) -> staff.StaffRow | None:
-        name = routing_setting("review_links", "unrouted_alert_recipient", sources=self.sources)
-        return self.runners_by_name.get(name)
+        if not self.runners:
+            return None
+        key = "unrouted_alert_recipient"
+        duty = duty_alert.parse(key, routing_setting("review_links", key, sources=self.sources))
+        try:
+            holder = staff.duty_holder(self.record, duty)
+            if isinstance(holder, staff.StaffRow) and holder.kind == "showrunner":
+                return holder
+            owner = routing_setting("console", "owner.default", sources=self.sources)
+        except (conf.Unusable, staff.StaffRefused) as error:
+            print(f"staff: {error}", file=sys.stderr)
+            return None
+        member = self.record.resolve_member_reference(owner)
+        return self.runners.get(member.id) if isinstance(member, staff.StaffRow) else None
 
     @cached_property
     def document_lines(self) -> dict[Path, list[str]]:
@@ -352,7 +381,7 @@ class StaffRouting:
             identity = recorded_owner
         if not identity:
             runner = self.runners_by_name.get(list_owner)
-            if runner is not None and runner.kind == "showrunner":
+            if runner is not None:
                 return ShowrunnerOwnChange(runner.id, runner.name)
             return ShowrunnerOwnChange(MissingShowrunner(list_owner), list_owner)
         owner = _route_producer(self.record, staff.StaffId(identity))
@@ -383,18 +412,20 @@ class StaffRouting:
     def unrouted(self, review_list: Path, row: dict[str, str], note: str, producer: str) -> UnroutedChange:
         list_owner = self.list_owner(review_list)
         print(f"staff: {note[0].lower() + note[1:]} (change {list_owner}/{row['#']})", file=sys.stderr)
-        if self.sources is None and not row.get("Verdict") and _is_real_list(review_list, self._configured_folder) and self.record.production:
+        if (unrouted_alert_policy is UnroutedAlertPolicy.SEND_WHEN_UNTRACKED and self.sources is None
+                and not row.get("Verdict") and _is_real_list(review_list, self._configured_folder)
+                and self.record.production):
             root = self._review_root
             if not waits_for_user(review_list, row, root):
                 return UnroutedChange(note + "; no message goes out")
             identity = staff.StaffId(producer)
 
-            def still_unrouted() -> bool:
+            def still_unrouted() -> staff.StaffSnapshot | bool:
                 try:
                     fresh = staff.authority_snapshot()
                 except staff.StaffUnreadable:
                     return True
-                return isinstance(_route_producer(fresh, identity), UnroutedChange)
+                return fresh if isinstance(_route_producer(fresh, identity), UnroutedChange) else False
 
             member = self.record.by_id(identity)
             names = (member.name if member is not None else producer,)

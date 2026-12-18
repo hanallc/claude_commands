@@ -1,4 +1,5 @@
 """Prepare every change once, with staff tabs and local browser navigation."""
+# pyright: reportImportCycles=false
 from __future__ import annotations
 
 import hashlib
@@ -20,13 +21,13 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 from scripts.lib import conf, urgency
 from scripts.lib.user_zone import shown_time, user_zone
-from scripts.production import change_review, change_routing, next_item, staff, update_registration
+from scripts.production import change_review, change_routing, list_exchange, next_item, staff, update_registration
 from scripts.production.update_registration import question_relay as question_relay
 from scripts.production.production_doc import Production, Refusal as ProductionRefusal
-from scripts.production.issues import frontmatter, source_paths
+from scripts.production.issues import source_paths
 from scripts.production.change_routing import UnavailableProduction
 from scripts.rebuild import need
-from scripts.review_links import change_page, console, new_item_dialog, page_frame, page_version, question_record, review_events
+from scripts.review_links import change_page, console, item_links, new_item_dialog, page_frame, page_version, question_record, review_events
 from scripts.review_links import review_items, review_save_bug, review_submissions, staff_names
 from scripts.review_links.change_page import ReviewBrowser as ReviewBrowser
 from scripts.statusline import rebuild_row
@@ -44,6 +45,8 @@ class WaitingChange:
     row: dict[str, str]
     slots: change_page.DeliverySlots = change_page.DeliverySlots(change_page.NoDelivery(), change_page.NoDelivery())
     anomaly: str = ""
+    failed: bool = False
+
     @property
     def question(self) -> change_page.NoQuestion | change_page.OpenQuestion | change_page.AnsweredQuestion:
         return self.slots.question
@@ -68,7 +71,7 @@ class WaitingQuestion:
 def question_key(record: update_registration.QuestionRecord) -> str:
     if "review_submission" in record.item:
         return update_registration.open_item_key(record)
-    return "question/" + record.owner + "/" + record.path.name
+    return update_registration.staff_question_source_key(record)
 
 
 def question_order(questions: list[WaitingQuestion]) -> list[WaitingQuestion]:
@@ -199,12 +202,12 @@ def prepare(browser: ReviewBrowser, status: change_page.DeliveryStatus, *,
     if isinstance(settings, conf.UseConfiguredValue):
         settings = conf.read("review_links")
     delivery = status.read_view()
-    sources = review_items.ReviewSourceStamps(review_save_bug.file_source_failure)
+    sources = review_items.ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
     folder = change_review.lists_directory()
     snapshots: dict[Path, change_review.ReviewListSnapshot] = {}
-    with review_items.guard_source(folder, sources):
+    with review_items.guard_source(folder, sources, reports_load=True):
         for path in source_paths(folder, change_review.PREFIX + '*.md', sources=sources):
-            with review_items.guard_source(path, sources):
+            with review_items.guard_source(path, sources, reports_load=True):
                 snapshots[path] = review_items.read_change_list(path, sources)
     routing = change_page.list_routing(snapshots)
     grouped: dict[str, list[WaitingChange]] = {path.stem.removeprefix(change_review.PREFIX): [] for path in snapshots}
@@ -220,11 +223,12 @@ def prepare(browser: ReviewBrowser, status: change_page.DeliveryStatus, *,
             page = (change_page.AssignedReviewPage(path, doc, (row["#"],), row_token(browser, key), owner)
                     if isinstance(doc, Path) else doc)
             target = change_page.ReviewPage(path, path, (row["#"],), "")
-            with review_items.guard_source(status.path(target, row["#"]), sources, entry=row["#"]):
+            with review_items.guard_source(status.path(target, row["#"]), sources, entry=row["#"], reports_load=True):
                 slots = delivery.slots(target, row["#"], sources=sources)
                 grouped.setdefault(tab, []).append(WaitingChange(
                     key, tab, page, row, slots,
-                    owner.note if isinstance(owner, change_routing.UnroutedChange) else ""))
+                    owner.note if isinstance(owner, change_routing.UnroutedChange) else "",
+                    change_page.review_question_failed(status, target, row["#"], slots.question)))
     queues, orders = change_orders(grouped, change_review.PreparedChangeLists(snapshots, routing),
                                   settings.text("changes_first_root"))
     by_key = {item.key: item for items in grouped.values() for item in items}
@@ -232,15 +236,30 @@ def prepare(browser: ReviewBrowser, status: change_page.DeliveryStatus, *,
     changes.extend(item for item in by_key.values() if not item.waiting)
     questions: list[WaitingQuestion] = []
     items = review_items.question_items(routing.record, tuple(routing.document_lines), zone=user_zone(), sources=sources,
-                                        states=(review_items.ReviewState.OPEN,), kinds=(review_items.ReviewType.QUESTION,),
+                                        states=(review_items.ReviewState.OPEN, review_items.ReviewState.WAITING),
+                                        kinds=(review_items.ReviewType.QUESTION,),
                                         document_lines=routing.document_lines)
     for item in items:
         source = item.source
         if not isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
             continue
         question = source.record
-        if question.status != "open" or "followup" in question.item:
+        if question.status != "open":
             continue
+        if (pending := question.item.get("followup")) is not None:
+            if update_registration.list_question_path(question.path):
+                continue
+            from scripts.review_links.answer_sources import saved_question_conversation
+            conversation = saved_question_conversation(question, sources)
+            if conversation is None:
+                continue
+            ask = next((message for message in reversed(conversation.messages)
+                        if message.recipient is not None and message.id not in conversation.cancelled
+                        and message.action is list_exchange.ConversationAction.ASK), None)
+            if ask is None or ask.words != pending["text"] or (reply := conversation.replies().get(ask.id)) is None:
+                continue
+            question = replace(question, item=question.item.copy())
+            update_registration.answer_followup(question.item, reply.words)
         owner = routing.record.by_id(question.owner)
         scope: Path | staff.StaffRow | update_registration.QuestionOwnerUnavailable
         if owner is not None and owner.kind == "producer":
@@ -309,9 +328,11 @@ def change_receiver_controls(receivers: Mapping[str, page_frame.SendReceiver]) -
 def section(change: WaitingChange, feedback_rows: int, members: staff.StaffSnapshot | None = None, *,
             names: staff_names.StaffNames | None = None) -> str:
     page, row = change.page, change.row
-    shown = change_review.display_id(row, change.tab)
+    shown = change_page.item_number(row) or row.get('Change', '')
     anomaly = f"<p>{html.escape(change.anomaly)}</p>" if change.anomaly else ""
-    question = change_page.question_html(change.question, names=names)
+    showrunner = (names.showrunner_kind(page.owner.showrunner_recipients)
+                  if names is not None and isinstance(page, change_page.AssignedReviewPage) else "showrunner")
+    question = change_page.question_html(change.question, failed=change.failed, names=names, showrunner=showrunner)
     attributes = (f'hidden data-type="changes" data-key="{html.escape(change.key)}" '
                   + f'data-shown="{html.escape(shown)}" data-tab="{html.escape(change.tab)}" '
                   + f'data-pending="{str(change.waiting).lower()}"')
@@ -319,10 +340,11 @@ def section(change: WaitingChange, feedback_rows: int, members: staff.StaffSnaps
         content = f'''<h1>{html.escape(row.get('Change', ''))}</h1>
 <h2>Proof</h2>{change_page.review_html(row.get(change_review.CHECK, ''))}
 {anomaly}{question}<p>{html.escape(page.reason)}</p>
-{change_page.change_details(row, shown)}'''
+{change_page.change_details(row)}'''
     else:
-        form = change_page.answer_form(page, change_page.AnswerNotice(row["#"]), feedback_rows).replace(
-            '<form method="post">', f'<form method="post" action="{change_page.PAGE_NAME}">') if change.waiting else ""
+        retry = change.failed and not change.slots.validation_requested and not row.get("Verdict")
+        form = change_page.answer_form(page, change_page.AnswerNotice(row["#"]), feedback_rows, ask_only=retry).replace(
+            '<form method="post">', f'<form method="post" action="{change_page.PAGE_NAME}">') if change.waiting or retry else ""
         controls = ""
         if members is not None and form:
             controls = change_receiver_controls(change_receivers(page.owner, members))
@@ -330,7 +352,7 @@ def section(change: WaitingChange, feedback_rows: int, members: staff.StaffSnaps
 <h2>{'Proof' if row.get(change_review.KIND) == 'Read only' else 'How to check'}</h2>
 {change_page.review_html(row.get(change_review.CHECK, ''))}
 {anomaly}{question}<p role="status" data-save-state hidden></p>{controls}{form}
-{change_page.change_details(row, shown, validating=change.slots.validation_requested)}'''
+{change_page.change_details(row, validating=change.slots.validation_requested)}'''
     return f'<section {attributes}>' + change_page.change_content(row, content) + '</section>'
 
 
@@ -440,6 +462,9 @@ def question_text(item: update_registration.OutstandingItem) -> tuple[str, str]:
             return title.strip(), context.strip()
         first = SENTENCE_END.split(title, maxsplit=1)
         return first[0], "\n\n".join(part for part in (*first[1:], context.strip()) if part)
+    if "permission_refusals" in item:
+        lead, _, context = text.partition("\n")
+        return lead.strip(), context.strip("\r\n")
     question = SENTENCE_END.split(text[:text.index("?") + 1])[-1] if "?" in text else ""
     if question:
         before, _, after = text.partition(question)
@@ -512,23 +537,42 @@ def text_sections(text: str, *, reviewed: bool = False) -> tuple[str, str]:
     return body, choice_list(choices)
 
 
-def question_parts(item: update_registration.OutstandingItem) -> tuple[str, str]:
+def _refusal_command(context: str) -> tuple[str, str]:
+    """Render the indented command before splitting the remaining text into sections."""
+    context = context.replace("\r\n", "\n").replace("\r", "\n")
+    command, _, rest = context.partition("\n\n")
+    lines = command.splitlines()
+    if lines and all(line.startswith("    ") for line in lines):
+        return page_frame.copy_code_block("\n".join(line[4:] for line in lines)), rest
+    return "", context
+
+
+def question_parts(item: update_registration.OutstandingItem, *,
+                   targets: Mapping[int, item_links.ItemLinkTarget] = item_links.NO_ITEM_TARGETS,
+                   location: item_links.ItemLinkLocation = item_links.ItemLinkLocation.STUDIO_PAGE) -> tuple[str, str]:
     """Return the question body and its choice buttons; a question stored as one text shows in sections."""
     if "parts" not in item:
         _, context = question_text(item)
+        command, context = _refusal_command(context) if "permission_refusals" in item else ("", context)
         body, choices = text_sections(context, reviewed="reviewed" in item)
-        return body + followup_sections(item), choices
-    parts = item["parts"]
-    same = parts["ask"].strip().rstrip("?.").casefold() == item["text"].strip().rstrip("?.").casefold()
-    body = "" if same else page_frame.render_code_blocks(
-        parts["ask"], lambda part: f'<p class="question-ask">{change_page.inline_html(part)}</p>')
-    if parts["context"].strip():
-        body += '<h2>Context</h2>' + question_paragraphs(parts["context"])
-    if parts["items"]:
-        body += item_list(parts["items"])
-    if parts["recommend"].strip():
-        body += '<h2>Recommended</h2>' + change_page.review_text_html(parts["recommend"], inline=True)
-    return body + followup_sections(item), choice_list(parts["choices"])
+        body = command + body
+    else:
+        parts = item["parts"]
+        same = parts["ask"].strip().rstrip("?.").casefold() == item["text"].strip().rstrip("?.").casefold()
+        body = "" if same else page_frame.render_code_blocks(
+            parts["ask"], lambda part: f'<p class="question-ask">{change_page.inline_html(part)}</p>')
+        if parts["context"].strip():
+            body += '<h2>Context</h2>' + question_paragraphs(parts["context"])
+        if parts["items"]:
+            body += item_list(parts["items"])
+        if parts["recommend"].strip():
+            body += '<h2>Recommended</h2>' + change_page.review_text_html(parts["recommend"], inline=True)
+        choices = choice_list(parts["choices"])
+    body += followup_sections(item)
+    if targets:
+        body = item_links.link_html(body, targets.get, location)
+        choices = item_links.link_html(choices, targets.get, location)
+    return body, choices
 
 
 ANSWER_HELP = "A choice fills this. Edit it or write your own. Nothing sends until you press Answer."
@@ -676,7 +720,8 @@ def render_rebuilds() -> bytes:
     completed = need.read_completed_needs(damaged)
     rebuilds = rebuild_list(rebuild_row.read(config), rebuild_row.read_recorded_changes(config), staff.snapshot(),
                             completed, damaged)
-    return change_page.document(REBUILD_STYLE + '<h1 class="page-title">Rebuilds needed</h1>' + rebuilds, "Rebuilds needed")
+    return page_frame.complete_detail(change_page.document(
+        REBUILD_STYLE + '<h1 class="page-title">Rebuilds needed</h1>' + rebuilds, "Rebuilds needed"))
 
 
 def render(browser: ReviewBrowser, status: change_page.DeliveryStatus) -> bytes:
@@ -715,7 +760,7 @@ def render(browser: ReviewBrowser, status: change_page.DeliveryStatus) -> bytes:
                + '<p hidden data-empty></p><div class="navigation"><button type="button" data-next hidden>Skip for now</button></div>'
                + '<noscript>Enable JavaScript to review items and use Skip for now.</noscript></div>'
                + '<script>const initial=' + json.dumps(browser.initial).replace('<', '\\u003c') + ';' + SCRIPT + '</script>')
-    return page_frame.rendered(change_page.document(content, change_page.TITLES[kind]), started, read_at)
+    return page_frame.complete_detail(page_frame.rendered(change_page.document(content, change_page.TITLES[kind]), started, read_at))
 
 
 PAGE_STYLE = """<style>[hidden]{display:none!important}
@@ -819,17 +864,15 @@ def submit(browser: ReviewBrowser, body: str, status: change_page.DeliveryStatus
 def question_message(outcome: change_page.QuestionOutcome, production: str, text: str, unit: str, words: str,
                      key: str = "") -> str:
     """The message the asker gets for an answer, a follow-up or a skip."""
+    if outcome == "question":
+        return change_page.review_ask_text(text, unit, words) + change_page.ASK_REPLY_HEADING + change_page.reply_command(key)
     lead = {"answer": "From the user (via the review page): ",
             "followup": "From the user (via the review page), a follow-up on your question: ",
-            "question": "From the user (via Review), Ask question: ",
             "feedback": "From the user (via Review), feedback sent: ",
             "skip": "From the user (via the review page), skipped for now; it stays open at the end of the list: "}[outcome]
     message = lead + text + (f"\nFor: {unit}" if unit else "")
     if outcome in ("answer", "feedback"):
         return message + "\n" + words
-    if outcome == "question":
-        return (message + "\n" + words.strip() + "\nAnswer with this command:\n"
-                + change_page.reply_command(key))
     if outcome == "followup":
         return (message + "\n" + words.strip() + "\nReply with this command; the question then returns to the user with your reply:\n"
                 + f"~/.claude/scripts/lib/py ~/.claude/scripts/production/update_registration.py reply --production {shlex.quote(production)} "
@@ -867,7 +910,7 @@ def save_outcome(production: update_registration.QuestionScope, question: Waitin
     """Answer, send a follow-up or move the question to the end of its queue; return whom the message goes to."""
     text = question.record.item["text"]
     if outcome in ("answer", "feedback"):
-        return update_registration.answer(production, text, identities=identities, only_open=True)
+        return update_registration.answer(production, text, identities=identities, only_open=True, from_review=True)
     if outcome == "question":
         return update_registration.followup(production, text, words, identities=identities, recipient=question.owner)
     if outcome == "followup":
@@ -885,12 +928,12 @@ def skip_question(production: update_registration.QuestionScope, question: Waiti
 
 
 def save_checked_queue_outcome(route: QuestionRoute, question: WaitingQuestion, outcome: change_page.QuestionOutcome,
-                               words: str, recipient: staff.StaffId) -> None:
+                               words: str, recipient: staff.StaffId) -> change_page.SavedNativeAsk | None:
     """Save the selected queue record with its checked route."""
     production = route.production
     if outcome == "skip":
         skip_question(production, question)
-        return
+        return None
     if outcome in ("answer", "feedback"):
         asker = update_registration.question_member(production, question.record.item, route.identities)
 
@@ -900,10 +943,13 @@ def save_checked_queue_outcome(route: QuestionRoute, question: WaitingQuestion, 
 
         _ = update_registration.write_selected_item(
             question.record, production, "answer", lambda item, moment: item.update(asked_by=asker.id),
-            close=True, history=record_result)
-        return
+            close=True, history=record_result, closed_by="nate", answer_words=words)
+        return None
+
+    ask: change_page.SavedNativeAsk | None = None
 
     def record_followup(item: update_registration.OutstandingItem, now: datetime) -> None:
+        nonlocal ask
         if "followup" in item:
             text = question.record.item["text"]
             raise update_registration.RegistrationFailure("followup", f"{text}: a follow-up already waits for the asker's reply")
@@ -911,8 +957,14 @@ def save_checked_queue_outcome(route: QuestionRoute, question: WaitingQuestion, 
         item["followup"] = update_registration.PendingFollowup(
             text=words.strip(), sent=now.strftime("%Y-%m-%dT%H:%M"), recipient=recipient)
         item["waiting_why"] = reason
+        if outcome == "question":
+            events = review_events.decode(item.get("review_log", ""))
+            event = update_registration.question_review_event(item, now, "nate", "question: " + words)
+            item["review_log"] = review_events.encode((*events, event))
+            ask = change_page.SavedNativeAsk(len(events), words.strip())
 
     _ = update_registration.write_selected_item(question.record, production, "followup", record_followup)
+    return ask
 
 def save_question_record(production: update_registration.QuestionScope, question: WaitingQuestion,
                          outcome: change_page.QuestionOutcome, words: str,
@@ -928,7 +980,7 @@ def save_question_record(production: update_registration.QuestionScope, question
         records = update_registration.selected_question_records([question.record.path], (), None, owner=question.owner)
         if not records or records[0].owner != question.owner or records[0].status != 'open':
             raise review_items.ReviewRecordChanged('This question is no longer open.')
-        current = records[0]
+        current = replace(records[0], check_owner=question.record.check_owner)
         item = current.item
         pending = item.get('followup')
         if pending != question.record.item.get('followup'):
@@ -943,7 +995,8 @@ def save_question_record(production: update_registration.QuestionScope, question
             for event in ('Superseded followup: '+pending['text'], superseded):
                 events = review_events.append(events, review_events.ReviewLog(now, 'nate', event))
         if outcome in ('answer', 'feedback'):
-            current = replace(current, status='closed')
+            current.item["closed_by"] = "nate"
+            current = replace(current, status="closed", answer_words=words)
         elif outcome in ('followup', 'question'):
             assert isinstance(recipient, str)
             reason = review_events.require_waiting_why(words)
@@ -954,7 +1007,8 @@ def save_question_record(production: update_registration.QuestionScope, question
             raise change_page.AnswerRefused('choose an action on this card')
         label = 'feedback sent' if outcome == 'feedback' else outcome
         item['review_log'] = review_events.encode(review_events.append(
-            events, review_events.ReviewLog(now.astimezone(user_zone()), 'nate', label+': '+words)))
+            events, update_registration.question_review_event(item, now, 'nate', label+': '+words)))
+        # TEMPORARY: removed in List 2973 phase 2
         update_registration.write_question_record(current, assign_id=True, before_write=before_write)
         if current.status == 'closed':
             with review_items.after_store_write(question.key):
@@ -1080,9 +1134,11 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
     saved: change_page.StoredUserAnswer = {"saved": False, "source": str(question.record.path), "production": str(document),
         "owner": question.owner, "question": item["text"], "answer": answer, "message": message, "kind": outcome}
     page = change_page.UserQuestionPage(question.record.path, document, (question.record.path.stem,), "", saved)
+    queue_save = isinstance(save, QuestionQueueSave)
+    canonical_save = not queue_save or ("permission_refusals" in item and outcome in ("answer", "feedback"))
     # The delivery lock prevents startup recovery from reading an answer during its save.
     with status.locked():
-        if isinstance(save, QuestionQueueSave) and frontmatter(question.record.path).get("status") != ["open"]:
+        if queue_save and update_registration.read_question_record(question.record.path, question.owner).status != "open":
             raise change_page.QuestionAnswerRefused("this question is no longer open; refresh the page")
         previous_page = status.metadata_page(page)
         previous_slots = status.slots(page, page.rows[0])
@@ -1094,21 +1150,24 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
             status.write_slots(page, page.rows[0], slots)
             status.request_attempts[attempt] = change_page.AttemptOwnership(status.path(page, page.rows[0]), "claimed")
 
+        ask: change_page.SavedNativeAsk | None = None
         try:
-            if not isinstance(save, QuestionQueueSave):
-                save_question_record(production, question, outcome, words, save, before_write=claim_delivery,
-                                     recipient=recipient)
+            if canonical_save:
+                selected = SelectedQuestionSave() if isinstance(save, QuestionQueueSave) else save
+                save_question_record(production, question, outcome, words, selected,
+                                     before_write=claim_delivery, recipient=recipient)
             else:
                 claim_delivery()
-                if checked_route:
-                    save_checked_queue_outcome(route, question, outcome, words, recipient)
+                if checked_route or outcome == "question" or update_registration.list_question_path(question.record.path):
+                    tracked = replace(question, record=replace(question.record, delivery_id=page.saved.get("question_id", "")))
+                    ask = save_checked_queue_outcome(route, tracked, outcome, words, recipient)
                 else:
                     saved_relay = save_outcome(production, question, outcome, words, identities)
                     recipient = question_receiver(question.owner, outcome, saved_relay)
         except BaseException as error:
             try:
                 if attempt in status.request_attempts:
-                    if not isinstance(save, QuestionQueueSave):
+                    if canonical_save:
                         status.write_slots(previous_page, page.rows[0], previous_slots)
                     else:
                         status.clear_locked(page, page.rows[0], status.slots(page, page.rows[0]), "verdict")
@@ -1119,15 +1178,15 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
             raise
         intent = replace(intent, recipients=(recipient,))
         page = replace(page, saved={**saved, "saved": True})
-        status.mark_review_saved(page, page.rows[0], replace(slots, verdict=intent), intent)
-        if isinstance(save, QuestionQueueSave) and outcome != "skip":
+        status.mark_review_saved(page, page.rows[0], replace(slots, verdict=intent), intent, saved_ask=ask)
+        if not canonical_save and outcome not in ("skip", "question"):
             with review_items.after_store_write(question.key):
-                update_registration.record_review_log(question.record.path,
-                    ('feedback sent' if outcome == 'feedback' else outcome)+": "+words, owner=question.owner)
+                label = "feedback sent" if outcome == "feedback" else outcome
+                update_registration.record_review_log(question.record.path, label + ": " + words, owner=question.owner)
     return change_page.MessageDelivery(page, page.rows[0], (recipient,), message, attempt, (question.owner,)), answer
 
 
-SCRIPT = (page_frame.REFRESH_SCRIPT + page_frame.MOTION_SCRIPT + page_frame.ACTION_STATUS_SCRIPT
+SCRIPT = (page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.MOTION_SCRIPT + page_frame.ACTION_STATUS_SCRIPT
           + page_frame.HELD_SEND_SCRIPT) + r'''
 let content=document.querySelector('[data-review-content]');
 const motion=createCardMotion(()=>content);
@@ -1156,7 +1215,7 @@ function bindReceivers(row,form){
 async function refreshReceivers(row,form){
  const response=await fetch(location.href,{cache:'no-store'});
  if(!response.ok) return;
- const page=new DOMParser().parseFromString(await response.text(),'text/html');
+ const page=new DOMParser().parseFromString(await readCompleteDetail(response),'text/html');
  const fresh=page.querySelector('section[data-key="'+CSS.escape(row.dataset.key)+'"]');
  const freshForm=fresh?.querySelector('form');
  if(!freshForm || !form.isConnected) return;
@@ -1368,7 +1427,7 @@ async function refreshPage(supersede=false,current=()=>true,pauseForTyping=()=>{
  try{
   const response=await fetch(location.href,{cache:'no-store'});
   if(!response.ok) throw new Error('HTTP '+response.status);
-  const markup=await response.text();
+  const markup=await readCompleteDetail(response,'The page has no review list.');
   const pause=pauseForTyping();
   if(pause) await pause;
   if(!current()) return;

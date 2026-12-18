@@ -5,92 +5,32 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/models_config.sh"
 
-# Unique skill names (the functions in [assignments]), sorted.
 list_skills() {
-    local assignment key seen=""
-    while IFS= read -r assignment; do
-        key="${assignment%%=*}"
-        key="${key%%.*}"
-        case " $seen " in
-            *" $key "*) continue ;;
-        esac
-        seen="$seen $key"
-        echo "$key"
-    done < <(_models_config_section_values assignments) | sort
+    local task
+    {
+        printf '%s\n' cli
+        for task in $(_agents_shadowed_tasks); do
+            printf '%s\n' "${task%%.*}"
+        done
+    } | sort -u
 }
 
-# usage [function] — with a function, the examples use that function's real
-# subtasks and current agent so they are copy-pasteable.
 usage() {
-    local fn="${1:-}" switched="${2:-}"
-    local ex_fn="direct" ex_other="claude" ex_row="direct.review"
-    local ex_pair="sol:max" family row_line
-    if [[ -n "$switched" ]]; then
-        [[ "$switched" == "codex" ]] && ex_other="claude" || ex_other="codex"
-    fi
-    if [[ -n "$fn" ]]; then
-        family="$(_models_registry_get assignments "$fn")"
-        if [[ -n "$family" ]]; then
-            ex_fn="$fn"
-            [[ "$family" == "codex" ]] && ex_other="claude" || ex_other="codex"
-            # Take the first row without abandoning the producer mid-write --
-            # a single `read` from a process substitution closes the pipe and
-            # every later printf in it reports a broken pipe. See the note on
-            # _models_registry_get in models_config.sh.
-            row_line="$(_models_config_section_values "$fn.$family")"
-            row_line="${row_line%%$'\n'*}"
-            if [[ -n "$row_line" ]]; then
-                ex_row="$fn.${row_line%%=*}"
-                ex_pair="$(models_config_trim "${row_line#*=}")"
-            fi
-        fi
-    fi
-    cat <<EOF
-Usage: default_models.sh [skills | <function> | <family> | <agent> | <tier>] | <function> <codex|claude|agent|tier> | <function>.<subtask> <agent>[:<effort>|tier]
+    cat <<'EOF'
+Usage: default_models.sh [skills | FUNCTION | FAMILY | AGENT | TIER]
+       default_models.sh FUNCTION FAMILY|AGENT|TIER
+       default_models.sh FUNCTION.TASK AGENT[:EFFORT]|TIER
 
-  (no args)                print every function, its family, and its resolved rows
-                           (word=<family word>, agent=<current slug>)
-  skills                   print the list of configured skills for use with agents
-  <function>               print just that function's rows
-  <family>                 switch every function to the codex or claude family
-  <agent>                  put every function on one agent, keeping each row's
-                           effort; the agent names its family, so this also
-                           switches every function to that family
-  <function> <family>      switch a whole function to the codex or claude family
-                           — the only thing that changes which rows are live.
-  <function> <agent>       put one function on one agent, keeping each row's
-                           effort and switching it to the agent's family
-  <function>.<subtask> <agent>[:<effort>]
-                           edit one row; the agent names its own family, so
-                           naming a dormant family's agent edits that row and
-                           says so rather than erroring. Omit :<effort> to use
-                           the agent CLI default
-  [<function>[.<subtask>]] <tier>
-                           set the codex speed tier for every function, one
-                           function, or one row: fast, flex, default, pace
-                           (codex_pacer.py picks fast or default so the
-                           quota lasts to the next weekly reset), or
-                           inherit (drop the key; a row then follows its
-                           function, a function ~/.codex/config.toml). A wider
-                           level clears the row keys beneath it. Claude rows
-                           never take a tier: Claude fast mode bills extra usage
+Print active roles and CLI tools with no arguments.
+Use skills to list the functions.
+Use FUNCTION to print its model entries.
+Use FAMILY to select that family for roles with an entry.
+Use AGENT to change role models and keep each entry's effort.
+Use FUNCTION.TASK to change one role or CLI model entry.
 
-Examples:
-  default_models.sh $ex_fn
-  default_models.sh $ex_other   # switch every function at once
-  default_models.sh ${ex_pair%%:*}   # every function on one agent, efforts kept
-  default_models.sh $ex_fn $ex_other
-  default_models.sh $ex_row $ex_pair
-  default_models.sh $ex_row ${ex_pair%%:*}   # keep the agent CLI default effort
-  default_models.sh $ex_fn fast   # codex speed tier for one function
-  default_models.sh $ex_row inherit   # the row follows its function's tier
-
-Functions come from [assignments] in config/models.conf.
-CLI subtasks come from config/cli.conf. Other subtasks come from [<function>.<family>].
-[<family>.families] lists model words. [<family>.agents] lists slugs and efforts.
-Codex words select the newest visible cached version with an effort row.
-Function status gives the reason when a word cannot resolve.
-Claude resolves its model words at launch.
+Use fast, flex, default, pace, or inherit to set a Codex tier.
+Use inherit to remove the tier at the selected level.
+Use cli FAMILY to switch CLI tools with an entry for that family.
 EOF
 }
 
@@ -101,67 +41,18 @@ is_tier() {
     return 1
 }
 
-# What a codex row with no registry tier follows.
-codex_config_note() {
-    local tier
-    tier="$(_agents_codex_config_tier)"
-    if [[ -n "$tier" ]]; then
-        printf '~/.codex/config.toml: %s' "$tier"
-    else
-        printf '~/.codex/config.toml, which sets no service_tier'
-    fi
-}
-
-# Whether a tier written for <function> (or <function>.<subtask>) runs today.
-tier_liveness() {
-    local fn="$1" subtask="${2:-}" raw
-    if [[ -n "$subtask" ]]; then
-        raw="$(_agents_active_family "$fn" "$subtask")"
-    else
-        raw="$(_models_registry_get assignments "$fn")"
-    fi
-    if [[ "$raw" == "codex" ]]; then
-        echo "live"
-    else
-        echo "dormant: ${fn}${subtask:+.$subtask} runs on $raw. Make it live with: default_models.sh $fn codex"
-    fi
-}
-
-# Set a tier and print the `#` line that reports it.
 set_tier() {
-    local tier="$1" scope="${2:-}" fn subtask="" dormant=""
+    local tier="$1" scope="${2:-}"
     agents_set_service_tier "$tier" "$scope"
-    if [[ -z "$scope" ]]; then
-        for fn in $AGENT_TIER_FUNCTIONS; do
-            [[ "$(_models_registry_get assignments "$fn")" == "claude" ]] && dormant="$dormant, $fn"
-        done
-        if [[ "$tier" == "inherit" ]]; then
-            echo "# cleared every function's codex tier — codex rows follow $(codex_config_note)"
-        elif [[ -n "$dormant" ]]; then
-            echo "# set codex_service_tier=$tier for every function — dormant for${dormant#,}: they run on claude"
-        else
-            echo "# set codex_service_tier=$tier for every function — live"
-        fi
-        return 0
-    fi
-    fn="${scope%%.*}"
-    [[ "$scope" == *.* ]] && subtask="${scope#*.}"
-    if [[ "$fn" == cli && "$tier" != inherit ]]; then
-        echo "# set cli service tier=$tier for ${subtask:-all CLI tasks} — $(tier_liveness "$fn" "$subtask")"
-    elif [[ "$fn" == cli && -n "$subtask" ]]; then
-        echo "# cleared $scope's tier — it follows $(codex_config_note)"
-    elif [[ "$tier" != "inherit" ]]; then
-        echo "# set [$fn.options] codex_service_tier${subtask:+.$subtask}=$tier — $(tier_liveness "$fn" "$subtask")"
-    elif [[ -z "$subtask" ]]; then
-        echo "# cleared $fn's codex tier — its codex rows follow $(codex_config_note)"
-    elif [[ -n "$(_models_registry_get "$fn.options" codex_service_tier)" ]]; then
-        echo "# cleared $scope's own tier — it follows [$fn.options] codex_service_tier: $(_models_registry_get "$fn.options" codex_service_tier)"
+    if [[ "$tier" == inherit ]]; then
+        printf '# cleared Codex tiers for %s\n' "${scope:-all functions}"
     else
-        echo "# cleared $scope's own tier — it follows $(codex_config_note)"
+        printf '# set Codex service tier=%s for %s\n' "$tier" "${scope:-all functions}"
     fi
 }
 
 default_models_main() {
+local fn row role_key
 if [[ "$#" -eq 0 ]]; then
     agents_list_assignments
     echo ""
@@ -182,28 +73,23 @@ elif [[ "$#" -eq 1 ]]; then
         usage
         exit 0
     fi
-    # A bare family name switches everything; no function is ever named for one.
+    # A bare family name selects the family for each eligible role.
     if _models_config_has_section "$1.agents"; then
-        agents_set_all_assignments "$1"
-        echo "# switched every function to $1"
-        for fn in $AGENT_KEPT_FUNCTIONS; do
-            echo "# kept $fn on $(_agents_pinned_family "$fn"): its only set"
-        done
+        agents_set_all_assignments "$1" --include-roles
+        echo "# selected $1 for roles with a configured entry"
+        printf '%s' "$AGENT_KEPT_ROLE_NOTICES"
         agents_list_assignments
         echo ""
-        usage "" "$1"
+        usage
         exit 0
     fi
-    # A bare agent name puts every function on it; the agent names its family.
+    # A bare model name changes each eligible role model.
     if [[ -n "$(_agents_agent_families_inline "$1")" ]]; then
         agents_set_model "$1"
-        echo "# switched every function to $1 ($AGENT_SWEEP_FAMILY), efforts kept"
-        for fn in $AGENT_KEPT_FUNCTIONS; do
-            echo "# kept $fn on $(_agents_pinned_family "$fn"): its only set"
-        done
+        echo "# selected $1 ($AGENT_SWEEP_FAMILY) for role models and kept their efforts"
         agents_list_assignments
         echo ""
-        usage "" "$AGENT_SWEEP_FAMILY"
+        usage
         exit 0
     fi
     agents_list_function "$1"
@@ -214,16 +100,18 @@ elif [[ "$#" -eq 2 ]]; then
         set_tier "$2" "$1"
         fn="${1%%.*}"
     elif [[ "$1" == *.* ]]; then
-        agents_set_row "$1" "$2"
         fn="${1%%.*}"
-        row="[$fn.$AGENT_ROW_FAMILY] $1"
-        [[ "$fn" != cli ]] || row="cli.${1#*.}.$AGENT_ROW_FAMILY.model"
+        agents_set_row "$1" "$2"
+        if [[ "$fn" == cli ]]; then
+            row="cli.${1#*.}.$AGENT_ROW_FAMILY.model"
+        else
+            role_key="$(agents_role_key "$fn" "${1#*.}")"
+            row="roles.$(_approved_role_display_key "$role_key")"
+        fi
         if [[ "$AGENT_ROW_ACTIVE" == "yes" ]]; then
             echo "# updated $row — live"
         else
-            echo "# updated $row — dormant:" \
-                "$1 runs on $AGENT_ROW_ACTIVE_FAMILY. Make it live with:" \
-                "default_models.sh $fn $AGENT_ROW_FAMILY"
+            echo "# updated $row. $1 uses $AGENT_ROW_ACTIVE_FAMILY."
         fi
     elif ! _models_config_has_section "$2.agents" \
         && [[ -n "$(_agents_agent_families_inline "$2")" ]]; then
@@ -231,7 +119,8 @@ elif [[ "$#" -eq 2 ]]; then
         fn="$1"
         echo "# switched $fn to $2 ($AGENT_SWEEP_FAMILY), efforts kept"
     else
-        agents_set_assignment "$1" "$2"
+        agents_set_assignment "$1" "$2" --include-roles
+        printf '%s' "${AGENT_KEPT_ROLE_NOTICES:-}"
         fn="$1"
     fi
     agents_list_function "$fn"

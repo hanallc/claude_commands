@@ -7,6 +7,7 @@ from scripts.agents import remote
 from pathlib import Path
 
 
+from scripts.lib.groups_file_test_support import fixture_groups_file
 from scripts.lib.test_models_registry import write_registry
 
 from scripts.lib import names, session_folder
@@ -50,7 +51,7 @@ from scripts.herdr.herdr_types import HerdrFailure
 from scripts.production.production_doc import Refusal, read_production
 from scripts.accounts import accounts
 from scripts.whoami.note_file import NumberedAccountLabel, note_name, parse_account_label
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.herdr.fake_herdr import CommandResponse, pane_list
 from scripts.production.add_unit_fake_foreground import FAKE_CLAUDE_PID as FAKE_CLAUDE_PID, fixture_foreground as fixture_foreground
 from scripts.production.fake_unit_host import confirm_tab_close, process as write_process, private_process_registry
@@ -60,7 +61,7 @@ from scripts.agents.test_support import registry_confirmation, ShutdownTestCase
 
 # Script completion deadlines only bound hangs; startup can be slow under load.
 SCRIPT = Path(__file__).with_name("add_unit.py")
-REAL_HERDR_RUN_PROGRAM = herdr.run_program
+REAL_HERDR_RUN_PROGRAM = pane_reader.run_program
 REAL_KILL = os.kill
 ATTACH_SOURCE_PID = 991004
 MARKED_HERDR_PLACE = HerdrPlace("marked-herdr", "w7:p1")
@@ -128,8 +129,8 @@ def fixture_claude_ready(responses: dict[str, CommandResponse | list[CommandResp
     pane_reply = responses[f"{prefix} pane list"]
     assert not isinstance(pane_reply, list)
     report = pane_list(pane_reply["stdout"], ["--session", session], [])
-    panes = herdr.json_object(herdr.decode_object(report, "fixture panes")["result"], "fixture panes")
-    rows = [herdr.json_object(item, "fixture pane") for item in herdr.json_items(panes["panes"], "fixture panes")]
+    panes = pane_reader.json_object(pane_reader.decode_object(report, "fixture panes")["result"], "fixture panes")
+    rows = [pane_reader.json_object(item, "fixture pane") for item in pane_reader.json_items(panes["panes"], "fixture panes")]
     row = next(row for row in rows if row["pane_id"] == pane)
     row["agent_session"] = {"agent": "claude", "kind": "id", "source": "herdr:claude", "value": identity}
     responses[f"{prefix} pane list"] = CommandResponse(code=0, stdout=json.dumps({"result": panes}))
@@ -138,8 +139,8 @@ def fixture_claude_ready(responses: dict[str, CommandResponse | list[CommandResp
     if key not in responses:
         responses[key] = CommandResponse(code=0, stdout=json.dumps({"result": {"agent": ready}}))
     elif isinstance(reply := responses[key], dict) and reply["code"] == 0:
-        report = herdr.json_object(herdr.decode_object(reply["stdout"], "fixture agent")["result"], "fixture agent")
-        agent = herdr.json_object(report["agent"], "fixture agent")
+        report = pane_reader.json_object(pane_reader.decode_object(reply["stdout"], "fixture agent")["result"], "fixture agent")
+        agent = pane_reader.json_object(report["agent"], "fixture agent")
         responses[key] = {**reply, "stdout": json.dumps({"result": {**report, "agent": {**ready, **agent}}})}
 
 
@@ -253,15 +254,15 @@ class ObservedUnitLaunch:
                  model: str = "", autocompact_window: str = "") -> herdr.PromptSubmitOutcome:
         self.case.assertEqual(target, "claude2" if isinstance(request.session, add_unit.ResumedSession) else "")
         self.case.assertEqual((model, autocompact_window), ("", ""))
-        owners = [row for row in staff.find(kind="showrunner")
-                  if row.name == request.production.name]
+        owners = [row for row in staff.find(kind=request.production.owner.kind)
+                  if row.id == request.production.owner.id]
         self.case.assertEqual(len(owners), 1)
-        rows = [row for row in staff.find(kind="unit", parent=owners[0].id)
+        rows = [row for row in staff.find(kind=staff.admission_kind("unit", request.identity.session), parent=owners[0].id)
                 if row.name == request.identity.session]
         self.case.assertEqual(len(rows), 1)
         row = rows[0]
         self.case.assertIsNotNone(row)
-        self.case.assertEqual((row.kind, row.name), ("unit", request.identity.session))
+        self.case.assertEqual(row.name, request.identity.session)
         return self.observe(request, prompt)
 
 class AddUnitTestCase(ShutdownTestCase):
@@ -309,8 +310,6 @@ class AddUnitTestCase(ShutdownTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
-        # The fixture files live in a temporary folder; no test reads their durability on disk.
-        _ = self.enterContext(patch.object(os, "fsync", return_value=None))
         self.staff = StaffTestCase()
         self.addCleanup(self.staff.doCleanups)
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -517,9 +516,9 @@ def submit_command(argv):
             with patch.object(subprocess, "run", execute):
                 return REAL_HERDR_RUN_PROGRAM(argv, timeout, environment=environment)
 
-        _ = self.enterContext(patch.object(herdr, "run_program", run_herdr))
+        _ = self.enterContext(patch.object(pane_reader, "run_program", run_herdr))
         if self.fixture_only_processes:
-            _ = self.enterContext(patch.object(herdr, "session_socket_request", side_effect=self.socket_reply))
+            _ = self.enterContext(patch.object(pane_reader, "session_socket_request", side_effect=self.socket_reply))
         real_popen = cast(Callable[..., subprocess.Popen[str]], subprocess.Popen)
 
         def spawn(argv: list[str], **options: object) -> subprocess.Popen[str] | CompletedAgentCLI:
@@ -541,7 +540,7 @@ def submit_command(argv):
             self.assertEqual(accounts.setup("claude2"), [])
             _ = (accounts.account_dir("claude2") / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "owner@example.com"}, "projects": self.trusted_projects()}))
         _ = self.select_unit_account("claude2")
-        self.prepare_herdr_launch("alpha", "--plan", "docs/plans/given.md")
+        self.prepare_herdr_launch("alpha", "docs/plans/given.md")
 
     def socket_reply(self, session: str, method: str, **params: object) -> dict[str, object]:
         if method != "pane.process_info":
@@ -556,17 +555,17 @@ def submit_command(argv):
         if reply is None:
             raise HerdrFailure("no fixture pane process information")
         assert not isinstance(reply, list)
-        return herdr.json_object(herdr.decode_object(reply["stdout"], "fixture response")["result"], "fixture result")
+        return pane_reader.json_object(pane_reader.decode_object(reply["stdout"], "fixture response")["result"], "fixture result")
 
     def quota_reading(self, login: str, left: float, reset_days: float) -> None:
         with patch.dict(os.environ, self.env):
             stored_room(login, left, datetime.now(timezone.utc) + timedelta(days=reset_days))
 
     def select_unit_account(self, label: str) -> Path:
+        path = fixture_groups_file(Path(self.env["HOME"]))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(json.dumps({"units": label, "showrunners": "claude2"}))
         with patch.dict(os.environ, self.env):
-            path = accounts.groups_file()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            _ = path.write_text(json.dumps({"units": label, "showrunners": "claude2"}))
             return accounts.account_dir(label)
 
     def trusted_projects(self) -> dict[str, dict[str, bool]]:
@@ -606,13 +605,13 @@ def submit_command(argv):
 
     def write_agent_config(self, *, family: str = "claude", director: str = "opus:xhigh",
                            claude_set: bool = True) -> None:
-        overrides: dict[str, dict[str, str | None]] = {
-            "assignments": {"production": family},
-            "production.claude": {"director": director if claude_set else None},
-        }
-        if family == "codex":
-            overrides["production.codex"] = {"director": "gpt-test:high"}
-        _ = write_registry(self.agent_config, overrides)
+        claude = f"claude:{director}" if claude_set else ""
+        unit = ", ".join(profile for profile in ("codex:gpt-test:high" if family == "codex" else "", claude)
+                         if profile)
+        roles = {"unit": unit or None}
+        if not claude_set:
+            roles["showrunner"] = None
+        _ = write_registry(self.agent_config, {"roles": roles})
 
     def production_doc(self, merge_branch: str = "build-followups") -> str:
         return ("# Production\n\n"
@@ -716,16 +715,23 @@ def submit_command(argv):
                 write_files={self.env["FAKE_HERDR_RESPONSES"]: json.dumps(after_stop)})
         _ = Path(self.env["FAKE_HERDR_RESPONSES"]).write_text(json.dumps(responses))
 
+    def use_test_production(self) -> None:
+        """Set the fixture production's kind before a test unit starts."""
+        from scripts.production.staff_test_support import use_test_tree
+
+        with patch.dict(os.environ, self.env):
+            _ = use_test_tree(staff.showrunner_owner(self.production_name))
+
     def prepare_herdr_launch(self, *args: str) -> None:
         parser = argparse.ArgumentParser()
         _ = parser.add_argument("name")
-        for flag in ("plan", "brief", "port", "resume", "attach", "cwd", "restart-note", "session-name", "host-session", "account", "config-dir", "model", "autocompact", "unit-type"):
+        _ = parser.add_argument("remit", nargs="?")
+        for flag in ("port", "resume", "attach", "cwd", "restart-note", "session-name", "host-session", "account", "config-dir", "model", "autocompact", "unit-type"):
             _ = parser.add_argument("--" + flag, type=int if flag == "port" else str)
-        _ = parser.add_argument("--standby", action="store_true")
-        _ = parser.add_argument("--permanent", action="store_true")
         _ = parser.add_argument("--responsibility", action="append", default=[])
         _ = parser.add_argument("--probe", action="store_true")
         _ = parser.add_argument("--source-fallback", action="store_true")
+        _ = parser.add_argument("--code-mode", action="store_true")
         _ = parser.add_argument("--timeout", type=float, default=90)
         parsed = parser.parse_args(args)
         parsed.production = self.production_name
@@ -735,7 +741,7 @@ def submit_command(argv):
             launch = add_unit.UnitLaunch(production=requested.production, branch=requested.branch,
                 worktree=requested.worktree, plan=requested.plan, port=requested.port,
                 session=requested.session, timeout=requested.timeout, responsibilities=requested.responsibilities,
-                unit_type=requested.unit_type,
+                unit_type=requested.unit_type, code_mode=requested.code_mode,
                 identity=add_unit.UnitIdentity(requested.unit, requested.requested_name))
             self.configure_herdr(launch)
         except (Refusal, OSError, ValueError):
@@ -921,7 +927,7 @@ def submit_command(argv):
             patch.dict(os.environ, self.env),
             redirect_stderr(error),
         ):
-            arguments = ["--production", "unused", "alpha", "--plan", "unused"]
+            arguments = ["--production", self.production_name, "alpha", "unused"]
             result = add_unit.main(arguments)
         if result == 0:
             wait.assert_called_once_with(request)
@@ -1022,5 +1028,5 @@ def submit_command(argv):
         """A running unit's window, set as live: its row off the naming pattern and its plan since changed."""
         prior = self.root / "prior-session"
         prior.mkdir(exist_ok=True)
-        return self.successful("trunk", "--plan", "docs/plans/other.md", "--resume", "3001165e-ca76-59c2-9490-878224585fad",
+        return self.successful("trunk", "docs/plans/other.md", "--resume", "3001165e-ca76-59c2-9490-878224585fad",
                                "--cwd", str(prior), "--autocompact", value, *flags)

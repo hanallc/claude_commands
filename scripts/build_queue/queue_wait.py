@@ -11,7 +11,8 @@ import subprocess
 
 from scripts.lib.build_steps import (INTERPRETER, LONG_VALUE_OPTIONS, RECORDED_VERBS,
                                      VERIFY_VERBS, StepJob, StepNames, VerifyCommand, command_job,
-                                     command_script, is_recorded_step, queue_identifier, script_file, verify_command)
+                                     command_script, is_recorded_step, queue_identifier, script_file,
+                                     shell_function, shell_functions, verify_command)
 from scripts.build_queue.admission_jobs import (GATE_JOB_NOT_RECORDED, VERIFY_VERBS as VERIFY_CALL_VERBS,
                                                 GateJobNotRecorded, NotVerifyCall, VerifyCall, VerifyStep)
 from scripts.build_queue.snapshot_codec import RAW_ID, public_queue_text as public_queue_text, row_text, select_queue_name
@@ -148,10 +149,8 @@ def command_programs(argv: Sequence[str]) -> Iterator[Sequence[str]]:
 @cache
 def verify_package_parser() -> str:
     """Read the same package parser that verify.sh uses."""
-    from scripts.lib.shell_test_support import shell_function
-
     script = Path(__file__).resolve().parents[1] / "direct/verify.sh"
-    return shell_function(script.read_text(), "parse_command_arguments") + """
+    return shell_functions(script, "verify_option_takes_value", "parse_command_arguments") + """
 command_help() { :; }
 usage() { :; }
 CMD=$1
@@ -163,14 +162,13 @@ printf '%s' "$VERIFY_PACKAGE"
 
 @cache
 def verify_value_options() -> frozenset[str]:
-    """Read the options that consume two words in the Verify parser."""
+    """Read the options that take a value from verify.sh."""
     try:
-        parser = verify_package_parser()
+        predicate = shell_function(verify_package_parser(), "verify_option_takes_value")
     except (OSError, AssertionError):
         return frozenset()
-    cases = re.finditer(r"^[ \t]+(--[\w-]+(?:\|--[\w-]+)*)\)(.*?);;", parser, re.MULTILINE | re.DOTALL)
-    return frozenset(flag for case in cases if re.search(r"\bshift[ \t]+2\b", case.group(2))
-                     for flag in case.group(1).split("|"))
+    options = re.search(r"^[ \t]+(--[\w-]+(?:\|--[\w-]+)*)\)", predicate, re.MULTILINE)
+    return frozenset(options[1].split("|")) if options else frozenset()
 
 
 def verify_package(step: str, arguments: tuple[str, ...]) -> str:

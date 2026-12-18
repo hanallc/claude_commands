@@ -5,7 +5,7 @@ from __future__ import annotations
 from scripts.agents import remote
 
 from scripts.style.ledger_test_support import add_saved_reservation_path, legacy_overlapping_tickets
-from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, ticket_owner_id, write_style_units
+from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, merged_not_built, ticket_owner_id, write_style_units
 
 import unittest
 import io
@@ -27,7 +27,6 @@ from scripts.style import style_ledger
 from scripts.style import style_reader
 from scripts.style import style_plan
 from scripts.style import mechanical_classes
-from scripts.lib import berth_board
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.style import coverage_report
 from scripts.style import style_proposals
@@ -530,7 +529,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             _ = connection.executemany("UPDATE held_findings SET kind='restructure' WHERE finding_id=?",
                                        [(identity,) for identity in ids])
         ledger.ticket_restore_checkpoint("1")
-        self.assertEqual(len(ledger.ticket_merge("1")), len(ids))
+        self.assertEqual(len(merged_not_built(ledger.ticket_merge("1"))), len(ids))
         self.assertEqual(self.ticket_row("1")[0], "merged")
         rule_file = self.rule_dir / "decision.md"
         _ = rule_file.write_text(rule_file.read_text() + "New requirement after merge.\n")
@@ -1793,7 +1792,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             (local_id, path) for path in self.sources[:2]
         })
 
-    def test_checkpoint_restamps_own_family_verdicts_after_only_ticket_edits_and_refill_does_not_reissue(self) -> None:
+    def test_checkpoint_restamps_own_family_verdicts_after_only_ticket_edits(self) -> None:
         rule = self.rule("read")
         path = self.sources[0]
         ledger = self.ledger()
@@ -1812,10 +1811,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         _ = ledger.ticket_merge("1")
         ledger.set_tip(checkpoint, "main")
         self.assertEqual(self.states(rule)[path], "current")
-        tickets = style_plan.candidate_tickets(
-            self.repo, ledger, style_plan.BusyFiles(berth_board.Board(()), frozenset()), "names",
-            base=style_plan.NoUnitBranch())
-        self.assertFalse(any(path in ticket.files for ticket in tickets))
         with closing(sqlite3.connect(ledger.database)) as connection:
             rows = cast(list[tuple[str, str]], connection.execute(
                 'SELECT "commit",verdict FROM judgments WHERE ticket=? ORDER BY id', ("1",)).fetchall())
@@ -1856,7 +1851,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         load.assert_not_called()
         self.assertEqual(ledger.ticket_open(ticket_owner_id("names"))[0]["state"], "assigned")
 
-    def test_checkpoint_keeps_verdicts_stale_and_reissues_when_an_outside_commit_changed_the_path(self) -> None:
+    def test_checkpoint_keeps_verdicts_stale_when_an_outside_commit_changed_the_path(self) -> None:
         rule = self.rule("read")
         path = self.sources[0]
         self.record(rule, path, self.initial_tip, ticket="1")
@@ -1874,10 +1869,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         _ = ledger.ticket_merge("1")
         ledger.set_tip(checkpoint, "main")
         self.assertEqual(self.states(rule)[path], "stale")
-        tickets = style_plan.candidate_tickets(
-            self.repo, ledger, style_plan.BusyFiles(berth_board.Board(()), frozenset()), "names",
-            base=style_plan.NoUnitBranch())
-        self.assertTrue(any(path in ticket.files for ticket in tickets))
 
     def test_checkpoint_does_not_restamp_a_path_changed_on_a_merged_outside_branch(self) -> None:
         rule = self.rule("read")
@@ -2234,10 +2225,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         ledger.set_tip(checkpoint, "main")
         self.assertEqual(self.states(names)[path], "current")
         self.assertEqual(self.states(values)[path], "stale")
-        tickets = style_plan.candidate_tickets(
-            self.repo, ledger, style_plan.BusyFiles(berth_board.Board(()), frozenset()), "values",
-            base=style_plan.NoUnitBranch())
-        self.assertTrue(any(path in ticket.files and values in ticket.rules for ticket in tickets))
 
     def test_structure_checkpoint_requires_every_rule_and_accepts_any_verdict_at_head(self) -> None:
         first = self.rule("structure-first", "tier: D\nfamily: modules\n")

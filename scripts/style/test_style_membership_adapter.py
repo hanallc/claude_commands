@@ -90,3 +90,38 @@ class RustMembershipTests(LedgerTestCase):
                     ledger.set_tip(self.tip)
 
                 self.assertEqual(self.stored_sites(ledger), [])
+
+    def compare_lines(self, ledger: style_ledger.Ledger, name: str) -> list[str]:
+        return (ledger.database.parent / name).read_text().splitlines()
+
+    def test_rust_membership_writes_one_compare_line_with_the_python_sites(self) -> None:
+        self.reply()
+        ledger = self.ledger()
+
+        ledger.set_tip(self.tip)
+
+        line, = self.compare_lines(ledger, style_ledger.MEMBERSHIP_COMPARE)
+        self.assertRegex(line, rf" tip {self.tip[:10]} python 1 sites [0-9.]+ s rust 1 sites [0-9.]+ s "
+                         + "differ: 1 only in python, 1 only in rust$")
+        header, python_only, rust_only = self.compare_lines(ledger, style_ledger.MEMBERSHIP_DIFFERENCES)
+        self.assertEqual(header, f"tip {self.tip}")
+        self.assertTrue(python_only.startswith(f"  python only {self.rule_id} {self.sources[0]}:1 "))
+        self.assertEqual(rust_only, f"  rust only {self.rule_id} {self.sources[0]}:7 'the Rust row'")
+        self.assertEqual(self.stored_sites(ledger),
+                         [(self.rule_id, self.blob(self.rule_id), self.tip, self.sources[0], 7, "the Rust row")])
+
+    def test_rust_membership_says_same_when_python_lists_the_same_sites(self) -> None:
+        rule_pins = {self.rule_id: self.blob(self.rule_id)}
+        _ = self.reply_path.write_text(json.dumps({
+            "schema": 2,
+            "observed": {"tip": self.tip, "rule_pins": rule_pins, "ledger_revision": "absent"},
+            "rules": {self.rule_id: [{"file": self.sources[0], "line": 1, "text": "// banned name",
+                                      "site_id": "0" * 64}]},
+        }) + "\n")
+        ledger = self.ledger()
+
+        ledger.set_tip(self.tip)
+
+        line, = self.compare_lines(ledger, style_ledger.MEMBERSHIP_COMPARE)
+        self.assertRegex(line, rf" tip {self.tip[:10]} python 1 sites [0-9.]+ s rust 1 sites [0-9.]+ s same$")
+        self.assertFalse((ledger.database.parent / style_ledger.MEMBERSHIP_DIFFERENCES).exists())

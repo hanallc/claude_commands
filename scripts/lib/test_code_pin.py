@@ -15,6 +15,7 @@ import unittest
 from unittest import mock
 
 from scripts.lib import code_pin, waiting_rows
+from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import promotion
 
@@ -36,6 +37,7 @@ class CodePinTests(unittest.TestCase):
         environment.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull,
                            GIT_AUTHOR_NAME="Pin Test", GIT_AUTHOR_EMAIL="pin@example.invalid",
                            GIT_COMMITTER_NAME="Pin Test", GIT_COMMITTER_EMAIL="pin@example.invalid")
+        environment.update(NO_DETACHED_MAINTENANCE)
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, environment, clear=True)))
         self.package = "pinfix_" + secrets.token_hex(4)
         self.checkout = self.root / "checkout"

@@ -31,18 +31,21 @@ import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, cast
 
 if TYPE_CHECKING:
-    from scripts.herdr import herdr
-    from scripts.production import staff
+    from scripts.herdr import pane_reader, herdr
 
 
+from scripts.agents import code_mode, member_launch
 from scripts.herdr import herdr_types, pane_launch  # noqa: E402
 from scripts.lib import legacy_identity, models_registry
 from scripts.lib.transcripts import open_transcript, transcript_paths, transcript_source
 from scripts.message import sessions
+from scripts.production import staff
+from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.herdr.pane_launch import PaneLaunch as PaneLaunch
 from scripts.herdr.pane_launch import (
     KEPT_NAMES as KEPT_NAMES,
@@ -61,6 +64,62 @@ from scripts.lib.claude_flags import (
 RECORD_DIR = pane_launch.record_directory()
 ANCESTOR_LIMIT = 16
 PROC = Path(os.environ.get("HERDR_PROC", "/proc"))
+
+
+def _codex_profile_arguments(arguments: Sequence[str]) -> tuple[str, str]:
+    model, effort = "", ""
+    remaining = iter(arguments)
+    for argument in remaining:
+        if argument == "--":
+            break
+        flag, equals, value = argument.partition("=")
+        if flag in ("-m", "--model"):
+            model = value if equals else next(remaining, "")
+        elif flag in ("-c", "--config"):
+            key, _, setting = (value if equals else next(remaining, "")).partition("=")
+            if key.strip() == "model":
+                model = setting.strip().strip('\"\'')
+            elif key.strip() == "model_reasoning_effort":
+                effort = setting.strip().strip('\"\'')
+    return model, effort
+
+
+def verify_native_profile(settings: models_registry.LaunchSettings, arguments: Sequence[str],
+                          environment: Mapping[str, str], home: Path) -> None:
+    """Check the account home, model, and effort of a native process."""
+    variable = "CODEX_HOME" if settings.kind == "codex" else "CLAUDE_CONFIG_DIR"
+    configured = environment.get(variable)
+    if configured:
+        actual_home = Path(configured)
+    else:
+        actual_home = Path(environment.get("HOME", str(Path.home()))) / f".{settings.kind}"
+    if actual_home.resolve() != home.resolve():
+        raise ValueError("the native process uses another account home")
+    expected_model = settings.model
+    if settings.kind == "codex":
+        model, effort = _codex_profile_arguments(arguments)
+    else:
+        flags = parse_claude_flags(arguments)
+        model, effort = flags.value(frozenset({"--model"})), flags.value(frozenset({"--effort"}))
+        if model != expected_model:
+            expected_model = models_registry.claude_model(expected_model, environment)
+    if (model, effort) != (expected_model, settings.effort):
+        raise ValueError(f"the native process uses {model}:{effort}. Expected {expected_model}:{settings.effort}.")
+
+
+def producer_launch_request(row: staff.StaffRow, native: staff.StaffId, folder: Path, home: Path,
+                            settings: models_registry.LaunchSettings,
+                            configuration: models_registry.LaunchModelConfiguration, *,
+                            fork: pane_launch.ProducerForkReceipt | pane_launch.ProducerOwnerFromStaff =
+                            pane_launch.ProducerOwnerFromStaff.CURRENT) -> pane_launch.ProducerLaunchRequest:
+    """Bind a producer publication to the staff owner and launch profile."""
+    if not is_test_kind(row.kind) or (not isinstance(fork, pane_launch.ProducerForkReceipt)
+                                     and not models_registry.producer_profile_is_bound(row.name, configuration)):
+        return pane_launch.ProducerLaunchRequest(row.id, native, settings.kind, folder, home)
+    generation = (row.ownership.generation if isinstance(row.ownership, staff.RecordedOwnership)
+                  else pane_launch.ProducerOwnerFromStaff.CURRENT)
+    return pane_launch.ProducerLaunchRequest(row.id, native, settings.kind, folder, home, settings=settings,
+                                             revision=configuration.revision, fork=fork, owner_generation=generation)
 
 
 def record_directory() -> Path:
@@ -227,65 +286,77 @@ def claude_turn_settings(session_id: str, *config_dirs: Path) -> ClaudeTurnSetti
     return turns[max(turns)] if turns else NoClaudeTurn()
 
 
-def _no_claude_role_fallback() -> ClaudeResumeSettings:
-    return NO_CLAUDE_RESUME_SETTINGS
-
-
 def member_compact_window(session_id: str, record: staff.StaffSnapshot | None = None, *,
                           configuration: models_registry.LaunchModelConfiguration | None = None) -> list[str]:
     """Give the `--autocompact` option for a Claude launch of the staff member that owns `session_id`."""
     from scripts.production import staff
 
-    owner = (staff.initial_snapshot() if record is None else record).by_member_reference(session_id)
-    if owner is None or owner.kind == "session":
+    record = staff.initial_snapshot() if record is None else record
+    owner = record.by_member_reference(session_id)
+    if owner is None:
         return []
-    return models_registry.compact_window_arguments(owner.kind, session_id=session_id, configuration=configuration)
+    role = base_kind(owner.kind)
+    if role == "session":
+        return []
+    return models_registry.compact_window_arguments(
+        role, member=owner, record=record, session_id=session_id, configuration=configuration)
+
+
+class ResumeModeSource(Enum):
+    SAVED = "read the saved Claude mode"
+
+
+NORMAL_CLAUDE_RESUME = staff.NoCodeMode()
+
+
+def claude_resume_mode(entry: pane_launch.NativePaneLaunch, record: staff.StaffSnapshot
+                       ) -> staff.CodeMode | staff.NoCodeMode:
+    """Find the mode for this saved Claude launch."""
+    homes = tuple(Path(directory) for directory in (entry.get("config_dir", ""),
+        entry["environment"].get("CLAUDE_CONFIG_DIR", "")) if directory)
+    owner = record.by_member_reference(pane_launch.reference_id(entry))
+    return code_mode.resume_mode(owner, entry["session_id"], entry["environment"], *homes)
 
 
 def resume_arguments(entry: PaneLaunch, *,
-                     claude_role_fallback: Callable[[], ClaudeResumeSettings] = _no_claude_role_fallback,
                      record: staff.StaffSnapshot | None = None,
-                     configuration: models_registry.LaunchModelConfiguration | None = None) -> list[str]:
-    """Build resume arguments with the latest Claude settings and the owner's compact window when available."""
+                     configuration: models_registry.LaunchModelConfiguration | None = None,
+                     mode: staff.CodeMode | staff.NoCodeMode | ResumeModeSource = ResumeModeSource.SAVED) -> list[str]:
+    """Build conversation arguments and retain the owner's compact window."""
     current = resume_launch(entry) if "session_id" not in entry else entry
     if pane_launch.saved_kind(current) == "codex":
         return _resume_arguments(current)
-    homes = tuple(Path(directory) for directory in (current.get("config_dir", ""),
-        current["environment"].get("CLAUDE_CONFIG_DIR", "")) if directory)
-    turn = claude_turn_settings(current["session_id"], *homes)
-    settings = claude_resume_settings(turn, fallback=ClaudeResumeSettings(model=current["model"]))
-    if not settings.model or not settings.effort:
-        settings = claude_resume_settings(settings, fallback=claude_role_fallback())
-    return _resume_arguments(current, claude_settings=settings,
+    record = staff.initial_snapshot() if record is None else record
+    if isinstance(mode, ResumeModeSource):
+        mode = claude_resume_mode(current, record)
+    return _resume_arguments(current, mode=mode,
                              compact_window=member_compact_window(current["session_id"], record, configuration=configuration))
 
 
 def _resume_arguments(entry: pane_launch.NativePaneLaunch, *,
                       claude_settings: ClaudeResumeSettings = NO_CLAUDE_RESUME_SETTINGS,
+                      mode: staff.CodeMode | staff.NoCodeMode = NORMAL_CLAUDE_RESUME,
                       compact_window: Sequence[str] = ()) -> list[str]:
     if pane_launch.saved_kind(entry) == "codex":
-        arguments = ["resume", entry["session_id"]]
-        if entry["model"]:
-            arguments.extend(("--model", entry["model"]))
-        arguments.extend(entry.get("codex_policy", []))
-        return arguments
+        return member_launch.codex_command(entry.get("codex_policy", []),
+            operation="resume", identity=entry["session_id"]).arguments
     return claude_conversation_arguments(entry["session_id"], entry["name"], claude_settings,
-        entry.get("plugin_directories", []), remote_control=entry["remote_control"], compact_window=compact_window)
+        entry.get("plugin_directories", []), remote_control=entry["remote_control"], compact_window=compact_window,
+        mode=mode)
 
 
 def claude_conversation_arguments(session: str, name: str, settings: ClaudeResumeSettings,
                                   plugins: Sequence[str], *, remote_control: bool, fork: bool = False,
-                                  compact_window: Sequence[str] = ()) -> list[str]:
+                                  compact_window: Sequence[str] = (),
+                                  mode: staff.CodeMode | staff.NoCodeMode = NORMAL_CLAUDE_RESUME
+                                  ) -> list[str]:
     """Build the common Claude arguments for resume and fork."""
     from scripts.worktree.worktree_records import resolve_saved_path
 
     arguments = ["--resume", session]
     if fork:
         arguments.append("--fork-session")
-    if name:
-        arguments.extend(("-n", name))
-    if remote_control:
-        arguments.extend(("--remote-control", name) if name else ("--remote-control",))
+    arguments.extend(code_mode.launch_form(mode, name, remote_control=remote_control))
     arguments.extend(settings.arguments())
     arguments.extend(compact_window)
     for directory in plugins:
@@ -296,21 +367,25 @@ def claude_conversation_arguments(session: str, name: str, settings: ClaudeResum
 
 def configured_resume_arguments(entry: PaneLaunch, identity: str, name: str,
                                 settings: models_registry.LaunchSettings, *,
-                                configuration: models_registry.LaunchModelConfiguration) -> list[str]:
+                                configuration: models_registry.LaunchModelConfiguration,
+                                mode: staff.CodeMode | staff.NoCodeMode = NORMAL_CLAUDE_RESUME
+                                ) -> list[str]:
     """Apply a producer's current model settings and compact window; retain the saved resume options."""
     current = resume_launch(entry) if "session_id" not in entry else cast(pane_launch.CurrentLaunch, entry.copy())
     if settings.kind == "codex":
-        arguments = ["resume", identity, *models_registry.codex_model_arguments(settings)]
+        arguments: list[str] = []
         saved = iter(entry.get("codex_policy", []))
         for option in saved:
             value = next(saved, "")
             if option == "-c" and value.partition("=")[0].strip() in ("model_reasoning_effort", "service_tier"):
                 continue
             arguments.extend((option, value))
-        return arguments
+        return member_launch.codex_command(arguments, operation="resume", identity=identity, settings=settings).arguments
     current.update(kind=settings.kind, session_id=identity, name=name, model=settings.model)
-    arguments = _resume_arguments(current, claude_settings=ClaudeResumeSettings(model=settings.model))
-    arguments.extend(("--effort", settings.effort, *models_registry.compact_window_arguments("producer", configuration=configuration)))
+    arguments = _resume_arguments(current, claude_settings=ClaudeResumeSettings(model=settings.model), mode=mode)
+    if settings.effort:
+        arguments.extend(("--effort", settings.effort))
+    arguments.extend(models_registry.compact_window_arguments("producer", instance=name, configuration=configuration))
     return arguments
 
 
@@ -344,7 +419,7 @@ def retained_environment(launch: PaneLaunch, history: Sequence[PaneLaunch]) -> d
             same_conversation = previous["session_id"] == launch["session_id"]
         if same_conversation:
             environment.update({key: value for key, value in previous["environment"].items()
-                                if key != pane_launch.BERTH_SESSION_ENV
+                                if key not in {pane_launch.BERTH_SESSION_ENV, code_mode.CODE_MODE_ENV}
                                 and (key in herdr_types.NATIVE_ID_MARKS or _needed(key))})
     environment.update(launch["environment"])
     current = launch.copy()
@@ -403,7 +478,7 @@ def forget_unit(unit_id: str) -> list[str]:
 
     record = staff.snapshot()
     owner = record.by_member_reference(unit_id)
-    if owner is None or owner.kind != "unit":
+    if owner is None or base_kind(owner.kind) != "unit":
         print(f"{unit_id}: no unit staff row; launch records retained", file=sys.stderr)
         return []
     dropped: list[str] = []
@@ -413,6 +488,21 @@ def forget_unit(unit_id: str) -> list[str]:
                 pane_launch.retire_launch(path, pane, entry)
                 dropped.append(f"{path.stem}:{pane}")
     return dropped
+
+
+def forget_retired_producer(row: staff.StaffRow) -> None:
+    """Remove the stopped producer's pane records after staff retirement."""
+    references = (row.id, row.current_session)
+    for path in sorted(record_directory().glob("*.json")):
+        try:
+            entries = pane_launch.read_strict(path)
+        except (OSError, ValueError) as error:
+            reason = " ".join(str(error).splitlines())
+            print(f"anomaly: {path}: cannot read pane records: {reason}", file=sys.stderr)
+            continue
+        for pane, entry in entries.items():
+            if pane_launch.reference_id(entry) in references:
+                pane_launch.retire_launch(path, pane, entry)
 
 
 def _needed(name: str) -> bool:
@@ -451,9 +541,9 @@ def process_parent(pid: int) -> int:
 
 
 def pane_shell_pid(place: herdr.HerdrPlace) -> int:
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader, herdr
 
-    info = herdr.json_object(herdr.Herdr(place.session).result(
+    info = pane_reader.json_object(herdr.Herdr(place.session).result(
         "pane", "process-info", "--pane", place.pane).get("process_info"), "pane process info")
     shell = info.get("shell_pid")
     if isinstance(shell, bool) or not isinstance(shell, int) or shell <= 0:
@@ -526,9 +616,9 @@ def _account_local_conversation(config_dir: str, pid: int) -> str:
     return identity
 
 
-def seed(session: str, *, select: Callable[[herdr.PaneIdentity], bool] | None = None) -> int:
+def seed(session: str, *, select: Callable[[pane_reader.PaneIdentity], bool] | None = None) -> int:
     """Record Claude and Codex panes; name each pane whose conversation cannot be read."""
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader, herdr
 
     client = herdr.Herdr(session)
     for pane in client.panes():
@@ -536,14 +626,14 @@ def seed(session: str, *, select: Callable[[herdr.PaneIdentity], bool] | None = 
         if select is not None and not select(pane):
             continue
         context = f"herdr {session}:{pane_id} process info"
-        info = herdr.json_object(client.result("pane", "process-info", "--pane", pane_id).get("process_info"), context)
-        owner = herdr.foreground_pane_owner(info)
-        if isinstance(owner, herdr.NoForegroundAgent):
+        info = pane_reader.json_object(client.result("pane", "process-info", "--pane", pane_id).get("process_info"), context)
+        owner = pane_reader.foreground_pane_owner(info)
+        if isinstance(owner, pane_reader.NoForegroundAgent):
             continue
-        if isinstance(owner, herdr.UnprovedForegroundOwner):
+        if isinstance(owner, pane_reader.UnprovedForegroundOwner):
             print(f"{pane_id}: {owner.reason}")
             continue
-        if isinstance(owner, herdr.ProvedClaudeForeground):
+        if isinstance(owner, pane_reader.ProvedClaudeForeground):
             pid = owner.pid
             started = sessions.process_start(pid)
             if not started:
@@ -561,7 +651,7 @@ def seed(session: str, *, select: Callable[[herdr.PaneIdentity], bool] | None = 
                 continue
         else:
             try:
-                native = herdr.read_foreground_pane_owner(owner, pane)
+                native = pane_reader.read_foreground_pane_owner(owner, pane)
                 session_id = native.current_identity
                 started, environment = native.started, native.environment
             except (OSError, ValueError, herdr_types.HerdrFailure):
@@ -577,7 +667,7 @@ def seed(session: str, *, select: Callable[[herdr.PaneIdentity], bool] | None = 
 
 
 if __name__ == "__main__":
-    from scripts.herdr import herdr
+    from scripts.herdr import pane_reader, herdr
 
     parser = argparse.ArgumentParser(description="Record the Claude and Codex panes running now.")
     _ = parser.add_argument("command", choices=["seed"])

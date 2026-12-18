@@ -27,6 +27,7 @@ from scripts.build_queue import ci_cargo_front, ci_job_start
 from scripts.build_queue.admission_test_support import AdmissionFixture, GIB, only_admitted
 from scripts.build_queue.queue_fixture import write_memory_config, write_process
 from scripts.lib import process_stat
+from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
@@ -116,6 +117,36 @@ sys.stdin.readline()
 os.close(release_write)
 sys.stdin.readline()
 raise SystemExit(int(sys.argv[-1]))
+"""
+
+FAKE_CARGO_WITH_CLEANUP_CHILDREN = """#!/usr/bin/env python3
+import json
+import os
+import signal
+import sys
+import threading
+
+ready_read, ready_write = os.pipe()
+lingering = os.fork()
+if lingering == 0:
+    stopping = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stopping.set())
+    os.close(ready_read)
+    os.close(ready_write)
+    if stopping.wait(20):
+        print('cleanup started', flush=True)
+        sys.stdin.readline()
+    os._exit(0)
+os.close(ready_write)
+os.read(ready_read, 1)
+os.close(ready_read)
+ending = os.fork()
+if ending == 0:
+    signal.pause()
+    os._exit(0)
+print(json.dumps({'ending': ending}), flush=True)
+sys.stdin.readline()
+raise SystemExit(37)
 """
 
 DENIED_HOME_FRONT = """
@@ -429,6 +460,33 @@ class CargoLifetimeTests(unittest.TestCase):
                 output, errors = front.communicate(timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(front.returncode, status, output + errors)
 
+    def test_cargo_reaps_an_ended_child_while_another_child_stops(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(program_sample_seconds=0.01, program_stop_seconds=10.0)
+            with fixture.serving(), ExitStack() as cleanup:
+                front = self.start_front(fixture, "build", cargo_script=FAKE_CARGO_WITH_CLEANUP_CHILDREN)
+                ending = cast(int, self.started(front)["ending"])
+                descriptor = os.pidfd_open(ending)
+                _ = cleanup.callback(os.close, descriptor)
+                stream = cast(TextIO, front.stdin)
+                output = cast(TextIO, front.stdout)
+                try:
+                    _ = stream.write("exit cargo\n")
+                    stream.flush()
+                    self.assertTrue(select.select([output], [], [], TEST_HANG_GUARD_SECS)[0])
+                    self.assertEqual(output.readline(), "cleanup started\n")
+                    poller = select.poll()
+                    poller.register(descriptor, select.POLLHUP)
+                    events = poller.poll(3000)
+                    self.assertTrue(events and events[0][1] & select.POLLHUP,
+                                    "the ended child still belongs to the front during cleanup")
+                    self.assertIsNone(front.poll())
+                finally:
+                    _ = stream.write("finish cleanup\n")
+                    stream.flush()
+                    words, errors = front.communicate(timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(front.returncode, 37, words + errors)
+
 
 class JobStartTests(unittest.TestCase):
     def test_job_start_is_the_start_of_the_runner_worker_ancestor(self) -> None:
@@ -587,6 +645,28 @@ class RunnerHomeTests(unittest.TestCase):
             self.assertNotIn(request.episode, fixture.server.reservations)
             failed, = fixture.history()
             self.assertEqual(failed["status"], 137)
+
+
+class CiJobItemTests(unittest.TestCase):
+    def test_cargo_sends_the_item_of_the_ci_change_before_admission(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            environment = fixture_git_environment(root)
+            _ = subprocess.run(["git", "init", "-q", str(root)], env=environment, check=True,
+                               timeout=TEST_HANG_GUARD_SECS)
+            commit = commit_repository(root, "Feature\n\nChange-Review-Item: L2467", allow_empty=True,
+                                       env=environment)
+            _ = commit_repository(root, "Other work (List 2468)", allow_empty=True, env=environment)
+            held = mock.Mock(side_effect=queue_place.QueuePlaceRefused("stopped by the test"))
+            with (mock.patch.dict(os.environ, {"GITHUB_SHA": commit, "GITHUB_ACTIONS": "true",
+                                              admission_client.ITEM_ENV: "", admission_client.ITEM_SOURCE_ENV: ""}),
+                  mock.patch.object(os, "getcwd", return_value=folder),
+                  mock.patch.object(queue_place, "held_reservation", held),
+                  redirect_stderr(io.StringIO())):
+                self.assertEqual(ci_cargo_front.run_cargo("cargo", ["test"], "", root), 1)
+            held.assert_called_once()
+            request = cast(wire.ServiceEstimateRequest, held.call_args.args[0])
+            self.assertEqual(request.item, records.ItemRecord("L2467", "SUBMITTED"))
 
 
 class CiJobOrderTests(unittest.TestCase):

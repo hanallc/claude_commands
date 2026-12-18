@@ -15,7 +15,7 @@ The hierarchy connects the user's product choices to work in separate repository
 | Showrunner | Coordinates units, resolves dependencies, integrates checkpoints, and presents user decisions. | `commands/showrunner/produce.md` |
 | Unit director | Defines assignments, dispatches workers, checks results, and prepares checkpoints. | `commands/unit/direct.md` |
 | Worker | Changes or inspects its assigned files through a native Claude or Codex conversation. | [Worker lifecycle](long-lived-workers.md) |
-| Held designer or reviewer | Serves one design through a fixed staff identity and an explicit binding. | `scripts/astra/design_roles.py` |
+| Designer or reviewer | Runs one fresh document job for a caller. | `scripts/production/document_job.py` |
 
 Morty, brain, and dwight have staff kind `producer` and no parent.
 They remain individual operators; their shared kind defines management.
@@ -99,7 +99,7 @@ A pending command result keeps the assignment active.
 Normal DONE closure retains the staff row and native conversation.
 The next assignment resumes that conversation in a new pane.
 An explicit worker end can retire the row.
-A managed design completion can end its worker and release its held role.
+Document job cleanup saves the result and retires the temporary worker.
 Closure uses pane and terminal identity. It does not wait for foreground process cleanup.
 Unknown pane ownership produces a retained-pane diagnostic.
 
@@ -167,6 +167,9 @@ The change queue uses the saved urgency and move-to-end time to order the row.
 The command refuses a row without a withdrawn verdict.
 If an older withdrawal lacks the saved urgency or check instructions, the command names the missing fields and refuses to reopen it.
 `correct-withdraw-who --row <id> --at <ISO timestamp> --who <staff name>` corrects one withdrawal event in either table.
+`change_review.py producer-move --from ID --to SHOWRUNNER` previews changes to Producer cells in both review tables.
+Use a removed staff ID and a live showrunner name or staff ID.
+Add `--write` to save the changes.
 Use the full timestamp from the log, with its offset. The correction keeps the other log entries.
 
 `record_verdict` returns `VerdictRecorded`, `VerdictAlreadyRecorded`, or `VerdictConflict`.
@@ -225,10 +228,9 @@ The failure does not prevent pointer cleanup.
 A busy repository copy can remain through the separate `copies.py remove` step.
 
 The director creates a model worktree for a parallel phase or trial project.
-The director runs `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py remove <path>` after the checkpoint reaches origin.
-The director sends the reported paths to the showrunner as a removal list.
+The director runs `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish <path>` when the merge notice says the phase is on main.
 Workers use numbered copies for tests and proofs that need source copies.
-Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/build_copies.py run --source <worktree> --commit <hash> --showrunner <name> --unit <unit> --work <word> --purpose <word> -- <command>`.
+Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/build_copies.py run --source <worktree> --commit <hash> --work <word> --purpose <word> -- <command>`.
 Workers use `scratch.py new --worker [--name <word>]` only for downloads and files unrelated to builds, tests, gates, or source copies.
 Names have the form `<showrunner>-<unit>-<worker>-<suffix>[-<word>]` under `TMPDIR`.
 `scratch.worker_task(staff_id) -> str` names their shared task.
@@ -255,8 +257,8 @@ Fixed remote paths such as `~/.cache` do not provide that lifetime.
 
 ## Calibration and gotchas
 
-1. Read detached-command limits from `config/detached_runs.conf`. The current per-worker limit is three, and a live twin takes precedence.
-2. The same config limits each result line to 300 characters and each result message to 2,000 characters.
+1. Each successful `start` creates a separate run for the worker.
+2. `config/detached_runs.conf` limits each result line to 300 characters and each result message to 2,000 characters.
 3. Keep the 48-hour answer replay separate from any long-term response-time measure.
 4. Keep `unit_runs.py` top-level imports within the standard library. The Mac usage collector ships this file without sibling modules.
 5. Retain the supported `delegate` run-root fallback until its removal condition holds. A calendar date alone does not prove that old runs ended.

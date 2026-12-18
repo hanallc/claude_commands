@@ -120,7 +120,7 @@ The index, report, Mac outcome reader, and step estimator read the recorded pack
 
 The walk is too slow for report time, so a job measures and the report reads.
 
-**Measuring.** `buildlog disk` runs `disk.write_snapshot(disk.snapshot())` and prints nothing on success. `snapshot()` reads the floor first. Without a newer walk request, `snapshot()` walks when no full previous snapshot exists. Otherwise, it walks when the last walk is at least `disk_walk_minutes` old and the hour is `disk_walk_hour` in the user's zone. Other runs refresh free and used space only and set `capacity_measured_at`. Folder freshness uses `measured_at`; a capacity refresh does not refresh folder sizes. A large unnamed fall requests one walk through `disk-walk-request.json`. A request newer than the last walk permits a walk outside the configured hour. The request needs recent floor records with the same held roots and filesystem. The floor sweep deletes the request after it sends the folder growth follow-up. `write_snapshot` writes `<store.root()>/disk.json.tmp` and renames it over `disk.json` (`store.DISK_NAME`). A malformed floor raises `InvalidFloor` before any walk. The command prints `buildlog disk: <key> in <config> must be a non-negative number of GiB` to stderr. It exits 1 and keeps the previous `disk.json`.
+**Measuring.** `buildlog disk` runs `disk.write_snapshot(disk.snapshot())`, then the floor check `sweep.check_floor()`, and prints nothing on success. A floor check error prints `buildlog disk: floor check: <error>` and exits 1. `snapshot()` reads the floor first. Without a newer walk request, `snapshot()` walks when no full previous snapshot exists. Otherwise, it walks when the last walk is at least `disk_walk_minutes` old and the hour is `disk_walk_hour` in the user's zone. Other runs refresh free and used space only and set `capacity_measured_at`. Folder freshness uses `measured_at`; a capacity refresh does not refresh folder sizes. A large unnamed fall requests one walk through `disk-walk-request.json`. A request newer than the last walk permits a walk outside the configured hour. The request needs recent floor records with the same held roots and filesystem. The floor sweep deletes the request after it sends the folder growth follow-up. `write_snapshot` writes `<store.root()>/disk.json.tmp` and renames it over `disk.json` (`store.DISK_NAME`). A malformed floor raises `InvalidFloor` before any walk. The command prints `buildlog disk: <key> in <config> must be a non-negative number of GiB` to stderr. It exits 1 and keeps the previous `disk.json`.
 
 Before a full walk, `snapshot()` sets CPU nice to 19. On Linux it also requests the idle I/O class. It continues if the request fails.
 
@@ -175,7 +175,7 @@ The snapshot stamps `measured_at` after the walk and the root filesystem usage r
 
 `filesystem.filesystem_usage(path)` is a frozen `FilesystemUsage(used, free, total, device, device_name)` from `os.statvfs` and `os.stat`: used is `(f_blocks - f_bfree) * f_frsize`, free is `f_bavail * f_frsize`, the numbers `df -B1 /` prints as Used and Avail; total is `f_blocks * f_frsize`, and the device is the path's `st_dev` as `major:minor` with its block name. `disk.py` and `sample.py` both import it from `filesystem.py`, which imports neither `sweep` nor `record`.
 
-`read_floor() -> int | None` reads lint.conf (`LINT_CONFIG_FILE`, else `~/.claude/config/lint.conf`) through `scripts/lib/conf.py`, and takes `sweep_free_floor_gib.<host>`, else `sweep_free_floor_gib`, through `sweep.floor_bytes`, with the host from `socket.gethostname()` as the sweep reads it.
+`read_floor() -> int | None` reads lint.conf (`conf.path("lint")`, so `CONF_DIR` selects a test folder) through `scripts/lib/conf.py`, and takes `sweep_free_floor_gib.<host>`, else `sweep_free_floor_gib`, through `sweep.floor_bytes`, with the host from `socket.gethostname()` as the sweep reads it.
 
 **Rendering.** `disk_section()` takes no connection and no day. `disk.read_snapshot()` returns the parsed `disk.json`, or None when it is missing or not JSON; None leaves the section out (the Mac, or before the job's first run). Otherwise:
 
@@ -261,7 +261,19 @@ The free label is `free` alone when the floor is None. `sync_time` adds the date
   )
   ```
 - In a worktree, `./scripts/buildlog/buildlog` execs the live `~/.claude` CLI; render the worktree's report with `scripts/lib/py scripts/buildlog/cli.py report <day>`.
-- `test_report.py` has no `sys.path` setup and runs only under `~/.claude/scripts/lib/py -m unittest discover -s scripts/buildlog -p 'test_*.py'`.
+- Run the Buildlog suite through the queue from the repository root.
+
+  ```sh
+  (
+    set --
+    for file in scripts/buildlog/test_*.py; do
+      set -- "$@" --module "${file#scripts/}"
+    done
+    ~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
+      --repo "$PWD" --commit HEAD --apply-uncommitted "$PWD" -- \
+      scripts/lib/py scripts/production/gate.py --tests-only "$@"
+  )
+  ```
 - `disk.py` imports `scripts.lint.sweep` by package name and changes no `sys.path`.
 - `basedpyright scripts/buildlog` exits 0 when clean. Its summary reads `0 errors, 0 warnings, 0 notes`.
 

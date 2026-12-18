@@ -6,13 +6,17 @@ import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stderr
+from dataclasses import replace
+from io import StringIO
 from pathlib import Path
 from typing import cast
 from unittest.mock import patch
 
 from scripts.agents.remote import local_machine
+from scripts.lib import conf, showrunner_state, testing_marker
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import issues, record_store, staff
+from scripts.production import issues, record_store, staff, the_list
 from scripts.production.issues import Issue
 
 
@@ -26,8 +30,64 @@ class NumberedRecordsTests(unittest.TestCase):
             "SHOWRUNNER_STATE_DIR": str(directory), "CONF_DIR": str(configuration)}))
         return directory
 
+    def test_an_unavailable_list_keeper_names_the_key_the_id_the_cause_and_a_command(self) -> None:
+        keeper = staff.StaffId("01a00000-0000-7000-8000-000000000001")
+        _ = self.list_directory(keeper)
+        settings = conf.read("console")
+        producer = staff.StaffRow(keeper, "producer", "keeper", staff.StaffRoot(), current_session=keeper)
+        exited = staff.Exited("2026-12-17T00:00:00+00:00", "fixture", "an exit request")
+        cases = ((staff.StaffSnapshot(()), "no staff row has this ID"),
+                 (staff.StaffSnapshot((replace(producer, kind="showrunner"),)), "the row is a showrunner, not a producer"),
+                 (staff.StaffSnapshot((producer,), pending_retire=(keeper,)), "the row waits for retirement"),
+                 (staff.StaffSnapshot((replace(producer, exited=exited),)), "the row has an exit record"),
+                 (staff.StaffSnapshot((replace(producer, doc=staff.WrappedDoc("natedev", Path("/fixture/doc.md"))),)),
+                  "the row has a wrapped document"),
+                 (staff.StaffSnapshot((replace(producer, worktree=staff.RemovedWorktree("natedev", Path("/fixture/tree"))),)),
+                  "the row has a removed worktree"))
+        for members, cause in cases:
+            with self.subTest(cause=cause):
+                self.assertIsNone(record_store.list_keeper(settings, members))
+                with self.assertRaises(ValueError) as raised:
+                    _ = record_store.list_keeper_row(settings, members)
+                self.assertEqual(str(raised.exception), f"The List producer is unavailable: page.list.owner is {keeper}, and {cause}. "
+                                 + f"Check the row with: {staff.row_check(keeper)}")
+        self.assertEqual(record_store.list_keeper_row(settings, staff.StaffSnapshot((producer,))), producer)
+
+    def test_the_key_reader_refuses_an_empty_value_or_a_value_that_is_not_a_staff_id(self) -> None:
+        keeper = staff.StaffId("01a00000-0000-7000-8000-000000000001")
+        _ = self.list_directory(keeper)
+        check = "Check it with: ~/.claude/scripts/lib/py ~/.claude/scripts/lib/conf.py get console page.list.owner"
+        for value, cause in (("", "page.list.owner='': value is empty"), ("morty", "'morty' is not a staff ID"),
+                             ("01a00000-0000", "'01a00000-0000' is not a staff ID")):
+            _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "console.conf", f"page.list.owner={value}\n")
+            with self.subTest(value=value), self.assertRaises(staff.ListKeeperUnset) as raised:
+                _ = staff.list_keeper_id()
+            text = str(raised.exception)
+            self.assertTrue(text.startswith("page.list.owner in config/console.conf gives no List producer staff ID: "), text)
+            self.assertTrue(text.endswith(f"{cause}. {check}"), text)
+            with self.assertRaisesRegex(ValueError, "^The List producer is unavailable: page.list.owner in config/console.conf"):
+                _ = record_store.list_keeper_row(conf.read("console"), staff.StaffSnapshot(()))
+
+    def test_the_list_producer_row_counts_a_row_with_an_exit_record(self) -> None:
+        keeper = staff.StaffId("01a00000-0000-7000-8000-000000000001")
+        _ = self.list_directory(keeper)
+        row = staff.StaffRow(keeper, "producer", "morty", staff.StaffRoot(), current_session=keeper,
+                             exited=staff.Exited("2026-12-17T00:00:00+00:00", "fixture", "an exit request"))
+        members = staff.StaffSnapshot((row,))
+        self.assertEqual(the_list.list_producer_row(members), row)
+        self.assertEqual(the_list.list_sender_name(members), "morty")
+        self.assertIsNone(record_store.list_keeper(conf.read("console"), members))
+
+    def test_the_sender_label_without_a_list_producer_writes_one_anomaly_line(self) -> None:
+        keeper = staff.StaffId("01a00000-0000-7000-8000-000000000001")
+        _ = self.list_directory(keeper)
+        with redirect_stderr(StringIO()) as errors:
+            self.assertEqual(the_list.list_sender_name(staff.StaffSnapshot(())), "the List producer")
+        self.assertEqual(errors.getvalue(), 'anomaly: the sender label is "the List producer": No current producer row has '
+                         + f"the List producer ID {keeper} from page.list.owner. Check the row with: {staff.row_check(keeper)}\n")
+
     def test_list_sequence_starts_from_records_and_the_migration_log(self) -> None:
-        keeper = staff.StaffId("keeper")
+        keeper = staff.StaffId("01a00000-0000-7000-8000-000000000001")
         directory = self.list_directory(keeper)
         store = record_store.NumberedRecords(keeper, "list", "L", "list item", ValueError)
         morty = staff.StaffRow(store.owner, "producer", "morty", staff.StaffRoot(), current_session=store.owner)
@@ -55,9 +115,9 @@ class NumberedRecordsTests(unittest.TestCase):
                 _ = store.next_number()
 
     def test_second_keeper_cannot_allocate_a_list_number(self) -> None:
-        keeper = staff.StaffId("keeper")
+        keeper = staff.StaffId("01a00000-0000-7000-8000-000000000001")
         _ = self.list_directory(keeper)
-        second = staff.StaffId("second")
+        second = staff.StaffId("01a00000-0000-7000-8000-000000000002")
         members = staff.StaffSnapshot((
             staff.StaffRow(keeper, "producer", "morty", staff.StaffRoot(), current_session=keeper),
             staff.StaffRow(second, "producer", "second", staff.StaffRoot(), current_session=second),
@@ -90,14 +150,14 @@ class NumberedRecordsTests(unittest.TestCase):
         _ = self.git(doc.parent, "commit", "-m", "Set the proposals folder.")
         return self.git(doc.parent, "rev-parse", "HEAD")
 
-    def test_history_reuses_one_git_read_until_a_commit_changes(self) -> None:
+    def test_history_reuses_one_log_until_a_commit_changes(self) -> None:
         doc = self.git_history_fixture()
         old, new = (doc.parent / name for name in ("old", "new"))
         _ = self.commit_folder(doc, old)
         with patch.object(subprocess, "run", wraps=subprocess.run) as git:
             self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (old,))
             self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (old,))
-            git.assert_called_once()
+            self.assertEqual(git.call_count, 2)  # One tip read and one log read.
         _ = self.commit_folder(doc, new)
         self.assertEqual(set(record_store.historical_issue_folders(doc)), {old, new})
 
@@ -115,7 +175,7 @@ class NumberedRecordsTests(unittest.TestCase):
         cached_sources: list[Path] = []
         with patch.object(subprocess, "run", wraps=subprocess.run) as git:
             self.assertEqual(tuple(record_store.historical_issue_folders(doc, sources=cached_sources)), (folder,))
-            git.assert_called_once()
+            self.assertEqual(git.call_count, 2)  # One tip read and one log read.
         self.assertIn(doc.parent / ".git/refs/heads/main", cached_sources)
         self.assertCountEqual(uncached_sources, cached_sources)
 
@@ -155,7 +215,78 @@ class NumberedRecordsTests(unittest.TestCase):
         with patch.object(subprocess, "run", wraps=subprocess.run) as git:
             self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (folder,))
             self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (folder,))
-            git.assert_called_once()
+            self.assertEqual(git.call_count, 2)  # One tip read and one log read.
+
+    def test_history_timeout_reuses_only_the_same_tips(self) -> None:
+        doc = self.git_history_fixture()
+        folder = doc.parent / "proposals"
+        _ = self.commit_folder(doc, folder)
+        self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (folder,))
+        # The extra branch changes the stamps but points to the same commit.
+        _ = self.git(doc.parent, "branch", "review")
+        timeouts: list[int] = []
+
+        def timeout_log(command: list[str], *, capture_output: bool, text: bool,
+                        timeout: int) -> subprocess.CompletedProcess[str]:
+            if "log" in command:
+                timeouts.append(timeout)
+                raise subprocess.TimeoutExpired("git log\n--all", timeout)
+            return run(command, capture_output=capture_output, text=text, timeout=timeout)
+
+        run = subprocess.run
+        with patch.object(subprocess, "run", side_effect=timeout_log), redirect_stderr(StringIO()) as output:
+            sources = record_store.DerivedSources()
+            self.assertEqual(tuple(record_store.historical_issue_folders(doc, sources=sources)), (folder,))
+            self.assertIn(doc.parent / ".git/refs/heads/review", sources)
+            self.assertEqual(timeouts, [5])
+        self.assertEqual(output.getvalue(), f"kept history used for {doc}: Cannot read folder history for {doc}: "
+                         + "Command 'git log --all' timed out after 5 seconds\n")
+        _ = self.commit_folder(doc, doc.parent / "new")
+        with patch.object(subprocess, "run", side_effect=timeout_log), redirect_stderr(StringIO()) as output:
+            with self.assertRaises(record_store.GitHistoryUnreadable):
+                _ = tuple(record_store.historical_issue_folders(doc))
+        self.assertEqual(output.getvalue(), "")
+
+    def test_live_history_ignores_a_checkpoint_move_during_a_timeout(self) -> None:
+        home = self.git_history_fixture().parent
+        self.enterContext(patch.dict(os.environ, {"HOME": str(home)}))
+        root = home / ".claude"
+        doc = root / "docs/plans/sample-production.md"
+        doc.parent.mkdir(parents=True)
+        _ = self.git(root, "init", "-b", "main")
+        published, pending, ignored = (home / name for name in ("published", "pending", "ignored"))
+        first = self.commit_folder(doc, published)
+        merge = home / "integration"
+        _ = self.git(root, "worktree", "add", "-b", "integration", str(merge))
+        _ = self.commit_folder(merge / doc.relative_to(root), pending)
+        _ = self.git(root, "switch", "-c", "scratch")
+        other = self.commit_folder(doc, ignored)
+        _ = self.git(root, "switch", "main")
+        _ = self.git(root, "branch", "-D", "scratch")
+        live = doc.with_name("sample-production-live.md")
+        _ = live.write_text(f"- **Merge checkout:** `{merge}`\n")
+        checkpoint = root / ".git/refs/checkpoint-groups/sample"
+        checkpoint.parent.mkdir()
+        _ = checkpoint.write_text(first + "\n")
+        sources = record_store.DerivedSources()
+        self.assertEqual(set(record_store.historical_issue_folders(live, sources=sources)), {published, pending})
+        self.assertNotIn(checkpoint, sources)
+        # Repack the same tips to force a log read.
+        _ = self.git(root, "pack-refs", "--all")
+        run = subprocess.run
+
+        def move_checkpoint(command: list[str], *, capture_output: bool, text: bool,
+                            timeout: int) -> subprocess.CompletedProcess[str]:
+            self.assertIn("refs/heads/main", command)
+            self.assertIn("refs/heads/integration", command)
+            if "log" in command:
+                _ = checkpoint.write_text(other + "\n")
+                raise subprocess.TimeoutExpired(command, timeout)
+            return run(command, capture_output=capture_output, text=text, timeout=timeout)
+
+        with patch.object(subprocess, "run", side_effect=move_checkpoint):
+            self.assertEqual(set(record_store.historical_issue_folders(live)), {published, pending})
+        self.assertEqual(checkpoint.read_text().strip(), other)
 
     def test_history_retries_a_failed_git_read(self) -> None:
         doc = self.git_history_fixture()
@@ -171,7 +302,60 @@ class NumberedRecordsTests(unittest.TestCase):
         with patch.object(subprocess, "run", wraps=subprocess.run) as git:
             self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (folder,))
             self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (folder,))
-            git.assert_called_once()
+            self.assertEqual(git.call_count, 2)  # One tip read and one log read.
+
+    def test_history_skips_refs_to_missing_objects(self) -> None:
+        doc = self.git_history_fixture()
+        folder = doc.parent / "proposals"
+        commit = self.commit_folder(doc, folder)
+        # A Git cleanup can leave a ref whose object is gone for a moment.
+        for name in ("aws-unit-gone", "aws-unit-also-gone"):
+            _ = (doc.parent / ".git/refs/heads" / name).write_text("1" * 40 + "\n")
+        self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (folder,))
+        _ = (doc.parent / ".git/refs/heads/aws-unit-good").write_text(commit + "\n")
+        self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (folder,))
+        # Another Git fault names the repository and is not a fault of the document.
+        failed = subprocess.CompletedProcess(["git"], 128, stdout="", stderr="fatal: bad object HEAD")
+        with patch.object(subprocess, "run", return_value=failed), \
+                self.assertRaises(record_store.GitHistoryUnreadable) as raised:
+            _ = tuple(record_store.historical_issue_folders(doc.parent / "other.md"))
+        self.assertEqual((raised.exception.repository, raised.exception.detail),
+                         (doc.parent, "fatal: bad object HEAD"))
+
+    def test_private_state_keeps_the_proof_move_inside_its_folder_without_a_runner(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        state = root / "state"
+        outside = root / "vault"
+        private = state / "rust" / "hanadocs"
+        for folder in (outside, private):
+            folder.mkdir(parents=True)
+            _ = (folder / "question.md").write_text("original")
+        link = state / "alias"
+        link.symlink_to(outside)
+        config = root / "config"
+        _ = write_config_fixture(config / "staff.conf", f"producer_folder_root={link}\n")
+        _ = write_config_fixture(config / "issue_score.conf")
+        owner = staff.StaffId("owner")
+        registry = state / "review-folders" / owner / "question.json"
+        registry.parent.mkdir(parents=True)
+        _ = registry.write_text(json.dumps([str(outside)]))
+        document = state / "production.md"
+        _ = document.write_text(f"- **Proposals:** `{outside}`\n")
+        with (patch.object(showrunner_state, "active_test_run_folder", return_value=None),
+              patch.dict(os.environ, HOME=str(state), SHOWRUNNER_STATE_DIR=str(state), CONF_DIR=str(config),
+                         STAFF_FILE=str(state / "staff.json"))):
+            self.assertEqual(record_store.configured_review_vaults(), (private,))
+            self.assertIsNone(record_store.issues_folder(document))
+            self.assertEqual(record_store.known_folders(record_store.RecordKind.QUESTION, owner, (link,),
+                                                        document=document, include_history=False),
+                             (state / owner / "questions",))
+            self.assertEqual(list(record_store.local_review_paths((outside,))), [private / "question.md"])
+
+    def test_run_folder_supplies_the_question_store_after_the_environment_clears(self) -> None:
+        run = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        with testing_marker.mark_test_run_folder(run), patch.dict(os.environ, clear=True):
+            self.assertEqual(record_store.default_question_folder(staff.StaffId("owner")),
+                             run / "showrunner-state" / "owner" / "questions")
 
     def test_producer_question_folders_do_not_read_the_producer_directory(self) -> None:
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": directory}):
@@ -229,6 +413,27 @@ class NumberedRecordsTests(unittest.TestCase):
             self.assertEqual(store.read("R1"), record_store.RecordText(fields, body))
             self.assertEqual(store.field("R1", "description"), text)
 
+    def test_shared_record_folders_read_the_state_root_and_each_link_once(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        first, second = root / "first", root / "second"
+        (first / "keeper" / "list").mkdir(parents=True)
+        (first / "alias").symlink_to(first / "keeper")
+        self.enterContext(patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(first)}))
+        keeper = record_store.NumberedRecords(staff.StaffId("keeper"), "list", "L", "list item", ValueError)
+        alias = record_store.NumberedRecords(staff.StaffId("alias"), "list", "L", "list item", ValueError)
+        invalid = record_store.NumberedRecords(staff.StaffId(".."), "list", "L", "list item", ValueError)
+        expected = (keeper.folder(), alias.folder(), record_store.folder_identity(alias.folder()))
+        self.assertEqual(expected[2], (first / "keeper" / "list").resolve())
+        with record_store.shared_record_folders():
+            os.environ["SHOWRUNNER_STATE_DIR"] = str(second)
+            self.assertEqual((keeper.folder(), alias.folder(), record_store.folder_identity(alias.folder())), expected)
+            with patch.object(Path, "resolve", side_effect=AssertionError("resolve")):
+                self.assertEqual(record_store.folder_identity(alias.folder()), expected[2])
+            with self.assertRaisesRegex(ValueError, "invalid owner staff id"):
+                _ = invalid.folder()
+        self.assertEqual(keeper.folder(), second / "keeper" / "list")
+        self.assertEqual(record_store.folder_identity(alias.folder()), (second / "alias" / "list").resolve())
+
     def test_shared_record_headers_match_uncached_reads_until_a_file_changes(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(root / "state")}))
@@ -279,3 +484,64 @@ class NumberedRecordsTests(unittest.TestCase):
         _ = record.write_text("---\nstatus: open\nowner: z\n---\n")
         with record_store.shared_record_headers():
             self.assertEqual(record_store.read_header(record), {"status": ["open"], "owner": ["z"]})
+
+
+class SourceChecksTests(unittest.TestCase):
+    def folder(self) -> Path:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = (folder / "record.md").write_text("first\n")
+        return folder
+
+    @staticmethod
+    def checks(folder: Path) -> tuple[record_store.SourceChecks, dict[Path, record_store.FileStamp]]:
+        sources = record_store.DerivedSources()
+        stamp = record_store.file_stamp(folder)
+        sources.note_folder(folder, stamp)
+        return sources.checks(), {folder: stamp}
+
+    @staticmethod
+    def moved(stamps: dict[Path, record_store.FileStamp]) -> dict[Path, record_store.FileStamp]:
+        return {path: now for path, stamp in stamps.items() if (now := record_store.file_stamp(path)) != stamp}
+
+    def test_a_folder_with_the_same_entries_reads_the_same(self) -> None:
+        folder = self.folder()
+        checks, stamps = self.checks(folder)
+        temporary = folder / "record.md.tmp"
+        _ = temporary.write_text("draft\n")
+        temporary.unlink()
+        moved = self.moved(stamps)
+        self.assertEqual(moved.keys(), {folder})
+        self.assertTrue(checks.same_read(moved))
+
+    def test_a_new_or_replaced_entry_needs_a_full_read(self) -> None:
+        for change in ("new", "replaced"):
+            with self.subTest(change=change):
+                folder = self.folder()
+                checks, stamps = self.checks(folder)
+                if change == "new":
+                    _ = (folder / "second.md").write_text("second\n")
+                else:
+                    replacement = folder / "record.md.tmp"
+                    _ = replacement.write_text("changed\n")
+                    _ = replacement.replace(folder / "record.md")
+                self.assertFalse(checks.same_read(self.moved(stamps)))
+
+    def test_a_derived_result_decides_for_its_paths(self) -> None:
+        folder = self.folder()
+        ref = folder / "HEAD"
+        _ = ref.write_text("one\n")
+        for expected in (True, False):
+            sources = record_store.DerivedSources()
+            sources.derive([ref], lambda _moved, result=expected: result)
+            self.assertEqual(sources.checks().same_read({ref: record_store.MISSING_STAMP}), expected)
+
+        def fail(_moved: frozenset[Path]) -> bool:
+            raise OSError("Git cannot read the refs.")
+        sources = record_store.DerivedSources()
+        sources.derive([ref], fail)
+        self.assertFalse(sources.checks().same_read({ref: record_store.MISSING_STAMP}))
+        # A moved path that no check covers always needs a full read.
+        sources = record_store.DerivedSources()
+        sources.derive([ref], lambda _moved: True)
+        self.assertFalse(sources.checks().same_read({ref: record_store.MISSING_STAMP,
+                                                     folder / "record.md": record_store.MISSING_STAMP}))

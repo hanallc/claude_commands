@@ -9,6 +9,7 @@ import os
 import io
 import json
 import fcntl
+import shutil
 import socket
 import subprocess
 import sys
@@ -29,7 +30,7 @@ from scripts.copies.copies_test_support import copies_environment
 from scripts.production.cli_fixture import ImmutableGitSeed
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.lint import tmp_sweep, folder_audit, sweep
-from scripts.lib import build_folders, cargo_output, conf, copy_record, scratch, session_folder
+from scripts.lib import build_folder_lock, build_folders, cargo_output, conf, copy_record, git_files, scratch, session_folder
 from scripts.lib import removal_guard
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.message import session_send
@@ -1143,6 +1144,133 @@ class FolderAuditTests(unittest.TestCase):
         self.assertFalse(list(folder_audit.state_dir().glob("*.prune")))
         self.assertIn(str(candidate), (folder_audit.state_dir() / folder_audit.REMOVED_LOG).read_text())
 
+    def test_prune_search_skips_repositories_under_target(self) -> None:
+        source = folder(self.root / "source")
+        git(source, "init", "-q")
+        git(source, "config", "gc.worktreePruneExpire", "now")
+        git(source, "commit", "-q", "--allow-empty", "-m", "c")
+        container = folder(self.rust / "container")
+        git(source, "worktree", "add", "-q", "--detach", str(container / "checkout"), "HEAD")
+        skipped = folder(container / "target") / "checkout"
+        skipped_source = folder(self.root / "skipped-source")
+        git(skipped_source, "init", "-q")
+        git(skipped_source, "commit", "-q", "--allow-empty", "-m", "c")
+        git(skipped_source, "worktree", "add", "-q", "--detach", str(skipped), "HEAD")
+
+        settings = conf.read("scratch")
+        record = folder_audit.state_dir() / "selection.prune"
+        review = folder_audit.review_worktree_prune(container, settings, record)
+        self.assertEqual(review.sources, [source / ".git"])
+
+    def test_audit_retry_keeps_a_store_after_partial_source_removal(self) -> None:
+        source = folder(self.root / "source")
+        git(source, "init", "-q")
+        git(source, "config", "gc.worktreePruneExpire", "now")
+        git(source, "commit", "-q", "--allow-empty", "-m", "c")
+        container = folder(self.rust / "container")
+        child = container / "child"
+        git(source, "worktree", "add", "-q", "--detach", str(child), "HEAD")
+        entry = git_files.at(child).git_dir
+
+        def stop(path: Path, **_options: object) -> None:
+            self.assertEqual(path, container)
+            shutil.rmtree(child)
+            raise OSError("stopped during source deletion")
+
+        with unittest.mock.patch.object(scratch, "remove_marked", stop):
+            self.assertIn("stopped during source deletion", folder_audit.remove(container, 0, 1000))
+        self.assertTrue(entry.is_dir())
+        proc = folder(self.root / "proc")
+        with unittest.mock.patch.object(tmp_sweep, "git_work", return_value=tmp_sweep.GitWork.SAVED):
+            outcomes = folder_audit.judge([(container, 0)], time.time(), True, proc=str(proc),
+                                         sockets=str(self.root / "unix"))
+        self.assertEqual(outcomes[container], folder_audit.REMOVED)
+        self.assertFalse(entry.exists())
+        self.assertFalse(list(folder_audit.state_dir().glob("*.prune")))
+
+    def test_audit_removes_a_folder_and_its_internal_git_store(self) -> None:
+        container = folder(self.rust / "container")
+        source = container / "source"
+        source.mkdir()
+        git(source, "init", "-q")
+        git(source, "commit", "-q", "--allow-empty", "-m", "c")
+        git(source, "remote", "add", "origin", str(source))
+        git(source, "update-ref", "refs/remotes/origin/main", "HEAD")
+        git(source, "worktree", "add", "-q", "--detach", str(container / "child"), "HEAD")
+        self.assertEqual(folder_audit.worktree_sources(container), [source / ".git"])
+        proc = folder(self.root / "proc")
+        with unittest.mock.patch.object(tmp_sweep, "git_work", return_value=tmp_sweep.GitWork.SAVED):
+            outcomes = folder_audit.judge([(container, 0)], time.time(), True, proc=str(proc),
+                                         sockets=str(self.root / "unix"))
+        self.assertEqual(outcomes[container], folder_audit.REMOVED)
+        self.assertFalse(container.exists())
+        self.assertFalse(list(folder_audit.state_dir().glob("*.prune")))
+
+    def test_judge_holds_git_stores_before_the_source_removal_lock(self) -> None:
+        from scripts.lint.memory_test_support import require_prefix_before_legacy
+
+        source = self.root / "worktrees/source"
+        source.mkdir(parents=True)
+        git(source, "init", "-q")
+        git(source, "commit", "-q", "--allow-empty", "-m", "c")
+        candidate = self.rust / "old"
+        git(source, "worktree", "add", "-q", "--detach", str(candidate), "HEAD")
+        real_lock = scratch.removal_lock
+        checks: list[Path] = []
+
+        def check(path: Path, *, reserve_name: bool = False, parent: build_folders.AuthorizedRemovalParent | None = None,
+                  saved_stage: Path | None = None, reserved_stage: Path | None = None) -> AbstractContextManager[bool]:
+            if path == candidate:
+                require_prefix_before_legacy(source / ".git")
+                checks.append(path)
+            return real_lock(path, reserve_name=reserve_name, parent=parent, saved_stage=saved_stage,
+                             reserved_stage=reserved_stage)
+
+        proc = self.root / "proc"
+        proc.mkdir()
+        with (unittest.mock.patch.object(scratch, "removal_lock", check),
+              unittest.mock.patch.object(tmp_sweep, "git_work", return_value=tmp_sweep.GitWork.SAVED)):
+            outcomes = folder_audit.judge([(candidate, 0)], time.time(), True, proc=str(proc),
+                                         sockets=str(self.root / "unix"))
+        self.assertEqual(outcomes[candidate], folder_audit.REMOVED)
+        self.assertIn(candidate, checks)
+
+    def test_pending_prune_holds_the_source_and_stage_until_the_record_is_removed(self) -> None:
+        root = self.root / "scratch"
+        root.mkdir(exist_ok=True)
+        path = root / "checkout"
+        stage = build_folders.removal_stage_path(path)
+        stage.mkdir()
+        info = stage.stat()
+        with stage.with_suffix(".lock").open("wb") as lock:
+            build_folder_lock.mark_lock(lock.fileno())
+        _ = build_folders.lease_path(stage).write_text(json.dumps({"device": info.st_dev, "inode": info.st_ino}))
+        saved = build_folders.StagedRemoval(stage.name, info.st_dev, info.st_ino)
+        mark = scratch.removal_mark(path)
+        scratch.atomic_record(mark, {"task": "gate:prune", **saved.fields()})
+        source = self.root / "source.git"
+        source.mkdir()
+        git(source, "init", "-q", "--bare")
+        state = folder_audit.state_dir()
+        state.mkdir(exist_ok=True)
+        record = state / "pending.prune"
+        _ = record.write_text(json.dumps({"path": str(path), "sources": [str(source)]}))
+        finish = folder_audit.finish_pending_prune
+
+        def finish_with_holds(record: Path, pending: folder_audit.PendingWorktreePrune) -> None:
+            self.assertFalse(stage.exists())
+            for candidate in (path, stage):
+                name = build_folders.PublicationName(root, candidate)
+                with self.assertRaises(build_folders.PublicationNameHeld), build_folders.hold_publication_names(
+                        (name,), borrow=False):
+                    self.fail(f"{candidate}: no removal hold.")
+            finish(record, pending)
+
+        with unittest.mock.patch.object(folder_audit, "finish_pending_prune", finish_with_holds):
+            folder_audit.resume_pending_prunes()
+        self.assertFalse(record.exists())
+        self.assertFalse(mark.exists())
+
     def test_prune_recovery_keeps_a_replacement_that_appears_after_the_absence_check(self) -> None:
         path = self.home / "nixos"
         state = folder_audit.state_dir()
@@ -1163,6 +1291,23 @@ class FolderAuditTests(unittest.TestCase):
         self.assertIn("source still exists", error.getvalue())
         self.assertTrue(record.is_file())
         self.assertEqual((path / "file").read_text(), "x")
+
+    def test_pending_prune_keeps_a_held_git_store(self) -> None:
+        path = self.root / "scratch" / "removed"
+        source = self.root / "build" / "store.git"
+        source.mkdir(parents=True)
+        git(source, "init", "-q", "--bare")
+        directory = folder_audit.state_dir()
+        directory.mkdir(exist_ok=True)
+        record = directory / "pending.prune"
+        _ = record.write_text(json.dumps({"path": str(path), "sources": [str(source)]}))
+        pending = folder_audit.read_pending_prune(record)
+        with build_folders.hold_path_changes((source,)), build_folders.independent_publications():
+            with self.assertRaises(build_folders.PublicationNameHeld):
+                folder_audit.finish_pending_prune(record, pending)
+        self.assertTrue(record.is_file())
+        folder_audit.finish_pending_prune(record, pending)
+        self.assertFalse(record.exists())
 
     def test_failed_existing_source_keeps_record_until_source_is_gone(self) -> None:
         candidate = folder(self.rust / "failed-prune-worktree")

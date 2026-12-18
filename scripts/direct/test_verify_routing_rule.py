@@ -13,8 +13,7 @@ from typing import cast, override
 from unittest import mock
 
 from scripts.lib.helper_tree_test_support import verify_test_environment
-from scripts.aws_target.hana_placement import HanaControlTransport
-from scripts.build_queue import admission_client, admission_protocol as wire, placement
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_service as service, placement
 from scripts.build_queue.admission_test_support import caller_admission, caller_provider_controls
 from scripts.build_targets import build_targets, targets
 from scripts.mac_test import eligibility, offload
@@ -27,30 +26,48 @@ from scripts.direct.test_verify_result_environment import FIXED_ENVIRONMENT
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE
+from scripts.direct.verify_machine_pin_test_support import FIXTURE_PIN_READER, PARSER_FUNCTIONS, machine_pin
 
 from scripts.direct.step_selection import Pinned, ROUTED
 
 
 class RoutingRuleTests(unittest.TestCase):
-    def test_routing_flag_errors_describe_commands_and_configured_targets(self) -> None:
-        parser = shell_functions(Path(__file__).with_name("verify.sh"), "parse_routing_arguments")
-        cases = (
-            ("--target", "--target needs one configured target, including natedev."),
-            ("--mac", '--mac needs a reason: --mac "<why this command must run on macOS>".'),
-            ("--local", '--local needs a reason: --local "<why this command must run on natedev>".'),
-        )
+    def test_each_machine_flag_is_refused_with_one_line(self) -> None:
+        parser = shell_functions(Path(__file__).with_name("verify.sh"), *PARSER_FUNCTIONS) + FIXTURE_PIN_READER
         with tempfile.TemporaryDirectory() as directory:
-            for flag, message in cases:
+            for flag in ("--target", "--mac", "--local"):
                 with self.subTest(flag=flag):
                     result = subprocess.run(["bash", "-c", parser + '\nCMD=build\nparse_routing_arguments "$@"',
                         "verify-parser", flag],
                         env=verify_test_environment(), cwd=directory, capture_output=True, text=True,
                         check=False, timeout=TEST_HANG_GUARD_SECS)
                     self.assertEqual(result.returncode, 2)
-                    self.assertIn(message, result.stderr)
+                    self.assertEqual(result.stderr, f"verify.sh: {flag} refused: {NAMED_MACHINES_RULE}\n")
+
+    def test_outside_daily_limit_needs_a_value_and_the_hana_gpu_target(self) -> None:
+        parser = shell_functions(Path(__file__).with_name("verify.sh"), *PARSER_FUNCTIONS) + FIXTURE_PIN_READER
+        script = parser + '\nCMD=test\nparse_routing_arguments "$@"\nprintf "%s|" "${GPU_RUN_FLAGS[@]}" "${ARGS[@]}"'
+        cases = (
+            (("--outside-daily-limit",), 2, "--outside-daily-limit needs a value."),
+            (("--outside-daily-limit", "nate allows it", "--target", "mac"), 2,
+             "--outside-daily-limit needs a run that a producer pinned to hana-gpu"),
+            (("pkg", "--target", "hana-gpu", "--outside-daily-limit", "nate allows it"), 0,
+             "--outside-daily-limit|nate allows it|pkg|"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            for words, status, text in cases:
+                with self.subTest(words=words):
+                    kept, pinned = machine_pin(words)
+                    result = subprocess.run(["bash", "-c", script, "verify-parser", *kept],
+                        env={**verify_test_environment(), **pinned}, cwd=directory, capture_output=True, text=True,
+                        check=False, timeout=TEST_HANG_GUARD_SECS)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertIn(text, result.stderr if status else result.stdout)
 
     def test_attached_is_a_build_flag_that_leaves_the_command_words(self) -> None:
-        parser = shell_functions(Path(__file__).with_name("verify.sh"), "parse_routing_arguments") + r'''
+        parser = shell_functions(Path(__file__).with_name("verify.sh"),
+                                 "verify_option_takes_value", "parse_routing_arguments") + r'''
 VERIFY_CALL_ENVIRONMENT=()
 CMD=$1
 shift
@@ -83,15 +100,14 @@ printf '%s\n' "${ARGS[@]}"
                     writing = build_targets.step_routing_rule(command, routing, selection, writes_tree=True)
                     self.assertIsInstance(writing, build_targets.NatedevOnly)
 
-        parser = shell_functions(Path(__file__).with_name("verify.sh"), "parse_routing_arguments") + r'''
+        # List 2602: a producer's pin replaces the removed flags; each pin sets the same route for each command.
+        parser = shell_functions(Path(__file__).with_name("verify.sh"), *PARSER_FUNCTIONS) + FIXTURE_PIN_READER + r'''
 VERIFY_CALL_ENVIRONMENT=()
 for CMD in check test doc lint example build final; do
-    for flag in --target --mac --local; do
-        value=linux
-        [[ "$flag" != --mac ]] || value='macOS API'
-        [[ "$flag" != --local ]] || value='local files'
-        parse_routing_arguments sample "$flag" "$value"
-        printf '%s %s %s %s %s\n' "$CMD" "$flag" "$PINNED_TARGET" "$MAC_ONLY" "$LOCAL_ONLY"
+    for machine in linux mac natedev; do
+        FIXTURE_MACHINE_PIN="$machine"$'\t''bob'$'\t''proof'
+        parse_routing_arguments sample
+        printf '%s %s %s %s %s\n' "$CMD" "$machine" "$PINNED_TARGET" "$MAC_ONLY" "$LOCAL_ONLY"
     done
 done
 '''
@@ -103,7 +119,7 @@ done
         self.assertEqual(result.stdout.splitlines(), [
             f"{command} {flag} {target} {mac} {local}"
             for command in commands
-            for flag, target, mac, local in (("--target", "linux", 0, 0), ("--mac", "", 1, 0), ("--local", "", 0, 1))
+            for flag, target, mac, local in (("linux", "linux", 0, 0), ("mac", "", 1, 0), ("natedev", "", 0, 1))
         ])
 
 
@@ -157,6 +173,43 @@ class RemoteCommandTests(VerifySshTargetsFixture):
                           if event["args"][:1] == ["nextest"]], [["nextest", "--version"]])
         state = Path(self.environment.get("VERIFY_STATE_DIR", str(Path(self.environment["HOME"]) / ".local/state/verify")))
         self.assertEqual(list((state / "final_pass").glob("*.json")), [])
+        with (self.root / "build_targets.conf").open("a") as settings:
+            _ = settings.write("gpu_test_filter=group(=gpu) | group(/^gpu-/)\ngpu_test_targets=mac natedev hana-gpu\n")
+        selected = self.verify("final", "sample", "--target", "mac", "--gpu-tests", "only")
+        self.assertEqual(selected.returncode, 0, selected.stdout + selected.stderr)
+        check, nextest = self.received_arguments()[2:]
+        self.assertEqual(check[check.index("--"):], arguments[0][arguments[0].index("--"):])
+        self.assertEqual(nextest[nextest.index("-E") + 1], "package(sample) & (group(=gpu) | group(/^gpu-/))")
+        self.assertIn("--no-tests=warn", nextest)
+
+    def test_gpu_test_selection_filters_only_gpu_placement_candidates(self) -> None:
+        self.configure("linux,mac,natedev")
+        self.enable_mac()
+        registry = self.root / "build_targets.conf"
+        with registry.open("a") as settings:
+            _ = settings.write("gpu_test_filter=group(=gpu) | group(/^gpu-/)\ngpu_test_targets=natedev mac hana-gpu\n")
+        submitted: dict[str, wire.PlacementRequest] = {}
+        previous = self.admission.server.handle_request
+
+        def record_requests(request: wire.Request,
+                            connection: service.Connection | service.NoConnection = service.NO_CONNECTION
+                            ) -> list[wire.Reply]:
+            if isinstance(request, wire.PlacementRequest):
+                _ = submitted.setdefault(request.episode, request)
+            return previous(request, connection)
+
+        for mode, expected in (("only", ["mac", "natedev"]), ("none", ["linux", "mac", "natedev"])):
+            with self.subTest(mode=mode), mock.patch.object(self.admission.server, "handle_request", new=record_requests):
+                submitted.clear()
+                result = self.verify("test", "sample", "--gpu-tests", mode, "--no-cache")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                request, = submitted.values()
+                self.assertEqual([candidate.destination.target for candidate in request.constraints.candidates], expected)
+        refused = self.verify("test", "sample", "--gpu-tests", "only", "--target", "linux")
+        self.assertEqual(refused.returncode, 2)
+        self.assertEqual(refused.stdout, "")
+        self.assertEqual(refused.stderr.splitlines(),
+            ["verify.sh: --gpu-tests only requires a GPU target. linux is outside gpu_test_targets."])
 
     def test_pinned_build_reports_the_remote_binary(self) -> None:
         self.configure("mac,natedev")
@@ -187,30 +240,34 @@ class RemoteCommandTests(VerifySshTargetsFixture):
         self.environment["TEST_METADATA"] = json.dumps(metadata)
         _ = self.runner.write_text(self.runner.read_text().replace(
             'build_target_directory=target', 'build_target_directory=/remote/cargo output'))
-        result = self.verify("build", "sample", "--target", "mac")
+        result = self.verify("build", "sample", "--target", "mac", extra={"BUILDLOG_RUN": "123:456"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        words, = self.received_arguments()
+        # The queue's assignment names the machine; the runner gets no --target (L2602 part a).
+        self.assertNotIn("--target", words)
+        self.assertEqual(words[words.index("--run-id") + 1], "123:456")
         self.assertIn("binary: mac:/remote/cargo output/debug/sample-cli", result.stdout)
         self.assertEqual([event for event in self.cargo_events() if event["args"][:1] == ["build"]], [])
 
 
 def add_peer_target(root: Path) -> None:
     """Register a second Mac target."""
-    _ = write_config_fixture(root / "linux.conf", "offload=on\nhost=fake-peer\nlinux_only.case=\nlinux_only.hana=\n",
+    _ = write_config_fixture(root / "linux.conf", "host=fake-peer\nlinux_only.case=\nlinux_only.hana=\n",
                              template="mac_test")
     targets_file = root / "build_targets.conf"
     _ = targets_file.write_text(targets_file.read_text().replace("targets=mac,natedev", "targets=mac,natedev,peer")
-        + "kind.peer=ssh\nplatform.peer=macos\nsettings.peer=linux.conf\n")
+        + f"kind.peer=ssh\nplatform.peer=macos\nsettings.peer=linux.conf\nenabled.peer=on\nlanes.peer.{root.name.lower()}=1\n")
 
 
 class RemoteWaitStateTests(VerifyMacOffloadFixture):
     """The machine watch counts a waiting_ssh step only for the target that the state names."""
 
     def declined_states(self, mode: str, reason: str) -> list[str]:
-        """Read the states for a Hana check with the given runner result."""
-        settings = self.root / "hana_aws.conf"
+        """Read the states for a check on an SSH peer with the given runner result."""
+        settings = self.root / "peer.conf"
         registry = self.root / "build_targets.conf"
         _ = registry.write_text(registry.read_text().replace("targets=mac,natedev", "targets=mac,natedev,peer")
-            + "kind.peer=ssh\nplatform.peer=linux\nsettings.peer=hana_aws.conf\n")
+            + f"kind.peer=ssh\nplatform.peer=macos\nsettings.peer=peer.conf\nenabled.peer=on\nlanes.peer.{self.root.name.lower()}=1\n")
         states = self.root / "step-states"
         _ = (self.root / ".git/config").write_text("[remote \"origin\"]\nurl=https://example.com/team/hana\n")
         git = self.bin_directory / "git"
@@ -233,15 +290,15 @@ raise SystemExit(75)
         with mock.patch.dict(os.environ, self.environment, clear=True):
             repository = eligibility.repository_identity(self.root)
             assert isinstance(repository, eligibility.KnownRepository), repository
-            _ = write_config_fixture(settings,
-                f"enabled=on\nexecution_transport=hana-control\nhost=fake-hana\n"
-                + f"repository_identity={repository.key}\nkinds=check,lint\nstep_memory_gib=24\n", template="hana_aws")
+            _ = write_config_fixture(settings, "host=fake-peer\n", template="mac_test")
             args = offload.parser().parse_args(["run", "--repo-root", str(self.root),
-                "--package", "sample", "--settings", str(settings), "--target", "peer",
+                "--package", "sample", "--settings", str(settings),
                 "--verb", "check", "--kind", "check", "--call-id", f"fixture-{os.getpid()}-hana",
                 "--result", str(assigned.with_suffix(".result"))], namespace=offload.CliArguments())
+            # No caller word names a machine (L2602 part a); the fixture sets the machine of its assignment.
+            args.target = "peer"
             request = offload.submit_direct_placement(offload.request_from_arguments(args), 1.0,
-                                                       HanaControlTransport(settings, "fake-hana"))
+                                                       eligibility.read_config(settings, target="peer"))
             assert isinstance(request.placement, offload.AssignedOffloadRequest)
             admission_client.write_assignment(assigned, wire.Assignment(request.placement.assignment))
         result = self.call_mac_functions('step_state() { printf "%s\\n" "$*" >> "$TEST_STEP_STATES"; }\n'
@@ -272,7 +329,12 @@ from scripts.mac_test import eligibility, offload
 parsed = offload.parser().parse_args(namespace=offload.CliArguments())
 request = offload.request_from_arguments(parsed)
 config = eligibility.read_config(Path(parsed.settings))
-command = offload.remote_test_command(config, request, eligibility.KnownRepository("hana"))
+folder = offload.HeldOffloadFolder(Path(os.environ["TEST_RUNNER_STATE"]) / "build/hana/mac")
+token = offload.offload_fixed_folder.set(folder)
+try:
+    command = offload.remote_test_command(config, request, eligibility.KnownRepository("hana"))
+finally:
+    offload.offload_fixed_folder.reset(token)
 with Path(os.environ["TEST_RUNNER_STATE"], "remote-commands").open("a") as output:
     output.write(json.dumps({{"verb": request.verb, "environment": dict(request.environment),
                              "command": command, "copy": parsed.copy}}) + "\\n")
@@ -385,7 +447,7 @@ class PinnedLintTests(VerifyStepRoutesFixture):
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertTrue(any("mend" in event["args"] and "--fix" in event["args"]
                             for event in self.fixture.cargo_events()))
-        self.assertIn("lint --mac refused", result.stderr)
+        self.assertIn("lint on the Mac refused", result.stderr)
         self.assertNotIn("nothing ran on natedev", result.stderr)
 
     def test_mac_pin_keeps_repairs_on_natedev_and_judges_on_the_mac(self) -> None:

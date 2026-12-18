@@ -60,7 +60,7 @@ def changed_files(root: Path, before: dict[Path, bytes]) -> tuple[FirstDispatchA
                  if before.get(relative) != content)
 
 
-CLAUDE_REGISTRY = registry_text({'assignments': {'direct': 'claude'}, 'direct.claude': {'impl': 'opus:high', 'test': 'opus:high', 'fix': 'opus:high'}, 'claude.agents': {'opus': 'low,medium,high,xhigh,max'}})
+CLAUDE_REGISTRY = registry_text({'roles': {'worker': 'claude:opus:high', 'worker.review': None}, 'claude.agents': {'opus': 'low,medium,high,xhigh,max'}})
 
 @contextmanager
 def direct_launcher_helpers() -> Generator[None]:
@@ -339,8 +339,8 @@ class AssignClaudeLauncherFixture(LauncherFixture):
         _ = (self.root / "scripts/__init__.py").write_text(
             "from pkgutil import extend_path\n__path__ = extend_path(__path__, __name__)\n")
         # Keep each copied module in the fixture checkout.
-        for relative in ("astra/astra_roles.py", "astra/astra_work.py", "astra/design_roles.py",
-                     "direct/simplify_daily.py", "lib/nix_env.py", "lib/scratch.py",
+        for relative in ("agents/staff_record.py", "astra/astra_work.py",
+                     "lib/nix_env.py", "lib/scratch.py",
                      "message/relay_identity.py", "message/repeat_guard.py",
                      "production/showrunners.py", "production/staff.py", "whoami/account.py"):
             destination = self.root / "scripts" / relative
@@ -536,7 +536,9 @@ printf '%s\\n' '{answer}'
                        for path in (self.root / "sessions").glob("*.json")]
             session_id = next((str(row["sessionId"]) for row in records if row["name"] == to), "")
             if session_id:
-                transcript = next((self.root / ".claude/projects").rglob(f"{session_id}.jsonl"))
+                transcript = next((path for home in (".claude2", ".claude")
+                                   for path in (self.root / home / "projects").rglob(f"{session_id}.jsonl")), None)
+                assert transcript is not None, f"Missing fixture transcript for {session_id}"
                 environment.update({"STUB_TRANSCRIPT": str(transcript),
                                     "CLAUDE_PROJECTS_DIR": str(transcript.parent.parent),
                                     "CLAUDE_WORKER_SEND_SCRIPT": str(self.root / "send"),
@@ -640,7 +642,7 @@ if len(_probe_sys.argv) > 1 and _probe_sys.argv[1] in {commands!r}:
         self, session_dir: Path, registry_row: str, *, kind: str = "impl"
     ) -> subprocess.CompletedProcess[str]:
         registry = self.root / "models.conf"
-        _ = write_registry(registry, {"direct.claude": {"impl": registry_row}}, base_text=CLAUDE_REGISTRY)
+        _ = write_registry(registry, {"roles": {"worker.implement": "claude:" + registry_row}}, base_text=CLAUDE_REGISTRY)
         environment = self.launch_environment(session_dir)
         return self.run_assignment(self.assign_command(session_dir, kind=kind), environment)
 

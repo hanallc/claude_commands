@@ -32,16 +32,18 @@ import re
 import sys
 from dataclasses import replace
 from datetime import date, datetime
+from functools import lru_cache
+from itertools import islice
 from pathlib import Path
 from typing import NamedTuple, cast
 
 
 from scripts.lib import conf
-from scripts.production import showrunners, staff
+from scripts.production import record_store, showrunners, staff
 from scripts.production.production_doc import Refusal
 from scripts.production.issues import ALL_FIELDS, Issue
-from scripts.production.proposal_issue import AwaitingApproval, InProgress, ProposalProgress, proposal_progress, staff_name
-from scripts.production.proposals_folder import ledger, owners, proposal_issues, proposer, scope_docs
+from scripts.production.proposal_issue import AwaitingApproval, InProgress, ProposalProgress, proposal_progress, proposal_proposer, staff_name
+from scripts.production.proposals_folder import ledger, owners, proposal_issues, scope_docs
 
 from scripts.direct import plan_history
 
@@ -94,12 +96,71 @@ class Row(NamedTuple):
     state: str
 
 
+IMPROVEMENT_INDEX = 'proposed-improvement-rows-v1'
+
+
+def proposed_improvement(line: str) -> Row | None:
+    match = BACKLOG_LINE.fullmatch(line)
+    if match is None or match['state'] != 'proposed':
+        return None
+    return Row('plan backlog', BACKLOG_FILE.sub('', match['title']), match['date'], REVIEW_STATE)
+
+
+def proposed_improvements(path: Path, revision: record_store.FileStamp) -> tuple[Row, ...]:
+    """Check ledger access and return the proposed rows for its revision."""
+    with path.open('rb', buffering=0) as ledger:
+        if record_store.stat_stamp(os.fstat(ledger.fileno())) != revision:
+            raise record_store.ReviewSourceRevisionChanged(str(path))
+        rows = _indexed_proposed_improvements(path, revision)
+    if record_store.file_stamp(path) != revision:
+        raise record_store.ReviewSourceRevisionChanged(str(path))
+    return rows
+
+
+@lru_cache(maxsize=128)
+def _indexed_proposed_improvements(path: Path, revision: record_store.FileStamp) -> tuple[Row, ...]:
+    saved = record_store.load_review_source_index(path, IMPROVEMENT_INDEX, revision)
+    if not isinstance(saved, record_store.ReviewSourceIndex):
+        rows: list[Row] = []
+        for row in saved:
+            if not isinstance(row, list) or len(cast(list[object], row)) != 2:
+                break
+            title, day = cast(list[object], row)
+            if not isinstance(title, str) or not isinstance(day, str):
+                break
+            rows.append(Row('plan backlog', title, day, REVIEW_STATE))
+        else:
+            return tuple(rows)
+    with path.open(encoding='utf-8') as stream:
+        rows = [row for chunk in stream for line in chunk.splitlines() if (row := proposed_improvement(line)) is not None]
+        if (record_store.stat_stamp(os.fstat(stream.fileno())) != revision
+                or record_store.file_stamp(path) != revision):
+            raise record_store.ReviewSourceRevisionChanged(str(path))
+    record_store.save_review_source_index(path, IMPROVEMENT_INDEX, revision, ((row.proposal, row.date) for row in rows))
+    return tuple(rows)
+
+
 def read_lines(path: Path, *, sources: list[Path] | None = None) -> list[str]:
     """Read lines. A source collector retains paths and requires readable existing files."""
     if sources is not None:
         sources.append(path)
     try:
         return path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return []
+    except (OSError, UnicodeError):
+        if sources is not None:
+            raise
+        return []
+
+
+def proposer_lines(path: Path, sources: list[Path] | None) -> list[str]:
+    """Read only the lines that can name the proposer."""
+    if sources is not None:
+        sources.append(path)
+    try:
+        with path.open('rb') as source:
+            return [line.decode('utf-8').rstrip('\r\n') for line in islice(source, 12)]
     except FileNotFoundError:
         return []
     except (OSError, UnicodeError):
@@ -133,7 +194,7 @@ def ledger_rows(ledger: Path, *, sources: list[Path] | None = None) -> list[Row]
         if named is not None:
             title = title[: named.start()]
             file_name = named["file"] or f"{named['link']}.md"
-            proposer, _ = by_line(read_lines(backlog / file_name, sources=sources)[:12])
+            proposer, _ = by_line(proposer_lines(backlog / file_name, sources))
         rows.append(Row(proposer or "plan backlog", title, found["date"], BACKLOG_STATES[found["state"]]))
     return rows
 
@@ -217,7 +278,8 @@ def issue_row(issue: Issue, record: staff.StaffSnapshot, *, sources: list[Path] 
     progress = proposal_progress(issue)
     level = issue_urgency(issue, sources=sources) if isinstance(progress, AwaitingApproval) else urgency.Urgency()
     shown = urgency.cell(level)
-    row = Row(staff_name(issue.value("proposed_by"), record) if issue.value("proposed_by") else NONE, f"{issue.value('proposal_id')} {issue.path.stem}".lstrip(),
+    proposer = proposal_proposer(issue, record)
+    row = Row(staff_name(proposer, record) if proposer else NONE, f"{issue.value('proposal_id')} {issue.path.stem}".lstrip(),
               issue.value("date_created") or NONE,
               issue_state(issue, progress) + (f" · {shown}" if shown else ""))
     waits = isinstance(progress, AwaitingApproval)
@@ -341,14 +403,18 @@ def queue(doc: Path, *, record: staff.StaffSnapshot | None = None) -> str:
 
 
 def scope_issues(doc: Path, below: bool = False, *, sources: list[Path] | None = None,
-                 select: Callable[[Issue], bool] | None = None, keys: frozenset[str] = ALL_FIELDS) -> list[Issue]:
+                 select: Callable[[Issue], bool] | None = None, keys: frozenset[str] = ALL_FIELDS,
+                 record: staff.StaffSnapshot | None = None) -> list[Issue]:
     """The open proposal issues of the production, and with `below` of each one below it, from each one's folder."""
     found: dict[Path, Issue] = {}
-    for each in scope_docs(doc, below):
-        for issue in proposal_issues(each, sources=sources, select=select, keys=keys):
+    for each in scope_docs(doc, below, record=record):
+        for issue in proposal_issues(each, sources=sources, select=select, keys=keys, record=record):
             _ = found.setdefault(issue.path, issue)
-    names = owners(doc, below) if found else frozenset[str]()
-    return [issue for issue in found.values() if proposer(issue) in names]
+    if not found:
+        return []
+    record = staff.snapshot() if record is None else record
+    names = owners(doc, below, record=record)
+    return [issue for issue in found.values() if proposal_proposer(issue, record) in names]
 
 
 def improvement_ledgers(doc: Path, below: bool = False) -> list[Path]:
@@ -370,7 +436,7 @@ def waiting_entries(doc: Path, below: bool = False, *, sources: list[Path] | Non
     proposer field gives to one of them, and the lines of the Improvement queue ledgers their docs name.
     A caller that already holds the `scope_issues` result gives it as `issues`, so the folder is read once.
     """
-    scoped = scope_issues(doc, below, sources=sources) if issues is None else issues
+    scoped = scope_issues(doc, below, sources=sources, record=record) if issues is None else issues
     waiting, in_progress = issue_entries(scoped, sources=sources, record=record)
     rest = list(in_progress)
     for found in improvement_ledgers(doc, below):

@@ -1,6 +1,7 @@
 """Question and answer history filed on a List item."""
 from __future__ import annotations
 
+import hashlib
 import json
 from collections import defaultdict
 from collections.abc import Iterable
@@ -10,6 +11,7 @@ from enum import StrEnum
 from typing import cast
 
 from scripts.production.staff import StaffId, StaffSnapshot
+from scripts.review_links import question_record
 
 
 class Source(StrEnum):
@@ -348,3 +350,236 @@ def decode(raw: str) -> tuple[FiledExchange, ...]:
             Nate.USER if asker == Nate.USER else StaffId(asker), answerer, answer,
             binding=binding, legacy_binding=legacy))
     return tuple(exchanges)
+
+
+class ConversationOrigin(StrEnum):
+    TO_NATE = "to nate"
+    FROM_NATE = "from nate"
+
+
+class ConversationTurn(StrEnum):
+    NATE = "nate"
+    CLOSED = "closed"
+
+
+class ConversationAction(StrEnum):
+    ASK = "ask"
+    ANSWER = "answer"
+    REPLY = "reply"
+    MARK_READ = "mark read"
+
+
+class ConversationMembership(StrEnum):
+    QUESTIONS = "question"
+    ANSWERED = "answered"
+    WAITING = "answering"
+    CLOSED = "closed"
+
+
+@dataclass(frozen=True)
+class SendIntent:
+    recipient: StaffId
+    key: str
+
+
+@dataclass(frozen=True)
+class Message:
+    id: str
+    sender: StaffId | Nate | RecordedAnswerer
+    words: str
+    time: datetime | TimeNotRecorded
+    reply_to: str = ""
+    request: str = ""
+    action: ConversationAction = ConversationAction.ASK
+    intent: SendIntent | None = None
+    local_question: str = ""
+    recipient: StaffId | None = None
+    unavailable_producer: StaffId | None = None
+    source_slot: str = ""
+    review_unavailable: str = ""
+
+
+@dataclass(frozen=True)
+class Conversation:
+    origin: ConversationOrigin
+    first: str
+    turn: StaffId | ConversationTurn
+    messages: tuple[Message, ...]
+    cancelled: frozenset[str] = frozenset()
+
+    def membership(self) -> ConversationMembership:
+        if self.turn is ConversationTurn.CLOSED:
+            return ConversationMembership.CLOSED
+        if self.turn is ConversationTurn.NATE:
+            return (ConversationMembership.QUESTIONS if self.origin is ConversationOrigin.TO_NATE
+                    else ConversationMembership.ANSWERED)
+        return ConversationMembership.WAITING
+
+    def replies(self) -> dict[str, Message]:
+        return {message.reply_to: message for message in self.messages
+                if message.action in (ConversationAction.ANSWER, ConversationAction.REPLY)}
+
+    def next_turn(self, *, end: bool = False, reopen: bool = False) -> StaffId | ConversationTurn:
+        """The owner has the turn while Nate awaits a reply, otherwise Nate has it, and an end action closes it."""
+        if end:
+            return ConversationTurn.CLOSED
+        replies = self.replies()
+        for message in reversed(self.messages):
+            if (message.action is ConversationAction.ASK and message.recipient is not None
+                    and message.id not in replies and message.id not in self.cancelled):
+                return message.recipient
+        if not reopen and self.origin is ConversationOrigin.TO_NATE and self.first in replies:
+            return ConversationTurn.CLOSED
+        return ConversationTurn.NATE
+
+    def append(self, message: Message) -> Conversation:
+        changed = replace(self, first=self.first or message.id, messages=(*self.messages, message))
+        if message.action is ConversationAction.MARK_READ:
+            return changed
+        return replace(changed, turn=changed.next_turn())
+
+
+def encode_conversation(conversation: Conversation) -> str:
+    rows: list[dict[str, object]] = []
+    for message in conversation.messages:
+        sender = message.sender
+        rows.append({
+            "id": message.id, "sender": sender.name if isinstance(sender, RecordedAnswerer) else sender,
+            "recorded_sender": isinstance(sender, RecordedAnswerer), "words": message.words,
+            "time": _time_text(message.time), "reply_to": message.reply_to, "request": message.request,
+            "action": message.action, "local_question": message.local_question,
+            "source_slot": message.source_slot,
+            **({"review_unavailable": message.review_unavailable} if message.review_unavailable else {}),
+            "recipient": message.recipient or "", "unavailable_producer": message.unavailable_producer or "",
+            "intent": [message.intent.recipient, message.intent.key] if message.intent is not None else None,
+        })
+    return json.dumps({
+        "version": 1, "origin": conversation.origin, "first": conversation.first, "turn": conversation.turn,
+        "messages": rows, "cancelled": sorted(conversation.cancelled),
+    }, ensure_ascii=False)
+
+
+def decode_conversation(raw: str) -> Conversation | None:
+    if not raw:
+        return None
+    data = _fields(cast(object, json.loads(raw)))
+    rows: object = data["messages"]
+    if data["version"] != 1 or not isinstance(rows, list):
+        raise ValueError("Invalid List conversation.")
+    messages: list[Message] = []
+    ids: set[str] = set()
+    requests: set[str] = set()
+    for value in cast(list[object], rows):
+        row = _fields(value)
+        identity = _nonempty_field(row, "id")
+        request = _field(row, "request")
+        reply_to = _field(row, "reply_to")
+        if identity in ids or (request and request in requests) or (reply_to and reply_to not in ids):
+            raise ValueError("Invalid List message reference.")
+        ids.add(identity)
+        requests.add(request)
+        sender_value = _nonempty_field(row, "sender")
+        sender = (RecordedAnswerer(sender_value) if row["recorded_sender"] is True
+                  else Nate.USER if sender_value == Nate.USER else StaffId(sender_value))
+        delivery = row["intent"]
+        match delivery:
+            case [str(recipient), str(key)] if recipient and key:
+                intent = SendIntent(StaffId(recipient), key)
+            case None:
+                intent = None
+            case _:
+                raise ValueError("Invalid List message send intent.")
+        receiver = _field(row, "recipient")
+        unavailable = _field(row, "unavailable_producer") if "unavailable_producer" in row else ""
+        messages.append(Message(identity, sender, _field(row, "words"), _read_time(_field(row, "time")),
+                                reply_to, request, ConversationAction(_field(row, "action")), intent,
+                                _field(row, "local_question"), StaffId(receiver) if receiver else None,
+                                StaffId(unavailable) if unavailable else None,
+                                _field(row, "source_slot") if "source_slot" in row else "",
+                                _field(row, "review_unavailable") if "review_unavailable" in row else ""))
+    first = _nonempty_field(data, "first")
+    if not messages or first != messages[0].id:
+        raise ValueError("Invalid first List message.")
+    saved_turn = _nonempty_field(data, "turn")
+    turn = ConversationTurn(saved_turn) if saved_turn in ConversationTurn else StaffId(saved_turn)
+    cancelled: object = data.get("cancelled", [])
+    if not isinstance(cancelled, list) or not all(isinstance(value, str) and value in ids for value in cast(list[object], cancelled)):
+        raise ValueError("Invalid cancelled List message.")
+    return Conversation(ConversationOrigin(_nonempty_field(data, "origin")), first, turn, tuple(messages),
+                        frozenset(cast(list[str], cancelled)))
+
+
+def exchange_message_id(exchange: Exchange) -> str:
+    return f"{exchange.source_key}/{exchange.exchange_id}"
+
+
+def project_exchanges(exchanges: Iterable[FiledExchange]) -> tuple[Message, ...] | None:
+    """Read exchanges with saved bindings and a provable order."""
+    messages: list[Message] = []
+    for exchange in exchanges:
+        if not isinstance(exchange.binding, ExchangeBinding):
+            return None
+        identity = exchange_message_id(exchange)
+        recipient = (exchange.answerer if exchange.direction is Direction.ANSWER_TO_NATE
+                     and isinstance(exchange.answerer, str) and not isinstance(exchange.answerer, Nate) else None)
+        if exchange.answer is QuestionWithoutAnswer.OPEN and exchange.direction is Direction.ANSWER_TO_NATE and recipient is None:
+            return None
+        messages.append(Message(identity, exchange.asker, exchange.question, exchange.asked_at,
+                                recipient=recipient, source_slot=exchange.binding.slot_id))
+        if isinstance(answer := exchange.answer, ExchangeAnswer):
+            messages.append(Message(f"{identity}/reply", exchange.answerer, answer.text, answer.time, identity,
+                                    action=ConversationAction.REPLY))
+    if len(messages) <= 1:
+        return tuple(messages)
+    if any(isinstance(message.time, TimeNotRecorded) for message in messages):
+        return (tuple(messages) if len(messages) == 2 and messages[1].reply_to == messages[0].id else None)
+    # A stable sort keeps a question before its reply if both have the same time.
+    messages.sort(key=lambda message: cast(datetime, message.time))
+    for before, after in zip(messages, messages[1:]):
+        if before.time == after.time and after.reply_to != before.id:
+            return None
+    positions = {message.id: index for index, message in enumerate(messages)}
+    if len(positions) != len(messages) or any(
+            message.reply_to and positions[message.reply_to] >= index for index, message in enumerate(messages)):
+        return None
+    return tuple(messages)
+
+
+def work_prefix(key: str) -> str:
+    return "work/" + hashlib.sha256(key.encode()).hexdigest() + "/"
+
+
+def work_questions(item_questions: tuple[question_record.Question, ...], conversation: Conversation | None,
+                   key: str) -> tuple[question_record.Question, ...]:
+    if conversation is None:
+        return ()
+    prefix = work_prefix(key)
+    ids = {message.local_question for message in conversation.messages
+           if message.request.startswith(prefix) and message.id not in conversation.cancelled}
+    return tuple(question for question in item_questions if question.question_id in ids)
+
+
+def project_questions(
+    saved: tuple[question_record.Question, ...], conversation: Conversation | None,
+) -> tuple[question_record.Question, ...]:
+    if conversation is None:
+        return saved
+    questions = {question.question_id: question for question in saved}
+    replies = conversation.replies()
+    for message in conversation.messages:
+        identity = message.local_question
+        if not identity or not isinstance(message.time, datetime) or message.id in conversation.cancelled:
+            continue
+        question = questions.get(identity)
+        if question is None and message.recipient is not None:
+            question = question_record.Question(identity, message.time.isoformat(), message.words,
+                                                recipient=(question_record.KeeperForUnavailableProducer(
+                                                    message.recipient, message.unavailable_producer)
+                                                    if message.unavailable_producer else message.recipient))
+        if question is None:
+            continue
+        reply = replies.get(message.id)
+        if reply is not None and isinstance(reply.time, datetime) and reply.request:
+            question = replace(question, answer=question_record.Answer(reply.words, reply.time.isoformat()))
+        questions[identity] = question
+    return tuple(questions.values())

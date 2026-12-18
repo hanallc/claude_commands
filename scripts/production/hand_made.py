@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Check a hand command with a model, run it in a queue place, and record the attempt.
 
-  hand_made.py --why '<why>' --machine <natedev|mac|mac-linux> [--machine ...] [--repo <checkout>] -- <argv...>
+  hand_made.py --why '<why>' [--repo <checkout>] -- <argv...>
 
-Four steps: the model check, the place in the line of a named machine, the run, and one
+No caller word names a machine (L2602 part a). The queue picks the machine; a producer permission pins it.
+
+Four steps: the model check, the place in the line of each machine, the run, and one
 row in the build log. A no, a check without an answer, or a checked file that changed
 before the run ends the attempt with no run. Each attempt has its own row. It sets no
 signal handler.
@@ -40,7 +42,7 @@ from typing import BinaryIO, Literal, cast
 
 from scripts.accounts.role_map import ClaudeGroup
 from scripts.build_hold.owning_session import owning_session
-from scripts.build_queue import admission_client, admission_protocol as wire, execution_identity, placement, queue_place
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_records, execution_identity, placement, queue_place
 from scripts.build_queue.queue_place import HeldReservation, QueuePlaceRefused
 from scripts.build_targets import build_targets
 from scripts.build_targets.mac_linux import (BWRAP_FAILED, BWRAP_MISSING, COMPILED_START, TOOL_FOLDERS, bindable,
@@ -755,7 +757,7 @@ def machine_routes(output_tail_bytes: int) -> Mapping[str, Machine]:
 
 @dataclass
 class PlacementLine:
-    """The one placement request of an attempt, with a candidate for each named machine."""
+    """The one placement request of an attempt, with a candidate for each machine."""
     request: wire.PlacementRequest
     setup: queue_place.PlaceSetup
 
@@ -787,8 +789,8 @@ class PlacementLine:
 
 
 def placement_request(request: Request, local: wire.AdmitRequest) -> wire.PlacementRequest:
-    """One placement request with a candidate for each named machine; the first free machine takes the run."""
-    constraints = build_targets.fixed_placement_constraints(request.repo, "", build_targets.HAND_MADE_KIND,
+    """One placement request with a candidate for each machine; the first free machine takes the run."""
+    constraints = build_targets.fixed_placement_constraints(request.repo, "", placement.HAND_MADE_KIND,
         request.argv, owning_session(), execution_identity.SourceKeyUnavailable("a hand made run names no commit"))
     candidates = tuple(item for item in constraints.candidates if item.destination.target in request.machines)
     missing = [name for name in request.machines if all(item.destination.target != name for item in candidates)]
@@ -796,8 +798,9 @@ def placement_request(request: Request, local: wire.AdmitRequest) -> wire.Placem
         raise Refused(f"queue place: no line for {', '.join(missing)} in build_targets.conf")
     owner = placement.SubmittingOwner(store.host_name(), local.owner.pid, local.owner.start_time)
     return wire.PlacementRequest(local.episode, owner, local.since, local.profile,
-        replace(constraints, candidates=candidates), identity=local.identity, run=local.run,
-        local=queue_place.local_context(local))
+        replace(constraints, candidates=candidates), run=local.run,
+        identity=local.identity,
+        local=queue_place.local_context(local), plan=local.plan)
 
 
 @contextmanager
@@ -807,7 +810,9 @@ def placement_line(request: Request) -> Generator[Line]:
         with queue_place.place_setup(HAND_MADE.step, request.repo) as setup:
             refresh = setup.request
             assert refresh is not None, "a named place takes a reservation"
-            yield PlacementLine(placement_request(request, refresh()), setup)
+            with admission_client.declared_step(admission_records.StepPlan(1, 1)):
+                local = refresh()
+            yield PlacementLine(placement_request(request, local), setup)
     except wire.AdmissionUnavailable as error:
         raise Refused(f"queue place: {error.reason}") from error
 
@@ -897,7 +902,7 @@ def run_attempt(request: Request, fields: record.HandMadeFields, record_id: str,
         raise Refused("; ".join(f"{name} cannot take the run: {reason}" for name, reason in refusals.items()))
     for name, reason in refusals.items():
         note(f"{name} cannot take the run: {reason}; the run stands only in the lines of the other machines")
-    # The machines that can take the run; the record keeps each named machine.
+    # The machines that can take the run; the record keeps each machine.
     request = replace(request, machines=tuple(name for name in request.machines if name not in refusals))
     result = check(request.argv, files, request.machines, request.repo, settings, services.runner)
     fields["check_ended_at"] = now_text()
@@ -974,7 +979,6 @@ def attempt(request: Request, services: Services) -> int:
 
 class Arguments(argparse.Namespace):
     why: str = ""
-    machine: list[str] = []
     repo: str = ""
     argv: list[str] = []
 
@@ -992,8 +996,6 @@ def work_tree_top(folder: Path) -> Path | None:
 def parse_request(argv: Sequence[str]) -> Request:
     parser = argparse.ArgumentParser(prog="hand_made.py", description=DESCRIPTION)
     _ = parser.add_argument("--why", required=True, help="why the command runs; it goes into the record")
-    _ = parser.add_argument("--machine", action="append", required=True,
-                            help="a machine that can take the run; repeat for each machine")
     _ = parser.add_argument("--repo", default="", help="the checkout that runs the command (default: this folder)")
     _ = parser.add_argument("argv", nargs=argparse.REMAINDER, help="-- and the command")
     args = parser.parse_args(argv, namespace=Arguments())
@@ -1002,15 +1004,10 @@ def parse_request(argv: Sequence[str]) -> Request:
         parser.error("give the command after --")
     if not args.why.strip():
         parser.error("--why needs text")
-    machines = tuple(dict.fromkeys(args.machine))
-    later = [name for name in machines if name not in MACHINES]
-    if later:
-        parser.error(f"machine {', '.join(later)} comes in a later phase; this phase accepts only "
-                     + ", ".join(MACHINES))
     repo = Path(args.repo or os.getcwd()).resolve()
     if work_tree_top(repo) != repo:
         parser.error(f"--repo must be the top folder of a git work tree: {repo}")
-    return Request(args.why.strip(), machines, repo, tuple(command))
+    return Request(args.why.strip(), MACHINES, repo, tuple(command))
 
 
 def main(argv: Sequence[str] | None = None) -> int:

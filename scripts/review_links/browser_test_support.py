@@ -25,20 +25,26 @@ from unittest.mock import patch
 from scripts.lib import conf
 from scripts.lib.process_group import STOP_WAIT_SECONDS
 from scripts.lib.process_supervisor import ManagedProcess, launch
-from scripts.lib.socket_test_support import (BROWSER_PREFIX, ShortSocketDirectory, browser_socket_variables,
-                                             short_socket_directory)
+from scripts.lib.socket_test_support import (BROWSER_PREFIX, ShortSocketDirectory, browser_socket_variables)
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.review_links import console
+from scripts.review_links import console, page_frame
 
 
 def start_pipe_chrome(command: list[str], log: BinaryIO, environment: Mapping[str, str]
                       ) -> tuple[ManagedProcess[bytes], ShortSocketDirectory]:
-    """Start Chrome on its debugging pipe with its sockets in a short private folder."""
-    sockets = short_socket_directory(BROWSER_PREFIX)
+    """Start Chrome with a private folder that stays until the process stops."""
+    # The browser can stay open after the current fixture removes its configuration and temporary folders.
+    settings = conf.read(conf.repository_root() / "config" / "build_folders.conf")
+    system_root = Path(settings.text("roots.system")).expanduser()
+    sockets = ShortSocketDirectory(BROWSER_PREFIX, system_root=system_root)
+    socket_folder = Path(sockets.name)
     try:
         process = launch(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, bufsize=0,
-                         env={**environment, **browser_socket_variables(sockets.name)})
+                         env={**environment, **browser_socket_variables(sockets.name),
+                              "XDG_CONFIG_HOME": str(socket_folder / "config"),
+                              # A stalled session bus can block Chrome before it replies to DevTools.
+                              "DBUS_SESSION_BUS_ADDRESS": f"unix:path={socket_folder / 'absent-bus'}"})
     except BaseException:
         sockets.cleanup()
         raise
@@ -75,15 +81,26 @@ class Browser:
         self.process: ManagedProcess[bytes] = process
         self.closed: bool = False
         self.resources: ExitStack = ExitStack()
-        # The process stops before its socket folder goes.
-        if sockets is not None:
-            _ = self.resources.callback(sockets.cleanup)
-        _ = self.resources.callback(process.stop, STOP_WAIT_SECONDS)
+        self._sockets: ShortSocketDirectory | None = sockets
 
     def close(self) -> None:
-        if not self.closed:
-            self.closed = True
+        if self.closed:
+            return
+        try:
             self.resources.close()
+        finally:
+            try:
+                self.process.stop(STOP_WAIT_SECONDS)
+            except KeyboardInterrupt:
+                self.process.close()
+                self._finish_close()
+                raise
+            self._finish_close()
+
+    def _finish_close(self) -> None:
+        if self._sockets is not None:
+            self._sockets.cleanup()
+        self.closed = True
 
     @contextmanager
     def stop_on_error(self) -> Generator[None]:
@@ -129,7 +146,9 @@ class Chrome(Browser):
             writer = process.stdin
             assert writer is not None
             os.set_blocking(writer.fileno(), False)
-            self.context: str = cast(str, self.command("Target.createBrowserContext", {})["browserContextId"])
+            # The first answer also waits for the Chrome start, which a cold machine can hold past one command deadline.
+            self.context: str = cast(str, self.command("Target.createBrowserContext", {},
+                                                       timeout=TEST_HANG_GUARD_SECS)["browserContextId"])
             self.target: str
             self.session: str
             self.open_fixture_tab()
@@ -186,7 +205,15 @@ class Chrome(Browser):
             self.session_storage_written = False
 
     def stall_text(self) -> str:
-        return chrome_stall_text(self.process, self.last_method, self.last_started)
+        message = chrome_stall_text(self.process, self.last_method, self.last_started)
+        try:
+            with (self.root / "chrome.log").open("rb") as log:
+                size = log.seek(0, os.SEEK_END)
+                _ = log.seek(max(0, size - 8192))
+                stderr = log.read(8192).decode(errors="replace").rstrip()
+        except OSError as error:
+            stderr = str(error)
+        return message + "\nChrome stderr:\n" + (stderr or "(empty)")
 
     def read(self, deadline: float) -> dict[str, object]:
         reader = self.process.stdout
@@ -237,7 +264,7 @@ class Chrome(Browser):
         while data:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not select.select([], [writer], [], remaining)[1] or time.monotonic() >= deadline:
-                raise TimeoutError(f"{method}: Chrome did not accept the command")
+                raise TimeoutError(f"Chrome did not accept the command. {self.stall_text()}")
             try:
                 written = os.write(writer.fileno(), data)
             except BlockingIOError:
@@ -304,6 +331,19 @@ class Chrome(Browser):
             return subprocess.CompletedProcess(destination, 0, str(result.get("value", "")), "")
 
 
+def firefox_test_environment(profile: Path, environment: Mapping[str, str]) -> dict[str, str]:
+    """Keep the Firefox startup lock inside this browser's profile."""
+    temporary = profile / "tmp"
+    temporary.mkdir()
+    return {**environment, "TMPDIR": str(temporary)}
+
+
+def firefox_start_failure(process: ManagedProcess[bytes], log: str) -> str:
+    status = process.poll()
+    state = "still running" if status is None else f"exited with status {status}"
+    return f"Firefox did not report a Marionette port (pid {process.pid}, {state}).\n{log}"
+
+
 def marionette_port(root: Path, process: ManagedProcess[bytes], deadline: float) -> int:
     """Wait for Firefox to write its Marionette port in the profile under root, and return the port.
 
@@ -313,7 +353,7 @@ def marionette_port(root: Path, process: ManagedProcess[bytes], deadline: float)
     port_file = root / "firefox" / "MarionetteActivePort"
     while not (text := port_file.read_text() if port_file.exists() else ""):
         if process.poll() is not None or time.monotonic() >= deadline:
-            raise RuntimeError((root / "firefox.log").read_text(errors="replace"))
+            raise RuntimeError(firefox_start_failure(process, (root / "firefox.log").read_text(errors="replace")))
         time.sleep(0.02)
     return int(text)
 
@@ -330,12 +370,14 @@ class Firefox(Browser):
             process = launch(
                 ["firefox", "--headless", "--no-remote", "--profile", str(profile),
                  "--marionette", "--remote-allow-system-access", "about:blank"],
-                stdout=log, stderr=log)
+                stdout=log, stderr=log, env=firefox_test_environment(profile, os.environ))
         super().__init__(process)
         with self.stop_on_error():
-            address = ("127.0.0.1", marionette_port(root, process, time.monotonic() + (30 if timeout is None else timeout)))
+            startup_timeout = TEST_HANG_GUARD_SECS if timeout is None else timeout
+            deadline = time.monotonic() + startup_timeout
+            address = ("127.0.0.1", marionette_port(root, process, deadline))
             self.connection: socket.socket = self.resources.enter_context(
-                socket.create_connection(address, timeout=45 if timeout is None else timeout))
+                socket.create_connection(address, timeout=startup_timeout))
             self.stream: BinaryIO = self.resources.enter_context(self.connection.makefile("rb"))
             _ = self.read()
             self.sequence: int = 0
@@ -345,6 +387,7 @@ class Firefox(Browser):
             _ = self.command("WebDriver:NewSession", {"capabilities": {"alwaysMatch": capabilities}})
             initial = cast(dict[str, str], self.command("WebDriver:GetWindowHandle"))
             self.initial: str = initial["value"]
+            self.connection.settimeout(45 if timeout is None else timeout)
 
     def read(self) -> object:
         size = bytearray()
@@ -455,17 +498,20 @@ class MarionetteFirefox(Browser):
             process = launch(
                 ["firefox", "--headless", "--no-remote", "--profile", str(profile),
                  "--marionette", "--remote-allow-system-access", "about:blank"],
-                stdout=log, stderr=log, env=shared_browser_environment())
+                stdout=log, stderr=log, env=firefox_test_environment(profile, shared_browser_environment()))
         super().__init__(process)
         with self.stop_on_error():
-            address = ("127.0.0.1", marionette_port(root, process, time.monotonic() + 30))
-            self.connection: socket.socket = self.resources.enter_context(socket.create_connection(address, timeout=45))
+            deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+            address = ("127.0.0.1", marionette_port(root, process, deadline))
+            self.connection: socket.socket = self.resources.enter_context(
+                socket.create_connection(address, timeout=TEST_HANG_GUARD_SECS))
             self.stream: BinaryIO = self.resources.enter_context(self.connection.makefile("rb"))
             _ = self.read()
             self.sequence: int = 0
             _ = self.command("WebDriver:NewSession", {"capabilities": {"alwaysMatch": {"pageLoadStrategy": "none"}}})
             initial = cast(dict[str, str], self.command("WebDriver:GetWindowHandle"))
             self.initial: str = initial["value"]
+            self.connection.settimeout(45)
 
     def read(self) -> object:
         size = bytearray()
@@ -789,11 +835,12 @@ function fixtureUndo(){
 
 STATUS_PAGES = (
     ("accounts", "Accounts", "users", "Accounts", 45),
+    ("alerts", "Alerts", "bell", "Alerts", 45),
     ("aws", "AWS", "cloud", "AWS", 3900),
     ("aws_machines", "AWS Machines", "server", "AWS Machines", 3900),
     ("builds", "Builds", "hammer", "Builds", 15),
     ("disks", "Disks", "hard-drive", "Disks", 600),
-    ("images", "Images", "image", "Images", 45),
+    ("images", "Mockups", "image", "Mockups", 45),
     ("list", "List", "list-checks", "The List", 45),
     ("review", "Review", "inbox", "Review", 45),
 )
@@ -821,6 +868,10 @@ def status_configuration() -> Generator[None]:
             yield
 
 
+PROBE_SAVE_NOTICE = {"save_fault": "Save failed at 08:00; sent to receiver", "alert_pending": False}
+"""The notice that a probe page receives for a failed save report (List 587)."""
+
+
 def firefox_probe_results(page: bytes, *, window_size: tuple[int, int] | None = None,
                           dark: bool = False, screenshot: Path | None = None,
                           post_page: Callable[[bytes], tuple[int, bytes]] | None = None) -> list[list[str]]:
@@ -844,6 +895,13 @@ def firefox_probe_results(page: bytes, *, window_size: tuple[int, int] | None = 
 
         def do_POST(self) -> None:
             payload = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path == page_frame.PAGE_SAVE_REPORT_PATH:
+                # A failed save sends its fault report here; the probe sees the receiver's notice.
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                _ = self.wfile.write(json.dumps(PROBE_SAVE_NOTICE).encode())
+                return
             if self.path == "/accounts" and post_page is not None:
                 status, body = post_page(payload)
                 self.send_response(status)
@@ -894,6 +952,7 @@ const nativeFetch=fetch, nativeTimeout=setTimeout, intervals=new Map();
 let timerId=0, wall=Date.now(), perf=0, statusVisibility='visible', mode='good', reads=0, measureFails=false, saveFails=false;
 const pending=[], errors=[];
 const original=MARKUP, savedReading=READING, expectedPeriod=PERIOD, failedPage=FAILED_PAGE;
+const detailEnd=DETAIL_END, marked=original.endsWith(detailEnd);
 if(original.includes('<title>Builds</title>')) mode='retained';
 if(original.includes('<title>Disks</title>')) measureFails=true;
 Date.now=()=>wall;
@@ -907,13 +966,15 @@ addEventListener('unhandledrejection',event=>errors.push(String(event.reason)));
 const payload=()=>({...savedReading,read_at:wall/1000,measured_at:wall/1000,render_seconds:.42});
 function response(status=200){
  const doc=new DOMParser().parseFromString(mode==='cached' ? failedPage : original,'text/html');
+ doc.querySelector('meta[data-studio-detail-complete]')?.remove();
  const facts=doc.querySelector('[data-page-status]');
  facts.dataset.readAt=wall/1000;facts.dataset.renderSeconds=.42;
  const root=doc.querySelector('[data-accounts],[data-review-content],[data-images],[data-investigations],[data-list],[data-review]');
  if(root) root.dataset.loaded='true';
  const aws=doc.querySelector('#aws-prices-data');
  if(aws) aws.textContent=JSON.stringify({...JSON.parse(aws.textContent),read_at:wall/1000,render_seconds:.42});
- return {ok:status===200,status,text:async()=>doc.documentElement.outerHTML,json:async()=>payload(),
+ const end=marked ? (mode==='cut' ? detailEnd.slice(0,-1) : detailEnd) : '';
+ return {ok:status===200,status,text:async()=>doc.documentElement.outerHTML+end,json:async()=>payload(),
   headers:{get:()=>null}};
 }
 window.fetch=async(url,options={})=>{
@@ -935,7 +996,8 @@ window.fetch=async(url,options={})=>{
  return response();
 };
 </script>'''
-    setup = (setup.replace('MARKUP', json.dumps(markup).replace('</', '<\\/'))
+    setup = (setup.replace('DETAIL_END', json.dumps(page_frame.STUDIO_DETAIL_END))
+             .replace('MARKUP', json.dumps(markup).replace('</', '<\\/'))
              .replace('READING', json.dumps(reading).replace('</', '<\\/'))
              .replace('PERIOD', str(period_seconds * 1000))
              .replace('FAILED_PAGE', json.dumps(failed_markup).replace('</', '<\\/')))
@@ -997,14 +1059,21 @@ window.fetch=async(url,options={})=>{
   // A wide page uses the pane width; a text page keeps the 1124 px column.
   check(mainBox.width===(main.classList.contains('page-wide')?width:Math.min(width,1124)) &&
    Math.abs(mainBox.left-(width-mainBox.right))<1,'the page uses the shared centered column');
-  check(main.classList.contains('page-wide')===(document.title==='Builds'),'only the Builds page is wide');
+  check(main.classList.contains('page-wide')===['Builds','Alerts'].includes(document.title),'Builds and Alerts use the pane width');
   check(titleBox.x===mainBox.x+32 && headingBox.y===32,'the title starts at the shared column edge');
   const searchField=main.querySelector('[data-review] #list-search');
   const search=searchField?.getBoundingClientRect();
+  // The Studio view switch shares the status row at its right end (List 1103).
+  const viewSwitch=main.querySelector('.page-top>[data-studio-view]')?.getBoundingClientRect();
   if(search){
    check(lineBox.x===titleBox.x && search.top===headingBox.bottom+8,'the status and search row follows the title');
    check(lineBox.right<=search.left && Math.abs((lineBox.top+lineBox.bottom)-(search.top+search.bottom))<2,
     'the live status and search share the row');
+  }else if(viewSwitch?.width){
+   check(lineBox.x===titleBox.x && viewSwitch.top===headingBox.bottom+8,'the status and view switch row follows the title');
+   check(lineBox.right<=viewSwitch.left && Math.abs(viewSwitch.right-headingBox.right)<1
+    && Math.abs((lineBox.top+lineBox.bottom)-(viewSwitch.top+viewSwitch.bottom))<2,
+    'the live status and the view switch share the row, with the switch at its right end');
   }else{
    check(lineBox.x===titleBox.x && lineBox.y===headingBox.bottom+8,'the line follows the title row in the same column');
    check(lineBox.width===headingBox.width,'the line uses the full title row width');
@@ -1013,8 +1082,11 @@ window.fetch=async(url,options={})=>{
    'the title uses the shared size and weight');
   check(getComputedStyle(line).fontSize==='14px' && getComputedStyle(line).lineHeight==='21px',
    'the line uses the shared font');
-  const frozen=header.querySelector('[data-page-top-controls]')?.getBoundingClientRect();
-  if(frozen) check(Math.abs(frozen.top-lineBox.bottom-20)<1,'the frozen controls follow the status row by 20 pixels');
+  const frozenNode=header.querySelector('[data-page-top-controls]'),frozen=frozenNode?.getBoundingClientRect();
+  // The row above can hold more than the status, such as the Studio view switch (List 1103).
+  const rowAbove=Math.max(lineBox.bottom,...[...header.children].filter(node=>node!==frozenNode && node.getClientRects().length
+   && frozen && node.getBoundingClientRect().bottom<=frozen.top).map(node=>node.getBoundingClientRect().bottom));
+  if(frozen) check(Math.abs(frozen.top-rowAbove-20)<1,'the frozen controls follow the row above them by 20 pixels');
   const lowerSpace=header.getBoundingClientRect().bottom-Math.max(lineBox.bottom,search?.bottom ?? 0,frozen?.bottom ?? 0)
    +parseFloat(getComputedStyle(header).marginBottom);
   check(Math.abs(lowerSpace-(search ? 12 : 20))<1,'the header keeps the expected space below its last row');
@@ -1050,6 +1122,10 @@ window.fetch=async(url,options={})=>{
   checkReviewSticky();
   checkMeasure();
   check(reads===count,'the age clock does not read');
+  if(marked && root && !root.matches('[data-review]')){
+   mode='cut';await read();
+   check(state()==='Failed' && root.isConnected,'a cut HTML read keeps the current page');
+  }
   mode='failed';await read();
   check(state()==='Failed' && !part('age').hidden && part('reason').textContent==='HTTP 502',
    'a real failed read retains the shown data time');

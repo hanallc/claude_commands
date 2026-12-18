@@ -164,6 +164,16 @@ class MachineFactsTests(unittest.TestCase):
         self.assertEqual(aws["state"], "box_running")
         self.assertIn("i-0123456789abcdef0", aws["detail"])
 
+    def test_running_gate_box_reads_only_open_bookings(self) -> None:
+        running = mock.Mock(at=5, expires=200.0, state=ledger.GateRunning("i-0123456789abcdef0"))
+        ended = mock.Mock(at=9, expires=50.0, state=ledger.GateRunning("i-0fedcba9876543210"))
+        evidence = mock.Mock(gate_reservations=[running, ended])
+        with (mock.patch.object(ledger.CostLedger, "read_open_gate_evidence", return_value=evidence) as read_open,
+              mock.patch.object(ledger.CostLedger, "read_snapshot", side_effect=AssertionError("full report read")),
+              mock.patch("scripts.build_targets.target_config.ssh_target_state_directory", return_value=self.path.parent)):
+            self.assertEqual(machine_facts.running_gate_box(100.0), "i-0123456789abcdef0")
+        read_open.assert_called_once_with()
+
     def test_one_failed_probe_keeps_the_others(self) -> None:
         def broken_settings() -> eligibility.SshProbeSettings:
             raise RuntimeError("fixture defect")

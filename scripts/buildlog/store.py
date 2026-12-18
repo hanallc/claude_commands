@@ -28,7 +28,6 @@ from enum import Enum
 from pathlib import Path
 from typing import BinaryIO, TypedDict, cast
 
-
 UNKNOWN_IDENTITY = "unknown"
 CI_DIR = "ci"
 # Every AWS gate box records into one place, so the history counts AWS as one machine.
@@ -140,41 +139,45 @@ def last_whole_row_end(handle: BinaryIO) -> int:
         return contents.rfind(b"\n") + 1
 
 
-def _whole_row_bytes(handle: BinaryIO, start: int) -> bytearray:
-    """Copy complete row bytes while the caller holds the file lock."""
-    end = last_whole_row_end(handle)
-    if start >= end:
-        return bytearray()
-    _ = handle.seek(max(0, start - 1))
-    contents = bytearray()
-    while handle.tell() < end:
-        block = handle.read(end - handle.tell())
-        if not block:
-            break
-        contents.extend(block)
-    if start > 0:
-        contents = contents.partition(b"\n")[2]
-    return contents
-
-
-def _every_row(_line: bytearray) -> bool:
+def _every_row(_line: bytes) -> bool:
     return True
 
 
-def _object_rows(contents: bytearray, may_match: Callable[[bytearray], bool] = _every_row) -> Iterator[dict[str, object]]:
-    """Decode complete object rows and skip invalid rows and rows that cannot match."""
-    position = 0
-    while (end := contents.find(b"\n", position)) != -1:
-        line = contents[position:end]
-        position = end + 1
-        if not may_match(line):
-            continue
-        try:
-            decoded = cast(object, json.loads(line.decode("utf-8")))
-        except (UnicodeDecodeError, ValueError):
-            continue
-        if isinstance(decoded, dict):
-            yield cast(dict[str, object], decoded)
+_READ_BLOCK_BYTES = 1 << 20
+
+
+def _rows_until(handle: BinaryIO, start: int, end: int,
+                may_match: Callable[[bytes], bool] = _every_row) -> Iterator[dict[str, object]]:
+    """Decode complete object rows before `end`; skip invalid rows and rows that cannot match.
+
+    A month file can hold many GB, so the reader holds one block and one row at a time. A start inside a
+    row skips that row.
+    """
+    if start >= end:
+        return
+    position = max(0, start - 1)
+    _ = handle.seek(position)
+    pending = b""
+    skip_first = start > 0
+    while position < end:
+        block = handle.read(min(_READ_BLOCK_BYTES, end - position))
+        if not block:
+            return
+        position += len(block)
+        lines = (pending + block).split(b"\n")
+        pending = lines.pop()
+        for line in lines:
+            if skip_first:
+                skip_first = False
+                continue
+            if not may_match(line):
+                continue
+            try:
+                decoded = cast(object, json.loads(line.decode("utf-8")))
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if isinstance(decoded, dict):
+                yield cast(dict[str, object], decoded)
 
 
 def whole_rows(handle: BinaryIO, start: int) -> Iterator[dict[str, object]]:
@@ -183,18 +186,27 @@ def whole_rows(handle: BinaryIO, start: int) -> Iterator[dict[str, object]]:
     A start inside a row skips that row. Invalid rows and the unfinished tail
     do not count as records. The caller keeps its shared or exclusive flock.
     """
-    yield from _object_rows(_whole_row_bytes(handle, start))
+    yield from _rows_until(handle, start, last_whole_row_end(handle))
 
 
-def locked_rows(path: Path, start: int = 0) -> Iterator[dict[str, object]]:
-    """Copy bytes under a shared lock, then decode rows; an absent file has no rows."""
+def locked_rows(path: Path, start: int = 0,
+                may_match: Callable[[bytes], bool] = _every_row) -> Iterator[dict[str, object]]:
+    """Read rows one line at a time; an absent file has no rows.
+
+    A row whose bytes fail `may_match` is skipped before it is decoded.
+
+    The shared flock covers only the capture of the last whole row end, so a long read never holds back an
+    append. Only bytes after that end can be cut, and the open handle keeps the same file.
+    """
     try:
-        with path.open("rb") as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
-            contents = _whole_row_bytes(handle, start)
+        handle = path.open("rb")
     except FileNotFoundError:
         return
-    yield from _object_rows(contents)
+    with handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
+        end = last_whole_row_end(handle)
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        yield from _rows_until(handle, start, end, may_match)
 
 
 def _first_reached_row(contents: mmap.mmap, end: int, reached: Callable[[dict[str, object]], bool]) -> int:
@@ -216,43 +228,46 @@ def _first_reached_row(contents: mmap.mmap, end: int, reached: Callable[[dict[st
 
 
 def locked_rows_in_order(path: Path, reached: Callable[[dict[str, object]], bool],
-                         may_match: Callable[[bytearray], bool]) -> Iterator[dict[str, object]]:
+                         may_match: Callable[[bytes], bool]) -> Iterator[dict[str, object]]:
     """Decode rows from the first reached row of a file appended in that order.
 
     A row whose bytes fail `may_match` is skipped before it is decoded.
     """
     try:
-        with path.open("rb") as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
-            end = last_whole_row_end(handle)
-            if not end:
-                return
-            with mmap.mmap(handle.fileno(), end, access=mmap.ACCESS_READ) as mapped:
-                start = _first_reached_row(mapped, end, reached)
-            contents = _whole_row_bytes(handle, start)
+        handle = path.open("rb")
     except FileNotFoundError:
         return
-    yield from _object_rows(contents, may_match)
+    with handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
+        end = last_whole_row_end(handle)
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        if not end:
+            return
+        with mmap.mmap(handle.fileno(), end, access=mmap.ACCESS_READ) as mapped:
+            start = _first_reached_row(mapped, end, reached)
+        yield from _rows_until(handle, start, end, may_match)
 
 
-def read_last_whole_row_end(path: Path) -> int:
+def read_last_whole_row_end(path: Path, *, blocking: bool = True) -> int:
     """Capture a recovery boundary under a shared flock; an absent file is 0."""
     try:
         with path.open("rb") as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
+            fcntl.flock(handle.fileno(), fcntl.LOCK_SH if blocking else fcntl.LOCK_SH | fcntl.LOCK_NB)
             return last_whole_row_end(handle)
     except FileNotFoundError:
         return 0
 
 
-def streamed_rows(path: Path, may_match: Callable[[bytes], bool] = lambda _line: True) -> Iterator[dict[str, object]]:
+def streamed_rows(path: Path, may_match: Callable[[bytes], bool] = lambda _line: True, *,
+                  blocking: bool = True) -> Iterator[dict[str, object]]:
     """Decode complete object rows one line at a time; an absent file has no rows.
 
     A month file can hold many GB, so only one line is in memory at a time. The shared flock covers
     only the capture of the last whole row end, so a long read never holds back an append. Only bytes
     after that end can be cut. A row whose bytes fail `may_match` is skipped before it is decoded.
+    A busy lock raises BlockingIOError when blocking is false.
     """
-    end = read_last_whole_row_end(path)
+    end = read_last_whole_row_end(path, blocking=blocking)
     if not end:
         return
     position = 0
@@ -275,15 +290,30 @@ def streamed_rows(path: Path, may_match: Callable[[bytes], bool] = lambda _line:
 def locked_append(path: Path) -> Generator[BinaryIO]:
     """Keep tail repair, any recovery scan and publication under one file lock."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o644)
-    with os.fdopen(fd, "r+b", buffering=0) as handle:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        end = last_whole_row_end(handle)
-        if end != os.fstat(fd).st_size:
-            os.ftruncate(fd, end)
-        _ = handle.seek(end)
-        yield handle
-        os.fsync(handle.fileno())
+    while True:
+        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o644)
+        with os.fdopen(fd, "r+b", buffering=0) as handle:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            opened = os.fstat(fd)
+            try:
+                current = path.stat()
+            except FileNotFoundError:
+                continue
+            if not os.path.samestat(opened, current):
+                continue
+            end = last_whole_row_end(handle)
+            if end != opened.st_size:
+                os.ftruncate(fd, end)
+            _ = handle.seek(end)
+            # Sync the parent while the log is empty so a failure leaves no row.
+            if end == 0:
+                # The row-id path must not load tempfile or secrets.
+                from scripts.lib.atomic_file import sync_folder
+
+                sync_folder(path.parent)
+            yield handle
+            os.fsync(fd)
+            return
 
 
 def append_locked(handle: BinaryIO, record: object) -> None:

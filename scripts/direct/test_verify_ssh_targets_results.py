@@ -44,7 +44,9 @@ class VerifySshResultsTests(VerifySshTargetsFixture):
         result = self.verify_after_ssh_result("mac", extra={"TEST_SSH_MODES": '{"mac":"no-tests"}'})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         attempt = self.only_attempt()
-        self.assertNotIn("cleanup", self.ssh_events()[0]["actions"])
+        # The only remote read after the run is the claim release, which settles the kept start fence.
+        self.assertEqual(self.ssh_events()[0]["actions"],
+                         ["claim:0", "probe", "source-copy", "run", "release", "cleanup"])
         self.assertEqual((attempt["outcome"], attempt["completion"], attempt["cleanup"]),
                          ("no_tests", "confirmed", "unconfirmed"))
         self.assertEqual(len(self.local_runs()), 1)
@@ -112,6 +114,7 @@ class VerifySshResultsTests(VerifySshTargetsFixture):
         attempt = self.only_attempt()
         event = self.ssh_events()[0]
         self.assertEqual(event["result_type"], "FailedOnMac")
-        self.assertNotIn("cleanup", event["actions"])
+        # The only remote read after the run is the claim release, which settles the kept start fence.
+        self.assertEqual(event["actions"], ["claim:0", "probe", "source-copy", "run", "release", "cleanup"])
         self.assertEqual((attempt["outcome"], attempt["completion"], attempt["cleanup"]),
                          ("failed", "confirmed", "unconfirmed"))

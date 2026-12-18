@@ -26,9 +26,6 @@ review, gate and report. Every prompt sent to a worker carries them inline per
 - Free text amends or narrows the selected work.
 - `single` and `verbose` are mutually exclusive.
 
-<HeldAstraRoles>
-Read `~/.claude/docs/direct/held_astra_roles.md` in full when the run holds an Astra role.
-</HeldAstraRoles>
 
 After restart, compaction, move, or rename, apply <RestartTakeover/> before new dispatches.
 
@@ -101,10 +98,10 @@ it:
 | <NoWorkerMode/> | `docs/direct/no_worker_mode.md` | — |
 | <WorkerLaunchFailure/> | `docs/direct/launch_failure.md` | — |
 | <AuthorizationContract/> | `docs/direct/authorization.md` | — |
-| <HeldAstraRoles/> | `docs/direct/held_astra_roles.md` | — |
 | <BerthDecisions/> | `docs/direct/berth_decisions.md` | — |
 | <CodexDispatchWait/> | `docs/direct/codex_dispatch_wait.md` | — |
 | <ProductionUnit/> | `docs/production_format.md` | — |
+| <TurnTraffic/> | `commands/message.md` | `/message` |
 | <FastTrack/> | `commands/unit/fast_track.md` | `/unit:fast_track` |
 
 Paths are under `~/.claude/`.
@@ -126,7 +123,9 @@ An unknown pane outside this parent's tabs does not make its absent workers unce
 An unknown pane in a parent's tab, or an unreadable parent pane, can leave absence unproved.
 Use `worker.py end <name>` only for permanent removal.
 The worker command selects idle workers and resumes a stopped worker in its same pane.
-Use the short name from `worker.py list all` with `--to` when selecting a retained pane worker.
+Assign without `--to`. The selector gives the next task to a free worker and skips a held worker.
+It makes a new worker only when every worker of the role is in work. `worker.py add` without a name selects the same way.
+Use `--to` only to continue a named worker's own work, with its short name from `worker.py list all`.
 Keep every busy or unknown worker unchanged.
 Successful prompt delivery returns the launcher.
 The transcript prevents replay and proves completion with the matching `DONE <dispatch id>` reply.
@@ -144,7 +143,8 @@ Answer with `worker.py answer <name> --text "<answer>"`. Keep the same pass.
 An unexpected screen prompt ends no turn, and the director finds it only when it reads the pane.
 Exit 6 means busy before submission. Exit 7 means retained. Exit 8 means uncertain.
 A failed delivery command returns an error even when the transcript contains the prompt.
-A repeated launcher reads the receipt and returns without another prompt.
+Each assign call opens a new pass and submits its prompt, even when the prompt file ran before.
+An open pass with no delivered prompt recovers only through `worker.py restore`.
 Read-only pane reviewers post no board lines and run no suites.
 The director or a writer handles required board posts and suites.
 A pane worker has no in-turn compaction option.
@@ -152,7 +152,7 @@ Codex keeps its own full-window limit.
 
 The completion hook closes a worker pane after DONE. Shutdown retains the worker's row and native conversation.
 Restore resumes only conversations with active dispatches through `worker.py restore`. Idle workers stay closed until their next assign.
-Restore reads the role and active pass from the recorder, then reuses the saved launcher command.
+Restore reads the role and active pass from the recorder, then reruns the saved launcher command with `--retry-pass <pass id>`.
 It reads the transcript before input and never submits the same dispatch twice.
 An account move resumes an open or stopped worker on the new account in its same pane and closes no pane.
 An idle worker's next assign opens its conversation on the current role account.
@@ -171,8 +171,7 @@ Other prompts carry the Three Gods and Type Design Contract under <WritePromptCo
 <CoreContract>
 - Never modify unrelated files. The unit director creates a separate worktree with `worktrees.py make <repo word> <unit> <short-name>`.
   The unit's staff row keeps its home worktree. The run record keeps the worker's checkout.
-  When the work ends, run `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py remove <path>`.
-  Send the reported paths to the showrunner as a removal list.
+  When the merge notice says the work is on main, run `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish <path>` (<PhaseEnd/> step 5).
   In the home worktree, create only the branch that <PushCheckpoint/> pushes.
   Never switch to an existing branch.
 - The unit director does not write implementation code unless the user explicitly asks.
@@ -211,6 +210,7 @@ Read `~/.claude/docs/direct/no_worker_mode.md` in full when this mode turns on.
 <ProductionUnit>
 Your staff row identifies your unit and its parent showrunner.
 The parent row's `name` is your production name. Its `doc.path` gives the document.
+Apply <TurnTraffic/> before each message you send.
 Read `~/.claude/docs/production_format.md` → <ProductionUnit/> at <PrepareSession/> and after every compaction.
 Apply it throughout the run when your staff row has a parent showrunner. It changes six things in this command:
 - it adds one commit kind to <CoreContract/>: merging the production's merge
@@ -234,7 +234,8 @@ turn's final line names which one**:
 `— holding: waiting on <what is running>` · `gate: <name>` · `decision: <question>` ·
 `blocked: <cause>` · `done: run summary emitted`
 
-In idle update mode (<IdleUpdate/>), a turn with no text for nate carries this line only.
+When you have no text for nate, end the turn with this status line only.
+When you wait for nate, let the List carry the result.
 
 The closed list:
 
@@ -252,11 +253,21 @@ The closed list:
   <CICleanup/>, or the authorization round trip in <AuthorizationContract/>.
 - **decision** — a genuine user decision under <DecisionRouting/>. State the
   question being asked.
-- **blocked** — a hard stop this command defines: a structural check that blocks
-  checkpoint, a refused tool call, a launch failure that survived
-  <WorkerLaunchFailure/>'s retry. With no showrunner, alert the user to an auto-mode
-  refusal with `send.py --to user --text-id auto_mode.refused` and its `--value`s.
-  Read the send rule in `send.py --help`.
+- **blocked** — Stop for a structural checkpoint block, a refused action or
+  a launch failure after <WorkerLaunchFailure/>'s retry.
+  Use `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` to list refusal IDs.
+  Run `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions resumed <refusal-id>` when work continues.
+  Use `resumed --all` when all work continues.
+  File a For you question when a refusal stops work and you need Nate.
+  Run `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions file <refusal-id> --question "<question?>" --action "<action>" --why "<why>" --answer "<answer>: <effect>" --answer "<answer>: <effect>"`.
+  Use `--question` for the decision Nate must make. End it with a question mark.
+  Use `--action` for what the unit tried and `--why` for why it tried it.
+  Put the exact command in backticks in an answer that asks Nate to run it.
+  For form-only refusals (`a && b`, pipes, subshells), run plain, separate steps
+  that each pass the safety check (nate, 2026-12-03).
+  Record each auto-mode refusal with `send.py --to user --text-id auto_mode.refused` and its `--value`s.
+  It opens the root cause case and sends no push: the user gets nothing while work continues.
+  If a refusal stops work and needs a Go, ask for it in the Studio.
   If you have no showrunner, have the item's producer open the Go ask with
   `the_list.py ask LN --kind go --target "<staff id>" --what "<change>" --why "<reason>"`.
   Then send `send.py --to user --text-id session.needs_go
@@ -304,7 +315,9 @@ calls run in the foreground. Unqualified worker script names below resolve
 under that directory. This avoids half-applied durable-state writes.
 
 - Run pane assignments in the foreground. They return after submission.
-- Run `verify.sh final` through its detached verification path.
+- A typed `verify.sh` call or `copies.py run` detaches by itself (List 1079).
+  It returns at once, and its result arrives as your next message.
+  A stop or move of your session does not end it. Never wrap it in another program; that call runs attached.
 - Each folder or file you make on another machine (the Mac) needs automatic removal. Use a `with` block or a `scratch.py` task with an end. Never use a fixed path such as `~/.cache`.
 - Saved run output (traces, captures, logs) stays under a few GB: read each run
   and delete it before the next. No job frees disk space automatically;
@@ -324,7 +337,7 @@ Applies to implementation, test, fix, and review assignments.
 5. Read the hook message and its reply file when the message resumes the director.
 6. Resolve `question` or `no DONE` under <LongLivedWorkers/> before changing the worker's role.
 
-Submission does not finish a pass or release a held role.
+Submission does not finish a pass.
 The hook records completion and runs the saved completion actions.
 It receives the Codex `Stop` event from `hooks.json` and the Claude `Stop` event from the launch line.
 No launcher shell waits for a worker.
@@ -344,9 +357,7 @@ To limit memory for the detached command, use this scope form.
 systemd-run --user --scope --collect -q -p MemoryMax=<cap> -- <command>
 ```
 
-`start` checks for a live twin before it applies `config/detached_runs.conf` `live_run_limit` to that worker.
-At the limit, exit 4 starts nothing and names the live runs on stderr.
-Wait for a run's result as the next message, or put more files in one run.
+Each successful `start` creates a separate run, even for the same command and files.
 Exit 3 means the caller has no registered worker route; only that exit permits attached execution.
 
 For `herdr`, keep the pane and native session during detached work.
@@ -367,7 +378,7 @@ only to complete a report.
 
 - For a `detached_runs.py` run, run
   `~/.claude/scripts/lib/py ~/.claude/scripts/agents/detached_runs.py stop --reason "<why>" <record>` with its record in
-  `${SESSION_DIR}/detached_runs/` (the `.json` beside its log). It checks the
+  `${SESSION_DIR}/detached_runs/` (the `.json` beside its log) or its bare run id. It checks the
   supervisor and the command identity, so a reused pid is never hit, and stops
   the command's process group. The supervisor delivers the stopped result.
 - A detached `verify.sh` run uses the same record and command: `verify.sh`
@@ -375,8 +386,8 @@ only to complete a report.
 - For a run in the memory queue, cancel its owning run as above. The queue
   drops dead callers on its next read. It has no separate cancel command;
   `memory_admit.py release` only releases a reservation. A clean queue cancel
-  and one command for all run kinds are not built yet
-  (`docs/plans/sdlc-run-cancel-design.md`); report any run you cannot cancel.
+  and one command for all run kinds are not built yet; report any run you
+  cannot cancel.
 </WorkerRuns>
 
 <WorkerLaunchFailure>
@@ -391,11 +402,10 @@ Read `~/.claude/docs/direct/codex_dispatch_wait.md` in full when the director is
 Run every `verify.sh` call as one plain command,
 `bash ~/.claude/scripts/direct/verify.sh --session-dir "${SESSION_DIR}" <command> [<package>] [flags]`,
 with no env prefix, redirect or trailing command: the settings allow rule
-matches only that shape, and the task notification already carries its exit
-code. For `verify.sh final`, launch under <ToolingContract/> so `verify.sh`
-opens its own progress window, and tell the user what is running. Claude ends
-the turn and resumes from a task message; Codex applies
-<CodexDispatchWait/>.
+matches only that shape. The call detaches under <ToolingContract/>, and its
+result message carries the exit code. For `verify.sh final`, `verify.sh` opens
+its own progress window; tell the user what is running. Claude ends the turn
+and resumes from the result message; Codex applies <CodexDispatchWait/>.
 </BackgroundVerificationContract>
 
 
@@ -524,6 +534,8 @@ finishes, report its result and current progress header.
 
 A `conversation-pause:` message asks you to put its question to the user word for
 word. Never answer it for them.
+
+A pause of a session, a unit or the studio changes no List item: not its state, not its Paused mark, not its ETA status. The Paused mark is for one item that its owner sets aside for other work.
 </ProgressContract>
 
 <AuthorizationContract>
@@ -534,10 +546,6 @@ Read `~/.claude/docs/direct/authorization.md` in full when an action needs user 
 
 @~/.claude/docs/decision_criteria.md
 
-Your text to nate while he is away follows this import:
-
-@~/.claude/docs/idle_update.md
-
 <DecisionRouting>
 For every decision raised by review, repair, or phase review:
 
@@ -545,7 +553,8 @@ For every decision raised by review, repair, or phase review:
   split, merge, or renumber phases; preserve scope, API, invariants, tests, and
   ownership. Update affected Work Orders and continue automatically.
 - If current-phase correctness has at least two buildable unresolved answers,
-  apply <DecisionEconomy/>; stop and ask only when the tradeoff survives it.
+  apply <DecisionEconomy/>; when the tradeoff survives it, a production unit files it
+  with `/unit:question`; a director with no parent showrunner asks the user. End the turn with `decision:`.
 - If only a later phase is affected, write a `**Pending decision:**` block using
   `~/.claude/docs/direct_plan_format.md`, report the deferral, and continue.
   That phase's pre-dispatch check will stop on it.

@@ -1,11 +1,14 @@
 """One private admission server, fake clock and fault boundary for service tests."""
 from __future__ import annotations
 
+from scripts.build_queue import admission_state
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.helper_tree_test_support import FIXTURE_OWNER
 from scripts.lib import cancellation, test_phase
 
+from scripts.build_queue import admission_alerts
 from scripts.build_queue.queue_fixture import write_memory_config
+from scripts.production.staff_test_support import duty_holder_fixture
 
 from collections import Counter
 from collections.abc import Callable, Generator, Iterable, Mapping, MutableMapping
@@ -16,11 +19,13 @@ import errno
 import math
 import os
 import json
+import re
 from pathlib import Path
 import select
 from selectors import EVENT_READ, EVENT_WRITE
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -34,23 +39,24 @@ from typing import ClassVar, cast, override
 from scripts.lint import memory_admit as gate
 
 from scripts.lint.memory_test_support import (
-    admission_policy_fixture, fake_memory_readings, gate_isolation_environment, write_pressure_reading,
+    admission_policy_fixture, fake_memory_readings, gate_isolation_environment, write_config_fixture, write_pressure_reading,
 )
 from scripts.build_queue import admission_protocol as wire
 from scripts.build_queue import admission_records as records
 from scripts.build_queue import named_machines
 from scripts.build_queue import admission_service as service
 from scripts.build_queue import placement, queue_snapshot
-from scripts.mac_test import claim_state, mac_test
-from scripts.build_hold import build_hold
+from scripts.production import duty_alert, staff
+from scripts.mac_test import claim_state
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
-from scripts.build_targets import build_targets
 from scripts.build_queue.queue_fixture import blocking_slot, fixture_reservation, write_process, write_scope
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS, LauncherHangGuard
 from scripts.lib.socket_test_support import short_socket_directory
 
 NOW = datetime(2026, 10, 31, 12, tzinfo=UTC).timestamp()
 GIB = records.GIB
+# The fixture holder of the build reading alert duty.
+READING_ALERT_HOLDER = duty_alert.Recipient(staff.StaffId(str(uuid.UUID(int=303))))
 DEFAULT_WIDTH = records.RequestedTestWidth(8)
 DEFAULT_CALL = test_phase.CallRecord("call-1")
 FIXTURE_POLICY = admission_policy_fixture()
@@ -142,17 +148,63 @@ class ObservedAdmissionServer(service.AdmissionServer):
                  host_probe: Callable[[placement.HostEvidenceKey], placement.HostEvidence] | None = None,
                  job_start_reader: Callable[[wire.Owner], records.CiJobStart] | None = None,
                  caller_role: Callable[[int], named_machines.CallerRole] | None = None,
-                 mac_queue_caller: Callable[[int], bool] | None = None) -> None:
+                 member_row: Callable[[str], staff.StaffRow | None] | None = None,
+                 member_producer: Callable[[str], staff.StaffRow | None] | None = None,
+                 step_candidates: service.StepCandidates | None = None,
+                 gate_request: service.GateRequestMaker | None = None) -> None:
         self.check_access: Callable[[str], None] = check_access
         self.before_admission: Callable[[], None] = before_admission
         self.wake_lock: threading.Lock = threading.Lock()
         super().__init__(state_dir, clock, readings, proc, fault=fault, socket_path=socket_path, host_probe=host_probe,
-                         job_start_reader=job_start_reader, caller_role=caller_role, mac_queue_caller=mac_queue_caller)
+                         job_start_reader=job_start_reader, caller_role=caller_role,
+                         member_row=member_row, member_producer=member_producer,
+                         step_candidates=step_candidates,
+                         gate_request=gate_request)
 
     @override
     def close(self) -> None:
         with self.wake_lock:
             super().close()
+
+    @staticmethod
+    def _fixture_pin(connection: service.Connection | service.NoConnection) -> wire.MachinePin | None:
+        """The pin in the caller's FIXTURE_MACHINE_PIN, or None when the caller sets none (List 2602)."""
+        from scripts.direct.verify_machine_pin_test_support import PIN_ENVIRONMENT
+
+        if not isinstance(connection, service.Connection):
+            return None
+        pid = struct.unpack("3i", connection.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+        prefix = f"{PIN_ENVIRONMENT}=".encode()
+        with suppress(OSError):
+            for entry in (Path("/proc") / str(pid) / "environ").read_bytes().split(b"\0"):
+                if entry.startswith(prefix):
+                    machine, _, rest = entry[len(prefix):].decode().partition("\t")
+                    producer, _, words = rest.partition("\t")
+                    return wire.MachinePin(machine, producer, words)
+        return None
+
+    @override
+    def _machine_pin(self, connection: service.Connection | service.NoConnection) -> wire.MachinePin:
+        """A test's verify call gets the pin of its FIXTURE_MACHINE_PIN; verify.sh reads no pin variable (List 2602)."""
+        pin = self._fixture_pin(connection)
+        return pin if pin is not None else super()._machine_pin(connection)
+
+    @override
+    def _machine_rule(self, request: wire.Request, connection: service.Connection | service.NoConnection
+                      ) -> wire.Request | wire.Refused | wire.PlacementWait:
+        """A test's FIXTURE_MACHINE_PIN pins its steps as a producer's permission does (L2602 part a).
+
+        No caller word names a machine, so the fixture queue applies the pin that the test set. verify.sh sends
+        the macos fact for a Mac pin, so the queue's own rule routes it.
+        """
+        pin = self._fixture_pin(connection)
+        ruled = super()._machine_rule(request, connection)
+        if (pin is None or not pin.machine or pin.machine == "mac" or not isinstance(ruled, wire.PlacementRequest)
+                or named_machines.writes_tree(ruled)):
+            return ruled
+        permission = wire.MachinePermission("fixture", "fixture", pin.producer, pin.machine, pin.words, float("inf"))
+        pinned = named_machines.pinned_request(self.permitted_candidates(ruled, permission), permission)
+        return ruled if isinstance(pinned, wire.Refused) else pinned
 
     def wake_loop(self) -> None:
         with self.wake_lock:
@@ -445,6 +497,38 @@ class LoopAccess:
         _ = cast(list[AbstractContextManager[None]], self.held.turns).pop().__exit__(None, None, None)
 
 
+# A test that runs the sender process with its own command patches this back over the fixture's stand-in.
+real_run_admission_sender = admission_alerts.run_admission_sender
+
+
+def refuse_real_sender(command: list[str], *, message: str, timeout: float) -> subprocess.CompletedProcess[str]:
+    """Stand in for the alert sender process: a fixture never starts the real scripts/message/send.py."""
+    del message, timeout
+    return subprocess.CompletedProcess(command, 1, "", "the admission test fixture starts no real sender")
+
+
+BUILD_QUEUE_HOLDER = duty_holder_fixture(staff.Duty.BUILD_QUEUE_ALERTS, "fixture-build-queue")
+BUILD_QUEUE_ADDRESS = f"staff:{BUILD_QUEUE_HOLDER.id}"
+_resolve_alert_duty = duty_alert.recipient
+
+
+def _fixture_alert_recipient(duty: staff.Duty, record: staff.StaffSnapshot | None = None) -> duty_alert.Recipient:
+    if record is None and duty is staff.Duty.BUILD_QUEUE_ALERTS:
+        record = staff.StaffSnapshot((BUILD_QUEUE_HOLDER,))
+    return _resolve_alert_duty(duty, record)
+
+
+def fixture_candidates(request: wire.PlacementRequest, pin: str) -> tuple[placement.PlacementCandidate, ...] | str:
+    """The test's own candidates; a pin to a machine outside them reads the configuration, as the queue does (L2602 part a).
+
+    No caller names a machine, so a step that a producer pinned to hana-gpu sends no hana-gpu candidate.
+    """
+    candidates = request.constraints.candidates
+    if not pin or any(candidate.destination.target == pin for candidate in candidates):
+        return candidates
+    return service._configured_candidates(request, pin)  # pyright: ignore[reportPrivateUsage]
+
+
 class AdmissionFixture(ExitStack):
     """Every server test uses this temporary state, socket, clock and owner set."""
     def __init__(self, *, root: Path | None = None, log_dir: Path | None = None,
@@ -456,6 +540,12 @@ class AdmissionFixture(ExitStack):
         self.root: Path = root if root is not None else Path(self.enter_context(tempfile.TemporaryDirectory()))
         try:
             self.enter_context(mock.patch.dict(os.environ, gate_isolation_environment(self.root)))
+            _ = self.enter_context(mock.patch.object(duty_alert, "recipient", side_effect=_fixture_alert_recipient))
+            # The server sends alerts from a background thread, so an alert can come after a test's own sender
+            # patch ends. This patch lasts until the server closes; a test that checks an alert patches over it.
+            _ = self.enter_context(mock.patch.object(admission_alerts, "run_admission_sender", side_effect=refuse_real_sender))
+            # The reading alert goes to the duty holder; the fixture reads no live staff record.
+            _ = self.enter_context(mock.patch.object(service, "reading_alert_recipient", return_value=READING_ALERT_HOLDER))
             self.temporary: Path = self.root / "tmp"
             self.temporary.mkdir(parents=True, exist_ok=True)
             logs = log_dir if log_dir is not None else self.root / "log"
@@ -482,6 +572,7 @@ class AdmissionFixture(ExitStack):
                 "BUILDLOG_LIVE_MEMORY_TRIPWIRE": str(self.root / "live-memory-reads.jsonl"),
                 "LINT_CONFIG_READER": str(Path(__file__).resolve().parents[1] / "lint/lint_config.sh"),
                 "BUILDLOG_DIR": str(logs),
+                "FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
                 "BUILDLOG_PROC": str(self.proc.path),
                 "BUILDLOG_RUN": "",
                 "NOTIFY_SOCKET": "", "LISTEN_FDS": "",
@@ -512,9 +603,15 @@ class AdmissionFixture(ExitStack):
             self.job_starts: dict[int, records.CiJobStart] = {}
             # The test process has no Claude session chain; a test that checks List 845 sets its own role.
             self.caller_role: Callable[[int], named_machines.CallerRole] = (
-                lambda pid: named_machines.ShowrunnerCaller("fixture showrunner"))
-            # The test process runs no mac_queue_run.py; a test of the Mac queue route sets its own answer.
-            self.mac_queue_caller: Callable[[int], bool] = lambda pid: False
+                lambda pid: named_machines.ProducerCaller("fixture producer"))
+            # The test reads no live staff record; a test of a machine permission sets its own rows (List 2602).
+            self.member_row: Callable[[str], staff.StaffRow | None] = lambda reference: None
+            # The test reads no producer map; a test of a machine ask sets its own producer (List 2760).
+            self.member_producer: Callable[[str], staff.StaffRow | None] = lambda member_id: None
+            # The queue builds candidates and gate targets from its configuration (List 2760). A fixture keeps the
+            # test's own candidates and targets; a test of the queue's reading sets the real function.
+            self.step_candidates: service.StepCandidates = fixture_candidates
+            self.gate_request: service.GateRequestMaker = lambda request: request
             self.server: ObservedAdmissionServer = self.new_server()
         except BaseException:
             self.close()
@@ -527,7 +624,10 @@ class AdmissionFixture(ExitStack):
                                          before_admission=self.advance_idle_spacing, host_probe=self.read_provider,
                                          job_start_reader=self.read_job_start,
                                          caller_role=lambda pid: self.caller_role(pid),
-                                         mac_queue_caller=lambda pid: self.mac_queue_caller(pid))
+                                         member_row=lambda reference: self.member_row(reference),
+                                         member_producer=lambda member_id: self.member_producer(member_id),
+                                         step_candidates=lambda request, pin: self.step_candidates(request, pin),
+                                         gate_request=lambda request: self.gate_request(request))
         if start:
             server.start()
         return server
@@ -616,6 +716,9 @@ class AdmissionFixture(ExitStack):
 
     def configure(self, **seconds: float) -> None:
         write_memory_config(self.root / "build_admission.conf", **{name: str(value) for name, value in seconds.items()})
+
+    def configure_cloud_lanes(self, maximum: int) -> None:
+        _ = write_config_fixture(self.root / "build_targets.conf", f"lanes.claude-aws.claude_commands={maximum}\n")
 
     def scope_events(self) -> ScopeEvents:
         events = ScopeEvents(self.server.epoll)
@@ -764,16 +867,28 @@ class AdmissionFixture(ExitStack):
                 return [wire.parse_reply(stream.readline())]
 
     def occupy_host(self) -> wire.Admitted:
-        """Keep one measured run active without another memory keep-aside."""
+        """Keep one measured run active without another memory keep-aside.
+
+        The scenery run gets room to start, then the test's own memory reading returns (List 2671).
+        """
+        meminfo = self.readings.host_path
+        saved = meminfo.read_text() if meminfo.exists() else None
+        if saved is not None:
+            _ = meminfo.write_text(re.sub(r"^MemAvailable:.*$", "MemAvailable: " + str(60 * GIB // 1024) + " kB",
+                                          saved, flags=re.MULTILINE))
         with self.loop_turn():
             request = self.request(need=GIB, run=self.run_owner())
             request = replace(request, sidecar=str(self.scope(request.owner)))
-            grant = only_admitted(self.server.handle_request(request))
+            try:
+                grant = only_admitted(self.server.handle_request(request))
+            finally:
+                if saved is not None:
+                    _ = meminfo.write_text(saved)
             self.scenery_reservations.add(grant.reservation)
             self.allow_next_start()
             return grant
 
-    def caller_reservations(self) -> dict[str, service.ReservationRecord]:
+    def caller_reservations(self) -> dict[str, admission_state.ReservationRecord]:
         """Return caller reservations without the occupied-host scenery."""
         with self.loop_turn():
             return {episode: record for episode, record in self.server.reservations.items()
@@ -1184,6 +1299,8 @@ def private_provider_evidence(fixture: AdmissionFixture, key: placement.HostEvid
                               paths: claim_state.StatePaths,
                               eligibility: placement.HostEligibility = PRIVATE_HOST_ALLOWED) -> PrivateHostEvidence:
     """Read only the fixture's provider records and checked local process identities."""
+    from scripts.mac_test import mac_test
+
     adopted: list[placement.AdoptedProviderClaim] = []
     cleanup: list[placement.RetainedCleanupClaim] = []
     with claim_state.locked(paths.lock):
@@ -1193,6 +1310,9 @@ def private_provider_evidence(fixture: AdmissionFixture, key: placement.HostEvid
     diagnostic: placement.BusyProviderDiagnostic | placement.NoProviderDiagnostic = placement.NO_PROVIDER_DIAGNOSTIC
     scope = None
     if key.destination.provider == "local":
+        from scripts.build_hold import build_hold
+        from scripts.build_targets import build_targets
+
         directory = fixture.root / "build-hold"
         owner = key.local_hold_owner
         lineage = (build_targets.read_caller_lineage(fixture.proc.path, owner.pid, owner.start_time)

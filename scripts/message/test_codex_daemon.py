@@ -189,6 +189,53 @@ class CodexDaemonTests(unittest.TestCase):
             ),
         )
 
+    def batch_receipt(self, turn_pages: list[dict[str, object]], *, queue: list[object] | None = None
+                      ) -> codex_daemon.BatchReceipt:
+        """Answer the queue read, then answer one turn page per request and leave later requests unanswered."""
+        def conversation(connection: socket.socket) -> None:
+            reply(connection, receive_frame(connection), {})
+            self.assertEqual(receive_frame(connection)["method"], "initialized")
+            listed = receive_frame(connection)
+            self.assertEqual(listed["method"], "thread/queue/list")
+            reply(connection, listed, {"data": queue or []})
+            try:
+                for page in turn_pages:
+                    request = receive_frame(connection)
+                    self.assertEqual(request["method"], "thread/turns/list")
+                    reply(connection, request, page)
+                _ = receive_frame(connection)
+                # Hold the request until the reader passes its deadline and closes the connection.
+                _ = receive_frame(connection)
+            except (EOFError, OSError):
+                return
+
+        socket_path = self.root / "receipt.sock"
+        with FakeDaemon(socket_path, conversation):
+            return codex_daemon.batch_received(socket_path, "thread", "message-review-1", "Report.", timeout=0.3)
+
+    def test_batch_receipt_after_every_turn_page_without_a_copy_is_absent(self) -> None:
+        pages: list[dict[str, object]] = [{"data": [{"items": []}], "nextCursor": "A"}, {"data": [{"items": []}]}]
+        self.assertIs(self.batch_receipt(pages), codex_daemon.BatchReceipt.ABSENT)
+
+    def test_batch_receipt_deadline_in_the_middle_of_the_turn_scan_is_unknown(self) -> None:
+        pages: list[dict[str, object]] = [{"data": [{"items": []}], "nextCursor": "A"}]
+        self.assertIs(self.batch_receipt(pages), codex_daemon.BatchReceipt.UNKNOWN)
+
+    def test_batch_receipt_repeated_turn_cursor_is_unknown(self) -> None:
+        pages: list[dict[str, object]] = [{"data": [], "nextCursor": "A"}, {"data": [], "nextCursor": "A"}]
+        self.assertIs(self.batch_receipt(pages), codex_daemon.BatchReceipt.UNKNOWN)
+
+    def test_batch_receipt_finds_the_copy_in_the_queue(self) -> None:
+        copy = {"clientUserMessageId": "message-review-1", "input": [{"type": "text", "text": "Report."}]}
+        self.assertIs(self.batch_receipt([], queue=[copy]), codex_daemon.BatchReceipt.RECEIVED)
+
+    def test_batch_receipt_with_no_listener_is_stopped(self) -> None:
+        stale = self.root / "stopped.sock"
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(stale))
+        self.assertIs(codex_daemon.batch_received(stale, "thread", "message-review-1", "Report.", timeout=0.3),
+                      codex_daemon.BatchReceipt.STOPPED)
+
     def test_daemon_socket_override_replaces_all_account_homes(self) -> None:
         chosen = self.root / "chosen.sock"
         self.assertEqual(codex_daemon.daemons({"ROSTER_CODEX_SOCKET": str(chosen)}),
@@ -256,6 +303,26 @@ class CodexDaemonTests(unittest.TestCase):
         run.assert_not_called()
         self.assertEqual(methods, ["initialize", "initialized", "thread/queue/add"])
 
+        class ReservationChanged(RuntimeError):
+            pass
+
+        def cancel() -> None:
+            raise ReservationChanged("fixture replaced the reservation")
+
+        def canceled_conversation(connection: socket.socket) -> None:
+            initialize = receive_frame(connection)
+            self.assertEqual(initialize["method"], "initialize")
+            reply(connection, initialize, {})
+            self.assertEqual(receive_frame(connection)["method"], "initialized")
+            connection.settimeout(TEST_HANG_GUARD_SECS)
+            self.assertEqual(connection.recv(1), b"")
+
+        canceled = self.root / "canceled.sock"
+        with FakeDaemon(canceled, canceled_conversation):
+            with self.assertRaises(ReservationChanged):
+                _ = codex_daemon.queue(codex_daemon.CodexDaemon(self.root, canceled), "thread", "message",
+                                       timeout=1, before_request=cancel)
+
     def test_explicit_daemon_socket_failure_does_not_fall_back_to_another_home(self) -> None:
         chosen = self.root / "refused.sock"
         def conversation(connection: socket.socket) -> None:
@@ -268,7 +335,7 @@ class CodexDaemonTests(unittest.TestCase):
             "CODEX_HOME": str(self.root / "caller"), "ROSTER_CODEX_SOCKET": str(chosen),
         }), mock.patch.object(subprocess, "run") as run:
             result = codex_daemon.queue(codex_daemon.CodexDaemon(chosen.parent.parent, chosen), "thread", "message", timeout=1)
-        self.assertIsInstance(result, codex_daemon.QueueFailed)
+        self.assertIs(type(result), codex_daemon.QueueFailed)
         if not isinstance(result, codex_daemon.QueueFailed):
             self.fail("A selected daemon refusal must be returned to its caller")
         self.assertIn("thread refused", result.reason)
@@ -278,6 +345,7 @@ class CodexDaemonTests(unittest.TestCase):
         for waiting_on in ("initialize", "thread/queue/add"):
             with self.subTest(waiting_on=waiting_on):
                 chosen = self.root / f"{waiting_on.replace('/', '-')}.sock"
+                started: list[str] = []
 
                 def conversation(connection: socket.socket) -> None:
                     initialize = receive_frame(connection)
@@ -292,9 +360,11 @@ class CodexDaemonTests(unittest.TestCase):
                 with FakeDaemon(chosen, conversation), mock.patch.dict(os.environ, {
                     "CODEX_HOME": str(self.root / "caller"), "ROSTER_CODEX_SOCKET": str(chosen),
                 }), mock.patch.object(subprocess, "run") as run:
-                    result = codex_daemon.queue(codex_daemon.CodexDaemon(chosen.parent.parent, chosen), "thread", "message", timeout=0.25)
+                    result = codex_daemon.queue(codex_daemon.CodexDaemon(chosen.parent.parent, chosen), "thread", "message",
+                                               timeout=0.25, before_request=lambda: started.append(waiting_on))
 
-                self.assertEqual(result, codex_daemon.QueueTimedOut(0.25))
+                self.assertEqual(result, codex_daemon.QueueTimedOut(0.25, submitted=waiting_on == "thread/queue/add"))
+                self.assertEqual(started, [waiting_on] if waiting_on == "thread/queue/add" else [])
                 run.assert_not_called()
 
     def test_timeout_cases_fail_when_queue_returns_without_contacting_the_daemon(self) -> None:
@@ -312,8 +382,15 @@ class CodexDaemonTests(unittest.TestCase):
         owner = codex_daemon.CodexDaemon(self.root, self.root / "missing.sock")
         with mock.patch.object(subprocess, "run", side_effect=AssertionError("no CLI queue")):
             result = codex_daemon.queue(owner, "thread-one", "please review", timeout=4.5)
-        self.assertIsInstance(result, codex_daemon.QueueFailed)
+        self.assertIsInstance(result, codex_daemon.QueueDisconnected)
         self.assertFalse((self.root / "queue_1.sqlite").exists())
+
+    def test_queue_retries_a_temporary_websocket_failure(self) -> None:
+        owner = codex_daemon.CodexDaemon(self.root, self.root / "busy.sock")
+        with mock.patch.object(socket, "socket") as connection:
+            connection.configure_mock(**{"return_value.recv.side_effect": [bytes([byte]) for byte in b"HTTP/1.1 503 Busy\r\n\r\n"]})
+            result = codex_daemon.queue(owner, "thread-one", "please review", timeout=4.5)
+        self.assertIsInstance(result, codex_daemon.QueueDisconnected)
 
     def test_queue_requires_an_object_acknowledgement_from_the_owner(self) -> None:
         chosen = self.root / "invalid-result.sock"
@@ -324,7 +401,7 @@ class CodexDaemonTests(unittest.TestCase):
             send_frame(connection, {"id": request["id"], "result": None})
         with FakeDaemon(chosen, conversation):
             result = codex_daemon.queue(codex_daemon.CodexDaemon(self.root, chosen), "thread-one", "hello")
-        self.assertEqual(result, codex_daemon.QueueFailed("thread/queue/add: response has no result object"))
+        self.assertEqual(result, codex_daemon.QueueUnconfirmed("thread/queue/add: response has no result object"))
 
     def test_queue_reports_a_stale_socket_as_failure(self) -> None:
         chosen = self.root / "stale.sock"

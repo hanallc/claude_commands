@@ -1,12 +1,76 @@
 """Check how the console reads its Undo time, its theme and the Studio closed-items switch."""
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import cast
 from unittest import TestCase
+from unittest.mock import Mock, patch
 
-from scripts.lib import conf
-from scripts.review_links import console_theme, settings_page
+from scripts.agents import remote
+from scripts.lib import conf, zone
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.review_links import console_theme, console_tune, send_hold, settings_page
+from scripts.review_links.browser_test_support import firefox_probe_results
+from scripts.review_links.setting_controls_test_support import assert_shared_switches
+from scripts.whoami import github_unlock
+
+UNLOCK_DAYS = 12
+
+UNLOCK_REFRESH_PROBE = b"""<script>
+(async()=>{
+ const failures=[],fetchResults=window.fetch;
+ try{
+  const card=document.getElementById('github-unlock');
+  const oldRows=card.querySelector('.unlock-machines');
+  const go=document.getElementById('github-unlock-go');
+  const originalDate=oldRows.querySelector('time').dateTime;
+  let requested;
+  window.fetch=async(url,options)=>{
+   if(url===location.href){
+    requested=options.cache;
+    return {ok:true,text:async()=>'<section id="github-unlock"><ul class="unlock-machines">'
+     +'<li><time datetime="2026-12-06">Dec 6</time></li></ul></section>'+studioDetailEnd};
+   }
+   if(options?.method==='POST'){
+    const choice=new URLSearchParams(options.body).get('value');
+    return {ok:true,json:async()=>({state:'saved',live_value:choice})};
+   }
+   return {ok:true,json:async()=>({token:'fixture-token'})};
+  };
+  const input=card.querySelector('input[type=range]'), caption=card.querySelector('.setting-slider-now');
+  const tick=card.querySelector('.setting-slider-tick');
+  for(const [value,hidden] of [['12',true],['5',false],['12',true],['5',false]]){
+   input.value=value;
+   input.dispatchEvent(new Event('input',{bubbles:true}));
+   if(caption.hidden!==hidden || !input.getAttribute('aria-describedby').split(' ').includes(caption.id)){
+    failures.push('Show the saved value when it differs from the choice.');
+   }
+   if([tick,caption].some(mark=>(mark.getClientRects().length===0)!==hidden)){
+    failures.push('Hide the tick and caption when the values match.');
+   }
+  }
+  go.querySelector('[data-setting-go]').click();
+  const saved=new Promise(resolve=>go.addEventListener('setting-saved',resolve,{once:true}));
+  go.querySelector('[data-setting-save]').click();
+  await saved;
+  if(!tick.hidden || !caption.hidden || caption.textContent!=='Now 5'){
+   failures.push('Hide the tick and caption after Go saves the value.');
+  }
+  await new Promise(requestAnimationFrame);
+  const date=card.querySelector('.unlock-machines time').dateTime;
+  if(requested!=='no-store' || date===originalDate || date!=='2026-12-06'){
+   failures.push('Settings did not show the new date after Go saved the setting.');
+  }
+ }catch(error){failures.push(String(error));}
+ await fetchResults('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
 
 
 class UndoTimeTests(TestCase):
@@ -16,21 +80,30 @@ class UndoTimeTests(TestCase):
             root = Path(folder)
             self.assertEqual(settings_page.undo_seconds(root, config), 10)
             path = root / settings_page.SETTINGS_FILE
-            _ = path.write_text('{"seconds":20}', encoding="utf-8")
-            self.assertEqual(settings_page.undo_seconds(root, config), 20)
+            _ = path.write_text('{"seconds":7}', encoding="utf-8")
+            self.assertEqual(settings_page.undo_seconds(root, config), 7)
 
     def test_invalid_saved_undo_time_uses_the_config_default(self) -> None:
         config = conf.read(Path(__file__).resolve().parents[2] / "config/review_links.conf")
         with TemporaryDirectory() as folder:
             root = Path(folder)
             path = root / settings_page.SETTINGS_FILE
-            for contents in ("{", "[]", '{"seconds":true}', '{"seconds":15}', '{"seconds":"20"}'):
+            for contents in ("{", "[]", '{"seconds":true}', '{"seconds":11}', '{"seconds":"7"}'):
                 with self.subTest(contents=contents):
                     _ = path.write_text(contents, encoding="utf-8")
                     self.assertEqual(settings_page.undo_seconds(root, config), 10)
 
 
 class StudioClosedSwitchTests(TestCase):
+    def test_the_help_only_describes_links_to_closed_items(self) -> None:
+        config = conf.read(Path(__file__).resolve().parents[2] / "config/review_links.conf")
+        with TemporaryDirectory() as folder, patch.object(settings_page, "unlock_card", return_value=""):
+            page = settings_page.render(Path(folder), config, "token")
+        self.assertNotIn(b"When off, the Studio hides closed items.", page)
+        self.assertIn(b'aria-describedby="studio-closed-help"', page)
+        self.assertIn(b'<span id="studio-closed-help">A link to a closed item in an open item still opens it.</span>',
+                      page)
+
     def test_the_switch_is_off_until_saved_and_a_damaged_file_reads_off(self) -> None:
         with TemporaryDirectory() as folder:
             root = Path(folder)
@@ -82,3 +155,228 @@ class ThemeTests(TestCase):
             ':root[data-theme="contrast"] .x{color-scheme:dark;--a:3}'])
         self.assertIn(':root[data-theme="contrast"]{color-scheme:dark;--bg:#000000;', console_theme.TOKENS)
         self.assertIn(':root[data-theme="contrast"] a{color:var(--accent);text-decoration:underline}', console_theme.TOKENS)
+
+
+class TimeZoneUndoTests(TestCase):
+    def test_a_new_process_reads_the_receipt_and_enforces_its_deadline(self) -> None:
+        before, chosen = "America/New_York", "America/Los_Angeles"
+        saved_at = 10_000_000_000
+        seconds = 10
+        expires = saved_at + int((seconds + send_hold.RELEASE_GRACE_SECONDS) * 1_000_000_000)
+        command = """
+import sys
+import time
+from pathlib import Path
+from unittest.mock import ANY, patch
+from scripts.lib import zone
+from scripts.review_links import send_hold, settings_page
+
+folder, hold, now, before, chosen = sys.argv[1:]
+with patch.object(zone, 'change_zone') as change, patch.object(time, 'time_ns', return_value=int(now)):
+    result = settings_page.undo_zone(Path(folder), hold)
+    if result is send_hold.UndoResult.UNDONE:
+        change.assert_called_once_with(before, report=ANY, expected=chosen, defer=None)
+    else:
+        change.assert_not_called()
+    print(result.value)
+"""
+        for now, expected in ((expires - 1, send_hold.UndoResult.UNDONE),
+                              (expires, send_hold.UndoResult.ALREADY_SENT)):
+            with self.subTest(now=now), TemporaryDirectory() as folder:
+                root = Path(folder)
+                with (patch.object(zone, "change_zone", return_value=zone.ZoneChange(chosen, before, True)),
+                      patch.object(time, "time_ns", return_value=saved_at)):
+                    saved = settings_page.save_zone(root, chosen, seconds)
+                self.assertTrue(saved["hold"])
+                result = subprocess.run([sys.executable, "-c", command, folder, saved["hold"], str(now), before, chosen],
+                                        cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), expected.value)
+
+
+class TimeZoneMenuTests(TestCase):
+    def check_menu(self, probe: bytes, *, current: str = "America/New_York") -> None:
+        config = conf.read(Path(__file__).resolve().parents[2] / "config/review_links.conf")
+        instant = datetime(2026, 12, 7, 22, 46, tzinfo=timezone.utc)
+        with (TemporaryDirectory() as folder, patch.dict(os.environ, {"USER_ZONE": current}),
+              patch("scripts.review_links.settings_zone.datetime", new=Mock(now=Mock(return_value=instant))),
+              patch.object(settings_page, "unlock_card", return_value="")):
+            page = settings_page.render(Path(folder), config, "fixture-token")
+        self.assertEqual(firefox_probe_results(page.replace(b"</body>", probe + b"</body>")), [[]])
+
+    def test_the_menu_shows_utc_and_one_city_per_old_name(self) -> None:
+        self.check_menu(br"""<script>
+(async()=>{
+ const failures=[];
+ const picker=document.getElementById('time-zone-picker'), clock=picker.querySelector('time');
+ const dubai=/^\d{2}:\d{2} UTC\+04:00$/;
+ if(!dubai.test(clock.textContent)) failures.push('The first clock has the wrong format.');
+ picker.click();
+ if(!dubai.test(clock.textContent)) failures.push('The refreshed clock has the wrong format.');
+ const rows=Array.from(document.querySelectorAll('#time-zone-cities button'));
+ const shown=rows.map(row=>row.dataset.city);
+ for(const name of ['UTC','Kyiv','Kolkata','Buenos Aires','Louisville']){
+  if(shown.filter(city=>city===name).length!==1) failures.push('Expected one row for '+name+'.');
+ }
+ if(shown.includes('Kiev') || shown.includes('Calcutta')) failures.push('The menu has an old city name.');
+ const utc=rows.find(row=>row.dataset.zone==='UTC');
+ const utcTime=utc?.querySelector('time').textContent;
+ if(!/^\d{2}:\d{2} UTC$/.test(utcTime)){
+  failures.push('The UTC clock has the wrong format: '+utcTime);
+ }
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>""", current="Asia/Dubai")
+
+    def test_the_row_and_menu_refresh_the_time_with_the_server_labels(self) -> None:
+        self.check_menu(b"""<script>
+(async()=>{
+ const failures=[];
+ const picker=document.getElementById('time-zone-picker');
+ const clocks=[picker,...['America/New_York','America/Los_Angeles'].map(zone=>
+  document.querySelector('#time-zone-cities button[data-zone="'+zone+'"]'))];
+ function check(expected){
+  for(const [index,button] of clocks.entries()){
+   const actual=button.querySelector('time').textContent;
+   if(actual!==expected[index]) failures.push('Expected '+expected[index]+', got '+actual+'.');
+  }
+ }
+ check(['02:46 UTC+04:00','17:46 EST','14:46 PST']);
+ const RealDate=window.Date;
+ window.Date=class extends RealDate{
+  constructor(...values){super(...(values.length ? values : ['2026-12-07T22:49:00Z']));}
+ };
+ picker.click();
+ window.Date=RealDate;
+ check(['02:49 UTC+04:00','17:49 EST','14:49 PST']);
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>""", current="Asia/Dubai")
+
+    def test_city_matches_rank_by_prefix_and_span(self) -> None:
+        self.check_menu(b"""<script>
+(async()=>{
+ const failures=[];
+ try{
+  document.getElementById('time-zone-picker').click();
+  const search=document.getElementById('time-zone-search');
+  function results(query){
+   search.value=query;
+   search.dispatchEvent(new Event('input'));
+   const rows=Array.from(document.querySelectorAll('#time-zone-cities button:not([hidden])'));
+   if(search.getAttribute('aria-activedescendant')!==rows[0]?.id){
+    failures.push('The first match is not active for '+query+'.');
+   }
+   return rows.map(row=>row.dataset.zone);
+  }
+  function before(zones,first,second){
+   if(!zones.includes(first) || zones.indexOf(first)>=zones.indexOf(second)){
+    failures.push(first+' did not rank before '+second+'.');
+   }
+  }
+  const lo=results('lo');
+  before(lo,'Europe/London','America/Los_Angeles');
+  before(lo,'America/Los_Angeles','America/Blanc-Sablon');
+  before(results('yo'),'America/New_York','Asia/Tokyo');
+  before(results('slo'),'Europe/Oslo','America/Blanc-Sablon');
+  if(results('ny')[0]!=='America/New_York') failures.push('New York did not rank first for ny.');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>""")
+
+    def test_ordered_city_letters_filter_the_menu_and_enter_chooses_the_first_match(self) -> None:
+        self.check_menu(br"""<script>
+(async()=>{
+ const failures=[], picker=document.getElementById('time-zone-picker');
+ try{
+  let selected;
+  const realFetch=window.fetch;
+  const hold='9'.repeat(24);
+  const label=zone=>zone==='America/Los_Angeles' ? 'PST' : 'EST';
+  window.fetch=async(url,options)=>{
+   if(url==='/send-hold/'+hold+'/undo') return {ok:true,json:async()=>({outcome:'undone'})};
+   if(!url.endsWith('/console/settings.html')) return realFetch(url,options);
+   const previous=picker.dataset.zone;
+   selected=new URLSearchParams(options.body).get('zone');
+   return {ok:true,json:async()=>({zone:selected,label:label(selected),previous,previous_label:label(previous),
+    hold,remaining_seconds:5,processing_seconds:0})};
+  };
+  picker.click();
+  const search=document.getElementById('time-zone-search');
+  const visible=()=>Array.from(document.querySelectorAll('#time-zone-cities button:not([hidden])'));
+  const filter=value=>{search.value=value; search.dispatchEvent(new Event('input'));};
+  if(document.activeElement!==search) failures.push('The search did not receive focus.');
+  filter('Ls ngls');
+  const first=visible()[0];
+  if(first?.dataset.zone!=='America/Los_Angeles') failures.push('The ordered letters did not match Los Angeles.');
+  if(!/^\d{2}:\d{2}\s+\S+/.test(first?.querySelector('time').textContent)) failures.push('The result has no local time.');
+  filter('zzzzzz');
+  if(visible().length || document.getElementById('time-zone-empty').hidden) failures.push('The list did not clear.');
+  filter('Ls ngls');
+  search.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+  await new Promise(requestAnimationFrame);
+  if(selected!=='America/Los_Angeles' || picker.dataset.zone!==selected) failures.push('Enter did not choose the first city.');
+  if(picker.querySelector('time span:last-child').textContent!=='PST') failures.push('The row did not show PST.');
+  picker.click();
+  filter('nw yrk');
+  visible()[0]?.click();
+  await new Promise(requestAnimationFrame);
+  if(selected!=='America/New_York' || picker.dataset.zone!==selected) failures.push('The city button did not choose its zone.');
+  if(picker.querySelector('time span:last-child').textContent!=='EST') failures.push('The row did not show EST.');
+  window.top.document.querySelector('[data-send-undo] button[aria-label="Undo time zone change"]').click();
+  await new Promise(requestAnimationFrame);
+  if(picker.dataset.zone!=='America/Los_Angeles' || picker.querySelector('time span:last-child').textContent!=='PST'){
+   failures.push('Undo did not restore Los Angeles and PST.');
+  }
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>""")
+
+
+class GitHubUnlockCardTests(TestCase):
+    def test_the_card_shows_the_days_slider_and_each_machine(self) -> None:
+        home = Path(self.enterContext(TemporaryDirectory()))
+        config = home / "config/accounts.conf"
+        _ = write_config_fixture(config, f"github_unlock_days={UNLOCK_DAYS}\ngithub_unlock_remote_read_minutes=5\n")
+        _ = write_config_fixture(config.with_name("machines.conf"),
+            "aliases=natedev mac\nnatedev.platform=linux\nnatedev.hosts=natedev\n"
+            + "mac.platform=darwin\nmac.hosts=mac-host\n")
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {
+            "HOME": str(home), "CONF_DIR": str(config.parent), "USER_ZONE": "America/New_York"})))
+        _ = self.enterContext(patch.object(remote, "local_machine", return_value="natedev"))
+        _ = self.enterContext(patch.object(remote, "other_machine", return_value="mac"))
+        now = datetime.now(timezone.utc)
+        state = home / ".local/state/github-unlock"
+        state.mkdir(parents=True)
+        for machine, cached in (("natedev", github_unlock.SshCache.WARM), ("mac", github_unlock.SshCache.COLD)):
+            _ = (state / f"{machine}.json").write_text(github_unlock.UnlockObservation(
+                now - timedelta(hours=1), None, cached, now).json_line(), encoding="utf-8")
+        review_config = config.with_name("review_links.conf")
+        _ = write_config_fixture(review_config)
+        page = settings_page.render(home / "reviews", conf.read(review_config), "fixture-token")
+        assert_shared_switches(self, page)
+        card = page.decode()
+        self.assertIn('min="1" max="90" step="1" value="12"', card)
+        self.assertIn('class="setting-slider-tick" aria-hidden="true" hidden>', card)
+        self.assertIn('id="github-unlock-days-now" hidden>Now 12</span>', card)
+        self.assertIn('data-page="settings" data-key="github_unlock_days"', card)
+        self.assertIn(f"({UNLOCK_DAYS} days left)", card)
+        self.assertIn("<b>mac</b><span>locked: run <code>github-warmup</code> in a terminal on mac</span>", card)
+
+        _ = (state / "mac.json").write_text(github_unlock.UnlockObservation(
+            github_unlock.UnavailableUnlockTime.MISSING, None, github_unlock.SshCache.WARM, now)
+            .json_line(), encoding="utf-8")
+        with_missing_time = settings_page.unlock_card()
+        self.assertIn("<b>natedev</b><span>unlocked until <time", with_missing_time)
+        self.assertIn("<b>mac</b><span>unknown</span>", with_missing_time)
+        self.assertEqual(firefox_probe_results(page.replace(b"</body>", UNLOCK_REFRESH_PROBE + b"</body>")), [[]])
+
+    def test_the_go_route_accepts_only_whole_days_from_1_to_90(self) -> None:
+        setting = console_tune.SETTINGS[(console_tune.SETTINGS_PAGE, github_unlock.UNLOCK_DAYS_KEY)]
+        self.assertEqual(setting.document, "accounts")
+        for value in ("0", "91", "2.5"):
+            with self.subTest(value=value):
+                self.assertIsInstance(setting.validate(value), console_tune.Refused)
+        self.assertEqual([setting.validate(value) for value in ("1", "90")], [1, 90])

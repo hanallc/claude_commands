@@ -22,12 +22,15 @@ from types import MappingProxyType
 from typing import IO, Literal, cast, override
 from unittest import mock
 
-from scripts.build_queue import execution_identity
+from scripts.build_queue import admission_state
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold import build_hold, hold_enforcer, override_guard
-from scripts.build_queue import admission_protocol, admission_service, admission_records, placement
-from scripts.buildlog import store
+from scripts.build_hold.build_hold_test_support import FUTURE_RELEASE_ETA, fixture_hold_main, fixture_hold_words
+from scripts.build_hold.shared_state_defaults import ssh_hold_target
+from scripts.build_queue import admission_protocol, admission_records, execution_identity, placement
+from scripts.agents import detached_wait_test_support as waiter_fixture
 from scripts.agents import detached_run_record, detached_runs
+from scripts.buildlog import store
 from scripts.build_targets import target_config
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.mac_test import claim_state
@@ -35,7 +38,7 @@ from scripts.herdr import worker_panes
 from scripts.lib import process_stop
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
-from scripts.production import staff
+from scripts.production import hold_words, staff
 
 from scripts.build_hold.override_guard import require_checkout
 
@@ -102,21 +105,6 @@ class HoldEnforcerTests(unittest.TestCase):
         self.assertEqual(proc_root, self.proc)
         return build_hold.LiveClaims(self.claimed)
 
-    def test_drain_keeps_a_verified_remote_waiter_without_local_admission(self) -> None:
-        _ = self.process(700, 'bash', argv=('/bin/bash', '/scripts/direct/verify.sh'), session='other')
-        processes = build_hold.read_audit_processes(self.proc)
-        identity = processes[700].identity
-        claims = build_hold.LiveClaims(frozenset({identity}), remote_waiters=frozenset({identity}))
-        runs = hold_enforcer.classify_drain_runs(processes, frozenset(), claims)
-        assert isinstance(runs, tuple)
-        self.assertEqual(len(runs), 1)
-        self.assertIsInstance(runs[0], hold_enforcer.WorkingRun)
-        assert isinstance(runs[0], hold_enforcer.WorkingRun)
-        self.assertEqual(runs[0].reason, 'remote waiter')
-        unassigned = hold_enforcer.classify_drain_runs(processes, frozenset(), build_hold.LiveClaims(frozenset()))
-        assert isinstance(unassigned, tuple)
-        self.assertIsInstance(unassigned[0], hold_enforcer.WaitingRun)
-
     def test_drain_classifies_verify_by_pid_namespace(self) -> None:
         own = self.proc / "self/ns/pid"
         own.parent.mkdir(parents=True)
@@ -177,158 +165,6 @@ class HoldEnforcerTests(unittest.TestCase):
         holders = build_hold.home_holds(self.holders).in_force
         decision, = hold_enforcer.decide_builds(table, holders, self.uid, 999, frozenset())
         self.assertIsInstance(decision, hold_enforcer.AllowedBuild)
-
-    def hana_claim(self) -> tuple[target_config.SshTarget, claim_state.StatePaths]:
-        _ = self.process(700, 'bash', argv=('bash', 'verify.sh', 'check'), session='other')
-        _ = self.process(701, 'python3', parent=700, argv=('python3', 'offload.py', 'check'))
-        settings = self.root / 'hana.conf'
-        _ = settings.write_text('execution_transport=hana-control\nhost=fixture-hana\n')
-        target = target_config.SshTarget('fixture-hana', 'linux', settings)
-        paths = claim_state.StatePaths(self.root / 'hana-claims')
-        paths.directory.mkdir()
-        record: claim_state.RemoteJobClaim = {
-            'claim_id': execution_identity.assigned_claim_id('fixture-episode', 'fixture-attempt'),
-            'episode': 'fixture-episode', 'attempt': 'fixture-attempt',
-            'submitting_session': 'other', 'pid': 701, 'proc_start': '11000', 'what': 'Hana check',
-            'worktree': str(self.root), 'since': '2026-11-16T12:00:00+00:00', 'remote_host': 'fixture-hana',
-            'repo_name': 'hana', 'repo_key': 'fixture-repository', 'slot': 1,
-        }
-        _ = paths.run.write_text(json.dumps(record))
-        return target, paths
-
-    def test_live_hana_claim_stays_claimed_during_drain_without_an_assignment_or_admission_state(self) -> None:
-        target, paths = self.hana_claim()
-        table = self.table()
-        for admission in ('no matching assignment', 'missing state'):
-            with self.subTest(admission=admission):
-                state = admission_service.ServiceState({}, {}, {}, admission_records.ReadyToStart())
-                with (mock.patch.object(target_config, 'read_targets', return_value=(target,)),
-                        mock.patch.object(claim_state, 'state_paths', return_value=paths),
-                        mock.patch.object(admission_service, 'read_state', return_value=state,
-                            side_effect=FileNotFoundError('private admission state') if admission == 'missing state' else None)):
-                    claims = self.claim_reader(self.proc)
-                assert isinstance(claims, build_hold.LiveClaims)
-                self.assertIn(table[701].identity, claims.identities)
-                self.assertEqual(claims.remote_waiters, frozenset())
-                runs = hold_enforcer.classify_drain_runs(table, frozenset(), claims)
-                assert isinstance(runs, tuple)
-                self.assertEqual(len(runs), 1)
-                assert isinstance(runs[0], hold_enforcer.WorkingRun)
-                self.assertEqual(runs[0].reason, 'Mac or AWS claim')
-                with (mock.patch.object(hold_enforcer, 'claimed_processes', return_value=claims),
-                        mock.patch.object(hold_enforcer, 'admission_state', return_value=self.run_state())):
-                    kept = hold_enforcer.drain_identities(self.proc, build_hold.HolderIdentity('holder', 'holder'))
-                self.assertIn(table[700].identity, kept)
-
-    def test_only_an_exact_current_hana_assignment_adds_the_claim_and_coordinator_as_remote_waiters(self) -> None:
-        target, paths = self.hana_claim()
-        table = self.table()
-        claim, = claim_state.read_claims(paths)
-        assignment = placement.PlacementAssignment('fixture-episode', 'fixture-attempt',
-            placement.PlacementDestination('ssh', target.name, 'fixture-hana', claim.scope, 1),
-            execution_identity.SourceKeyKnown('fixture-source'),
-            placement.SubmittingOwner(store.host_name(), 700, '11000'), OwningSession('other'), 100)
-        key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
-        state = admission_service.ServiceState({}, {}, {}, admission_records.ReadyToStart())
-        state.current_assignments[assignment.episode] = key
-        for match in (True, False):
-            with self.subTest(match=match):
-                current = assignment if match else replace(assignment, session=OwningSession('another-session'))
-                state.assignments[key] = admission_records.SavedPlacementAssignment(current)
-                with (mock.patch.object(target_config, 'read_targets', return_value=(target,)),
-                        mock.patch.object(claim_state, 'state_paths', return_value=paths),
-                        mock.patch.object(admission_service, 'read_state', return_value=state)):
-                    claims = self.claim_reader(self.proc)
-                assert isinstance(claims, build_hold.LiveClaims)
-                self.assertIn(table[701].identity, claims.identities)
-                expected: frozenset[build_hold.ProcessIdentity] = (
-                    frozenset({table[700].identity, table[701].identity}) if match else frozenset())
-                self.assertEqual(claims.remote_waiters, expected)
-
-    def test_unreadable_admission_state_has_no_remote_waiters_and_does_not_pause_enforcement(self) -> None:
-        target, paths = self.hana_claim()
-        _ = self.process(800, 'cargo', argv=('cargo', 'check'), session='other')
-        admission = self.root / 'buildlog/admission/state.json'
-        admission.parent.mkdir(parents=True)
-        _ = admission.write_text('{')
-        sent: list[tuple[int, int]] = []
-
-        def release(_seconds: float) -> None:
-            (self.holders / 'holder').unlink()
-
-        errors = io.StringIO()
-        with (mock.patch.object(target_config, 'read_targets', return_value=(target,)),
-                mock.patch.object(claim_state, 'state_paths', return_value=paths),
-                mock.patch.object(hold_enforcer, 'claimed_processes', side_effect=self.claim_reader),
-                redirect_stderr(errors)):
-            claims = self.claim_reader(self.proc)
-            assert isinstance(claims, build_hold.LiveClaims)
-            self.assertEqual(claims.remote_waiters, frozenset())
-            self.assertIn(build_hold.ProcessIdentity(701, '11000'), claims.identities)
-            result = hold_enforcer.run(self.proc, self.holders, self.root / 'enforcer', uid=self.uid,
-                enforcer_pid=999, stopper=hold_enforcer.StopBuildsAndTests(self.proc,
-                    signal_process=lambda pid, signum: sent.append((pid, signum))),
-                sleep=release, cgroup_root=self.root / 'cgroup')
-        self.assertEqual(result, 0)
-        self.assertEqual(sent, [(800, signal.SIGTERM)])
-        self.assertNotIn('enforcement waits', errors.getvalue())
-
-    def test_hana_match_errors_keep_live_claims_and_do_not_pause_enforcement(self) -> None:
-        target, paths = self.hana_claim()
-        _ = self.process(800, 'cargo', argv=('cargo', 'check'), session='other')
-        claim, = claim_state.read_claims(paths)
-        assignment = placement.PlacementAssignment('fixture-episode', 'fixture-attempt',
-            placement.PlacementDestination('ssh', target.name, 'fixture-hana', claim.scope, 1),
-            execution_identity.SourceKeyKnown('fixture-source'),
-            placement.SubmittingOwner(store.host_name(), 700, '11000'), OwningSession('other'), 100)
-        key = execution_identity.attempt_key(assignment.episode, assignment.attempt)
-        state = admission_service.ServiceState({}, {}, {}, admission_records.ReadyToStart())
-        state.current_assignments[assignment.episode] = key
-        state.assignments[key] = admission_records.SavedPlacementAssignment(assignment)
-
-        def release(_seconds: float) -> None:
-            (self.holders / 'holder').unlink()
-
-        for module, operation in ((target_config, 'read_execution_transport'),
-                (execution_identity, 'attempt_key'), (execution_identity, 'assigned_claim_id')):
-            for error_type in (OSError, ValueError):
-                with self.subTest(operation=operation, error=error_type.__name__):
-                    self.write_holder()
-                    sent: list[tuple[int, int]] = []
-                    errors = io.StringIO()
-                    with (mock.patch.object(target_config, 'read_targets', return_value=(target,)),
-                            mock.patch.object(claim_state, 'state_paths', return_value=paths),
-                            mock.patch.object(admission_service, 'read_state', return_value=state),
-                            mock.patch.object(module, operation, side_effect=error_type('private Hana match failure')),
-                            mock.patch.object(hold_enforcer, 'claimed_processes', side_effect=self.claim_reader),
-                            redirect_stderr(errors)):
-                        claims = self.claim_reader(self.proc)
-                        assert isinstance(claims, build_hold.LiveClaims)
-                        self.assertEqual(claims.remote_waiters, frozenset())
-                        self.assertIn(build_hold.ProcessIdentity(701, '11000'), claims.identities)
-                        result = hold_enforcer.run(self.proc, self.holders, self.root / 'enforcer', uid=self.uid,
-                            enforcer_pid=999, stopper=hold_enforcer.StopBuildsAndTests(self.proc,
-                                signal_process=lambda pid, signum: sent.append((pid, signum))),
-                            sleep=release, cgroup_root=self.root / 'cgroup')
-                    self.assertEqual(result, 0)
-                    self.assertEqual(sent, [(800, signal.SIGTERM)])
-                    self.assertNotIn('enforcement waits', errors.getvalue())
-
-    def test_local_cargo_under_a_remote_coordinator_stays_an_audit_violation(self) -> None:
-        _ = self.hana_claim()
-        _ = self.process(800, 'cargo', parent=700, argv=('cargo', 'check'))
-        _ = self.process(801, 'rustc', parent=800)
-        table = self.table()
-        waiters = frozenset({table[700].identity, table[701].identity})
-        claims = build_hold.LiveClaims(waiters, remote_waiters=waiters)
-        with (mock.patch.object(hold_enforcer, 'claimed_processes', return_value=claims),
-                mock.patch.object(hold_enforcer, 'admitted_processes', return_value=frozenset())):
-            builds = build_hold.audit_hold(self.holders, self.proc)
-        self.assertEqual(len(builds), 1)
-        self.assertEqual(builds[0].process.identity, table[800].identity)
-        self.assertEqual(builds[0].classification, 'other_session')
-        self.assertEqual(builds[0].children, (table[801].identity,))
-        self.assertEqual([(row['pid'], row['class']) for row in self.rows()], [(800, 'other_session')])
 
     def write_holder(self, keep: tuple[build_hold.ProcessIdentity, ...] = ()) -> None:
         _ = (self.holders / "holder").write_text(json.dumps({
@@ -455,7 +291,8 @@ class HoldEnforcerTests(unittest.TestCase):
             self.assertEqual(set(holder.keep), {build_hold.ProcessIdentity(pid, "11000") for pid in (20, 30, 40, 60, 80)})
             self.assertIsInstance(holder.release, build_hold.KnownReleaseEta)
             record = cast(dict[str, object], json.loads((self.holders / member.id).read_text()))
-            self.assertEqual(set(record), {"holder", "since", "for", "release_eta", "keep"})
+            self.assertEqual(set(record), {"holder", "since", "for", "release_eta", "keep", "words"})
+            self.assertEqual(holder.words, fixture_hold_words())
             for pid, expected in ((10, build_hold.Holder), (11, build_hold.Holder),
                                   *((pid, build_targets.NoBlockingHold) for pid in (20, 21, 30, 60, 61, 80, 81))):
                 lineage = build_targets.read_caller_lineage(self.proc, pid, "11000")
@@ -470,8 +307,8 @@ class HoldEnforcerTests(unittest.TestCase):
              mock.patch.object(hold_enforcer, "stop_waiting_run") as stop, \
              mock.patch.object(os, "kill") as kill, \
              mock.patch.object(build_hold, "print_hold_audit"), redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(build_hold.main(["drain", "--holder", "holder", "--for", "private drain",
-                "--keep", "40", "--release-eta", "23:59", "--zone", "Etc/GMT+12",
+            self.assertEqual(fixture_hold_main(["drain", "--holder", "holder", "--for", "private drain",
+                "--keep", "40", *FUTURE_RELEASE_ETA,
                 "--proc-root", str(self.proc)]), 0)
         stop.assert_not_called()
         kill.assert_not_called()
@@ -507,12 +344,14 @@ class HoldEnforcerTests(unittest.TestCase):
         def publish(directory: Path, identity: build_hold.HolderIdentity, purpose: str,
                     request: build_hold.ReleaseRequest, now: datetime,
                     keep: tuple[build_hold.ProcessIdentity, ...] | list[build_hold.ProcessIdentity], *,
+                    words: hold_words.HoldWords,
                     before_publish: Callable[[], None] | None = None) -> str:
             self.assertEqual(discoveries, [()])
             self.assertFalse(build_hold.has_holder_file(directory))
             _ = self.process(55, "bash", argv=("bash", "verify.sh", "check"))
             _ = self.process(57, "cargo", parent=55, argv=("cargo", "build"))
-            return original_start(directory, identity, purpose, request, now, keep, before_publish=before_publish)
+            return original_start(directory, identity, purpose, request, now, keep,
+                                  words=words, before_publish=before_publish)
 
         def start_enforcer() -> None:
             self.assertEqual(discoveries, [(), (build_hold.ProcessIdentity(55, "11000"),)])
@@ -532,24 +371,24 @@ class HoldEnforcerTests(unittest.TestCase):
              mock.patch.object(build_hold, "start_hold", side_effect=publish), \
              mock.patch.object(hold_enforcer, "start", side_effect=start_enforcer), \
              mock.patch.object(hold_enforcer, "wait_for_kept_runs", return_value=0), redirect_stdout(io.StringIO()):
-            self.assertEqual(build_hold.main(["drain", "--holder", "holder", "--for", "private drain",
-                "--release-eta", "23:59", "--zone", "Etc/GMT+12",
+            self.assertEqual(fixture_hold_main(["drain", "--holder", "holder", "--for", "private drain",
+                *FUTURE_RELEASE_ETA,
                 "--proc-root", str(self.proc)]), 0)
 
     def local_reservation(self, pid: int, run: admission_protocol.RunIdentity | admission_protocol.NoRun, *,
                           place: admission_protocol.LocalPlace | admission_protocol.CloudPlace = LOCAL_PLACE
-                          ) -> admission_service.ReservationRecord:
-        return admission_service.ReservationRecord(
+                          ) -> admission_state.ReservationRecord:
+        return admission_state.ReservationRecord(
             f"episode-{pid}", "", admission_protocol.Owner(pid, "11000"), 1, "fixture", "test", str(self.root), "", "",
             admission_records.NoTestWidth(), admission_records.NoCallRecord(), f"reservation-{pid}",
             {"pid": pid, "start_time": "11000", "need": 1, "since": 100.0}, run=run, place=place)
 
     def run_state(self, *, slot_owner: int = 0, slot_start: str = "11000",
-                  reservations: tuple[admission_service.ReservationRecord, ...] = ()) -> admission_service.ServiceState:
-        state = admission_service.ServiceState({record.episode: record for record in reservations}, {}, {},
+                  reservations: tuple[admission_state.ReservationRecord, ...] = ()) -> admission_state.ServiceState:
+        state = admission_state.ServiceState({record.episode: record for record in reservations}, {}, {},
                                                admission_records.ReadyToStart())
         if slot_owner:
-            slot = admission_service.VerifyRunSlot("fixture", admission_protocol.Owner(slot_owner, slot_start))
+            slot = admission_state.VerifyRunSlot("fixture", admission_protocol.Owner(slot_owner, slot_start))
             state.verify_run_slots[slot.key] = slot
         return state
 
@@ -559,8 +398,8 @@ class HoldEnforcerTests(unittest.TestCase):
         _ = self.process(101, "bash", parent=100, argv=("bash", "verify.sh", "test"), environment=step_environment)
         _ = self.process(102, "cargo", parent=101, argv=("cargo", "test"))
 
-    def drain_keep(self, state: admission_service.ServiceState) -> tuple[build_hold.ProcessIdentity, ...]:
-        with mock.patch.object(admission_service, "read_state", return_value=state):
+    def drain_keep(self, state: admission_state.ServiceState) -> tuple[build_hold.ProcessIdentity, ...]:
+        with mock.patch.object(admission_state, "read_state", return_value=state):
             return hold_enforcer.drain_identities(self.proc, build_hold.HolderIdentity("holder", "holder"))
 
     def assert_kept(self, keep: tuple[build_hold.ProcessIdentity, ...], *pids: int) -> None:
@@ -629,7 +468,7 @@ class HoldEnforcerTests(unittest.TestCase):
                          environment={"BUILDLOG_RUN": "110:99999"})
         _ = self.process(112, "cargo", parent=111, argv=("cargo", "test"))
         errors = io.StringIO()
-        with mock.patch.object(admission_service, "read_state", side_effect=ValueError("damaged")), \
+        with mock.patch.object(admission_state, "read_state", side_effect=ValueError("damaged")), \
              redirect_stderr(errors):
             keep = hold_enforcer.drain_identities(self.proc, build_hold.HolderIdentity("holder", "holder"))
         self.assert_kept(keep, 100, 101, 111)
@@ -673,13 +512,166 @@ class HoldEnforcerTests(unittest.TestCase):
             with self.subTest(name):
                 self.assert_kept(self.drain_keep(state), 60, 70)
 
-    def test_drain_command_refuses_remote_targets(self) -> None:
-        for target in ("mac", "aws", "all"):
+    def test_drain_command_refuses_unknown_targets(self) -> None:
+        for target in ("aws", "all"):
             with self.subTest(target=target), \
                  mock.patch.object(build_hold, "start_hold") as start, redirect_stdout(io.StringIO()) as output:
-                self.assertEqual(build_hold.main(["drain", target, "--for", "private drain"]), 2)
-                self.assertEqual(output.getvalue(), f"drain {target} is not supported yet\n")
+                self.assertEqual(fixture_hold_main(["drain", target, "--for", "private drain"]), 2)
+                self.assertIn(f"unknown hold target {target}; valid targets: ", output.getvalue())
                 start.assert_not_called()
+
+    def remote_step(self, state: admission_state.ServiceState, run: int, runner: int, target: str, *,
+                    started: bool) -> None:
+        """Save one step of the run on the target; a started step names its local runner as the holder."""
+        episode = f"episode-{runner}"
+        owner = placement.SubmittingOwner(store.host_name(), run, "11000")
+        destination = placement.PlacementDestination("ssh", target, "fixture", claim_state.WholeMacScope())
+        assignment = placement.PlacementAssignment(episode, episode, destination,
+            execution_identity.SourceKeyKnown("fixture"), owner, NoOwningSession(), 100)
+        permission = placement.PermissionConsumed(101) if started else placement.PermissionAvailable()
+        state.assignments[episode] = admission_records.SavedPlacementAssignment(assignment, permission=permission,
+            holder=placement.ClaimHolderIdentity(owner.host, runner, "11000"))
+        state.current_assignments[episode] = episode
+
+    def two_machine_run(self) -> admission_state.ServiceState:
+        """Write the real shape of run 4 (copies.py run, BUILDLOG_RUN 4:11000) with two verify.sh calls.
+
+        verify.sh 5 has a started mac step (offload.py runner 10) and a queued mac step.
+        The mac-linux step (started) holds the launch with the gate process itself, gate.py 30.
+        verify.sh 40 runs a natedev step (cargo 41).
+        """
+        state = self.run_state()
+        run = {"BUILDLOG_RUN": "4:11000"}
+        _ = self.process(4, "python3", argv=("python3", "copies.py", "run"), session="runner")
+        _ = self.process(5, "bash", parent=4, argv=("bash", "verify.sh", "final"), environment=run)
+        _ = self.process(10, "python3", parent=5, argv=("python3", "offload.py", "run"), environment=run)
+        _ = self.process(30, "python3", parent=4, argv=("python3", "gate.py", "--affected"), environment=run)
+        _ = self.process(40, "bash", parent=4, argv=("bash", "verify.sh", "test"), environment=run)
+        _ = self.process(41, "cargo", parent=40, argv=("cargo", "test"), environment=run)
+        self.remote_step(state, 5, 10, "mac", started=True)
+        self.remote_step(state, 5, 20, "mac", started=False)
+        self.remote_step(state, 30, 30, "mac-linux", started=True)
+        return state
+
+    def start_target_hold(self) -> build_hold.HolderIdentity:
+        identity = build_hold.HolderIdentity("holder", "holder")
+        _ = build_hold.start_hold(build_hold.holder_directory(), identity, "private test", build_hold.NoReleaseEta(),
+                                 datetime.now(timezone.utc), words=fixture_hold_words())
+        return identity
+
+    def test_named_clear_stops_only_the_step_on_the_held_target(self) -> None:
+        state = self.two_machine_run()
+        with (ssh_hold_target("mac"), mock.patch.object(admission_state, "read_state", return_value=state),
+                mock.patch.object(hold_enforcer, "read_clear_cutoff", return_value=12000),
+                mock.patch.object(hold_enforcer, "stop_waiting_run") as stop, redirect_stdout(io.StringIO())):
+            _ = self.start_target_hold()
+            hold_enforcer.clear_queued_runs(self.proc)
+        stopped = [cast(hold_enforcer.WaitingRun, call.args[0]).process.identity.pid for call in stop.call_args_list]
+        # Not the run, its natedev step, its mac-linux step, or the queued mac step.
+        self.assertEqual(stopped, [10])
+
+    def test_only_an_offload_step_under_verify_runs_again_after_a_clear(self) -> None:
+        _ = self.two_machine_run()
+        _ = self.process(60, "python3", argv=("python3", "offload.py", "run"), session="direct")
+        table = self.table()
+        for pid, expected in ((10, True), (30, False), (60, False)):
+            with self.subTest(pid=pid):
+                self.assertEqual(hold_enforcer.step_runs_again(table[pid], table), expected)
+
+    def test_named_clear_terms_the_step_runner_and_confirms_its_exit(self) -> None:
+        state = self.two_machine_run()
+
+        def end_runner(pid: int, _number: int) -> None:
+            shutil.rmtree(self.proc / str(pid))
+
+        send_term = mock.Mock(side_effect=end_runner)
+        with ssh_hold_target("mac"), mock.patch.object(admission_state, "read_state", return_value=state):
+            _ = self.start_target_hold()
+            holder, = build_hold.home_holds(build_hold.holder_directory()).in_force
+            table = self.table()
+            run = hold_enforcer.WaitingRun(table[10], NoOwningSession())
+            result = hold_enforcer.stop_waiting_run(run, holder, table, self.proc, signal_process=send_term)
+        self.assertEqual(result, hold_enforcer.StoppedRun(run))
+        send_term.assert_called_once_with(10, signal.SIGTERM)
+        for pid in (4, 5, 30, 40, 41):
+            self.assertTrue((self.proc / str(pid)).exists(), pid)
+
+    def test_named_clear_on_mac_linux_stops_the_whole_gate(self) -> None:
+        state = self.two_machine_run()
+        signals: list[tuple[int, int]] = []
+        with ssh_hold_target("mac-linux"), mock.patch.object(admission_state, "read_state", return_value=state):
+            _ = self.start_target_hold()
+            holder, = build_hold.home_holds(build_hold.holder_directory()).in_force
+            table = self.table()
+            run = hold_enforcer.WaitingRun(table[30], NoOwningSession())
+            with mock.patch.object(hold_enforcer, "stop_step_runner") as step_stop:
+                result = hold_enforcer.stop_waiting_run(
+                    run, holder, table, self.proc, signal_process=lambda pid, number: signals.append((pid, number)))
+        self.assertEqual(result, hold_enforcer.StoppedRun(run))
+        # The gate is the launch holder: the stop ends the run, not one step.
+        step_stop.assert_not_called()
+        self.assertEqual(signals, [(30, signal.SIGTERM)])
+
+    def real_runner(self, *, ignore_term: bool) -> subprocess.Popen[str]:
+        script = self.root / "offload.py"
+        handler = "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if ignore_term else ""
+        _ = script.write_text(f"import signal, sys, time\n{handler}print('ready', flush=True)\ntime.sleep(60)\n")
+        child = subprocess.Popen([sys.executable, str(script)], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.wait, 10)
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        assert child.stdout is not None
+        self.assertEqual(child.stdout.readline(), "ready\n")
+        return child
+
+    def test_step_runner_stop_terms_a_real_runner_and_confirms_its_exit(self) -> None:
+        child = self.real_runner(ignore_term=False)
+        proc = Path("/proc")
+        identity = build_hold.ProcessIdentity(child.pid, build_hold.process_start_time(child.pid, proc) or "")
+        sent: list[int] = []
+
+        def send(pid: int, number: int) -> None:
+            sent.append(number)
+            os.kill(pid, number)
+            _ = child.wait(10)
+
+        hold_enforcer.stop_step_runner(identity, proc, signal_process=send, sleep=lambda _seconds: None)
+        self.assertEqual(sent, [signal.SIGTERM])
+        self.assertEqual(child.returncode, -signal.SIGTERM)
+
+    def test_step_runner_stop_kills_a_real_runner_that_ignores_term_once(self) -> None:
+        child = self.real_runner(ignore_term=True)
+        proc = Path("/proc")
+        identity = build_hold.ProcessIdentity(child.pid, build_hold.process_start_time(child.pid, proc) or "")
+        sent: list[int] = []
+        ticks = iter(range(0, 10_000, 1_000))
+
+        def send(pid: int, number: int) -> None:
+            sent.append(number)
+            os.kill(pid, number)
+
+        hold_enforcer.stop_step_runner(identity, proc, signal_process=send, clock=lambda: float(next(ticks)),
+                                       sleep=lambda _seconds: None)
+        self.assertEqual(child.wait(10), -signal.SIGKILL)
+        # One TERM and one KILL end the stop, so the next enforcer pass sends nothing.
+        self.assertEqual(sent, [signal.SIGTERM, signal.SIGKILL])
+
+    def test_named_drain_keeps_the_run_by_buildlog_run_for_its_next_verify_call(self) -> None:
+        from scripts.build_targets import build_targets
+
+        state = self.two_machine_run()
+        with (ssh_hold_target("mac"), mock.patch.object(admission_state, "read_state", return_value=state),
+                redirect_stdout(io.StringIO())):
+            keep = hold_enforcer.drain_identities(self.proc, self.start_target_hold())
+        self.assert_kept(keep, 4)
+        # A later verify.sh call of the same run passes the hold; keeping only verify.sh 5 would block it.
+        _ = self.process(50, "bash", parent=4, argv=("bash", "verify.sh", "check"), environment={"BUILDLOG_RUN": "4:11000"})
+        lineage = build_targets.read_caller_lineage(self.proc, 50, "11000")
+        for kept, expected in ((keep, build_targets.NoBlockingHold),
+                               ((build_hold.ProcessIdentity(5, "11000"),), build_hold.Holder)):
+            with self.subTest(kept=kept):
+                self.write_holder(kept)
+                self.assertIsInstance(build_targets.hold_waited_on(build_hold.home_holds(self.holders),
+                    NoOwningSession(), self.holders, lineage), expected)
 
     def test_kept_drain_interrupt_retains_the_hold(self) -> None:
         _ = self.process(10, "Runner.Worker")
@@ -711,8 +703,8 @@ class HoldEnforcerTests(unittest.TestCase):
 
         with mock.patch.object(hold_enforcer, "stop_waiting_run", side_effect=stop), \
              mock.patch.object(hold_enforcer, "start") as start, redirect_stdout(io.StringIO()):
-            self.assertEqual(build_hold.main(["clear", "--holder", "holder", "--for", "private clear",
-                "--release-eta", "23:59", "--zone", "Etc/GMT+12",
+            self.assertEqual(fixture_hold_main(["clear", "--holder", "holder", "--for", "private clear",
+                *FUTURE_RELEASE_ETA,
                 "--keep", "30", "--proc-root", str(self.proc)]), 0)
         start.assert_called_once_with()
         self.assertCountEqual(signals, [(10, signal.SIGTERM), (20, signal.SIGTERM), (21, signal.SIGTERM)])
@@ -729,8 +721,8 @@ class HoldEnforcerTests(unittest.TestCase):
         _ = self.process(12, "rustc", parent=11)
         with mock.patch.object(hold_enforcer, "start"), \
              mock.patch.object(hold_enforcer, "stop_waiting_run") as stop, redirect_stdout(io.StringIO()):
-            self.assertEqual(build_hold.main(["clear", "--holder", "holder", "--for", "private clear",
-                "--release-eta", "23:59", "--zone", "Etc/GMT+12",
+            self.assertEqual(fixture_hold_main(["clear", "--holder", "holder", "--for", "private clear",
+                *FUTURE_RELEASE_ETA,
                 "--keep", "11", "--proc-root", str(self.proc)]), 0)
         stop.assert_not_called()
         decisions = hold_enforcer.decide_builds(self.table(), build_hold.home_holds(self.holders).in_force,
@@ -867,8 +859,8 @@ class HoldEnforcerTests(unittest.TestCase):
              mock.patch.object(os, "sysconf", return_value=100), \
              mock.patch.object(hold_enforcer, "start"), \
              mock.patch.object(hold_enforcer, "wait_for_kept_runs", side_effect=wait), redirect_stdout(io.StringIO()):
-            self.assertEqual(build_hold.main(["drain", "--holder", "holder", "--for", "private drain",
-                "--release-eta", "23:59", "--zone", "Etc/GMT+12",
+            self.assertEqual(fixture_hold_main(["drain", "--holder", "holder", "--for", "private drain",
+                *FUTURE_RELEASE_ETA,
                 "--keep", "45", "--proc-root", str(self.proc)]), 0)
         clock.assert_called_once_with(time.CLOCK_BOOTTIME)
 
@@ -890,8 +882,8 @@ class HoldEnforcerTests(unittest.TestCase):
         with mock.patch.object(hold_enforcer, "drain_identities", side_effect=discover), \
              mock.patch.object(hold_enforcer, "start") as start, \
              mock.patch.object(hold_enforcer, "wait_for_kept_runs") as wait, redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(build_hold.main(["drain", "--holder", "holder", "--for", "private drain",
-                "--release-eta", "23:59", "--zone", "Etc/GMT+12",
+            self.assertEqual(fixture_hold_main(["drain", "--holder", "holder", "--for", "private drain",
+                *FUTURE_RELEASE_ETA,
                 "--proc-root", str(self.proc)]), 0)
         self.assertFalse((self.holders / member.id).exists())
         self.assertIn("the hold was released", output.getvalue())
@@ -902,7 +894,7 @@ class HoldEnforcerTests(unittest.TestCase):
         for arguments in (["hold", "--for", "test"], ["clear", "--for", "test", "--drain"]):
             with self.subTest(arguments=arguments), redirect_stderr(io.StringIO()) as errors:
                 with self.assertRaises(SystemExit) as exit_code:
-                    _ = build_hold.main(arguments)
+                    _ = fixture_hold_main(arguments)
                 self.assertEqual(exit_code.exception.code, 2)
                 self.assertIn("usage:", errors.getvalue())
 
@@ -1133,10 +1125,10 @@ class HoldEnforcerTests(unittest.TestCase):
                       mock.patch.object(process_stop, "CGROUP_ROOT", cgroups),
                       mock.patch.object(process_stop, "_term_slice", side_effect=send_term),
                       mock.patch.object(detached_runs, "_scope_stop_graces", return_value=(2.0, 5.0)),
-                      mock.patch.object(detached_runs, "_run", side_effect=run),
+                      mock.patch.object(waiter_fixture, "run_command", side_effect=run),
                       mock.patch.object(detached_runs, "_complete_stopped_run", return_value="sent: private fixture"),
                       mock.patch.object(detached_runs, "deliver_in_fresh_process", return_value=0)):
-                    self.assertEqual(detached_runs.main(["supervise", str(record)]), 0)
+                    self.assertEqual(waiter_fixture.run_and_finish(record), 0)
 
                 saved = cast(detached_run_record.RunRecord, json.loads(record.read_text()))
                 self.assertEqual((saved["status"], saved.get("exit_code")), ("finished", exit_code))
@@ -1539,7 +1531,9 @@ class HoldEnforcerTests(unittest.TestCase):
             self.assertFalse(detached_run_record.confirms_hold_stop(record, record.stem, "other-request"))
             if prune:
                 saved = cast(detached_run_record.RunRecord, json.loads(record.read_text()))
-                saved.update(status="finished", exit_code=143, started_at=saved["started_at"] - 1)
+                # The run ended before the keep age of a director run.
+                saved.update(status="finished", exit_code=143, started_at=saved["started_at"] - 1,
+                             finished_at="2026-11-10T21:00:00+00:00")
                 write_text_atomic(record, json.dumps(saved))
                 self.write_detached_run(runs / "newer.json", command_started=False)
                 with mock.patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())):
@@ -1964,7 +1958,7 @@ class HoldEnforcerTests(unittest.TestCase):
         self.assertEqual(decisions[21].process.cwd, "/build/claude/verify/1/target/test-runs/g-abcdefgh/m0001/tmp456")
         self.assertEqual(decisions[40].owner, OwningSession("detached-session"))
 
-    def test_waiting_merge_gate_and_verify_survive_while_their_build_children_stop(self) -> None:
+    def test_waiting_gate_and_verify_survive_while_their_build_children_stop(self) -> None:
         _ = self.process(30, "python3", argv=("python3", "gate.py", "--checkout", "/tree", "--tests-only"), session="gate")
         _ = self.process(20, "python3", parent=30, start=11_001, argv=("python3", "-m", "unittest", "suite"))
         _ = self.process(10, "rustc", parent=20, start=11_002)
@@ -1984,7 +1978,7 @@ class HoldEnforcerTests(unittest.TestCase):
         self.assertEqual({row["pid"] for row in self.rows()}, {20, 21, 41})
         self.assertTrue(all(row["action"] == "stopped" for row in self.rows()))
 
-    def test_merge_gate_entry_points_wait_but_mentions_do_not_protect_tests(self) -> None:
+    def test_gate_entry_points_wait_but_mentions_do_not_protect_tests(self) -> None:
         for name in ("cloud_gate.py", "gate_box.py"):
             with self.subTest(name=name):
                 _ = self.process(30, "python3", argv=("python3", f"/tree/{name}"), session="other")

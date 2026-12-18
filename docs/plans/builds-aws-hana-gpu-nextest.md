@@ -24,7 +24,7 @@ Start with one headless shader test on an 8-vCPU, 32 GiB box. Choose the lowest 
 **Setup on natedev.** Run this command in the commands checkout after the implementation lands.
 
 ```sh
-python3 scripts/aws_target/deploy.py up --workload merge-gates --approve-resources
+python3 scripts/aws_target/deploy.py up --workload gates --approve-resources
 ```
 
 After deployment, the command uses the worker's scaler profile to check GPU access in the home region.
@@ -85,11 +85,24 @@ The estimated work totals **32–87 min**. The local build has a stated **90 min
 
 The saved snapshot at **23:39:59 EST on November 17** showed `g4dn.xlarge` at **$0.2733/h** in `us-east-2` and **$0.1137/h** in `eu-north-1`. Both regions showed 8 applied G and VT Spot vCPUs. Refresh eligibility and check quota in use before launch. A snapshot gives a price observation. `scripts/aws_target/aws_target.py:63–75,223–241`, `scripts/aws_target/spot_table.py:135–170`.
 
-The one-step caps are **$0.75/h** for `g4dn.2xlarge` and **$0.98/h** for `g6.2xlarge`. The 157-minute reservations are about **$2.01** and **$2.61**, including the configured $0.05 extra. The trial cap is `gpu_size_trial_limit_usd=6`. The account limits are `daily_limit_usd=35` and `monthly_limit_usd=400`. The worker refuses launch when the full reservation exceeds a limit. `config/cloud_gate.conf:11–34`, `config/aws_target.conf:14–16`, `scripts/aws_target/ledger.py:1585–1617`.
+The one-step caps are **$0.75/h** for `g4dn.2xlarge` and **$0.98/h** for `g6.2xlarge`.
+The worker reserves compute at the type's maximum Spot price for the 157-minute booking.
+It adds the estimated S3 LIST, gp3 root disk, and public IPv4 costs in the selected region.
+The trial cap is `gpu_size_trial_limit_usd=6`.
+The account limits use `daily_limit_usd` and `monthly_limit_usd`.
+The worker refuses launch when the full reservation exceeds a limit.
+See `config/cloud_gate.conf`, `config/aws_target.conf`, and `scripts/aws_target/ledger.py`.
 
-The worker estimates S3 LIST requests, gp3 root storage, and public IPv4 for the booked lifetime. The LIST estimate includes the final check. The worker uses `gpu_size_trial_gp3_usd_per_gib_month_by_region` for the selected region. If the map has no entry, the worker uses `gp3_usd_per_gib_month`. The disk estimate uses a 30-day month. The IPv4 estimate uses `ipv4_usd_per_month` and a 730-hour month. The worker refuses launch if the estimate exceeds the extra allowance. [Amazon EBS pricing](https://aws.amazon.com/ebs/pricing/)
+The LIST estimate includes the final check.
+The worker uses `gpu_size_trial_gp3_usd_per_gib_month_by_region` for the selected region.
+If the map has no entry, the worker uses `gp3_usd_per_gib_month`.
+The disk estimate uses a 30-day month.
+The IPv4 estimate uses `ipv4_usd_per_month` and a 730-hour month.
+[Amazon EBS pricing](https://aws.amazon.com/ebs/pricing/)
 
-Hana excludes offers that exceed the extra allowance. It ranks the remaining offers by Spot compute cost plus the extra cost for the booked lifetime. The worker checks the allowance again after it rechecks Spot price and quota.
+Hana ranks eligible offers by Spot compute cost for the booked lifetime.
+Regions that meet the offer rules remain eligible regardless of their estimated extra cost.
+The worker rechecks Spot price and quota before launch.
 
 ## 7. Work order A implementation
 

@@ -112,6 +112,18 @@ def _ref_is_absent(repository: Path, timeout: float, destination: str, ref: str)
     return result.returncode in (0, 2) and not advertised_commits(result.stdout, ref)
 
 
+def create_branch(run: git_merge_tree.GitRunner, push_url: str, ref: str,
+                  commit: str) -> subprocess.CompletedProcess[str]:
+    """Push a commit to a branch with a lease that requires the branch to be absent."""
+    destination = f"branch-tips-origin-{uuid4().hex}"
+    return run(
+        "-c", f"remote.{destination}.url={push_url}", "-c", f"remote.{destination}.pushurl={push_url}",
+        "-c", f"remote.{destination}.mirror=false",
+        "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no", f"--force-with-lease={ref}:",
+        destination, f"{commit}:{ref}",
+    )
+
+
 def delete(repository: Path, destination: str, ref: str, expected: str, *,
            timeout: float = 30, expected_push_url: str = "") -> Deleted | Absent | Kept:
     """Read current staff authority just before the push. Use a lease on the expected commit."""

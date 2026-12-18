@@ -199,7 +199,7 @@ class GateRecordTests(unittest.TestCase):
             VALUES ('d', 'd', 'gate', 32, 0, 0, 'full', 420, 16, 790)""").close()
         self.assertEqual(gate_record.history_time_limit(connection, 32, (), 16, False), gate_record.GateTimeLimit(630))
 
-    def test_an_aws_merge_gate_records_used_reads_until_the_first_green_one_of_the_day(self) -> None:
+    def test_an_aws_gate_records_used_reads_until_the_first_green_one_of_the_day(self) -> None:
         connection = sqlite3.connect(":memory:")
         self.addCleanup(connection.close)
         index.create_schema(connection)
@@ -244,6 +244,18 @@ class GateRecordTests(unittest.TestCase):
                          '["scripts/a.py", "scripts/b.py"]')
         # A list that is not of paths stays in the row.
         self.assertEqual(gate_record.kept_read_sets({"used_reads": [1]}, self.root), {"used_reads": [1]})
+
+    def test_nested_read_set_is_absent_with_or_without_a_matching_digest(self) -> None:
+        depth = 100_000
+        text = "[" * depth + "]" * depth
+        for digest, decode_calls in ((gate_record.read_set_digest("[]"), 0), (gate_record.read_set_digest(text), 1)):
+            with self.subTest(decode_calls=decode_calls):
+                path = gate_record.read_set_path(self.root, digest)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _ = path.write_text(text, encoding="utf-8")
+                with mock.patch.object(json, "loads", wraps=json.loads) as decode:
+                    self.assertIsNone(gate_record.kept_read_set_text(self.root, "used_reads", digest))
+                    self.assertEqual(decode.call_count, decode_calls)
 
     def write_json(self, value: object) -> None:
         _ = self.timing_path.write_text(json.dumps(value), encoding="utf-8")

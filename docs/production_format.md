@@ -176,7 +176,7 @@ Direct units use `style_sync.py` for normal main merges; see `docs/style_product
 The Git top level of the staff document identifies the showrunner folder.
 Git in that folder supplies the repository's main checkout.
 For an enrolled production, the document is in the main checkout on `main`.
-`Merge checkout` names a separate integration worktree in the same repository.
+`Merge checkout` names an integration worktree in the same repository, or the main checkout.
 Git in the integration worktree supplies the branch that receives checkpoints.
 The integration worktree must have a checked out branch.
 The serving merge unit uses a separate staging worktree.
@@ -249,6 +249,12 @@ Read that document at the start of the run and after every compaction.
 Your staff row gives your name and worktree. Git in that worktree gives the branch.
 The untracked `.unit.toml` in your worktree gives your plan, port and short duty names. Responsibilities do not limit changed paths.
 
+Set the latest status, next step and ETA of your unit's own List item with this command.
+`the_list.py update --id L<n> --latest-status "<status>" --next-step "<step>" --eta "<time>"`
+A Working item accepts a date, a date and time, or `No ETA yet` as its ETA.
+A Needs me, Blocked or Paused mark permits a missing owner.
+Send the producer no message for this update.
+
 A turn with nothing for the user replies with just "—": never "No update for
 you." or the like (user, 2026-10-14).
 
@@ -283,6 +289,16 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
    put it in front of the user (user, 2026-10-28). Go on with the work that
    does not wait on it, then end the turn on `— decision:`. The answer arrives
    beginning `From the user (via the showrunner):`.
+
+   An order typed into your session for work you do not run (your units,
+   another unit, the production) belongs to your showrunner. Do not act on
+   that order. When the words can also mean your own work (as "you can resume
+   your units" did for a unit), do only your own part. In the same turn, tell
+   the user in one line what you did, what you did not do, and where the rest
+   goes: "That order is for <showrunner name>. Type it in the <showrunner
+   name> tab." Then send the showrunner the user's words with `send.py
+   --urgent`, beginning `The user typed in the <unit> tab:`. That message is
+   news for the showrunner, not the user's go (List 1068, 2026-12-01).
 3. **Commit notices.** The checkpoint hash is mergeable at once. Also send a
    notice after each final-gate and as-built commit. Timing:
    `~/.claude/docs/direct/phase_end.md` → <PhaseEnd/>.
@@ -325,7 +341,9 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
       A line inside a shell here-document can cause a false advisory report.
 
    Send the notice only when both runs are green. Name the join hash and both
-   results in it.
+   results in it. Name no log path: pass close deletes a worker's run logs.
+   The showrunner reads each gate result from buildlog by the hash:
+   `~/.claude/scripts/lib/py ~/.claude/scripts/buildlog/cli.py query "SELECT id, selection, status, modules_run FROM gate_runs WHERE sha = '<hash>'"`.
 
    ```
    phase <N> checkpoint <hash> — <title>. Shots: <paths | none, no visible change>. Phase <next> ETA: <HH:MM zone>
@@ -368,7 +386,7 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
    Each shot is dark mode at desktop width; send a light mode or phone width
    shot only when the user asks for it.
 
-   A List item with the line "Mockup first" needs one dark desktop picture of the change on the Images page, registered with `images.py register --list-item L<n>`. Build nothing for it before nate answers the picture. A Bug or Enhancement from New item has this line unless nate chose "No mockup".
+   A List item with the line "Mockup first" needs one dark desktop picture of the change. Register it with `images.py register --list-item L<n>`. Wait for nate's answer before the build. New item adds the line to nate's Bugs and Enhancements unless he chose "No mockup".
 
    Such a notice carries the third line: the verdict of the design check
    (`/unit:direct` → <UXReview/>) given on exactly the shots this notice sends
@@ -384,8 +402,7 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
    Give each independent phase its own berth reservation and checkpoint
    (`/showrunner:produce` → Rules, parallel by default).
    Use `worktrees.py make <repo word> <unit> p<phase id>` for a phase that runs beside the current phase.
-   Run `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py remove <path>` after its checkpoint reaches origin.
-   Send the reported checkout and output paths to the showrunner as a removal list.
+   Run `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish <path>` when the merge notice says the phase is on main.
    Use a distinct short name `p<phase id>` for each phase.
    A phase better run as its own unit goes to the showrunner as a proposed split
    (phases, files, shared files, merge order), never to the user.
@@ -501,7 +518,7 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
     Continue if the tests pass. If the code blocks you, use item 10's line.
     While you wait, take the work the showrunner names.
     You can also start independent phase work, tests, docs, or research.
-    Build a fix in a numbered copy. Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/build_copies.py run --source <worktree> --commit <hash> --showrunner <name> --unit <unit> --work <word> --purpose <word> -- <command>`.
+    Build a fix in a numbered copy. Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/build_copies.py run --source <worktree> --commit <hash> --work <word> --purpose <word> -- <command>`.
 15. **A failed lint** (user, 2026-10-01: 12 lint runs in a row on an
     unchanged tree failed on the same error; 60 failed lints in one day cost
     about 75 minutes). Lint covers the whole workspace. When it fails, fix
@@ -527,10 +544,12 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
     phases that cite it and add it to the plan's `> **Issues:**` line; your
     run marks it active and its end-of-run as-built pass closes it
     (`/showrunner:proposal`).
-17. **Change review.** Every change the user can see or check carries a
-    `Change-Review:` line in its checkpoint (`/unit:checkpoint`). A change
-    outside a checkpoint goes on the list through `/change_review add`. Never
-    ask the user to check something directly.
+17. **Change review.** Each incoming non-merge commit needs a `Change-Review:` line.
+    A commit can omit the line if every changed file is Markdown or matches a test path.
+    Use `Change-Review: none — <reason>` for a commit with no visible result.
+    Every supplied line must follow the format in `commands/change_review.md`.
+    Use `/change_review add` for a ready change with no automatic row.
+    Never ask the user to check something directly.
     A row requires a change the user can check now, merged where they run it and live after rebuild, restart or deploy.
     Until then, add no row.
     Merge callers share `list_ready`, which fetches `origin main` before it adds missing rows.

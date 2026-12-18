@@ -228,13 +228,13 @@ kept = ["docs/delegate/", "docs/direct/", "scripts/direct/", "scripts/delegate/"
 [[terms]]
 name = "astra-designer"
 kind = "role"
-defined_in = "docs/as-built/long-lived-workers.md#Lasting roles"
+defined_in = "docs/direct/ad_hoc_design_roles.md#Fresh designer and reviewer jobs"
 other_names = ["chief designer"]
 
 [[terms]]
 name = "astra-reviewer"
 kind = "role"
-defined_in = "docs/as-built/long-lived-workers.md#Lasting roles"
+defined_in = "docs/direct/ad_hoc_design_roles.md#Fresh designer and reviewer jobs"
 other_names = ["chief reviewer"]
 
 [[terms]]
@@ -268,13 +268,13 @@ defined_in = "commands/unit/eta.md#Steps"
 other_names = ["phase ETA"]
 
 [[terms]]
-name = "held design role"
+name = "document job"
 kind = "role"
-defined_in = "docs/as-built/long-lived-workers.md#Why roles outlive runs"
+defined_in = "docs/direct/ad_hoc_design_roles.md#Fresh designer and reviewer jobs"
 other_names = ["guild", "guild head"]
 retired = ["guild", "guilds", "guild head", "guild heads"]
 
 [terms.inflected_forms]
-"held design role" = ["held design roles"]
+"document job" = ["document jobs"]
 guild = ["guilds"]
 "guild head" = ["guild heads"]

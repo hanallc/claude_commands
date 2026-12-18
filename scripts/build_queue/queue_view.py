@@ -16,9 +16,10 @@ import subprocess
 import time
 from typing import cast
 
+from scripts.build_queue.admission_alerts import source_observed_program
 from scripts.build_queue.scope_activity import ScopeProcesses, LiveBuildRun, NotServiceSlice
 from scripts.build_queue import admission_protocol as wire, cloud_progress, progress_profile, rustc_cpu
-from scripts.build_queue.admission_wire import WaitingForCloudSlot, cloud_queue_time
+from scripts.build_queue.admission_wire import ReservedCloudSlot, WaitingForCloudSlot, cloud_queue_time
 from scripts.build_queue.admission_records import (reason_phrase as reason_phrase, behind_place as behind_place,
     eligible_head_position as eligible_head_position)
 from scripts.build_queue.queue_evidence import step_labels as step_labels
@@ -27,6 +28,7 @@ from scripts.buildlog.parse import cargo_subcommand
 from scripts.lib import cargo_target_config, conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import StepNames, command_script, read_step_names
+from scripts.mac_test import mac_cpu
 from scripts.build_queue import admission_records
 from scripts.message.unit_labels import UnitLabels
 from scripts.message import unit_labels
@@ -151,6 +153,7 @@ class MacBuildReading:
     error: str = ""
     unplaced_runs: tuple[UnplacedMacRun, ...] = ()
     home: str = ""
+    cpu: mac_cpu.MacCpuReading = dataclass_field(default_factory=mac_cpu.MacCpuReading)
 
 
 def mac_reading_path() -> Path:
@@ -262,20 +265,20 @@ def read_mac_builds() -> MacBuildReading:
         return MacBuildReading(float(cast(float, data["read_at"])), tuple(mac_build_from_record(row) for row in rows),
                                str(data.get("error", "")), tuple(unplaced_run_from_record(row)
                                    for row in cast(list[dict[str, object]], data.get("unplaced_runs", []))),
-                               str(data.get("home", "")))
+                               str(data.get("home", "")), mac_cpu.reading_from_record(data.get("cpu")))
     except (OSError, ValueError, TypeError, KeyError) as error:
         logging.getLogger(__name__).warning("Mac reading unavailable: %s", error)
         return MacBuildReading(0, (), "Mac reading unavailable")
 
 
 def mac_reading_status(reading: MacBuildReading, now: float) -> str:
-    """Replace old native rows with one short status and the reading age."""
+    """Return the status for a missing or old Mac reading."""
+    if reading.read_at == 0:
+        return "Mac not read yet"
     elapsed = max(0, now - reading.read_at)
     if not reading.error and elapsed <= 2 * mac_activity_refresh_seconds():
         return ""
-    # bob, 11-30 (List 913): the Mac reading row keeps this text; no approved image shows another one.
-    age_text = duration_text(elapsed) if reading.read_at else "unavailable"
-    return f"Mac reading is old · age {age_text}"
+    return f"Mac reading is old · age {duration_text(elapsed)}"
 
 
 def rustc_cpu_source() -> str:
@@ -285,7 +288,8 @@ def rustc_cpu_source() -> str:
         rustc_cpu.cargo_record_name, rustc_cpu.records_folder, rustc_cpu.recorded_seconds, rustc_cpu.wrapper_active))
 
 
-def mac_build_script() -> str:
+def mac_build_script(previous_ticks: mac_cpu.HostCpuTicks | mac_cpu.HostCpuNotReported =
+                     mac_cpu.HOST_CPU_NOT_REPORTED) -> str:
     """Read cargo tile registrations and process trees in one SSH call."""
     return ("python3 - <<'MAC_READING'\n" + inspect.getsource(cargo_target_config) + rustc_cpu_source()) + r'''
 import ctypes
@@ -793,22 +797,23 @@ def read_reading():
 
 print(json.dumps(read_reading()))
 print("rc=0")
-''' + "MAC_READING\n"
+''' + mac_cpu.host_sample_source(previous_ticks) + "MAC_READING\n"
 
 
 def refresh_mac_builds() -> None:
     """Refresh the shared reading from the feed loop at its configured interval."""
-    from scripts.build_queue.admission_service import source_observed_program
 
     now = time.time()
     previous = read_mac_builds()
     try:
         settings = conf.read("mac_test")
         result = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o",
-            f"ConnectTimeout={settings.number('connect_timeout_s'):g}", settings.text("host"), mac_build_script()],
+            f"ConnectTimeout={settings.number('connect_timeout_s'):g}", settings.text("host"),
+            mac_build_script(previous.cpu.ticks)],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=10)
-        if result.returncode or result.stderr or not result.stdout.endswith("rc=0\n"):
-            raise ValueError(" ".join(result.stderr.split()) or "Mac activity check failed")
+        sample, diagnostics = mac_cpu.split_host_sample(result.stderr)
+        if result.returncode or diagnostics or not result.stdout.endswith("rc=0\n"):
+            raise ValueError(" ".join(diagnostics.split()) or "Mac activity check failed")
         data = cast(dict[str, object], json.loads(result.stdout.removesuffix("rc=0\n")))
         records = cast(list[dict[str, object]], data["builds"])
         unplaced = tuple(unplaced_run_from_record(row) for row in
@@ -822,16 +827,18 @@ def refresh_mac_builds() -> None:
                 evidence = cast(dict[str, object], source)
                 evidence["parent_command"] = source_observed_program(str(evidence.get("parent_command", "")))
             builds.append(mac_build_from_record(row))
+        cpu = previous.cpu.update(sample, ((build.pid, build.started_at) for build in previous.builds),
+                                  ((build.pid, build.started_at) for build in builds))
         reading = MacBuildReading(now, tuple(sorted(builds, key=lambda build: build.started_at)),
-                                  unplaced_runs=unplaced, home=str(data.get("home", "")))
+                                  unplaced_runs=unplaced, home=str(data.get("home", "")), cpu=cpu)
     except (OSError, ValueError, UnicodeError, subprocess.TimeoutExpired) as error:
         logging.getLogger(__name__).warning("Mac reading unavailable: %s", error)
         reading = MacBuildReading(previous.read_at, previous.builds, "Mac reading unavailable",
-                                  previous.unplaced_runs, previous.home)
+                                  previous.unplaced_runs, previous.home, previous.cpu)
     write_text_atomic(mac_reading_path(), json.dumps({"read_at": reading.read_at, "error": reading.error,
         "builds": [mac_build_record(build) for build in reading.builds],
         "unplaced_runs": [unplaced_run_record(run) for run in reading.unplaced_runs],
-        "home": reading.home}), new_file_mode=0o644)
+        "home": reading.home, "cpu": mac_cpu.reading_record(reading.cpu)}), new_file_mode=0o644)
 
 def step_counter(step: admission_records.RunningStep) -> progress_profile.ProgressCounter | progress_profile.NoCounter:
     """Read the counter from the local memory reading."""
@@ -953,26 +960,52 @@ class WaitingBuild:
 
 
 def waiting_builds(model: QueueModel) -> list[WaitingBuild | wire.CloudRow]:
-    """Keep the queue order within each machine."""
-    rows: list[WaitingBuild | wire.CloudRow] = [WaitingBuild(index, step)
-        for index, step in enumerate(model.reading.view.waiting, 1)]
+    """Show waits in service order. A reserved cloud slot is already past admission."""
+    local = [WaitingBuild(index, step) for index, step in enumerate(model.reading.view.waiting, 1)]
+    cloud_waits = [row for row in cloud_rows(model) if isinstance(row.wait, wire.CloudSlotWait)]
+    cloud: dict[tuple[wire.Owner, float], wire.CloudRow] = {}
+    rows: list[WaitingBuild | wire.CloudRow] = []
+    for row in cloud_waits:
+        assert isinstance(row.wait, wire.CloudSlotWait)
+        if isinstance(row.wait.state, ReservedCloudSlot):
+            rows.append(row)
+        else:
+            cloud[row.owner, row.since] = row
+    ordered = model.reading.explanation.ordered
+    if not cloud or not any((wire.Owner(row["pid"], row["start_time"]), row["since"]) in cloud for row in ordered):
+        return _legacy_wait_order(local, cloud_waits)
+    local_by_step = {(row.step.pid, row.step.since): row for row in local}
+    for row in ordered:
+        key = row["pid"], row["since"]
+        cloud_key = wire.Owner(row["pid"], row["start_time"]), row["since"]
+        if cloud_key in cloud:
+            rows.append(cloud.pop(cloud_key))
+        elif key in local_by_step:
+            rows.append(local_by_step.pop(key))
+    rows.extend(local_by_step.values())
+    rows.extend(cloud.values())
+    return rows
+
+
+def _legacy_wait_order(local: list[WaitingBuild], cloud: list[wire.CloudRow]) -> list[WaitingBuild | wire.CloudRow]:
+    """Interleave rows when the service supplies separate orders."""
+    rows: list[WaitingBuild | wire.CloudRow] = list(local)
 
     def time_key(row: wire.CloudRow) -> tuple[float, int, str]:
         return cloud_queue_time(row.place, row.since)
 
-    cloud_waits = [row for row in cloud_rows(model) if isinstance(row.wait, wire.CloudSlotWait)]
-    for cloud in sorted(cloud_waits, key=time_key):
-        order_time = time_key(cloud)[0]
+    for wait in sorted(cloud, key=time_key):
+        order_time = time_key(wait)[0]
         position = next((index for index, row in enumerate(rows)
                          if (row.step.since if isinstance(row, WaitingBuild) else time_key(row)[0]) > order_time),
                         len(rows))
-        rows.insert(position, cloud)
+        rows.insert(position, wait)
 
-    # Keep the positions of the local waits and the waits with a reserved cloud slot.
-    cloud_order = (row for row in cloud_waits if isinstance(row.wait, wire.CloudSlotWait)
+    cloud_order = (row for row in cloud if isinstance(row.wait, wire.CloudSlotWait)
                    and isinstance(row.wait.state, WaitingForCloudSlot))
     for index, row in enumerate(rows):
-        if isinstance(row, wire.CloudRow) and isinstance(row.wait, wire.CloudSlotWait) and isinstance(row.wait.state, WaitingForCloudSlot):
+        if (isinstance(row, wire.CloudRow) and isinstance(row.wait, wire.CloudSlotWait)
+                and isinstance(row.wait.state, WaitingForCloudSlot)):
             rows[index] = next(cloud_order)
     return rows
 

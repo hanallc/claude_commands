@@ -56,13 +56,13 @@ def note_name(label: str) -> str:
 
 def _configured_notes_dir() -> Path:
     source = conf.path("accounts")
-    return _notes_dir_at(source, conf.file_stamp(source))
+    return _notes_dir_at(source, conf.file_stamp(source)).expanduser()
 
 
-# The path and its stamp are the cache key, so a long-lived process (verify_helper.py) sees an edit.
+# Cache the configured path before expanding the home. The stamp detects edits.
 @lru_cache(maxsize=1)
 def _notes_dir_at(_source: Path, _stamp: ConfigurationStamp | UnstampedConfiguration) -> Path:
-    return Path(conf.read("accounts").text("notes_directory")).expanduser()
+    return Path(conf.read("accounts").text("notes_directory"))
 
 
 def notes_dir() -> Path:
@@ -74,11 +74,7 @@ def notes_dir() -> Path:
 
 
 def note_path(label: str) -> Path:
-    numbered = notes_dir() / note_name(label)
-    parsed = parse_account_label(label)
-    assert isinstance(parsed, NumberedAccountLabel)
-    legacy = notes_dir() / f"{parsed.tool} {parsed.number}.md"
-    return legacy if not numbered.exists() and legacy.exists() else numbered
+    return notes_dir() / note_name(label)
 
 
 class FieldReader(Protocol):
@@ -196,7 +192,7 @@ class MalformedNote:
 
 def read_note(path: Path) -> Note | NotAccountNote | UnreadableNote | MalformedNote:
     parsed = parse_account_label(path.stem)
-    if isinstance(parsed, InvalidAccountLabel):
+    if not isinstance(parsed, NumberedAccountLabel) or path.stem != parsed.label:
         return NotAccountNote(path)
     try:
         text = path.read_text(encoding="utf-8")
@@ -211,21 +207,13 @@ def read_note(path: Path) -> Note | NotAccountNote | UnreadableNote | MalformedN
 
 
 def read_notes() -> list[Note]:
-    selected: dict[str, Note] = {}
-    for path in sorted(notes_dir().glob("*.md")):
-        parsed = parse_account_label(path.stem)
-        if not isinstance(parsed, NumberedAccountLabel):
-            continue
-        if path.stem == f"{parsed.tool} {parsed.number}" and (path.parent / note_name(parsed.label)).exists():
-            continue
-        note = read_note(path)
-        if isinstance(note, Note) and (note.label not in selected or path.name == note_name(note.label)):
-            selected[note.label] = note
+    notes = [note for path in notes_dir().glob("*.md") if isinstance(note := read_note(path), Note)]
+
     def order(note: Note) -> tuple[str, int]:
         parsed = parse_account_label(note.label)
         assert isinstance(parsed, NumberedAccountLabel)
         return parsed.tool, parsed.number
-    return sorted(selected.values(), key=order)
+    return sorted(notes, key=order)
 
 
 def canonical_label(text: str) -> str:

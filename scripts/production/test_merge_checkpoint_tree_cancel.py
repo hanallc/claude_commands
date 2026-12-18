@@ -104,9 +104,10 @@ class CancelledHandoffResumeTests(unittest.TestCase):
         self.assertEqual(fixture.events("push"), [])
         self.assertEqual(fixture.events("send.py"), [])
         self.assertEqual(fixture.git("rev-parse", "production", cwd=fixture.origin), before)
-        merge = fixture.git("rev-parse", "HEAD")
-        self.assertEqual(fixture.git("rev-parse", "HEAD^1"), before)
-        self.assertEqual(fixture.git("rev-parse", "HEAD^2"), checkpoint)
+        self.assertEqual(fixture.git("rev-parse", "HEAD"), before)
+        merge = fixture.git("rev-parse", "HEAD", cwd=fixture.gate_checkout)
+        self.assertEqual(fixture.git("rev-parse", f"{merge}^1"), before)
+        self.assertEqual(fixture.git("rev-parse", f"{merge}^2"), checkpoint)
         # Resubmit in a new process with a different scratch directory: the test obligation
         # belongs to the merge, not to the original session or its disposable test log.
         fixture.env["MERGE_CHECKPOINT_SCRATCH"] = str(fixture.root / "new-session-scratch")
@@ -124,9 +125,11 @@ class CancelledHandoffResumeTests(unittest.TestCase):
                     (fixture.state / "events.jsonl").read_text().splitlines()]
         self.assertEqual([name for name in commands if name in ("verify.sh", "push")],
                          ["verify.sh", "verify.sh", "push"])
-        self.assertEqual(fixture.git("rev-parse", "HEAD"), merge)
-        self.assertEqual(fixture.git("rev-parse", "production", cwd=fixture.origin), merge)
-        self.assertEqual(fixture.git("rev-parse", "HEAD", cwd=fixture.promote), merge)
+        published = fixture.git("rev-parse", "production", cwd=fixture.origin)
+        self.assertEqual(fixture.git("show", "-s", "--format=%P", published),
+                         fixture.git("show", "-s", "--format=%P", merge))
+        self.assertEqual(fixture.git("rev-parse", "HEAD"), published)
+        self.assertEqual(fixture.git("rev-parse", "HEAD", cwd=fixture.promote), published)
         self.assertEqual(len(fixture.events("send.py")), 1)
 
     def test_resubmitted_cancelled_handoff_with_failing_tests_never_pushes_or_promotes(self) -> None:
@@ -149,17 +152,18 @@ class CancelledHandoffResumeTests(unittest.TestCase):
         fixture = self.handoff_fixture(0)
         before = fixture.git("rev-parse", "HEAD")
         checkpoint = fixture.checkpoint("crates/widget/src/lib.rs", "fn checked() {}\n")
-        merge = self.assert_cancelled_handoff_kept_locally(fixture, checkpoint, before)
+        _ = self.assert_cancelled_handoff_kept_locally(fixture, checkpoint, before)
         (fixture.state / "reject-next-push").touch()
         rejected = fixture.run_handoff(checkpoint)
         self.assertNotEqual(rejected.returncode, 0, rejected.stdout + rejected.stderr)
         self.assertEqual(fixture.events("verify.sh"), [["test", "widget"]] * 2)
-        self.assertEqual(fixture.git("rev-parse", "HEAD"), merge)
+        self.assertEqual(fixture.git("rev-parse", "HEAD"), before)
+        green = fixture.git("rev-parse", "HEAD", cwd=fixture.gate_checkout)
         accepted = fixture.run_handoff(checkpoint)
         self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
         self.assertEqual(fixture.events("verify.sh"), [["test", "widget"]] * 2)
         self.assertEqual(len(fixture.events("push")), 2)
-        self.assertEqual(fixture.git("rev-parse", "production", cwd=fixture.origin), merge)
+        self.assertEqual(fixture.git("rev-parse", "production", cwd=fixture.origin), green)
 
 
 if __name__ == "__main__":

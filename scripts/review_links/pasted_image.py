@@ -1,4 +1,8 @@
-"""Paste an image into a console words box. The box gets one "Image: <path>" line, so the image goes with the words."""
+"""Paste an image into a console words box.
+
+The box shows only the typed words and a thumbnail for each image. The box value still ends with one
+"Image: <path>" line for each image, so each send button and each saved draft takes the image with the words.
+"""
 from __future__ import annotations
 
 import json
@@ -9,16 +13,12 @@ PATH = "/console/pasted-image"
 ATTRIBUTE = "data-paste-image"
 LINE_PREFIX = "Image: "
 
-STYLE = """<style>
+STYLE = "<style>" + new_item_dialog.PASTE_IMAGE_PREVIEW_STYLE + """
 .paste-image-previews{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
 .paste-image-previews[hidden]{display:none}
-.paste-image-preview{position:relative;display:block}
 .paste-image-preview a{display:block}
-.paste-image-preview img{display:block;height:56px;max-width:120px;object-fit:cover;
+.paste-image-preview a img{display:block;height:56px;max-width:120px;object-fit:cover;
  border:1px solid var(--line,#555);border-radius:6px}
-.paste-image-remove{position:absolute;top:3px;right:3px;width:20px;height:20px;padding:0;border:0;border-radius:50%;
- font:14px/20px system-ui,sans-serif;text-align:center;color:#fff;background:rgb(0 0 0/.65);cursor:pointer}
-.paste-image-remove:hover,.paste-image-remove:focus-visible{background:rgb(0 0 0/.85)}
 .paste-image-status{margin:4px 0;font-size:13px;color:var(--ink-2,inherit)}
 .paste-image-status:empty{display:none}
 </style>"""
@@ -30,6 +30,54 @@ const {path: PATH, prefix: PREFIX, imageBytes: LIMIT, types: TYPES} = __SETTINGS
 const NAME = /\/([0-9a-f]{20}\.(?:png|jpeg|gif|webp))$/;
 const parts = new WeakMap();
 const shown = new Set();
+// The box keeps its image paths here, out of the words that it shows (List 2553).
+// Its value is the shown words and one image line for each path, so the page code reads and writes both.
+const images = new WeakMap();
+const marked = box => box instanceof HTMLTextAreaElement && box.hasAttribute('__ATTRIBUTE__');
+const nativeValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+function imageLine(line) {
+ return line.startsWith(PREFIX) && NAME.test(line.slice(PREFIX.length).trim());
+}
+function withImages(words, paths) {
+ if (!paths.length) return words;
+ const lead = words && !words.endsWith('\n') ? '\n' : '';
+ return words + lead + paths.map(path => PREFIX + path).join('\n') + '\n';
+}
+function storeValue(box, text) {
+ const lines = String(text).split('\n'), paths = lines.filter(imageLine).map(line => line.slice(PREFIX.length).trim());
+ images.set(box, paths);
+ // The image lines end the value, so the words lose the line break before them.
+ const words = lines.filter(line => !imageLine(line)).join('\n');
+ nativeValue.set.call(box, paths.length ? words.replace(/\n+$/, '') : words);
+}
+Object.defineProperty(HTMLTextAreaElement.prototype, 'value', {
+ configurable: true, enumerable: nativeValue.enumerable,
+ get() {
+  const words = nativeValue.get.call(this);
+  return marked(this) ? withImages(words, images.get(this) || []) : words;
+ },
+ set(text) {
+  if (!marked(this)) { nativeValue.set.call(this, text); return; }
+  storeValue(this, text);
+  preview(this);
+ },
+});
+// A form read takes the box value with its image lines.
+document.addEventListener('formdata', event => {
+ for (const box of event.target.querySelectorAll('textarea[__ATTRIBUTE__][name]'))
+  if (!box.disabled && images.get(box)?.length) event.formData.set(box.name, box.value);
+}, true);
+// A box that the server drew with image lines shows only its words.
+function adopt(root) {
+ for (const box of root.querySelectorAll?.('textarea[__ATTRIBUTE__]') || [])
+  if (!images.has(box)) { storeValue(box, nativeValue.get.call(box)); preview(box); }
+}
+new MutationObserver(records => {
+ for (const record of records) for (const node of record.addedNodes) {
+  if (marked(node)) adopt(node.parentNode); else if (node.nodeType === 1) adopt(node);
+ }
+}).observe(document, {childList: true, subtree: true});
+adopt(document);
 function partsOf(box) {
  let found = parts.get(box);
  if (found?.previews.isConnected) return found;
@@ -46,8 +94,7 @@ function partsOf(box) {
  return found;
 }
 function pastedNames(box) {
- return box.value.split('\n').filter(line => line.startsWith(PREFIX))
-  .map(line => NAME.exec(line.slice(PREFIX.length).trim())?.[1]).filter(Boolean);
+ return (images.get(box) || []).map(path => NAME.exec(path)?.[1]).filter(Boolean);
 }
 function preview(box) {
  const names = pastedNames(box);
@@ -86,19 +133,14 @@ function preview(box) {
  if (names.length) shown.add(box); else shown.delete(box);
 }
 function deleteImage(box, name) {
- const kept = box.value.split('\n').filter(line =>
-  !(line.startsWith(PREFIX) && NAME.exec(line.slice(PREFIX.length).trim())?.[1] === name));
- box.value = kept.join('\n');
+ images.set(box, (images.get(box) || []).filter(path => NAME.exec(path)?.[1] !== name));
  box.dispatchEvent(new Event('input', {bubbles: true}));
  box.focus();
 }
 // A page can clear a box without an input event after a send, so the previews follow the box while they show.
 setInterval(() => { for (const box of shown) box.isConnected ? preview(box) : shown.delete(box); }, 1000);
-function insert(box, text) {
- const start = box.selectionStart ?? box.value.length, end = box.selectionEnd ?? start;
- const before = box.value.slice(0, start), after = box.value.slice(end);
- const lead = before && !before.endsWith('\n') ? '\n' : '', tail = after.startsWith('\n') ? '' : '\n';
- box.setRangeText(lead + text + tail, start, end, 'end');
+function insert(box, path) {
+ images.set(box, [...(images.get(box) || []), path]);
  box.dispatchEvent(new Event('input', {bubbles: true}));
 }
 function readImage(file) {
@@ -132,7 +174,7 @@ document.addEventListener('paste', async event => {
                                         body: JSON.stringify({media_type: file.type, base64_data: await readImage(file)})});
    const reply = await response.json().catch(() => null);
    if (!response.ok || typeof reply?.path !== 'string') throw new Error(reply?.error || 'The image was not saved.');
-   insert(box, PREFIX + reply.path);
+   insert(box, reply.path);
   }
   status.textContent = '';
  } catch (error) {

@@ -10,12 +10,14 @@ import shutil
 from time import perf_counter
 from typing import NamedTuple
 
+from scripts.lib import testing_folders
+
 SOURCE = Path(__file__).resolve().parents[2]
 COPY_HELPERS = (
     "scripts/lib", "scripts/buildlog", "scripts/copies", "scripts/mac_test", "scripts/message",
     "scripts/production", "scripts/agents", "scripts/direct", "scripts/hooks", "scripts/lint", "scripts/herdr",
     "scripts/build_hold", "scripts/build_queue", "scripts/build_targets", "scripts/test_times", "scripts/aws_target",
-    "scripts/worktree",
+    "scripts/worktree", "scripts/alerts", "scripts/berth",
 )
 VERIFY_HELPERS = (*COPY_HELPERS, "scripts/whoami", "scripts/notify")
 VERIFY_TEST_ENVIRONMENT = frozenset({
@@ -30,6 +32,8 @@ FIXTURE_OWNER = "test fixture"
 def verify_test_environment() -> dict[str, str]:
     """Read the allowed caller settings, set the fixture locale, and name the fixture owner."""
     environment = {name: value for name, value in os.environ.items() if name in VERIFY_TEST_ENVIRONMENT}
+    # A verify pin publishes its folder, so the fixture keeps this test run's marker.
+    environment.update(testing_folders.run_environment())
     environment["LANG"] = environment["LC_ALL"] = "C"
     environment["CLAUDE_SESSION_NAME"] = FIXTURE_OWNER
     return environment

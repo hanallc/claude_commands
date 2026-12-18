@@ -1248,28 +1248,21 @@ class ArgumentTests(unittest.TestCase):
         self.assertEqual(stopped.exception.code, 2)
         return errors.getvalue()
 
-    def test_machine_is_required_and_only_natedev_the_mac_and_the_guest_are_accepted_in_this_phase(self) -> None:
-        self.assertIn("--machine", self.parse("--why", "trial", "--", "true"))
-        self.assertIn("machine hana-aws comes in a later phase; this phase accepts only natedev, mac, mac-linux",
-                      self.parse("--why", "trial", "--machine", "natedev", "--machine", "hana-aws", "--", "true"))
-        self.assertIn("give the command after --", self.parse("--why", "trial", "--machine", "natedev"))
-
-    def test_a_run_can_name_the_guest_with_another_machine(self) -> None:
-        request = hand_made.parse_request(["--why", "trial", "--machine", "natedev", "--machine", "mac-linux",
-                                           "--repo", str(REPOSITORY), "--", "true"])
-        self.assertEqual(request.machines, ("natedev", "mac-linux"))
+    def test_the_caller_names_no_machine(self) -> None:
+        # The queue picks the machine; a producer permission pins it (L2602 part a).
+        self.assertIn("unrecognized arguments: --machine", self.parse("--why", "trial", "--machine", "natedev", "--", "true"))
+        self.assertIn("give the command after --", self.parse("--why", "trial"))
 
     def test_repo_must_be_the_top_folder_of_a_git_work_tree(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             for repo in (REPOSITORY / "scripts", Path(folder)):
                 with self.subTest(repo=repo):
                     self.assertIn(f"--repo must be the top folder of a git work tree: {repo.resolve()}",
-                                  self.parse("--why", "trial", "--machine", "natedev", "--repo", str(repo), "--", "true"))
+                                  self.parse("--why", "trial", "--repo", str(repo), "--", "true"))
 
-    def test_request_keeps_each_named_machine_once(self) -> None:
-        request = hand_made.parse_request(["--why", " trial ", "--machine", "natedev", "--machine", "mac",
-                                           "--machine", "natedev", "--repo", str(REPOSITORY), "--", "cargo", "test"])
-        self.assertEqual(request, hand_made.Request("trial", ("natedev", "mac"), REPOSITORY, ("cargo", "test")))
+    def test_request_offers_every_machine_of_this_phase(self) -> None:
+        request = hand_made.parse_request(["--why", " trial ", "--repo", str(REPOSITORY), "--", "cargo", "test"])
+        self.assertEqual(request, hand_made.Request("trial", hand_made.MACHINES, REPOSITORY, ("cargo", "test")))
 
 
 @final
@@ -1305,6 +1298,7 @@ class BuildsPageTests(unittest.TestCase):
                         self.assertNotIn(placement.FixedExclusion("command"),
                                          [item.eligibility for item in constraints.candidates])
                         self.assertEqual((line.request.episode, line.folder), ("fixture-episode", folder))
+                        self.assertEqual(line.request.plan, admission_records.StepPlan(1, 1))
                         profile = line.request.profile
                         assert isinstance(profile, admission_records.ProgramProfile)
                         self.assertEqual(profile.step, "hand-made")
@@ -1318,6 +1312,7 @@ class BuildsPageTests(unittest.TestCase):
         with AdmissionFixture() as fixture:
             _ = (fixture.root / "build_targets.conf").write_text(
                 "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
+                + "enabled.natedev=on\nlanes.natedev.fixture=99\n"
                 + "# whole: 1..2147483647\nstall_timeout_seconds=120\n")
             fixture.server.host_probe = fixture.server.read_provider_evidence
             local = fixture.request(episode="hand-made-held")

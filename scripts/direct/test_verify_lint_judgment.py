@@ -121,6 +121,7 @@ class VerifyLintJudgmentFixture(VerifyLintCacheFixture):
 class VerifyLintJudgmentTests(VerifyLintJudgmentFixture):
     def invoke_lint_functions(
         self, *, killed: int = 0, held_clippy_failure: bool = False, memory_judgment: bool = False, helper: bool = True,
+        natedev_clippy_failure: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         """Run the lint sequence with real tools and private state, through the helper as verify.sh runs it."""
         self.events.unlink(missing_ok=True)
@@ -129,7 +130,7 @@ class VerifyLintJudgmentTests(VerifyLintJudgmentFixture):
             VERIFY, "collect_child", "verify_helper", "first_judgment_permits_repair", "read_metadata", "load_metadata", "workspace_taplo",
             "lint_code_files", "tree_key", "set_verdict_keys", "after_tree_change", "stop_tree_watch", "cancel_tree_run",
             "remove_tool_folder", "remove_tree_watch", "start_tree_watch", "finish_tree_watch",
-            "run_lint_judgment", "run_lint_held_sequence", "run_lint_sequence",
+            "invoke_judging_clippy", "run_lint_judgment", "run_lint_held_sequence", "run_lint_sequence",
             "lint_copy_begin", "lint_rewrite", "lint_copy_return", "lint_copy_drop", "lint_fix_tree_key",
         )
         functions += shell_functions(SCRIPTS / "lint/invoke.sh", "fmt_cargo", "invoke_clippy", "invoke_clippy_fix", "invoke_mend")
@@ -158,6 +159,7 @@ METADATA_READY=0
 CLIPPY_FIX_JOBS=8
 RUN_LAST_ATTEMPT_KILLED=0
 CLIPPY_FIX_LIMIT_REACHED=0
+LINT_HELD_CLIPPY_TARGET=""
 FEATURE_FLAGS=()
 RUN_LOG=""
 CACHE_DIR=""
@@ -172,7 +174,8 @@ VERIFY_METADATA_SCRIPT="$HOME/.claude/scripts/direct/verify_metadata.py"
 TREE_WATCH_SCRIPT="$HOME/.claude/scripts/direct/tree_watch.py"
 FIX_RETURN_SCRIPT="$HOME/.claude/scripts/mac_test/fix_return.py"
 BUILD_FOLDERS_SCRIPT="$HOME/.claude/scripts/lib/build_folders.py"
-GATE_METADATA="$TEST_METADATA"
+GATE_METADATA_FILE="$HOLD_WAIT_DIR/cargo-metadata"
+printf '%s\n' "$TEST_METADATA" > "$GATE_METADATA_FILE"
 '''
         script += verify_helper_harness(VERIFY, exit_trap="stop_tree_watch") if helper else "trap 'stop_tree_watch' EXIT\n"
         if held_clippy_failure:
@@ -190,7 +193,7 @@ stop_tree_watch() { :; }
 mktemp() { : > "$PACKAGE_ROOT/mend.log"; printf '%s\n' "$PACKAGE_ROOT/mend.log"; }
 invoke_mend() {
     printf 'mend %s\n' "$*" >> "$PACKAGE_ROOT/held-calls"
-    if [[ "$*" == *--fail-on-warn* ]]; then return 0; fi
+    if [[ "$*" == "--workspace --fail-on-warn" ]]; then return 0; fi
     if [[ "$LINT_MEND_WAIT" == 1 ]]; then
         LINT_MEMORY_JUDGMENT=$TEST_LINT_MEMORY_JUDGMENT
         touch "$HOLD_WAIT_DIR/lint-held"
@@ -199,6 +202,32 @@ invoke_mend() {
     return 99
 }
 invoke_clippy() { printf 'clippy\n' >> "$PACKAGE_ROOT/held-calls"; return 101; }
+'''
+        if natedev_clippy_failure:
+            script += r'''
+LAST_TARGET_OUTCOME=""
+first_judgment_permits_repair() { return 1; }
+invoke_mend() {
+    printf 'mend %s\n' "$*" >> "$PACKAGE_ROOT/held-calls"
+    if [[ "$LINT_MEND_WAIT" == 1 ]]; then
+        LINT_MEMORY_JUDGMENT=1
+        touch "$HOLD_WAIT_DIR/lint-held"
+        return "$LINT_LEFT_QUEUE_STATUS"
+    fi
+    if [[ "$*" == "--workspace --fail-on-warn" ]]; then return 1; fi
+    return 0
+}
+# natedev compiles the Linux-only code that fails; the Mac does not compile it.
+invoke_clippy() {
+    if [[ "${LOCAL_ONLY:-0}" == 1 || -n "${LOCAL_FACT:-}" || ( "${STEP_FORCE_MAC:-0}" == 0 && ! -e "$PACKAGE_ROOT/held-calls-clippy" ) ]]; then
+        BUILDLOG_TARGET=natedev
+    else
+        BUILDLOG_TARGET=mac
+    fi
+    printf 'clippy %s\n' "$BUILDLOG_TARGET" >> "$PACKAGE_ROOT/held-calls"
+    : > "$PACKAGE_ROOT/held-calls-clippy"
+    [[ "$BUILDLOG_TARGET" == mac ]] || return 101
+}
 '''
         script += "\nrun_lint_sequence\n"
         return subprocess.run(
@@ -214,12 +243,24 @@ invoke_clippy() { printf 'clippy\n' >> "$PACKAGE_ROOT/held-calls"; return 101; }
                 result = self.invoke_lint_functions(held_clippy_failure=True, memory_judgment=memory_judgment)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertEqual((self.root / "held-calls").read_text().splitlines(), [
-                    "mend --workspace --fix",
+                    "mend --workspace --fix --fail-on-warn",
                     "mend --workspace --fail-on-warn",
                     "clippy",
                 ])
                 self.assertFalse((self.root / "mend.log").exists())
                 self.assertFalse((self.root / "hold-wait" / "lint-held").exists())
+
+    def test_natedev_clippy_failure_is_not_cleared_by_a_mac_pass(self) -> None:
+        # Mend finds a finding, natedev clippy fails, and the repair runs. A Mac pass must not end the lint.
+        result = self.invoke_lint_functions(held_clippy_failure=True, natedev_clippy_failure=True)
+        self.assertEqual(result.returncode, 101, result.stdout + result.stderr)
+        self.assertEqual((self.root / "held-calls").read_text().splitlines(), [
+            "mend --workspace --fix --fail-on-warn",
+            "mend --workspace --fail-on-warn",
+            "clippy natedev",
+            "mend --workspace --fix --fail-on-warn",
+            "clippy natedev",
+        ])
 
     def test_explicit_clippy_deny_attribute_repairs(self) -> None:
         self.environment.update({

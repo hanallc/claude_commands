@@ -10,33 +10,46 @@ import socket
 import subprocess
 import tempfile
 import unittest
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from threading import Event
 from typing import Self, cast, override
 from unittest.mock import MagicMock, Mock, patch
+from uuid import uuid4
 
+from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
 from scripts.lib.signal_test_support import install_signal_pid_guard
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts.move_test_support import write_claude_move_credentials
-from scripts.accounts import accounts, next_moves, refusal_watch, role_map, worker_names
+from scripts.accounts import accounts, moves, next_moves, refusal_watch, role_map, worker_names
 from scripts.accounts.nix_env_fake import fake_nix_loader, imports_with_nix_loader
+from scripts.agents import member_account
 from scripts.agents.test_support import write_machine_config
-from scripts.lib import atomic_file, conf
+from scripts.lib import atomic_file, conf, limit_stops, peer_reach
 from scripts.lib.file_lock import LockAvailability, probe_existing_exclusive
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production import staff
 from scripts.whoami import agent_accounts, usage_store
-from scripts.whoami.account_test_support import store_usage
+from scripts.whoami.account_test_support import store_usage, write_codex_auth
 
 send_role_map_command = role_map.ssh_role_map
 
 
+def set_fixture_test_route(home: Path, *, claude: str, codex: str = "codex2") -> None:
+    path = fixture_groups_file(home)
+    groups = cast(dict[str, object], json.loads(path.read_text())) if path.exists() else {}
+    groups["test"] = {"claude": claude, "codex": codex}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _ = path.write_text(json.dumps(groups))
+
+
 def setUpModule() -> None:
     install_signal_pid_guard()
-    _ = unittest.enterModuleContext(patch.object(accounts, "_start_session_counts_fetch", return_value=True))
 
 
 class RoleMapReadTime(datetime):
@@ -79,6 +92,60 @@ class RoleMapTests(unittest.TestCase):
         with redirect_stdout(output), redirect_stderr(error):
             code = accounts.main(list(arguments))
         return code, output.getvalue(), error.getvalue()
+
+    def test_preview_and_submit_the_test_route_on_the_authority(self) -> None:
+        self.seed(self.server_home, groups={"units": "claude2"})
+        path = checked_groups_file(self.server_home / ".local/state/accounts/groups.json")
+        before = path.read_bytes()
+        with patch.object(role_map, "ssh_role_map", side_effect=self.remote) as transport:
+            code, output, error = self.cli("test-accounts", "preview", "claude3", "codex3")
+            self.assertEqual((code, error), (0, ""))
+            self.assertIn("Proposed test accounts · Claude claude3 · Codex codex3", output)
+            self.assertEqual(path.read_bytes(), before)
+            transport.assert_called_once_with(("test-accounts", "preview", "claude3", "codex3"), record_timeout=False)
+            code, output, error = self.cli("test-accounts", "submit", "claude3", "codex3")
+            self.assertEqual((code, error), (0, ""))
+            self.assertIn("Saved test accounts", output)
+            self.assertEqual(json.loads(path.read_bytes()), {
+                "units": "claude2", "test": {"claude": "claude3", "codex": "codex3"}})
+            saved = path.read_bytes()
+            code, _, error = self.cli("test-accounts", "submit", "codex3", "codex1")
+            self.assertEqual(code, 1)
+            self.assertIn("invalid claude test account", error)
+            self.assertEqual(path.read_bytes(), saved)
+
+        saved_fields = cast(dict[str, object], json.loads(saved))
+        saved_fields["member_pins"] = {"fixture-unit": {"group": "units", "selection": "claude2", "label": "claude4"}}
+        _ = path.write_text(json.dumps(saved_fields))
+        saved = path.read_bytes()
+        cases = (
+            ("claude2", "codex3", "the live units group uses this account"),
+            ("claude3", "codex1", "the live workers group uses this account"),
+            ("claude4", "codex3", "a live member pin uses this account"),
+        )
+        with patch.object(role_map, "ssh_role_map", side_effect=self.remote):
+            for claude, codex, reason in cases:
+                code, _, error = self.cli("test-accounts", "preview", claude, codex)
+                self.assertEqual(code, 1)
+                self.assertIn(reason, error)
+        with (scratch_account_home(self.server_home, {}, clear=False),
+              patch.object(socket, "gethostname", return_value="natedev")):
+            for claude, codex, reason in cases:
+                code, _, error = self.cli("test-accounts", "submit", claude, codex)
+                self.assertEqual(code, 1)
+                self.assertIn(reason, error)
+                self.assertEqual(path.read_bytes(), saved)
+            selections: tuple[tuple[role_map.Role, str], ...] = (("units", "claude3"), ("workers", "codex3"))
+            now = datetime.now(timezone.utc)
+            for group, label in selections:
+                role_map.write_role_map(role_map.RoleMapChange(group, label, "Fixture selection.", now.isoformat()))
+            workers_claude = role_map.NamedWorkersClaudeAccount("claude3", now + timedelta(days=1))
+            role_map.write_role_map(role_map.WorkersClaudeRouteChange(workers_claude, "Fixture selection.", now.isoformat()))
+            routes = role_map.read_role_map()
+            self.assertEqual(accounts.group_accounts().get("units"), "claude3")
+            self.assertEqual(routes.workers, "codex3")
+            self.assertEqual(routes.workers_claude, workers_claude)
+            self.assertEqual(routes.test, role_map.TestAccounts("claude3", "codex3"))
 
     def test_named_workers_route_reaches_a_mac_launch_and_its_offline_cache(self) -> None:
         self.seed(self.home, groups={"showrunners": "claude1"})
@@ -199,6 +266,15 @@ class RoleMapTests(unittest.TestCase):
         self.assertEqual(str(error.exception), "fixture cannot connect")
         transport.assert_called_once()
 
+    def test_a_command_stopped_by_the_role_map_limit_writes_one_stop_line(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "role_map_timeout_seconds=19\n")
+        with (patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("fixture ssh", 19)),
+              patch.object(limit_stops, "record") as stop):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                _ = send_role_map_command(("next", "remove", "units", "3"))
+        stop.assert_called_once_with(limit_stops.ConfigLimit("accounts", "role_map_timeout_seconds"), 19.0,
+                                     "accounts next on natedev")
+
     def test_request_channel_stays_open_until_ssh_is_killed_and_reaped(self) -> None:
         _ = write_config_fixture(conf.path("accounts"), "role_map_timeout_seconds=19\n")
         communicate = Mock(side_effect=subprocess.TimeoutExpired("fixture ssh", 3))
@@ -218,15 +294,16 @@ class RoleMapTests(unittest.TestCase):
         cast(Mock, process.__enter__).return_value = process
 
         def launch(command: tuple[str, ...], *, stdin: int, **_options: object) -> MagicMock:
-            self.assertEqual(command[:7], ("ssh", "-o", "BatchMode=yes", "-T", "-S", "none", "mac"))
+            self.assertEqual(list(command[:9]), ["ssh", *peer_reach.ssh_options(), "-T", "-S", "none", "mac"])
             descriptors.append(stdin)
             os.set_blocking(stdin, False)
             return process
 
-        with patch.object(subprocess, "Popen", side_effect=launch):
+        with patch.object(subprocess, "Popen", side_effect=launch), patch.object(limit_stops, "record") as stop:
             with self.assertRaises(subprocess.TimeoutExpired):
                 _ = send_role_map_command(("claude-stop-local", "{}"), machine="mac",
                     lease=role_map.RequestChannelLease(3))
+        stop.assert_not_called()  # The caller's lease ended the command, not the role map limit.
         communicate.assert_called_once_with(None, timeout=3)
         self.assertEqual(cleanup, ["kill", "reap"])
         with self.assertRaises(OSError):
@@ -275,22 +352,55 @@ class RoleMapTests(unittest.TestCase):
         self.assertEqual(row["source_account"], selected)
         self.assertEqual(selection["source_account"], selected)
 
-    def remote(self, arguments: tuple[str, ...]) -> str:
+    def remote(self, arguments: tuple[str, ...], *, record_timeout: bool = True) -> str:
         """Run the real remote CLI against a second scratch home, never a shell or ssh."""
+        del record_timeout
         with (scratch_account_home(self.server_home, {
-                  "AGENT_NOTES_DIR": str(self.server_home / "notes")}, clear=False),
+                  "AGENT_NOTES_DIR": str(self.server_home / "notes"),
+                  "STAFF_FILE": str(self.server_home / "staff.json"),
+              }, clear=False),
               patch.object(socket, "gethostname", return_value="natedev")):
             code, output, error = self.cli(*arguments)
+        if arguments[:2] == ("test-accounts", "preview") and code:
+            raise role_map.RemoteCommandRefused(error.strip())
         self.assertEqual((code, error), (0, ""))
         return output
 
     def seed(self, home: Path, *, groups: dict[str, str], workers: str = "codex1") -> None:
-        group_file = home / ".local/state/accounts/groups.json"
+        group_file = checked_groups_file(home / ".local/state/accounts/groups.json")
         group_file.parent.mkdir(parents=True, exist_ok=True)
         _ = group_file.write_text(json.dumps(groups))
         config = worker_names.migrated_accounts_state(home).file
         config.parent.mkdir(parents=True, exist_ok=True)
         _ = config.write_text(json.dumps({"workers": workers}))
+
+    def test_next_role_map_write_recovers_interrupted_swap_history(self) -> None:
+        self.seed(self.home, groups={"units": "claude1", "showrunners": "claude2"})
+        stamp = "2026-10-16T15:24:00+00:00"
+        first = role_map.RoleMapChange("units", "claude2", "fixture swap", stamp, uuid4().hex)
+        second = role_map.RoleMapChange("showrunners", "claude1", "fixture swap", stamp, uuid4().hex)
+        later = role_map.RoleMapChange("units", "claude3", "later move", stamp, uuid4().hex)
+        intent = role_map.groups_file().with_name("role-swap-intent.json")
+        append = role_map.append_journal_line
+
+        def interrupt(descriptor: int, document: str, *, valid_row: Callable[[object], bool]) -> None:
+            row = cast(dict[str, object], json.loads(document))
+            if row["move_id"] == second.move_id:
+                _ = os.write(descriptor, b'{"at":')
+                raise KeyboardInterrupt
+            append(descriptor, document, valid_row=valid_row)
+
+        with patch.object(role_map, "is_role_map_host", return_value=True):
+            with (patch.object(role_map, "append_journal_line", new=interrupt),
+                  self.assertRaises(KeyboardInterrupt)):
+                role_map.write_role_swap((first, second),
+                                         resolve_legacy_group_source=lambda _group, _label: role_map.UnrecordedSelectionSource())
+            self.assertTrue(intent.is_file())
+            role_map.write_role_map(later)
+        rows = [cast(dict[str, object], json.loads(line)) for line in accounts.roles_history_file().read_text().splitlines()]
+        self.assertEqual([row["move_id"] for row in rows], [first.move_id, second.move_id, later.move_id])
+        self.assertEqual([row["source_account"] for row in rows], ["claude1", "claude2", "claude2"])
+        self.assertFalse(intent.exists())
 
     def test_workers_read_and_write_the_locked_state_before_and_after_the_move(self) -> None:
         legacy = worker_names.legacy_accounts_state(self.home)
@@ -528,9 +638,15 @@ class RoleMapTests(unittest.TestCase):
     def test_an_auto_move_read_recovers_interrupted_role_history_conversion(self) -> None:
         history = self.home / "roles.jsonl"
         complete = json.dumps({"group": "units", "cause": "auto", "why": "auto: recovered"}) + "\n"
-        _ = history.write_text(complete[:17] + "damaged old bytes\n")
+        damaged = complete[:17] + "damaged old bytes\n"
+        _ = history.write_text(damaged)
         recovery = history.with_name(f".{history.name}.workers")
         _ = recovery.write_text(complete)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(role_map.read_auto_move_history(history), role_map.UnreadableAutoMoveHistory())
+        self.assertEqual(history.read_text(), damaged)
+        self.assertEqual(recovery.read_text(), complete)
+
         with patch.object(fcntl, "flock", wraps=fcntl.flock) as flock:
             evidence = role_map.recorded_auto_moves(history)
         self.assertEqual(evidence, role_map.RecordedAutoMoves(frozenset({"recovered"})))
@@ -645,6 +761,7 @@ class RoleMapTests(unittest.TestCase):
                                           "cause": "by hand", "window": "unknown", "why": "scratch selection",
                                           "at": at, "source_account": "claude3"})
         self.assertEqual(groups["showrunners"], "claude1")
+        self.assertNotIn("test", groups)
         self.assertEqual(selected.groups, groups)
         self.assertEqual(selected.workers, "codex3")
         self.assertEqual(json.loads(accounts.accounts_config_file().read_text()), {"workers": "codex3"})
@@ -659,9 +776,6 @@ class RoleMapTests(unittest.TestCase):
         self.assertFalse(role_map.role_map_cache_file().exists())
 
     def test_producer_account_falls_back_until_the_group_has_a_selection(self) -> None:
-        from scripts.agents import member_account
-        from scripts.production import staff
-
         self.seed(self.home, groups={"units": "claude3", "showrunners": "claude1"}, workers="codex3")
         row = staff.StaffRow(staff.StaffId("fixture-producer"), "producer", "fixture-producer", staff.StaffRoot(),
                              current_session=staff.StaffId("fixture-producer-session"))
@@ -682,6 +796,118 @@ class RoleMapTests(unittest.TestCase):
             workers = accounts.role_account("workers")
             self.assertEqual(member_account.producer_account("codex"), workers)
             self.assertEqual(member_account.resume_account("codex", row), workers)
+
+    def test_peer_resume_uses_test_accounts_after_a_live_role_map_write(self) -> None:
+        self.seed(self.server_home, groups={"units": "claude2", "showrunners": "claude1"})
+        for label in ("claude9", "codex9"):
+            _ = (self.home / "notes" / f"{label}.md").write_text(f"---\nlogin: {label}@example.invalid\n---\n")
+        for label in ("codex1", "codex9"):
+            home = self.home / f".{label}"
+            home.mkdir()
+            write_codex_auth(home, f"{label}@example.invalid")
+        prefix = f"i1716-{uuid4().hex}-4"
+        parent_id = staff.StaffId(str(uuid4()))
+        unit_id = staff.StaffId(str(uuid4()))
+        worker_id = staff.StaffId(str(uuid4()))
+        parent = staff.StaffRow(parent_id, "test_showrunner", f"{prefix}-parent", staff.StaffRoot(),
+                                current_session=staff.StaffId(str(uuid4())))
+        unit = staff.StaffRow(unit_id, "test_unit", f"{prefix}-unit", staff.ReportsTo(parent_id),
+                              current_session=staff.StaffId(str(uuid4())), unit_type=staff.UnitDetails("direct"))
+        worker = staff.StaffRow(worker_id, "test_worker", f"{prefix}-worker", staff.ReportsTo(unit_id),
+                                current_session=staff.StaffId(str(uuid4())),
+                                role=staff.KnownWorkerRole("impl"))
+        atomic_file.write_text_atomic(self.server_home / "staff.json", json.dumps({
+            "schema": 2, "rows": [parent.to_json(), unit.to_json(), worker.to_json()],
+        }))
+        groups = checked_groups_file(self.server_home / ".local/state/accounts/groups.json")
+        claude_pin = {"group": "units", "selection": "claude2", "label": "claude3"}
+        codex_pin = {"group": "workers", "selection": {"label": "codex1", "revision": ""}, "label": "codex3"}
+        live_id = staff.StaffId(str(uuid4()))
+        _ = groups.write_text(json.dumps({
+            "units": "claude2", "showrunners": "claude1",
+            "test": {"claude": "claude9", "codex": "codex9"},
+            "member_pins": {live_id: claude_pin},
+            "test_member_pins": {unit_id: {"claude": claude_pin}, worker_id: {"codex": codex_pin}},
+        }))
+        with patch.object(role_map, "ssh_role_map", side_effect=self.remote):
+            claude = accounts.NamedAccount("claude9", self.home / ".claude9")
+            codex = accounts.CodexWorkersAccount("codex9", self.home / ".codex9")
+            (self.home / ".claude9").mkdir()
+            self.assertEqual(member_account.resume_account("claude", unit), claude)
+            self.assertEqual(member_account.resume_account("codex", worker), codex)
+
+            at = RoleMapReadTime.now(timezone.utc).isoformat()
+            role_map.write_role_map(role_map.RoleMapChange("producers", "claude2", "fixture", at, "producer-move"))
+            document = cast(dict[str, object], json.loads(groups.read_text()))
+            self.assertEqual(document["member_pins"], {live_id: claude_pin})
+            self.assertEqual(document["test_member_pins"], {
+                unit_id: {"claude": claude_pin}, worker_id: {"codex": codex_pin},
+            })
+
+            _ = moves.pin_member(unit_id, "workers", "codex9", action=moves.MemberPinAction.ROLLBACK, test_pin=True)
+            self.assertEqual(member_account.resume_account("codex", unit), codex)
+            self.assertEqual(member_account.resume_account("claude", unit), claude)
+
+            role_map.write_role_map(role_map.RoleMapChange("units", "claude1", "fixture", at, "unit-move"))
+            self.assertEqual(member_account.resume_account("claude", unit), claude)
+            self.assertEqual(member_account.resume_account("codex", unit), codex)
+
+            _ = moves.pin_member(worker_id, "showrunners", "claude9", test_pin=True)
+            with self.assertRaisesRegex(ValueError, "the codex test account is codex9"):
+                _ = moves.pin_member(worker_id, "workers", "codex1", test_pin=True)
+            self.assertEqual(member_account.resume_account("codex", worker), codex)
+            self.assertEqual(member_account.resume_account("claude", worker), claude)
+            document = cast(dict[str, object], json.loads(groups.read_text()))
+            self.assertEqual(document["member_pins"], {live_id: claude_pin})
+
+        with (patch.object(role_map, "ssh_role_map", side_effect=OSError("fixture offline")),
+              self.assertRaisesRegex(role_map.RoleMapUnavailable, "fixture offline")):
+            _ = member_account.resume_account("claude", worker)
+
+    def test_test_accounts_round_trip_and_validate_each_family(self) -> None:
+        original = {"groups": {"units": "claude2"}, "workers": "codex2"}
+        legacy = role_map.decode_role_map(json.dumps(original))
+        self.assertEqual(json.loads(role_map.encode_role_map(legacy)), original)
+
+        for test in ({"claude": "claude9"}, {"codex": "codex9"}, {"claude": "claude9", "codex": "codex9"}):
+            document = {**original, "test": test}
+            self.assertEqual(json.loads(role_map.encode_role_map(role_map.decode_role_map(json.dumps(document)))), document)
+
+        for test in (None, {"claude": "codex9"}, {"codex": 9}, {"codex": "codex0"}):
+            with self.subTest(test=test), redirect_stderr(io.StringIO()) as errors:
+                decoded = role_map.decode_role_map_strict(json.dumps({**original, "test": test}))
+                self.assertEqual(replace(decoded, test=role_map.TestAccounts()), legacy)
+                self.assertIsInstance(decoded.test, role_map.MalformedTestAccounts)
+                self.assertIn('"test": null', role_map.encode_role_map(decoded))
+                with self.assertRaisesRegex(role_map.RoleAccountUnavailable, "invalid test account route"):
+                    _ = decoded.test.account("claude")
+                self.assertEqual(errors.getvalue(), "")
+
+    def test_live_launch_reads_a_malformed_test_route_without_a_warning(self) -> None:
+        self.seed(self.server_home, groups={"units": "claude2"}, workers="codex2")
+        _ = checked_groups_file(self.server_home / ".local/state/accounts/groups.json").write_text('{"units":"claude2","test":null}')
+        identity = staff.StaffId(str(uuid4()))
+        live = staff.StaffRow(identity, "unit", "fixture-unit", staff.STAFF_ROOT, current_session=identity)
+        test = replace(live, kind="test_unit", name="i1716-fixture-unit")
+        with (patch.object(role_map, "ssh_role_map", side_effect=self.remote),
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(member_account.resume_account("claude", live),
+                             accounts.NamedAccount("claude2", self.home / ".claude2"))
+            with self.assertRaisesRegex(role_map.RoleAccountUnavailable, "invalid test account route"):
+                _ = member_account.resume_account("claude", test)
+        self.assertEqual(errors.getvalue(), "")
+
+    def test_live_resume_does_not_send_a_pin_request_to_the_authority(self) -> None:
+        identity = staff.StaffId(str(uuid4()))
+        row = staff.StaffRow(identity, "unit", "director", staff.STAFF_ROOT, current_session=identity)
+        self.seed(self.server_home, groups={"units": "claude2"})
+        groups = checked_groups_file(self.server_home / ".local/state/accounts/groups.json")
+        pin = {"group": "units", "selection": "claude2", "label": "claude3"}
+        _ = groups.write_text(json.dumps({"units": "claude2", "member_pins": {identity: pin}}))
+        with patch.object(role_map, "ssh_role_map", side_effect=self.remote) as send:
+            selected = member_account.resume_account("claude", row)
+        self.assertEqual(selected, accounts.NamedAccount("claude2", self.home / ".claude2"))
+        self.assertEqual([call.args[0] for call in send.call_args_list], [("role-map-read",)])
 
     def test_unreadable_login_home_keeps_reads_and_writes_in_the_process_home(self) -> None:
         self.seed(self.home, groups={"units": "claude3"}, workers="codex3")

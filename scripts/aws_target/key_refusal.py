@@ -11,7 +11,6 @@ import json
 from pathlib import Path
 from typing import cast
 
-from scripts.aws_target import ledger
 from scripts.lib.atomic_file import write_text_atomic
 
 RECORD_NAME = 'key_refused.json'
@@ -36,11 +35,19 @@ class NoKeyRefusal:
 def read(directory: Path) -> KeyRefused | NoKeyRefusal:
     """Read the refusal; an unreadable record holds the calls, as a refusal does."""
     try:
-        row = ledger.mapping(cast(object, json.loads((directory / RECORD_NAME).read_text())))
-        off_seen = row.get('off_seen')
+        # ledger reads this record, so this module parses it without ledger.
+        row = cast(object, json.loads((directory / RECORD_NAME).read_text()))
+        if not isinstance(row, dict):
+            raise ValueError('the record is not an object')
+        fields = cast(dict[str, object], row)
+        code, at, off_seen = fields.get('code'), fields.get('at'), fields.get('off_seen')
+        if not isinstance(code, str) or not code:
+            raise ValueError('code: expected nonempty text')
+        if type(at) is not int or at < 0:
+            raise ValueError('at: expected nonnegative integer seconds')
         if not isinstance(off_seen, bool):
             raise ValueError('off_seen is not a boolean')
-        return KeyRefused(ledger.text(row, 'code'), ledger.instant(row, 'at'), off_seen)
+        return KeyRefused(code, at, off_seen)
     except FileNotFoundError:
         return NoKeyRefusal()
     except (OSError, ValueError):

@@ -18,6 +18,7 @@ import unittest
 
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib import conf_reads
+from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.nix_env_test_support import NixFixture
 from scripts.lib.process_stat import process_fields
 from scripts.lib.shell_test_support import shell_functions
@@ -182,8 +183,7 @@ class VerifyNixShellTests(NixFixture):
         self.assertEqual(self.verification_start()["loop_marker"], "")
 
     def test_existing_shell_is_silent_and_never_calls_the_helper(self) -> None:
-        _ = self.envrc(self.work)
-        self.env["IN_NIX_SHELL"] = "pure"
+        self.env.update(self.flake(self.work))
         self.env["DIRENV_FAIL"] = "1"
         result = self.invoke("doc")
         self.assertEqual(result.returncode, 37, result.stdout + result.stderr)
@@ -191,6 +191,33 @@ class VerifyNixShellTests(NixFixture):
         self.assertEqual(self.direnv_calls(), [])
         self.assertEqual(self.helper_calls(), [])
         self.assertEqual(self.verification_start()["nix_shell"], "pure")
+
+    def test_shell_from_another_worktree_loads_the_worktree_envrc(self) -> None:
+        own = self.flake(self.work)
+        self.env.update(self.flake(self.work.with_name("other worktree")))
+        result = self.invoke("check")
+        self.assertEqual(result.returncode, 37, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, NOTICE)
+        self.assertEqual(self.verification_start()["envrc"], own["DIRENV_FILE"])
+        self.assertEqual(self.verification_start()["ldflags"], "-Lfixture")
+        self.assertEqual([call[1] for call in self.helper_calls()], ["exec"])
+        self.assertEqual(self.direnv_calls(), [
+            {"args": ["allow", own["DIRENV_FILE"]], "cwd": str(self.work)},
+            {"args": ["export", "json"], "cwd": str(self.work)},
+        ])
+
+    def test_shell_from_an_older_flake_loads_the_current_flake(self) -> None:
+        self.env.update(self.flake(self.work))
+        flake = self.work / "flake.nix"
+        previous = flake.stat().st_mtime_ns
+        _ = flake.write_text("{ description = \"new shell\"; }\n", encoding="utf-8")
+        os.utime(flake, ns=(previous, previous + 1_000_000_000))
+        result = self.invoke("check")
+        self.assertEqual(result.returncode, 37, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, NOTICE)
+        self.assertEqual(self.verification_start()["ldflags"], "-Lfixture")
+        self.assertEqual([call[1] for call in self.helper_calls()], ["exec"])
+        self.assertEqual(sum(call["args"] == ["export", "json"] for call in self.direnv_calls()), 1)
 
     def test_reexec_losing_proof_refuses_without_another_exec(self) -> None:
         _ = self.envrc(self.work)
@@ -241,8 +268,9 @@ class VerifyScriptPinTests(NixFixture):
         _ = shutil.copytree(SCRIPTS / "lib", scripts / "lib", ignore=shutil.ignore_patterns("__pycache__"))
         _ = shutil.copytree(SCRIPTS / "build_hold", scripts / "build_hold", ignore=shutil.ignore_patterns("__pycache__"))
         # The folder removal guard reads the repository name and the staff rows.
-        for path in ("buildlog/__init__.py", "buildlog/store.py", "buildlog/repository.py",
-                     "production/staff.py", "production/production_names.py"):
+        for path in ("agents/staff_record.py", "buildlog/__init__.py", "buildlog/store.py", "buildlog/repository.py",
+                     "production/staff.py", "production/production_names.py", "production/development_roles.py",
+                     "herdr/launch_records.py"):
             (scripts / path).parent.mkdir(exist_ok=True)
             _ = shutil.copy2(SCRIPTS / path, scripts / path)
         self.helper = scripts / "copies/copies.py"
@@ -269,7 +297,7 @@ class VerifyScriptPinTests(NixFixture):
         _ = self.env.pop(conf_reads.CONF_SHIFT_READ_LOG, None)
         self.env.update({"IN_NIX_SHELL": "pure", "TMPDIR": str(self.temporary),
                          "CLAUDE_PYTHON": sys.executable, "GIT_CONFIG_NOSYSTEM": "1",
-                         "GIT_CONFIG_GLOBAL": "/dev/null"})
+                         "GIT_CONFIG_GLOBAL": "/dev/null", **NO_DETACHED_MAINTENANCE})
         _ = self.git("init", "-q")
         _ = self.git("add", "scripts")
         _ = self.git("commit", "-qm", "Initial Verify scripts")
@@ -330,8 +358,9 @@ class VerifyScriptPinTests(NixFixture):
         invoke = scripts / "lint/invoke.sh"
         _ = invoke.write_text('''if [[ ${1:-} == --prepare-temp ]]; then return 0; fi
 [[ -n "$VERIFY_SCRIPT_PIN" ]] || exit 98
-LIVE_BUILD_TARGETS_SCRIPT="$VERIFY_LIVE_HELPER_ROOT/build_targets/build_targets.py"
+# Like memory_gate.sh: name the script copy before verify.sh can read the live runner.
 BUILD_TARGETS_SCRIPT="$BUILD_HELPER_ROOT/build_targets/build_targets.py"
+[[ "$LIVE_BUILD_TARGETS_SCRIPT" == "$VERIFY_LIVE_HELPER_ROOT/build_targets/build_targets.py" ]] || exit 97
 cat > "$LIVE_BUILD_TARGETS_SCRIPT" <<'PYTHON'
 import os
 from pathlib import Path

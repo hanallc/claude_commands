@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Callable, Iterable, Mapping, Sequence
+import os
+import stat
+from bisect import bisect_left
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum, auto
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict, TypeGuard, cast
 
 
-from scripts.lib import conf
+from scripts.lib import atomic_file, conf
 from scripts.lib.conf import UseConfiguredValue
 from scripts.whoami.note_file import NoResetKnown, NumberedAccountLabel, canonical_label
 
@@ -28,6 +32,12 @@ MAX_GAP = timedelta(minutes=15)
 class Reading:
     at: datetime
     used_percent: float
+
+
+@dataclass(frozen=True)
+class FableReading:
+    reading: Reading
+    reset: datetime | NoResetKnown
 
 
 @dataclass(frozen=True, order=True)
@@ -96,33 +106,205 @@ class AccountReadingHistory:
     weekly: dict[str, list[Reading]]
     credits: dict[str, list[CreditReading]]
     claude_spend: dict[str, list[ClaudeSpendReading]] = field(default_factory=dict)
+    fable: dict[str, list[FableReading]] = field(default_factory=dict)
+
+
+def _aware_time(value: object) -> datetime | NoResetKnown:
+    if isinstance(value, str):
+        try:
+            reset = datetime.fromisoformat(value)
+        except ValueError:
+            return NoResetKnown()
+        if reset.tzinfo is not None:
+            return reset
+    return NoResetKnown()
 
 
 def read_account_history(path: Path) -> AccountReadingHistory:
-    """Read weekly usage and credit balances from one copy of the history."""
+    """Read weekly usage, Fable usage and credit balances from the same log."""
+    try:
+        with path.open(encoding="utf-8") as stream:
+            info = os.fstat(stream.fileno())
+            if path != READINGS_LOG or not stat.S_ISREG(info.st_mode):
+                return _decode_readings(stream.read().splitlines())
+            stamp = _history_stamp(info)
+            cache_path = path.with_suffix(".history-v1.json")
+            history = _read_history_cache(cache_path, stamp)
+            if history is not None:
+                return history
+            history = _decode_readings(stream.read().splitlines())
+            if stamp == _history_stamp(os.fstat(stream.fileno())):
+                _save_history_cache(cache_path, stamp, history)
+            return history
+    except (OSError, UnicodeError):
+        return AccountReadingHistory({}, {})
+
+
+def _history_stamp(info: os.stat_result) -> list[int]:
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def page_history_start(at: datetime, lookback: timedelta, last_rise_reach: timedelta) -> datetime:
+    """Include the source window before a recent move and the span before a rise."""
+    return at - max(2 * lookback, last_rise_reach) - MAX_GAP
+
+
+def _page_history_path(path: Path) -> Path:
+    return path.with_suffix(".page-history-v1")
+
+
+def read_page_history(path: Path, since: datetime) -> AccountReadingHistory:
+    """Use the writer's snapshot if it still covers the requested window."""
+    try:
+        snapshot = _page_history_path(path)
+        if snapshot.is_file():
+            with snapshot.open("rb") as stream:
+                header = stream.readline(256)
+                start_text, separator, source_text = header.partition(b" ")
+                if separator and header.endswith(b"\n"):
+                    start = _aware_time(start_text.decode("ascii"))
+                    stamp = cast(object, json.loads(source_text))
+                    if isinstance(start, datetime) and start <= since and stamp == _history_stamp(path.stat()):
+                        return _decode_history_cache(cast(dict[str, object], json.load(stream)))
+    except (AttributeError, KeyError, OSError, RecursionError, TypeError, ValueError):
+        pass
+    return AccountReadingHistory({}, {})
+
+
+def _page_series[T](rows: list[T], since: datetime, *, at: Callable[[T], datetime],
+                    plateau: Callable[[T], float] | None = None) -> list[T]:
+    """Keep the previous time group and the start of the unchanged quota."""
+    previous = bisect_left(rows, since, key=at) - 1
+    start = bisect_left(rows, at(rows[previous]), hi=previous, key=at) if previous >= 0 else 0
+    kept: list[T] = []
+    for row in rows[start:]:
+        if not kept or row != kept[-1]:
+            kept.append(row)
+    if previous >= 0 and plateau is not None:
+        first = previous
+        used = plateau(rows[previous])
+        while first > 0 and plateau(rows[first - 1]) == used:
+            first -= 1
+        if at(rows[first]) < at(rows[previous]):
+            kept.insert(0, rows[first])
+    return kept
+
+
+def _page_fable_series(rows: list[FableReading], since: datetime) -> list[FableReading]:
+    by_reset: dict[datetime, list[FableReading]] = {}
+    for row in rows:
+        if isinstance(row.reset, datetime) and row.reset >= since and row.reset - WEEK <= row.reading.at:
+            by_reset.setdefault(row.reset, []).append(row)
+    return [entry for series in by_reset.values() for entry in _page_series(
+        series, since, at=lambda row: row.reading.at, plateau=lambda row: row.reading.used_percent)]
+
+
+def publish_page_history(path: Path, source: os.stat_result, records: Iterable[Mapping[str, object]],
+                         at: datetime, *, account_config: conf.ConfigRead) -> None:
+    """Save the recent history from the records in the new log."""
+    since = page_history_start(at, timedelta(minutes=account_config.whole("rate.lookback_minutes")),
+                               timedelta(minutes=account_config.whole("rate.last_rise_reach_minutes")))
+    full = _decode_reading_records(records)
+    history = AccountReadingHistory(
+        {label: _page_series(rows, since, at=lambda row: row.at, plateau=lambda row: row.used_percent)
+         for label, rows in full.weekly.items()},
+        {label: _page_series(rows, since, at=lambda row: row.at) for label, rows in full.credits.items()},
+        {label: _page_series(sorted(rows, key=lambda row: row.at), since, at=lambda row: row.at)
+         for label, rows in full.claude_spend.items()},
+        {label: _page_fable_series(rows, since) for label, rows in full.fable.items()},
+    )
+    stamp = json.dumps(_history_stamp(source), separators=(",", ":"))
+    document = json.dumps(_history_document(history), separators=(",", ":"))
+    atomic_file.write_text_atomic(_page_history_path(path), f"{since.isoformat()} {stamp}\n{document}\n", new_file_mode=0o600)
+
+
+def _read_history_cache(path: Path, stamp: list[int]) -> AccountReadingHistory | None:
+    try:
+        saved = cast(dict[str, object], json.loads(path.read_bytes()))
+        if saved["source"] != stamp:
+            return None
+        return _decode_history_cache(saved)
+    except (AttributeError, KeyError, OSError, RecursionError, TypeError, ValueError):
+        return None
+
+
+def _decode_history_cache(saved: Mapping[str, object]) -> AccountReadingHistory:
+    at = cache(datetime.fromisoformat)
+    weekly = cast(dict[str, list[tuple[str, float]]], saved["weekly"])
+    credits = cast(dict[str, list[tuple[str, float]]], saved["credits"])
+    spend = cast(dict[str, list[tuple[str, float, float]]], saved["spend"])
+    fable = cast(dict[str, list[tuple[str, float, str | None]]], saved["fable"])
+    reset = cache(_aware_time)
+    return AccountReadingHistory(
+        {label: [Reading(at(time), value) for time, value in rows] for label, rows in weekly.items()},
+        {label: [CreditReading(at(time), value) for time, value in rows] for label, rows in credits.items()},
+        {label: [ClaudeSpendReading(at(time), ClaudeCreditSpend(limit_usd=limit, spent_usd=spent))
+                 for time, limit, spent in rows] for label, rows in spend.items()},
+        {label: [FableReading(Reading(at(time), value), reset(resets_at)) for time, value, resets_at in rows]
+         for label, rows in fable.items()},
+    )
+
+
+def _history_document(history: AccountReadingHistory) -> dict[str, object]:
+    iso = cache(datetime.isoformat)
+    return {
+        "weekly": {label: [(iso(row.at), row.used_percent) for row in rows] for label, rows in history.weekly.items()},
+        "credits": {label: [(iso(row.at), row.credits) for row in rows] for label, rows in history.credits.items()},
+        "spend": {label: [(iso(row.at), row.spend["limit_usd"], row.spend["spent_usd"]) for row in rows]
+                  for label, rows in history.claude_spend.items()},
+        "fable": {label: [(iso(row.reading.at), row.reading.used_percent,
+                           iso(row.reset) if isinstance(row.reset, datetime) else None) for row in rows]
+                  for label, rows in history.fable.items()},
+    }
+
+
+def _save_history_cache(path: Path, stamp: list[int], history: AccountReadingHistory) -> None:
+    try:
+        document = json.dumps({"source": stamp, **_history_document(history)}, separators=(",", ":"))
+        atomic_file.write_text_atomic(path, document, new_file_mode=0o600)
+    except OSError:
+        pass
+
+
+def _decode_readings(lines: Iterable[str]) -> AccountReadingHistory:
+    def records() -> Iterator[dict[str, object]]:
+        for line in lines:
+            try:
+                item = cast(object, json.loads(line))
+            except (ValueError, TypeError):
+                continue
+            if isinstance(item, dict):
+                yield cast(dict[str, object], item)
+
+    return _decode_reading_records(records())
+
+
+def _decode_reading_records(records: Iterable[Mapping[str, object]]) -> AccountReadingHistory:
     weekly: dict[str, list[Reading]] = {}
     credits: dict[str, list[CreditReading]] = {}
     claude_spend: dict[str, list[ClaudeSpendReading]] = {}
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError):
-        return AccountReadingHistory(weekly, credits)
-    for line in lines:
+    fable: dict[str, list[FableReading]] = {}
+    account_label = cache(canonical_label)
+    reading_time = cache(datetime.fromisoformat)
+    fable_reset = cache(_aware_time)
+    for value in records:
         try:
-            item = cast(object, json.loads(line))
-            if not isinstance(item, dict):
+            account_text, at_text = value.get("account"), value.get("at")
+            if not isinstance(account_text, str) or not isinstance(at_text, str):
                 continue
-            value = cast(dict[str, object], item)
-            if not isinstance(value.get("account"), str) or not isinstance(value.get("at"), str):
-                continue
-            at = datetime.fromisoformat(cast(str, value["at"]))
+            at = reading_time(at_text)
             if at.tzinfo is None:
                 continue
-            account = canonical_label(cast(str, value["account"]))
+            account = account_label(account_text)
             remaining = value.get("remaining")
+            fable_remaining = value.get("fable_remaining")
             balance = value.get("credits")
             if _numeric(remaining):
                 weekly.setdefault(account, []).append(Reading(at, 100 - remaining))
+            if _numeric(fable_remaining) and 0 <= fable_remaining <= 100:
+                reset = value.get("fable_reset")
+                fable.setdefault(account, []).append(FableReading(Reading(at, 100 - fable_remaining),
+                    fable_reset(reset if isinstance(reset, str) else None)))
             if _numeric(balance) and balance >= 0:
                 credits.setdefault(account, []).append(CreditReading(at, balance))
             if "claude_spend" in value:
@@ -132,7 +314,9 @@ def read_account_history(path: Path) -> AccountReadingHistory:
         except (ValueError, TypeError):
             continue
     return AccountReadingHistory({account: sorted(found) for account, found in weekly.items()},
-                                 {account: sorted(found) for account, found in credits.items()}, claude_spend)
+                                 {account: sorted(found) for account, found in credits.items()}, claude_spend,
+                                 fable={account: sorted(found, key=lambda entry: entry.reading.at)
+                                        for account, found in fable.items()})
 
 
 def decode_claude_spend(value: object) -> ClaudeCreditSpend | NoClaudeCreditSpend:
@@ -396,7 +580,8 @@ def _last_step_usage(readings: list[Reading], now: datetime, lookback: timedelta
     Weekly readings rise in whole points, so a slow account can hold no rise for a full hour.
     The search stops at a reading gap, a weekly reset or the reach, so an idle account keeps no rate.
     """
-    ordered = sorted((reading for reading in readings if reading.at <= now), key=lambda reading: reading.at)
+    by_time = {reading.at: reading for reading in readings if reading.at <= now}
+    ordered = sorted(by_time.values())
     if not ordered or now - ordered[-1].at > MAX_GAP:
         return NoUsageRate()
     for index in range(len(ordered) - 1, 0, -1):
@@ -414,30 +599,69 @@ def _last_step_usage(readings: list[Reading], now: datetime, lookback: timedelta
     return NoUsageRate()
 
 
+def observed_quota_rate(stored: Sequence[Reading], current: Reading, now: datetime, *,
+                        lookback: timedelta, last_rise_reach: timedelta) -> WholeWindowRate | LastStepRate | NoUsageRate:
+    """Measure usage during the lookback or since the last rise."""
+    readings = [reading for reading in stored if reading.at < current.at] + [current]
+    usage = _whole_window_usage(readings, now, lookback, _weekly_spend)
+    if isinstance(usage, ObservedUsage):
+        return WholeWindowRate(usage)
+    step = _last_step_usage(readings, now, lookback, last_rise_reach)
+    return LastStepRate(step) if isinstance(step, ObservedUsage) else usage
+
+
 def page_usage_rate(label: str, current: Reading | WeeklyReadingUnavailable, now: datetime, *, lookback: timedelta,
                     last_rise_reach: timedelta, histories: Mapping[str, list[Reading]], current_reset: datetime | NoResetKnown,
-                    arrivals: Sequence[RoleArrival]) -> PageUsageRate:
+                    arrivals: Sequence[RoleArrival], departure: datetime | None = None) -> PageUsageRate:
     """Estimate the page rate from this account and the roles that moved onto it."""
     cutoff = now - lookback
     recent = [arrival for arrival in arrivals if cutoff < arrival.at <= now]
+    stored = histories.get(label, [])
+    if departure is not None and cutoff < departure <= now and all(move.at <= departure for move in recent):
+        if not is_current_weekly_reading(current, now, current_reset) or current.at <= departure:
+            return NoUsageRate()
+        readings = [reading for reading in stored if departure < reading.at < current.at]
+        readings.append(current)
+        usage = _partial_window_usage(readings, departure, now)
+        if isinstance(usage, ObservedUsage) and usage.used > 0:
+            return PartialWindowRate(departure, usage, lookback, NoUsageRate())
+        return NoUsageRate()
+
     sources = tuple(rate for arrival in recent
                     if isinstance(rate := _rate_before_move(arrival, histories, lookback), LastKnownRoleRate))
     prior = LastKnownRate(sources) if sources else NoUsageRate()
-    stored = histories.get(label, [])
     if not recent:
         if not is_current_weekly_reading(current, now, current_reset):
             return prior
-        readings = [reading for reading in stored if reading.at < current.at] + [current]
-        usage = _whole_window_usage(readings, now, lookback, _weekly_spend)
-        if isinstance(usage, ObservedUsage):
-            return WholeWindowRate(usage)
-        step = _last_step_usage(readings, now, lookback, last_rise_reach)
-        return LastStepRate(step) if isinstance(step, ObservedUsage) else usage
+        return observed_quota_rate(stored, current, now, lookback=lookback, last_rise_reach=last_rise_reach)
 
     since = max(arrival.at for arrival in recent)
     readings = [*stored, current] if isinstance(current, Reading) else stored
     partial = _partial_window_usage(readings, since, now)
     return PartialWindowRate(since, partial, lookback, prior) if isinstance(partial, ObservedUsage) else prior
+
+
+# The estimate stays one tenth under the next whole reading, so it never shows that reading early.
+ESTIMATE_STEP_LIMIT = 0.9
+
+
+def estimated_weekly_left(readings: Sequence[Reading], current: Reading, points_per_hour: float,
+                          now: datetime) -> float:
+    """Estimate the percent left in a weekly quota between two whole readings.
+
+    The estimate uses the quota's rate and starts at the last change.
+    It stays above the next whole value.
+    """
+    changed = current.at
+    for reading in reversed(readings):
+        if reading.at > current.at:
+            continue
+        if reading.used_percent != current.used_percent:
+            break
+        changed = reading.at
+    hours = max((now - changed).total_seconds() / 3600, 0.0)
+    used = current.used_percent + min(max(points_per_hour, 0.0) * hours, ESTIMATE_STEP_LIMIT)
+    return max(100 - used, 0.0) if current.used_percent < 100 else 0.0
 
 
 @dataclass(frozen=True)

@@ -82,7 +82,7 @@ Phases 181 (`68da1fa10`), 183 (`8fe4448ec`), 184 (`0a6f179eb`), 185 (`cbe16dd36`
 
    Each trial needs an assertion map, the owner's go, unchanged test counts, paired peak memory and a measured aws gain. Seeds must keep private refs, indexes, origins and worktree links; tested fetches, commits, races and recovery stay real.
 
-   Seed inventory (architect 29; per-test repository setup that a class seed copy can replace; count importer cases before a trial): `production/test_ci_points.py:173` (34 × 9), `production/test_change_review.py:163,2144,2287,2434`, `direct/test_phase_table.py:84` (97 inits), `usage/test_outcomes.py:121` (46), `direct/assign_launcher_test_support.py:134` (51 cases), `production/test_unit_command.py:80` (24), `production/test_demote_showrunner.py:95` (29), `settings/test_settings_local_keys.py:124` (21), `buildlog/test_launches.py:89` (19), `buildlog/test_launch_recording.py:64` (16), `buildlog/test_width_trial.py:68` (17), `lint/test_style_review.py:52` (17), `direct/test_simplify_lens.py:137` (15), `hooks/test_change_review_gate.py:57,219`, `hana_shot/test_hana_shot.py:830` (16), `direct/test_phase_reservation.py:406,616,948`, and smaller fixtures under 11 tests. Shared fixtures `mac_test/offload_test_support.py:255`, `lib/rerun_test_support.py:66` and `maintenance/test_vault_commit.py:41` need importer counts first.
+   Seed inventory (architect 29; per-test repository setup that a class seed copy can replace; count importer cases before a trial): `production/test_ci_points.py:173` (34 × 9), `production/test_change_review.py:163,2144,2287,2434`, `direct/test_phase_table.py:84` (97 inits), `usage/test_outcomes.py:121` (46), `direct/assign_launcher_test_support.py:134` (51 cases), `production/test_unit_command.py:80` (24), `production/test_demote_showrunner.py:95` (29), `settings/test_settings_local_keys.py:124` (21), `buildlog/test_launches.py:89` (19), `buildlog/test_launch_recording.py:64` (16), `buildlog/test_width_trial.py:68` (17), `lint/test_style_review.py:52` (17), `hooks/test_change_review_gate.py:57,219`, `hana_shot/test_hana_shot.py:830` (16), `direct/test_phase_reservation.py:406,616,948`, and smaller fixtures under 11 tests. Shared fixtures `mac_test/offload_test_support.py:255`, `lib/rerun_test_support.py:66` and `maintenance/test_vault_commit.py:41` need importer counts first.
 
    Formatter inventory (architect 29): Taplo writes also run at `assign_launcher_test_support.py:136`, `assign_claude_test_support.py:296`, `review_launcher_test_support.py:109`, `test_shutdown_cli.py:564,1427` and `style_plan_test_support.py:281`. Verify fixtures and style tests already use stubs (`style/fake_fmt.py:27`).
 
@@ -94,7 +94,6 @@ Phases 181 (`68da1fa10`), 183 (`8fe4448ec`), 184 (`0a6f179eb`), 185 (`cbe16dd36`
 
    | Module | Local CPU s | Command ceiling | Keep |
    | --- | ---: | --- | --- |
-   | `direct/test_simplify_lens.py` | 19.940 | 0–13.033 s, 18 assignment tasks; `launch():125` runs the whole assignment, `assign.py:813` forwards to `simplify_daily.main():121` | one dispatch entry, real Git, reviewer children, failure injection at `:286` |
    | `direct/test_assign_claude_workers.py` | 14.870 | 0–3.487 s, 6 tasks through `assign_claude_test_support.py:445` | startup hook `:18`, child observations `:91` |
    | `direct/test_assign_claude_claims.py` | 9.098 | unmeasured | live-PID refusal `:30`, PID reuse `:48`, dead-child evidence `:67` |
 
@@ -216,8 +215,6 @@ Phase 142 is complete at `a266766ad`. Its aws pairs measured wait holder at 62.6
 `types/basedpyright` takes 2-4 min in a gate (report-unit, 2026-11-03). It is not in the gate's module files; Phase 2 records it, and it goes to the proposal below, never to a speed phase.
 
 ## Items to consider
-
-- Shared admission stub (architect after Phase 224, minor). Phase 223 copies the admission stub at `direct/test_simplify_lens.py:60` and `direct/review_launcher_test_support.py:184`. Put one `install_admitted_assign_gate(direct_dir)` helper in `recorder_fixture.py` for both callers. Keep launcher construction separate: simplify copies the real `agent_exec.sh`; review uses `STUB_AGENT_EXEC` at `:196`.
 
 - [x] **Trivial-test review of `scripts/production/test_unit_lookup.py`.** Done in Phase 218 (`76007751d`): 67 to 60 tests under Rule 2.
 

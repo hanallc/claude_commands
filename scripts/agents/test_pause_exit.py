@@ -38,7 +38,8 @@ class PauseExitTests(StaffTestCase):
         _ = self.child, self.stop_workers, self.stop_director, self.start, self.send
         fixture_session(self.unit.current_session, staff.ClaudeBackend())
         _ = self.enterContext(mock.patch.object(staff, "runtime_id", return_value=str(self.owner.current_session)))
-        _ = self.enterContext(mock.patch.object(stop_resume, "_pane_environment", return_value=([], {})))
+        _ = self.enterContext(mock.patch.object(stop_resume, "_pane_environment",
+                                               return_value=([], {}, staff.NoCodeMode())))
         def tab(session: str) -> herdr.TabSession | stop_resume.SessionNotFound:
             return (herdr.TabSession("w1:p1", self.unit.name, "w1", self.unit.current_session)
                     if session == self.unit.name else stop_resume.SessionNotFound(session))
@@ -408,16 +409,18 @@ class PauseExitTests(StaffTestCase):
                           mock.patch.object(stop_resume, "running_on_account", return_value=observed) as running):
                         result = self.agents("resume", str(original.id), *target)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(staff.by_id(original.id), original)
                     if isinstance(observed, sessions.SessionNotLive) and original == self.unit:
                         self.start.assert_called_once_with(str(original.id), why="resumed by name",
                                                            to=target[1] if target else None, keep_workers=False)
+                        self.assertEqual(staff.by_id(original.id), paused)
+                        self.send.assert_not_called()
                     else:
+                        self.assertEqual(staff.by_id(original.id), original)
                         self.start.assert_not_called()
-                    self.send.assert_called_once_with(
-                        f"session:{original.current_session}", "agents lifecycle",
-                        "Continue where you stopped. Resume your existing workers. Do not open new workers.",
-                        key=pause.resume_key(original.id), recipient_kind=None, once_per_key=True)
+                        self.send.assert_called_once_with(
+                            f"session:{original.current_session}", "agents lifecycle",
+                            "Continue where you stopped. Resume your existing workers. Do not open new workers.",
+                            key=pause.resume_key(original.id), recipient_kind=None, once_per_key=True)
                     if original != self.unit:
                         running.assert_not_called()
                         ssh.assert_called_once()

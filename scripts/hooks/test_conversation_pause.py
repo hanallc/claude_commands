@@ -20,7 +20,7 @@ from unittest.mock import patch
 from scripts.production import session_pane
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.message import review_hold, send
 from scripts.message.relay_identity import relay_session_name
 from scripts.message.test_review_hold import use_local_timer
@@ -335,6 +335,14 @@ class ConversationPauseTests(ConversationPauseFixture):
         self.assertTrue(conversation_pause.is_return_question(
             cross_session(relay_session_name(conversation_pause.WATCHER), QUESTION)))
 
+    def test_claude_notice_keeps_the_wrapped_message_source(self) -> None:
+        for sender, expected in (("send.py in linus", conversation_pause.PromptSource.PEER),
+                                 ("stall-watch", conversation_pause.PromptSource.SCHEDULED)):
+            with self.subTest(sender=sender):
+                envelope = cross_session(relay_session_name(sender), "Go.")
+                prompt = f"Another Claude session sent a message:\n{envelope}\n\nThis came from another Claude session."
+                self.assertIs(conversation_pause.prompt_source(prompt, frozenset, tuple), expected)
+
     def test_prompt_source_rows(self) -> None:
         def unexpected_sender_read() -> frozenset[str]:
             self.fail("sender files were read for a non-cross-session prompt")
@@ -457,10 +465,14 @@ class ConversationPauseTests(ConversationPauseFixture):
         expected[0][4] = owner.current_session
         self.assertEqual(self.activity_calls(1), expected)
 
-    def test_other_sessions_and_prompts_record_no_activity(self) -> None:
+    def test_other_sessions_record_only_typed_activity(self) -> None:
         self.record_activity()
+        for prompt in (cross_session("natedev", "continue"), "<task-notification>done</task-notification>"):
+            other = self.run_prompt(prompt)
+            self.assertEqual((other.returncode, other.stderr), (0, ""))
         plain = self.run_prompt("hello")
         self.assertEqual((plain.returncode, plain.stderr), (0, ""))
+        self.assertEqual([call[2] for call in self.activity_calls(1)], ["UserTypedPrompt"])
         _ = self.create_instance(self.showrunner_timer("demo"))
         for prompt in (cross_session("natedev", "continue"), "<task-notification>done</task-notification>",
                        "<system-reminder>hook output</system-reminder>"):
@@ -469,9 +481,10 @@ class ConversationPauseTests(ConversationPauseFixture):
         self.assertEqual(self.run_prompt(cross_session("unit-scheduled", "update")).returncode, 0)
         # Record ignored sources without treating them as user activity.
         self.assertEqual(self.run_prompt("hello").returncode, 0)
-        calls = self.activity_calls(5)
+        calls = self.activity_calls(6)
         self.assertCountEqual([call[2] for call in calls],
-                              ["PeerPrompt", "HarnessNotice", "HarnessNotice", "ScriptPrompt", "UserTypedPrompt"])
+                              ["UserTypedPrompt", "PeerPrompt", "HarnessNotice", "HarnessNotice", "ScriptPrompt",
+                               "UserTypedPrompt"])
         self.assertTrue(all(call[4] == SESSION for call in calls))
 
     def test_only_the_users_own_prompt_ends_auto_silence(self) -> None:
@@ -485,12 +498,12 @@ class ConversationPauseTests(ConversationPauseFixture):
         relay = "From the user (via the showrunner): go on"
         with patch.dict(os.environ, {"CONVERSATION_PAUSE_STATE_DIR": str(self.pause_root),
                                      "HERDR_BIN": shutil.which("true") or "/bin/true"}), \
-                patch.object(herdr.Herdr, "panes", return_value=[{
+                patch.object(pane_reader.HerdrReader, "panes", return_value=[{
                     "pane_id": pane, "workspace_id": "w1", "session_id": SESSION}]), \
-                patch.object(herdr.Herdr, "result", return_value={"process_info": {
+                patch.object(pane_reader.HerdrReader, "result", return_value={"process_info": {
                     "shell_pid": 998041, "foreground_process_group_id": 998042,
                     "foreground_processes": [{"pid": 998042, "argv": ["claude"]}]}}), \
-                patch.object(herdr, "native_process", return_value=herdr.NativeAgentProcess(herdr.EnvironmentThread(SESSION), "fixture-start", {})), \
+                patch.object(pane_reader, "native_process", return_value=pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(SESSION), "fixture-start", {})), \
                 patch.object(herdr.Herdr, "composer", return_value=herdr.ComposerInput("")):
             conversation_pause.record_scheduled_prompts(
                 SESSION, (conversation_pause.ScheduledTaskPrompt("resume", resume, False),))
@@ -574,6 +587,8 @@ class ConversationPauseTests(ConversationPauseFixture):
         first = self.run_prompt(prompt)
         self.assertEqual((first.returncode, first.stdout, first.stderr), (0, "", ""))
         self.assertFalse((self.escalate_root / "typed").exists())
+        # Each detached call appends when it runs; wait for the first before the second hook starts.
+        self.assertEqual([call[2] for call in self.activity_calls(1)], ["ScriptPrompt"])
         second = self.run_prompt(prompt)
         self.assertEqual((second.returncode, second.stderr), (0, ""))
         self.assertTrue((self.escalate_root / "typed").exists())
@@ -598,7 +613,6 @@ class ConversationPauseTests(ConversationPauseFixture):
         key = review_hold.ProducerBatchKey(str(producer.id))
         config = self.root / "batch-config"
         _ = write_config_fixture(config / "send.conf", "producer_batch_minutes=1")
-        _ = write_config_fixture(config / "idle_update.conf")
         binaries = self.root / "bin"
         binaries.mkdir(exist_ok=True)
         for command in ("systemd-run", "systemctl"):
@@ -2197,6 +2211,17 @@ print("SENT: delivered")
             released = conversation_pause.release("never-paused")
 
         self.assertIs(released, conversation_pause.NoPauseRecord.ABSENT)
+
+    def test_a_root_left_on_disk_does_not_stop_the_next_setup(self) -> None:
+        # bugBV: a detached child wrote into the next test's root, so its removal failed and
+        # every later setUp met that root. This root stays on disk while the next setUp runs.
+        later = type(self)("test_release_is_not_a_command_line_verb")
+        later.setUp()
+        self.addCleanup(later.doCleanups)
+
+        self.assertTrue(self.root.is_dir())
+        self.assertNotEqual(later.root, self.root)
+        self.assertTrue((later.root / "notifier.py").is_file())
 
     def test_release_is_not_a_command_line_verb(self) -> None:
         result = self.run_cli("release", SESSION)

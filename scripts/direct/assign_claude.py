@@ -258,6 +258,11 @@ def _run(launch: ClaudeLaunch) -> int:
         return 1
     if launch.phase:
         launch = replace(launch, cwd=phase_reservation.claimed_launch_directory(directory, launch.cwd))
+        key = phase_reservation.phase_berth_session(launch.run, staff.caller_identity(), launch.phase)
+        if key:
+            env[phase_reservation.SESSION_ENVIRONMENT] = key
+        else:
+            _ = env.pop(phase_reservation.SESSION_ENVIRONMENT, None)
     env["UNIT_RUN_DIR"] = str(launch.run)
     env["UNIT_PASS_OWNER"] = "launcher"
     build_folders = str(SCRIPTS / "../lib/build_folders.py")
@@ -277,7 +282,9 @@ def _run(launch: ClaudeLaunch) -> int:
     prepared: claude_worker.PreparedClaudeLaunch | claude_worker.NotDelivered | claude_worker.ClaudeLaunchPreparation
     prepared = claude_worker.ClaudeLaunchPreparation.AT_START
     if isinstance(worker, NewClaudeWorker):
-        prepared = claude_worker.prepare_launch(turn)
+        member = (slot.row if isinstance(slot, worker_admission.ExistingWorkerSlot)
+                  and slot.row.kind == "test_worker" else None)
+        prepared = claude_worker.prepare_launch(turn, member=member)
         if isinstance(prepared, claude_worker.PreparedClaudeLaunch):
             launch = replace(launch, model=prepared.model)
             env.clear()

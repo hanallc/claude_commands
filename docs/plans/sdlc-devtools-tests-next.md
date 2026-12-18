@@ -2,11 +2,6 @@
 
 ## Items to consider
 
-- [ ] **A simplify lens test leaves no child process alive**
-  - Target: `scripts/direct/test_simplify_lens.py`
-  - Why needed: an `agent_exec` child of this test stayed alive for 8 hours after the test ended.
-  - Completion condition: the test module ends with no child process left; a test checks the process tree after the module ends.
-  - Revealed by: Phase 3t (sdlc [3129d2dd] placed it next).
 - [ ] **One pane scan for rename displays**
   - Target: `scripts/agents/shutdown.py` (`rename_repair_displays`), `scripts/herdr/herdr.py` (`Herdr.retitle_row`, `Herdr.scan_row_panes`).
   - Why needed: `rename_repair_displays` and `retitle_row` use separate implementations to match panes to native sessions.

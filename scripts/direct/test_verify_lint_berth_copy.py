@@ -16,6 +16,7 @@ from typing import cast, override
 
 from scripts.build_queue.admission_test_support import caller_admission
 from scripts.direct import verify_lint_scope_test_support as support
+from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
@@ -76,7 +77,7 @@ class VerifyLintBerthCopyTests(support.VerifyLintScopeFixture):
         for key in tuple(self.environment):
             if key.startswith("GIT_") or key == "BASH_ENV":
                 _ = self.environment.pop(key)
-        self.environment.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        self.environment.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", **NO_DETACHED_MAINTENANCE})
         _ = caller_admission(self, self.root, self.environment)
         self.use_real_toml_tools()
         for name in ("foreign", "free"):
@@ -141,7 +142,7 @@ for action in drop-copy return-copy; do
     status=0
     verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" place-step --once --wait-events --episode "$action" \
         --since "$EPOCHREALTIME" --pid "$$" --repo-root "$PWD" --package sample --kind lint \
-        --source-key "$source_key" --local-only --writes-tree --assignment-file "$HOME/$action.json" \
+        --source-key "$source_key" --writes-tree --assignment-file "$HOME/$action.json" \
         -- cargo mend --workspace --fix || status=$?
     test "$status" = 78
     verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$action" --pid "$$"
@@ -179,8 +180,10 @@ done
         self.assertTrue(mend, output)
         for call in calls:
             self.assertEqual(call["target"], str(self.root / "target"))
-            manifest = cast(list[str], call["args"])[-1]
-            self.assertEqual(manifest, str(self.root / "target/package/verify-lint-copy/tree/Cargo.toml"))
+            manifest = Path(cast(list[str], call["args"])[-1])
+            copy, tree, name = manifest.relative_to(self.root / "target/package").parts
+            self.assertRegex(copy, r"^verify-lint-copy(?:-[0-9]+(?:-[0-9a-f]{32})?)?$")
+            self.assertEqual((tree, name), ("tree", "Cargo.toml"))
         self.assert_copy_removed(output)
 
     def test_foreign_fix_fails_lint_and_names_its_findings(self) -> None:

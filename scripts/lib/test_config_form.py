@@ -11,7 +11,7 @@ import tempfile
 from typing import NamedTuple, cast
 import unittest
 
-from scripts.lib import conf, config_form_exceptions_test_support as exceptions
+from scripts.lib import conf, config_form_exceptions_test_support as exceptions, models_registry
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
@@ -915,10 +915,44 @@ def _tracked_form_files(root: Path) -> _TrackedFormFiles:
     )
 
 
+_NO_EXCLUDED_FILES: frozenset[Path] = frozenset()
+
 class ConfigFormTests(unittest.TestCase):
     def test_repository_form(self) -> None:
         root = Path(__file__).resolve().parents[2]
         files, code_files = _tracked_form_files(root)
+        role_files = frozenset((Path(models_registry.REGISTRY_PATH), Path(models_registry.CLI_PATH)))
+        self.assert_config_form(root, [path for path in files if path not in role_files], excluded=role_files)
+        self.assertEqual(list(_code_problems(root, code_files)), [])
+
+    def test_capacity_pause_settings_require_positive_whole_values(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        path = root / "config/cloud_gate.conf"
+        source = path.read_text(encoding="utf-8")
+        settings = conf.read(path)
+        with tempfile.TemporaryDirectory() as folder:
+            candidate = Path(folder) / path.name
+            for key, expected in (("capacity_pause.initial_seconds", 30), ("capacity_pause.maximum_seconds", 1800)):
+                self.assertEqual(settings.value(key, conf.positive_whole, recover_invalid=False), expected)
+                for invalid in ("0", "1.5", "86401"):
+                    with self.subTest(key=key, value=invalid):
+                        changed = source.replace(f"{key}={expected}", f"{key}={invalid}")
+                        _ = candidate.write_text(changed, encoding="utf-8")
+                        with self.assertRaisesRegex(conf.Unusable, re.escape(key)):
+                            _ = conf.read(candidate).value(key, conf.positive_whole, recover_invalid=False)
+
+    def test_role_settings_form(self) -> None:
+        settings = Path(__file__).with_name("fixtures") / "role_migration" / "migrated"
+        files = [Path(models_registry.REGISTRY_PATH), Path(models_registry.CLI_PATH)]
+        with tempfile.TemporaryDirectory() as folder:
+            fixture = Path(folder)
+            (fixture / "config").mkdir()
+            for path in files:
+                _ = (fixture / path).write_bytes((settings / f"{path.name}.fixture").read_bytes())
+            self.assert_config_form(fixture, files, check_inventory=False)
+
+    def assert_config_form(self, root: Path, files: Sequence[Path], *, check_inventory: bool = True,
+                           excluded: frozenset[Path] = _NO_EXCLUDED_FILES) -> None:
         # Collect violations before applying exceptions. This also finds stale exceptions.
         format_violations = check_format(root, files)
         suffix_violations = [violation for violation in format_violations
@@ -942,14 +976,14 @@ class ConfigFormTests(unittest.TestCase):
                 matches = [violation for violation in violations if violation.path == path]
                 if matches:
                     covered.update(matches)
-                else:
+                elif check_inventory and path not in excluded:
                     problems.append(f"{path}: {rule}: stale file exception")
 
         for suffix in exceptions.DATA_SUFFIXES:
             matches = [violation for violation in suffix_violations if violation.path.suffix == suffix]
             if matches:
                 covered.update(matches)
-            else:
+            elif check_inventory:
                 problems.append(f"{suffix}: format: stale data suffix exception")
 
         for entry in exceptions.KEY_FORM_KEYS:
@@ -959,12 +993,21 @@ class ConfigFormTests(unittest.TestCase):
                        and row.key == entry.key]
             if matches:
                 covered.update(matches)
-            else:
+            elif check_inventory and path not in excluded:
                 problems.append(f"{entry.path}: key form: stale key exception for {entry.key}")
+
+        for pattern in exceptions.KEY_FORM_PATTERNS:
+            path = Path(pattern.path)
+            matches = [violation for violation in key_violations
+                       if violation.path == path and (row := _key_row(violation.line)) is not None
+                       and re.fullmatch(pattern.pattern, row.key)]
+            if matches:
+                covered.update(matches)
+            elif check_inventory and path not in excluded:
+                problems.append(f"{pattern.path}: key form: stale key pattern exception")
 
         problems.extend(violation.diagnostic() for _, violations, _ in all_violations
                         for violation in violations if violation not in covered)
-        problems.extend(_code_problems(root, code_files))
         if problems:
             self.fail("\n".join(problems))
 

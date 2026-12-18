@@ -1,10 +1,12 @@
 """The fixed queue stays one row per step and explains waits once."""
 from __future__ import annotations
 
+from scripts.build_queue import admission_state
 from scripts.build_queue import execution_identity
 from scripts.build_queue import admission_records
 
-from scripts.lint.memory_test_support import write_pressure_reading
+from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, UNREACHABLE_WAIT_FIXTURE_SECONDS
+from scripts.lint.memory_test_support import write_config_fixture, write_pressure_reading
 
 from dataclasses import replace
 import json
@@ -17,14 +19,18 @@ import unittest
 from typing import cast, override
 from unittest import mock
 
-from scripts.build_queue import queue_view, queue_evidence
+from scripts.build_queue import placement, queue_view, queue_evidence
 from scripts.build_queue.queue_wait import recorded_step
 from scripts.build_queue import admission_service as service
 from scripts.build_queue import admission_protocol as wire, cloud_progress, progress_profile
 from scripts.build_queue.admission_wire import CloudGroup
-from scripts.build_queue.admission_test_support import AdmissionFixture
+from scripts.build_queue.admission_test_support import AdmissionFixture, only_admitted
+from scripts.build_queue.placement_test_support import ManualEvidenceWorker, PlacementFixture, authorize_mac
+from scripts.build_queue.placement_test_support import aws_gate_request, mac_outage_report, placement_request, read_aws_gate_evidence
 from scripts.build_queue.queue_fixture import NOW, QueueFixture, head_reading
+from scripts.build_queue.remote_use import BoxCpu, CpuNotReported
 from scripts.lint import memory_admit as gate
+from scripts.lib import conf
 from scripts.lib.build_steps import StepNames
 from scripts.message.unit_labels import UnitLabels
 from scripts.message import unit_labels
@@ -141,6 +147,11 @@ def cloud_reading(reading: admission_records.QueueRead) -> wire.CloudQueueRead:
     )
     return wire.CloudQueueRead(reading.view, reading.explanation, reading.ordered,
         reading.diagnostics, rows, 1, cloud_gate_stale_pushes=3)
+
+
+def cloud_wait_record(row: wire.CloudRow) -> admission_records.RankedWaiter:
+    return admission_records.RankedWaiter(pid=row.owner.pid, start_time=row.owner.start_time,
+        since=row.since, need=0, order=admission_records.NormalOrder())
 
 
 def empty_mac_reading(fixture: QueueFixture) -> None:
@@ -514,16 +525,34 @@ class MacQueueViewTests(unittest.TestCase):
                 "host=fixture-mac\n# range: 5e-324..\nconnect_timeout_s=2\nmirror_root=~/.local/state/mac-test/mirror\n")
             path = fixture.root / "mac-builds.json"
             now = NOW
-            for elapsed, seconds in (("03:04", 184), ("02:03:04", 7384), ("1-02:03:04", 93784)):
+            for elapsed, seconds, samples in (
+                ("03:04", 184, (("", CpuNotReported()),)),
+                ("02:03:04", 7384, (("", CpuNotReported()),)),
+                ("1-02:03:04", 93784, (("", CpuNotReported()),)),
+                ("03:05", 185, (
+                    ("mac host cpu 30 10 60 0 -\n", CpuNotReported()),
+                    ("mac host cpu 60 20 120 0 40\n", BoxCpu(40, 40)),
+                    ("mac host cpu 120 40 140 0 80\n", BoxCpu(80, 60)))),
+                ("03:06", 186, (
+                    ("mac host cpu 30 10 60 0 -\n", CpuNotReported()),
+                    ("mac host cpu 30 10 160 0 0\n", BoxCpu(0, 0)),
+                    ("", CpuNotReported()),
+                    ("", CpuNotReported()),
+                    ("mac host cpu 60 20 220 0 -\n", CpuNotReported()),
+                    ("mac host cpu 100 40 260 0 60\n", BoxCpu(60, 30)))),
+            ):
                 with self.subTest(elapsed=elapsed):
-                    result = subprocess.CompletedProcess(["ssh"], 0,
-                        stdout=json.dumps({"builds": [{"pid": 710001, "folder": "/Users/nate/mac clone", "started_at": now - seconds,
-                            "resident_bytes": 1048576, "test_pid": 710002, "command": "cargo nextest run --jobs=4",
-                            "repository": "hana", "progress_tail": "", "recorded_unit": "", "session": ""}]}) + "\nrc=0\n", stderr="")
+                    stdout = json.dumps({"builds": [{"pid": 710001, "folder": "/Users/nate/mac clone",
+                        "started_at": now - seconds, "resident_bytes": 1048576, "test_pid": 710002,
+                        "command": "cargo nextest run --jobs=4", "repository": "hana", "progress_tail": "",
+                        "recorded_unit": "", "session": ""}]}) + "\nrc=0\n"
                     with (mock.patch.object(queue_view, "mac_reading_path", return_value=path),
-                          mock.patch.object(subprocess, "run", return_value=result),
                           mock.patch.object(time, "time", return_value=now)):
-                        queue_view.refresh_mac_builds()
+                        for stderr, expected in samples:
+                            result = subprocess.CompletedProcess(["ssh"], 0, stdout=stdout, stderr=stderr)
+                            with mock.patch.object(subprocess, "run", return_value=result):
+                                queue_view.refresh_mac_builds()
+                            self.assertEqual(queue_view.read_mac_builds().cpu.share_for(710001, now - seconds), expected)
                         reading = queue_view.read_mac_builds()
                     self.assertEqual(reading.error, "")
                     self.assertEqual(reading.read_at, now)
@@ -694,19 +723,100 @@ class MacQueueViewTests(unittest.TestCase):
 
 
 class CloudQueueViewTests(unittest.TestCase):
+    def test_lost_mac_run_returns_ahead_of_a_waiting_direct_aws_request(self) -> None:
+        with (PlacementFixture() as fixture, mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)):
+            _ = write_config_fixture(conf.path("build_targets"), UNREACHABLE_WAIT_FIXTURE)
+            fixture.configure_cloud_lanes(1)
+            blocker = replace(fixture.request(step="gate"), place=wire.CloudPlace("aws"))
+            _ = only_admitted(fixture.server.handle_request(blocker))
+            mac = placement_request(fixture)
+            authorized = authorize_mac(fixture, mac)
+            report = mac_outage_report(authorized, fixture.clock.now())
+            fixture.clock.advance(UNREACHABLE_WAIT_FIXTURE_SECONDS)
+            direct = replace(fixture.request(step="gate"), place=wire.CloudPlace("aws"))
+            self.assertIsInstance(fixture.server.handle_request(direct)[0], wire.Wait)
+
+            before, = fixture.connect(wire.ViewRequest()).replies()
+            assert isinstance(before, wire.ViewReply)
+            before_model = queue_view.QueueModel(before.reading, {}, names=StepNames({}))
+            self.assertEqual([row.owner for row in queue_view.waiting_builds(before_model)
+                              if isinstance(row, wire.CloudRow)], [blocker.owner, direct.owner])
+
+            closed, = fixture.server.handle_request(report)
+            assert isinstance(closed, wire.DispatchStatus)
+            self.assertEqual(closed.state, placement.ClosedAssignment("lost"))
+            after, = fixture.connect(wire.ViewRequest()).replies()
+            assert isinstance(after, wire.ViewReply)
+            after_model = queue_view.QueueModel(after.reading, {}, names=StepNames({}))
+            owners = [row.step.pid if isinstance(row, queue_view.WaitingBuild) else row.owner.pid
+                      for row in queue_view.waiting_builds(after_model)
+                      if not isinstance(row, wire.CloudRow) or row.owner != blocker.owner]
+            self.assertEqual(owners, [mac.owner.pid, direct.owner.pid])
+
+    def test_moved_scaler_and_direct_wait_follow_the_aws_grant_order(self) -> None:
+        fixture = self.enterContext(PlacementFixture())
+        fixture.configure_cloud_lanes(1)
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ,
+            {"BUILD_TARGETS_STATE_DIR": str(fixture.root / "queue-target-state")})))
+        blocker = replace(fixture.request(step="gate"), place=wire.CloudPlace("aws"))
+        grant = only_admitted(fixture.server.handle_request(blocker))
+        first = aws_gate_request(fixture)
+        fixture.clock.advance(0.25)
+        direct = replace(fixture.request(step="gate"), place=wire.CloudPlace("aws"))
+        fixture.clock.advance(0.25)
+        last = aws_gate_request(fixture)
+        for request in (first, last):
+            _ = read_aws_gate_evidence(fixture, request)
+        self.assertIsInstance(fixture.server.handle_request(first)[0], wire.PlacementWait)
+        self.assertIsInstance(fixture.server.handle_request(direct)[0], wire.Wait)
+        self.assertIsInstance(fixture.server.handle_request(last)[0], wire.PlacementWait)
+
+        def shown_order() -> tuple[list[int], admission_records.QueueMoveLine]:
+            reply, = fixture.connect(wire.ViewRequest()).replies()
+            assert isinstance(reply, wire.ViewReply)
+            model = queue_view.QueueModel(reply.reading, {}, names=StepNames({}))
+            rows = queue_view.waiting_builds(model)
+            line = reply.reading.view.move_line
+            assert isinstance(line, admission_records.QueueMoveLine)
+            owners = [row.step.pid if isinstance(row, queue_view.WaitingBuild) else row.owner.pid
+                      for row in rows if not isinstance(row, wire.CloudRow) or row.owner != blocker.owner]
+            return owners, line
+
+        before, line = shown_order()
+        self.assertEqual(before, [first.owner.pid, direct.owner.pid, last.owner.pid])
+        _, tail = line.members
+        moved, = fixture.server.handle_request(wire.QueueMoveRequest(
+            "move-scaler-to-head", tail.row_id, line.revision, wire.QueueHeadDrop()))
+        self.assertIsInstance(moved, wire.QueueMoved)
+        self.assertEqual(shown_order()[0], [last.owner.pid, first.owner.pid, direct.owner.pid])
+        self.assertIsInstance(fixture.server.handle_request(wire.ExplainRequest())[0], wire.ExplainReply)
+        self.assertEqual(shown_order()[0], [last.owner.pid, first.owner.pid, direct.owner.pid])
+
+        fixture.release(grant)
+        with mock.patch.object(fixture.server, "_aws_gate_spending", return_value=placement.AllowedHost()):
+            _ = fixture.run_pass()
+        self.assertIn(last.episode, fixture.server.current_assignments)
+        self.assertNotIn(first.episode, fixture.server.current_assignments)
+        self.assertIn(direct.episode, fixture.server.waiters)
+        self.assertEqual(shown_order()[0], [first.owner.pid, direct.owner.pid])
+
     def test_ranked_cloud_waits_keep_the_service_order_beside_local_waits(self) -> None:
         model, _fixture = self.cloud_model()
         reading = model.reading
         assert isinstance(reading, wire.CloudQueueRead)
-        local, = head_reading(since=reading.cloud[1].since).view.waiting
+        local_reading = head_reading(since=reading.cloud[1].since)
+        local, = local_reading.view.waiting
+        (_, local_record), = local_reading.ordered
         waiting_cloud = reading.cloud[1]
         older = replace(waiting_cloud, since=local.since - 30)
         ranked = replace(waiting_cloud, owner=wire.Owner(700003, "300"), since=local.since + 30)
-        updated = replace(reading, cloud=(ranked, older), view=replace(reading.view, waiting=(local,)))
+        order = (cloud_wait_record(ranked), local_record, cloud_wait_record(older))
+        updated = replace(reading, cloud=(ranked, older), view=replace(reading.view, waiting=(local,)),
+                          explanation=replace(reading.explanation, ordered=order))
         shown = queue_view.waiting_builds(replace(model, reading=updated))
         self.assertEqual(shown, [ranked, queue_view.WaitingBuild(1, local), older])
 
-    def test_group_waits_sort_by_trial_start_before_a_newer_single_request(self) -> None:
+    def test_group_waits_follow_the_service_order_before_a_newer_single_request(self) -> None:
         model, _fixture = self.cloud_model()
         reading = model.reading
         assert isinstance(reading, wire.CloudQueueRead)
@@ -715,8 +825,12 @@ class CloudQueueViewTests(unittest.TestCase):
             with self.subTest(trial_started=trial_started):
                 grouped = replace(single, owner=wire.Owner(700003, "300"), since=single.since + 30,
                     place=wire.CloudPlace("aws", CloudGroup("older", 2, trial_started, wire.Owner(700004, "400"))))
-                local, = head_reading(since=single.since + 15).view.waiting
-                updated = replace(reading, cloud=(grouped, single), view=replace(reading.view, waiting=(local,)))
+                local_reading = head_reading(since=single.since + 15)
+                local, = local_reading.view.waiting
+                (_, local_record), = local_reading.ordered
+                order = (cloud_wait_record(grouped), cloud_wait_record(single), local_record)
+                updated = replace(reading, cloud=(grouped, single), view=replace(reading.view, waiting=(local,)),
+                                  explanation=replace(reading.explanation, ordered=order))
                 waiting = queue_view.waiting_builds(replace(model, reading=updated))
                 self.assertEqual(waiting, [grouped, single, queue_view.WaitingBuild(1, local)])
 
@@ -728,8 +842,8 @@ class CloudQueueViewTests(unittest.TestCase):
     def cloud_model(self) -> tuple[queue_view.QueueModel, QueueFixture]:
         fixture = self.enterContext(QueueFixture(captured=False))
         empty_mac_reading(fixture)
-        write_memory_config(fixture.root / "build_admission.conf",
-            cloud_gate_slots="1", cloud_gate_stale_pushes="3")
+        write_memory_config(fixture.root / "build_admission.conf", cloud_gate_stale_pushes="3")
+        _ = write_config_fixture(fixture.root / "build_targets.conf", "lanes.claude-aws.claude_commands=1\n")
         _ = (fixture.root / "cloud_gate.conf").write_text(
             "[cloud_gate]\n# range: 5e-324..\nlog_push_s=5\n")
         model = queue_model(fixture)
@@ -749,6 +863,8 @@ class QueueViewTests(QueueViewFixtureTests):
     def test_service_queries_keep_repository_and_step_separate_after_admission(self) -> None:
         for repository in ("hana", "repository nextest"):
             with self.subTest(repository=repository), AdmissionFixture() as fixture:
+                _ = write_config_fixture(fixture.root / "build_targets.conf",
+                                         f"lanes.natedev.{repository}=99\n")
                 fixture.free(0)
                 fixture.hold_starts()
                 original = fixture.request(step="nextest")
@@ -774,7 +890,7 @@ class QueueViewTests(QueueViewFixtureTests):
                 model = self.service_model(fixture)
                 running, = [step for step in model.reading.view.running if step.pid == request.owner.pid]
                 self.assertEqual((running.project, running.step), (repository, "nextest"))
-                saved = service.read_state(fixture.state_dir).reservations[request.episode]
+                saved = admission_state.read_state(fixture.state_dir).reservations[request.episode]
                 self.assertEqual((saved.repo, saved.step), (repository, "nextest"))
                 self.assertEqual((saved.queue_waiter.get("repository_name"), saved.queue_waiter.get("step")),
                                  (repository, "nextest"))

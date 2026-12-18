@@ -61,9 +61,7 @@ class ReviewLauncherPassTests(support.ReviewLauncherFixture):
                             "oauthAccount": {"emailAddress": "review@example.invalid"}}))
                     environment.update(claude_catalog_environment(self.root / ".claude2", {"opus": expected_model}))
                 registry = (Path(environment["CONF_DIR"]) / "models.conf")
-                _ = write_registry(registry, {"assignments": {"direct": "claude"},
-                    "direct.claude": {"review": "opus:high"},
-                    "claude.agents": {"opus": "high", "sonnet": "low"}})
+                _ = write_registry(registry, {'claude.agents': {'opus': 'high', 'sonnet': 'low'}, 'roles': {'worker.review': 'claude:opus:high'}})
                 backend = self.root / "bin/claude"
                 backend.parent.mkdir(exist_ok=True)
                 _ = backend.write_text("#!" + sys.executable + '''
@@ -81,33 +79,32 @@ print(json.dumps({"type": "result", "result": "No findings."}))
                 agent_exec = helper.with_name("agent_exec_real.sh")
                 _ = shutil.copy2(scripts / "agents/agent_exec.sh", agent_exec)
                 _ = shutil.copy2(scripts / "agents/claude_result.py", helper.with_name("claude_result.py"))
-                _ = shutil.copy2(scripts / "lib/nix_env.py", self.root / "scripts/lib/nix_env.py")
+                nix_env = self.root / "scripts/lib/nix_env.py"
+                real_nix_env = scripts / "lib/nix_env.py"
+                _ = nix_env.write_text("import os, sys\nos.execv(sys.executable, "
+                                       + f"[sys.executable, {str(real_nix_env)!r}, *sys.argv[1:]])\n")
                 _ = helper.write_text('''#!/usr/bin/env bash
 set -euo pipefail
-python3 - <<'EDIT'
-import os
-from pathlib import Path
-path = Path(os.environ["CONF_DIR"]) / "models.conf"
-path.write_text(os.environ["NEXT_REVIEW_REGISTRY"])
-EDIT
+printf '%s' "$NEXT_REVIEW_REGISTRY" > "$CONF_DIR/models.conf"
 exec bash "''' + str(agent_exec) + '''" "$@"
 ''')
                 recorded = self.root / "review-agent.json"
                 environment.update(PATH=str(backend.parent) + os.pathsep + environment["PATH"], REVIEW_AGENT=str(recorded),
                     CLAUDE_CONFIG_DIR=environment["CLAUDE_CONFIG_DIR"] if catalog else "",
                     CODEX_CATALOG_SYNC_STATE_FILE=str(registry),
-                    NEXT_REVIEW_REGISTRY=registry.read_text().replace("review=opus:high", "review=sonnet:low"))
+                    NEXT_REVIEW_REGISTRY=registry.read_text().replace("worker.review=claude:opus:high", "worker.review=claude:sonnet:low"))
                 probe = RegistryReadProbe(self.root, registry)
                 result = subprocess.run(self.review_command(session, "contract", ""), env=probe.environment(environment),
                     capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr + "\n".join(
+                    path.read_text() for path in session.glob("review_agent_*_contract.log")))
                 launched = cast(dict[str, object], json.loads(recorded.read_text()))
                 arguments = cast(list[str], launched["arguments"])
                 self.assertEqual(arguments[arguments.index("--model") + 1], expected_model)
                 self.assertEqual(arguments[arguments.index("--effort") + 1], "high")
                 self.assertNotIn("MODELS_LAUNCH_CONFIGURATION", cast(dict[str, str], launched["environment"]))
                 self.assertNotIn("MODELS_REGISTRY_EDIT_BASE", cast(dict[str, str], launched["environment"]))
-                self.assertIn("review=sonnet:low", registry.read_text())
+                self.assertIn("worker.review=claude:sonnet:low", registry.read_text())
                 self.assertEqual(len(probe.reads()), 1, probe.reads())
                 self.assertIn("agent=" + expected_model, (session / "review_agent_contract").read_text())
                 started, = [event for event in self.pass_events(session.name)
@@ -397,7 +394,7 @@ exec bash "''' + str(agent_exec) + '''" "$@"
         session = self.start_implementation("codex-refused")
         self.finish_implementation(session)
         registry = self.root / "models.conf"
-        _ = registry.write_text(registry.read_text().replace("direct=claude", "direct=codex"))
+        _ = write_registry(registry, {"roles": {"worker.review": "codex:gpt-test:high"}}, update=True)
         phase = session / "phases/3"
         phase.mkdir(parents=True, exist_ok=True)
         for name in ("review_slot_contract", "review_agent_1_contract.log"):

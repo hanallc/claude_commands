@@ -25,7 +25,7 @@ import sys
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from subprocess import run as run_message_command
@@ -33,17 +33,21 @@ from threading import Event, Lock
 from typing import Literal, cast
 
 from scripts.agents import detached_runs, restart
+from scripts.alerts import switch
 from scripts.direct import progress_history, recorder_state
 from scripts.herdr import herdr, herdr_types, turn_end, worker_panes
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.message import send_result, session_send
-from scripts.production import broadcast, codex_hard_stop, session_staff, showrunners, staff, worker
+from scripts.production import broadcast, codex_hard_stop, duty_alert, session_staff, showrunners, staff, worker
+from scripts.production.development_roles import is_test_kind
 from scripts.whoami import quota_state
 
 SENDER = "worker-capacity"
 # A dispatch holds the worker lock while it submits; the stop waits this long for it.
 LOCK_WAIT_SECONDS = 60
-USAGE = "usage: worker_capacity.py stop | retry-report REPORT_ID"
+USAGE = "usage: worker_capacity.py stop [--repeat] | retry-report REPORT_ID"
+# One stop episode sends each report text to a recipient once; a repeated stop sends only changed reports.
+SENT_REPORTS_NAME = "worker-stop-reports.json"
 _PANE_RECOVERY = Lock()
 
 
@@ -78,8 +82,17 @@ class WorkerNotStopped:
 
 
 @dataclass(frozen=True)
+class WorkerRunsUnread:
+    """The runs of a parent could not be read, so no closed worker of that parent is proved idle."""
+
+    reason: str
+
+
+@dataclass(frozen=True)
 class WorkerWithUnknownPane(WorkerNotStopped):
     pane: str
+    # False: an unread pane anywhere on the herdr server keeps the cleanup open; it is not proved to be this worker's.
+    owned: bool = True
 
 
 @dataclass(frozen=True)
@@ -207,7 +220,9 @@ def stop_worker(parent: staff.StaffRow, row: staff.StaffRow, client: herdr.Herdr
             row = current
             state = _observe_account_worker(parent, row, record, client)
             if isinstance(state, herdr.UnknownPane):
-                return WorkerWithUnknownPane(row.name, state.reason, state.pane)
+                # List 2953: the alert names the unread pane apart from the worker, so no one stops its process.
+                return WorkerWithUnknownPane(row.name, f"pane {state.pane} is unread ({state.reason}); "
+                                             + "it is not proved to hold this worker", state.pane, owned=False)
             if isinstance(state, worker_panes.ProcessUnknownWorker):
                 return WorkerWithUnknownPane(row.name, state.reason, state.pane)
             killed = target.get("killed") is True
@@ -256,6 +271,8 @@ def stop_worker(parent: staff.StaffRow, row: staff.StaffRow, client: herdr.Herdr
             return WorkerNotStopped(row.name, state.reason)
         if isinstance(state, worker_panes.OpenWorker):
             return WorkerNotStopped(row.name, "the stop did not prove that the worker stopped")
+        if isinstance(scope, ExhaustedAccountCleanup) and is_test_kind(row.kind) and not quota_state.no_worker_mode():
+            return WorkerStopped(row.name, process, 0, pane=PaneOpen("kept", "unfinished work stays available for an account move"))
         canceled: int | PassesNotCanceled
         detached_directories = [run / detached_runs.DETACHED_RUNS_DIR]
         try:
@@ -278,13 +295,17 @@ def stop_worker(parent: staff.StaffRow, row: staff.StaffRow, client: herdr.Herdr
                 recovery = turn_end.recover_stopped_in_run(run, row.id, hold=hold)
         except (herdr_types.HerdrFailure, OSError, ValueError, staff.StaffRefused, recorder_state.OldRecorderState) as error:
             return WorkerStopped(row.name, process, canceled, detached, PaneOpen("uncertain", str(error)))
+        # A dead worker sends no DONE. With no live detached run its pane closes, and the result record stays.
+        dead_reply = (recovery is worker.CompletionRecovery.WAITING_ON_REPLY
+                      and isinstance(state, worker_panes.StoppedWorker) and not detached)
         if recovery in (worker.CompletionRecovery.PENDING_CLOSE, worker.CompletionRecovery.WAITING_ON_REPLY,
-                        worker.CompletionRecovery.WAITING_ON_RUNS):
+                        worker.CompletionRecovery.WAITING_ON_RUNS) and not dead_reply:
             return WorkerStopped(row.name, process, canceled, detached, PaneOpen("kept", recovery.value))
-        if recovery is worker.CompletionRecovery.NO_PENDING_NOTICE and isinstance(state, worker_panes.StoppedWorker):
+        if isinstance(state, worker_panes.StoppedWorker) and (recovery is worker.CompletionRecovery.NO_PENDING_NOTICE or dead_reply):
             # The stop is complete here. The pane closes only when the close checks permit it.
             try:
-                closed = worker_panes.close(parent.id, name, lock=hold)
+                closed = worker_panes.close(parent.id, name, lock=hold,
+                                            park=worker_panes.CloseEndedPane.STOPPED_AWAITING_DONE)
             except (herdr_types.HerdrFailure, OSError, ValueError, recorder_state.OldRecorderState) as error:
                 closed = worker_panes.UncertainWorker(row, " ".join(str(error).split()))
             if isinstance(closed, worker_panes.Kept):
@@ -333,7 +354,14 @@ def _fault_lines(parent: staff.StaffRow, outcomes: list[WorkerStopped | WorkerNo
             + [f"{parent.name}: {_pane_line(item, item.pane)}" for item in stopped if item.pane is not None])
 
 
+# The Codex capacity end row on the Alerts page (scripts/alerts/registry.py).
+CAPACITY_ALERT = 36
+
+
 def _send(recipient: str, text: str, *options: str) -> bool:
+    """Send one stop report. A switched-off alert counts as delivered."""
+    if not switch.allowed(CAPACITY_ALERT):
+        return True
     failure = broadcast.send(recipient, SENDER, text, *options)
     if failure:
         with _PANE_RECOVERY:
@@ -341,15 +369,57 @@ def _send(recipient: str, text: str, *options: str) -> bool:
     return not failure
 
 
-def _stop_observed(parent: staff.StaffRow, state: worker_panes.WorkerPane, record: staff.StaffSnapshot,
-                   scanned: dict[str, list[str]], client: herdr.Herdr, sweep: StopSweep,
+class SentReports:
+    """The digest of the last report each recipient got in this stop episode."""
+
+    def __init__(self, *, repeat: bool) -> None:
+        self.path: Path = quota_state.state_path().with_name(SENT_REPORTS_NAME)
+        self.digests: dict[str, str] = {}
+        if repeat:
+            with suppress(OSError, ValueError):
+                saved = cast(object, json.loads(self.path.read_text(encoding="utf-8")))
+                if isinstance(saved, dict):
+                    self.digests = {str(key): value for key, value in cast(dict[object, object], saved).items()
+                                    if isinstance(value, str)}
+
+    def already_sent(self, recipient: str, text: str) -> bool:
+        return self.digests.get(recipient) == hashlib.sha256(text.encode()).hexdigest()
+
+    def send(self, recipient: str, text: str) -> bool:
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        if self.digests.get(recipient) == digest:
+            return True
+        if not _send(recipient, text):
+            return False
+        self.digests[recipient] = digest
+        return True
+
+    def save(self) -> None:
+        try:
+            atomic_file.write_text_atomic(self.path, json.dumps(self.digests, sort_keys=True))
+        except OSError as error:
+            print(f"worker-capacity: report record failed: {' '.join(str(error).split())}", file=sys.stderr, flush=True)
+
+
+def _parent_pass_runs(states: list[worker_panes.WorkerPane], record: staff.StaffSnapshot,
+                      scanned: dict[str, list[str]]) -> worker_panes.PassRuns | WorkerRunsUnread:
+    """Read each run of one parent once for all its workers; a read per worker cost a minute in an empty pass."""
+    ids = {state.row.id for state in states}
+    try:
+        return worker_panes.PassRuns(
+            replace(record, rows=tuple(row for row in record.rows if row.kind != "worker" or row.id in ids)), scanned=scanned)
+    except (OSError, ValueError, recorder_state.OldRecorderState) as error:
+        return WorkerRunsUnread(" ".join(str(error).split()))
+
+
+def _stop_observed(parent: staff.StaffRow, state: worker_panes.WorkerPane,
+                   pass_runs: worker_panes.PassRuns | WorkerRunsUnread, client: herdr.Herdr, sweep: StopSweep,
                    ) -> WorkerStopped | WorkerNotStopped | StopSkipped:
     try:
         if isinstance(state, worker_panes.ClosedWorker):
-            primary = worker_panes.worker_run(state.row, record=record, scanned=scanned)
-            runs = worker_panes.worker_pass_runs(state.row, primary, record, scanned=scanned)
-            if all(isinstance(progress_history.active_dispatch(state.row.id, run), progress_history.NoActiveDispatch)
-                   for run in runs):
+            if isinstance(pass_runs, WorkerRunsUnread):
+                return WorkerNotStopped(state.row.name, pass_runs.reason)
+            if all(isinstance(dispatch, progress_history.NoActiveDispatch) for dispatch in pass_runs.dispatches(state.row)):
                 return StopSkipped.NO_OPEN_WORK
         if not sweep.active():
             return StopSkipped.MODE_ENDED
@@ -358,8 +428,11 @@ def _stop_observed(parent: staff.StaffRow, state: worker_panes.WorkerPane, recor
         return WorkerNotStopped(state.row.name, " ".join(str(error).split()))
 
 
-def stop() -> int:
-    """Stop local Codex workers in no-worker mode."""
+def stop(*, repeat: bool = False) -> int:
+    """Stop local Codex workers in no-worker mode.
+
+    The quota pass repeats the stop while the mode stays on; a repeat sends only reports that changed.
+    """
     sweep = StopSweep()
     if not sweep.active():
         print("No-worker mode ended during the stop.", flush=True)
@@ -371,15 +444,22 @@ def stop() -> int:
     client = herdr.Herdr(herdr.shared_session())
     targets = [(parent, state) for parent in parents for state in observed[parent.id]
                if isinstance(record.backends.get(state.row.id), staff.CodexBackend)]
+    sent = SentReports(repeat=repeat)
     if not targets:
+        sent.save()
         return 0
+    by_parent_states: dict[staff.StaffId, list[worker_panes.WorkerPane]] = {}
+    for parent, state in targets:
+        by_parent_states.setdefault(parent.id, []).append(state)
+    pass_runs = {parent_id: _parent_pass_runs(states, record, scanned) for parent_id, states in by_parent_states.items()}
     delivered = True
     faults: list[str] = []
-    with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+    # Too many stops at once slow the Herdr reads past each stop deadline, and then no stop is proved.
+    with ThreadPoolExecutor(max_workers=min(len(targets), conf.read("shutdown").whole("worker.stop_parallel"))) as pool:
         pending: dict[Future[WorkerStopped | WorkerNotStopped | StopSkipped], staff.StaffRow] = {}
         by_parent: dict[staff.StaffId, list[Future[WorkerStopped | WorkerNotStopped | StopSkipped]]] = {}
         for parent, state in targets:
-            future = pool.submit(_stop_observed, parent, state, record, scanned, client, sweep)
+            future = pool.submit(_stop_observed, parent, state, pass_runs[parent.id], client, sweep)
             pending[future] = parent
             by_parent.setdefault(parent.id, []).append(future)
         for future in as_completed(pending):
@@ -395,18 +475,23 @@ def stop() -> int:
                 for line in [f"{parent.name}:", *text.splitlines()]:
                     print(line, flush=True)
                 if sweep.active():
-                    delivered = _send(str(parent.id), text) and delivered
+                    delivered = sent.send(str(parent.id), text) and delivered
+    known_faults = False
     if faults and sweep.active():
         heading = "Codex worker stop is incomplete. A Codex worker that still runs can spend credits."
         text = "\n".join([heading, *faults])
         for line in [heading, *faults]:
             print(line, file=sys.stderr, flush=True)
-        recipient = showrunners.load_settings()["faults_to"]
+        recipient = duty_alert.recipient(showrunners.load_settings()["faults_to"])
+        text = recipient.message(text)
+        # A repeat with the same faults is no new failure: a failed unit each pass stops a NixOS rebuild.
+        known_faults = sent.already_sent(recipient.address, text)
         if sweep.active():
-            delivered = _send(recipient, text) and delivered
+            delivered = sent.send(recipient.address, text) and delivered
+    sent.save()
     if not sweep.active():
         print("No-worker mode ended during the stop.", flush=True)
-    return 0 if delivered and not faults else 1
+    return 0 if delivered and (not faults or known_faults) else 1
 
 
 def _account_report(scope: ExhaustedAccountCleanup, request: str) -> tuple[int, AccountCleanupReport]:
@@ -440,23 +525,30 @@ def _account_report(scope: ExhaustedAccountCleanup, request: str) -> tuple[int, 
         elif director and isinstance(outcome, WorkerStopped) and (text := report_text([outcome])):
             notices.append(CleanupNotice(director, text, f"{request}:{identity}:stopped"))
         if isinstance(outcome, WorkerWithUnknownPane) and director:
-            text = f"Codex worker {name} has unknown process evidence in pane {outcome.pane}. Cleanup will retry."
+            text = (f"Codex worker {name} has unknown process evidence in pane {outcome.pane}. Cleanup will retry."
+                    if outcome.owned else f"Codex worker {name} is not proved stopped: pane {outcome.pane} is unread, "
+                    + "and it is not proved to hold this worker. Cleanup will retry.")
             notices.append(CleanupNotice(director, text, f"{request}:{identity}:unknown-pane"))
     if faults:
         heading = "Codex worker stop is incomplete. A Codex worker that still runs can spend credits."
         text = "\n".join([heading, *faults])
         print(text, file=sys.stderr, flush=True)
-        recipient = showrunners.load_settings()["faults_to"]
-        notices.append(CleanupNotice(recipient, text, f"{request}:faults:{hashlib.sha256(text.encode()).hexdigest()}"))
+        duty = showrunners.load_settings()["faults_to"]
+        notices.append(CleanupNotice(f"duty:{duty}", text,
+                                    f"{request}:faults:{hashlib.sha256(text.encode()).hexdigest()}"))
     return int(bool(faults)), AccountCleanupReport(tuple(notices))
 
 
 def _send_account_notice(notice: CleanupNotice) -> bool:
-    argv = session_send.send_argv("--to", notice.recipient, "--from", SENDER, "--key", notice.key,
-                                 "--once-per-key", "--text", notice.text, send_script=broadcast.SEND)
     try:
+        address, text = notice.recipient, notice.text
+        if address.startswith("duty:"):
+            recipient = duty_alert.recipient(duty_alert.parse("faults_to", address.removeprefix("duty:")))
+            address, text = recipient.address, recipient.message(text)
+        argv = session_send.send_argv("--to", address, "--from", SENDER, "--key", notice.key,
+                                     "--once-per-key", "--text", text, send_script=broadcast.SEND, urgent=False)
         sent = run_message_command(argv, capture_output=True, text=True, check=False)
-    except OSError as error:
+    except (OSError, conf.Unusable) as error:
         print(f"worker-capacity: report to {notice.recipient} failed: {error}", file=sys.stderr, flush=True)
         return False
     result = send_result.send_outcome(sent.returncode, sent.stdout)
@@ -589,6 +681,8 @@ def main(arguments: list[str]) -> int:
             from scripts.whoami import quota_alert
 
             return _retry_account_report(quota_alert.STATE.parent / "quota-stop-reports" / f"{arguments[1]}.json")
+        if arguments == ["stop", "--repeat"]:
+            return stop(repeat=True)
         if arguments != ["stop"]:
             print(USAGE, file=sys.stderr, flush=True)
             return 2

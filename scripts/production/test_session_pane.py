@@ -22,10 +22,11 @@ from unittest import mock
 
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.production import session_pane
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.message import sessions
 from scripts.production import unit_lookup
-from scripts.herdr.herdr import AgentBlocked, HerdrPlace, HerdrRefusal, SessionListResult
+from scripts.herdr.pane_reader import AgentBlocked
+from scripts.herdr.herdr import HerdrPlace, HerdrRefusal, SessionListResult
 from scripts.herdr.fake_herdr import CommandResponse
 from scripts.production import fake_unit_host
 from scripts.message.sessions import SessionRecord
@@ -53,7 +54,7 @@ class SessionPaneTests(unittest.TestCase):
                 return cast(str, submit(*arguments))
             return run(client, *arguments, deadline=deadline)
 
-        with mock.patch.object(herdr.Herdr, "run", new=transport):
+        with mock.patch.object(pane_reader.HerdrReader, "run", new=transport):
             yield submit
 
     def test_source_record_failure_prevents_pane_input(self) -> None:
@@ -205,7 +206,7 @@ class SessionPaneTests(unittest.TestCase):
         reply = subprocess.CompletedProcess(["fixture"], 0,
             '{"result":{"agents":[{"pane_id":"w1:p1","agent":"claude","agent_status":"blocked"}]}}', "")
         with (mock.patch.object(time, "monotonic", return_value=100.0),
-              mock.patch("scripts.herdr.herdr.run_program", return_value=reply) as program):
+              mock.patch("scripts.herdr.pane_reader.run_program", return_value=reply) as program):
             for deadline, expected in ((100.5, 0.5), (float("inf"), 10.0)):
                 with self.subTest(deadline=deadline):
                     self.assertEqual(session_pane.read_place(place, deadline=deadline), reply.stdout)
@@ -302,10 +303,10 @@ class SessionPaneTests(unittest.TestCase):
     def test_registered_claude_child_cannot_select_the_codex_pane(self) -> None:
         record = self.record({"HERDR_PANE_ID": "w1:p1"}, 991000)
         place = HerdrPlace("native", "w1:p1")
-        owner = herdr.ProvedCodexForeground(991012, ["codex"], str(self.root), ())
-        with (mock.patch.object(herdr, "process_placement", return_value=place),
-              mock.patch.object(herdr.Herdr, "result", return_value={"process_info": {}}),
-              mock.patch.object(herdr, "foreground_pane_owner", return_value=owner),
+        owner = pane_reader.ProvedCodexForeground(991012, ["codex"], str(self.root), ())
+        with (mock.patch.object(pane_reader, "process_placement", return_value=place),
+              mock.patch.object(pane_reader.HerdrReader, "result", return_value={"process_info": {}}),
+              mock.patch.object(pane_reader, "foreground_pane_owner", return_value=owner),
               mock.patch.object(session_pane, "read_place") as read):
             result = self.run_cli("read", "session", record["sessionId"])
         self.assertEqual(result.returncode, 3)
@@ -315,10 +316,10 @@ class SessionPaneTests(unittest.TestCase):
 
     def test_replaced_conversation_cannot_read_the_same_claude_process(self) -> None:
         record = self.record({"HERDR_PANE_ID": "w1:p1"}, 991000)
-        owner = herdr.ProvedClaudeForeground(record["pid"], ["claude"], str(self.root))
-        replacement = herdr.NativeAgentProcess(herdr.EnvironmentThread(fixture_runtime_id("replacement")), "1", {})
-        with (mock.patch.object(herdr, "foreground_pane_owner", return_value=owner),
-              mock.patch.object(herdr, "read_foreground_pane_owner", return_value=replacement),
+        owner = pane_reader.ProvedClaudeForeground(record["pid"], ["claude"], str(self.root))
+        replacement = pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(fixture_runtime_id("replacement")), "1", {})
+        with (mock.patch.object(pane_reader, "foreground_pane_owner", return_value=owner),
+              mock.patch.object(pane_reader, "read_foreground_pane_owner", return_value=replacement),
               mock.patch.object(session_pane, "read_place") as read):
             result = self.run_cli("read", "session", record["sessionId"])
         self.assertEqual(result.returncode, 3)
@@ -356,13 +357,13 @@ class SessionPaneTests(unittest.TestCase):
                     "foreground_processes": [{"pid": 998042, "name": "claude", "argv": ["claude"]}]}}})
             return "{}"
 
-        def native(pid: int, kind: str) -> herdr.NativeAgentProcess:
+        def native(pid: int, kind: str) -> pane_reader.NativeAgentProcess:
             self.assertEqual((pid, kind), (998042, "claude"))
-            return herdr.NativeAgentProcess(herdr.EnvironmentThread(replacement), "replacement-generation", {})
+            return pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(replacement), "replacement-generation", {})
 
         with (mock.patch.object(session_pane, "Herdr", return_value=client),
               mock.patch.object(client, "run", side_effect=transport),
-              mock.patch.object(herdr, "native_process", side_effect=native)):
+              mock.patch.object(pane_reader, "native_process", side_effect=native)):
             for verb in ("type", "keys"):
                 with self.subTest(verb=verb), self.assertRaisesRegex(
                         herdr_types.HerdrFailure, "does not run session selected-session"):
@@ -398,9 +399,9 @@ class SessionPaneTests(unittest.TestCase):
                     "foreground_processes": [{"pid": 998042, "name": "claude", "argv": ["claude"]}]}}})
             return "{}"
 
-        def native(pid: int, kind: str) -> herdr.NativeAgentProcess:
+        def native(pid: int, kind: str) -> pane_reader.NativeAgentProcess:
             self.assertEqual((pid, kind), (998042, "claude"))
-            return herdr.NativeAgentProcess(herdr.EnvironmentThread(observed), "private-generation", {})
+            return pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(observed), "private-generation", {})
 
         def send(verb: str, target: str) -> None:
             if verb == "type":
@@ -412,7 +413,7 @@ class SessionPaneTests(unittest.TestCase):
 
         with (mock.patch.object(session_pane, "Herdr", return_value=client),
               mock.patch.object(client, "run", side_effect=transport),
-              mock.patch.object(herdr, "native_process", side_effect=native)):
+              mock.patch.object(pane_reader, "native_process", side_effect=native)):
             for verb in ("type", "keys", "close"):
                 with self.subTest(verb=verb), self.assertRaisesRegex(
                         herdr_types.HerdrFailure, f"does not run session {selected}") as refused:

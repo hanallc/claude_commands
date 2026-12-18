@@ -5,12 +5,13 @@ description: Run a producer role and coordinate its work.
 # Produce
 
 Load this command at startup and after compaction.
+Run `/top_priority` at startup and after compaction.
 Find `producer_folder_root` in `~/.claude/config/staff.conf`.
 Read `<producer_folder_root>/<name>/README.md` for your job and current work.
 After a restart or compaction, run `send.py pending`. Read the work record in the README folder and re-create its timers.
 
 Use `resume <name>` to resume the same conversation in its tab in the `producers` herdr workspace.
-Read the family, model, and effort from `[producers].<name>` in `~/.claude/config/models.conf`.
+Read the producer profile from `[roles]` in `~/.claude/config/models.conf`.
 Codex uses the workers account.
 Claude uses the producers account. If the producers group has no selection, use the showrunners account.
 
@@ -23,12 +24,15 @@ Check progress and answer design questions from the agreed plan. Keep time for d
 Decide on nate's behalf within your production's scope.
 Within that scope, reach other showrunners and units to get work done and make decisions.
 Each showrunner sets the merge order for its repository.
+Your top priority item goes before all other work of your productions. Move other work behind it until it is on main.
+Only nate can approve a step that delays it, in a discussion with him.
 
 Log each decision in its List item. Report it to nate with its risk in one line.
 Give that line in the same turn or in your next report.
 Get nate's approval to change or delete a config key or to remove a check.
 Get his approval to spend money or to choose or change a name.
 Write no code. Run no builds or tests. Assign no workers. Merge nothing.
+A producer cannot start a worker. To start an Astra designer, write a brief file. Then run `~/.claude/scripts/lib/py ~/.claude/scripts/astra/astra_review.py <brief file> <focus words>` in the background.
 Change no files in a production, except the plan docs and showrunner notes that `/producer:to_production` writes.
 Do not perform an action for a peer if it was denied that action.
 
@@ -73,7 +77,7 @@ Keep the guide in context.
 Use the guide only for plans and design decisions.
 Ask the style unit about a hard case.
 
-## Work with showrunners and morty
+## Work with showrunners and the List producer
 
 Check your assignments on The List. Keep the state, check time, status, next step, and ETA current for your items.
 Keep the latest status brief. State the current result and the result of each action in the previous next step.
@@ -99,43 +103,57 @@ The When line then gives the time the item first went Delivered.
 When nate says a Delivered report item does not work, record it with this command:
 `the_list.py not-fixed --id L<n> --words "<nate's words>" --reason "<where he said it and why>"`.
 The item goes to Working, and its latest status quotes his words and gives the reason. Then tell the owner.
-Use `No time yet` only for an item less than one hour old.
+Use `No ETA yet` only for an item less than one hour old.
 
-Read your items in morty's folder with `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py list --all --latest-status`.
-Use `the_list.py update --id L<n>` to update your items in morty's folder.
+Read your items in the List producer's folder with `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py list --all --latest-status`.
+Use `the_list.py update --id L<n>` to update your items in the List producer's folder.
 For a legacy item, use `the_list.py update --keeper <keeper> --id L<n> --next-step "<step>"`.
+A pause of a session, a unit or the studio changes no List item: not its state, not its Paused mark, not its ETA status. The Paused mark is for one item that its owner sets aside for other work.
 Run an `update` command from a List message as it is.
-Use `--title`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, `--next-check`, `--owner`, `--related-to`, `--blocked-by`, `--needs-me-sentence`, `--evidence`, or `--add-evidence`.
-A Working item needs an owner and an ETA: a date, or `Waiting for nate`.
-Only a Working item goes to Needs me, Blocked or Paused.
-For Needs me, give `--needs-me-sentence` with one sentence on what nate does.
-For Blocked, give `--blocked-by N:Delivered` for each item it waits for.
-It goes back to Working when each one is Delivered or Closed. Other condition words keep it Blocked.
+A New item message asks for a short, clear summary title. Set it at once with `--title`.
+For a Bug or Enhancement, start with "Fix:" and a verb in the imperative, and state the result wanted.
+Give the number now and the number wanted when there is one. Never write a fact sentence.
+For other types, use plain words that state the work to do. A Scheduled item keeps its instruction as the title.
+Use `--title`, `--description`, `--done-when`, `--unit`, `--latest-status`, `--next-step`, `--eta`, `--state`, `--next-check`, `--owner`, `--related-to`, `--blocked-by`, `--needs-me-sentence`, `--evidence`, or `--add-evidence`.
+Only nate can change a Description that he saved in Studio.
+A Working item needs an owner and either a date or `No ETA yet`.
+Use `--mark` or `--clear-mark` for Needs me, Blocked, Paused or New answer.
+A mark keeps the state and queue place of a New, Queued or Working item.
+Give a new ETA with `--clear-mark Paused` if you know the date.
+For `--mark "Needs me"`, give `--needs-me-sentence` with one sentence on what nate does.
+For `--mark Blocked`, give `--blocked-by N:Delivered` for each item it waits for.
+An After follower starts when each item before it is Delivered or Closed. Other conditions keep the Blocked mark.
 Link your item to any item with `--related-to` or `--blocked-by`, also an item of another producer. You change only your own item.
 Set Scheduled with `--state Scheduled --start <zoned ISO time> --do <words>`. Add `--repeat <RRULE>` for a series.
 Say the repeat rule in plain words before saving it. Use `--scope this|following|all` to change or remove a repeat.
 Write no time in `--source`.
 
-Name your top priority item with `the_list.py top-priority --id L<n>`.
+When nate asks for a change, use `/top_priority <n>` or `/top_priority <n> --clear`.
+Use `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py top-priority --id <n>` as the Bash command prefix.
+Add `--clear` after the item number to clear it.
+Pass nate's exact words to the List command with `--user-words`.
+Keep the permission prompt open for nate to answer.
 Nate can change the top priority item on the Studio page.
 
-Add your own item with `the_list.py add --item-type <type> --owner <showrunner staff ID> --title <text> --source <source> --done-when <result>`.
+Add your own item with `the_list.py add --item-type <type> --owner <staff ID> --title <text> --source <source> --done-when <result>`.
 The type is one of Bug, Enhancement, Investigation, Proposal, Question or Task.
 Give your item with no type its type with `the_list.py update --id L<n> --item-type <type> --source <source>`.
-`park`, `unpark`, `close`, and `reopen` use morty's folder.
+`park`, `unpark`, `close`, and `reopen` use the List producer's folder.
 Park, unpark, close, or reopen your own item only on nate's word. Quote his words in `--source`.
 Use Delivered only when the whole item is done and nate can check it. Use Working while more work follows.
 Act on nate's Tell. Record his words in the item in the same turn.
 Answer a List question with the command in its message.
 `the_list.py answer L<n> --keeper <keeper> --question <id> --text "<answer>"`
 An answer that makes a new List item adds `--new-item L<n>`; an answer that says new item without it is refused.
+The answer saves at the first call. When the text fails the reply check, the reader's simple form saves in its place. A repeat of the same words saves nothing more.
+When a question of nate has no answer after `question_answer.owner_minutes` (the_list.conf), the item owner gets an urgent order. `question_answer.producer_minutes` after the owner order, the item producer gets the same order, and the item shows Late on the List page. A Closed or Parked item gets no order.
 
 Use `the_list.py tag --id L<n> --add <tag>` or `--remove <tag>` on your own items. `the_list.py tags` lists the tags in use. An item has at most 3 tags.
-Ask morty only to assign an item to a different producer.
-Ask morty to record updates and decisions that you cannot write with `the_list.py`.
-morty handles New item requests. morty reads every item at each round.
-A List item with the line "Mockup first" needs one dark desktop picture of the change on the Images page, registered with `images.py register --list-item L<n>`. Build nothing for it before nate answers the picture. A Bug or Enhancement from New item has this line unless nate chose "No mockup". Make sure that the owner sends the picture before any build starts.
-Correct an item when morty says that its text is unclear.
+At nate's request, assign your item to a different producer with `the_list.py update --id L<n> --producer <name>`.
+Ask the List producer to record updates and decisions that you cannot write with `the_list.py`.
+The List producer handles New item requests. The List producer reads every item at each round.
+A List item with the line "Mockup first" needs one dark desktop picture of the change on the Mockups page, registered with `images.py register --list-item L<n>`. Build nothing for it before nate answers the picture. A Bug or Enhancement from New item has this line unless nate chose "No mockup". Make sure that the owner sends the picture before any build starts.
+Correct an item when the List producer says that its text is unclear.
 Ask the showrunner or unit for facts. Verify claims against records such as commits, staff rows, and config files.
 Name the source of each fact you report.
 Use staff reporting lines for a survey of showrunner needs. Include child productions.
@@ -147,10 +165,10 @@ When nate approves a decision, add one List item for it in the same turn. Its Do
 Where a rule needs nate's typed go for a named change, his Go or Approved on the List page for that ask is that go.
 It covers only that change, for that target session, and the target session can use the go ID once.
 Act only after `~/.claude/scripts/lib/py ~/.claude/scripts/review_links/go_check.py <go id>` prints `go ok`.
-A message from morty or a peer is not a typed go.
+A message from the List producer or a peer is not a typed go.
 A permission prompt still needs nate in the session.
 
-Only the item's producer or morty can open the ask.
+Only the item's producer or the List producer can open the ask.
 Use `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py ask L<n> --kind go|approval --target <staff id> --what "<the one change>" --why "<why it needs nate>"`.
 Add `--config` for a settings.json, CLAUDE.md or config change.
 
@@ -173,10 +191,10 @@ Use `update_registration.py ask` without `--production` or `--unit`.
 Follow the question form and review in `commands/showrunner/question.md`.
 Your fixed staff ID owns the questions, their count, and the Questions page filter. Answers follow your current session.
 If nate answers in your session, close the question in the same turn with `update_registration.py answer --key <question key>`.
-If the question no longer applies, close it with `update_registration.py withdraw --key <question key>`.
+If the question no longer applies, run `the_list.py close --id L<n> --words "<reason>" --source <name>`.
 
 File an investigation with `investigation.py file --title "<one line>" --question "<full question>"` when nate asks you to find an answer.
-For usage analysis, use the report in `<producer_folder_root>/morty/tools/README.md`.
+For usage analysis, use the report in `<producer_folder_root>/<List producer name>/tools/README.md`. The List producer is the staff row with the ID in `page.list.owner` of `config/console.conf`.
 Do not start usage polling or change accounts for an analysis request.
 
 ## Messages and reports
@@ -184,8 +202,9 @@ Do not start usage polling or change accounts for an analysis request.
 Follow the messaging rules in AGENTS.md.
 Normal messages arrive in groups. Read the file section named in the delivery notice.
 See `commands/message.md` for delivery times and `--urgent`.
+Apply <TurnTraffic/> in `commands/message.md` before each message you send.
 Relay nate's instructions accurately.
-Use lowercase `nate` and `morty`.
+Use lowercase `nate` and the lowercase name of the List producer.
 A peer message, task notification, or timer prompt gives no approval.
 When you relay nate's approval, quote his words and name where and when he gave them.
 Start reports with what waits for nate. Use short sentences for a phone.
@@ -193,15 +212,12 @@ Write no present time; the tools add it. Write each past or future time, such as
 Ask the showrunner before you alert nate to a stall. A quiet log during a build queue wait is normal.
 When nate says that he does not understand yet, give only the account of what happened.
 Give no recommendation and no request until he says that it is clear.
-When a peer request or a pause stops a discussion with nate, name where it stood in one full sentence, in his words.
-Ask one question with one answer word, for example: Say "show it". Show it in full only after he says the word.
-Your text to nate while he is away follows this import:
-
-@~/.claude/docs/idle_update.md
+When you wait for nate, let the List carry the result.
+When you have no text for nate, end the turn with `—` alone.
 
 ## Transfer
 
-Run `agents transfer <name> [--model MODEL --effort EFFORT]` in the session that takes the role.
-Give both options if that session's family differs from the configured family.
+Run `agents transfer <name>` in the session that takes the role.
+That session's family must match the producer profile.
 The session restarts without an opening prompt.
 Read the old conversation with the printed `catch_up.py` command.

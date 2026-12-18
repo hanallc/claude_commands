@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import cast, final, override
 from unittest import mock
 
+from scripts.herdr import foreground_test_support
 from scripts.agents.test_support import write_machine_config
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.rename_test_support import FolderMoveFixture
@@ -32,10 +33,12 @@ from scripts.production import staff, session_staff
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.test_models_registry import write_registry
 from scripts.agents import pane_record as restart_records
-from scripts.production.staff_test_support import fixture_runtime_id
+from scripts.production.staff_test_support import (
+    create_staff_launch_claude_account, fixture_runtime_id, write_staff_launch_accounts,
+)
 from scripts.message import sessions as runtime_sessions
 from scripts.production import unit_move
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.agents import pane_record
 from scripts.herdr import pane_launch
 from scripts.message import sessions
@@ -75,7 +78,7 @@ class FakeClient(herdr.Herdr):
     """Provide Herdr calls for a private pane layout."""
 
     def __init__(self, rows: list[dict[str, object]]) -> None:
-        with mock.patch.object(herdr, "herdr_binary", return_value="fixture-herdr"):
+        with mock.patch.object(pane_reader, "herdr_binary", return_value="fixture-herdr"):
             super().__init__("agents")
         self.rows = rows
         for row in self.rows:
@@ -101,6 +104,9 @@ class FakeClient(herdr.Herdr):
             return {"tabs": [{"tab_id": row.get("tab_id", str(row["pane_id"]) + ":tab"),
                               "label": row["label"], "pane_count": 1} for row in self.rows]}
         if arguments[:2] == ("pane", "process-info"):
+            root = pane_reader.proc_root()
+            if root != Path("/proc"):
+                foreground_test_support.write_reply_argv(root, self.process_info, only_missing=True)
             return {"process_info": self.process_info}
         if arguments[:2] == ("agent", "list"):
             return {"agents": []}
@@ -113,7 +119,7 @@ class FakeClient(herdr.Herdr):
 
         process(os.environ, pid, 1, ["zsh"], {}, cwd=cwd)
         result = self.result
-        program = herdr.run_program
+        program = pane_reader.run_program
         reply: dict[str, object] = {"process_info": {"shell_pid": pid,
             "foreground_process_group_id": pid,
             "foreground_processes": [{"pid": pid, "name": "zsh", "argv": ["zsh"]}]}}
@@ -123,15 +129,15 @@ class FakeClient(herdr.Herdr):
                 return reply
             return result(*arguments, deadline=deadline)
 
-        def run(argv: list[str], timeout: float = herdr.PROGRAM_TIMEOUT_SECONDS, *,
+        def run(argv: list[str], timeout: float = pane_reader.PROGRAM_TIMEOUT_SECONDS, *,
                 environment: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
             if argv[:5] == self.argv("pane", "process-info"):
                 return subprocess.CompletedProcess(argv, 0, json.dumps({"result": reply}), "")
             return program(argv, timeout, environment=environment)
 
         with (mock.patch.object(self, "result", side_effect=observe),
-              mock.patch.object(herdr, "run_program", side_effect=run),
-              mock.patch.object(herdr, "_PLATFORM", "linux")):
+              mock.patch.object(pane_reader, "run_program", side_effect=run),
+              mock.patch.object(pane_reader, "_PLATFORM", "linux")):
             yield
 
     @override
@@ -144,8 +150,10 @@ class FakeClient(herdr.Herdr):
                     opening: herdr.OpeningPrompt | herdr.NoOpeningPrompt, timeout_ms: int, *,
                     publication: herdr.LaunchPublicationTiming = herdr.LaunchPublicationTiming.ON_START,
                     claude_pane: herdr.ClaudePaneLaunch | herdr.ClaudePaneData = herdr.ClaudePaneData.LOOK_UP_MEMBER,
+                    codex_switch_terminal: str = "",
+                    restart_pane: herdr.ScopedRestartPane | herdr.RegularPaneStart = herdr.RegularPaneStart.CURRENT,
                     ) -> herdr.PromptSubmissionNotRequired:
-        _ = (kind, opening, timeout_ms, publication, claude_pane)
+        _ = (kind, opening, timeout_ms, publication, claude_pane, codex_switch_terminal, restart_pane)
         if not any(row["pane_id"] == pane for row in self.rows):
             self.rows.append({"pane_id": pane, "label": name, "workspace_id": "w1",
                               "terminal_id": pane + "-terminal"})
@@ -172,7 +180,7 @@ class FakeClient(herdr.Herdr):
 
     @override
     def native_session(self, pane: str, kind: str, timeout: float, *,
-                       pane_row: Mapping[str, object] | herdr.PaneNotRead = herdr.PANE_NOT_READ) -> str:
+                       pane_row: Mapping[str, object] | pane_reader.PaneNotRead = pane_reader.PANE_NOT_READ) -> str:
         del kind, timeout, pane_row
         if self.start_error is not None:
             raise self.start_error
@@ -211,7 +219,7 @@ class PaneRecordRecoveryTests(unittest.TestCase):
         self.opened: list[tuple[str, str, str, str, dict[str, str]]] = []
         self.live: list[str] = []
         self.workspace = "producers"
-        self.native_processes: dict[int, herdr.NativeAgentProcess] = {}
+        self.native_processes: dict[int, pane_reader.NativeAgentProcess] = {}
 
     @override
     def setUp(self) -> None:
@@ -238,16 +246,16 @@ class PaneRecordRecoveryTests(unittest.TestCase):
             _ = write_config_fixture(configuration / source.name)
         write_machine_config(configuration)
         _ = write_config_fixture(configuration / "staff.conf", "producer_workspace=producers\n")
-        registry = write_registry(configuration / "models.conf", {"producers": {"alpha": "claude:opus:max"}})
+        registry = write_registry(configuration / "models.conf", {'roles': {'producer': 'claude:opus:max'}})
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(registry.parent)})))
         for pid in (123, 4242):
-            self.native_processes[pid] = herdr.NativeAgentProcess(herdr.EnvironmentThread(self.row.current_session),
+            self.native_processes[pid] = pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(self.row.current_session),
                 "fixture-generation", {"HERDR_SESSION": "agents", "HERDR_PANE_ID": "w1:p2",
                                        "CLAUDE_CONFIG_DIR": str(self.config)})
-        def native_process(pid: int, kind: str, reported: str | herdr.PaneNotRead = herdr.PANE_NOT_READ) -> herdr.NativeAgentProcess:
+        def native_process(pid: int, kind: str, reported: str | pane_reader.PaneNotRead = pane_reader.PANE_NOT_READ) -> pane_reader.NativeAgentProcess:
             del kind, reported
             return self.native_processes[pid]
-        _ = self.enterContext(mock.patch.object(herdr, "native_process", side_effect=native_process))
+        _ = self.enterContext(mock.patch.object(pane_reader, "native_process", side_effect=native_process))
 
         record_home = staff.set_home
         def set_home(_identity: staff.StaffId, home: staff.SessionHome) -> staff.StaffRow:
@@ -264,7 +272,7 @@ class PaneRecordRecoveryTests(unittest.TestCase):
         from scripts.production.fake_unit_host import process
         process({"HERDR_PROC": str(self.root / "proc")}, 998042, 1, ["zsh"], {})
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"HERDR_PROC": str(self.root / "proc")})))
-        _ = self.enterContext(mock.patch.object(herdr, "_PLATFORM", "linux"))
+        _ = self.enterContext(mock.patch.object(pane_reader, "_PLATFORM", "linux"))
         (self.config / "projects/work").mkdir(parents=True)
         _ = (self.config / "projects/work/019b3a40-4250-7000-8000-000000000102.jsonl").write_text("{}\n")
         def no_envrc(directory: Path, environment: Mapping[str, str]) -> herdr.nix_env.NoEnvrc:
@@ -279,6 +287,7 @@ class PaneRecordRecoveryTests(unittest.TestCase):
                         mock.patch.object(restart_records, "RECORD_DIR", self.root / "herdr-panes"),
                         mock.patch.object(pane_record, "PROC", self.root / "proc"),
                         mock.patch.dict(os.environ, {"HOME": str(self.root),
+                            "AGENT_NOTES_DIR": str(self.root / "notes"),
                             "HERDR_PANE_RECORD_DIR": str(self.root / "herdr-panes")}),
                         mock.patch.object(sessions, "session_liveness", side_effect=session_liveness),
                         mock.patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations({}, ())),
@@ -286,6 +295,8 @@ class PaneRecordRecoveryTests(unittest.TestCase):
                         mock.patch.object(session_staff, "member_sources", return_value=session_staff.MemberSources(())),
                         mock.patch.object(herdr, "open_tab", self.open_tab)):
             _ = cast(object, self.enterContext(patcher))
+        write_staff_launch_accounts(self.root, claude="claude3")
+        create_staff_launch_claude_account("claude3", "recovery-fixture@example.invalid")
 
     def open_tab(self, name: str, space: str, title: str, cwd: str, environment: dict[str, str], *, member: str = "") -> str:
         del member
@@ -422,14 +433,14 @@ class PaneMoveRecoveryTests(FolderMoveFixture):
                 foreign = fixture_member("unit", name="foreign-pane-owner", parent=self.owner.parent)
                 client.process_info = {"shell_pid": 998042, "foreground_process_group_id": 998043,
                     "foreground_processes": [{"pid": 998043, "name": "claude", "argv": ["claude"]}]}
-                native = herdr.native_process
+                native = pane_reader.native_process
 
                 def current_process(pid: int, kind: str,
-                                    reported: str | herdr.PaneNotRead = herdr.PANE_NOT_READ) -> herdr.NativeAgentProcess:
+                                    reported: str | pane_reader.PaneNotRead = pane_reader.PANE_NOT_READ) -> pane_reader.NativeAgentProcess:
                     if pid == 998043:
-                        return herdr.NativeAgentProcess(herdr.EnvironmentThread(foreign.current_session), "fixture-start", {})
+                        return pane_reader.NativeAgentProcess(pane_reader.EnvironmentThread(foreign.current_session), "fixture-start", {})
                     return native(pid, kind, reported)
-                _ = self.enterContext(mock.patch.object(herdr, "native_process", side_effect=current_process))
+                _ = self.enterContext(mock.patch.object(pane_reader, "native_process", side_effect=current_process))
 
             def open_tab(_space: str, name: str, cwd: str, _environment: dict[str, str]) -> str:
                 self.assertEqual(cwd, str(self.old_folder))

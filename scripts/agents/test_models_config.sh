@@ -27,82 +27,57 @@ write_fixture() {
     cp "$1" "$CONF_DIR/models.conf"
 }
 
-write_test_registry "$TEST_DIR/base.conf" --replace-provided-sections --replace-section claude.families \
-    assignments/alpha=codex \
-    assignments/alpha.claude_task=claude \
-    assignments/bare=codex \
-    assignments/bare_catalog=codex \
-    assignments/bare_catalog_effort=codex \
-    assignments/missing_set=codex \
-    assignments/bad_agent=codex \
-    assignments/bad_effort=codex \
-    assignments/empty_effort=codex \
-    assignments/switchable=codex \
-    assignments/assignable=codex \
-    assignments/editable=codex \
-    assignments/literal=codex \
-    assignments/literalxwork=claude \
-    alpha.codex/work=gpt-test:high \
-    alpha.claude/claude_task=opus:max \
-    bare.codex/work=gpt-test \
-    bare_catalog.codex/work=gpt-bare \
-    bare_catalog_effort.codex/work=gpt-bare:high \
-    bad_agent.codex/work=gpt-missing:high \
-    bad_effort.codex/work=gpt-test:xhigh \
-    empty_effort.codex/work=gpt-test: \
-    switchable.codex/work=gpt-test:high \
-    switchable.claude/work=opus:max \
-    switchable.claude/broken=missing:max \
-    assignable.codex/work=gpt-test:high \
-    assignable.claude/work=opus:max \
-    'editable.codex/work=gpt-test:high    # alias: edit' \
-    editable.claude/work=opus:max \
-    literal.codex/work=gpt-test:high \
-    literal.claude/work=opus:max \
-    codex.agents/gpt-test=low,medium,high \
-    codex.agents/gpt-bare= \
-    'codex.agents/gpt\bs=low' \
-    codex.agents/collide=low \
-    claude.agents/opus=low,medium,high,max \
-    claude.agents/collide=low
-
-write_test_registry "$TEST_DIR/list.conf" --replace-provided-sections \
-    assignments/override=codex \
-    assignments/override.work=claude \
-    override.codex/work=gpt-test:high \
-    override.claude/work=opus:max \
-    codex.agents/gpt-test=low,medium,high \
-    claude.agents/opus=low,medium,high,max
-
-write_test_registry "$TEST_DIR/switchall.conf" --replace-provided-sections \
-    assignments/one=codex \
-    assignments/one.work=codex \
-    'assignments/two=codex    # trailing comment' \
-    one.codex/work=gpt-test:high \
-    one.claude/work=opus:max \
-    two.codex/work=gpt-test:high \
-    two.claude/work=opus:max \
-    codex.agents/gpt-test=low,medium,high \
-    claude.agents/opus=low,medium,high,max
-
-write_test_registry "$TEST_DIR/model.conf" --replace-provided-sections \
-    assignments/one=claude \
-    assignments/one.work=claude \
-    'assignments/two=claude    # trailing comment' \
-    one.codex/work=gpt-test:high \
-    one.codex/bare=gpt-test \
-    one.claude/work=opus:max \
-    one.claude/bare=opus \
-    'two.codex/work=gpt-test:medium    # alias: w' \
-    two.claude/work=opus:max \
-    codex.agents/gpt-test=low,medium,high \
-    codex.agents/gpt-new=low,medium,high \
-    codex.agents/gpt-low=low \
-    claude.agents/opus=low,medium,high,max \
-    claude.agents/sonnet=low,medium,high,max
-
+write_test_registry "$TEST_DIR/base.conf" --replace-section roles \
+    roles/worker.implement=codex:gpt-test:high \
+    roles/worker.test=claude:opus:max \
+    roles/unit=claude:opus:xhigh
 write_fixture "$TEST_DIR/base.conf"
 source "$SCRIPT_DIR/models_config.sh"
+
+test_approved_message_reviewer_status() (
+    CONF_DIR="$TEST_DIR/message-review"
+    export MODELS_CONFIG_TIER_ONLY=1
+    mkdir -p "$CONF_DIR"
+    cat > "$CONF_DIR/models.conf" <<'EOF'
+[roles]
+unit=claude:opus:high
+message_review.reviewer=claude:opus:medium
+
+[claude.agents]
+opus=medium,high
+EOF
+    local result expected='task=message_review.reviewer family=claude agent=opus effort=medium'
+    result="$(agents_resolve_print message_review.reviewer)"
+    [[ "$result" == "$expected tier=-" ]]
+    result="$(agents_list_assignments message_review)"
+    [[ "$result" == "$expected tier=-" ]]
+    result="$(bash "$SCRIPT_DIR/default_models.sh" message_review)"
+    [[ "$result" == "$expected active=yes tier=-"$'\n# current family: claude\n'* ]]
+)
+test_approved_message_reviewer_status
+
+test_approved_message_reviewer_alternate_status() (
+    CONF_DIR="$TEST_DIR/message-review-alternate"
+    export MODELS_CONFIG_TIER_ONLY=1
+    mkdir -p "$CONF_DIR"
+    cat > "$CONF_DIR/models.conf" <<'EOF'
+[roles]
+message_review.reviewer=claude:opus:medium, codex:gpt-test:high
+
+[claude.agents]
+opus=medium
+
+[codex.agents]
+gpt-test=high
+EOF
+    local result
+    result="$(bash "$SCRIPT_DIR/default_models.sh" message_review)"
+    [[ "$result" == *'task=message_review.reviewer family=codex agent=gpt-test effort=high active=no tier=inherit'* ]] || {
+        printf 'Message reviewer alternate is missing:\n%s\n' "$result" >&2
+        exit 1
+    }
+)
+test_approved_message_reviewer_alternate_status
 
 fail() {
     echo "$1" >&2
@@ -117,6 +92,79 @@ assert_fails() {
     fi
 }
 
+test_status_rejects_invalid_role_effort() (
+    CONF_DIR="$TEST_DIR/invalid-status-effort"
+    write_test_registry "$CONF_DIR/models.conf" --replace-section roles roles/worker=claude:opus:bad
+    local output
+    if output="$(bash "$SCRIPT_DIR/default_models.sh" direct 2>&1)"; then
+        fail "direct status accepted an invalid worker effort"
+    fi
+    [[ "$output" == *"effort 'bad' is not allowed for agent 'opus'"* ]] \
+        || fail "direct status gave the wrong effort error: $output"
+)
+test_status_rejects_invalid_role_effort
+
+test_status_rejects_invalid_or_unresolved_active_roles() (
+    CONF_DIR="$TEST_DIR/invalid-active-role"
+    CODEX_MODELS_CACHE_FILE="$TEST_DIR/missing-active-role.json"
+    export MODELS_CONFIG_TIER_ONLY=1
+    local profile expected output failed=0
+    while IFS='|' read -r profile expected; do
+        write_test_registry "$CONF_DIR/models.conf" --replace-section roles \
+            roles/worker=claude:opus:high "roles/worker.review=$profile" codex.families/sol=gpt-test
+        if output="$(bash "$SCRIPT_DIR/default_models.sh" direct 2>&1)"; then
+            echo "direct status accepted worker.review=$profile" >&2
+            failed=1
+        elif [[ "$output" != *"$expected"* ]]; then
+            echo "direct status gave the wrong error for worker.review=$profile: $output" >&2
+            failed=1
+        fi
+    done <<'EOF'
+invalid|expected <family>:<model>:<effort>
+codex:sol:high|the models cache could not be read:
+EOF
+    return "$failed"
+)
+test_status_rejects_invalid_or_unresolved_active_roles
+
+test_status_rejects_invalid_launch_options() (
+    CONF_DIR="$TEST_DIR/invalid-launch-options"
+    export MODELS_CONFIG_TIER_ONLY=1
+    local function role option expected output failed=0
+    while IFS='|' read -r function role option expected; do
+        write_test_registry "$CONF_DIR/models.conf" --replace-section roles "roles/$role" "$option" \
+            || fail "cannot write the $function status fixture"
+        if output="$(bash "$SCRIPT_DIR/default_models.sh" "$function" 2>&1)"; then
+            echo "$function status accepted $option" >&2
+            failed=1
+        elif [[ "$output" != *"$expected"* ]]; then
+            echo "$function status gave the wrong error: $output" >&2
+            failed=1
+        fi
+    done <<'EOF'
+production|unit=claude:opus:high|production.options/claude_account.director=invalid|models.conf: obsolete section [production.options]. Use [roles]
+direct|worker.test=codex:gpt-test:high|service_tiers/worker.test=invalid|ERROR: [direct.test] service tier 'invalid' is invalid.
+EOF
+    return "$failed"
+)
+
+test_production_status_displays_the_claude_alias() (
+    CONF_DIR="$TEST_DIR/director-alias"
+    export MODELS_CONFIG_TIER_ONLY=1
+    write_test_registry "$CONF_DIR/models.conf" --replace-section roles \
+        roles/unit=claude:opus:high claude.families/opus=claude-opus-fixture \
+        || fail "cannot write the director alias fixture"
+    local output
+    output="$(bash "$SCRIPT_DIR/default_models.sh" production)" || fail "production status failed"
+    [[ "$output" == *'task=production.director family=claude agent=opus effort=high active=yes'* ]] \
+        || fail "production status did not display the director alias: $output"
+)
+
+status_failures=0
+test_status_rejects_invalid_launch_options || status_failures=1
+test_production_status_displays_the_claude_alias || status_failures=1
+[[ "$status_failures" == 0 ]] || exit 1
+
 # Compare every semantic row so edits outside the requested target fail.
 assert_registry_matches() {
     diff -u <(registry_records < "$1") <(models_registry_text | registry_records)
@@ -126,20 +174,29 @@ test_resolve_reads_registry_once() (
     CONF_DIR="$TEST_DIR/read-once"
     write_fixture "$TEST_DIR/base.conf"
     registry_read_probe "$TEST_DIR" "$CONF_DIR/models.conf"
-    for task in alpha.work alpha.claude_task; do
+    for task in direct.impl direct.test; do
         : > "$TEST_REGISTRY_READS"
         agents_resolve "$task" || fail "read-count task did not resolve: $task"
         read_count="$(wc -l < "$TEST_REGISTRY_READS")"
         [[ "$read_count" -eq 1 ]] \
             || fail "$task read the registry $read_count times; expected one read per resolve"
-        if [[ "$task" == alpha.work ]]; then
+        if [[ "$task" == direct.impl ]]; then
             [[ "$AGENT_FAMILY" == codex && "$AGENT_MODEL" == gpt-test && "$AGENT_EFFORT" == high ]] \
                 || fail "single-read resolve changed the Codex result"
         else
             [[ "$AGENT_FAMILY" == claude && "$AGENT_MODEL" == opus && "$AGENT_EFFORT" == max ]] \
-                || fail "single-read resolve changed the exact-task override"
+                || fail "single-read resolve changed the worker pass override"
         fi
     done
+    write_fixture "$TEST_DIR/base.conf"
+    printf '\n# %0150000d\n' 0 >> "$CONF_DIR/models.conf"
+    : > "$TEST_REGISTRY_READS"
+    _models_registry_scope --launch agents_resolve production.director \
+        || fail "the captured large registry did not resolve"
+    [[ "$AGENT_FAMILY:$AGENT_MODEL:$AGENT_EFFORT" == claude:opus:xhigh ]] \
+        || fail "the captured large registry changed the director profile"
+    [[ "$(wc -l < "$TEST_REGISTRY_READS")" -eq 1 ]] \
+        || fail "the large registry did not share its first read"
     echo "models_config single-read tests passed"
 )
 
@@ -170,22 +227,22 @@ PYTHON
     # The local save reads under the lock and returns the text it saved.
     [[ "$(wc -l < "$TEST_REGISTRY_READS")" -eq 1 ]] \
         || fail "the inherited editor must read the registry once for the local save: $(cat "$TEST_REGISTRY_READS")"
-    grep -q '^impl=gpt-test:medium$' "$CONF_DIR/models.conf" \
+    grep -q '^worker.implement=codex:gpt-test:medium, claude:opus:high$' "$CONF_DIR/models.conf" \
         || fail "the inherited editor did not publish its row"
 )
 
 test_registry_edit_refreshes_readers() (
     CONF_DIR="$TEST_DIR/edit-refresh"
     write_fixture "$TEST_DIR/base.conf"
-    agents_resolve alpha.work
+    agents_resolve direct.impl
     [[ "$AGENT_EFFORT" == high ]] || fail "edit fixture did not start at high effort"
     store_changed_effort() {
-        sed 's/^work=gpt-test:high$/work=gpt-test:medium/' < <(models_registry_text) \
+        sed 's/^worker.implement=codex:gpt-test:high$/worker.implement=codex:gpt-test:medium/' < <(models_registry_text) \
             > "$TEST_DIR/edited-registry.conf"
         models_registry_store "$TEST_DIR/edited-registry.conf" "test effort edit"
     }
     models_registry_edit store_changed_effort
-    agents_resolve alpha.work
+    agents_resolve direct.impl
     [[ "$AGENT_MODEL" == gpt-test && "$AGENT_EFFORT" == medium ]] \
         || fail "same-shell resolve kept registry values from before the edit"
     echo "models_config edit refresh tests passed"
@@ -195,16 +252,16 @@ test_changed_registry_file_refreshes_readers() (
     CONF_DIR="$TEST_DIR/first-registry"
     write_fixture "$TEST_DIR/base.conf"
     mkdir -p "$TEST_DIR/second-registry"
-    sed 's/^work=gpt-test:high$/work=gpt-test:medium/' "$TEST_DIR/base.conf" \
+    sed 's/^worker.implement=codex:gpt-test:high$/worker.implement=codex:gpt-test:medium/' "$TEST_DIR/base.conf" \
         > "$TEST_DIR/second-registry/models.conf"
-    agents_resolve alpha.work
+    agents_resolve direct.impl
     [[ "$AGENT_EFFORT" == high ]] || fail "first registry did not resolve high effort"
     CONF_DIR="$TEST_DIR/second-registry"
-    agents_resolve alpha.work
+    agents_resolve direct.impl
     [[ "$AGENT_MODEL" == gpt-test && "$AGENT_EFFORT" == medium ]] \
         || fail "same-shell resolve kept values from the previous registry file"
     CONF_DIR="$TEST_DIR/first-registry"
-    agents_resolve alpha.work
+    agents_resolve direct.impl
     [[ "$AGENT_MODEL" == gpt-test && "$AGENT_EFFORT" == high ]] \
         || fail "switching back to the first registry kept the second file's values"
     echo "models_config file refresh tests passed"
@@ -212,8 +269,8 @@ test_changed_registry_file_refreshes_readers() (
 
 test_spaced_keys_and_shell_quoting() (
     CONF_DIR="$TEST_DIR/spaced registry"
-    write_test_registry "$CONF_DIR/models.conf" assignments/direct=codex
-    sed 's/^direct=codex$/  direct = codex   # chosen family/' "$CONF_DIR/models.conf" > "$TEST_DIR/spaced.conf"
+    write_test_registry "$CONF_DIR/models.conf" roles/worker=codex:gpt-test:high
+    sed 's/^worker=codex:gpt-test:high$/  worker = codex:gpt-test:high   # chosen family/' "$CONF_DIR/models.conf" > "$TEST_DIR/spaced.conf"
     mv "$TEST_DIR/spaced.conf" "$CONF_DIR/models.conf"
     cat >> "$CONF_DIR/models.conf" <<'EOF'
 
@@ -233,7 +290,7 @@ test_editor_uses_matching_text_and_values_after_a_concurrent_edit() (
     CONF_DIR="$TEST_DIR/editor-base"
     write_fixture "$TEST_DIR/base.conf"
     cp "$CONF_DIR/models.conf" "$TEST_DIR/editor-before.conf"
-    sed 's/^work=gpt-test:high$/work=gpt-test:medium/' "$CONF_DIR/models.conf" > "$TEST_DIR/editor-peer.conf"
+    sed 's/^worker.implement=codex:gpt-test:high$/worker.implement=codex:gpt-test:medium/' "$CONF_DIR/models.conf" > "$TEST_DIR/editor-peer.conf"
     registry_read_probe "$TEST_DIR" "$CONF_DIR/models.conf"
     parser="$(declare -f _models_registry_parse)"
     eval "${parser/_models_registry_parse /test_original_registry_parse }"
@@ -245,7 +302,7 @@ test_editor_uses_matching_text_and_values_after_a_concurrent_edit() (
         models_registry_text > "$TEST_DIR/editor-source.conf"
         cmp "$TEST_DIR/editor-before.conf" "$TEST_DIR/editor-source.conf" \
             || fail "editor source text changed after the read"
-        [[ "$(_models_registry_get alpha.codex work)" == gpt-test:high ]] \
+        [[ "$(_models_registry_get roles worker.implement.model)" == codex:gpt-test:high ]] \
             || fail "editor validation read another generation"
     }
     models_registry_edit validate_editor_base
@@ -253,23 +310,26 @@ test_editor_uses_matching_text_and_values_after_a_concurrent_edit() (
     cmp "$TEST_DIR/editor-peer.conf" "$CONF_DIR/models.conf" || fail "editor replaced the concurrent edit"
 )
 
+test_resolve_reads_registry_once
+test_inherited_editor_writes_without_catalog_sync
+test_registry_edit_refreshes_readers
+test_changed_registry_file_refreshes_readers
+test_spaced_keys_and_shell_quoting
+test_editor_uses_matching_text_and_values_after_a_concurrent_edit
+
 test_model_families() (
-    # Keep these fixtures separate from the legacy mutation cases below. A
-    # generated family row may lag the cache until the next catalog sync.
     CONF_DIR="$TEST_DIR/families"
     # /default_models sources the resolver in a child; keep the freshness gate closed
     # so these effort-less cache fixtures exercise resolution alone.
     MODELS_CONFIG_TIER_ONLY=1
     export MODELS_CONFIG_TIER_ONLY
     write_test_registry "$CONF_DIR/models.conf" --replace-provided-sections \
-        assignments/launch=codex \
-        assignments/launch.claude=claude \
-        launch.codex/work=sol:xhigh \
-        launch.codex/bare=sol \
-        launch.codex/pinned=gpt-6.9-sol:high \
-        launch.codex/bad=sol:max \
-        launch.codex/undeclared=terra:high \
-        launch.claude/claude=haiku:high \
+        roles/worker.implement=codex:sol:xhigh \
+        roles/worker.test=codex:sol: \
+        roles/worker.fix=codex:gpt-6.9-sol:high \
+        roles/designer=codex:sol:max \
+        roles/design_reviewer=codex:terra:high \
+        roles/worker.review=claude:haiku:high \
         codex.agents/gpt-6.9-sol=high,max \
         codex.agents/gpt-6.10-sol=medium,high,xhigh \
         codex.agents/gpt-9-sol=high,max \
@@ -288,27 +348,27 @@ test_model_families() (
 ]}
 EOF
 
-    agents_resolve launch.work || fail "Codex model family did not resolve"
+    agents_resolve direct.impl || fail "Codex model family did not resolve"
     [[ "$AGENT_FAMILY" == codex && "$AGENT_MODEL" == gpt-6.10-sol && "$AGENT_EFFORT" == xhigh ]] \
         || fail "sol did not select the highest numeric visible version from the current cache"
     [[ "$(agents_codex_args)" == '-m gpt-6.10-sol -c model_reasoning_effort="xhigh"' ]] \
         || fail "Codex launch arguments did not use the resolved family slug"
-    agents_resolve launch.bare || fail "bare Codex model family did not resolve"
+    agents_resolve direct.test || fail "bare Codex model family did not resolve"
     [[ "$AGENT_MODEL" == gpt-6.10-sol && -z "$AGENT_EFFORT" ]] \
         || fail "bare family did not preserve the CLI's default effort"
-    agents_resolve launch.pinned || fail "full slug stopped resolving beside a family row"
+    agents_resolve direct.fix || fail "full slug stopped resolving beside a family row"
     [[ "$AGENT_MODEL" == gpt-6.9-sol && "$AGENT_EFFORT" == high ]] \
         || fail "full slug was upgraded to the newest family model"
 
-    assert_fails "family effort only supported by an older slug" agents_resolve launch.bad
-    stderr_out="$(agents_resolve launch.bad 2>&1 >/dev/null || true)"
+    assert_fails "family effort only supported by an older slug" agents_resolve design_roles.designer
+    stderr_out="$(agents_resolve design_roles.designer 2>&1 >/dev/null || true)"
     [[ "$stderr_out" == *"effort 'max' is not allowed"* ]] \
         || fail "invalid family effort was reported as an unknown model"
-    assert_fails "cache family absent from [codex.families]" agents_resolve launch.undeclared
+    assert_fails "cache family absent from [codex.families]" agents_resolve design_roles.reviewer
 
-    admin_output="$(bash "$SCRIPT_DIR/default_models.sh" launch)" \
+    admin_output="$(bash "$SCRIPT_DIR/default_models.sh" direct)" \
         || fail "/default_models could not display family assignments"
-    family_display="$(printf '%s\n' "$admin_output" | awk '$1 == "task=launch.work" { print }')"
+    family_display="$(printf '%s\n' "$admin_output" | awk '$1 == "task=direct.impl" { print }')"
     [[ "$family_display" == *" word=sol"* && "$family_display" == *" agent=gpt-6.10-sol "* ]] \
         || fail "/default_models did not display both the family word and its current slug"
 
@@ -334,16 +394,16 @@ EOF
             continue
         fi
         resolve_status=0
-        stderr_out="$(agents_resolve launch.work 2>&1 >/dev/null)" || resolve_status=$?
+        stderr_out="$(agents_resolve direct.impl 2>&1 >/dev/null)" || resolve_status=$?
         [[ "$resolve_status" -eq 1 && "$stderr_out" == *"$expected_error"* ]] \
             || fail "$cache_state cache did not refuse sol with the named recovery message: $stderr_out"
         if [[ "$expected_error" != "$no_model_message" && "$stderr_out" == *"no Codex model"* ]]; then
             fail "$cache_state cache was mistaken for a missing model"
         fi
-        agents_resolve launch.pinned || fail "full slug required a usable cache ($cache_state)"
+        agents_resolve direct.fix || fail "full slug required a usable cache ($cache_state)"
         [[ "$AGENT_MODEL" == gpt-6.9-sol && "$AGENT_EFFORT" == high ]] \
             || fail "offline full slug resolved incorrectly ($cache_state)"
-        agents_resolve launch.claude || fail "Claude alias required a Codex cache ($cache_state)"
+        agents_resolve direct.review || fail "Claude alias required a Codex cache ($cache_state)"
         [[ "$AGENT_MODEL" == haiku && "$AGENT_EFFORT" == high ]] \
             || fail "Claude family alias was not passed to its CLI"
         [[ "$cache_state" != unreadable ]] || chmod 600 "$CODEX_MODELS_CACHE_FILE"
@@ -373,8 +433,7 @@ EOF
                 absent-minimum) minimum=null; TEST_CLAUDE_VERSION=1.0.0 ;;
             esac
             write_test_registry "$CONF_DIR/models.conf" --replace-provided-sections \
-                assignments/launch=claude \
-                "launch.claude/work=$word:high" \
+                "roles/worker.implement=claude:$word:high" \
                 "claude.agents/$word=low,medium,high,max" \
                 "claude.families/$word=$word"
             if [[ "$catalog_case" != no-catalog ]]; then
@@ -404,7 +463,7 @@ EOF
             elif [[ "$catalog_case" == malformed-catalog ]]; then
                 printf '%s\n' '{invalid' > "$catalog_dir/a-current-cc.json"
             fi
-            PATH="$CLAUDE_CONFIG_DIR/bin:$PATH" agents_resolve launch.work \
+            PATH="$CLAUDE_CONFIG_DIR/bin:$PATH" agents_resolve direct.impl \
                 || fail "$catalog_case: $word did not resolve"
             [[ "$AGENT_FAMILY" == claude && "$AGENT_MODEL" == "$word" && "$AGENT_EFFORT" == high ]] \
                 || fail "$catalog_case: $word did not preserve its family word and effort"
@@ -425,16 +484,10 @@ test_family_repairs() (
     MODELS_CONFIG_TIER_ONLY=1
     export MODELS_CONFIG_TIER_ONLY
     write_test_registry "$CONF_DIR/models.conf" --replace-provided-sections \
-        assignments/direct=codex \
-        assignments/probe=codex \
-        assignments/dormant=claude \
-        direct.codex/impl=gpt-6.1-sol:xhigh \
-        direct.codex/review=gpt-6.1-sol:high \
-        direct.claude/impl=haiku:high \
-        direct.claude/review=haiku:max \
-        probe.codex/work=sol:high \
-        dormant.codex/work=gpt-6.1-sol:high \
-        dormant.claude/work=haiku:high \
+        'roles/worker.implement=codex:gpt-6.1-sol:xhigh, claude:haiku:high' \
+        'roles/worker.review=codex:gpt-6.1-sol:high, claude:haiku:max' \
+        roles/worker.test=codex:sol:high \
+        'roles/worker.fix=claude:haiku:high, codex:gpt-6.1-sol:high' \
         codex.agents/gpt-6.1-sol=high,xhigh,max \
         codex.agents/gpt-6.01-sol=high,xhigh,max \
         codex.families/sol=gpt-6.1-sol \
@@ -447,7 +500,7 @@ test_family_repairs() (
   {"slug":"gpt-7-sol","visibility":"list"}
 ]}
 EOF
-    agents_resolve probe.work || fail "incomplete newest release blocked the usable family model"
+    agents_resolve direct.test || fail "incomplete newest release blocked the usable family model"
     [[ "$AGENT_MODEL" == gpt-6.1-sol ]] \
         || fail "family selected a new release without a catalog row"
 
@@ -456,15 +509,14 @@ EOF
         read -r first_slug second_slug <<< "$slug_order"
         printf '{"models":[{"slug":"%s","visibility":"list"},{"slug":"%s","visibility":"list"}]}\n' \
             "$first_slug" "$second_slug" > "$CODEX_MODELS_CACHE_FILE"
-        agents_resolve probe.work || fail "equal-version family candidates did not resolve"
+        agents_resolve direct.test || fail "equal-version family candidates did not resolve"
         [[ "$AGENT_MODEL" == gpt-6.1-sol ]] \
             || fail "numeric version tie depended on cache order: $slug_order"
     done
 
     models_registry_text > "$TEST_DIR/family-row-before.conf"
-    awk '/^\[/ { editing = ($0 == "[direct.codex]") }
-         editing { sub(/^review=gpt-6.1-sol:high$/, "review=sol:max") }
-         { print }' "$TEST_DIR/family-row-before.conf" > "$TEST_DIR/family-row-expected.conf"
+    sed 's/^worker.review=codex:gpt-6.1-sol:high,/worker.review=codex:sol:max,/' \
+        "$TEST_DIR/family-row-before.conf" > "$TEST_DIR/family-row-expected.conf"
     bash "$SCRIPT_DIR/default_models.sh" direct.review sol:max > "$TEST_DIR/family-admin-output" \
         || fail "/default_models direct.review sol:max rejected a valid family edit"
     assert_registry_matches "$TEST_DIR/family-row-expected.conf" \
@@ -474,10 +526,9 @@ EOF
         || fail "stored family review row lost its effort"
 
     # The all-function command stores the word while preserving each effort.
-    awk '/^\[/ { codex_rows = ($0 ~ /^\[(direct|probe|dormant)\.codex\]$/) }
-         /^dormant=claude$/ { $0 = "dormant=codex" }
-         codex_rows { sub(/=gpt-6.1-sol:/, "=sol:") }
-         { print }' "$TEST_DIR/family-row-expected.conf" > "$TEST_DIR/family-sweep-expected.conf"
+    sed -e 's/^worker.implement=codex:gpt-6.1-sol:/worker.implement=codex:sol:/' \
+        -e 's/^worker.fix=claude:haiku:high, codex:gpt-6.1-sol:high$/worker.fix=codex:sol:high, claude:haiku:high/' \
+        "$TEST_DIR/family-row-expected.conf" > "$TEST_DIR/family-sweep-expected.conf"
     bash "$SCRIPT_DIR/default_models.sh" sol > "$TEST_DIR/family-admin-output" \
         || fail "/default_models sol rejected a valid family sweep"
     assert_registry_matches "$TEST_DIR/family-sweep-expected.conf" \
@@ -486,500 +537,31 @@ EOF
     [[ "$AGENT_MODEL" == gpt-6.1-sol && "$AGENT_EFFORT" == xhigh ]] \
         || fail "family sweep changed the implementation effort"
 
-    agents_set_assignment dormant claude
+    bash "$SCRIPT_DIR/default_models.sh" direct.fix haiku:high > "$TEST_DIR/family-admin-output"
+    write_test_registry "$CONF_DIR/models.conf" --update \
+        roles/worker.implement=claude:haiku:high roles/worker.test=claude:haiku:high \
+        roles/worker.review=codex:gpt-6.1-sol:max
     rm "$CODEX_MODELS_CACHE_FILE"
     no_model_message="the models cache could not be read: $CODEX_MODELS_CACHE_FILE"
-    admin_output="$(bash "$SCRIPT_DIR/default_models.sh" dormant)" \
+    admin_output="$(bash "$SCRIPT_DIR/default_models.sh" direct)" \
         || fail "missing cache blocked status for a function running on Claude"
-    dormant_display="$(printf '%s\n' "$admin_output" | awk '/^task=dormant.work family=codex /')"
+    dormant_display="$(printf '%s\n' "$admin_output" | awk '/^task=direct.fix family=codex /')"
     [[ "$dormant_display" == *"sol (unresolved: $no_model_message"* && "$dormant_display" == *"active=no"* ]] \
         || fail "status omitted the unresolved dormant family and its recovery reason: $admin_output"
-    [[ "$admin_output" == *"task=dormant.work family=claude agent=haiku effort=high active=yes"* \
-        && "$admin_output" == *"# current family: claude"* ]] \
+    [[ "$admin_output" == *"task=direct.fix family=claude agent=haiku effort=high active=yes"* \
+        && "$admin_output" == *"# current family: mixed"* ]] \
         || fail "unresolved Codex status stopped before the active Claude row"
-    agents_resolve dormant.work || fail "unresolved dormant family blocked a Claude launch"
+    agents_resolve direct.fix || fail "unresolved dormant family blocked a Claude launch"
     [[ "$AGENT_MODEL" == haiku ]] || fail "Claude launch used the dormant family"
-    admin_output="$(bash "$SCRIPT_DIR/default_models.sh" probe)" \
-        || fail "missing cache blocked status for an active family row"
-    [[ "$admin_output" == *"sol (unresolved: $no_model_message"* ]] \
-        || fail "active family status did not show its resolution failure"
+    write_test_registry "$CONF_DIR/models.conf" --update roles/worker.test=codex:sol:high
     resolve_status=0
-    stderr_out="$(agents_resolve probe.work 2>&1 >/dev/null)" || resolve_status=$?
+    stderr_out="$(agents_resolve direct.test 2>&1 >/dev/null)" || resolve_status=$?
     [[ "$resolve_status" -eq 1 && "$stderr_out" == *"$no_model_message"* ]] \
         || fail "a launch needing the unresolved family did not fail with the recovery reason"
     echo "models_config family repair tests passed"
 )
 
 test_family_repairs
-
-agents_resolve alpha.work
-[[ "$AGENT_FAMILY" == "codex" ]] || fail "codex family did not resolve"
-[[ "$AGENT_MODEL" == "gpt-test" ]] || fail "codex agent did not resolve"
-[[ "$AGENT_EFFORT" == "high" ]] || fail "codex effort did not resolve"
-
-agents_resolve alpha.claude_task
-[[ "$AGENT_FAMILY" == "claude" ]] || fail "exact-task override did not beat function assignment"
-[[ "$AGENT_MODEL" == "opus" && "$AGENT_EFFORT" == "max" ]] || fail "claude pair did not resolve"
-
-assert_fails "missing assignment" agents_resolve absent.work
-assert_fails "missing set section" agents_resolve missing_set.work
-assert_fails "missing sub-task row" agents_resolve alpha.absent
-assert_fails "unknown agent" agents_resolve bad_agent.work
-assert_fails "invalid effort" agents_resolve bad_effort.work
-assert_fails "empty effort" agents_resolve empty_effort.work
-
-agents_resolve literal.work
-[[ "$AGENT_FAMILY" == "codex" ]] || fail "regex-like exact-task key matched literal.work"
-[[ -z "$(_models_registry_get assignments literal.work)" ]] || fail "literal lookup matched literalxwork"
-[[ "$(_models_registry_get assignments literalxwork)" == "claude" ]] || fail "literal lookup missed literalxwork"
-
-agents_resolve bare.work
-[[ "$AGENT_MODEL" == "gpt-test" && -z "$AGENT_EFFORT" ]] || fail "bare agent did not produce empty effort"
-
-agents_resolve bare_catalog.work
-[[ "$AGENT_MODEL" == "gpt-bare" && -z "$AGENT_EFFORT" ]] || fail "empty-effort catalog agent did not resolve bare"
-assert_fails "effort on empty-effort catalog agent" agents_resolve bare_catalog_effort.work
-stderr_out="$(agents_resolve bare_catalog_effort.work 2>&1 >/dev/null || true)"
-[[ "$stderr_out" == *"effort 'high' is not allowed"* ]] || fail "empty-effort catalog agent with effort did not fail as an effort error"
-[[ "$stderr_out" != *"is not allowed for family"* ]] || fail "empty-effort catalog agent with effort failed as an unknown-agent error"
-
-before="$TEST_DIR/before.conf"
-models_registry_text | sed 's/[[:space:]]*#.*$//' > "$before"
-assert_fails "invalid assignment set" agents_set_assignment switchable claude
-assert_registry_matches "$before" || fail "rejected assignment changed the registry"
-
-before="$TEST_DIR/assignable-before.conf"
-expected="$TEST_DIR/assignable-expected.conf"
-models_registry_text | sed 's/[[:space:]]*#.*$//' > "$before"
-sed 's/^assignable=codex$/assignable=claude/' "$before" > "$expected"
-agents_set_assignment assignable claude
-assert_registry_matches "$expected" || fail "successful assignment changed rows other than its assignment"
-agents_resolve assignable.work
-[[ "$AGENT_FAMILY" == "claude" ]] || fail "updated assignment did not resolve to claude"
-[[ "$AGENT_MODEL" == "opus" && "$AGENT_EFFORT" == "max" ]] || fail "updated assignment resolved the wrong pair"
-
-before="$TEST_DIR/editable-before.conf"
-expected="$TEST_DIR/editable-expected.conf"
-models_registry_text | sed 's/[[:space:]]*#.*$//' > "$before"
-assert_fails "invalid row agent" agents_set_row editable.work nosuch:high
-assert_registry_matches "$before" || fail "rejected row agent changed the registry"
-assert_fails "invalid row effort" agents_set_row editable.work gpt-test:max
-assert_registry_matches "$before" || fail "rejected row effort changed the registry"
-awk '/^\[/ { editing = ($0 == "[editable.codex]") }
-     editing { sub(/^work=gpt-test:high([[:space:]]*#.*)?$/, "work=gpt-bare") }
-     { print }' "$before" > "$expected"
-agents_set_row editable.work gpt-bare
-assert_registry_matches "$expected" || fail "successful row edit changed rows other than its target"
-agents_resolve editable.work
-[[ "$AGENT_MODEL" == "gpt-bare" && -z "$AGENT_EFFORT" ]] || fail "updated row resolved the wrong pair"
-agents_set_row editable.work gpt-test:high
-assert_registry_matches "$before" || fail "row edit reversal changed registry rows"
-awk '/^\[/ { editing = ($0 == "[editable.codex]") }
-     editing && /^work=gpt-test:high([[:space:]]*#.*)?$/ { print "work=gpt\\bs:low"; next }
-     { print }' "$before" > "$expected"
-agents_set_row editable.work 'gpt\bs:low'
-assert_registry_matches "$expected" || fail "row edit did not preserve a literal backslash in the agent name"
-
-write_fixture "$TEST_DIR/base.conf"
-before="$TEST_DIR/infer-before.conf"
-expected="$TEST_DIR/infer-expected.conf"
-models_registry_text | sed 's/[[:space:]]*#.*$//' > "$before"
-
-# The agent names its own family: a claude agent edits the claude row even
-# though the function is assigned to codex, and reports the row as dormant.
-awk '/^\[/ { in_sec = ($0 == "[editable.claude]") }
-     in_sec && $0 == "work=opus:max" { print "work=opus:high"; next }
-     { print }' "$before" > "$expected"
-agents_set_row editable.work opus:high
-assert_registry_matches "$expected" || fail "cross-family row edit changed more than the claude row"
-[[ "$AGENT_ROW_FAMILY" == "claude" ]] || fail "cross-family row edit reported the wrong family"
-[[ "$AGENT_ROW_ACTIVE" == "no" ]] || fail "dormant row edit was not reported dormant"
-[[ "$AGENT_ROW_ACTIVE_FAMILY" == "codex" ]] || fail "dormant row edit reported the wrong active family"
-agents_resolve editable.work
-[[ "$AGENT_MODEL" == "gpt-test" && "$AGENT_EFFORT" == "high" ]] || fail "dormant row edit changed what the task resolves to"
-
-# Editing the active family's row reports it live.
-write_fixture "$TEST_DIR/base.conf"
-agents_set_row editable.work gpt-test:medium
-[[ "$AGENT_ROW_FAMILY" == "codex" ]] || fail "same-family row edit reported the wrong family"
-[[ "$AGENT_ROW_ACTIVE" == "yes" ]] || fail "active row edit was not reported live"
-agents_resolve editable.work
-[[ "$AGENT_EFFORT" == "medium" ]] || fail "active row edit did not change resolution"
-
-# An exact-task override decides liveness, not the function's assignment.
-write_fixture "$TEST_DIR/base.conf"
-agents_set_row alpha.claude_task opus:high
-[[ "$AGENT_ROW_FAMILY" == "claude" ]] || fail "override row edit wrote the wrong family"
-[[ "$AGENT_ROW_ACTIVE" == "yes" ]] || fail "exact-task override row was not reported live"
-
-write_fixture "$TEST_DIR/base.conf"
-before="$TEST_DIR/reject-before.conf"
-models_registry_text | sed 's/[[:space:]]*#.*$//' > "$before"
-
-assert_fails "agent in two catalogs" agents_set_row editable.work collide:low
-assert_registry_matches "$before" || fail "ambiguous agent changed the registry"
-stderr_out="$(agents_set_row editable.work collide:low 2>&1 >/dev/null || true)"
-[[ "$stderr_out" == *"more than one family"* ]] || fail "ambiguous agent did not fail as an ambiguity error"
-
-stderr_out="$(agents_set_row editable.work nosuch:high 2>&1 >/dev/null || true)"
-[[ "$stderr_out" == *"[codex.agents]"* && "$stderr_out" == *"[claude.agents]"* ]] \
-    || fail "unknown agent error did not list both catalogs"
-
-# A Claude agent cannot move a function that has only a Codex set.
-assert_fails "switching a Codex-only row to Claude" agents_set_row bare.work opus:high
-assert_registry_matches "$before" || fail "rejected Codex-only row edit changed the registry"
-stderr_out="$(agents_set_row bare.work opus:high 2>&1 >/dev/null || true)"
-[[ "$stderr_out" == *"'bare' runs only on codex: [bare.codex] is its only set."* ]] \
-    || fail "one-family row refusal did not name its only set"
-
-function_list="$(agents_list_function editable)"
-printf '%s\n' "$function_list" | grep -q '^task=editable.work family=codex agent=gpt-test effort=high active=yes tier=inherit$' \
-    || fail "active codex row was not marked active"
-printf '%s\n' "$function_list" | grep -q '^task=editable.work family=claude agent=opus effort=max active=no tier=-$' \
-    || fail "dormant claude row was not marked inactive"
-
-write_fixture "$TEST_DIR/list.conf"
-assignment_list="$(agents_list_assignments)"
-override_count="$(printf '%s\n' "$assignment_list" | awk '$1 == "task=override.work" { count++ } END { print count + 0 }')"
-[[ "$override_count" -eq 1 ]] || fail "exact-task override was listed $override_count times"
-printf '%s\n' "$assignment_list" | grep -q '^task=override.work family=claude ' \
-    || fail "exact-task override did not use the override family"
-
-# A bare family switches every [assignments] entry, exact-task overrides too.
-write_fixture "$TEST_DIR/switchall.conf"
-before="$TEST_DIR/switchall-before.conf"
-expected="$TEST_DIR/switchall-expected.conf"
-models_registry_text | sed 's/[[:space:]]*#.*$//' > "$before"
-sed -e 's/^one=codex$/one=claude/' \
-    -e 's/^one\.work=codex$/one.work=claude/' \
-    -e 's/^two=codex$/two=claude/' \
-    "$before" > "$expected"
-agents_set_all_assignments claude
-assert_registry_matches "$expected" || fail "switch-all changed rows other than the assignments"
-agents_resolve one.work
-[[ "$AGENT_FAMILY" == "claude" && "$AGENT_MODEL" == "opus" ]] || fail "switch-all did not move the exact-task override"
-agents_resolve two.work
-[[ "$AGENT_FAMILY" == "claude" ]] || fail "switch-all did not move a commented assignment"
-agents_set_all_assignments codex
-assert_registry_matches "$before" || fail "switch-all reversal changed registry rows"
-
-before="$TEST_DIR/switchall-reject.conf"
-models_registry_text | sed 's/[[:space:]]*#.*$//' > "$before"
-assert_fails "unknown family" agents_set_all_assignments nosuch
-assert_registry_matches "$before" || fail "unknown family changed the registry"
-stderr_out="$(agents_set_all_assignments nosuch 2>&1 >/dev/null || true)"
-[[ "$stderr_out" == *"Configured families"* ]] || fail "unknown family error did not list the families"
-
-# A function with no set in either family still rejects a whole switch;
-# codex-only functions in this fixture are pinned and do not cause it.
-write_fixture "$TEST_DIR/base.conf"
-before="$TEST_DIR/switchall-base.conf"
-models_registry_text | sed 's/[[:space:]]*#.*$//' > "$before"
-assert_fails "switch-all with a missing set" agents_set_all_assignments claude
-assert_registry_matches "$before" || fail "rejected switch-all changed the registry"
-stderr_out="$(agents_set_all_assignments claude 2>&1 >/dev/null || true)"
-[[ "$stderr_out" == *"missing [missing_set.claude]"* ]] \
-    || fail "switch-all refusal was not caused by the function with no set"
-
-# An agent change selects its family for every assignment.
-# Each row in that family uses the agent and keeps its effort.
-write_fixture "$TEST_DIR/model.conf"
-before="$TEST_DIR/model-before.conf"
-expected="$TEST_DIR/model-expected.conf"
-models_registry_text | sed 's/[[:space:]]*#.*$//' > "$before"
-sed -e 's/^one=claude$/one=codex/' \
-    -e 's/^one\.work=claude$/one.work=codex/' \
-    -e 's/^two=claude$/two=codex/' \
-    -e 's/^work=gpt-test:/work=gpt-new:/' \
-    -e 's/^bare=gpt-test$/bare=gpt-new/' \
-    "$before" > "$expected"
-agents_set_model gpt-new
-assert_registry_matches "$expected" || fail "agent sweep changed the wrong lines"
-[[ "$AGENT_SWEEP_FAMILY" == "codex" ]] || fail "agent sweep reported the wrong family"
-agents_resolve two.work
-[[ "$AGENT_FAMILY" == "codex" && "$AGENT_MODEL" == "gpt-new" && "$AGENT_EFFORT" == "medium" ]] \
-    || fail "agent sweep did not keep the row's effort"
-
-# The other family's rows follow the same rule.
-agents_set_model sonnet
-agents_resolve one.work
-[[ "$AGENT_FAMILY" == "claude" && "$AGENT_MODEL" == "sonnet" && "$AGENT_EFFORT" == "max" ]] \
-    || fail "claude agent sweep did not switch and keep effort"
-
-# A kept effort the agent's catalog lacks rejects the whole sweep.
-write_fixture "$TEST_DIR/model.conf"
-assert_fails "sweep to an agent missing a kept effort" agents_set_model gpt-low
-assert_registry_matches "$before" || fail "rejected agent sweep changed the registry"
-assert_fails "sweep with an effort" agents_set_model gpt-new:high
-assert_fails "sweep to an unknown agent" agents_set_model nosuch
-assert_registry_matches "$before" || fail "rejected agent sweep changed the registry"
-
-# Scoped to one function, only that function and its overrides move.
-sed -e 's/^one=claude$/one=codex/' \
-    -e 's/^one\.work=claude$/one.work=codex/' \
-    "$before" > "$expected"
-awk '/^\[/ { in_sec = ($0 == "[one.codex]") }
-     in_sec { sub(/=gpt-test/, "=gpt-new") }
-     { print }' "$expected" > "$expected.tmp" && mv "$expected.tmp" "$expected"
-agents_set_model gpt-new one
-assert_registry_matches "$expected" || fail "scoped agent sweep changed lines outside its function"
-assert_fails "scoped sweep of an unknown function" agents_set_model gpt-new absent
-
-AGENT_MODEL="gpt-test"
-AGENT_EFFORT="high"
-[[ "$(agents_codex_args)" == '-m gpt-test -c model_reasoning_effort="high"' ]] || fail "codex args with effort are wrong"
-AGENT_EFFORT=""
-[[ "$(agents_codex_args)" == "-m gpt-test" ]] || fail "codex args without effort are wrong"
-
-AGENT_MODEL="opus"
-AGENT_EFFORT="max"
-[[ "$(agents_claude_args)" == "--model opus --effort max" ]] || fail "claude args with effort are wrong"
-AGENT_EFFORT=""
-[[ "$(agents_claude_args)" == "--model opus" ]] || fail "claude args without effort are wrong"
-
-# Only a codex row gets a speed tier: Claude's fast mode bills extra usage.
-write_test_registry "$TEST_DIR/tier.conf" --replace-provided-sections \
-    assignments/tiered=codex \
-    assignments/tiered.claude_task=claude \
-    assignments/untiered=codex \
-    assignments/mistyped=codex \
-    tiered.codex/work=gpt-test:high \
-    tiered.claude/claude_task=opus:max \
-    tiered.options/codex_service_tier=fast \
-    untiered.codex/work=gpt-test:high \
-    mistyped.codex/work=gpt-test:high \
-    mistyped.options/codex_service_tier=fsat \
-    codex.agents/gpt-test=low,medium,high \
-    claude.agents/opus=low,medium,high,max
-write_fixture "$TEST_DIR/tier.conf"
-
-agents_resolve tiered.work
-[[ "$AGENT_SERVICE_TIER" == "fast" ]] || fail "codex row did not carry its function's tier"
-[[ "$(agents_codex_args)" == '-m gpt-test -c model_reasoning_effort="high" -c service_tier="fast"' ]] \
-    || fail "codex args did not carry the tier"
-agents_resolve tiered.claude_task
-[[ -z "$AGENT_SERVICE_TIER" ]] || fail "claude row carried a codex tier"
-agents_resolve untiered.work
-[[ -z "$AGENT_SERVICE_TIER" ]] || fail "a function without the key did not inherit the codex config"
-[[ "$(agents_codex_args)" == '-m gpt-test -c model_reasoning_effort="high"' ]] \
-    || fail "codex args named a tier the registry does not set"
-# Codex silently runs an unknown tier at standard speed, so a typo must stop here.
-assert_fails "unknown service tier" agents_resolve mistyped.work
-stderr_out="$(agents_resolve mistyped.work 2>&1 >/dev/null || true)"
-[[ "$stderr_out" == *"Allowed values: fast, flex, default"* ]] || fail "unknown tier error did not list the allowed values"
-
-# A claude task takes its launch account from a models.conf row, never from its name.
-write_test_registry "$TEST_DIR/account.conf" --replace-provided-sections \
-    assignments/own=claude \
-    assignments/rowed=claude \
-    assignments/plain=claude \
-    assignments/wrong=claude \
-    assignments/coded=codex \
-    own.claude/work=opus:max \
-    own.options/claude_account=caller \
-    rowed.claude/work=opus:max \
-    rowed.claude/other=opus:max \
-    rowed.options/claude_account=caller \
-    rowed.options/claude_account.other=workers \
-    plain.claude/work=opus:max \
-    wrong.claude/work=opus:max \
-    wrong.options/claude_account=mine \
-    coded.codex/work=gpt-test:high \
-    coded.options/claude_account=caller \
-    codex.agents/gpt-test=low,medium,high \
-    claude.agents/opus=low,medium,high,max
-write_fixture "$TEST_DIR/account.conf"
-
-agents_resolve own.work
-[[ "$AGENT_CLAUDE_ACCOUNT" == "caller" ]] || fail "a function's claude_account did not reach its row"
-agents_resolve rowed.work
-[[ "$AGENT_CLAUDE_ACCOUNT" == "caller" ]] || fail "a row without its own key did not take the function's account"
-agents_resolve rowed.other
-[[ "$AGENT_CLAUDE_ACCOUNT" == "workers" ]] || fail "a row's own claude_account did not beat the function's key"
-agents_resolve plain.work
-[[ "$AGENT_CLAUDE_ACCOUNT" == "workers" ]] || fail "a claude task with no claude_account did not take the workers pool"
-agents_resolve coded.work
-[[ -z "$AGENT_CLAUDE_ACCOUNT" ]] || fail "a codex task carried a claude account"
-assert_fails "unknown claude account" agents_resolve wrong.work
-stderr_out="$(agents_resolve wrong.work 2>&1 >/dev/null || true)"
-[[ "$stderr_out" == *"Allowed values: workers, caller"* ]] || fail "unknown account error did not list the allowed values"
-write_fixture "$TEST_DIR/tier.conf"
-
-# A codex row with no registry tier shows what ~/.codex/config.toml gives it.
-printf 'model = "gpt-test"\nservice_tier = "fast"\n\n[profiles.x]\nservice_tier = "flex"\n' > "$TEST_DIR/codex-fast.toml"
-assignment_list="$(CODEX_CONFIG_FILE="$TEST_DIR/codex-fast.toml" agents_list_assignments untiered)"
-[[ "$assignment_list" == *"task=untiered.work family=codex agent=gpt-test effort=high tier=inherit(fast)"* ]] \
-    || fail "inherited tier did not show the Codex config value"
-assignment_list="$(agents_list_assignments tiered)"
-[[ "$assignment_list" == *"task=tiered.work family=codex agent=gpt-test effort=high tier=fast"* ]] \
-    || fail "resolved listing did not show the registry tier"
-[[ "$assignment_list" == *"task=tiered.claude_task family=claude agent=opus effort=max tier=-"* ]] \
-    || fail "claude row showed a tier"
-
-# Setting the tier at each level. `resting` runs claude, so its tier is stored
-# and dormant; `clauded` has no codex set, so nothing is written for it.
-write_test_registry "$TEST_DIR/tierset.conf" --replace-provided-sections \
-    assignments/kept=codex \
-    assignments/bare=codex \
-    assignments/resting=claude \
-    assignments/clauded=claude \
-    kept.codex/work=gpt-test:high \
-    kept.codex/check=gpt-test:high \
-    kept.claude/work=opus:max \
-    kept.claude/check=opus:max \
-    'kept.options/other_flag=1    # another launch flag' \
-    'kept.options/codex_service_tier=flex    # tuned' \
-    bare.codex/work=gpt-test:high \
-    bare.claude/work=opus:max \
-    resting.codex/work=gpt-test:high \
-    resting.claude/work=opus:max \
-    clauded.claude/work=opus:max \
-    codex.agents/gpt-test=low,medium,high \
-    claude.agents/opus=low,medium,high,max
-write_fixture "$TEST_DIR/tierset.conf"
-before="$TEST_DIR/tierset-before.conf"
-expected="$TEST_DIR/tierset-expected.conf"
-models_registry_text | sed 's/[[:space:]]*#.*$//' > "$before"
-
-# A function without an options section gets one after its last row.
-awk '{ print }
-     $0 == "[bare.claude]" { in_sec = 1 }
-     in_sec && $0 == "work=opus:max" { print ""; print "[bare.options]"; print "codex_service_tier=fast"; in_sec = 0 }' \
-    "$before" > "$expected"
-agents_set_service_tier fast bare
-assert_registry_matches "$expected" || fail "function tier did not add its options row"
-agents_resolve bare.work
-[[ "$AGENT_SERVICE_TIER" == "fast" ]] || fail "function tier did not resolve"
-agents_set_service_tier inherit bare
-assert_registry_matches "$before" || fail "inherit did not clear the local tier row"
-
-# An existing key is replaced in place; inherit keeps the section's other flags.
-sed 's/^codex_service_tier=flex$/codex_service_tier=fast/' "$before" > "$expected"
-agents_set_service_tier fast kept
-assert_registry_matches "$expected" || fail "function tier changed rows other than its key"
-sed '/^codex_service_tier=flex/d' "$before" > "$expected"
-agents_set_service_tier inherit kept
-assert_registry_matches "$expected" || fail "inherit removed more than the tier key"
-[[ "$(_models_registry_get kept.options other_flag)" == "1" ]] || fail "inherit dropped another launch flag"
-
-# A row key beats its function's key; inherit on the row falls back to it.
-write_fixture "$TEST_DIR/tierset.conf"
-awk '{ print } /^codex_service_tier=flex/ { print "codex_service_tier.check=default" }' "$before" > "$expected"
-agents_set_service_tier default kept.check
-assert_registry_matches "$expected" || fail "row tier was not written after the section's last key"
-agents_resolve kept.check
-[[ "$AGENT_SERVICE_TIER" == "default" ]] || fail "row tier did not beat the function's tier"
-[[ "$(agents_turn_service_tier kept.check)" == "default" ]] || fail "turn tier missed the row override"
-[[ "$(agents_turn_service_tier kept)" == "flex" ]] || fail "unknown task did not use the function tier"
-printf 'service_tier = "fast"\n' > "$TEST_DIR/turn-codex-fast.toml"
-[[ "$(CODEX_CONFIG_FILE="$TEST_DIR/turn-codex-fast.toml" agents_turn_service_tier bare.work)" == "default" ]] \
-    || fail "empty turn tier inherited the Codex config"
-agents_resolve kept.work
-[[ "$AGENT_SERVICE_TIER" == "flex" ]] || fail "row tier leaked onto a sibling row"
-function_list="$(agents_list_function kept)"
-printf '%s\n' "$function_list" | grep -q '^task=kept.check family=codex agent=gpt-test effort=high active=yes tier=default$' \
-    || fail "row tier was not shown on its row"
-agents_set_service_tier inherit kept.check
-assert_registry_matches "$before" || fail "row inherit did not restore the file"
-
-# A function-level write clears the row keys beneath it.
-agents_set_service_tier default kept.check
-agents_set_service_tier fast kept
-agents_resolve kept.check
-[[ "$AGENT_SERVICE_TIER" == "fast" ]] || fail "function tier left a row key in charge"
-if grep -q '^codex_service_tier.check=' <(models_registry_text); then fail "function tier did not clear the row key"; fi
-
-# Every function at once: each function with a codex set, row keys cleared.
-write_fixture "$TEST_DIR/tierset.conf"
-agents_set_service_tier default kept.check
-agents_set_service_tier fast
-[[ "$AGENT_TIER_FUNCTIONS" == "kept bare resting" ]] || fail "every-function tier covered '$AGENT_TIER_FUNCTIONS'"
-for fn in kept bare resting; do
-    [[ "$(_models_registry_get "$fn.options" codex_service_tier)" == "fast" ]] || fail "every-function tier missed $fn"
-done
-if _models_config_has_section clauded.options; then fail "every-function tier wrote a function with no codex set"; fi
-if grep -q '^codex_service_tier.check=' <(models_registry_text); then fail "every-function tier did not clear a row key"; fi
-
-# A claude function keeps its tier dormant: stored, shown, never passed on.
-agents_resolve resting.work
-[[ "$AGENT_FAMILY" == "claude" && -z "$AGENT_SERVICE_TIER" ]] || fail "a claude function carried its dormant tier"
-function_list="$(agents_list_function resting)"
-printf '%s\n' "$function_list" | grep -q '^task=resting.work family=codex agent=gpt-test effort=high active=no tier=fast$' \
-    || fail "dormant tier was not shown on the codex row"
-sed '/^codex_service_tier=flex/d' "$before" > "$expected"
-agents_set_service_tier inherit
-assert_registry_matches "$expected" || fail "every-function inherit did not clear every key and emptied section"
-
-# Rejections leave the file alone.
-write_fixture "$TEST_DIR/tierset.conf"
-assert_fails "unknown tier word" agents_set_service_tier fsat kept
-assert_fails "tier for an unknown function" agents_set_service_tier fast absent
-assert_fails "tier for a function with no codex set" agents_set_service_tier fast clauded
-assert_fails "tier for an unknown row" agents_set_service_tier fast kept.absent
-assert_fails "tier for a three-segment task" agents_set_service_tier fast kept.work.x
-assert_fails "tier for an empty sub-task" agents_set_service_tier fast kept.
-assert_registry_matches "$before" || fail "a rejected tier changed the registry"
-
-# default_models.sh routes a tier word at each level and says whether it runs.
-admin_first_line() {
-    local output
-    output="$(CODEX_CONFIG_FILE="$CODEX_CONFIG_FILE" \
-        CODEX_MODELS_CACHE_FILE="$CODEX_MODELS_CACHE_FILE" \
-        CODEX_CATALOG_SYNC_STATE_FILE="$CODEX_CATALOG_SYNC_STATE_FILE" \
-        bash "$SCRIPT_DIR/default_models.sh" "$@")"
-    printf '%s' "${output%%$'\n'*}"
-}
-[[ "$(admin_first_line bare fast)" == "# set [bare.options] codex_service_tier=fast — live" ]] \
-    || fail "function tier message is wrong"
-[[ "$(admin_first_line resting.work flex)" == "# set [resting.options] codex_service_tier.work=flex — dormant: resting.work runs on claude. Make it live with: default_models.sh resting codex" ]] \
-    || fail "dormant row tier message is wrong"
-[[ "$(admin_first_line kept.check inherit)" == "# cleared kept.check's own tier — it follows [kept.options] codex_service_tier: flex" ]] \
-    || fail "row inherit message is wrong"
-[[ "$(admin_first_line fast)" == "# set codex_service_tier=fast for every function — dormant for resting: they run on claude" ]] \
-    || fail "every-function tier message is wrong"
-[[ "$(admin_first_line inherit)" == "# cleared every function's codex tier — codex rows follow ~/.codex/config.toml, which sets no service_tier" ]] \
-    || fail "every-function inherit message is wrong"
-assert_registry_matches "$expected" || fail "default_models.sh inherit did not clear every key"
-
-# `pace` takes the pacer's fresh decision, and default when it is stale or absent.
-write_test_registry "$TEST_DIR/pace.conf" --replace-provided-sections \
-    assignments/paced=codex \
-    paced.codex/work=gpt-test:high \
-    paced.options/codex_service_tier=pace \
-    codex.agents/gpt-test=low,medium,high \
-    claude.agents/opus=low,medium,high,max
-write_fixture "$TEST_DIR/pace.conf"
-CODEX_PACER_TIER_FILE="$TEST_DIR/pacer-tier"
-printf 'fast\n' > "$CODEX_PACER_TIER_FILE"
-agents_resolve paced.work
-[[ "$AGENT_SERVICE_TIER" == "fast" ]] || fail "pace did not take the pacer's fast"
-[[ "$(agents_list_assignments paced)" == *"task=paced.work family=codex agent=gpt-test effort=high tier=pace(fast)"* ]] \
-    || fail "pace did not show its current decision"
-touch -t 202001010000 "$CODEX_PACER_TIER_FILE"
-agents_resolve paced.work
-[[ "$AGENT_SERVICE_TIER" == "default" ]] || fail "a stale pacer decision was trusted"
-rm -f "$CODEX_PACER_TIER_FILE"
-agents_resolve paced.work
-[[ "$AGENT_SERVICE_TIER" == "default" ]] || fail "a missing pacer decision did not fall back to default"
-agents_set_service_tier default paced
-agents_set_service_tier pace paced
-[[ "$(_models_registry_get paced.options codex_service_tier)" == "pace" ]] || fail "pace could not be set"
-
-# Production has only a Claude set. Every-function switches keep it, while a
-# direct switch of production must refuse before changing a byte.
-write_test_registry "$TEST_DIR/production.conf" --replace-provided-sections \
-    assignments/ordinary=claude \
-    assignments/production=claude \
-    assignments/codex_only=codex \
-    ordinary.codex/work=gpt-old:high \
-    ordinary.claude/work=opus:high \
-    production.claude/director=opus:xhigh \
-    codex_only.codex/work=gpt-old:high \
-    codex.agents/gpt-old=low,medium,high \
-    codex.agents/gpt-test=low,medium,high \
-    claude.agents/opus=low,medium,high,xhigh \
-    claude.agents/sonnet=low,medium,high,xhigh
-
 admin() {
     CODEX_CONFIG_FILE="$CODEX_CONFIG_FILE" \
         CODEX_MODELS_CACHE_FILE="$CODEX_MODELS_CACHE_FILE" \
@@ -987,78 +569,222 @@ admin() {
         bash "$SCRIPT_DIR/default_models.sh" "$@"
 }
 
-assert_production_refusal() {
-    local output
-    models_registry_text > "$TEST_DIR/production-before.conf"
-    if output="$(admin "$@" 2>&1)"; then
-        fail "production switch unexpectedly succeeded: $*"
+test_canonical_profiles() (
+    CONF_DIR="$TEST_DIR/canonical"
+    mkdir -p "$CONF_DIR"
+    write_test_registry "$CONF_DIR/models.conf" --replace-section roles
+    cat >> "$CONF_DIR/models.conf" <<'EOF'
+
+[roles]
+unit=claude:opus:high
+unit.ops%231/na%2Eme%20%3D%20caf%C3%A9%25=codex:gpt-test:medium
+unit.na%2Eme%20%3D%20caf%C3%A9%25=claude:sonnet:max
+unit.single=claude:sonnet:high
+showrunner.ops%231=claude:opus:high
+showrunner.ops%25231=claude:sonnet:max
+worker.implement=codex:gpt-test:
+worker.test=codex:gpt-test:high
+
+[service_tiers]
+worker=flex
+worker.implement=fast
+EOF
+    cat > "$CONF_DIR/cli.conf" <<'EOF'
+interactive.family=claude
+interactive.claude.model=sonnet:high
+merge_branch.family=codex
+merge_branch.codex.model=gpt-test:medium
+merge_branch.codex.service_tier=default
+EOF
+    agents_resolve_profile 'unit.ops%231/na%2Eme%20%3D%20caf%C3%A9%25.model' unit.model 1
+    [[ "$AGENT_FAMILY:$AGENT_MODEL:$AGENT_EFFORT" == codex:gpt-test:medium ]] \
+        || fail "encoded unit profile did not resolve"
+    while read -r unique_name expected; do
+        agents_resolve_profile unit.east/single.model unit.model "$unique_name"
+        [[ "$AGENT_FAMILY:$AGENT_MODEL:$AGENT_EFFORT" == "$expected" ]] \
+            || fail "bare unit fallback did not match verified uniqueness"
+    done <<'EOF'
+1 claude:sonnet:high
+0 claude:opus:high
+EOF
+    agents_resolve_profile showrunner.ops%231.model
+    [[ "$AGENT_MODEL:$AGENT_EFFORT" == opus:high ]] || fail "literal hash profile did not resolve"
+    agents_resolve_profile showrunner.ops%25231.model
+    [[ "$AGENT_MODEL:$AGENT_EFFORT" == sonnet:max ]] || fail "literal percent profile collided with the hash profile"
+    agents_resolve direct.impl
+    [[ "$(agents_codex_args)" == '-m gpt-test -c service_tier="fast"' ]] \
+        || fail "implement did not preserve native effort or its pass tier"
+    agents_resolve_profile worker.implement.model
+    [[ "$(agents_codex_args)" == '-m gpt-test -c service_tier="fast"' ]] \
+        || fail "the worker pass profile did not resolve without a default key"
+    agents_resolve direct.test
+    [[ "$AGENT_SERVICE_TIER" == flex ]] || fail "test did not inherit the worker tier"
+    output="$(agents_list_assignments)"
+    [[ "$output" == *'task=cli.merge_branch family=codex agent=gpt-test effort=medium tier=default'* ]] \
+        || fail "canonical CLI selection did not appear in assignment status"
+    output="$(agents_list_function production)"
+    [[ "$output" == *'task=production.director family=claude agent=opus effort=high'* ]] \
+        || fail "canonical unit default did not appear in function status"
+
+    cp "$CONF_DIR/models.conf" "$CONF_DIR/before-production-refusal.conf"
+    while read -r task model; do
+        if output="$(admin "$task" "$model" 2>&1)"; then
+            fail "a production edit selected Codex: $task"
+        fi
+        [[ "$output" == 'ERROR: units and showrunners start only on Claude until the pilot ends' ]] \
+            || fail "the production edit gave the wrong error: $output"
+    done <<'EOF'
+production gpt-test
+production.director gpt-test:medium
+EOF
+    cmp "$CONF_DIR/before-production-refusal.conf" "$CONF_DIR/models.conf" \
+        || fail "the production edit changed the registry"
+)
+test_canonical_profiles
+
+test_cli_family_switch() (
+    local checkout="$1" output
+    cp "$CONF_DIR/models.conf" "$checkout/models-before-cli.conf"
+    cat >> "$CONF_DIR/cli.conf" <<'EOF'
+merge_branch.claude.model=opus:high
+merge_branch.claude.model.west=opus:bad
+EOF
+    cp "$CONF_DIR/cli.conf" "$checkout/cli-invalid.conf"
+    if output="$(admin cli claude 2>&1)"; then
+        fail "the CLI family switch accepted an invalid host model"
     fi
-    [[ "${output%%$'\n'*}" == "ERROR: 'production' runs only on claude: [production.claude] is its only set." ]] \
-        || fail "production switch gave the wrong error: $output"
-    assert_registry_matches "$TEST_DIR/production-before.conf" \
-        || fail "rejected production switch changed the registry: $*"
-}
+    [[ "$output" == *"effort 'bad' is not allowed for agent 'opus'"* ]] \
+        || fail "the CLI family switch gave the wrong model error: $output"
+    cmp "$checkout/cli-invalid.conf" "$CONF_DIR/cli.conf" || fail "the refused switch changed CLI choices"
+    cp "$checkout/cli-before.conf" "$CONF_DIR/cli.conf"
+    sed 's/^interactive.family=codex$/interactive.family=claude/' "$CONF_DIR/cli.conf" > "$checkout/cli-input.conf"
+    cp "$checkout/cli-input.conf" "$CONF_DIR/cli.conf"
+    output="$(admin cli codex)" || fail "the CLI family switch failed"
+    cmp "$checkout/cli-before.conf" "$CONF_DIR/cli.conf" || fail "the CLI family switch changed unrelated settings"
+    cmp "$checkout/models-before-cli.conf" "$CONF_DIR/models.conf" || fail "the CLI family switch changed models.conf"
+    [[ "$output" == *'task=cli.interactive family=codex agent=gpt-test effort=high'* ]] \
+        || fail "the CLI family switch did not report the saved family"
+    output="$(admin cli claude)" || fail "the reverse CLI family switch failed"
+    cmp "$checkout/cli-input.conf" "$CONF_DIR/cli.conf" || fail "the switch changed a tool without a target model"
+    [[ "$output" == *'# kept cli.merge_branch on codex: no claude pair for cli.merge_branch'* ]] \
+        || fail "the CLI family switch did not report the kept tool"
+    admin cli codex >/dev/null || fail "the second CLI family switch failed"
+)
 
-write_fixture "$TEST_DIR/production.conf"
-admin_output="$(admin codex)"
-[[ "$admin_output" == *$'# switched every function to codex\n# kept production on claude: its only set'* ]] \
-    || fail "family switch did not report kept production after switched line"
-[[ "$admin_output" == *"# kept codex_only on codex: its only set"* ]] \
-    || fail "family switch did not report kept Codex-only function"
-[[ "$(_models_registry_get assignments ordinary)" == "codex" ]] || fail "family switch missed ordinary"
-[[ "$(_models_registry_get assignments production)" == "claude" ]] || fail "family switch moved production"
-[[ "$(_models_registry_get assignments codex_only)" == "codex" ]] || fail "family switch moved Codex-only function"
-agents_resolve production.director
-[[ "$AGENT_FAMILY" == "claude" && "$AGENT_MODEL" == "opus" && "$AGENT_EFFORT" == "xhigh" ]] \
-    || fail "family switch changed production director"
-
-write_fixture "$TEST_DIR/production.conf"
-admin_output="$(admin gpt-test)"
-[[ "$admin_output" == *$'# switched every function to gpt-test (codex), efforts kept\n# kept production on claude: its only set'* ]] \
-    || fail "agent sweep did not report kept production after switched line"
-[[ "$admin_output" == *"# kept codex_only on codex: its only set"* ]] \
-    || fail "agent sweep did not report kept Codex-only function"
-agents_resolve ordinary.work
-[[ "$AGENT_FAMILY" == "codex" && "$AGENT_MODEL" == "gpt-test" && "$AGENT_EFFORT" == "high" ]] \
-    || fail "agent sweep did not switch ordinary"
-agents_resolve production.director
-[[ "$AGENT_FAMILY" == "claude" && "$AGENT_MODEL" == "opus" && "$AGENT_EFFORT" == "xhigh" ]] \
-    || fail "agent sweep changed production director"
-agents_resolve codex_only.work
-[[ "$AGENT_FAMILY" == "codex" && "$AGENT_MODEL" == "gpt-old" && "$AGENT_EFFORT" == "high" ]] \
-    || fail "agent sweep changed Codex-only row"
-
-write_fixture "$TEST_DIR/production.conf"
-assert_production_refusal production codex
-assert_production_refusal production gpt-test
-assert_production_refusal production.director gpt-test:xhigh
-
-admin_output="$(admin production.director sonnet:xhigh)"
-[[ "$admin_output" == *"# updated [production.claude] production.director — live"* ]] \
-    || fail "director row edit did not report a live Claude row"
-agents_resolve production.director
-[[ "$AGENT_FAMILY" == "claude" && "$AGENT_MODEL" == "sonnet" && "$AGENT_EFFORT" == "xhigh" ]] \
-    || fail "director row edit did not resolve sonnet:xhigh"
-
-test_registry_edit_refreshes_readers
-test_changed_registry_file_refreshes_readers
-test_resolve_reads_registry_once
-test_inherited_editor_writes_without_catalog_sync
-test_spaced_keys_and_shell_quoting
-test_editor_uses_matching_text_and_values_after_a_concurrent_edit
-
-write_test_registry "$CONF_DIR/models.conf" --update assignments/cli=codex
-cat > "$CONF_DIR/cli.conf" <<'EOF'
-# agent: codex
-merge_branch.codex.model=gpt-test:high
+test_cli_family_switch_uses_the_refreshed_catalog() (
+    local checkout="$TEST_DIR/cli-family-refresh" output
+    export CONF_DIR="$checkout/config" XDG_STATE_HOME="$checkout/state"
+    export CODEX_CONFIG_FILE="$checkout/codex.toml" CODEX_MODELS_CACHE_FILE="$checkout/models.json"
+    export CODEX_CATALOG_SYNC_STATE_FILE="$checkout/last_success"
+    unset MODELS_LAUNCH_CONFIGURATION MODELS_REGISTRY_EDIT_BASE
+    write_test_registry "$CONF_DIR/models.conf" --replace-section roles roles/unit=claude:opus:high
+    cat > "$CONF_DIR/cli.conf" <<'EOF'
+# one of: claude, codex
+interactive.family=claude
 
 # agent: claude
-merge_branch.claude.model=sonnet:high
+interactive.claude.model=opus:high
+
+# agent: codex
+interactive.codex.model=gpt-refresh-fixture:medium
 EOF
-admin_output="$(admin cli)"
-[[ "$admin_output" == *"task=cli.merge_branch family=codex agent=gpt-test effort=high active=yes"* ]] \
-    || fail "CLI status did not read the active model from cli.conf"
-[[ "$admin_output" == *"task=cli.merge_branch family=claude agent=sonnet effort=high active=no"* ]] \
-    || fail "CLI status did not show the dormant model from cli.conf"
+    git -C "$checkout" init -q --template=
+    git -C "$checkout" add config
+    git -C "$checkout" -c user.name=Fixture -c user.email=fixture@example.invalid \
+        -c core.hooksPath=/dev/null -c commit.gpgsign=false commit -qm 'Seed CLI settings for catalog refresh'
+    printf '%s\n' 'model = "gpt-refresh-fixture"' > "$CODEX_CONFIG_FILE"
+    printf '%s\n' '{"models":[{"slug":"gpt-refresh-fixture","visibility":"list","supported_reasoning_levels":[{"effort":"medium"}]}]}' \
+        > "$CODEX_MODELS_CACHE_FILE"
+    export MODELS_REGISTRY_EDIT_BASE
+    MODELS_REGISTRY_EDIT_BASE="$(MODELS_CONFIG_TIER_ONLY=1 "$SCRIPT_DIR/../lib/py" - "$SCRIPT_DIR/../.." <<'PYTHON'
+import os, sys
+with open(sys.argv[1] + "/scripts/lib/package_root.py") as package_root: exec(package_root.read(), {"__file__": package_root.name})
+from scripts.lib.models_registry import edit_base
+print(edit_base(os.environ).environment({})["MODELS_REGISTRY_EDIT_BASE"])
+PYTHON
+    )"
+    output="$(admin cli codex)" || fail "the CLI family switch rejected the model from refresh"
+    grep -Fxq 'interactive.family=codex' "$CONF_DIR/cli.conf" || fail "the CLI family switch did not save the family"
+    [[ "$output" == *'task=cli.interactive family=codex agent=gpt-refresh-fixture effort=medium active=yes'* ]] \
+        || fail "the CLI status did not show the model from refresh: $output"
+)
+test_cli_family_switch_uses_the_refreshed_catalog
+
+test_approved_role_writes() (
+    local checkout="$TEST_DIR/approved-roles"
+    export CONF_DIR="$checkout/config" XDG_STATE_HOME="$checkout/state"
+    mkdir -p "$CONF_DIR"
+    unset MODELS_LAUNCH_CONFIGURATION MODELS_REGISTRY_EDIT_BASE
+    cat > "$CONF_DIR/models.conf" <<'EOF'
+[roles]
+unit=claude:opus:high
+showrunner=claude:opus:high
+worker=codex:gpt-test:high, claude:opus:high
+designer=codex:gpt-test:medium
+design_reviewer=codex:gpt-test:medium
+
+[codex.agents]
+gpt-test=low,medium,high
+
+[claude.agents]
+opus=low,medium,high
+sonnet=low,medium,high
+EOF
+    admin direct claude > "$CONF_DIR/status"
+    grep -Fx 'worker=claude:opus:high, codex:gpt-test:high' "$CONF_DIR/models.conf" \
+        || fail "the family switch did not reorder the worker row"
+    admin design_roles claude > "$CONF_DIR/status"
+    grep -F '# kept [roles] designer on codex: no claude pair for design_roles.designer' "$CONF_DIR/status" \
+        || fail "a role with one entry must keep its family when the switch names no model"
+    admin design_roles.designer sonnet:high > "$CONF_DIR/status"
+    grep -Fx 'designer=claude:sonnet:high, codex:gpt-test:medium' "$CONF_DIR/models.conf" \
+        || fail "the named model switch did not retain the previous entry"
+    if admin production.director gpt-test:high > "$CONF_DIR/status" 2>&1; then
+        fail "the unit default changed during the Codex pilot"
+    fi
+    grep -Fxq 'unit=claude:opus:high' "$CONF_DIR/models.conf" || fail "the unit default changed"
+    admin production.showrunner gpt-test:high > "$CONF_DIR/status"
+    grep -Fxq 'showrunner=codex:gpt-test:high, claude:opus:high' "$CONF_DIR/models.conf" \
+        || fail "the named model move did not add the showrunner's Codex entry"
+    admin direct.test flex > "$CONF_DIR/status"
+    grep -Fx '[service_tiers] worker.test=flex' < <(registry_records < "$CONF_DIR/models.conf") \
+        || fail "the tier edit did not write the approved section"
+
+    cat > "$CONF_DIR/cli.conf" <<'EOF'
+# one of: claude, codex
+interactive.family=codex
+
+# agent: codex
+interactive.codex.model=gpt-test:high
+
+# agent: claude
+interactive.claude.model=opus:high
+
+# one of: claude, codex
+merge_branch.family=codex
+
+# agent: codex
+merge_branch.codex.model=gpt-test:medium
+
+# one of: claude, codex
+hand_made.family=claude
+
+# agent: claude
+hand_made.claude.model=opus:high
+EOF
+    git -C "$checkout" init -q --template=
+    git -C "$checkout" add config
+    git -C "$checkout" -c user.name=Fixture -c user.email=fixture@example.invalid \
+        -c core.hooksPath=/dev/null -c commit.gpgsign=false commit -qm 'Seed approved CLI settings'
+    cp "$CONF_DIR/cli.conf" "$checkout/cli-before.conf"
+    admin claude > "$checkout/status"
+    cmp "$checkout/cli-before.conf" "$CONF_DIR/cli.conf" || fail "a role family change changed CLI choices"
+    admin cli.interactive opus:high > "$checkout/status"
+    cmp "$checkout/cli-before.conf" "$CONF_DIR/cli.conf" || fail "an unchanged model changed CLI choices"
+    test_cli_family_switch "$checkout"
+    admin cli.merge_branch fast > "$checkout/status"
+    grep -Fxq 'merge_branch.codex.service_tier=fast' "$CONF_DIR/cli.conf" || fail "the CLI tier was not saved"
+)
+test_approved_role_writes
 
 echo "models_config tests passed"

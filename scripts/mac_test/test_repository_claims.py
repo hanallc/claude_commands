@@ -32,7 +32,7 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parents[1]
 
 from scripts.mac_test import eligibility, claim_state, mac_test, offload
-from scripts.mac_test.offload_test_support import split_mac_run_command
+from scripts.mac_test.offload_test_support import hold_fixture_offload_folder, split_mac_run_command
 from scripts.build_hold import owning_session as session_owner
 from scripts.build_targets import targets
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, config_environment, write_config_fixture
@@ -132,7 +132,7 @@ class RepositoryClaimTests(unittest.TestCase):
         self.common = {}
         self.dead = set()
         settings = (
-            "offload=on\nci_repo=\nblock_hours=4\nblock_max_hours=48\n"
+            "ci_repo=\nblock_hours=4\nblock_max_hours=48\n"
             "mirror_root=~/.local/state/mac-test/test-mirror\n"
             "block_warn_minutes=15\ngh_timeout_s=1\nclaim_idle_minutes=15\n"
             "claim_poll_seconds=60\nconnect_timeout_s=1\nprobe_timeout_s=1\n"
@@ -147,7 +147,10 @@ class RepositoryClaimTests(unittest.TestCase):
         _ = registry.write_text(
             "targets=mac,linux,natedev\nkind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac.conf\n"
             + "kind.linux=ssh\nplatform.linux=linux\nsettings.linux=linux.conf\n"
-            + "kind.natedev=local\nplatform.natedev=linux\n" + UNREACHABLE_WAIT_FIXTURE
+            + "kind.natedev=local\nplatform.natedev=linux\n"
+            + "enabled.mac=on\nenabled.linux=on\nenabled.natedev=on\n"
+            + "lanes.mac.hana=1\nlanes.mac.project=1\nlanes.mac.claude_commands=1\n"
+            + "lanes.linux.project=1\nlanes.linux.other=1\n" + UNREACHABLE_WAIT_FIXTURE
         )
         private = copies_environment(self.root)
         _ = shutil.copy2(Path(private["CONF_DIR"]) / "build_folders.conf", self.root / "build_folders.conf")
@@ -258,6 +261,7 @@ class RepositoryClaimTests(unittest.TestCase):
                 for claim in mac_test.read_claims(mac_test.state_paths(target))}
 
     def test_origin_forms_and_clone_names_share_repository_capacity(self) -> None:
+        _ = write_config_fixture(self.root / "build_targets.conf", "lanes.mac-linux.hana=1\n")
         main = self.repository("hana", "git@GitHub.com:Nate/Hana.git")
         clone = self.repository("tmp/phase-copy", "https://github.com/nate/hana/")
         linked = self.repository("worktrees/feature", "ssh://git@github.com:22/nate/hana.git", main)
@@ -275,6 +279,7 @@ class RepositoryClaimTests(unittest.TestCase):
         paths = mac_test.state_paths("mac")
         for worktree, pid, expected in ((main, 101, 0), (clone, 102, 11)):
             args = self.arguments("mac", worktree, pid)
+            args.claim_id = f"{mac_test.MAC_LINUX_CLAIM_ID_PREFIX}{pid}"
             mirror = claim_state.mac_repository_identity(args.worktree)
             assert isinstance(mirror, claim_state.ResolvedMacMirror)
             saved = mirror.claim_repository()
@@ -288,9 +293,11 @@ class RepositoryClaimTests(unittest.TestCase):
             else:
                 self.assertIsInstance(result, mac_test.ClaimBusy)
 
-        self.assertEqual(self.claim("mac", linked, 103)[0], 11)
+        self.assertEqual(self.claim("mac", linked, 103)[0], 0)
+        self.assertEqual(self.claim("mac", clone, 102)[0], 11)
         self.assertNotIn("slot", self.claims("mac")[101])
         self.release("mac", 101)
+        self.release("mac", 103)
         self.assertEqual(self.claim("mac", clone, 102), (0, "claimed\n"))
 
     def test_saved_github_key_in_mixed_case_still_holds_capacity(self) -> None:
@@ -464,7 +471,6 @@ class RepositoryClaimTests(unittest.TestCase):
             self.assertEqual(len(path.parts), 6)
             self.assertEqual(path.name, f"linux-s{slot}")
             self.assertNotIn("..", path.parts)
-        self.assertEqual(offload.remote_mirror(first_id), ".local/state/mac-test/test-mirror/project")
 
     def test_invalid_legacy_numbers_never_confirm_a_claim(self) -> None:
         for output in ("claimed\nslot: 0\n", "claimed\nslot: -1\n", "claimed\nslot: x\n",
@@ -482,7 +488,9 @@ class RepositoryClaimTests(unittest.TestCase):
             self.fail("The repository must have a known identity")
         self.assertEqual(identity.name, ".claude")
         self.assertEqual(identity.key, "https://github.com/nate/claude_commands")
-        self.assertEqual(offload.remote_mirror(identity), ".local/state/mac-test/test-mirror/.claude")
+        saved = claim_state.mac_repository_identity(str(root))
+        assert isinstance(saved, claim_state.MacMirrorIdentity)
+        self.assertEqual(saved.mirror_name, ".claude")
         paths = mac_test.state_paths("mac")
         path = paths.claims / ".claude.json"
         path.parent.mkdir(parents=True)
@@ -517,12 +525,14 @@ class RepositoryClaimTests(unittest.TestCase):
         registry = self.root / "build_targets.conf"
         _ = registry.write_text(registry.read_text().replace(
             "targets=mac,linux,natedev", "targets=mac,linux,darwin,natedev")
-            + "kind.darwin=ssh\nplatform.darwin=macos\nsettings.darwin=mac.conf\n")
+            + "kind.darwin=ssh\nplatform.darwin=macos\nsettings.darwin=mac.conf\n"
+            + "enabled.darwin=on\nlanes.darwin.project=1\n")
         root = self.repository("project", "https://github.com/nate/project.git")
         identity = eligibility.repository_identity(root)
         if not isinstance(identity, eligibility.KnownRepository):
             self.fail("The repository must have a known identity")
-        self.assertEqual(offload.remote_mirror(identity, "darwin"), ".local/state/mac-test/test-mirror/project")
+        with self.assertRaisesRegex(ValueError, "needs a fixed folder holder"):
+            _ = offload.remote_mirror(identity, "darwin")
         self.assertEqual(self.claim("darwin", root, 101)[0], 0)
         self.assertEqual(self.claim("darwin", root, 102)[0], 11)
         saved = claim_state.mac_repository_identity(str(root))
@@ -536,7 +546,9 @@ class RepositoryClaimTests(unittest.TestCase):
 
     def test_target_state_includes_each_repository_claim(self) -> None:
         registry = self.root / "build_targets.conf"
-        _ = registry.write_text(registry.read_text().replace('targets=mac,linux,', 'targets=mac,linux-one,').replace('.linux=', '.linux-one=').replace('=linux.conf', '=linux-one.conf'))
+        _ = registry.write_text(registry.read_text().replace('targets=mac,linux,', 'targets=mac,linux-one,')
+                                .replace('.linux=', '.linux-one=').replace('.linux.', '.linux-one.')
+                                .replace('=linux.conf', '=linux-one.conf'))
         _ = (self.root / "linux.conf").rename(self.root / "linux-one.conf")
         root = self.repository("project", "https://github.com/nate/project.git")
         other = self.repository("other", "https://github.com/nate/other.git")
@@ -551,6 +563,7 @@ class RepositoryClaimTests(unittest.TestCase):
             self.assertEqual(len(state.jobs), 2)
 
     def test_mac_skip_keeps_legacy_filters_when_linux_filter_support_expands(self) -> None:
+        hold_fixture_offload_folder(self, self.root / "build/hana/mac")
         identity = eligibility.KnownRepository("hana", "https://github.com/nate/hana")
         settings = self.root / "mac.conf"
         _ = write_config_fixture(settings, settings.read_text() + "mac_skip.hana=test(gpu)\n",

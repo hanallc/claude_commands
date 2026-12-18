@@ -30,6 +30,7 @@ from scripts.direct import progress_history
 from scripts.lib import models_registry
 from scripts.lib.test_models_registry import write_registry
 from scripts.production.cli_fixture import invoke_cli
+from scripts.production.staff_test_support import write_staff_launch_accounts
 from scripts.production import session_staff, staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, fixture_worker, isolated_staff_file
 
@@ -105,6 +106,7 @@ class LauncherFixture(unittest.TestCase):
 
     def prepare_project(self, branch: str, prompt_name: str, prompt: str,
                         configuration: Sequence[str], registry: str) -> None:
+        write_staff_launch_accounts(self.root)
         self.history_dir = self.root / "history"
         self.working_dir = self.root / "project"
         self.working_dir.mkdir()

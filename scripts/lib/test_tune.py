@@ -4,20 +4,21 @@ from __future__ import annotations
 from contextlib import chdir, redirect_stderr, redirect_stdout
 import io
 import os
+import platform
 from pathlib import Path
 import fcntl
 import shlex
 import subprocess
 import sys
 import time
-from typing import override
+from typing import cast, override
 import unittest
 from unittest import mock
 
-from scripts.lib import conf, live_settings, main_publish, main_push_lock, models_registry, tune, waiting_rows
+from scripts.lib import conf, live_settings, mac_wake, main_publish, main_push_lock, models_registry, tune, waiting_rows
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_main_publish import PublicationTestCase, pending_rows
-from scripts.production import promotion, staff
+from scripts.production import change_review, promotion, staff
 
 SCRIPT = Path(__file__).with_name("tune.py")
 
@@ -36,6 +37,8 @@ MAP_HEADER = "# Map a showrunner or unit to the producer it reports to.\n"
 class TuneTests(PublicationTestCase):
     @override
     def setUp(self) -> None:
+        # A terminal run has no agent session; a test that needs one sets it.
+        self.repository.env.update({"CLAUDE_CODE_SESSION_ID": "", "CODEX_THREAD_ID": ""})
         (self.repository.home / ".claude").symlink_to(self.repository.checkout, target_is_directory=True)
         for name in ("basedpyright", "pytest", "cargo"):
             program = self.repository.programs / name
@@ -80,26 +83,6 @@ class TuneTests(PublicationTestCase):
             repo.config.read_bytes(), repo.config.stat().st_mtime_ns,
             (repo.checkout / ".git/index").read_bytes(),
         )
-
-    def test_only_a_saved_guest_key_prints_the_hana_image_notice(self) -> None:
-        source = self.repository.checkout / 'hana_aws.conf'
-        _ = source.write_text('host=fixture-hana\nenabled=on\nspot_max_usd_per_hour=0.35\n')
-        for key, saved, expected in (
-            ('host', live_settings.StagedSave('fixture-hana', 1), 1),
-            ('enabled', live_settings.StagedSave('off', 1), 1),
-            ('spot_max_usd_per_hour', live_settings.StagedSave('0.25', 2), 0),
-            ('enabled', live_settings.UnchangedSave(), 0),
-        ):
-            with (self.subTest(key=key, saved=saved), mock.patch.object(conf, 'path', return_value=source),
-                    mock.patch.object(main_publish, 'checkout_of', return_value=self.repository.checkout),
-                    mock.patch.object(live_settings, 'stage_save', return_value=saved),
-                    mock.patch.object(live_settings, 'start_readers', return_value=[]),
-                    mock.patch.object(live_settings, 'write_mac', return_value='Mac updated'),
-                    redirect_stdout(io.StringIO()) as output):
-                args = tune.RequestedValueChange(file='hana_aws', key=key, value='on')
-                self.assertEqual(tune.change(args), 0)
-            self.assertEqual(output.getvalue().splitlines().count(
-                'The Hana image is now stale. Build and register a current Hana image.'), expected)
 
     def test_invalid_file_key_value_or_empty_approval_refuses_without_changing_anything(self) -> None:
         repo = self.repository
@@ -155,6 +138,7 @@ class TuneTests(PublicationTestCase):
         message = repo.git(repo.checkout, "log", "-1", "--format=%B")
         self.assertIn("\nKeep builds responsive\n", message)
         self.assertIn("User-Approved: yes set it to 3", message)
+        self.assertIn(f"Changed-By: {tune.AT_A_TERMINAL}", message)
         self.assertEqual(repo.git(repo.checkout, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"),
                          "config/example.conf\nconfig/settings-orders.json")
         self.assertEqual(repo.git(repo.checkout, "diff", "--cached", "--name-only"), "other.txt")
@@ -629,7 +613,9 @@ class TuneTests(PublicationTestCase):
             self.assertEqual(lines, ["settings wait for the running merge, which adds them to main"])
             self.assertEqual(repo.remote_tip(), remote)
             self.assertEqual([change.value for change in self.waiting()], ["3"])
+            self.assertEqual(repo.mac_pulls(), 0)
             self.assertEqual(live_settings.publish_waiting(), ["main: pushed", "mac: pulled"])
+            self.assertEqual(repo.mac_pulls(), 1)
         self.assertIn("amount=3", repo.git(repo.origin, "show", "main:config/example.conf"))
         self.assertEqual(self.waiting(), [])
 
@@ -637,10 +623,12 @@ class TuneTests(PublicationTestCase):
         repo = self.repository
         result = self.run_tune("example", "amount", "3", "--why", "Approved tuning", "--user-words", "yes")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        _ = (repo.root / "OFFLINE").write_text("")
+        repo.ssh_log.unlink()
         real_publish = live_settings.publish
         contended: list[bool] = []
 
-        def publish_under_hold(checkout: Path, *, wait: bool) -> list[str] | None:
+        def publish_under_hold(checkout: Path, *, wait: bool, sync_mac: bool = True) -> list[str] | None:
             with (repo.checkout / ".git/main-push.lock").open("a") as other:
                 try:
                     fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -648,17 +636,24 @@ class TuneTests(PublicationTestCase):
                     contended.append(True)
                 else:
                     fcntl.flock(other, fcntl.LOCK_UN)
-            return real_publish(checkout, wait=wait)
+            return real_publish(checkout, wait=wait, sync_mac=sync_mac)
 
         with mock.patch.dict(os.environ, repo.env, clear=True), \
+                mock.patch.object(mac_wake, "start") as wake, \
                 mock.patch.object(live_settings, "publish", side_effect=publish_under_hold), \
                 mock.patch.object(models_registry, "publish_pending", return_value=False), \
+                mock.patch.object(change_review, "git_step_timeout", return_value=300.0), \
                 redirect_stdout(io.StringIO()) as output:
             tip = repo.head()
-            published = promotion.publish_legacy_main(repo.checkout, tip, lambda _approved: None)
+            published = promotion.publish_legacy_main(repo.checkout, tip, lambda _approved: None,
+                                                      repo.checkout / "production.md")
         self.assertEqual(published, promotion.PublishedMain(tip))
         self.assertEqual(contended, [True])
-        self.assertIn("settings: ok — main: pushed; mac: pulled", output.getvalue())
+        self.assertFalse(repo.ssh_log.exists())
+        wake.assert_not_called()
+        self.assertFalse((repo.root / "state/mac.json").exists())
+        self.assertIn("settings: ok — main: pushed", output.getvalue())
+        self.assertNotRegex(output.getvalue(), r"(?i)\bmac\b")
         self.assertIn("amount=3", repo.git(repo.origin, "show", "main:config/example.conf"))
         self.assertEqual(self.waiting(), [])
 
@@ -670,8 +665,10 @@ class TuneTests(PublicationTestCase):
         with mock.patch.dict(os.environ, repo.env, clear=True), \
                 mock.patch.object(live_settings, "publish", side_effect=main_publish.Refusal("main: rejected")), \
                 mock.patch.object(models_registry, "publish_pending", return_value=False), \
+                mock.patch.object(change_review, "git_step_timeout", return_value=300.0), \
                 redirect_stdout(io.StringIO()) as output:
-            published = promotion.publish_legacy_main(repo.checkout, tip, lambda _approved: None)
+            published = promotion.publish_legacy_main(repo.checkout, tip, lambda _approved: None,
+                                                      repo.checkout / "production.md")
         self.assertEqual(published, promotion.PublishedMain(tip))
         self.assertIn("settings: warning — settings not on main yet: main: rejected; the notes timer tries again",
                       output.getvalue())
@@ -690,15 +687,45 @@ class TuneTests(PublicationTestCase):
         self.assertIn("amount=4", repo.git(repo.origin, "show", "main:config/example.conf"))
         self.assertEqual(repo.git(repo.checkout, "status", "--porcelain=v1"), "")
 
-    def test_the_readers_of_a_changed_file_start_at_once_in_their_own_session(self) -> None:
+    def test_the_readers_of_a_changed_file_start_in_transient_user_services(self) -> None:
         repo = self.repository
-        _ = (repo.config.parent / "live_settings.conf").write_text("readers=example:quota other:notes\n")
-        with mock.patch.dict(os.environ, repo.env, clear=True), mock.patch.object(subprocess, "Popen") as started:
-            self.assertEqual(live_settings.start_readers("example"), ["started now: the quota pass"])
-            self.assertEqual(live_settings.start_readers("missing"), [])
-        self.assertEqual(started.call_count, 1)
-        self.assertEqual(started.call_args.args[0][-2:], ["--now", "quota"])
-        self.assertTrue(started.call_args.kwargs["start_new_session"])
+        scripts = Path(live_settings.__file__).resolve().parents[1]
+        registry = (scripts.parent / "config/live_settings.conf").read_text()
+        _ = (repo.config.parent / "live_settings.conf").write_text(registry.replace("readers=", "readers=example:quota other:notes "))
+        notes = (str(scripts / "maintenance/agent_notes_job.py"), "--now", "quota")
+        aws = (str(scripts / "aws_target/aws_page.py"), "publish", "--quiet", "--notice-route=private")
+        builds = (str(scripts / "build_queue/memory_feed.py"), "refresh-report")
+        for system, stems, commands, lines in (
+            ("Linux", ("example",), (notes,), ["started now: the quota pass"]),
+            ("Linux", ("missing",), (), []),
+            ("Linux", ("accounts",), (notes,), ["started now: the quota pass"]),
+            ("Linux", ("cloud_gate",), (aws, builds), ["started now: the AWS page", "started now: the Builds report"]),
+            ("Linux", ("cloud_gate", "aws_target", "accounts"), (notes, aws, builds),
+             ["started now: the quota pass", "started now: the AWS page", "started now: the Builds report"]),
+            ("Linux", ("console",), (aws,), ["started now: the AWS page"]),
+            ("Linux", ("user_zone",), (aws,), ["started now: the AWS page"]),
+            ("Linux", ("aws_target",), (aws, builds), ["started now: the AWS page", "started now: the Builds report"]),
+            ("Linux", ("build_steps",), (aws, builds), ["started now: the AWS page", "started now: the Builds report"]),
+            ("Darwin", ("user_zone",), (aws,), ["started now: the AWS page"]),
+        ):
+            with (self.subTest(system=system, stems=stems), mock.patch.dict(os.environ, repo.env, clear=True),
+                  mock.patch.object(platform, "system", return_value=system),
+                  mock.patch.object(subprocess, "Popen") as child,
+                  mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as started):
+                self.assertEqual(live_settings.start_readers(*stems), lines)
+                if system == "Darwin":
+                    started.assert_not_called()
+                    child.assert_called_once_with([str(scripts / "lib/py"), *aws], start_new_session=True,
+                                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                                  stderr=subprocess.DEVNULL)
+                    continue
+                child.assert_not_called()
+                self.assertEqual(started.call_count, len(commands))
+                for call, command in zip(started.call_args_list, commands, strict=True):
+                    argv = cast(list[str], call.args[0])
+                    self.assertEqual(argv[:5], ["systemd-run", "--user", "--collect", "--quiet", "--service-type=exec"])
+                    self.assertEqual(argv[argv.index("--") + 1:], [str(scripts / "lib/py"), *command])
+                    self.assertNotIn("--wait", argv)
 
     def test_a_change_starts_the_readers_of_its_file(self) -> None:
         with mock.patch.dict(os.environ, self.repository.env, clear=True), \
@@ -747,7 +774,9 @@ class TuneTests(PublicationTestCase):
 
     def test_base_key_refuses_another_hosts_override_before_forwarding_can_select_a_local_host(self) -> None:
         repo = self.repository
+        _ = repo.config.with_name("machines.conf").write_text("aliases=other-host\n", encoding="utf-8")
         _ = repo.config.write_text(repo.config.read_text() + "# whole: 1..10\namount.other-host=5\n")
+        _ = repo.git(repo.checkout, "add", "config/machines.conf")
         _ = repo.git(repo.checkout, "commit", "-qam", "other host configuration")
         _ = repo.git(repo.checkout, "push", "-q", "origin", "main")
         before = self.snapshot()
@@ -921,6 +950,20 @@ class TuneTests(PublicationTestCase):
             self.assertIn("amount", pending.label + pending.text)
             self.assertIn("Mac asleep", pending.reason)
 
+    def test_the_commit_names_the_agent_that_ran_the_change(self) -> None:
+        repo = self.repository
+        for session, expected in ((BOB.current_session, f"bob (agent session {BOB.current_session})"),
+                                  ("unlisted-session", "an agent with session unlisted-session")):
+            with self.subTest(session=session):
+                value = "4" if session == BOB.current_session else "5"
+                with mock.patch.dict(repo.env, {"CLAUDE_CODE_SESSION_ID": session}), \
+                        mock.patch.object(staff, "snapshot", return_value=MEMBERS):
+                    result = self.save_then_publish("example", "amount", value, "--why", "Agent change",
+                                                    "--user-words", f"set it to {value}")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                message = repo.git(repo.checkout, "log", "-1", "--format=%B")
+                self.assertIn(f"User-Approved: set it to {value}\nChanged-By: {expected}", message)
+
     def test_mac_forwards_the_exact_arguments_to_natedev_without_a_local_edit(self) -> None:
         repo = self.repository
         before = self.snapshot()
@@ -934,7 +977,7 @@ class TuneTests(PublicationTestCase):
         sent = repo.ssh_log.read_text().splitlines()
         self.assertIn("natedev", sent)
         forwarded = shlex.split(sent[-1])
-        self.assertEqual(forwarded[-len(arguments):], arguments)
+        self.assertEqual(forwarded[-len(arguments) - 2:], [*arguments, "--changed-by", tune.AT_A_TERMINAL])
         self.assertIn("tune.py", sent[-1])
         for value in ("#af875f", "part#fragment"):
             with self.subTest(value=value), mock.patch.dict(os.environ, repo.env, clear=True), \
@@ -942,7 +985,7 @@ class TuneTests(PublicationTestCase):
                     mock.patch.object(main_publish, "forward", return_value=0) as forward:
                 arguments = ["statusline", "account.claude1", value, "--why", "Chosen color", "--user-words", "Save"]
                 self.assertEqual(tune.main(arguments), 0)
-                forward.assert_called_once_with("lib/tune.py", arguments, label="tune",
+                forward.assert_called_once_with("lib/tune.py", [*arguments, "--changed-by", tune.AT_A_TERMINAL], label="tune",
                                                 ssh_program=repo.env.get("ZONE_SSH") or "ssh")
 
 

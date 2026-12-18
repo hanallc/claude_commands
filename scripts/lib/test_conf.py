@@ -77,11 +77,17 @@ opus=claude-opus-custom
 """
 
 
-def write_agent_limit_codex_cache(directory: Path) -> Path:
+def agent_limit_environment(directory: Path) -> dict[str, str]:
     cache = directory / "codex-models.json"
     _ = cache.write_text('{"models":[{"slug":"gpt-6.1-codex-fixture-alias","visibility":"list"}]}\n',
                          encoding="utf-8")
-    return cache
+    repository = directory / "agent-limit-repository"
+    _ = write_config_fixture(repository / "config/models.conf", "[claude.agents]\nopus=high\n")
+    return {
+        "CODEX_MODELS_CACHE_FILE": str(cache),
+        "VERIFY_SCRIPT_PIN": str(Path(conf.__file__).resolve().parents[2]),
+        "VERIFY_SCRIPT_REPO": str(repository),
+    }
 
 
 AGENT_LIMIT_CASES = (
@@ -218,6 +224,17 @@ conf_reads.record('disabled')
         self.assertEqual(result.stderr, "")
         self.assertEqual(first.read_text().splitlines(), ["first", "restored"])
         self.assertEqual(second.read_text().splitlines(), ["example"])
+
+    def test_custom_config_loader_marks_module_inputs_unknown(self) -> None:
+        self.write("value=same\n")
+        snapshot = self.root / "snapshot.conf"
+        _ = snapshot.write_text("value=same\n")
+        log = self.root / "reads"
+        scope = conf_reads.ConfigInputScope(self.root, self.directory)
+        with conf_reads.record_reads(log, scope):
+            config = conf.read("example", load=lambda _source: conf.read_bytes(snapshot))
+            self.assertEqual(config.text("value"), "same")
+        self.assertEqual(log.read_text().splitlines(), ["example", "@unknown"])
 
     def test_config_read_record_ignores_patched_os_functions(self) -> None:
         log = self.root / "reads"
@@ -417,6 +434,27 @@ conf_reads.record('disabled')
         with mock.patch.dict(os.environ):
             del os.environ["CONF_DIR"]
             self.assertEqual(conf.read("example").whole("count"), 41)
+
+    def test_one_read_per_file_reads_each_file_once_in_its_scope(self) -> None:
+        self.write("# whole: ..\ncount=2\n")
+        reads: list[Path] = []
+        read_text = Path.read_text
+
+        def counted(source: Path, encoding: str | None = None, errors: str | None = None) -> str:
+            reads.append(source)
+            return read_text(source, encoding=encoding, errors=errors)
+
+        with mock.patch.object(Path, "read_text", autospec=True, side_effect=counted):
+            with conf.one_read_per_file():
+                self.assertEqual(conf.read("example").whole("count"), 2)
+                self.write("# whole: ..\ncount=11\n")
+                self.assertEqual(conf.read(self.path).whole("count"), 2)
+                self.assertEqual(conf.read("example").whole("count"), 2)
+            self.assertEqual(reads, [self.path])
+            with conf.one_read_per_file():
+                self.assertEqual(conf.read("example").whole("count"), 11)
+            self.assertEqual(conf.read("example").whole("count"), 11)
+            self.assertEqual(reads, [self.path, self.path, self.path])
 
     def test_every_call_observes_a_file_change(self) -> None:
         self.write("# whole: ..\ncount=2\n")
@@ -622,6 +660,14 @@ conf_reads.record('disabled')
             self.assertGreater(parse_settings.call_count, cold_parse_count)
             self.assertEqual(read_text.call_count, 2)
 
+    def test_shift_marks_scan_each_text_one_time(self) -> None:
+        contents = (f"{conf_reads.SHIFT_MARK}42 43\n# whole: 0..\ncount=43 # comment\n"
+                    + f"{conf_reads.SHIFT_MARK}4 9\n# range: 0..\nlimit=5\nplain=1\n")
+        first = conf_reads.shifted_values(contents)
+        self.assertEqual(first, (conf_reads.ShiftedValue("count", "42", "43", 2),))
+        self.assertIs(conf_reads.shifted_values(contents), first)
+        self.assertEqual(conf_reads.shifted_values("# whole: 0..\ncount=43\n"), ())
+
     def test_missing_override_key_refuses_repository_values(self) -> None:
         source = self.directory / "accounts.conf"
         contents = "# whole: 1..\nusage_stale_minutes=23\n"
@@ -714,8 +760,7 @@ conf_reads.record('disabled')
         self.assertIn(str(self.path), str(caught.exception))
 
     def test_agent_limits_use_the_selected_catalog_and_report_the_bad_part(self) -> None:
-        cache = write_agent_limit_codex_cache(self.root)
-        self.enterContext(mock.patch.dict(os.environ, {"CODEX_MODELS_CACHE_FILE": str(cache)}))
+        self.enterContext(mock.patch.dict(os.environ, agent_limit_environment(self.root)))
         for case in AGENT_LIMIT_CASES:
             with self.subTest(case=case):
                 case.write_config(self.directory)
@@ -1032,6 +1077,7 @@ conf_reads.record('disabled')
                 _ = conf.editable_line("example", "other")
 
     def test_editable_line_refuses_host_overrides_and_names_both_source_lines(self) -> None:
+        _ = (self.directory / "machines.conf").write_text("aliases=remote\n", encoding="utf-8")
         self.write("# whole: 1..\ncount=3\n# whole: 1..\ncount.remote=4\n")
         before = self.path.read_bytes()
         with mock.patch("socket.gethostname", return_value="local"):
@@ -1043,6 +1089,7 @@ conf_reads.record('disabled')
         self.assertEqual(self.path.read_bytes(), before)
 
     def test_editable_line_refuses_overrides_for_keys_outside_model_colors(self) -> None:
+        _ = (self.directory / "machines.conf").write_text("aliases=remote\n", encoding="utf-8")
         for stem, key in (("example", "model.provider"), ("example", "model.gpt-6.2-sol"),
                           ("statusline", "model.provider")):
             with self.subTest(stem=stem, key=key):
@@ -1053,6 +1100,23 @@ conf_reads.record('disabled')
                 with mock.patch("socket.gethostname", return_value="local"):
                     with self.assertRaisesRegex(conf.Unusable, "has host override"):
                         _ = conf.editable_line(stem, key)
+
+    def test_editable_hana_lanes_keep_their_own_host_override_checks(self) -> None:
+        _ = (self.directory / "machines.conf").write_text("aliases=remote\n", encoding="utf-8")
+        source = self.directory / "build_targets.conf"
+        key = "lanes.natedev.hana"
+        gpu_key = f"{key}.gpu_tests"
+        lanes = f"{key}=1\n{gpu_key}=4\n"
+        _ = source.write_text(lanes, encoding="utf-8")
+        self.assertEqual(conf.editable_line("build_targets", key), (0, "1"))
+        self.assertEqual(conf.editable_line(source, gpu_key), (1, "4"))
+        for lane in (key, gpu_key):
+            with self.subTest(lane=lane):
+                _ = source.write_text(lanes + f"{lane}.remote=2\n", encoding="utf-8")
+                with self.assertRaisesRegex(conf.Unusable, rf"has host override {re.escape(lane)}\.remote"):
+                    _ = conf.editable_line(source, lane)
+                if lane == gpu_key:
+                    self.assertEqual(conf.editable_line(source, key), (0, "1"))
 
     def test_editable_line_keeps_each_dotted_model_key_independent(self) -> None:
         source = self.directory / "statusline.conf"
@@ -1123,24 +1187,6 @@ class RepositoryConfigurationTests(unittest.TestCase):
         for path in sorted((root / "config").glob("*.conf")):
             for key, setting in conf.settings(path.read_text(encoding="utf-8")).items():
                 self.assertEqual(key, key.lower(), f"{path.relative_to(root)}:{setting.line + 1}: {key}")
-
-
-class HanaConfigurationTests(unittest.TestCase):
-    source: Path = Path(__file__).resolve().parents[2] / "config/hana_aws.conf"
-
-    def test_render_configuration_has_no_host_suffixes(self) -> None:
-        settings = conf.settings(self.source.read_text())
-        self.assertTrue(settings)
-        for key in settings:
-            with self.subTest(key=key):
-                self.assertNotIn('.', key)
-
-    def test_execution_values_have_no_copies_in_hana_configuration(self) -> None:
-        settings = conf.settings(self.source.read_text())
-        for key in ('execution_compiler_version', 'execution_shell_timeout_s', 'execution_command_timeout_s'):
-            self.assertNotIn(key, settings)
-        self.assertEqual(sum(line.startswith('free_floor_gib=')
-            for line in self.source.read_text().splitlines()), 1)
 
 
 if __name__ == "__main__":

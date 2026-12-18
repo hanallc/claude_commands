@@ -5,15 +5,14 @@ from __future__ import annotations
 import re
 import sys
 from collections.abc import Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Literal, NamedTuple
 
 
 from scripts.whoami.note_file import canonical_label
 
-SessionRole = Literal["showrunner", "unit", "worker", "freestanding"]
-ROLE_ORDER: tuple[SessionRole, ...] = ("showrunner", "unit", "worker", "freestanding")
+SessionRole = Literal["producer", "showrunner", "unit", "worker", "session", "freestanding"]
+ROLE_ORDER: tuple[SessionRole, ...] = ("producer", "showrunner", "unit", "worker", "session", "freestanding")
 HEADING = "## Live sessions"
 SECTION = re.compile(r"^## (?:Live sessions|Session history)[ \t]*(?:\n|$)", re.MULTILINE)
 NEXT_HEADING = re.compile(r"^#{1,2} ", re.MULTILINE)
@@ -48,7 +47,6 @@ class ReadSessions:
     rows_by_label: dict[str, tuple[SessionRow, ...]]
     rows_kept: frozenset[str]
     unattributed: int = 0
-    machines_read: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -113,27 +111,16 @@ def live_sessions(environment: Mapping[str, str]) -> ReadSessions | SessionsUnre
     from scripts.message import roster
 
     try:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            peer_future = pool.submit(roster.peer_snapshot, environment)
-            local = roster.roster(environment, roster.ThisMachine())
-            peer = peer_future.result()
+        local = roster.roster(environment, roster.ThisMachine())
     except Exception as error:
         print(f"sessions: anomaly: {error}", file=sys.stderr)
         return ReadSessions({}, frozenset())
-    machines_read = {roster.machine_name(), *(entry.machine for entry in local.entries)}
-    entries = list(local.entries)
-    if isinstance(peer, roster.PeerNotReached):
-        print(f"sessions: anomaly: {peer.host}: {peer.reason}", file=sys.stderr)
-    else:
-        machines_read.update(entry.machine for entry in peer.entries)
-        if not peer.entries:
-            machines_read.add(roster.remote.other_machine())
-        entries += peer.entries
     rows: dict[str, list[SessionRow]] = {}
-    roles: dict[str, SessionRole] = {"showrunner": "showrunner", "unit director": "unit",
+    roles: dict[str, SessionRole] = {"producer": "producer", "session": "session",
+                                    "showrunner": "showrunner", "unit director": "unit",
                                     "worker": "worker", "freestanding": "freestanding"}
     unattributed = 0
-    for entry in entries:
+    for entry in local.entries:
         if isinstance(entry.account, roster.AccountUnread):
             unattributed += 1
         if not isinstance(entry.account, roster.AccountLabel) or entry.role not in roles:
@@ -143,7 +130,7 @@ def live_sessions(environment: Mapping[str, str]) -> ReadSessions | SessionsUnre
         rows.setdefault(canonical_label(entry.account.label), []).append(
             SessionRow(entry.name, roles[entry.role], entry.machine, _short_folder(entry.cwd), session_id))
     return ReadSessions({label: tuple(items) for label, items in rows.items()}, frozenset(),
-                        unattributed, frozenset(machines_read))
+                        unattributed)
 
 
 def last_seen(row: SessionRow, machines_seen: Mapping[str, str]) -> SessionRow:

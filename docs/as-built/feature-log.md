@@ -81,7 +81,7 @@ state: live
 summary: A number row shows the live value arriving through its cable.
 tags: [feature-log]
 unit:
-  - organon
+  - <unit name>
 ---
 <behavior>
 
@@ -225,13 +225,13 @@ Release refusals, each checked before any write:
 | `drop --review ROW --verdict TEXT` | becomes dropped | refused | `unchanged: <ROW>` | refused |
 
 A feature-log review ID uses `A<n>` or `C<n>` on hana's list.
-Other lists use `<list>/C<n>`, where `<list>` comes from `change-review - <list>.md`, such as `natedev/C3`.
+Other lists use `<list>/C<n>`, where `<list>` comes from `change-review - <list>.md`.
 Each list numbers its rows from 1.
 The qualifier separates equal row numbers in different lists.
 The proposal path is `proposals/<list>/<ROW>.json`.
 `propose` refuses a bare row for projects other than hana.
 `add`, `supersede`, and `drop` use the ID that `propose` saved.
-These stored IDs remain valid when the review page or `/next` displays the responsible showrunner, such as `sdlc/C3`.
+These stored IDs remain valid when the review page or `/next` displays the responsible showrunner, such as `<list>/C3`.
 
 A verb that differs from the proposal's fails and names the right verb. `propose` also requires every `--old` note to exist and be live.
 
@@ -381,7 +381,16 @@ Rules the backfill followed, which bind any correction:
 
 ### Tests
 
-`~/.claude/scripts/lib/py -m unittest discover -s scripts/feature_log -p 'test_*.py'`. `test_feature_log.py` pins the two example notes byte for byte, every refusal leaving vault and events unchanged with no temp file, repeats, an interrupted supersede, splits, amend corrections and retries, the pending mark and its refusals, the pending-or-released rule in `add`, `supersede`, `amend` and `check`, the commit-date default (zone conversion, an explicit date that runs no git, the second checkout, a refusal with no writes for each new-note writer, `supersede`, and `propose` through landing), exact event keys, proposals, list-qualified review rows for claude beside a bare hana row of the same number, the digest cursor and lock, every changelog kind, the headings a comparison covers, release stamping, and forwarding through injected callables. `temporary_checkout` builds temp git repositories with fixed committer dates, `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` set to `/dev/null`; `setUp` points every project's `checkouts` at one shared temp checkout. `test_inventory.py` pins each record kind, an excluded range, non-ASCII paths, a repeat `collect` leaving the ledger byte-identical, claims, path prefixes, `mark` refusals, `status` exits, and that no command changes a repository.
+Run the Feature Log suite through the queue from the repository root.
+
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run \
+  --repo "$PWD" --commit HEAD --apply-uncommitted "$PWD" -- \
+  scripts/lib/py scripts/production/gate.py --tests-only \
+  --module feature_log/test_feature_log.py --module feature_log/test_inventory.py
+```
+
+`test_feature_log.py` pins the two example notes byte for byte, every refusal leaving vault and events unchanged with no temp file, repeats, an interrupted supersede, splits, amend corrections and retries, the pending mark and its refusals, the pending-or-released rule in `add`, `supersede`, `amend` and `check`, the commit-date default (zone conversion, an explicit date that runs no git, the second checkout, a refusal with no writes for each new-note writer, `supersede`, and `propose` through landing), exact event keys, proposals, list-qualified review rows for claude beside a bare hana row of the same number, the digest cursor and lock, every changelog kind, the headings a comparison covers, release stamping, and forwarding through injected callables. `temporary_checkout` builds temp git repositories with fixed committer dates, `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` set to `/dev/null`; `setUp` points every project's `checkouts` at one shared temp checkout. `test_inventory.py` pins each record kind, an excluded range, non-ASCII paths, a repeat `collect` leaving the ledger byte-identical, claims, path prefixes, `mark` refusals, `status` exits, and that no command changes a repository.
 
 ## Invariants
 

@@ -19,10 +19,11 @@ import os
 import stat
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple, cast, override
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, cast, override
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from scripts.lib import session_folder
     from scripts.lib.conf import ConfigRead
 
 
@@ -33,6 +34,12 @@ class Loaded(NamedTuple):
 
 class NoEnvrc(NamedTuple):
     env: dict[str, str]
+
+
+class AgentExecGate(Protocol):
+    def exec_prepared_agent(self, tool: Literal["claude", "codex"], program: str, arguments: list[str],
+                            environment: dict[str, str], *,
+                            member: session_folder.Member | session_folder.FolderOwner = ...) -> int: ...
 
 
 class Refused(NamedTuple):
@@ -61,6 +68,46 @@ def nearest_envrc(directory: Path) -> Path | None:
     directory = directory.expanduser().resolve()
     return next((parent / ".envrc" for parent in (directory, *directory.parents)
                  if (parent / ".envrc").is_file()), None)
+
+
+def inherited_flake_shell(root: str, environment: Mapping[str, str] = os.environ) -> bool:
+    """Check the worktree and file times from the direnv export."""
+    if not environment.get("IN_NIX_SHELL") or environment.get("NIX_DIRENV_DID_FALLBACK"):
+        return False
+    import base64
+    import json
+    import zlib
+
+    try:
+        directory = Path(root).resolve()
+        envrc = directory / ".envrc"
+        if environment.get("DIRENV_FILE") != str(envrc) or not envrc.is_file():
+            return False
+        watches = cast(object, json.loads(zlib.decompress(
+            base64.urlsafe_b64decode(environment.get("DIRENV_WATCHES", "")))))
+        if not isinstance(watches, list):
+            return False
+        checked: set[Path] = set()
+        for watch in cast(list[object], watches):
+            match watch:
+                case {"path": str(name), "modtime": int(seconds), "exists": bool(exists)}:
+                    path = Path(name)
+                    if not path.is_absolute() or not _watch_matches(path, seconds, exists):
+                        return False
+                    checked.add(path)
+                case _:
+                    return False
+        return {envrc, directory / "flake.nix", directory / "flake.lock"} <= checked
+    except (OSError, RuntimeError, ValueError, zlib.error):
+        return False
+
+
+def _watch_matches(path: Path, seconds: int, exists: bool) -> bool:
+    try:
+        current = max(path.lstat().st_mtime_ns, path.stat().st_mtime_ns) // 1_000_000_000
+    except FileNotFoundError:
+        return not exists
+    return exists and current == seconds
 
 
 def trusted_root(path: Path) -> bool:
@@ -95,17 +142,13 @@ def registered_worktree(folder: Path) -> bool:
         return False
 
 
-def _git_environment() -> dict[str, str]:
-    """Keep caller overrides from choosing git's repository or object store."""
-    return {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
-
-
 def _envrc_matches_commit(envrc: Path, git_directory: Path, commit: str) -> bool:
     """Compare the file bytes with one commit in the proven repository."""
     import subprocess
+    from scripts.buildlog.repository import checkout_git_environment
 
     timeout = _settings().number("command_timeout_seconds")
-    environment = _git_environment()
+    environment = checkout_git_environment()
     command = ["git", "--git-dir", str(git_directory)]
     expected = subprocess.run(
         [*command, "rev-parse", "--verify", "--end-of-options", f"{commit}:.envrc"],
@@ -298,7 +341,22 @@ def main(arguments: list[str]) -> int:
 
 
 def _load_exec_environment() -> dict[str, str] | Refused:
-    outcome = ensure(Path.cwd())
+    verify_root = os.environ.get("VERIFY_NIX_ENV_REEXEC", "")
+    if Path(verify_root).is_absolute():
+        directory = Path(verify_root)
+        if not (directory / ".envrc").is_file():
+            return Refused(f"nix_env: {directory}: the flake requires a worktree .envrc")
+        base = dict(os.environ)
+        # Let direnv unload the old export, then require a fresh shell marker.
+        for name in ("DIRENV_WATCHES", "IN_NIX_SHELL", "NIX_DIRENV_DID_FALLBACK"):
+            _ = base.pop(name, None)
+        outcome = ensure(directory, base)
+        if isinstance(outcome, NoEnvrc):
+            return Refused(f"nix_env: {directory}: the flake requires a worktree .envrc")
+        if isinstance(outcome, Loaded) and outcome.env.get("NIX_DIRENV_DID_FALLBACK"):
+            return Refused(f"nix_env: {directory}: direnv loaded an older nix shell")
+    else:
+        outcome = ensure(Path.cwd())
     if isinstance(outcome, Refused):
         return outcome
     if isinstance(outcome, Loaded):
@@ -308,9 +366,16 @@ def _load_exec_environment() -> dict[str, str] | Refused:
     return outcome.env
 
 
+def _accounts_gate() -> AgentExecGate:
+    from importlib import import_module
+
+    return cast(AgentExecGate, cast(object, import_module("scripts.accounts.accounts")))
+
+
 def _exec_in_environment(arguments: list[str]) -> int:
     import signal
 
+    from scripts.lib.agent_program import is_codex_process
     from scripts.lib.cancellation import CANCELLATION_SIGNALS
     from scripts.lib import verify_script_pin
     from scripts.lib.operation_environment import agent_environment
@@ -320,8 +385,8 @@ def _exec_in_environment(arguments: list[str]) -> int:
         print("nix_env: exec requires an absolute program path", file=sys.stderr)
         return 2
     pin = verify_script_pin.from_code_root(Path(__file__).resolve().parents[2])
-    verify_reexec = isinstance(pin, verify_script_pin.VerifyScriptPin) and program == pin.folder / verify_script_pin.VERIFY_ENTRY
-    previous_handlers = {number: signal.getsignal(number) for number in CANCELLATION_SIGNALS} if verify_reexec else {}
+    reexec_pin = pin if isinstance(pin, verify_script_pin.VerifyScriptPin) and program == pin.folder / verify_script_pin.VERIFY_ENTRY else None
+    previous_handlers = {number: signal.getsignal(number) for number in CANCELLATION_SIGNALS} if reexec_pin else {}
 
     def end_setup(number: int, _frame: object) -> None:
         raise SystemExit(128 + number)
@@ -333,11 +398,22 @@ def _exec_in_environment(arguments: list[str]) -> int:
         if isinstance(environment, Refused):
             print(environment.reason, file=sys.stderr)
             return 1
-        if verify_reexec:
-            environment.update({key: os.environ[key] for key in verify_script_pin.PIN_ENV})
-        os.execvpe(str(program), arguments, agent_environment(environment))
-    except OSError as error:
-        print("nix_env: " + last_line(str(error), type(error).__name__), file=sys.stderr)
+        if reexec_pin is not None:
+            environment.update(reexec_pin.environment())
+        environment = agent_environment(environment)
+        if is_codex_process(arguments):
+            return _accounts_gate().exec_prepared_agent("codex", arguments[0], arguments[1:], environment)
+        match arguments:
+            case ["/usr/bin/env", assignment, target, *options] if (
+                    assignment.startswith("CODEX_HOME=") and Path(target).is_absolute()
+                    and is_codex_process([target, *options])):
+                environment["CODEX_HOME"] = assignment.removeprefix("CODEX_HOME=")
+                return _accounts_gate().exec_prepared_agent("codex", target, options, environment)
+            case _:
+                os.execvpe(str(program), arguments, environment)
+    except (OSError, ValueError) as error:
+        detail = error.__cause__ if isinstance(error.__cause__, OSError) else error
+        print("nix_env: " + last_line(str(detail), type(detail).__name__), file=sys.stderr)
         return 1
     finally:
         for number, handler in previous_handlers.items():
@@ -378,14 +454,10 @@ def _exec_claude(options: list[str]) -> int:
         environment = agent_environment(environment)
         if program == "claude":
             program = resolve_program(program, environment=environment)
-        if session_folder.claude_starts_session(options):
-            launch = session_folder.claude_launch(options)
-            with session_folder.prepare_launch(launch, environment, Path.cwd(), member=member) as folder:
-                os.execvpe(program, [program, *launch.arguments], folder)
-        else:
-            os.execvpe(program, [program, *options], environment)
-    except OSError as error:
-        print("nix_env: " + last_line(str(error), type(error).__name__), file=sys.stderr)
+        return _accounts_gate().exec_prepared_agent("claude", program, options, environment, member=member)
+    except (OSError, ValueError) as error:
+        detail = error.__cause__ if isinstance(error.__cause__, OSError) else error
+        print("nix_env: " + last_line(str(detail), type(detail).__name__), file=sys.stderr)
         return 1
 
 

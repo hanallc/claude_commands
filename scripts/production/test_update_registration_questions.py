@@ -2,25 +2,30 @@
 
 from __future__ import annotations
 
+from scripts.production.question_test_support import legacy_question_store
+from scripts.production import list_records
 from scripts.agents import remote
 
 import hashlib
 import json
 import os
 import subprocess
+import threading
 import unittest
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone, tzinfo
+from errno import EAGAIN
 from pathlib import Path
 from typing import ClassVar, cast, override
 from unittest import mock
 
+from scripts.lib import file_lock
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import proposal_issue, proposals_folder, staff
+from scripts.production import proposal_issue, proposals_folder, record_store, refused_actions, staff, the_list
 from scripts.message import send
 from scripts.notify import push_reference, question_pushes, silence
-from scripts.review_links import change_browser, new_item_dialog, reply_proofs, reply_tokens
+from scripts.review_links import answer_sources, change_browser, for_you, for_you_page, new_item_dialog, reply_proofs, reply_tokens
 from scripts.production.issues import Issue, frontmatter
 from scripts.production.production_doc import read_production
 from scripts.production.cli_fixture import invoke_cli
@@ -40,6 +45,7 @@ class RegistrationTests(RegistrationFixture):
         config.mkdir()
         _ = (config / "production.conf").write_text("# whole: 20..\nquestion_title_max_chars=100\n")
         _ = write_config_fixture(config / "notify.conf")
+        _ = write_config_fixture(config / "models.conf")
         self.env["CONF_DIR"] = str(config)
         self.env["REVIEW_LINKS_ROOT"] = str(self.root / "review-links")
         self.env["XDG_STATE_HOME"] = str(self.root / "key-state")
@@ -47,6 +53,122 @@ class RegistrationTests(RegistrationFixture):
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             "CONF_DIR": str(config), "REVIEW_LINKS_ROOT": self.env["REVIEW_LINKS_ROOT"],
             "XDG_STATE_HOME": self.env["XDG_STATE_HOME"]})))
+
+    def test_retry_waits_for_an_unreadable_legacy_refusal(self) -> None:
+        self.assert_retry_waits_for_legacy_refusal("fixture-refusal", "aabbccddeeff4455aa11223344556677")
+
+    def test_retry_waits_for_an_unreadable_legacy_refusal_hash(self) -> None:
+        identity = "fixture-refusal-2"
+        digest = hashlib.sha256(identity.encode()).hexdigest()
+        self.assertEqual(digest[12], "8")
+        self.assert_retry_waits_for_legacy_refusal(identity, digest)
+
+    def assert_retry_waits_for_legacy_refusal(self, identity: str, suffix: str) -> None:
+        members = staff.snapshot()
+        asker = members.by_id(self.owner_id)
+        assert asker is not None
+        draft = registration.RefusalQuestion(identity, "Archive the draft", "mv draft archive",
+                                             "The command needs approval.", "Keep the draft.", (),
+                                             "Where should the draft go?")
+        moment = datetime(2026, 12, 5, tzinfo=timezone.utc)
+        folder = record_store.default_question_folder(self.owner_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        legacy = folder / f"question-{asker.id}-refusal-{suffix}.md"
+        item = registration.OutstandingItem(since="2026-12-05T00:00", text=draft.action, question=draft.why,
+                                            asked_by=asker.id, permission_refusals=[draft.identity])
+        registration.write_question_record(registration.QuestionRecord(legacy, asker.id, asker.id, item, "open"))
+        read_question = registration.read_question_record
+
+        def read(path: Path, owner: staff.StaffId) -> registration.QuestionRecord:
+            if path == legacy:
+                raise PermissionError("The legacy question is temporarily unreadable.")
+            return read_question(path, owner)
+
+        with (staff.supplied_snapshot(members),
+              mock.patch.object(the_list, "refusal_needs_filing", return_value=True),
+              mock.patch.object(answer_sources, "file_saved_question") as file,
+              mock.patch.object(registration, "read_question_record", side_effect=read)):
+            failure = ""
+            try:
+                _ = registration.file_refusal_question(asker, moment, draft)
+            except OSError as error:
+                failure = str(error)
+            self.assertEqual(list(folder.glob("question-*.md")), [legacy])
+            self.assertIn("An older question could not be read", failure)
+            file.assert_not_called()
+
+        with (staff.supplied_snapshot(members),
+              mock.patch.object(the_list, "refusal_needs_filing", return_value=True),
+              mock.patch.object(answer_sources, "file_saved_question") as file):
+            saved = registration.file_refusal_question(asker, moment, draft)
+            self.assertEqual(saved.path, legacy)
+            self.assertEqual(list(folder.glob("question-*.md")), [legacy])
+            file.assert_called_once_with(saved, members, required=True)
+
+    def test_studio_filing_distinguishes_the_list_write_lock(self) -> None:
+        busy = BlockingIOError(EAGAIN, "The lock is busy.")
+        store = record_store.NumberedRecords(self.owner_id, "list", "L", "List item", list_records.ListError)
+        with mock.patch.object(record_store, "exclusive", side_effect=busy), self.assertRaises(OSError) as held:
+            with store.locked():
+                self.fail("The List lock must fail before the write.")
+        self.assertEqual(registration.studio_filing_reason(held.exception), "Another process has locked the List file.")
+        for name in ("question.lock", "question-numbers.lock"):
+            with self.subTest(lock=name):
+                with self.assertRaises(OSError) as wrapped, store.locked():
+                    cause = BlockingIOError(EAGAIN, "The lock is busy.", str(self.root / name))
+                    raise OSError("Studio filing failed.") from cause
+                self.assertEqual(registration.studio_filing_reason(wrapped.exception), "Another process holds a lock.")
+
+    def test_question_link_shows_the_studio_filing_error(self) -> None:
+        error = BlockingIOError(EAGAIN, "The number lock is busy.", str(self.root / "question-numbers.lock"))
+        row = for_you.ForYouRow("question/fixture", "action", "Archive the draft", "", "", "", "", "", "", "",
+                              "open", "automatic", "", studio_filing_error=registration.studio_filing_reason(error))
+        record = registration.QuestionRecord(self.root / "question.md", self.owner_id, self.owner_id,
+            registration.OutstandingItem(since="2026-12-05T00:00", text=row.title, asked_by=self.owner_id,
+                                         question="Where should the draft go?", permission_refusals=["fixture"],
+                                         studio_filing_error="The List file is locked by another writer."), "open")
+        registration.write_question_record(record)
+        stored = registration.read_question_record(record.path, record.owner).item.get("studio_filing_error", "")
+        with (mock.patch.object(refused_actions, "retry_minutes", return_value=1),
+              mock.patch.object(refused_actions, "filing_failure_limit", return_value=3)):
+            expected = ('<p role="status">Studio could not add this question. ' +
+                        'Another process holds a lock. It is tried again each minute.</p>')
+            self.assertEqual(for_you_page.question_link(row), expected)
+            saved = replace(row, studio_filing_error=registration.StudioFilingReason(stored))
+            self.assertEqual(for_you_page.question_link(saved), expected)
+
+    def test_a_filed_refusal_clears_its_fault_after_a_busy_question_lock(self) -> None:
+        members = staff.snapshot()
+        folder = record_store.default_question_folder(self.owner_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        record = registration.QuestionRecord(
+            folder / f"question-{self.owner_id}-refusal-fixture.md", self.owner_id, self.owner_id,
+            registration.OutstandingItem(since="2026-12-05T00:00", text="Archive the draft", asked_by=self.owner_id,
+                                         question="Where should the draft go?", permission_refusals=["fixture"],
+                                         studio_filing_error="The List file could not be read."), "open")
+        registration.write_question_record(record)
+        lock = registration.outstanding_path_for_owner(self.owner_id).with_suffix(".lock")
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        held, release = threading.Event(), threading.Event()
+
+        def hold() -> None:
+            with file_lock.exclusive(lock):
+                held.set()
+                _ = release.wait(10)
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        self.addCleanup(holder.join)
+        self.addCleanup(release.set)
+        self.assertTrue(held.wait(10))
+        timer = threading.Timer(0.2, release.set)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        with staff.supplied_snapshot(members), mock.patch.object(the_list, "refusal_needs_filing", return_value=False):
+            registration.file_open_refusal_in_studio(record, members)
+        self.assertNotIn("studio_filing_error", record.item)
+        stored = registration.read_question_record(record.path, record.owner)
+        self.assertNotIn("studio_filing_error", stored.item)
 
     def isolate_pushes(self) -> None:
         _ = write_config_fixture(Path(self.env["CONF_DIR"]) / "send.conf")
@@ -60,6 +182,7 @@ class RegistrationTests(RegistrationFixture):
         with silence.locked():
             return question_pushes.bind_locked(push_reference.PushIdentity("Override sender", "custom key", reference), emergency=True)
 
+    @legacy_question_store()
     def test_question_push_retirement_follows_terminal_writes(self) -> None:
         self.isolate_pushes()
         identities = registration.QuestionStaff.read()
@@ -103,6 +226,7 @@ class RegistrationTests(RegistrationFixture):
                     cancel.assert_called_once_with(binding.identity)
                     self.assertFalse(question_pushes.binding_path(binding.identity.sender, binding.identity.key).exists())
 
+    @legacy_question_store()
     def test_failed_question_push_retirement_keeps_the_saved_answer_and_retries(self) -> None:
         self.isolate_pushes()
         title = "Choose the layout"
@@ -125,6 +249,7 @@ class RegistrationTests(RegistrationFixture):
             self.assertEqual(question_pushes.drain(), 0)
         self.assertEqual(cancel.call_count, 2)
 
+    @legacy_question_store()
     def test_question_push_survives_rollback_after_the_notifier_reads(self) -> None:
         self.isolate_pushes()
         title = "Choose the layout"
@@ -152,6 +277,7 @@ class RegistrationTests(RegistrationFixture):
             self.assertEqual(push_reference.read_question(path).status, "closed")
             self.assertFalse(binding_file.exists())
 
+    @legacy_question_store()
     def test_f079_new_question_keeps_the_answer_at_a_late_collision(self) -> None:
         identities = registration.QuestionStaff.read()
         scope = registration.question_scope(self.owner_id, identities.record)
@@ -192,6 +318,7 @@ class RegistrationTests(RegistrationFixture):
         identity = reply_proofs.SubmissionIdentity("Q2", details.request_id)
         self.assertTrue(reply_proofs.read(identity).reply == proof)
 
+    @legacy_question_store()
     def test_f072_question_numbering_scans_the_former_folder(self) -> None:
         identities = registration.QuestionStaff.read()
         scope = registration.question_scope(self.owner_id, identities.record)
@@ -252,6 +379,7 @@ class RegistrationTests(RegistrationFixture):
                     self.assertEqual(self.question_record_path("Choose the layout").read_bytes(), before)
                     self.assertEqual([row["text"] for row in self.open_rows()], ["Choose the layout"])
 
+    @legacy_question_store()
     def test_replacement_names_legacy_invalid_titles_and_keeps_their_records(self) -> None:
         for title in ("x" * 101, "Choose the layout\nFull context"):
             with self.subTest(title=title):
@@ -276,6 +404,7 @@ class RegistrationTests(RegistrationFixture):
                 result = self.run_command("answer", "--item", title)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    @legacy_question_store()
     def test_record_writer_refuses_changed_title_and_ask_without_changing_the_file(self) -> None:
         with mock.patch.object(review, "review_question", return_value=review.QuestionAccepted("Keep the layout?")):
             _ = self.run_ask("Choose the layout", "Keep the layout?")
@@ -297,6 +426,7 @@ class RegistrationTests(RegistrationFixture):
                     registration.write_question_record(changed)
                 self.assertEqual(path.read_bytes(), before)
 
+    @legacy_question_store()
     def test_record_writer_keeps_a_legacy_title_but_refuses_a_changed_long_ask(self) -> None:
         with mock.patch.object(review, "review_question", return_value=review.QuestionAccepted("Keep the layout?")):
             _ = self.run_ask("Choose the layout", "Keep the layout?")
@@ -333,10 +463,11 @@ class RegistrationTests(RegistrationFixture):
         done = self.run_command('answer','--item','Choose the layout')
         self.assertEqual(done.returncode,0,done.stdout+done.stderr)
         self.assertEqual(registration.answered_items(self.outstanding(),datetime.now(timezone.utc)+timedelta(days=3)),[])
-        saved = frontmatter(path)
-        self.assertEqual(saved['status'],['closed'])
-        self.assertIn('Keep the plain layout.',saved['registration'][0])
+        saved = registration.read_question_record(path, self.owner_id)
+        self.assertEqual(saved.status, 'closed')
+        self.assertIn('Keep the plain layout.', saved.item.get('review_log', ''))
 
+    @legacy_question_store()
     def test_shared_proposals_and_questions_follow_staff_rename_and_transfer_without_rewrites(self) -> None:
         owner_id = self.owner_id
         unit_id = self.fixture_staff_id("alpha")
@@ -400,13 +531,13 @@ class RegistrationTests(RegistrationFixture):
             original = self.open_rows()[0]
             answered = self.run_command("answer", "--item", title)
             self.assertEqual(answered.returncode, 0, answered.stdout + answered.stderr)
-            self.assertIn("status: closed", path.read_text().splitlines())
+            self.assertEqual(registration.read_question_record(path, self.owner_id).status, "closed")
             moment = first + timedelta(minutes=minutes)
             _ = self.run_ask(title, "Keep this layout?")
         reopened = self.open_rows()[0]
         self.assertNotEqual(self.question_record_path(title), path)
         self.assertEqual((original["review_id"], reopened["review_id"]), ("Q1", "Q2"))
-        self.assertIn("status: closed", path.read_text().splitlines())
+        self.assertEqual(registration.read_question_record(path, self.owner_id).status, "closed")
         return original["since"], reopened["since"]
 
     def test_reopening_a_question_in_a_later_minute_changes_since(self) -> None:
@@ -417,6 +548,7 @@ class RegistrationTests(RegistrationFixture):
         first, reopened = self.check_question_reopening(0)
         self.assertEqual(reopened, first)
 
+    @legacy_question_store()
     def test_question_from_a_linked_checkout_uses_the_showrunner_relative_proposals_folder(self) -> None:
         main = self.checkout
         relative = self.doc.relative_to(main)
@@ -471,9 +603,9 @@ class RegistrationTests(RegistrationFixture):
             result = self.run_command("ask", "--text", "Choose the layout", "--ask", "Keep this layout?",
                                       "--unit", str(asker_id))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        question, = (self.root / "issues").glob("question-*.md")
-        self.assertIn(f"production_id: {first}", question.read_text().splitlines())
-        self.assertNotIn(f"production_id: {second}", question.read_text().splitlines())
+        question, = registration.list_question_paths(first)
+        self.assertEqual(registration.read_question_record(question, first).owner, first)
+        self.assertFalse(list(registration.list_question_paths(second)))
         self.assertEqual(staff_file.read_bytes(), before)
 
     def test_footer_sources_reports_ambiguous_document_ownership_without_a_traceback(self) -> None:
@@ -530,11 +662,11 @@ class RegistrationTests(RegistrationFixture):
                 listed = self.run_command("questions-table")
                 self.assertEqual(listed.returncode, 0, listed.stdout + listed.stderr)
                 self.assertIn(title, listed.stdout)
-        records = list((self.root / "issues").glob("question-*.md"))
+        records = list(registration.list_question_paths(owner_id))
         self.assertEqual(len(records), len(cases))
-        for record in records:
-            self.assertIn(f"asked_by: {asker_id}", record.read_text().splitlines())
-            self.assertIn(f"production_id: {owner_id}", record.read_text().splitlines())
+        for path in records:
+            record = registration.read_question_record(path, owner_id)
+            self.assertEqual((record.asker, record.owner), (asker_id, owner_id))
         self.assertEqual(staff_file.read_bytes(), before)
 
     def test_ask_with_parts_stores_them_beside_the_joined_text_and_a_later_list_keeps_them(self) -> None:
@@ -571,6 +703,7 @@ class RegistrationTests(RegistrationFixture):
         self.assertIn("--ask", old_form.stderr)
         self.assertEqual(len(self.open_rows()), 1)
 
+    @legacy_question_store()
     def test_question_without_a_proposals_line_can_be_filed_listed_and_answered(self) -> None:
         _ = self.doc.write_text("\n".join(line for line in self.doc.read_text().splitlines()
                                          if not line.startswith("- **Proposals:**")) + "\n")
@@ -607,7 +740,6 @@ class RegistrationTests(RegistrationFixture):
         showrunner = staff.snapshot().by_id(self.owner_id)
         assert showrunner is not None
         showrunner_environment = {**environment, "CLAUDE_CODE_SESSION_ID": showrunner.current_session}
-        folder = self.state / "showrunner" / producer.id / "questions"
 
         def run(*arguments: str, env: dict[str, str] = environment) -> subprocess.CompletedProcess[str]:
             return invoke_cli(registration, registration.main, list(arguments), env, self.checkout, production_state=True)
@@ -634,7 +766,7 @@ class RegistrationTests(RegistrationFixture):
                 self.assertNotIn(title, listed_after_close.stdout)
                 records = registration.question_records_for_document(producer, registration.QuestionStaff.read())
                 record, = (record for record in records if record.item["text"] == title)
-                self.assertEqual(record.path.parent, folder)
+                self.assertTrue(registration.list_question_path(record.path))
                 self.assertEqual(record.status, "closed")
 
     def test_ask_refuses_to_replace_an_open_legacy_question_from_the_same_asker(self) -> None:
@@ -675,6 +807,7 @@ class RegistrationTests(RegistrationFixture):
         self.assertEqual(list(folder.glob("question-*.md")), records)
         self.assertEqual({path: (path.read_bytes(), path.stat().st_mtime_ns) for path in paths}, before)
 
+    @legacy_question_store()
     def test_stopped_list_rewrites_keep_prior_questions_and_ask_retry_registers_once(self) -> None:
         for action in ("ask", "mark-important", "questions"):
             with self.subTest(action=action):
@@ -880,6 +1013,38 @@ class RegistrationTests(RegistrationFixture):
         self.assertEqual(filed.returncode, 0, filed.stdout + filed.stderr)
         reviewer.assert_called_once_with(review.QuestionKey(self.fixture_owner_name(), title), title,
                                          console_kind="question")
+
+    def assert_staff_question_review(self, selection: tuple[str, str], asker: staff.StaffId) -> None:
+        title = "Show the new layout?"
+        context = "The current layout hides the date."
+        recommendation = "Show the date next to the title so it is easy to see."
+        yes = "Yes: Show the date next to the title."
+        no = "No: Keep the date in the details."
+        args = ["ask", *selection, "--ask", title, "--context", context, "--recommend", recommendation,
+                "--choice", yes, "--choice", no]
+        verdict = review.QuestionAwaitingFacts("", ("Where does the date appear now?",))
+        with mock.patch.object(review, "review_question", return_value=verdict) as reader:
+            result = invoke_cli(registration, registration.main, args, self.env, self.checkout, production_state=True)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("Where does the date appear now?", result.stdout)
+        self.assertEqual(self.open_rows(), [])
+        words = f"{title}\n\n{context}\n\nRecommended: {recommendation}\n\nChoices:\n- {yes}\n- {no}"
+        reader.assert_called_once_with(review.QuestionKey(self.fixture_owner_name(), title), words,
+                                       console_kind="question")
+
+        with mock.patch.object(review, "review_question") as repeated:
+            result = invoke_cli(registration, registration.main, args, self.env, self.checkout, production_state=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        repeated.assert_not_called()
+        saved, = self.open_rows()
+        self.assertEqual(saved["asked_by"], asker)
+
+    def test_unit_question_reaches_the_model(self) -> None:
+        unit = self.fixture_staff_id("model-check-unit")
+        self.assert_staff_question_review(("--unit", unit), unit)
+
+    def test_showrunner_question_reaches_the_model(self) -> None:
+        self.assert_staff_question_review(("--production", self.fixture_owner_name()), self.owner_id)
 
     def test_questions_uses_the_console_check_before_filing_a_new_question(self) -> None:
         title = "Keep the layout?"
