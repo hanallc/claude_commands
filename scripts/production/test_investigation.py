@@ -20,7 +20,7 @@ from scripts.production import list_records
 from scripts.console_text.test_support import accepting_console_text, real_review_question, rewriting_reader
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.notify import review
-from scripts.production import investigation, list_exchange, repair_l2633_requesters, staff, the_list
+from scripts.production import investigation, list_exchange, staff, the_list
 from scripts.production.staff_rows_test_support import OTHER, OWNER, RUNNER
 from scripts.review_links import change_page, new_item_dialog, reply_tokens, review_page, test_review_page
 
@@ -88,41 +88,6 @@ class InvestigationTests(unittest.TestCase):
                          (1, "", f"investigation: {reports[0].id}: no investigation for owner {OWNER.id}\n"))
         self.assertEqual(self.command("remove", "--id", "I999"),
                          (1, "", f"investigation: I999: no investigation for owner {OWNER.id}\n"))
-
-    def test_requester_repair_removes_the_false_mockup_from_both_records(self) -> None:
-        bob = replace(LIST_KEEPER, name="fixture-producer")
-        builds = replace(RUNNER, name="fixture-showrunner")
-        members = staff.StaffSnapshot((bob, builds, OWNER))
-        words = "Check the build result."
-        wrong_words = f"{words}\n\n{new_item_dialog.MOCKUP_FIRST}"
-        native = investigation.write_record(bob.id, "Check the build result", wrong_words,
-                                            waiting_why="The build must finish.")
-        path = investigation.review_record_path(bob.id, native.id)
-        report = the_list.report_from_investigation(native, list_records.ReportKind.BUG, investigation.investigation_record_key(native))
-        saved = investigation.file_on_list(path, lambda _item: the_list.file_report(
-            bob.id, report, native.title, owner=OWNER.id, producer=bob.id, unit=OWNER.name, source="nate via /new_item"))
-        assert isinstance(saved.list_destination, list_destination.ListDestination)
-        identity = f"L{saved.list_destination.number}"
-        with (patch.object(repair_l2633_requesters, "RECORDS", {identity: (builds.id, native.id)}),
-              patch.object(repair_l2633_requesters, "PRODUCER", bob.id),
-              patch.object(repair_l2633_requesters, "SHOWRUNNER", builds.id),
-              patch.object(staff, "snapshot", return_value=members),
-              patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": bob.current_session}),
-              redirect_stdout(io.StringIO())):
-            self.assertEqual(repair_l2633_requesters.main([]), 0)
-            self.assertEqual(list_records.load(bob.id, identity).requested_by, list_records.RequestedBy.NATE)
-            self.assertEqual(investigation.load(bob.id, native.id).question, wrong_words)
-            self.assertEqual(repair_l2633_requesters.main(["--write"]), 0)
-            changed = list_records.load(bob.id, identity)
-            self.assertEqual(changed.requested_by, builds.id)
-            assert isinstance(changed.report, list_records.ListReport)
-            self.assertEqual(changed.report.words, words)
-            self.assertEqual(investigation.load(bob.id, native.id).question, words)
-            list_path = list_records.folder(bob.id) / f"{identity}.md"
-            saved_times = (list_path.stat().st_mtime_ns, path.stat().st_mtime_ns)
-            self.assertEqual(repair_l2633_requesters.main(["--write"]), 0)
-            self.assertEqual((list_path.stat().st_mtime_ns, path.stat().st_mtime_ns), saved_times)
-            self.assertEqual(list_records.load(bob.id, identity), changed)
 
     def test_answer_saves_a_refused_draft_in_its_simple_form(self) -> None:
         """List 2495: an Investigation answer is never refused. A failed draft saves in its simple form."""

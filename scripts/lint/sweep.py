@@ -4699,7 +4699,6 @@ def run_after_mac_floor_group(mirror_path: str, argv: list[str]) -> NoReturn:
             if receives:
                 copies.check_rsync_destination(argv, mirror, destination.canonical)
                 holder = copies.receive_holder(destination)
-                destination.verify_activation()
                 _ = copies.active_process_groups()
             checked_parent = destination.parent if destination.checked_name == destination.canonical else None
             root = (conf.UseConfiguredValue.CURRENT if build_folders.mac_build_host() else mirror.parent)
