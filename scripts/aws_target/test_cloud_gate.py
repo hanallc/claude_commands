@@ -44,7 +44,7 @@ from scripts.aws_target import aws_trial, cloud_gate, cloud_gate_run, gate_avail
 from scripts.aws_target.aws_target import USAGE_ONLY, AwsCli, AwsUnavailable, fetch_account_charges
 from scripts.aws_target.cloud_gate_test_support import FakeGateAws
 from scripts.aws_target.config import AwsOn, CloudGateDisabled, SpotPolicy, gate_spot_policy, read_settings
-from scripts.aws_target import machines
+from scripts.aws_target import launch_watch, machines
 from scripts.aws_target.test_gate_box import unpack_boot_script
 from scripts.aws_target.test_machines import machine_entries
 from scripts.aws_target.controller_lock import account_stack_lock, control_lock
@@ -249,13 +249,19 @@ def killed_worker_main() -> int:
 
 class CloudGateHangGuard(unittest.TestCase):
     @cached_property
+    def launch_watch_starts(self) -> list[Path]:
+        return []
+
+    @cached_property
     def watchdog(self) -> CloudGateFixtureWatchdog:
         # The 600-second limit gives one test time to finish under load.
         return CloudGateFixtureWatchdog(self.id(), TEST_HANG_GUARD_SECS)
 
     @override
     def run(self, result: unittest.TestResult | None = None) -> unittest.TestResult | None:
-        with self.watchdog.watch(), mock.patch.object(cloud_gate, 'alert_gate_fault'):
+        # A real launch watch can write aws-launch-problems.json after the fixture removes its state folder.
+        with (self.watchdog.watch(), mock.patch.object(cloud_gate, 'alert_gate_fault'),
+              mock.patch.object(launch_watch, 'start', self.launch_watch_starts.append)):
             return super().run(result)
 
 
@@ -10945,6 +10951,7 @@ print('200', end='')
               self.assertRaisesRegex(gate.AwsGateTookNoRun, 'capacity')):
             _ = gate.run_gate_suites(self.repo, full=True, mode=gate.SuiteMode.TARGETED, target=target)
         self.assertTrue(fake.launches)
+        self.assertIn(self.state, self.launch_watch_starts)
         legacy.assert_not_called()
         local.assert_not_called()
         report.assert_called_once()
