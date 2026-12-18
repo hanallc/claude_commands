@@ -2190,7 +2190,7 @@ class HostEvidenceWorker:
                     if isinstance(evidence.eligibility, placement.AllowedHost) else GuestProbeResult.NO_ANSWER)
             if self.subscriptions.get(key) is not subscription:
                 return True
-            if guest:
+            if guest and not self._superseded(key, publications, observed_at):
                 # Record the guest answer before settlement can delay it.
                 self._publish_evidence(evidence, observed_monotonic)
             read_launch_route = guest and bool(self.guest_outages)
@@ -2211,10 +2211,7 @@ class HostEvidenceWorker:
             if self.subscriptions.get(key) is not subscription:
                 return True
             current = self.observations.get(key)
-            # A reading published after this probe started is newer, so this probe does not replace it.
-            # The count catches a reading with the same clock time as the probe start.
-            superseded = (self.publications.get(key, 0) != publications
-                          or (current is not None and current.observed_at > observed_at))
+            superseded = self._superseded(key, publications, observed_at)
             repeated = not guest and not dispatches_read and repeated_refusal(current, evidence)
             if not guest and not superseded:
                 self._publish_evidence(evidence, observed_monotonic)
@@ -2235,6 +2232,15 @@ class HostEvidenceWorker:
             except OSError:
                 return False
         return True
+
+    def _superseded(self, key: placement.HostEvidenceKey, publications: int, observed_at: float) -> bool:
+        """Return whether a reading published after the probe started is newer, so the probe does not replace it.
+
+        The count catches a reading with the same clock time as the probe start. Call it with the lock held.
+        """
+        current = self.observations.get(key)
+        return (self.publications.get(key, 0) != publications
+                or (current is not None and current.observed_at > observed_at))
 
     def close(self) -> None:
         with self.lock:
