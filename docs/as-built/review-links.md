@@ -3224,7 +3224,10 @@ Closed items show no check text in the page or CLI.
 
 ##### The Studio Go box
 
-The box “Waiting for your Go <n>” shows each open Go request at the top of the Studio, above the filters (List 678).
+The box “Waiting for your Go <n>” is one closed line at the top of the Studio, above the filters (List 678).
+The filters follow the line, so the list needs no scroll past the requests.
+A click on the line opens the box. The line then says Hide; while closed it says Show.
+A page refresh keeps the box open or closed.
 It shows on every filter. It lists the requests oldest first. With no open request, the Studio shows no box.
 The note “oldest first · work stops until you answer” follows the heading.
 Each card shows:
@@ -3238,6 +3241,7 @@ Each card shows:
 7. The Go and No buttons, an “Ask a question” link to the item, and the note “Go sends your go to <agent>.”
 
 Go sends a signed POST to `/console/list-go`, as the row Go did. The card changes to the “Go sent to” line.
+A press shows “Sending your Go…” (or “Sending your No…”) at once, until the server answers.
 No sends a signed POST to `/console/list-go-no`. `the_list.close_go_no` closes the request.
 The server tells the team to drop the step. If the request has no team, the server tells the target.
 If delivery fails, the server alerts the item owner’s showrunner unless that showrunner was the failed recipient.
@@ -3246,7 +3250,7 @@ The Show line says “Go requests are not counted here and do not show in this l
 The List projection keeps What and Why of an open Go request, so the box needs no full read of the record.
 The console menu has a **Go** entry with the open Go count on every console page. It hides at zero.
 `/console/for-you.json` returns the count as `go_count` (`the_list.go_request_count`).
-A click on the entry opens the Studio at the box. An open Studio keeps its filters and scrolls to the box.
+A click on the entry opens the Studio at the box and opens the box. An open Studio keeps its filters and scrolls to the box.
 
 ##### Row asks
 

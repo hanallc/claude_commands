@@ -1561,6 +1561,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     const box = () => frames.get('studio')?.contentDocument?.getElementById('go-requests');
     if (frames.has('studio') && box()) {
       select('studio', true);
+      box().open = true;
       box().scrollIntoView({block: 'start'});
     } else openConsolePlace(studioEntry, new URL(goEntry.href, location.href));
   });

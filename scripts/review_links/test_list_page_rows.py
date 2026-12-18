@@ -1116,7 +1116,7 @@ class ListPageTests(ListPageFixture):
         root = self.root / "reviews"
         with patch.object(list_page, "counts_strip", return_value=""):
             markup = self.render_card_fixture(root).decode()
-        box = markup[markup.index('<h2 id="go-box-heading"'):markup.index("<div data-record-filters>")]
+        box = markup[markup.index('<summary id="go-box-heading"'):markup.index("<div data-record-filters>")]
         text = " ".join(re.sub(r"<[^>]+>", " ", box).split())
         self.assertTrue(text.startswith("Waiting for your Go 2 oldest first · work stops until you answer Push the branch."), text)
         self.assertLess(text.index("Push the branch."), text.index("Merge needsme to main."))
@@ -1142,7 +1142,7 @@ class ListPageTests(ListPageFixture):
         self.assertIn("Drop this step.", cast(str, delivery.call_args.args[2]))
         with patch.object(list_page, "counts_strip", return_value=""):
             markup = self.render_card_fixture(root).decode()
-        box = markup[markup.index('<h2 id="go-box-heading"'):markup.index("<div data-record-filters>")]
+        box = markup[markup.index('<summary id="go-box-heading"'):markup.index("<div data-record-filters>")]
         self.assertEqual((box.count("data-go-card="), "Push the branch." in box), (1, False))
 
     def test_assigned_producer_receives_and_answers_a_legacy_list_question(self) -> None:
