@@ -2687,9 +2687,9 @@ class SendTests(SendFixture):
         path = directory / f"{pid}.identity"
         _ = path.write_text(json.dumps({**json.loads(path.read_text()), "started": "previous"}))
         self.assertEqual(self.send("--to", address, "--text", "body").outcome, "kept")
-        _ = send.restore_kept_notices()
+        _ = self.drain()
         Path(address[4:]).unlink()
-        _ = send.restore_kept_notices()
+        _ = self.drain()
         self.assertEqual(self.relayed, [])
         self.assertFalse(send.queue_for("session:bogus").exists())
         self.assertEqual(len(list((self.root / "unresolved-replies").glob("*.jsonl"))), 1)
@@ -2771,9 +2771,10 @@ class SendTests(SendFixture):
             unlink(path, missing_ok=missing_ok)
 
         with mock.patch.object(Path, "unlink", interrupt), self.assertRaises(KeyboardInterrupt):
-            _ = send.restore_kept_notices()
+            _ = self.drain()
         self.assertTrue(held.exists())
         self.assertEqual(len(send.read_queue(send.queue_for("session:original"))), 1)
+        self.assertEqual(self.drain()[0], 0)
         self.assertIn("session:original", send.restore_kept_notices())
         self.assertFalse(held.exists())
         row, = send.read_queue(send.queue_for("session:original"))
@@ -2831,6 +2832,32 @@ class SendTests(SendFixture):
         self.assertEqual(self.send("--to", target, "--from", "survey", "--text", "selected").outcome, "sent")
         self.assertEqual([m.to for m in self.relayed], [f"uds:{self.root / 'two.sock'}"])
 
+    def test_reply_timer_recovers_only_its_saved_claude_conversation(self) -> None:
+        self.session("ordinary", "Ordinary")
+        address = f"uds:{self.root / 'ordinary.sock'}"
+        registry = sessions.read_registry()
+        incomplete = sessions.RegistryRead(registry.entries, (self.root / "sessions/broken.json",))
+        folder = review_hold.release_inbox()
+        with mock.patch.object(sessions, "read_registry", return_value=incomplete):
+            for text in ("first", "second"):
+                result = self.send("--to", address, "--from", "survey", "--text", text)
+                self.assertEqual(result.outcome, "kept", result.detail)
+            held = {json.loads(path.read_text())["text"]: path for path in (self.root / "unresolved-replies").glob("*.jsonl")}
+            self.assertEqual(json.loads(held["first"].read_text())["stable_recipient"], "session:ordinary")
+            self.assertEqual(self.relayed, [])
+        timers = [cast(list[str], json.loads(line)) for line in (self.root / "producer-timers").read_text().splitlines()
+                  if "deliver-kept" in line]
+        self.assertEqual(len(timers), 2)
+        timer = timers[0]
+        with ((folder / "owner").open("a") as lock,
+              mock.patch.object(selectors.DefaultSelector, "select", side_effect=[[], []])):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            _ = subprocess.run(timer[timer.index("-e") - 1:], check=True, timeout=5)
+            self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
+        self.assertFalse(held["first"].exists())
+        self.assertTrue(held["second"].exists())
+        self.assertEqual([(m.to, m.text) for m in self.relayed], [(address, "first")])
+
     def test_relay_reply_timer_retries_until_identity_and_registry_are_readable(self) -> None:
         self.session("original", "Original")
         address = self.relay_record(42, "verify")
@@ -2840,7 +2867,7 @@ class SendTests(SendFixture):
         at = send.now()
         unreadable = sessions.RegistryRead((), (self.root / "sessions/unreadable.json",))
         with ((folder / "owner").open("a") as lock, mock.patch.object(send, "now", return_value=at) as clock,
-              mock.patch.object(selectors.DefaultSelector, "select", side_effect=[[], [], []])):
+              mock.patch.object(selectors.DefaultSelector, "select", side_effect=[[], [], [], []])):
             def fire(number: int) -> None:
                 timers = [cast(list[str], json.loads(line)) for line in (self.root / "producer-timers").read_text().splitlines()
                           if "deliver-kept" in line]

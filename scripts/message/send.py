@@ -4132,7 +4132,7 @@ def _socket_delivery_plan(message: Message, registry: sessions.RegistryRead,
                           mailbox: ClaudeMailbox | NoRelayReplyMailbox) -> RelayPlan | NativeRelayReply:
     path = message.to.removeprefix("uds:")
     pid = _relay_socket_pid(message.to)
-    if registry.unreadable and isinstance(pid, int):
+    if registry.unreadable and (isinstance(pid, int) or isinstance(mailbox, ConversationRecipient)):
         return ClaudeRoutingFailed(unit_lookup.ClaudeSocketAbsent("the Claude registry is unreadable"))
     owners = {record["sessionId"] for record in records if record["messagingSocketPath"] == path}
     if len(owners) > 1:
@@ -4426,8 +4426,8 @@ def _socket_recovery_id(path: Path, index: int, row: ReadableQueueRow) -> str:
 RELAY_REPLY_PREFIX = "relay-reply:"
 
 
-def _keep_relay_reply(message: Message, at: datetime) -> QueuedHandoff:
-    reason = "Waiting for the relay sender's native address"
+def _keep_relay_reply(message: Message, at: datetime, mailbox: ClaudeMailbox | NoRelayReplyMailbox = NO_RELAY_REPLY_MAILBOX) -> QueuedHandoff:
+    reason = "Waiting for a verified reply address"
     message.acceptance.start()
     entry = _queue_entry(message, reason, at)
     if message.urgent:
@@ -4435,7 +4435,9 @@ def _keep_relay_reply(message: Message, at: datetime) -> QueuedHandoff:
     if message.once_per_key and entry["key"] is not None:
         entry["once_per_key"] = True
     pid = _relay_socket_pid(message.to)
-    if isinstance(pid, int) and Path(message.to.removeprefix("uds:")).exists():
+    if isinstance(mailbox, ConversationRecipient):
+        entry["stable_recipient"] = mailbox.address
+    elif isinstance(pid, int) and Path(message.to.removeprefix("uds:")).exists():
         if started := sessions.process_start(pid):
             entry["relay_started"] = started
     path = STATE / "unresolved-replies" / f"{uuid.uuid4().hex}.jsonl"
@@ -4447,34 +4449,41 @@ def _keep_relay_reply(message: Message, at: datetime) -> QueuedHandoff:
     return QueuedHandoff("kept", reason)
 
 
-def _recover_relay_replies(at: datetime, *, request_delivery: bool = True) -> None:
+def _recover_relay_replies(at: datetime, registry: sessions.RegistryRead) -> None:
     for path in (STATE / "unresolved-replies").glob("*.jsonl"):
         try:
-            _recover_relay_reply(path, at, request_delivery)
+            _recover_relay_reply(path, at, registry)
         except (OSError, ValueError) as error:
             print(f"relay reply recovery: {path}: {error}", file=sys.stderr)
 
 
-def _recover_relay_reply(path: Path, at: datetime, request_delivery: bool) -> None:
+def _recover_relay_reply(path: Path, at: datetime, registry: sessions.RegistryRead) -> None:
     rows = _read_queue_rows(path)
     if len(rows) != 1 or not isinstance(rows[0], ReadableQueueRow):
         return
     entry = rows[0].message
-    pid = _relay_socket_pid(entry["to"])
-    if isinstance(pid, NoRelaySocketPid):
+    if registry.unreadable:
         return
-    registry = sessions.read_registry()
-    if registry.unreadable or any(row["messagingSocketPath"] == entry["to"][4:] for row in sessions.running_records(registry)):
-        return
-    before_ns = path.stat().st_mtime_ns
-    target = _native_reply(pid, entry["to"], before_ns=before_ns, expected_start=entry.get("relay_started", ""))
-    if not isinstance(target, NativeRelayReply):
-        return
-    entry["to"] = entry["stable_recipient"] = target.address
+    owners = {SESSION_PREFIX + row["sessionId"] for row in sessions.running_records(registry)
+              if row["messagingSocketPath"] == entry["to"][4:]}
+    if "stable_recipient" in entry:
+        address = _saved_mailbox_key(entry)
+        if not address.startswith(SESSION_PREFIX) or owners - {address}:
+            return
+    else:
+        pid = _relay_socket_pid(entry["to"])
+        if isinstance(pid, NoRelaySocketPid) or owners:
+            return
+        target = _native_reply(pid, entry["to"], before_ns=path.stat().st_mtime_ns,
+                               expected_start=entry.get("relay_started", ""))
+        if not isinstance(target, NativeRelayReply):
+            return
+        address = target.address
+    entry["to"] = entry["stable_recipient"] = address
     entry["kept_after_busy"] = True
     entry["kept_id"] = path.stem
     entry["kept_notice_at"] = at.timestamp() + conf.read("send").number("session_batch_minutes") * 60
-    destination = queue_for(target.address)
+    destination = queue_for(address)
     with locked():
         if not path.exists():
             return
@@ -4483,15 +4492,14 @@ def _recover_relay_reply(path: Path, at: datetime, request_delivery: bool) -> No
             existing.insert(0, _new_queue_row(entry))
             _write_queue(destination, existing)
         path.unlink()
-    if request_delivery:
-        review_hold.request_kept_delivery(staff.StaffId(target.address))
+    review_hold.request_kept_delivery(staff.StaffId(address))
 
 
 def recover_socket_queues(registry: sessions.RegistryRead, at: datetime) -> tuple[int, list[str]]:
     """With the drain lock held, retry bound replies and archive uncertain deliveries."""
     records = sessions.running_records(registry)
     membership = staff.snapshot()
-    _recover_relay_replies(at)
+    _recover_relay_replies(at, registry)
     outcomes = socket_reply_outcomes()
     old_files: list[tuple[SocketQueueCheckpoint, list[datetime]]] = []
     lines: list[str] = []
@@ -10727,7 +10735,6 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
 
 def restore_kept_notices(mailboxes: set[staff.StaffId] | None = None) -> dict[staff.StaffId, float]:
     """Restore the earliest saved deadline for each mailbox, even without a release request."""
-    _recover_relay_replies(now(), request_delivery=False)
     notices: dict[staff.StaffId, float] = {}
     for path in (STATE / "queue").glob("*.jsonl"):
         try:
@@ -11836,7 +11843,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             if (raw_socket and isinstance(plan, ClaudeRoutingFailed)
                     and isinstance(plan.failure, unit_lookup.ClaudeSocketAbsent)
                     and _can_keep_transport(options, message, pause_delivery)):
-                kept = _keep_relay_reply(message, started)
+                kept = _keep_relay_reply(message, started, mailbox)
                 record_acceptance(identity, started)
                 return kept
             if route.temporary and ordinary_delivery and not options.skip_closed and not fixed:
@@ -12241,7 +12248,7 @@ def release_kept(identity: staff.StaffId, retries: dict[staff.StaffId, float] | 
                 return
         if identity.startswith(RELAY_REPLY_PREFIX):
             reply = STATE / "unresolved-replies" / (identity.removeprefix(RELAY_REPLY_PREFIX) + ".jsonl")
-            _recover_relay_reply(reply, now(), request_delivery=True)
+            _recover_relay_reply(reply, now(), sessions.read_registry())
             finished = not reply.exists()
         elif parked:
             finished = transfer_parked_peer(identity)
