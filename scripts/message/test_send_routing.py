@@ -23,7 +23,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Barrier, Event
 from typing import Literal, cast, final, override
@@ -1583,6 +1583,50 @@ class SendTests(SendFixture):
         with repeat_guard.sender_record(send.STATE / "repeats", "test"):
             self.assertEqual(self.send("--text", "same notice").outcome, "sent")
         self.assertEqual(len(self.relayed), 4)
+
+    def test_once_key_survives_an_ssh_refusal_and_a_lost_retry_reply(self) -> None:
+        key = "peer-report"
+        options = send.parse(["--machine", "mac", "--to", "session:recipient", "--from", "fixture",
+                              "--key", key, "--once-per-key", "--text", "Read the report."])
+        receipts: list[str] = []
+        peer = self.root / "peer"
+        peer.mkdir()
+        self.session("recipient", "Recipient")
+
+        def ssh(command: list[str], text: str, timeout: float) -> tuple[int | None, str, str]:
+            self.assertGreater(timeout, 0)
+            args = shlex.split(command[-1])[2:]
+            self.assertIn("--once-per-key", args)
+            self.assertEqual(args[args.index("--key") + 1], key)
+            receipts.append(args[args.index("--peer-receipt") + 1])
+            if len(receipts) == 1:
+                return 255, "", "ssh: connection refused"
+            with (mock.patch.object(send, "STATE", peer), mock.patch.object(sys, "stdin", io.StringIO(text)),
+                  mock.patch.dict(os.environ, {"SSH_CONNECTION": "192.0.2.1 12345 192.0.2.2 22"}),
+                  redirect_stdout(output := io.StringIO()), redirect_stderr(errors := io.StringIO())):
+                code = send.main(args)
+                self.assertTrue(send.once_accepted(key), output.getvalue() + errors.getvalue())
+            if len(receipts) == 2:
+                return 255, "", "connection lost"
+            return code, output.getvalue(), errors.getvalue()
+
+        with (mock.patch.object(send, "run", side_effect=ssh),
+              mock.patch.object(review_hold, "start_kept_delivery") as start, redirect_stderr(io.StringIO())):
+            self.assertEqual(send.send(options).outcome, "kept")
+            identity = cast(staff.StaffId, start.call_args.args[0])
+            entry, = send.read_queue(send.queue_path(identity))
+            self.assertEqual(entry["key"], key)
+            self.assertTrue(send.queued_once(entry))
+            self.assertEqual(self.relayed, [])
+            retries: dict[staff.StaffId, float] = {}
+            send.release_kept(identity, retries)
+            self.assertIn(identity, retries)
+            with mock.patch.object(send, "now", return_value=datetime.fromtimestamp(retries[identity], timezone.utc)):
+                send.release_kept(identity, retries)
+            self.assertEqual(send.send(options).outcome, "skipped")
+        self.assertEqual(receipts, [identity.removeprefix("peer:")] * 3)
+        self.assertEqual([message.text for message in self.relayed], ["Read the report."])
+        self.assertEqual(send.read_queue(send.queue_path(identity)), [])
 
     def test_initial_ssh_failure_keeps_one_row_and_retries_on_the_peer(self) -> None:
         options = send.parse(["--machine", "mac", "--to", "codex:missing", "--from", "test", "--text", "failure notice"])

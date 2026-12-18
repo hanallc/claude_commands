@@ -7131,8 +7131,12 @@ def remote(message: Message, host: str, options: Options) -> Result:
             forwarded += ["--announcement"]
     if options.human:
         forwarded += ["--human"]
-    if message.key is not None:
-        forwarded += ["--key", message.key]
+    # The local receipt identifies the queue attempt. The peer still owns the original once-only key.
+    peer_key = message.key
+    if options.kept_entry is not None and "peer_host" in options.kept_entry and queued_once(options.kept_entry):
+        peer_key = options.kept_entry["key"]
+    if peer_key is not None:
+        forwarded += ["--key", peer_key]
         if options.once_per_key:
             forwarded += ["--once-per-key"]
         if isinstance(options.recipient_identity, LogicalRecipientIdentity):
@@ -7203,7 +7207,10 @@ def remote(message: Message, host: str, options: Options) -> Result:
     outcome = send_outcome(code, out)
     if isinstance(outcome, UnconfirmedSendOutcome):
         why = one_line(err or out) or ("timed out" if code is None else f"exit {code}")
-        if (peer_receipt and not options.review_delivery and not options.skip_closed and once_key is None
+        # The lifecycle and detached result handlers check their own receipts after a lost reply.
+        managed_result = message.sender == "detached-runs" and message.key is None
+        if (peer_receipt and not options.review_delivery and not options.skip_closed and not managed_result
+                and _pause_delivery(message) is PauseDelivery.ORDINARY
                 and not isinstance(message.acceptance, MovePromptAcceptance)):
             owner = "peer:" + peer_receipt
             enqueue(replace(message, to=target), f"ssh {host}: {why}", now(), recipient=StableRecipient(owner),
@@ -7866,7 +7873,10 @@ def submit_peer_copy(options: Options) -> Result:
         if state.get("once_accepted"):
             return Result("skipped", ONCE_ACCEPTED)
         copies = max(options.prior_copies, state.get("delivery_copies", {}).get(target, 0))
-        limit = 1 if (options.key or "").startswith("kept-handoff:") else delivery_copy_limit()
+        # An unkeyed retry uses its local delivery ID as a temporary key.
+        once = options.once_per_key and not options.director_release and (
+            not options.forwarded_kept or options.key != options.delivery_id)
+        limit = 1 if once or (options.key or "").startswith("kept-handoff:") else delivery_copy_limit()
         if copies >= limit:
             return DeliveryLimitReached("retry", "the peer submitted the last permitted copy")
         result = send(options._replace(peer_receipt=""))
