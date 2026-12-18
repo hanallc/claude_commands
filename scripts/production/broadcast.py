@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Send roster groups a message, with one concurrent delivery per recipient.
 
-  broadcast.py [--here] [--announcement] --from NAME (--all TEXT | --producers TEXT | --showrunners TEXT | [--production SHOWRUNNER] --units TEXT |
+  broadcast.py [--here] [--announcement [--unpause]] --from NAME (--all TEXT | --producers TEXT | --showrunners TEXT | [--production SHOWRUNNER] --units TEXT |
                            --agents TEXT | [--of UNIT] --workers TEXT | --top-level TEXT)...
 
 Overlapping groups receive the text of the last selecting flag. The sender is
 left out by session or Codex thread identity. Every message names its groups so
 recipients know it was sent directly. Use --announcement for a message from
 the user. The send passes through pause, batch and review holds. The report
-names each session the announcement did not reach.
+names each session the announcement did not reach. Add --unpause when the user
+announces an unpause: each paused or exited unit director restarts before the send.
 """
 from __future__ import annotations
 try:
@@ -43,9 +44,11 @@ from scripts.production import staff
 from scripts.production.development_roles import TEST_KINDS, is_test_kind
 
 SEND = Path(os.environ.get("BROADCAST_SEND") or session_send.SEND_SCRIPT)
+AGENTS = Path(__file__).resolve().parents[1] / "agents/shutdown.py"
+UNPAUSE_WHY = "nate announced an unpause"
 RETRY_LINE = "Retry with: "
 PEER_RETRY_PROOF = "BROADCAST_RETRYABLE="
-USAGE = ("usage: broadcast.py [--here] [--announcement] --from <your session> (--all TEXT | --producers TEXT | --showrunners TEXT | [--production SHOWRUNNER] --units TEXT"
+USAGE = ("usage: broadcast.py [--here] [--announcement [--unpause]] --from <your session> (--all TEXT | --producers TEXT | --showrunners TEXT | [--production SHOWRUNNER] --units TEXT"
          + " | --agents TEXT | [--of UNIT] --workers TEXT | --top-level TEXT)...")
 # One relay peaked at 272 MB when measured (2026-10-07), so this many together hold about 6.5 GB.
 AT_ONCE = 24
@@ -1228,6 +1231,47 @@ def _orchestrate(
     return deliveries
 
 
+@dataclass(frozen=True)
+class DirectorRestart:
+    """The result of one resume of a stopped unit director."""
+
+    name: str
+    code: int
+    output: str
+
+
+def stopped_unit_directors(record: staff.StaffSnapshot) -> tuple[staff.StaffRow, ...]:
+    """Current unit directors that a pause, an exit or an unfinished resume holds."""
+    return tuple(row for row in staff.active(record, "unit")
+                 if isinstance(row.paused, staff.Paused) or isinstance(row.exited, staff.Exited)
+                 or isinstance(row.resume_pending, staff.ResumePending))
+
+
+def restart_stopped_unit_directors() -> list[DirectorRestart]:
+    """Resume each stopped unit director through the agents resume path (List 2695)."""
+    try:
+        record = staff.initial_snapshot()
+    except (OSError, ValueError, staff.StaffRefused) as error:
+        return [DirectorRestart("unit directors", 1, f"staff read failed: {' '.join(str(error).split())}")]
+    restarts: list[DirectorRestart] = []
+    for row in stopped_unit_directors(record):
+        done = subprocess.run([str(session_send.PYTHON_LAUNCHER), str(AGENTS), "resume", f"--why={UNPAUSE_WHY}",
+                               "--", str(row.id)], capture_output=True, text=True, check=False)
+        restarts.append(DirectorRestart(row.name, done.returncode, " ".join(f"{done.stdout}\n{done.stderr}".split())))
+    return restarts
+
+
+def _report_restarts(restarts: Sequence[DirectorRestart]) -> bool:
+    for restart in restarts:
+        if restart.code:
+            _terminal_line(f"{restart.name}: restart failed: {restart.output or f'exit {restart.code}'}", "1;91")
+        else:
+            _terminal_line(f"Restarted {restart.name}.", "1")
+    if not restarts:
+        _terminal_line("No unit director was paused or exited.", "1")
+    return not any(restart.code for restart in restarts)
+
+
 def main(arguments: list[str]) -> int:
     started = time.monotonic()
     pairs: list[tuple[str, str]] = []
@@ -1235,6 +1279,7 @@ def main(arguments: list[str]) -> int:
     scope: roster.RosterScope = roster.AllMachines()
     message_kind = SessionMessageKind.ORDINARY
     production_pending = False
+    unpause = False
     index = 0
     while index < len(arguments):
         flag = arguments[index]
@@ -1244,6 +1289,10 @@ def main(arguments: list[str]) -> int:
             continue
         if flag == "--announcement":
             message_kind = SessionMessageKind.USER_ANNOUNCEMENT
+            index += 1
+            continue
+        if flag == "--unpause":
+            unpause = True
             index += 1
             continue
         if index + 1 >= len(arguments) or flag not in FLAGS.keys() | {
@@ -1260,7 +1309,8 @@ def main(arguments: list[str]) -> int:
             elif flag == "--units":
                 production_pending = False
         index += 2
-    if not sender or not any(flag in FLAGS for flag, _ in pairs) or production_pending:
+    if (not sender or not any(flag in FLAGS for flag, _ in pairs) or production_pending
+            or (unpause and message_kind is not SessionMessageKind.USER_ANNOUNCEMENT)):
         print(USAGE, file=sys.stderr)
         return 2
     if os.environ.get("BROADCAST_RECOVER_PROOF") == "1" and (saved_id := os.environ.get("BROADCAST_DELIVERY_ID")):
@@ -1273,6 +1323,7 @@ def main(arguments: list[str]) -> int:
             dispositions = [f"{name} - legacy delivery outcome is unknown" for name in proof.legacy]
         print(json.dumps({"id": saved_id, "dispositions": dispositions}))
         return 0
+    restarted = _report_restarts(restart_stopped_unit_directors()) if unpause else True
     identity = roster.sender_identity(os.environ)
     announcement = message_kind is SessionMessageKind.USER_ANNOUNCEMENT
     producer_group_selected = any(flag == "--producers" for flag, _ in pairs)
@@ -1405,7 +1456,7 @@ def main(arguments: list[str]) -> int:
         saved = f", {kept} kept for later delivery" if kept else ""
         print(f"{sent} sent{saved} in {time.monotonic() - started:.0f} s")
         print(ending(texts, scope))
-    return 0 if every else 1
+    return 0 if every and restarted else 1
 
 
 if __name__ == "__main__":

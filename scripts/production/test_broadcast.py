@@ -2184,6 +2184,56 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual(len(self.sends()), 1)
         self.assertIn("--here", self.sends()[0])
 
+    def test_stopped_unit_directors_selects_paused_and_exited_units_only(self) -> None:
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        runner = fixture_member("showrunner", name="hana")
+        paused = fixture_member("unit", name="trunk", parent=runner.id)
+        exited = fixture_member("unit", name="ups", parent=runner.id)
+        _ = fixture_member("unit", name="fps", parent=runner.id)
+        _ = staff.pause(str(paused.id), "nate paused all work")
+        _ = staff.exit(str(exited.id), "nate paused all work")
+        _ = staff.pause(str(runner.id), "nate paused all work")
+        self.assertEqual(sorted(row.name for row in broadcast.stopped_unit_directors(staff.initial_snapshot())), ["trunk", "ups"])
+
+    def test_restart_runs_the_agents_resume_path_for_each_stopped_unit_director(self) -> None:
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        runner = fixture_member("showrunner", name="hana")
+        unit = fixture_member("unit", name="trunk", parent=runner.id)
+        _ = staff.pause(str(unit.id), "nate paused all work")
+        done = subprocess.CompletedProcess[str]([], 0, "trunk: resumed\n", "")
+        with patch.object(subprocess, "run", return_value=done) as run:
+            restarts = broadcast.restart_stopped_unit_directors()
+        self.assertEqual(restarts, [broadcast.DirectorRestart("trunk", 0, "trunk: resumed")])
+        self.assertEqual(run.call_args.args[0][1:], [str(broadcast.AGENTS), "resume", f"--why={broadcast.UNPAUSE_WHY}",
+                                                     "--", str(unit.id)])
+
+    def test_unpause_announcement_restarts_stopped_unit_directors_before_the_send(self) -> None:
+        for restarts, expected_exit, line in (
+            ([broadcast.DirectorRestart("trunk", 0, "")], 0, "Restarted trunk."),
+            ([broadcast.DirectorRestart("trunk", 2, "trunk: no pane")], 1, "trunk: restart failed: trunk: no pane"),
+        ):
+            with self.subTest(line=line):
+                for path in self.root.glob("send-*.json"):
+                    path.unlink()
+
+                def restart(planned: list[broadcast.DirectorRestart] = restarts) -> list[broadcast.DirectorRestart]:
+                    self.assertEqual(self.sends(), [])
+                    return planned
+
+                with patch.object(broadcast, "restart_stopped_unit_directors", side_effect=restart) as called:
+                    result, output, errors = self.run_main("--announcement", "--unpause", "--units", "Back to work.")
+                called.assert_called_once_with()
+                self.assertEqual((result, errors), (expected_exit, ""), output)
+                self.assertEqual(output.splitlines()[0], line)
+                self.assertEqual(len(self.sends()), 1)
+
+    def test_unpause_needs_an_announcement(self) -> None:
+        with patch.object(broadcast, "restart_stopped_unit_directors") as called:
+            result, _, errors = self.run_main("--unpause", "--units", "Back to work.")
+        self.assertEqual(result, 2)
+        self.assertIn("usage:", errors)
+        called.assert_not_called()
+
 
 if __name__ == "__main__":
     _ = unittest.main()
