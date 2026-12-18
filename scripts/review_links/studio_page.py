@@ -263,6 +263,17 @@ box-shadow:0 8px 16px rgb(0 0 0/.42),0 1px 3px rgb(0 0 0/.4);cursor:grabbing;poi
 .org-end{min-width:0;flex-wrap:wrap}
 .org-eta-head{display:none}
 }
+/* The top layer keeps the picture outside the scroll boxes and the frozen header. */
+:is(.studio-tabs,.org-producer) img.studio-preview{
+ --radius:calc(var(--picture-width) * 1.25);
+ position:fixed;inset:auto;margin:0;padding:0;border:0;border-radius:50%;pointer-events:none;
+ width:calc(2 * var(--radius));height:calc(2 * var(--radius));translate:-50% -50%;
+ left:clamp(var(--radius),var(--picture-x),100vw - var(--radius));
+ top:clamp(var(--radius),var(--picture-y),100vh - var(--radius))}
+@media(prefers-reduced-motion:no-preference){
+ .studio-preview:popover-open{transition:scale 150ms ease-out;scale:1}
+ @starting-style{.studio-preview:popover-open{scale:.4}}
+}
 </style>'''
 
 VIEWS = (("list", "List"), ("org-chart", "Org chart"))
@@ -287,7 +298,30 @@ def view_switch() -> str:
 # The org chart lives outside the List, so a List refresh does not replace it.
 ORG_VIEW = '<section data-org-view aria-label="Org chart" hidden></section>'
 
-ORG_SCRIPT = pause_actions.SCRIPT + f'''
+PICTURE_SCRIPT = '''
+document.addEventListener('pointerover',event=>{
+ const trigger=event.target.closest('.studio-tabs button,.org-producer img');
+ if(!trigger || trigger.contains(event.relatedTarget) || event.pointerType==='touch' ||
+    !matchMedia('(hover:hover) and (pointer:fine)').matches) return;
+ const picture=trigger.closest('button')?.querySelector('img[data-keep-src]');
+ if(!picture) return;
+ const box=picture.getBoundingClientRect();
+ const preview=new Image();
+ preview.className='studio-preview';
+ preview.alt='';
+ preview.popover='manual';
+ preview.sizes='256px';
+ preview.srcset=picture.srcset;
+ preview.style.setProperty('--picture-width',box.width+'px');
+ preview.style.setProperty('--picture-x',box.left+box.width/2+'px');
+ preview.style.setProperty('--picture-y',box.top+box.height/2+'px');
+ picture.after(preview);
+ preview.showPopover();
+ trigger.addEventListener('pointerleave',()=>preview.remove(),{once:true});
+});
+'''
+
+ORG_SCRIPT = PICTURE_SCRIPT + pause_actions.SCRIPT + f'''
 /* List 1103: the org chart view and the queue of one person. */
 const orgSwitch=document.querySelector('[data-studio-view]');
 const orgView=document.querySelector('[data-org-view]');

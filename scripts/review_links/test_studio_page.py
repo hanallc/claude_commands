@@ -13,7 +13,8 @@ from unittest.mock import patch
 
 from scripts.production import list_records
 from scripts.production import staff
-from scripts.review_links import list_page, studio_page
+from scripts.review_links import change_page, list_page, studio_page
+from scripts.review_links.browser_test_support import MarionetteFirefox, shared_firefox
 
 
 def producer(identity: str, name: str) -> staff.StaffRow:
@@ -69,6 +70,71 @@ class StudioPageTests(unittest.TestCase):
 
     def tabs(self, producers: Counter[list_records.ItemOwner]) -> list[tuple[str, str, str]]:
         return tab_parts(self.markup(producers))
+
+    def hover_page(self, *, hover: bool) -> MarionetteFirefox:
+        self.picture(DWIGHT.id, "01")
+        tabs = self.markup(Counter({DWIGHT.id: 2}))
+        org = studio_page.picture_html(self.avatars, DWIGHT.id, "org:dwight", 56)
+        page = self.avatars.parent / "studio.html"
+        content = (list_page.STYLE + studio_page.STYLE
+                   + '<div data-list><div class="page-top"><div data-page-top-controls>' + tabs + '</div></div>'
+                   + '<div class="org-chart"><button class="org-producer">' + org + '</button></div></div>'
+                   + '<script>' + studio_page.PICTURE_SCRIPT + '</script>')
+        _ = page.write_bytes(change_page.document(content.replace(studio_page.AVATAR_PATH, self.avatars.as_uri())))
+        browser = shared_firefox()
+
+        def pointer(script: str) -> None:
+            _ = browser.command("Marionette:SetContext", {"value": "chrome"})
+            try:
+                _ = browser.script(script, [])
+            finally:
+                _ = browser.command("Marionette:SetContext", {"value": "content"})
+
+        self.addCleanup(pointer, 'Services.prefs.clearUserPref("ui.primaryPointerCapabilities")')
+        # Firefox uses bits for coarse (1), fine (2) and hover (4).
+        pointer(f'Services.prefs.setIntPref("ui.primaryPointerCapabilities",{6 if hover else 1})')
+        _ = self.enterContext(browser.page(page.as_uri(), 960, 480, reduced_motion=True))
+        _ = browser.command("WebDriver:ExecuteAsyncScript", {"script": """
+const done=arguments[0];
+if(document.readyState==="complete") done();
+else window.addEventListener("load",()=>done(),{once:true});
+""", "args": []})
+        return browser
+
+    def point_at(self, browser: MarionetteFirefox, selector: str) -> None:
+        point = cast(dict[str, int], browser.script("""
+const box=document.querySelector(arguments[0]).getBoundingClientRect();
+return {x:Math.round(box.x+box.width/2),y:Math.round(box.y+box.height/2)};
+""", [selector]))
+        _ = browser.command("WebDriver:PerformActions", {"actions": [{
+            "type": "pointer", "id": "mouse", "parameters": {"pointerType": "mouse"},
+            "actions": [{"type": "pointerMove", "duration": 0, **point}]}]})
+
+    def test_hover_grows_the_picture_beyond_the_frozen_controls_and_chart(self) -> None:
+        browser = self.hover_page(hover=True)
+        for selector in (".studio-tabs img", ".org-producer img"):
+            self.point_at(browser, selector)
+            self.assertEqual(browser.script("""
+const picture=document.querySelector(arguments[0]), preview=document.querySelector('.studio-preview:popover-open');
+if(!preview) return 'missing preview';
+const box=preview.getBoundingClientRect(), size=picture.getBoundingClientRect().width;
+if(box.width!==size*2.5 || box.height!==box.width) return 'wrong size';
+if(!preview.currentSrc.endsWith('-256.webp')) return preview.currentSrc;
+preview.style.pointerEvents='auto';
+const visible=document.elementFromPoint(box.right-2,box.y+box.height/2)===preview &&
+              document.elementFromPoint(box.x+box.width/2,box.bottom-2)===preview;
+preview.style.pointerEvents='';
+return visible ? 'visible' : 'clipped';
+""", [selector]), "visible", selector)
+
+    def test_no_hover_keeps_the_picture_at_its_original_size(self) -> None:
+        browser = self.hover_page(hover=False)
+        for selector in (".studio-tabs img", ".org-producer img"):
+            width = "return document.querySelector(arguments[0]).getBoundingClientRect().width"
+            before = browser.script(width, [selector])
+            self.point_at(browser, selector)
+            self.assertEqual(browser.script(width, [selector]), before)
+            self.assertFalse(browser.script("return !!document.querySelector('.studio-preview')", []))
 
     def test_tabs_put_all_first_then_each_active_producer_by_name(self) -> None:
         markup = self.markup(Counter({DWIGHT.id: 2, GHOST: 1}))
