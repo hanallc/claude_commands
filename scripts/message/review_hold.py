@@ -185,6 +185,8 @@ def _logged_review_asks(log: Path) -> Generator[str]:
                 except ValueError:
                     continue
                 match entry:
+                    case {"kept_event": _}:
+                        continue
                     case {"text": str(text)} if is_review_ask(text):
                         yield line if line.endswith("\n") else line + "\n"
                     case _:
