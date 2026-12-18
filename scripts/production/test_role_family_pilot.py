@@ -307,6 +307,11 @@ status.accounts.age_limit_seconds=45
                 + "import json, os, sys\nfrom uuid import uuid4\n"
                 + "args = sys.argv[1:]\n"
                 + f"if args[-1:] == ['app-server']: os.execv({str(server)!r}, [{str(server)!r}, *args])\n"
+                + "if args[-3:] == ['mcp', 'list', '--json']:\n"
+                + "    settings = [value for flag, value in zip(args, args[1:]) if flag == '-c']\n"
+                + "    print(json.dumps([{'name': value.split('.')[1].split('=')[0], 'enabled': True}\n"
+                + "                      for value in settings if value.startswith('mcp_servers.') and '={' in value]))\n"
+                + "    sys.exit(0)\n"
                 + "native = args[args.index('--session-id') + 1] if '--session-id' in args else str(uuid4())\n"
                 + "print(json.dumps([native, args, dict(os.environ), os.getcwd()]))\n", encoding="utf-8")
             executable.chmod(0o700)

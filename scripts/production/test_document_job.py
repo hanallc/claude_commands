@@ -11,7 +11,7 @@ from typing import Literal, cast
 from unittest.mock import patch
 from uuid import uuid4
 
-from scripts.astra import astra_review, astra_work
+from scripts.astra import astra_review, astra_work, host_diagnostics
 from scripts.accounts import accounts, role_map
 from scripts.agents import member_launch, remote
 from scripts.direct import assign
@@ -24,7 +24,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import session_records
-from scripts.production import document_job, staff, worker_admission
+from scripts.production import document_job, plan_write, staff, worker_admission
 from scripts.production.cli_fixture import invoke_cli
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker
 from scripts.usage import collect
@@ -435,7 +435,24 @@ class DocumentJobCleanupTests(StaffTestCase):
     def test_native_job_retry_sequence_on_test_accounts(self) -> None:
         self.check_native_job_dispatch_retries(test_caller=True)
 
+    def install_codex_servers(self) -> None:
+        codex = self.root / "bin" / "codex"
+        _ = codex.write_text("""#!/usr/bin/env python3
+import json
+import sys
+
+assert sys.argv[-3:] == ["mcp", "list", "--json"]
+servers = [{"name": name, "enabled": f"mcp_servers.{name}.enabled=false" not in sys.argv}
+           for name in ("fixture-tools", "fixture-search")]
+for name in ("host_diagnostics", "plan_write"):
+    if any(arg.startswith("mcp_servers." + name + "={") for arg in sys.argv):
+        servers.append({"name": name, "enabled": True})
+print(json.dumps(servers))
+""")
+        codex.chmod(0o700)
+
     def check_native_job_dispatch_retries(self, *, test_caller: bool) -> None:
+        self.install_codex_servers()
         parent = (fixture_member("test_showrunner", name="i1716-document-job-review") if test_caller else
                   fixture_member("showrunner", name="document-job-review"))
         config = Path(os.environ["CONF_DIR"])
@@ -632,6 +649,38 @@ class DocumentJobCleanupTests(StaffTestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(plan.read_text(), "Original plan\n")
 
+    def test_codex_server_list_failures(self) -> None:
+        self.install_codex_servers()
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "direct.conf", "pane_agent_start_seconds=7\n")
+        failure = "Codex could not read the MCP server list."
+        invalid = "Its output was not a JSON server list."
+        for result, cause in (
+            (subprocess.TimeoutExpired("codex", 7), "It took longer than 7 seconds."),
+            (subprocess.CompletedProcess(["codex"], 2, "", "first\nlast\n"), "It exited with status 2: last."),
+            (subprocess.CompletedProcess(["codex"], 0, "bad"), invalid),
+            (subprocess.CompletedProcess(["codex"], 0, "{}"), invalid),
+            (subprocess.CompletedProcess(["codex"], 0, "[{}]"), invalid),
+        ):
+            with patch.object(subprocess, "run", side_effect=[result]) as run:
+                with self.assertRaises(ValueError) as caught:
+                    document_job.restrict_servers(self.root, self.root, [], plan_write.SERVER_NAME)
+                self.assertEqual(str(caught.exception), f"{failure} {cause}")
+                self.assertEqual(run.call_args.kwargs["timeout"], 7)
+
+    def test_designer_refuses_an_inherited_server_that_stays_enabled(self) -> None:
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "direct.conf", "pane_agent_start_seconds=7\n")
+        codex = self.root / "bin" / "codex"
+        _ = codex.write_text("""#!/usr/bin/env python3
+print('[{"name":"plan_write","enabled":true},{"name":"other.tools","enabled":true}]')
+""")
+        codex.chmod(0o700)
+        arguments = ["-c", plan_write.codex_config(self.root)]
+        with self.assertRaises(ValueError) as caught:
+            document_job.restrict_servers(self.root, self.root, arguments, plan_write.SERVER_NAME)
+        self.assertEqual(str(caught.exception), "The Codex account must enable only the plan_write server. "
+                         + "Still on: other.tools. Remove them from the account config.toml.")
+        self.assertEqual(arguments[-2:], ["-c", 'mcp_servers."other.tools".enabled=false'])
+
     def test_assign_dispatches_both_document_roles_from_each_test_parent(self) -> None:
         prefix = f"i1716-{uuid4().hex[:8]}"
         producer = fixture_member("test_producer", name=f"{prefix}-producer")
@@ -656,6 +705,7 @@ class DocumentJobCleanupTests(StaffTestCase):
                                     "session_id": ""}
         clients: list[herdr.ForegroundLaunch] = []
         verify_policy = document_job.verify_document_job_policy
+        self.install_codex_servers()
 
         def account(settings: models_registry.LaunchSettings) -> member_launch.ConfiguredLaunch:
             return member_launch.ConfiguredLaunch(NumberedAccountLabel(settings.kind, 1),
@@ -675,22 +725,47 @@ class DocumentJobCleanupTests(StaffTestCase):
             agent = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(native), "fixture-start", prepared.env)
             clients.append(herdr.ForegroundLaunch(agent, 123, str(prepared.directory), options))
             if family == "codex":
+                self.assertNotIn("shell_tool", options)
+                self.assertNotIn("unified_exec", options)
+                sandbox = options.index("--sandbox") + 1
+                self.assertEqual(options[sandbox], "read-only")
+                self.assertEqual(options[options.index("--ask-for-approval") + 1], "never")
                 unsafe = options.copy()
-                if current.brief.role == "designer":
-                    self.assertIn("shell_tool", options)
-                    self.assertIn("unified_exec", options)
-                    index = unsafe.index("shell_tool")
-                    del unsafe[index - 1:index + 1]
-                    refusal = "The native document job has shell tools enabled."
-                else:
-                    self.assertNotIn("shell_tool", options)
-                    self.assertNotIn("unified_exec", options)
-                    sandbox = options.index("--sandbox") + 1
-                    self.assertEqual(options[sandbox], "read-only")
-                    unsafe[sandbox] = "workspace-write"
-                    refusal = "required --sandbox"
-                with self.assertRaisesRegex(ValueError, refusal):
+                unsafe[sandbox] = "workspace-write"
+                with self.assertRaises(ValueError) as caught:
                     verify_policy(current, folder, prepared.env["CODEX_HOME"], prepared.env, unsafe)
+                self.assertEqual(str(caught.exception), "The native client did not select the required --sandbox.")
+                for key in ("approval_policy", "approvals_reviewer", "default_tools_approval_mode"):
+                    override = f'{key}="approve"'
+                    for flags in (["-c", override], ["--config", override], [f"-c{override}"], [f'--config="{key}"="approve"']):
+                        with self.assertRaises(ValueError) as caught:
+                            verify_policy(current, folder, prepared.env["CODEX_HOME"], prepared.env, [*options, *flags])
+                        self.assertEqual(str(caught.exception), f"The Codex document job cannot set {key} globally.")
+                if current.brief.role == "designer":
+                    name, setting = plan_write.SERVER_NAME, plan_write.codex_config(folder)
+                else:
+                    name, setting = host_diagnostics.SERVER_NAME, host_diagnostics.codex_config()
+                expected = [setting, "mcp_servers.fixture-tools.enabled=false", "mcp_servers.fixture-search.enabled=false"]
+                self.assertEqual([arg for arg in options if arg.startswith("mcp_servers")], expected)
+                for entry in expected:
+                    self.assertEqual(options[options.index(entry) - 1], "-c")
+                verify_policy(current, folder, prepared.env["CODEX_HOME"], prepared.env,
+                              [*options, "-c", 'mcp_servers."other.tools".enabled=false'])
+                index = options.index(setting)
+                without_approval = setting.replace(',default_tools_approval_mode="approve"', "")
+                for invalid in (options[:index - 1] + options[index + 1:],
+                                [*options[:index], without_approval, *options[index + 1:]],
+                                [*options, "-c", setting],
+                                [*options, "-c", 'mcp_servers.other.default_tools_approval_mode="approve"'],
+                                [*options, "-c", "mcp_servers={}"],
+                                [*options, "-c", "mcp_servers.x.enabled=true"],
+                                [*options, "-c", f"mcp_servers.{name}.enabled=false"],
+                                [*options, "-c", 'mcp_servers.extra={command="other"}'],
+                                [*options[:index], plan_write.codex_config(folder.parent), *options[index + 1:]]):
+                    with self.assertRaises(ValueError) as caught:
+                        verify_policy(current, folder, prepared.env["CODEX_HOME"], prepared.env, invalid)
+                    self.assertEqual(str(caught.exception),
+                                     f"The {current.brief.role} requires only the {name} server for this job.")
                 context = (folder / "context.md").read_text()
                 self.assertIn(large_brief, context)
                 self.assertIn(large_document, context)
