@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -85,7 +86,18 @@ def _matches_lifetime(pid: int, fields: dict[str, object]) -> bool:
             and fields.get("started") == lifetime.started and fields.get("boot") == lifetime.boot)
 
 
-def relay_reply_address(pid: int, directory: Path, *, before_ns: int | None = None, live: bool = False,
+def remove_dead_identity(pid: int, directory: Path) -> None:
+    """Keep the plain sender name for replies after the relay exits."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        with suppress(OSError):
+            (directory / f"{pid}.identity").unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def relay_reply_address(pid: int, directory: Path, *, before_ns: int | None = None,
                         expected_start: str = "") -> str:
     """Read the sender address only from the matching relay record."""
     try:
@@ -102,7 +114,8 @@ def relay_reply_address(pid: int, directory: Path, *, before_ns: int | None = No
         return "unavailable"
     if expected_start and fields.get("started") != expected_start:
         return "unavailable"
-    if live and not _matches_lifetime(pid, fields):
+    if not _matches_lifetime(pid, fields):
+        remove_dead_identity(pid, directory)
         return "unavailable"
     published = fields.get("published_ns")
     if before_ns is not None and isinstance(published, int) and published > before_ns:
