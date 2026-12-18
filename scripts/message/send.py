@@ -2925,7 +2925,8 @@ def relay_recovery_receipt(message: Message, options: Options, result: Result, s
     return None
 
 
-def recover_relay_body(message: Message, stable: StableRecipient, addresses: tuple[str, ...], timeout: float) -> bool:
+def recover_relay_body(message: Message, stable: StableRecipient, addresses: tuple[str, ...], timeout: float, *,
+                       retry_kept: bool = False) -> bool:
     """Confirm a transcript match only if the saved attempt still matches."""
     key = message.key
     if key is None:
@@ -2950,12 +2951,20 @@ def recover_relay_body(message: Message, stable: StableRecipient, addresses: tup
             elif receipt is not None and "sent_at" not in receipt:
                 receipt = receipt.copy()
                 receipt["sent_at"] = attempt["started"]
-            if receipt is None or "body_sha256" not in receipt or not relay_transcript_received(receipt):
+            if receipt is None or "body_sha256" not in receipt:
+                continue
+            received = relay_transcript_received(receipt)
+            if not received and not (retry_kept and (_owns_attempt(reservation) or _owner_released(reservation))):
                 continue
             with locked():
                 states = read_key_states(require_readable=True)
                 state = states.get(key, {"last": {}})
                 if pending_deliveries(state).get(address) != attempt:
+                    continue
+                if not received:
+                    # The same release worker can own both tries. Its mailbox lock excludes another drain.
+                    release_postmaster_claim(state, address, attempt)
+                    write_key_states(states)
                     continue
                 for slot in (address, stable.value):
                     last = state["last"].get(slot)
@@ -10305,7 +10314,7 @@ def staff_key_before_wait(message: Message, options: Options, director: staff.St
         native = (conversation_recipient(recipient).address if isinstance(recipient, StaffClaudeRecipient)
                   else SESSION_PREFIX + str(director.current_session))
         addresses = tuple(dict.fromkeys((attempt.value, staff_queue_key(director.id), native)))
-        _ = recover_relay_body(message, stable, addresses, options.timeout)
+        _ = recover_relay_body(message, stable, addresses, options.timeout, retry_kept=kept is not None)
     with key_states() as states:
         state = states.get(key, {"last": {}})
         if kept is not None and isinstance(kept_key_status(kept, state, addresses), RepeatAccepted):
@@ -10676,6 +10685,11 @@ def _send_kept(entry: QueuedMessage, receipt: str) -> Result:
     else:
         arguments.extend(("--recipient-key", _saved_mailbox_key(entry)))
     options = parse(arguments)
+    if key is None:
+        owner = _saved_mailbox_key(entry)
+        previous = Message(owner, entry["from"], entry["summary"], entry["text"], receipt)
+        if recover_relay_body(previous, StableRecipient(owner), (owner,), options.timeout, retry_kept=True):
+            return Result("skipped", ONCE_ACCEPTED)
     if entry.get("urgent"):
         # The command line refuses --urgent with --once-per-key for a pause continuation; this is an ordinary send.
         options = options._replace(urgent=True)
