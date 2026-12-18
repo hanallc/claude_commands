@@ -538,7 +538,10 @@ class ShowrunnerRegistryTests(ShowrunnerFixture):
                   mock.patch.object(showrunners, "socket_for", side_effect=lookup),
                   redirect_stdout(output), redirect_stderr(errors)):
                 self.assertEqual(showrunners.main(list(command)), 1)
-            self.assertIn("healthy", output.getvalue())
+            if command[0] == "address":
+                self.assertEqual(output.getvalue(), f"session:{showrunners.owner_for('healthy').current_session}\n")
+            else:
+                self.assertIn("healthy", output.getvalue())
             self.assertEqual(errors.getvalue().count("showrunners: skipping showrunner-stalled:"), 1)
             self.assertNotIn("<not running>", output.getvalue())
 
