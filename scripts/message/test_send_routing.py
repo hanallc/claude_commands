@@ -3073,11 +3073,23 @@ class PaneWorkerMessageTests(unittest.TestCase):
                         prompt, = [cmd[3] for cmd in world.commands[before:] if cmd[:3] == ("agent", "prompt", pane)]
                         self.assertIn(text, prompt)
 
-    def test_a_cut_codex_draft_is_not_a_placeholder(self) -> None:
-        _, pane, _ = self.live_codex_worker()
+    def test_a_result_preserves_a_cut_codex_draft_on_a_test_worker(self) -> None:
+        self.fixture.forget_rows(self.row_id)
+        self.fixture.use_test_parent()
+        worker, pane, _ = self.live_codex_worker()
+        self.assertEqual(worker.kind, "test_worker")
         world = self.fixture.world
         world.screens[pane] = "↓ Back to bottom\n\n› Ask Codex to do more…\n"
-        self.assertEqual(world.composer(pane, codex=True), herdr.ComposerInput("Ask Codex to do more…"))
+        draft = herdr.ComposerInput("Ask Codex to do more…")
+        self.assertEqual(world.composer(pane, codex=True), draft)
+        text = "Detached run: codex-run\nResult: PASS"
+        result = send.deliver_worker_text(worker, staff.snapshot(), text, sender="detached-runs", timeout=60)
+        self.assertEqual(result.outcome, "queued", result.detail)
+        retained = send.pending(f"staff:{self.fixture.parent.id}")
+        self.assertIn("would overwrite unsaved input", retained)
+        self.assertIn(text, retained)
+        self.assertEqual(world.commands, [])
+        self.assertEqual(world.composer(pane, codex=True), draft)
 
     def test_unavailable_workers_route_the_original_message_and_one_reason_to_the_holder(self) -> None:
         for state in ("blocked", "stopped", "closed", "unknown", "uncertain", "unknown-status"):
