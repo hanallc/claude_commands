@@ -3988,9 +3988,9 @@ CARD_VIEW_STYLE = '''<style>
 .review-box-header h1{margin:0 0 8px;padding-right:84px;font-size:24px;white-space:pre-line;overflow-wrap:anywhere}
 .review-box.list-table{padding:0;border:0;border-radius:0;background:var(--hover)}
 .review-box.list-table .review-box-footer{margin:0;padding:12px 20px 16px;box-shadow:inset 3px 0 0 var(--accent)}
-.review-box.list-table tbody{margin:0}
+.review-box.list-table tbody{margin:0;overflow:visible;border:0}
 .review-box.list-table .review-title{white-space:pre-line}
-.review-box.list-table .review-card-status:has([data-review-card-notice]:empty + [data-show-record-updates][hidden]){display:none}
+.review-box.list-table:not([data-whole-scroll]) .list-row.open{position:sticky;top:0;z-index:1;background:var(--hover)}
 .review-box.list-table .review-source{padding-bottom:16px}
 @media(max-width:960px){.review-box.list-table .list-row td:last-child::before{content:'Age: '}}
 .review-box-meta{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;color:var(--ink-3);font-size:13px}
@@ -4172,7 +4172,7 @@ function reviewCardSummary(entry,titleLimit,icon){
   owner:entry.owner,sourceOwner:entry.sourceOwner,sourceName:entry.sourceName,state:entry.state,type:entry.type,
   order:entry.order,updated:entry.updated,unreadAnswer:entry.unreadAnswer,parked:'false',
   sortValues:JSON.stringify(entrySortValues(entry))});
- const first=entry.title.split(/\r?\n/)[0],short=first.slice(0,titleLimit);
+ const short=titleLimit===null ? entry.title : entry.title.split(/\r?\n/)[0].slice(0,titleLimit);
  const stamp=entry.filed ? reviewAge(entry.filed*1000) : '';
  const typeLabel=entry.type==='for-you' ? 'For you' : entry.type[0].toUpperCase()+entry.type.slice(1);
  const stateLabel=reviewShownState(entry);
@@ -4620,7 +4620,8 @@ function fitReviewBox(){
  const header=box.querySelector('.review-box-header'),footer=box.querySelector('.review-box-footer');
  const menu=footer?.querySelector('[data-later-menu]');
  const style=getComputedStyle(box),oldMin=box.style.getPropertyValue('--review-body-min');
- const minBody=footer ? Math.max(96,menu?.offsetHeight || 0) : 0;
+ const summary=box.querySelector('.list-row.open')?.getBoundingClientRect().height ?? 0;
+ const minBody=footer ? Math.max(summary+96,(menu?.offsetHeight || 0)+6) : 0;
  const fixedHeight=parseFloat(style.paddingTop)+(header?.getBoundingClientRect().height ?? 0)+parseFloat(style.paddingBottom)
   +(footer ? parseFloat(getComputedStyle(footer).marginTop)+footer.getBoundingClientRect().height : 0);
  const min=minBody+'px';
@@ -4686,7 +4687,7 @@ function mountCard(page,replaceCard=false){
 function linkedRecord(page,entry){
  const template=page.querySelector('[data-record-overlay]').content;
  const box=template.firstElementChild.cloneNode(true);
- const item=reviewCardSummary(entry,entry.title.length,template.querySelector('.review-icon').outerHTML);
+ const item=reviewCardSummary(entry,null,template.querySelector('.review-icon').outerHTML);
  box.querySelector('table').append(item);
  openRecordOverlay(item,()=>boxFrame.closest('dialog').querySelector('[data-close]').click());
  Object.assign(box.dataset,{listItem:'',key:entry.key,type:entry.type,state:entry.state});

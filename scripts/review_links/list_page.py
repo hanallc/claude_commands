@@ -8439,9 +8439,12 @@ function drawDeliveredMark(){
  const failure=keys.find(key=>deliverySaveFailures.has(key));
  if(notice) showActionFailure(notice,deliverySaveFailures.get(failure) ?? '');
 }
-async function markDeliveredSeen(){
+function applyPendingListSearch(){
  const search=content.querySelector('#list-search');
  search.dispatchEvent(new CustomEvent('filterchange',{bubbles:true,detail:filterControl.getWords(search)}));
+}
+async function markDeliveredSeen(){
+ applyPendingListSearch();
  for(const key of unseenDeliveryKeys()) pendingDeliveries.add(key);
  if(savingDeliveredNews || !pendingDeliveries.size) return;
  savingDeliveredNews=true;
@@ -10430,7 +10433,8 @@ function restoreScrollMode(){
  });
 }
 function pushOverlay(){
- if(overlayURL || returningFromOverlay || document.documentElement.hasAttribute('data-list-card-only')) return;
+ if(overlayURL===location.href || returningFromOverlay || document.documentElement.hasAttribute('data-list-card-only')) return;
+ applyPendingListSearch();
  previousScrollMode ??= history.scrollRestoration;
  history.scrollRestoration='manual';
  history.pushState(history.state,'');
