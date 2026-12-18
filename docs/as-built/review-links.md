@@ -899,6 +899,7 @@ Old Investigations links with `show=not-read`, `show=answer ready`, or `show=rea
 Old Investigations links with `show=open` select Open.
 Old Investigations links with `show=all` select All.
 Legacy investigation owner filters retain the exact record owner.
+A waiting investigation card shows **Ask question**. It opens the List item in Studio when the investigation is on the List, or else the Studio card of the record (List 595).
 The Review navigation entry uses the Lucide `inbox` icon.
 Selected-row snapshots retain their signed legacy forms.
 

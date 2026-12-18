@@ -222,6 +222,7 @@ class ForYouTests(unittest.TestCase):
                 else:
                     self.assertIn("This question cannot be filed in Studio.", markup)
                     self.assertIn("Ask the showrunner to check the refusal scan, or close this item.", markup)
+                    self.assertIn(">Close item</button>", markup, "List 595: the card offers the close it names")
         with patch.object(staff, "snapshot", return_value=members):
             refused_actions.scan(job, members)
         self.assertEqual(refused_actions.filing_failures(record), 0)
