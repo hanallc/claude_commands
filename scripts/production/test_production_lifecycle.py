@@ -1939,8 +1939,9 @@ esac
                         mirror = self.root / "mac-backup.git"
                         document_bytes, log_bytes = live.read_bytes(), self.log.read_bytes()
 
-                        def backup_mirror(_identity: str) -> log_backup.BackupMirror:
-                            return log_backup.BackupMirror(str(mirror), lambda _repack: "fixture", lambda: None)
+                        backup_mirror = log_backup.MacPeer(lambda _identity: log_backup.BackupMirror(str(mirror), lambda: None),
+                                                           lambda ready: log_backup.MirrorSetup(frozenset(ready), {}),
+                                                           lambda _identities: "fixture")
 
                         def run_backup_command(command: Sequence[str], *, timeout: float,
                                                env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:

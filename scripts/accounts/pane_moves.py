@@ -531,7 +531,7 @@ def move_worker(row: staff.StaffRow, record: staff.StaffSnapshot, target: str, w
 
         caller = record.parent_of(row)
         if caller is None:
-            return accounts.SessionMoveRefused(row.id, "The document job caller is missing.")
+            return accounts.SessionMoveRefused(row.id, f"The document job caller is missing. {staff.DOCUMENT_JOB_STAFF_HELP}")
         try:
             request = document_job.DocumentJobMove(active, target, stop_resume.stop_document_client)
             moved = document_job.move_document_job(request, caller)

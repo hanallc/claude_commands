@@ -24,7 +24,7 @@ import uuid
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NoReturn, cast, final, overload
 
@@ -1176,10 +1176,12 @@ def execute_astra_review_herdr(args: Arguments, run: Path, cwd: Path, prompt: Pa
     from scripts.agents import worker_lifecycle
     from scripts.direct import pass_record as pass_recorder
     from scripts.direct import progress_history
-    from scripts.herdr import worker_panes
-    from scripts.lib import conf, unit_runs
+    from scripts.herdr import herdr, herdr_types, worker_panes
+    from scripts.lib import conf, process_start, unit_runs
+    from scripts.lib.atomic_file import write_text_atomic
     from scripts.production import staff, worker_admission
     from scripts.production import worker as staff_worker
+    from scripts.usage import agents_log
 
     command = launcher_command()
     matched = progress_history.dispatch_worker(run, slot=args.new_worker, phase="astra-review", role="astra-reviewer",
@@ -1223,6 +1225,21 @@ def execute_astra_review_herdr(args: Arguments, run: Path, cwd: Path, prompt: Pa
         if not isinstance(current, worker_panes.OpenWorker):
             return staff_worker.startup_result(target.name, current)
         try:
+            client = herdr.Herdr(herdr.shared_session())
+            process = client.pane_agent_process(current.pane, current.terminal)
+            started = process_start.process_start(process.pid)
+            if not isinstance(started, process_start.Started):
+                raise ValueError("Cannot verify the reviewer process start.")
+            write_text_atomic(run / "reviewer-process", f"{process.pid} {started.start}\n", new_file_mode=0o600)
+            session = current.row.current_session
+            now = datetime.now(timezone.utc)
+            try:
+                log = agents_log.assignments(agents_log.state_dir() / "agents.jsonl")
+                previous = agents_log.role_at(log, session, now)
+                if not isinstance(previous, agents_log.Assignment) or (previous.role, previous.lens) != ("review", None):
+                    agents_log.append(session, "review", None, now)
+            except OSError as error:
+                print(f"agents_log: {error}", file=sys.stderr)
             result = staff_worker.dispatch(target.parent, target.name, target.role, prompt,
                 session_dir=run, slot=args.new_worker, phase="astra-review", kind="astra",
                 reply=Path(args.reply_file), policy=policy, started=current,
@@ -1232,8 +1249,8 @@ def execute_astra_review_herdr(args: Arguments, run: Path, cwd: Path, prompt: Pa
             if result is staff_worker.DispatchSubmission.SUBMITTED:
                 _ = cleanup.pop_all()
             return result
-        except (OSError, ValueError) as error:
-            print(f"assign.sh: reviewer role unavailable: {error}", file=sys.stderr)
+        except (OSError, ValueError, herdr_types.HerdrFailure) as error:
+            print(f"assign.sh: Review dispatch failed. {error} Check the reviewer pane and retry the review.", file=sys.stderr)
             return 1
 
 

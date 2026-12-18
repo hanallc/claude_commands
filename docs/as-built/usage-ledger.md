@@ -58,6 +58,7 @@ The code that assigns a role records it when it assigns it, in an append-only `<
 | `scripts/production/update_registration.py register` | `showrunner`, at every showrunner start and resume |
 | `scripts/direct/claude_worker.py` | Records the dispatch role under the full destination id before delivery. A call without a role records nothing, so the session stays `interactive`. |
 | `scripts/direct/review.sh` | Records each fresh review session as `review` with its lens. |
+| `scripts/direct/assign.py execute_astra_review_herdr` | Before dispatch, a managed Astra review records `review` without a lens unless the reviewer session already has that assignment. |
 | `scripts/hooks/session-start-agents-log.py` | `subagent` for a payload with a non-empty `agent_id`, else `interactive` for `session_id`, through `register_default` |
 
 The hook command is `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/session-start-agents-log.py"`.

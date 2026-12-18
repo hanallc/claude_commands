@@ -839,7 +839,7 @@ class AwsGatePlacementTests(unittest.TestCase):
             reply, = fixture.server.handle_request(request)
             assert isinstance(reply, wire.PlacementWait), reply
             reasons = memory_feed.gate_target_reasons(targets, reply.eligibility, targets.names)
-            self.assertIn("aws: the daily spending limit is reached", reasons)
+            self.assertIn("aws: the daily spending limit has no room for this gate now", reasons)
             self.assertIn(f"natedev: {AWS_FIRST_REASON}", reasons)
 
     def test_a_cost_file_change_waits_for_a_new_check_and_never_excludes_aws(self) -> None:

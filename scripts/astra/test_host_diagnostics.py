@@ -100,6 +100,7 @@ class HostDiagnosticsTests(unittest.TestCase):
         self.assertIn(["--sandbox", "read-only"], pairs)
         self.assertIn(["--ask-for-approval", "never"], pairs)
         self.assertIn(["-c", host_diagnostics.codex_config()], pairs)
+        self.assertIn('default_tools_approval_mode="approve"', host_diagnostics.codex_config())
         self.assertTrue(host_diagnostics.codex_config().startswith("mcp_servers.host_diagnostics={command="))
         reviewer = worker_panes.launch_arguments(worker_panes.worker_policy(policy.settings), "", Path.cwd())
         self.assertNotIn(host_diagnostics.codex_config(), reviewer)

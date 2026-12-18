@@ -521,7 +521,7 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
         ['wait:gate-proof-caller', 'mac-linux: requested by the caller · aws: requested by the caller'],
         ['wait:gate-proof-aws-off', 'aws: cloud gates are off (check the switch and lane in build_targets.conf)'],
         ['wait:gate-proof-guest-wait', 'natedev: requested by the caller · mac-linux: the target is busy · aws: requested by the caller'],
-        ['row:gate-proof-running', 'mac-linux: the target is busy · aws: the daily spending limit is reached'],
+        ['row:gate-proof-running', 'mac-linux: the target is busy · aws: the daily spending limit has no room for this gate now'],
       ];
       for (const [key, reason] of gateReasons) {
         const row = shown.rows.find(row => row.key === key);

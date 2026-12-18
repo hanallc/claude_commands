@@ -879,6 +879,7 @@ class ChangePageTests(unittest.TestCase):
               patch.object(roster, "roster", return_value=roster.Roster([], [])),
               patch.object(sessions, "read_registry", return_value=sessions.RegistryRead((), ())),
               patch.object(sessions, "live_sessions", return_value=[]),
+              patch.object(review_hold, "start_kept_delivery"),
               patch.object(unrouted_alert, "message_outcome", side_effect=deliver_in_fixture) as sender,
               patch.object(change_page, "send_message", REAL_REVIEW_SEND)):
             change_page.deliver(delivery, status)
@@ -1651,6 +1652,7 @@ class ChangePageTests(unittest.TestCase):
         with (patch.object(send, "STATE", state), patch.object(roster, "roster", return_value=roster.Roster([], [])),
               patch.object(sessions, "read_registry", return_value=sessions.RegistryRead((), ())),
               patch.object(sessions, "live_sessions", return_value=[]),
+              patch.object(review_hold, "start_kept_delivery"),
               patch.object(unrouted_alert, "message_outcome", side_effect=deliver_in_fixture) as sender,
               patch.object(change_page, "send_message", REAL_REVIEW_SEND),
               patch.object(status, "send_pending_alerts")):

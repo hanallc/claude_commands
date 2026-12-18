@@ -886,11 +886,8 @@ The check reads the immediate children of `~/rust`. It scans the other two roots
 ## Mirror receive
 
 The receiver checks the executable and destination before it takes a lease or recovers a stage.
-The host publication directory must contain an account-owned `mirror-receive` record.
-The record confirms the drain of old movers and the legacy Mac group namespace.
-It includes the SHA-256 digest of `folder_publication.py` followed by `build_folders.py` in one hash.
-Only private fixtures create this record during tests.
-A missing or mismatched record blocks the transfer.
+The receiver needs no activation record.
+The receiver checks the move lease.
 It opens existing path components without following symbolic links.
 The configured Mac mirror root can be a symbolic link.
 The receiver checks the identity of the directory that the configured root selects.

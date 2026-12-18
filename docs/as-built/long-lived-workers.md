@@ -386,7 +386,7 @@ Each registered Codex home must trust the shared `hooks.json` handlers.
 
 The installer reports the `turn-end` handler as trusted.
 The shared Stop hook needs no worker launch option.
-Private Codex accounts install and trust the additional `role-stop` handler with `install --private-role-home PATH`.
+Private Codex accounts install and trust the additional `role-stop` handler with `install --private-continuing-home PATH`.
 The private handler applies director pause and continuation rules. The shared `turn-end` handler records worker completion.
 Every Codex session runs the handler at each turn end. A non-worker turn exits as ignored and adds one line to `~/.local/state/herdr/turn-end-ignored.jsonl`.
 A Codex process that started before the Stop hook was installed (2026-11-09 08:27 EST) runs no Stop hook. Measured: such a process finished turns after that time and added no line.
@@ -659,6 +659,7 @@ The staff authority reserves each plan path for one open designer job.
 The launcher checks the native permissions before it sends the brief.
 
 The caller and request ID identify one job.
+An account move restarts the open job in the same pane on the new account with its saved brief.
 `astra_work.py` saves the brief, input revisions, selected profile and launch state.
 Repeat the command with the same inputs to recover the job after an uncertain result.
 The job stays pending while the launcher checks the evidence for the first launch.

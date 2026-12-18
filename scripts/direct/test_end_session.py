@@ -82,7 +82,8 @@ class EndSessionTests(unittest.TestCase):
             + " printf '%s\\n' \"$*\" >> \"${END_SESSION_CALLS}\";"
             + f" exec {sys.executable} \"$@\";; -c|*/staff.py|*/unit_runs.py)"
             + f" exec {sys.executable} \"$@\";; esac\n"
-            + "printf '%s\\n' \"$*\" >> \"${END_SESSION_CALLS}\"\n",
+            + "printf '%s\\n' \"$*\" >> \"${END_SESSION_CALLS}\"\n"
+            + 'if [[ "$1" == */remove_workers.py ]]; then exit "${REMOVE_WORKERS_EXIT:-0}"; fi\n',
             encoding="utf-8",
         )
         python_shim.chmod(0o755)
@@ -237,6 +238,23 @@ class EndSessionTests(unittest.TestCase):
         _ = (run / "progress_history_state.json").write_text(
             json.dumps({"owner_staff_id": parent.id}), encoding="utf-8")
         return run
+
+    def test_failed_role_cleanup_still_clears_only_its_run_pointer(self) -> None:
+        side = self.make_run("run-side", self.session_id)
+        other = self.make_run("run-other", "another-director")
+        other_owner = next(row for row in staff.local_snapshot().rows if row.name == "other")
+        _ = staff.set_run(other_owner.id, staff.OpenRun(other))
+        result = self.run_end({**self.environment(), "REMOVE_WORKERS_EXIT": "1"})
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("remove_workers.py", result.stderr)
+        calls = self.calls.read_text().splitlines()
+        removal = next(line for line in calls if "remove_workers.py" in line)
+        scratch = next(line for line in calls if "remove_run_scratch.py" in line)
+        self.assertLess(calls.index(removal), calls.index(scratch))
+        self.assertIn(str(side), scratch.split())
+        self.assertNotIn(str(other), self.calls.read_text())
+        self.assertIsNone(self.run_pointer())
+        self.assertEqual(unit_runs.open_run(other_owner.current_session), other)
 
     def test_end_reports_scratch_from_each_run_the_director_holds(self) -> None:
         marked = self.make_run("run-marked", self.session_id)

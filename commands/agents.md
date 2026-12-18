@@ -108,7 +108,8 @@ Add `--member NAME` to select one member. Use a staff ID or `SHOWRUNNER/UNIT` to
 Use `agents set-model units --member STAFF_ID --remove-override` to remove the selected override.
 The command reports the inherited profile after removal.
 
-`astra-designer` and `astra-reviewer` save the role default and update live sessions for that role.
+`astra-designer` and `astra-reviewer` save the role default.
+The next designer or reviewer job uses the selected profile. An active job keeps its launch profile.
 The command reports each session that it cannot update.
 Use `--account` with `--dry-run` to check the selected numbered account in a group preview.
 `--request-id` identifies the request.

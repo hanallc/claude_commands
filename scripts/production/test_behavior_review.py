@@ -25,7 +25,7 @@ from scripts.lib.test_models_registry import write_registry
 from scripts.production.staff_test_support import unit_membership
 from scripts.astra import astra_review, astra_work
 from scripts.direct import pass_record, progress_history
-from scripts.lib import file_lock, prompt_ledger, transcripts, unit_runs
+from scripts.lib import file_lock, process_start, prompt_ledger, transcripts, unit_runs
 from scripts.lib.rerun_test_support import ScriptRepositoryTestCase
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lint.memory_test_support import write_config_fixture
@@ -292,6 +292,20 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         self.assertIn(len(evidence), (511, 512))
         self.assertIn("move", evidence.decode())
 
+    def test_review_skips_a_transcript_that_disappears_before_sorting(self) -> None:
+        args, _ = self.changed_range()
+        change = behavior_check.GitRange(self.repo, args[3], args[5])
+        tests = behavior_check.changed_tests(change)
+        assert isinstance(tests, behavior_check.ChangedTests)
+        part = behavior_review.ReviewPart(tests.tests, "", b"")
+        saved = self.transcript(self.typed_turn("Move at once."))
+        missing = saved.with_name("missing.jsonl")
+        with mock.patch.object(transcripts, "distinct_files", return_value=[missing, saved]):
+            _ = behavior_review.prepare_review_evidence(change, part, self.folder, part.instructions)
+        evidence = (self.folder / "user-transcripts.txt").read_text()
+        self.assertIn("Move at once.", evidence)
+        self.assertNotIn(str(missing), evidence)
+
     def split_range(self, shared_text: str) -> tuple[list[str], str]:
         config = self.root / "config"
         _ = self.write(config / "production.conf", "# whole: 1..\nreview_part_bytes=2400\n")
@@ -365,8 +379,7 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
             part_attempts.append(folder)
             if test_file == "test_second.py" and len(part_attempts) == 1:
                 return 2
-            record = {"status": "active"}
-            _ = self.write(pass_record.state_path(folder), json.dumps({"pass": {"review": record}}))
+            self.pass_status("active", folder)
             return worker.DispatchSubmission.SUBMITTED
 
         with (mock.patch.object(astra_review, "review_attempt_folder", side_effect=lambda: Path(mkdtemp(dir=self.root))),
@@ -902,9 +915,35 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         self.assertEqual(behavior_check.read_record(key), behavior_check.Clear(self.folder / "completed-reply.txt"))
         self.assertEqual((self.folder / "completed-reply.txt").read_text(), reply)
 
-    def pass_status(self, status: str) -> None:
+    def pass_status(self, status: str, folder: Path | None = None) -> None:
+        folder = folder or self.folder
+        if status == "active":
+            running = process_start.process_start(os.getpid())
+            assert isinstance(running, process_start.Started)
+            _ = self.write(folder / "reviewer-process", f"{os.getpid()} {running.start}\n")
         record = {"status": status}
-        _ = self.write(pass_record.state_path(self.folder), json.dumps({"pass": {"review": record}}))
+        _ = self.write(pass_record.state_path(folder), json.dumps({"pass": {"review": record}}))
+
+    def test_a_dead_reviewer_or_reused_pid_allows_a_new_dispatch(self) -> None:
+        args, key = self.changed_range()
+        pointer = behavior_check.record_path(key).with_suffix(".run")
+        prior = self.root / "prior-review"
+        normal_folder = self.folder
+        self.pass_status("active", prior)
+        _ = self.write(prior / "reviewer-process", f"{os.getpid()} original-start\n")
+        self.reply(CLEAR_REPLY)
+        for observed in (process_start.Gone(), process_start.Zombie("original-start"),
+                         process_start.Started("different-start")):
+            with self.subTest(observed=type(observed).__name__):
+                _ = self.write(pointer, f"{prior}\n")
+                with (mock.patch.object(process_start, "process_start", return_value=observed) as process,
+                      mock.patch.object(astra_review, "run_review", return_value=0) as runner):
+                    self.assertEqual(self.cli("run", *args), (0, f"{key} clear\n"))
+                process.assert_called_once_with(os.getpid())
+                runner.assert_called_once()
+                self.assertEqual(pointer.read_text().strip(), str(normal_folder))
+                behavior_check.record_path(key).unlink()
+                (normal_folder / "completed-reply.txt").unlink()
 
     def test_retries_replace_unstarted_failed_and_stale_review_attempts(self) -> None:
         args, key = self.changed_range()
