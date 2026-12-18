@@ -609,7 +609,7 @@ body:has(.queue-lift) #tip { visibility: hidden; }
 .row-add svg { width: 14px; height: 14px; }
 .walk-table .row-action { padding-inline: 12px 0; }
 /* The plus button opens the New item dialog; with no dialog on the page, its column is gone. */
-body:not(:has(#review-new-item)) .walk-table .row-action { display: none; }
+body:not(:has(#review-new-item)) .row-action { display: none; }
 #review-new-item .tip { width: 100%; min-width: 0; max-width: none; grid-template-columns: minmax(0, auto) minmax(0, 1fr);
   font-size: 0.75rem; }
 #review-new-item .tip :is(dt, dd) { white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -2611,6 +2611,19 @@ function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
   return rows.filter((row, index) => row.kind === 'title' || row.kind === 'long' || row.kind === 'machine-waits'
     || row.value || rows[index+1]?.kind === 'long');
 }
+function heldRowName(place) { return `${place.unit} kept place`; }
+// List 595: the New item button of a row reads the row behind it; kept places and runs outside the queue have no step.
+function actionRow(key, data) {
+  if (key.startsWith('held:')) {
+    const place = data.held_places?.find(place => place.key === key.slice('held:'.length));
+    return place && {...place, name: heldRowName(place)};
+  }
+  if (key.startsWith('outside:')) {
+    const row = data.outside_queue?.find(row => outsideQueueKey(row) === key);
+    return row && {...row, key, name: row.command, unit: row.unit || row.owner || ""};
+  }
+  return stepRow(key, data);
+}
 function stepRow(key, data) {
   const kind = key.slice(0, key.indexOf(':'));
   const identity = key.slice(kind.length + 1);
@@ -2656,6 +2669,10 @@ function tooltipRows(key, rawData) {
       field('Kept until', row.kept_until),
       aboutUnit('long', 'If the next run of unit ', `${match} arrives before ${row.kept_until}, ` +
         `it starts from place ${row.position}. Runs behind place ${row.position} do not wait for it.`)];
+  }
+  if (kind === 'outside') {
+    const row = data.outside_queue?.find(row => outsideQueueKey(row) === key);
+    return row ? outsideQueueTip(row) : [];
   }
   if (kind === 'swap' && index !== undefined) return swapTip(data.swap_by[+index], data.swapDisplay);
   if (kind === 'swap-pool') return poolTip(index, data);
@@ -3074,9 +3091,7 @@ function pageTooltipHtml(key, data) {
   if (key.startsWith("machine:wait:")) return waitingMachineTooltip(key.slice("machine:".length), displayedQueue ?? data);
   if (key.startsWith("outside:")) {
     const row = (data.outside_queue || []).find(row => outsideQueueKey(row) === key);
-    return row ? tipRowsHtml([field(row.command, "", "title"), field("PID", String(row.pid)),
-      field("Age", outsideQueueAge(row)), field("Current CPU", outsideQueueCpu(row)),
-      field("CPU total", outsideQueueTotal(row))]) : "";
+    return row ? tipRowsHtml(outsideQueueTip(row)) : "";
   }
   if (key.startsWith("merge:")) {
     const rowKey = key.slice("merge:".length);
@@ -3749,6 +3764,10 @@ function outsideQueueAge(row) {
 }
 function outsideQueueCpu(row) { return row.current_cpu == null ? "—" : `${row.current_cpu.toFixed(0)}%`; }
 function outsideQueueTotal(row) { return `${row.cpu_seconds.toFixed(0)} s`; }
+function outsideQueueTip(row) {
+  return [field(row.command, "", "title"), field("PID", String(row.pid)), field("Age", outsideQueueAge(row)),
+    field("Current CPU", outsideQueueCpu(row)), field("CPU total", outsideQueueTotal(row))];
+}
 
 function renderOutsideQueue(d) {
   const rows = d.outside_queue || [];
@@ -3768,12 +3787,12 @@ function renderOutsideQueue(d) {
       `<th scope="row" class="outside-command">${esc(row.command)}</th><td>${names}</td>` +
       `<td class="num outside-pid"${kill} title="Kill is not available for this run yet">${validOutsideQueuePid(row.pid) ? row.pid : "—"}</td>` +
       `<td class="num">${outsideQueueAge(row)}</td><td class="num">${outsideQueueCpu(row)}</td>` +
-      `<td class="num">${outsideQueueTotal(row)}</td></tr>`;
+      `<td class="num">${outsideQueueTotal(row)}</td><td class="row-action">${rowAdd(row.command)}</td></tr>`;
   }).join("");
   target.innerHTML = `<table aria-labelledby="outside-queue-heading"><thead><tr>` +
     `<th scope="col">Command</th><th scope="col">Owner</th><th scope="col" class="num">Pid</th>` +
     `<th scope="col" class="num">Age</th><th scope="col" class="num">Current CPU</th>` +
-    `<th scope="col" class="num">CPU total</th></tr></thead><tbody>${body}</tbody></table>`;
+    `<th scope="col" class="num">CPU total</th><th scope="col" class="row-action"></th></tr></thead><tbody>${body}</tbody></table>`;
   showKillResults();
 }
 
@@ -5256,7 +5275,7 @@ function renderWalk(d) {
     const stage = r.between_steps && Number.isInteger(r.next_step) && Number.isInteger(r.step_count)
       ? `step ${r.next_step} of ${r.step_count}` : stageText(r);
     cells(stage, labels, r.started_at ? ago(r.started_at, d.read_at) : r.state || "",
-      r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.kind === "mac-unavailable" ? "" : r.name, r.kill_ref,
+      r.pid, target, r.vcpus, `row:${r.key}`, "", doneText(r), r.name, r.kill_ref,
       cpuShareText(r.cpu_share), runningRowLook(r, d.read_at), r.merge_group);
     const memoryNote = !recorded(r.used) ? unsampledState(r) : "";
     const trialWait = r.trial_wait?.text || "";
@@ -5289,10 +5308,11 @@ function renderWalk(d) {
       const tip = `held:${w.key}`, rowClass = `held${i === 0 ? " wait-first" : ""}${state}`;
       const target = waitingTargetCell(w.targets, "", {"hana-gpu": "unresolved", ...w.target_machine_kinds});
       const deadline = w.kept_until.split(" ", 1)[0];
-      cells(String(w.position), {step:w.step}, `until ${deadline}`, null, target, null, tip, rowClass);
+      // List 595: a kept place offers nate one action, a New item about it.
+      cells(String(w.position), {step:w.step}, `until ${deadline}`, null, target, null, tip, rowClass, "—", heldRowName(w));
       // nate named this row (List 2696): the Step cell names the failed job once; the label says what happened.
       const labels = {unit, name: "", nameSuffix: ": place kept", failureNote: !w.failed_step ? "" : w.failed_step === w.step ? "its last run failed" : `its last run failed in ${w.failed_step}`};
-      rows.push(`<div class="wrow ${rowClass}" data-tip="${esc(tip)}">${grip({...w, name:`${w.unit} kept place`})}${rowLabel(labels)}</div>`);
+      rows.push(`<div class="wrow ${rowClass}" data-tip="${esc(tip)}">${grip({...w, name:heldRowName(w)})}${rowLabel(labels)}</div>`);
       return;
     }
     const tip = `wait:${w.key}`;
@@ -5410,10 +5430,11 @@ document.addEventListener('click', event => {
   if (!window.reviewNewItem) return;
   const tableRow = button.closest('tr');
   const key = tableRow.dataset.tip;
-  const reading = key.startsWith("wait:") && displayedQueue ? displayedQueue : latest;
-  const row = stepRow(key, reading);
+  const queued = key.startsWith("wait:") || key.startsWith("held:");
+  const reading = queued && displayedQueue ? displayedQueue : latest;
+  const row = actionRow(key, reading);
   if (!row) return;
-  const headers = key.startsWith('wait:') ? tableRow.parentElement.querySelector('.queue-head')
+  const headers = queued ? tableRow.parentElement.querySelector('.queue-head')
     : tableRow.closest('table').tHead.rows[0];
   const cells = Array.from(tableRow.cells).flatMap((cell, i) => {
     if (cell.matches('.step, .row-action')) return [];
