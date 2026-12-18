@@ -2571,7 +2571,7 @@ def recorded_delivery(message: Message, repeat: timedelta | None, at: datetime, 
                     and not (reservation is not None and reservation["stage"] == "resolved"
                              and reservation["outcome"] == "delivered")):
                 continue
-            if replaces_queued_text(message, state, address, last) or expired_review_guard_hold(message, state, address, last, at):
+            if expired_review_guard_hold(message, state, address, last, at):
                 continue
             if at - datetime.fromisoformat(last) < repeat:
                 if live:
@@ -2598,12 +2598,6 @@ def accepted_wait(state: KeyState, address: str, timestamp: str) -> HandoffWait 
     if handoff is not None and handoff["accepted_at"] == timestamp:
         return HandoffWait(handoff["wait"])
     return HandoffWait.RESUME if state.get("pause_acceptance", {}).get(address) == timestamp else None
-
-
-def replaces_queued_text(message: Message, state: KeyState, address: str, stamp: str) -> bool:
-    handoff = state.get("handoffs", {}).get(address)
-    return bool(handoff and handoff["accepted_at"] == stamp and not message.once_per_key
-                and handoff["wait"] == HandoffWait.QUEUED and handoff.get("text_hash") != text_hash(message.text))
 
 
 def waiting_copy(message: Message, state: KeyState, addresses: tuple[str, ...], *,
@@ -3809,7 +3803,7 @@ def claim(message: Message, recipient: StableRecipient, repeat: timedelta | None
             timestamp = state["last"].get(alias)
             if timestamp is None:
                 continue
-            if replaces_queued_text(message, state, alias, timestamp) or expired_review_guard_hold(message, state, alias, timestamp, at):
+            if expired_review_guard_hold(message, state, alias, timestamp, at):
                 continue
             earlier = pending.get(alias)
             if earlier is not None and earlier["started"] == timestamp and (

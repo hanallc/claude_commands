@@ -255,7 +255,9 @@ Send checks the key, recipient and text of a saved copy in a queue or batch.
 During a pause, Send checks only the latest saved text for that key and recipient in the current pause.
 For a match, even without a repeat window, Send returns `SKIPPED: one copy waits` with exit 0 and the saved wait.
 The first sender still owns an active send. A retry returns `PENDING` with exit 5.
-For a regular key, the queue keeps the latest text. A producer batch skips changed text for a saved key.
+For a regular key, Send skips changed text inside the repeat window and keeps the first queued text.
+After the window expires or without a window, the latest text replaces the queued text.
+A producer batch skips changed text for a saved key.
 During a pause, Send skips changed text inside the repeat window and keeps both messages outside the window.
 Send automatically retries each kept Claude message for the staff member or the original conversation, including messages with a once-only key.
 Send keeps the message if a temporary lookup error prevents delivery to a known recipient.

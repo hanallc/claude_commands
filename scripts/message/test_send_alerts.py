@@ -771,15 +771,22 @@ class SendTests(SendFixture):
         self.assertEqual(send.pending("session:recipient"), "")
         self.assertEqual(self.claims("result"), {"session:recipient": started.isoformat()})
 
-    def test_new_text_replaces_a_waiting_copy_inside_the_repeat_window(self) -> None:
+    def test_new_text_replaces_a_waiting_copy_only_after_the_repeat_window(self) -> None:
         self.session("recipient", "Recipient")
         options = local_options(["--to", "session:recipient", "--from", "Sender", "--key", "result",
                                  "--repeat-minutes", "30", "--text", "First result."])
         self.outcome = send.Result("queued", "relay unavailable")
-        self.assertEqual(send.send(options).outcome, "queued")
+        started = send.now()
         latest = options._replace(text="Latest result.")
-        self.assertEqual(send.send(latest).outcome, "queued")
-        self.assertEqual(send.send(latest), send.QueuedHandoff("skipped", "one copy waits"))
+        with mock.patch.object(send, "now", return_value=started):
+            self.assertEqual(send.send(options).outcome, "queued")
+        with mock.patch.object(send, "now", return_value=started + timedelta(minutes=29)):
+            self.assertEqual(send.send(latest).outcome, "skipped")
+        queued, = send.read_queue(send.queue_for("session:recipient"))
+        self.assertEqual(queued["text"], "First result.")
+        with mock.patch.object(send, "now", return_value=started + timedelta(minutes=31)):
+            self.assertEqual(send.send(latest).outcome, "queued")
+            self.assertEqual(send.send(latest), send.QueuedHandoff("skipped", "one copy waits"))
         body = send.pending("session:recipient")
         self.assertNotIn("First result.", body)
         self.assertEqual(body.count("Latest result."), 1)
