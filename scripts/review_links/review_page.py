@@ -2777,7 +2777,6 @@ def for_you_details(item: ReviewItem, row: ForYouRow, inputs: ReviewBodyInputs) 
     )
     metadata = '<dl class="page-state">'+''.join(f'<dt>{label}</dt><dd>{text}</dd>' for label, text in fields)+'</dl>'
     reason = section('Reason', row.reason) if row.reason else ''
-    evidence = section('Withdrawal reason' if row.status == 'withdrawn' else 'Evidence', row.evidence) if row.evidence else ''
     link = '<p><a href="/console/?page=rebuilds" target="_top">Rebuild details</a></p>' if rebuild else ''
     if rebuild:
         why: list[str] = []
@@ -2796,7 +2795,7 @@ def for_you_details(item: ReviewItem, row: ForYouRow, inputs: ReviewBodyInputs) 
             reason += '<p class="rebuild-secondary">The running revision is unknown.</p>'
     form_item = replace(item, actions=('done',)) if row.kind == 'action' and row.status == 'open' else item
     return ('<div class="list-panel review-panel for-you"><div data-review-body>'
-            +page_frame.copy_code_block(row.command)+reason+evidence+link+'</div><div>'+metadata+'</div>'
+            +page_frame.copy_code_block(row.command)+reason+link+'</div><div>'+metadata+'</div>'
             +form(form_item, inputs.browser, inputs.words_rows, record_revision(item, inputs.assets, inputs.members),
                   receivers={"done": page_frame.SendWithoutName.SAVE_ONLY})+'</div>')
 
