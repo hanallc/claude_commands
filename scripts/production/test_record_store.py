@@ -244,6 +244,47 @@ class NumberedRecordsTests(unittest.TestCase):
             with self.assertRaises(record_store.GitHistoryUnreadable):
                 _ = tuple(record_store.historical_issue_folders(doc))
 
+    def test_live_history_ignores_a_checkpoint_move_during_a_timeout(self) -> None:
+        home = self.git_history_fixture().parent
+        self.enterContext(patch.dict(os.environ, {"HOME": str(home)}))
+        root = home / ".claude"
+        doc = root / "docs/plans/sample-production.md"
+        doc.parent.mkdir(parents=True)
+        _ = self.git(root, "init", "-b", "main")
+        published, pending, ignored = (home / name for name in ("published", "pending", "ignored"))
+        first = self.commit_folder(doc, published)
+        merge = home / "integration"
+        _ = self.git(root, "worktree", "add", "-b", "integration", str(merge))
+        _ = self.commit_folder(merge / doc.relative_to(root), pending)
+        _ = self.git(root, "switch", "-c", "scratch")
+        other = self.commit_folder(doc, ignored)
+        _ = self.git(root, "switch", "main")
+        _ = self.git(root, "branch", "-D", "scratch")
+        live = doc.with_name("sample-production-live.md")
+        _ = live.write_text(f"- **Merge checkout:** `{merge}`\n")
+        checkpoint = root / ".git/refs/checkpoint-groups/sample"
+        checkpoint.parent.mkdir()
+        _ = checkpoint.write_text(first + "\n")
+        sources = record_store.DerivedSources()
+        self.assertEqual(set(record_store.historical_issue_folders(live, sources=sources)), {published, pending})
+        self.assertNotIn(checkpoint, sources)
+        # Repack the same tips to force a log read.
+        _ = self.git(root, "pack-refs", "--all")
+        run = subprocess.run
+
+        def move_checkpoint(command: list[str], *, capture_output: bool, text: bool,
+                            timeout: int) -> subprocess.CompletedProcess[str]:
+            self.assertIn("refs/heads/main", command)
+            self.assertIn("refs/heads/integration", command)
+            if "log" in command:
+                _ = checkpoint.write_text(other + "\n")
+                raise subprocess.TimeoutExpired(command, timeout)
+            return run(command, capture_output=capture_output, text=text, timeout=timeout)
+
+        with patch.object(subprocess, "run", side_effect=move_checkpoint):
+            self.assertEqual(set(record_store.historical_issue_folders(live)), {published, pending})
+        self.assertEqual(checkpoint.read_text().strip(), other)
+
     def test_history_retries_a_failed_git_read(self) -> None:
         doc = self.git_history_fixture()
         folder = doc.parent / "proposals"
