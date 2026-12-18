@@ -1995,7 +1995,7 @@ class SendTests(SendFixture):
                         refused.assert_called_once()
                     state = send.read_key_states()[saved.receipt]
                     self.assertFalse(send.pending_deliveries(state))
-                    self.assertEqual(state["producer_receipts"], [claim["transcript_receipt"]])
+                    self.assertEqual(state.get("producer_receipts"), [claim["transcript_receipt"]])
                     with mock.patch.object(send, "relay", new=self.relay):
                         self.assertEqual(self.send_producer("Urgent report.", "--urgent").outcome, "sent")
                     urgent, = self.relayed

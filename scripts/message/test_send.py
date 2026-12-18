@@ -3985,7 +3985,7 @@ class SendTests(SendFixture):
             notice, = self.relayed
             self.assertIn(str(path), notice.text)
 
-        def refuse(command: list[str], body: str, timeout: float) -> tuple[int, str, str]:
+        def refuse(command: list[str], body: str, _timeout: float) -> tuple[int, str, str]:
             self.assertTrue(command[-1].endswith(" receive-parked"))
             with mock.patch.dict(os.environ), redirect_stdout(io.StringIO()) as reply:
                 _ = os.environ.pop("SSH_CONNECTION", None)

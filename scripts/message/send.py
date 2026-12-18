@@ -2243,7 +2243,7 @@ def log_replaced_locked(original: list[QueueRow], kept: list[QueueRow]) -> None:
 
 
 def log_kept_locked(item: QueuedMessage, event: str, detail: str) -> None:
-    if not active_kept(item):
+    if not active_kept(item) or "kept_id" not in item:
         return
     outcome: Outcome = "sent" if event in ("delivered", "handoff") else "skipped" if event == "removed" else "kept"
     try:
@@ -8418,8 +8418,8 @@ def check_once_relay_status(key: str, scanned: dict[str, tuple[PendingDelivery, 
             copies = len(state.get("producer_receipts", [])) + len(retry_misses)
             if copies < delivery_copy_limit() and not (state.get("once_accepted") or state.get("once_confirmed")):
                 for address, attempt in retry_misses.items():
-                    claim = attempt["postmaster"]
-                    assert claim["stage"] == "relay-unconfirmed"
+                    claim = attempt.get("postmaster")
+                    assert claim is not None and claim["stage"] == "relay-unconfirmed" and "transcript_receipt" in claim
                     state.setdefault("producer_receipts", []).append(claim["transcript_receipt"])
                     release_postmaster_claim(state, address, attempt)
                 _ = state.pop("batch_submission", None)
