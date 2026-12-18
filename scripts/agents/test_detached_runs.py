@@ -42,7 +42,8 @@ from scripts.agents.detached_wait_test_support import finish, run_and_finish
 from scripts.build_hold import build_hold, hold_enforcer, shared_state_defaults
 from scripts.direct import progress_history, recorder_state
 from scripts.direct.wait_for_test_state import wait_until
-from scripts.lib import atomic_file, conf, process_group, process_start, process_stop, session_call, testing_marker, unit_runs
+from scripts.lib import atomic_file, conf, process_group, process_start, process_stop, process_supervisor
+from scripts.lib import session_call, testing_marker, unit_runs
 from scripts.lib.unit_runs_test_support import start_new_command
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.conf_fixture import write_session_retries_fixture
@@ -3138,9 +3139,10 @@ with patch.object(send, "send", side_effect=accept):
         path = self.record(["true"], run_id="old-waiter")
         write_text_atomic(path.with_suffix(".exit"), "0\n")
         for record, watch, expected in ((str(path), "watch", "Detached run: old-waiter\n"), ("", "", "")):
-            result = subprocess.run([sys.executable, "-IS", "-c", OLD_FINISH_LAUNCH, str(launcher),
-                                     str(entry), record, watch], start_new_session=True,
-                                    capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+            result = process_supervisor.run(
+                [sys.executable, "-IS", "-c", OLD_FINISH_LAUNCH, str(launcher), str(entry), record, watch],
+                timeout=TEST_HANG_GUARD_SECS,
+            )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, expected)
         saved = worker_lifecycle.read_json_object(path)
