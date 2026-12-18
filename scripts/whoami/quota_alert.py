@@ -417,6 +417,7 @@ class UnresolvedWorkerCleanup(TypedDict):
 class PendingWorkerOwner(TypedDict):
     leader: PendingProcessExit
     session: NotRequired[str]
+    daemon_sessions: NotRequired[list[str]]
     candidates: NotRequired[list[codex_hard_stop.WorkerCleanupTarget]]
 
 
@@ -2633,6 +2634,25 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
     with ExitStack() as locks:
         def save_request(processes: tuple[codex_hard_stop.CodexTreeProcess, ...]) -> None:
             nonlocal state
+            exits: dict[ProcessLifetime, list[PendingProcessExit]] = {}
+            for process in processes:
+                lifetime = process.member.lifetime
+                selected[lifetime.pid] = lifetime
+                exits.setdefault(process.leader, []).append(PendingProcessExit(pid=lifetime.pid, start=lifetime.start))
+
+            sessions: dict[ProcessLifetime, codex_hard_stop.RecordedCodexSession | codex_hard_stop.CodexSessionUnreadable] = {
+                leader: codex_hard_stop.leader_session(owner.home, leader) for leader in exits}
+            # Find each owner while its leader runs and before any lock: after the exit no lookup can find it.
+            unread = {leader: PendingWorkerOwner(leader=PendingProcessExit(pid=leader.pid, start=leader.start))
+                      for leader, session in sessions.items() if isinstance(session, codex_hard_stop.CodexSessionUnreadable)}
+            sessions.update({leader: codex_hard_stop.RecordedCodexSession(session)
+                             for leader, session in _worker_processes(unread).items()})
+            daemons = {leader: threads for leader, session in sessions.items()
+                       if isinstance(session, codex_hard_stop.CodexSessionUnreadable)
+                       and isinstance(threads := codex_hard_stop.daemon_threads(owner.home, leader), codex_hard_stop.DaemonThreads)}
+            known_sessions = {session.session for session in sessions.values()
+                              if isinstance(session, codex_hard_stop.RecordedCodexSession)}
+            known_sessions.update(session for threads in daemons.values() for session in threads.sessions)
             if not recovery:
                 state = locks.enter_context(state_file(stop_on_mode_entry=False))
                 if (agent_accounts.codex_account(owner.home) != owner or not _weekly_zero_stop_due(
@@ -2640,18 +2660,10 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
                     raise AccountStopDeferred
                 if locks.enter_context(accounts.hold_workers_move_for_stop()) is not file_lock.LockResult.ACQUIRED:
                     raise AccountStopDeferred
-            exits: dict[ProcessLifetime, list[PendingProcessExit]] = {}
-            for process in processes:
-                lifetime = process.member.lifetime
-                selected[lifetime.pid] = lifetime
-                exits.setdefault(process.leader, []).append(PendingProcessExit(pid=lifetime.pid, start=lifetime.start))
-
-            sessions = {leader: codex_hard_stop.leader_session(owner.home, leader) for leader in exits}
-            known_sessions = {session.session for session in sessions.values()
-                              if isinstance(session, codex_hard_stop.RecordedCodexSession)}
             try:
                 targets = _capture_account_workers(owner.home, known_sessions, include_unknown=any(
-                    isinstance(session, codex_hard_stop.CodexSessionUnreadable) for session in sessions.values()),
+                    isinstance(session, codex_hard_stop.CodexSessionUnreadable) and leader not in daemons
+                    for leader, session in sessions.items()),
                     locks=None if recovery else locks)
             except (OSError, ValueError) as error:
                 print(f"quota-alert: cannot capture workers for {owner.label}: {error}", flush=True)
@@ -2678,6 +2690,9 @@ def _stop_codex_account(owner: agent_accounts.KnownCodexAccount, clock: Callable
                 if isinstance(session, codex_hard_stop.RecordedCodexSession):
                     pending["session"] = session.session
                     workers = [target for target in targets if target["session"] == session.session]
+                elif (threads := daemons.get(leader)) is not None:
+                    pending["daemon_sessions"] = sorted(threads.sessions)
+                    workers = [target for target in targets if target["session"] in threads.sessions]
                 else:
                     pending["candidates"] = targets
                 token = _matching_cleanup(cleanups, owner.home, identity)
@@ -2852,15 +2867,28 @@ def _resolve_worker_owners() -> None:
         with state_file(stop_on_mode_entry=False) as state:
             cleanups = state.get("weekly_zero_stop_cleanups", {})
             owned: dict[str, dict[str, PendingProcessExit]] = {}
+            closed: list[str] = []
             resolved = [request for request in cleanups.values() if request["home"] == str(home)
                         and "owner_session" in request and not request.get("completed")]
             for token, saved in cleanups.items():
                 if saved["home"] != str(home) or saved != pending.get(token):
                     continue
                 owner = _pending_worker_owner(saved)
-                session = owners.get(ProcessLifetime(**owner["leader"]))
+                if "daemon_sessions" in owner:
+                    # The daemon's threads named the stopped workers before the signal.
+                    _ = saved.pop("pending_owner", None)
+                    _ = saved.pop("unreadable_owner", None)
+                    _ = saved.setdefault("signalled_leaders", [owner["leader"]])
+                    continue
+                leader = ProcessLifetime(**owner["leader"])
+                session = owners.get(leader)
                 if session is None:
-                    saved["unreadable_owner"] = owner["leader"]
+                    if codex_hard_stop.unconfirmed_exits({leader}):
+                        saved["unreadable_owner"] = owner["leader"]
+                    else:
+                        print(f"quota-alert: closed stop cleanup {token}: leader pid {leader.pid} exited with no known owner.",
+                              flush=True)
+                        closed.append(token)
                     continue
                 _ = saved.pop("pending_owner", None)
                 _ = saved.pop("unreadable_owner", None)
@@ -2868,6 +2896,8 @@ def _resolve_worker_owners() -> None:
                 if "candidates" in owner:
                     saved["workers"] = [target for target in owner["candidates"] if target["session"] == session]
                 owned.setdefault(session, {})[token] = owner["leader"]
+            for token in closed:
+                del cleanups[token]
             for session, group in owned.items():
                 request = next((request for request in resolved if request.get("owner_session") == session
                                 and any(leader in request["awaiting_exit"] for leader in group.values())), None)
