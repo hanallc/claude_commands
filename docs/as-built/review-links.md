@@ -5230,7 +5230,7 @@ The scripts read `config/review_links.conf` through `scripts/lib/conf.py` when e
 `delivery_tries` limits relay attempts in `send.py`. Review makes one call per recipient.
 For each final failure in `send_once`, `review_links/delivery_stops.py` writes one line to the shared limit record (List 1124).
 Use `limit_stops.py --since` to read the record.
-The server records each failed scheduled notice separately. It excludes kept and queued notices.
+The server records each failed scheduled notice separately. A queued notice is not a failure. A kept notice is a failure.
 The server tries each alert even if an earlier alert fails.
 `feedback_rows` sets the textarea height from 1 to 20 rows and starts at 5.
 `undo_seconds` sets how long a send waits for Undo, from 0 to 60 seconds, and starts at 10. Zero turns Undo off. Each send reads it.
