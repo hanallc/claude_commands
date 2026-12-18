@@ -567,6 +567,11 @@ class GitHistoryUnreadable(OSError):
 _BAD_REF = re.compile(r"^fatal: bad object (refs/\S+)$", re.MULTILINE)
 
 
+def _git_timeout() -> int:
+    """Read the time limit for one Git history command."""
+    return conf.read("production").whole("record_store.git_timeout_seconds")
+
+
 def _read_folder_log(repository: Path, relative: str, doc: Path, *, review_scan: bool,
                      history_scope: _HistoryRefs) -> tuple[Path, ...] | None:
     git_options = ["--no-replace-objects"] if history_scope is HistoryScope.CHECKOUT else []
@@ -582,7 +587,7 @@ def _read_folder_log(repository: Path, relative: str, doc: Path, *, review_scan:
             try:
                 result = subprocess.run(["git", "-C", str(repository), "--literal-pathspecs",
                                          *git_options, "log", *revision, "--follow", "--format=", "--no-ext-diff",
-                                         "--no-textconv", "-p", "--", relative], capture_output=True, text=True, timeout=5)
+                                         "--no-textconv", "-p", "--", relative], capture_output=True, text=True, timeout=_git_timeout())
             except (OSError, subprocess.TimeoutExpired) as error:
                 raise GitHistoryUnreadable(doc, repository, str(error)) from error
             if result.returncode == 0:
@@ -608,7 +613,7 @@ def _ref_tips(repository: Path, history_scope: _HistoryRefs) -> frozenset[str] |
     """Return the starting commits for the same refs as the log."""
     refs = history_scope if isinstance(history_scope, tuple) else (history_scope.value,)
     result = subprocess.run(["git", "-C", str(repository), "rev-list", "--no-walk", *refs],
-                            capture_output=True, text=True, timeout=5)
+                            capture_output=True, text=True, timeout=_git_timeout())
     return frozenset(result.stdout.split()) if result.returncode == 0 else None
 
 
@@ -616,7 +621,7 @@ def _touching_commits(repository: Path, relative: str, include: Iterable[str], e
     """Tell if a commit reachable from `include` and not from `exclude` changes the document."""
     revisions = "".join(f"{tip}\n" for tip in include) + "".join(f"^{tip}\n" for tip in exclude)
     result = subprocess.run(["git", "-C", str(repository), "--literal-pathspecs", "rev-list", "--max-count=1",
-                             "--stdin", "--", relative], input=revisions, capture_output=True, text=True, timeout=5)
+                             "--stdin", "--", relative], input=revisions, capture_output=True, text=True, timeout=_git_timeout())
     if result.returncode != 0:
         raise OSError(f"Cannot compare Git refs: {result.stderr.strip()}")
     return bool(result.stdout.strip())
