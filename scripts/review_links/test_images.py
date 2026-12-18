@@ -4416,7 +4416,7 @@ function refreshImages() {
     def test_expired_approval_for_a_removed_picture_clears_the_submitted_round(self) -> None:
         self.check_image_hold_reload(retry=False, expire=True, removed=True)
 
-    def test_a_saved_question_stays_off_the_page_before_and_after_startup_recovery(self) -> None:
+    def test_an_unsent_image_question_returns_with_a_failure_after_startup(self) -> None:
         record = self.register()
         delivery = images.ask_question(self.root, record['id'], 'Which check passed?', self.status)
         assert isinstance(delivery, change_page.PageQuestionSend)
@@ -4458,10 +4458,11 @@ function refreshImages() {
                 code, _, content = self.http('GET', images.PAGE_PATH)
                 self.assertEqual(code, 200)
                 self.assertRegex(content, rb'data-refresh-seconds="[1-9][0-9.]*"')
-                self.assertNotIn(f'data-image="{record["id"]}"'.encode(), content)
+                self.assertIn(f'data-image="{record["id"]}"'.encode(), content)
                 self.assertNotIn(b'Sending to the owner.', content)
-                self.assertNotIn(b'Question not delivered.', content)
+                self.assertIn(b'Question not delivered.', content)
                 self.assertEqual(len(self.sent), 1)
+                self.assertIn(change_page.UNSENT_QUESTION, self.sent[0][2])
             finally:
                 release.set()
                 _ = completed.wait(TEST_HANG_GUARD_SECS)

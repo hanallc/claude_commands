@@ -48,7 +48,7 @@ from scripts.lib import atomic_file, conf, limit_stops, scratch, urgency
 from scripts.message import review_hold, roster, send, send_result, sessions
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
-from scripts.production import change_routing, change_review, delivery_state, footer_counts, list_exchange, next_item, record_store, showrunners, staff, the_list, unrouted_alert, update_registration
+from scripts.production import change_routing, change_review, delivery_state, duty_alert, footer_counts, list_exchange, next_item, record_store, showrunners, staff, the_list, unrouted_alert, update_registration
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, production_staff_record
 from scripts.feature_log import feature_log
@@ -1324,12 +1324,15 @@ class ChangePageTests(unittest.TestCase):
                 self.assertEqual(page.saved.get("review_ask"), reference)
             with patch.object(change_page, "send_to_staff", return_value=None) as sender:
                 if mode == "restart":
-                    change_page.recover_question_answers(change_page.DeliveryStatus(self.root))
-                    change_page.recover_question_answers(change_page.DeliveryStatus(self.root))
+                    with patch.object(change_page, "alert_delivery_failures") as alert:
+                        change_page.recover_question_answers(change_page.DeliveryStatus(self.root))
+                        change_page.recover_question_answers(change_page.DeliveryStatus(self.root))
+                    alert.assert_called_once()
+                    sender.assert_not_called()
                 else:
                     change_page.deliver(delivery, status)
-            sender.assert_called_once()
-            self.assertEqual(sender.call_args.kwargs.get("review_ask"), reference)
+                    sender.assert_called_once()
+                    self.assertEqual(sender.call_args.kwargs.get("review_ask"), reference)
             page = status.metadata_page(delivery.page)
             assert isinstance(page, change_page.UserQuestionPage)
             self.assertEqual(page.saved.get("review_ask"), reference)
@@ -5458,13 +5461,14 @@ class ChangePageTests(unittest.TestCase):
         delivery = change_page.submit(self.page, urlencode(self.answer(outcome="question", feedback="Which groups?")), status)
         assert isinstance(delivery, change_page.MessageDelivery)
         with (patch.object(change_page, "studio_review_delivery", return_value=True),
-              patch.object(change_page, "send_to_staff", side_effect=OSError("Refused")),
-              patch.object(status, "alert_studio_failure") as alert,
+              patch.object(change_page, "send_to_staff", side_effect=[OSError("Refused"), None]) as sender,
+              patch.object(change_page, "studio_alert_targets", return_value=(duty_alert.Recipient(self.showrunner_id),)),
               patch.object(status, "record_studio_failure_locked", side_effect=OSError("Disk full")),
               patch.object(status, "record_result_locked", side_effect=OSError("Disk full")),
               redirect_stderr(StringIO()) as errors):
             result = change_page.deliver_with_outcome(delivery, status)
-        alert.assert_called_once()
+        self.assertEqual(sender.call_count, 2)
+        self.assertEqual(sender.call_args.kwargs["purpose"], "alert")
         self.assertIsInstance(result, change_page.FailedDelivery)
         self.assertEqual(len(errors.getvalue().splitlines()), 1)
         self.assertIn("Refused", errors.getvalue())

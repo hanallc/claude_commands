@@ -1232,8 +1232,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     list_records.PageRequest(uuid4().hex, "question", "Did the build finish?"), previous)
                 assert isinstance(pending_question, change_page.PageQuestionSend)
                 assert isinstance(pending_question.job, change_page.QuestionJob)
-                pending_question.job.release()
-                status = change_page.DeliveryStatus(recovery_root)
+                status = previous
                 deliveries.clear()
                 release.set()
                 lock = status.locked
@@ -1258,8 +1257,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 path = status.path(pending_question.page, pending_question.row)
                 with patch.object(change_page, "send_question", side_effect=send_with_receipt) as transport:
                     with (patch.object(status, "locked", side_effect=lock_before_send),
-                          redirect_stderr(StringIO()) as errors):
-                        change_page.recover_review_messages(status)
+                          redirect_stderr(StringIO()) as errors,
+                          self.assertRaisesRegex(OSError, "The result lock is unavailable.")):
+                        change_page.deliver(pending_question, status)
                     interrupted = change_page.read_question_attempt(path)
                     self.assertEqual(interrupted.state, delivery_state.QuestionSendState.SENDING)
                     self.assertFalse(status.question_jobs)
@@ -1302,7 +1302,14 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 pending.job.release()
             change_page.recover_deferred_studio_notices(restarted)
             send.assert_not_called()
-            change_page.recover_review_messages(restarted)
+            with patch.object(restarted, "alert_studio_failure") as alert:
+                change_page.recover_review_messages(restarted)
+                change_page.recover_review_messages(restarted)
+            alert.assert_called_once()
+            send.assert_not_called()
+            self.assertEqual(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.FAILED)
+            fresh = list_records.PageRequest(uuid4().hex, "question", words)
+            change_page.deliver(list_question_delivery.ask_question(keeper, item.id, fresh, restarted), restarted)
         send.assert_called_once()
         self.assertEqual(change_page.read_question_attempt(path).state, delivery_state.QuestionSendState.SENT)
         self.assertFalse(restarted.has_deferred_studio_notices())
