@@ -12,6 +12,9 @@ from scripts.production import plan_write
 
 
 class PlanWriteTests(unittest.TestCase):
+    def test_codex_approves_plan_tools(self) -> None:
+        self.assertIn('default_tools_approval_mode="approve"', plan_write.codex_config(Path("job")))
+
     def test_only_an_active_designer_can_write_listed_plans(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         folder = root / "job"

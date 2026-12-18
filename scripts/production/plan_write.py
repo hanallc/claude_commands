@@ -121,7 +121,7 @@ def codex_config(folder: Path) -> str:
     script = Path(__file__).resolve()
     command, server, job = (json.dumps(str(path), ensure_ascii=False).replace("\x7f", r"\u007f")
                             for path in (script.parents[1] / "lib" / "py", script, folder))
-    return f"mcp_servers.{SERVER_NAME}={{command={command},args=[{server},{job}],required=true}}"
+    return f'mcp_servers.{SERVER_NAME}={{command={command},args=[{server},{job}],required=true,default_tools_approval_mode="approve"}}'
 
 
 def main() -> int:

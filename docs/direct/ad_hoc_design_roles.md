@@ -36,6 +36,7 @@ A Codex designer reads the checkout through its read-only shell.
 The designer uses `edit_plan` and `write_plan` to edit only its listed plan files.
 A reviewer has read-only access.
 Codex keeps only `plan_write` for designers and `host_diagnostics` for reviewers.
+Each role’s server runs its tools without approval because a document job cannot approve tool calls.
 At launch, both roles disable all other MCP servers in the account for that job.
 The launcher checks the native permissions before it delivers the brief.
 

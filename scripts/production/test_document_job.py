@@ -724,7 +724,9 @@ print('[{"name":"plan_write","enabled":true},{"name":"other.tools","enabled":tru
                 verify_policy(current, folder, prepared.env["CODEX_HOME"], prepared.env,
                               [*options, "-c", 'mcp_servers."other.tools".enabled=false'])
                 index = options.index(setting)
+                without_approval = setting.replace(',default_tools_approval_mode="approve"', "")
                 for invalid in (options[:index - 1] + options[index + 1:],
+                                [*options[:index], without_approval, *options[index + 1:]],
                                 [*options, "-c", setting],
                                 [*options, "-c", "mcp_servers={}"],
                                 [*options, "-c", "mcp_servers.x.enabled=true"],
