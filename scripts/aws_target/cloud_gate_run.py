@@ -1649,21 +1649,38 @@ def run_service(repo: Path, folder: Path, request: dict[str, object], command: S
     return _complete_outcome(repo, folder, request, row, book, dispatch=dispatch)
 
 
+def _validated_completion(request: dict[str, object], row: dict[str, object]) -> tuple[
+    gate.GateRun, dict[str, object] | None, str
+]:
+    cloud_gate.validate_result(row, request)
+    guest_error = ledger.text(row, 'error') if row.get('verdict') == 'error' else ''
+    record = None
+    if guest_error:
+        job = gate.GateJobResult('runner', 'aws-guest', 1, 0, guest_error, kind=gate.GateJobKind.RUNNER_FAILURE)
+        run = gate.GateRun((*kept_jobs(request), job), 0, 0)
+    else:
+        selection = gate_box.completion_selection(ledger.text(request, 'mode'), split=request.get('split') is True)
+        run, box_record = join_kept_passes(request, gate_box.decode_run(row['gate']), ledger.mapping(row['record']))
+        record = {**box_record, 'selection': selection}
+    return run, record, guest_error
+
+
+def _import_completion(folder: Path, request: dict[str, object], row: dict[str, object],
+                       run: gate.GateRun, record: dict[str, object] | None) -> None:
+    if record is None:
+        # The caller marks the whole split plan after a part ends the gate.
+        if request.get('deadline_part') is not True:
+            cloud_gate.save(folder / 'imported.json', {'id': 'gate-' + folder.name})
+    else:
+        import_record(folder, {**row, 'record': record, 'gate': gate_box.encode_run(run)})
+
+
 def _complete_outcome(repo: Path, folder: Path, request: dict[str, object],
                       row: dict[str, object], book: ledger.CostLedger, *,
                       dispatch: AssignedCloudGate | cloud_gate.UnassignedCloudGate = cloud_gate.UNASSIGNED_CLOUD_GATE) -> cloud_gate.CloudDeclined | CloudCompleted:
     try:
-        cloud_gate.validate_result(row, request)
+        run, record, guest_error = _validated_completion(request, row)
         head = ledger.text(request, 'head')
-        guest_error = ledger.text(row, 'error') if row.get('verdict') == 'error' else ''
-        record = None
-        if guest_error:
-            job = gate.GateJobResult('runner', 'aws-guest', 1, 0, guest_error, kind=gate.GateJobKind.RUNNER_FAILURE)
-            run = gate.GateRun((*kept_jobs(request), job), 0, 0)
-        else:
-            selection = gate_box.completion_selection(ledger.text(request, 'mode'), split=request.get('split') is True)
-            run, box_record = join_kept_passes(request, gate_box.decode_run(row['gate']), ledger.mapping(row['record']))
-            record = {**box_record, 'selection': selection}
         completed = CloudCompleted(run)
     except (OSError, ValueError, KeyError, TypeError) as error:
         return retry_missing_verdict(folder, book, str(error))
@@ -1677,13 +1694,10 @@ def _complete_outcome(repo: Path, folder: Path, request: dict[str, object],
         return CloudPartCompleted(run, folder, record)
     if isinstance(dispatch, AssignedCloudGate):
         dispatch.outcome = completed
+    _import_completion(folder, request, row, run, record)
     if record is None:
-        # The caller marks the whole split plan after a part ends the gate.
-        if request.get('deadline_part') is not True:
-            cloud_gate.save(folder / 'imported.json', {'id': 'gate-' + folder.name})
         print(f'AWS gate failed: {guest_error}', file=sys.stderr, flush=True)
     else:
-        import_record(folder, {**row, 'record': record, 'gate': gate_box.encode_run(completed.run)})
         print((folder / 'gate.log').read_text(), end='', flush=True)
     return completed
 
@@ -1825,17 +1839,66 @@ def report_assigned_gate(assignment: placement.PlacementAssignment, dispatch: As
     return settled
 
 
+def import_saved(folder: Path, *, dry_run: bool) -> None:
+    if _outcome_imported(folder):
+        print(f'skipped {folder.name} already imported')
+        return
+    outcome = gate_availability.read(folder / 'outcome.json')
+    if outcome.get('status') != 'complete':
+        raise ValueError(f"outcome is not complete ({outcome.get('status')})")
+    request = gate_availability.read(folder / 'request.json')
+    if ledger.text(request, 'attempt') != folder.name:
+        raise ValueError('The request names a different attempt')
+    if request.get('deadline_part'):
+        raise ValueError('The request is a deadline part')
+    # Named modules and import checks also use split=True for a subset.
+    if ('parts' in outcome or 'parts' in request or request.get('split_plan') or (folder / 'split-plan.json').exists()
+            or request.get('split') and not (request.get('named_modules') or request.get('imports'))):
+        raise ValueError('The request is a split plan')
+    _ = ledger.text(request, 'head')
+    row = outcome_result(folder, outcome)
+    run, record, _ = _validated_completion(request, row)
+    if dry_run:
+        mode = ledger.text(request, 'mode')
+        verdict = ledger.text(row, 'verdict')
+        commit = ledger.text(request, 'commit')[:12]
+        print(f'would import {folder.name} {mode} {verdict} {commit}')
+        return
+    _import_completion(folder, request, row, run, record)
+    print(f'imported {folder.name}')
+
+
 def main(arguments: Sequence[str] | None = None) -> int:
-    """Print the state of a saved AWS gate request holder: still live, result ready or ended with no result."""
+    """Check a saved AWS gate request or import completed attempts."""
     parser = argparse.ArgumentParser(description=main.__doc__)
-    _ = parser.add_argument('--check-request', nargs=2, required=True, metavar=('JOURNAL', 'CLAIM_ID'))
+    modes = parser.add_mutually_exclusive_group(required=True)
+    _ = modes.add_argument('--check-request', nargs=2, metavar=('JOURNAL', 'CLAIM_ID'))
+    _ = modes.add_argument('--import-saved', action='store_true')
+    _ = parser.add_argument('--dry-run', action='store_true')
+    _ = parser.add_argument('folders', type=Path, nargs='*', metavar='FOLDER')
     _ = parser.add_argument('--result-file', type=Path,
                             help='the saved result to read when the journal is gone')
     args = parser.parse_args(arguments)
+    result_file = cast(Path | None, args.result_file)
+    folders = cast(list[Path], args.folders)
+    dry_run = cast(bool, args.dry_run)
+    if cast(bool, args.import_saved):
+        if not folders or result_file is not None:
+            parser.error('--import-saved requires folders and does not accept --result-file')
+        status = 0
+        for folder in folders:
+            try:
+                import_saved(folder, dry_run=dry_run)
+            except (OSError, ValueError, KeyError, TypeError, OverflowError) as error:
+                print(f"skipped {folder.name} {' '.join(str(error).splitlines())}", file=sys.stderr)
+                status = 1
+        return status
+    if folders or dry_run:
+        parser.error('Folders and --dry-run require --import-saved')
     journal, claim_id = cast(list[str], args.check_request)
     try:
         _, _, outcome = check_aws_gate_request(
-            AwsGateRequestWait(claim_id, Path(journal), cast(Path | None, args.result_file)))
+            AwsGateRequestWait(claim_id, Path(journal), result_file))
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.error(str(error))
     print('result ready' if isinstance(outcome, SavedAwsGateResult) else outcome)
