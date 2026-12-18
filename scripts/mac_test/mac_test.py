@@ -1548,7 +1548,8 @@ executable_records=$(printf '%s\n' "$process_records" | awk -v user="$activity_u
         sub(/^[[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]+/, "", executable)
         name = executable
         sub(/^.*\//, "", name)
-        compiler = name == "cargo" || name == "rustc" || name == "cargo-nextest"
+        # cargo replaces itself with an external subcommand program, such as cargo-mend.
+        compiler = name == "rustc" || name ~ /^cargo(-|$)/
         if (compiler || executable ~ /\/target\//)
             print $1, (!compiler && executable ~ /\/target\// && executable !~ /\/deps\//) ? "app" : "work"
     }') || exit 1

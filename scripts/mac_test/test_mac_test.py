@@ -3233,6 +3233,18 @@ class MacActivityScriptTests(NotificationGuardedTestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, f"active=1\nwork={work}\nrc=0\n")
 
+    def test_cargo_subcommands_outside_the_mirror_are_work(self) -> None:
+        for executable, active in (("/home/bin/cargo-mend", 1), ("/home/bin/cargo-clippy", 1),
+                                   ("/toolchain/bin/cargo", 1), ("/usr/bin/python3", 0)):
+            with self.subTest(executable=executable):
+                # No process uses the mirror, so only the program name can count the process.
+                setup = ("id() { echo 501; }\npgrep() { return 1; }\nlsof() { printf 'p42\\nn/elsewhere\\n'; }\n"
+                         + f"ps() {{ printf '42 501 {executable}\\n'; }}\n")
+                result = subprocess.run(["bash", "-c", setup + mac_test.mac_activity_script()],
+                                        capture_output=True, text=True, timeout=10, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, f"active={active}\nwork={active}\nrc=0\n")
+
 
 class ClaimPassEnded(Exception):
     """Stop the test after one claim watcher pass."""
