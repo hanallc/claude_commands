@@ -662,6 +662,30 @@ subprocess.run([sys.executable, "-I", "-S", "-c", sys.argv[2], str(fd)], pass_fd
             except TimeoutError:
                 self.fail("The SSH child survived the claim release deadline")
 
+    def test_mac_failures_before_the_tail_reach_the_run_log(self) -> None:
+        first = "        FAIL [   0.284s] ( 81/629) tools fusion::packed_yuyv"
+        second = "  TRY 2 FAIL [   0.123s] ( 82/629) tools fusion::other"
+        passed = "        PASS [   0.001s] ( 83/629) tools fusion::passed"
+        summary = "     Summary [  10.151s] 629 tests run: 627 passed, 2 failed, 0 skipped"
+        log = io.BytesIO(("\n".join([
+            first, "  stderr ───", "", "    thread 'packed_yuyv' panicked at src/lib.rs:30:9:",
+            "    assertion failed: decoded", second, "  stdout ───", "    other panic text",
+            passed, "    output from a passing test", "────────────", summary, first, second,
+            "error: test run failed",
+        ]) + "\n").encode())
+        wire = io.BytesIO()
+        nextest_log.replay_log(log, Path("nextest.fixture"), 42, nextest_log.NextestOutputLimits(64, 1024), wire)
+        _ = wire.write(b"mac_exit=42\nmac_cleanup=kept\n")
+        with (fixture_ssh_process(wire.getvalue(), b"", 0) as process,
+              mock.patch.object(subprocess, "Popen", return_value=process), redirect_stdout(io.StringIO()) as output):
+            result = offload.ProcessController().stream_mac_run(["ssh", "fixture", "run"])
+        self.assertEqual(result, offload.ReportedMacStatus(42, offload.CleanupKept()))
+        self.assertEqual(output.getvalue().splitlines(), [
+            "mac_test: full nextest log: nextest.fixture", first, "  stderr ───", "",
+            "    thread 'packed_yuyv' panicked at src/lib.rs:30:9:", "    assertion failed: decoded",
+            second, "  stdout ───", "    other panic text", summary,
+        ])
+
     def test_split_utf8_tail_preserves_status_and_counts_raw_bytes(self) -> None:
         wire = b"mac_test: tail fragment: \xa9\nmac_exit=42\nmac_cleanup=kept\n"
         controller = offload.ProcessController()
