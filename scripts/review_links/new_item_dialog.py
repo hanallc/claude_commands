@@ -2957,7 +2957,7 @@ function bindDraft(dialog, fresh = false) {
   else showSentDetails();
  }
 
- function close({sent = false, acknowledged = false, discard = false} = {}) {
+ function close({sent = false, acknowledged = false} = {}) {
   if (sending || (!sent && !dialog.open)) return;
   const result = savedItem;
   if (result?.attachment_warning) {
@@ -2976,7 +2976,7 @@ function bindDraft(dialog, fresh = false) {
   }
   releasePageCapture();
   if (dialog.open) hideDialog();
-  keepDraft = !discard && !returnToNative && !sent && !result && !cancelRecovery && Boolean(words.value || images.length);
+  keepDraft = !returnToNative && !sent && !result && !cancelRecovery && Boolean(words.value || images.length);
   if (keepDraft) saveEdit();
   else if (!sent && !returnToNative) clearEdit();
   if (!keepDraft) {
@@ -3193,8 +3193,7 @@ function bindDraft(dialog, fresh = false) {
    showAssigneeChoices(false);
  });
  bindConsoleDialog(dialog, close);
- // Cancel keeps a Builds row draft with its original evidence.
- dialog.querySelector('[data-cancel]').addEventListener('click', () => close({discard: Boolean(ownerPage)}));
+ dialog.querySelector('[data-cancel]').addEventListener('click', () => close());
  done.addEventListener('click', () => close({acknowledged: true}));
  async function submissionPayload() {
   const pending = pendingPayload();

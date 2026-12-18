@@ -2655,7 +2655,7 @@ class NewItemDialogTests(unittest.TestCase):
         self.check_assignee_choice("edit-send")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_cancel_discards_an_unsent_draft_after_reload(self) -> None:
+    def test_cancel_keeps_an_unsent_draft_across_reload(self) -> None:
         self.check_assignee_choice("edit-cancel")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
@@ -2821,7 +2821,7 @@ const chooseChip = id => {
  try {
   const editing = scenario.startsWith('edit-');
   const reloaded = editing && sessionStorage.getItem('reload-edit');
-  if (!reloaded) trigger.click();
+  if (!reloaded || scenario === 'edit-cancel') trigger.click();
   await observe(() => !route.hidden, 'The route did not open.');
   const [none, builds] = assignees();
   if (editing) {
@@ -2835,6 +2835,10 @@ const chooseChip = id => {
     if (fields.include_page.checked) fields.include_page.click();
     words.value = text;
     words.dispatchEvent(new InputEvent('input', {bubbles:true}));
+    if (scenario === 'edit-cancel') {
+     dialog.querySelector('[data-cancel]').click();
+     check(!dialog.open && !posts.length, 'Cancel must close the dialog without sending.');
+    }
     sessionStorage.setItem('reload-edit', 'yes');
     location.reload();
     return;
@@ -2849,6 +2853,8 @@ const chooseChip = id => {
     await created;
     check(posts.length === 1 && posts[0].words === text, 'Send the restored words once.');
    } else {
+    words.value = '';
+    words.dispatchEvent(new InputEvent('input', {bubbles:true}));
     dialog.querySelector('[data-cancel]').click();
     check(!posts.length, 'Cancel must send nothing.');
    }
