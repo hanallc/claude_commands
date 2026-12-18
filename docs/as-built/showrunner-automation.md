@@ -186,7 +186,8 @@ Main synchronization, local promotion, the Mac pull and the registry fast-forwar
 The move takes `checkout-move.lock` beside the journal before it writes the checkout or HEAD.
 It keeps the journal lock first and checks the move before it takes the write lock.
 Recovery also takes the write lock.
-After publication, the Mac pulls or receives a queued pull.
+Outside a merge, publication requests a Mac pull or queues it.
+A merge publishes waiting settings without contacting the Mac or queuing a pull.
 `scripts/lib/mac_wake.py` sends a queued pull as soon as the Mac answers.
 Each queue writer and each quota pass call `mac_wake.start()`.
 It starts one detached watcher on natedev while a pull waits; a lock keeps it to one.
@@ -327,11 +328,11 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   Detached gate children receive the plain environment and take their own locks.
   The checkpoint releases the gate-record lock before local promotion.
   It retains `main-push.lock` through the last local push to main.
-  Mac pulls and result delivery occur after that lock is released.
+  The checkpoint delivers the result after it releases the lock.
   Publication records survive promotion failure.
   A style notice becomes complete only after successful delivery.
   A completed child handoff retry changes nothing and sends no second notice.
-  Local and Mac promotion use the [shared edited-path check](merge-gate-and-test-speed.md#the-gate-script).
+  Local promotion uses the [shared edited-path check](merge-gate-and-test-speed.md#the-gate-script).
 - **Review numbers.** The unit obtains `--review-trial` from `progress_history.py review-trial`.
   The checkpoint command passes `--phase-id <phase id>` for the phase it checkpoints.
   [Review regime records](review-regime-trial.md) define the counts, times, types, and checkpoint parser.
@@ -471,7 +472,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   `Change-Review-Covers: <hash>` names each covered commit.
   The integrate job retains its staff reads before publication.
 
-  Merge callers use `list_ready` after promotion succeeds or the Mac pull enters the shared pending queue.
+  Merge callers use `list_ready` after promotion succeeds.
   A failed required step adds no rows.
   Git publication receipts and style notices retain their existing behavior, including on failed promotions.
   There is no `change-review` receipt.
@@ -607,7 +608,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   It prints unresolved rows and writes only with `--write`.
 - **Interrupted checkpoint recovery.** A successful retry scans the same Git history after promotion completes.
   It adds each missing ready line once, including when an earlier call stopped after the list write.
-  A failed main push or Mac pull adds no rows.
+  A failed main push adds no rows.
   The next successful call adds the rows from earlier promoted merges.
 - **Overrides for tests:** `MERGE_CHECKPOINT_VERIFY`, `MERGE_CHECKPOINT_VALIDATE_AND_PUSH`, `MERGE_CHECKPOINT_REVIEW_REGIME`, `MERGE_CHECKPOINT_SCRATCH`.
 - **Unit targeted tests.** In a Claude session, start the `claude_commands` affected gate with `detached_runs.py start`.
@@ -622,7 +623,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   Runner-killed jobs do not run again.
   The final results decide rollback or push.
   A signal also causes rollback.
-  `--promote` sends the green merge to `~/.claude` main and the Mac.
+  `--promote` sends the green merge to `~/.claude` main.
   See [merge-gate-and-test-speed.md](merge-gate-and-test-speed.md).
 
 Before the call, the showrunner checks the overlap notice, new public items without a consumer, and the design check.
@@ -658,7 +659,11 @@ The [launch receipt contract](build-followups-fn-length-hook.md#production-launc
 
 - `open --session <name>` (status `planned` only): creates the merge branch, sets the doc to `running`, commits `production(<name>): plans for <N> units` with the unit plans, pushes with upstream, adds `LOG` to `.git/info/exclude` and creates it with `# Production log — <name>`. A re-run resumes at the first step not done.
 
-- `promote-main --ci-green <sha> --smoke-passed <sha>`: each verdict must resolve to the merge tip, else held; `origin/main` must be an ancestor of the tip; each Promote destination prints `already at <tip>`, `pushed <tip>` or `advanced to <tip>`; with no destinations it pushes `<tip>:refs/heads/main`; the declared Mac is pulled even under `--no-ci`.
+- `promote-main --ci-green <sha> --smoke-passed <sha>` requires both verdicts to resolve to the merge tip.
+  The tip must descend from `origin/main`.
+  Each local Promote destination prints `already at <tip>`, `pushed <tip>` or `advanced to <tip>`.
+  Without local destinations, the command pushes `<tip>:refs/heads/main`.
+  It ignores the Mac destination.
 
 - `wrap [--close-out-done "<exact item>"]…`: a running doc is held first (`children: held`) while a child showrunner staff row has a live showrunner (**Nested showrunners**, phase 6), except a `**Kind:** style` child, which stays attached (`refuse_running_children -> RunningStyleChildren`); each `## Close-out` item must be passed back verbatim, else held; then the verdicts, clean and merged unit worktrees, push, `promote-main`, cargo-berth reservation release (`retire_reservations` reads `berth_board.read_board` and releases each reservation the unit worktree holds; `BoardUnavailable` prints `retire: skipped — board unavailable (<reason>)`), worktree and branch removal (local and origin), `notifier.sh remove showrunner-<staff id>`, the `children` step (`detach_style_children` detaches each running style child and tells it `<showrunner name> wrapped, so you are a root now: …`), the `tree` step (phase 6), the `tidy` step, the `phase-notes` step (`phase_table.py archive`, reporting `archived N phase note(s)` or `no phase notes to archive`; a failure exits 2 with the doc still `running`, so a rerun repeats it), status `wrapped`, a doc kept in a `productions/` folder moved to `archive/<repository>/<showrunner name>/` beside it, commit `production(<name>): wrapped` and push, and a final `| Area | Result |` table. A doc already `wrapped` (a failed final push) resumes at the doc commit and push. The staff row supplies the archived document path for a repeated command.
 
@@ -1926,12 +1931,6 @@ Copied pane marks do not select rows.
   Tests use private `MODELS_CONFIG_FILE`, `CODEX_CONFIG_FILE`, `CODEX_MODELS_CACHE_FILE`, and `CODEX_CATALOG_SYNC_STATE_FILE` paths.
 
 - A re-run of `add_unit.py` must name its original mode; the mode comes from the commit subject, then the configured plan, then the stub.
-
-- The remote `rc=` line identifies a Mac pull result.
-  SSH exit 255 without that line identifies an unreachable Mac after the configured retries.
-  Promotion queues that target and source, reports the pending pull, and continues.
-  Other pull failures still fail promotion.
-  The Mac pulls from `natedev:<first Promote checkout>`.
 
 - `merge_checkpoint.py` accepts a Merge tests command only with status zero.
 

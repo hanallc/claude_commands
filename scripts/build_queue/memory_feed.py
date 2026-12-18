@@ -497,7 +497,7 @@ class CallNotes(TypedDict, total=False):
 
 CALL_VALUE_OPTIONS = parse.CARGO_VALUE_OPTIONS | frozenset({
     "-E", "--bench", "--bin", "--body", "--change-review", "--checkout", "--checkpoint", "--example",
-    "--filter", "--filterset", "--mac-host", "--mac-repo", "--main-checkout", "--main-repo", "--merge-branch",
+    "--filter", "--filterset", "--main-checkout", "--main-repo", "--merge-branch",
     "--module", "--module-time-limit-s", "--phase", "--previous-checkpoint", "--production", "--repo",
     "--run-ignored", "--skip", "--ssh", "--test", "--test-threads", "--tree", "--type-dir", "--type-dirs",
     "--unit", "--unit-branch",
