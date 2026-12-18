@@ -3246,6 +3246,17 @@ with patch.object(send, "send", side_effect=accept):
                 detached_runs.reap_orphan(path)
                 self.assertEqual(self.sent, [])
 
+    def test_reap_ends_the_pass_once_without_sending_for_an_orphan_canceled_before_receipt(self) -> None:
+        path = self.record(["true"], run_id="canceled")
+        self.update_record(path, pid=DEAD_PID, stop_reason="canceled", stop_pass_requested=True,
+                           pane_dispatch_id="pass", delivery="deferred: worker busy")
+        write_text_atomic(path.with_suffix(".exit"), "143\n")
+        with patch.object(detached_runs, "_complete_stopped_run") as complete:
+            self.assertEqual(detached_runs.reap_orphans(str(self.session)), ["canceled"])
+            self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
+        complete.assert_called_once_with(path, worker_lifecycle.read_json_object(path))
+        self.assertEqual(self.sent, [])
+
     def test_finish_logs_a_send_exception_once_and_reap_does_not_send_again(self) -> None:
         path = self.record(["true"], run_id="interrupted")
         with (patch.object(send, "send", side_effect=OSError("offline\nnow")) as sender,

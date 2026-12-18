@@ -1309,6 +1309,7 @@ class OrphanReapResult:
 
     run_ids: list[str] = field(default_factory=list)
     pending_completions: dict[Path, str] = field(default_factory=dict)
+    stopped_passes: dict[Path, RunRecord] = field(default_factory=dict)
 
     def complete(self) -> None:
         for path, text in self.pending_completions.items():
@@ -1318,6 +1319,12 @@ class OrphanReapResult:
                     _send_result(path, record, text)
             except (Exception, SystemExit) as error:
                 print(f"detached_runs: {path.stem}: cannot send the result: {error}", file=sys.stderr)
+        for path, stopped in self.stopped_passes.items():
+            try:
+                _complete_stopped_run(path, stopped)
+            except (Exception, SystemExit) as error:
+                detail = " ".join(str(error).splitlines())
+                print(f"detached_runs: {path.stem}: cannot end the stopped pass: {detail}", file=sys.stderr)
 
 
 def reap_orphan(path: Path) -> None:
@@ -1439,6 +1446,8 @@ def _reap_orphans_locked(runs: Path, worker: str = "", *, only: Path | None = No
                 record = _finish_record_locked(path, record)
             if not _stop_canceled_before_receipt(record):
                 result.pending_completions[path] = text
+            elif _cancels_pass(record):
+                result.stopped_passes[path] = record
             result.run_ids.append(record["run_id"])
             path.with_suffix(".exit").unlink(missing_ok=True)
         except (OSError, ValueError, SystemExit) as error:
