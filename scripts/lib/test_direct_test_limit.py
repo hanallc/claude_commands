@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from typing import override
+from typing import cast, override
 from unittest import mock
 
 from scripts.lib.checkout_test_support import (STANDALONE_TEST_STARTUP, WITHOUT_GATE_ANCESTRY, copy_test_runner,
@@ -255,8 +255,8 @@ class Holder(unittest.TestCase):
         self.addCleanup(self.stop_holder, child)
         assert child.stdout is not None
         self.assertTrue(select.select([child.stdout], [], [], TEST_HANG_GUARD_SECS)[0])
-        line = child.stdout.readline().strip()
-        folder = child.stdout.readline().strip() if line == LIMIT_REQUEST else line
+        line = cast(str, child.stdout.readline()).strip()
+        folder = cast(str, child.stdout.readline()).strip() if line == LIMIT_REQUEST else line
         self.assertTrue(folder)
         self.environment["DEVTOOLS_TEST_RUN_FOLDER"] = folder
         return child
