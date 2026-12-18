@@ -47,7 +47,7 @@ from scripts.rebuild import need
 from scripts.review_links import (
     list_question_delivery, for_you_page, new_item_dialog, page_frame, question_record, reply_proofs,
     review_submissions, studio_cache, alerts_page, answer_sources, change_browser, change_page, console, for_you,
-    image_store, images, investigations_page, list_page, refusal_answer_index, review_actions, review_events,
+    image_store, images, list_page, refusal_answer_index, review_actions, review_events,
     review_later, review_page, review_items, review_save_bug, send_hold, serve, settings_page, studio_page,
     test_review_page,
 )
@@ -3312,28 +3312,17 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 self.assertEqual(request.result(timeout=TEST_HANG_GUARD_SECS), (200, b'{"new": []}'))
             read.assert_called_once()
 
-    def test_investigation_mark_read_saves_and_reports_refused_or_failed_requests(self) -> None:
+    def test_old_investigations_page_redirects_and_studio_reads_list_changes(self) -> None:
         _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
         morty = self.configure_list_keeper()
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((morty,))))
         owner = staff.StaffId("fixture-owner")
-        item = investigation.write_record(owner, "Find the cause", "Why?", waiting_why='The owner must complete the investigation.')
-        fields = {"owner": owner, "id": item.id,
-                  "token": investigations_page.request_token(self.root, owner, item.id)}
-        self.assertEqual(self.request(investigations_page.PAGE_PATH).status, 303)
-        self.assertEqual(self.post(investigations_page.PAGE_PATH, urlencode(fields))[0], 400)
-        _ = investigation.answer(owner, item.id, "Found it.")
-        for body in (urlencode({**fields, "token": "bad"}), urlencode(fields) + '&owner=other'):
-            with self.subTest(body=body):
-                self.assertEqual(self.post(investigations_page.PAGE_PATH, body)[0], 400)
-                self.assertEqual(investigation.load(owner, item.id).state, investigation.InvestigationState.ANSWER_READY)
-        with patch.object(investigations_page, "submit", side_effect=OSError("fixture write failed")):
-            status, body = self.post(investigations_page.PAGE_PATH, urlencode(fields))
-            self.assertEqual(status, 503)
-            self.assertIn(b'"reason"', body)
-        self.assertEqual(investigation.load(owner, item.id).state, investigation.InvestigationState.ANSWER_READY)
-        self.assertEqual(self.post(investigations_page.PAGE_PATH, urlencode(fields)), (200, b'{"state": "read"}'))
-        self.assertEqual(investigation.load(owner, item.id).state, investigation.InvestigationState.READ)
+        record = investigation.write_record(owner, "Find the cause", "Why?", waiting_why='The owner must complete the investigation.')
+        _ = investigation.answer(owner, record.id, "Found it.")
+        # List 595: Investigations is a redirect to Review; no page posts Mark read to it.
+        self.assertEqual(self.request("/console/investigations.html").status, 303)
+        self.assertNotEqual(self.post("/console/investigations.html", urlencode({"owner": owner, "id": record.id}))[0], 200)
+        self.assertEqual(investigation.load(owner, record.id).state, investigation.InvestigationState.ANSWER_READY)
         item = the_list.add(morty.id, "Read the List page", owner=list_records.UnassignedOwner.NATE,
                             source="nate", changes={})
         response = self.request(studio_page.PAGE_PATH)

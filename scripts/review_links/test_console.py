@@ -31,7 +31,7 @@ from scripts.production import investigation, producer_map, record_store, staff,
 from scripts.production.change_routing import UnavailableProduction
 from scripts.rebuild import need
 from scripts.review_links import (
-    change_browser, change_page, console, for_you, investigations_page, item_links, list_page, page_frame, record_table, review_link,
+    change_browser, change_page, console, for_you, item_links, list_page, page_frame, record_table, review_link,
     review_items, review_page, review_submissions, serve,
 )
 from scripts.review_links.browser_test_support import firefox_probe_results, firefox_until_complete
@@ -1101,23 +1101,6 @@ addEventListener('load',async()=>{
                     lambda _request: frozenset(changes)),
                 console.ConsolePage("questions", "Questions", "list-checks", "Questions", console.AvailablePage("/console/review.html"),
                     lambda _request: frozenset(questions)))
-
-    def test_ready_investigation_answers_mark_the_page_until_a_visit(self) -> None:
-        pages = (console.ConsolePage("investigations", "Investigations", "search", "Investigations",
-                    console.AvailablePage("/console/review.html"), investigations_page.waiting_investigations),)
-        root = self.root / "snapshots"
-        owner = staff.StaffId("orphan-owner")
-        self.assertEqual(console.news(root, pages, "changes"), ())
-        item = investigation.write_record(owner, "Find the cause", "Why?", waiting_why='The owner must complete the investigation.')
-        self.assertEqual(console.news(root, pages, "changes"), ())
-        ready = investigation.answer(owner, item.id, "Found it.")
-        self.assertEqual(investigations_page.waiting_investigations(console.NewsRequest(root)),
-                         frozenset({f"{owner}/{item.id}/{ready.answered}"}))
-        self.assertEqual(console.news(root, pages, "changes"), ("investigations",))
-        self.assertEqual(console.news(root, pages, "investigations"), ())
-        self.assertEqual(console.news(root, pages, "changes"), ())
-        _ = investigation.mark_read(owner, item.id)
-        self.assertEqual(investigations_page.waiting_investigations(console.NewsRequest(root)), frozenset())
 
     def test_a_page_is_new_when_an_item_arrives_after_its_last_open(self) -> None:
         root = self.root / "snapshots"

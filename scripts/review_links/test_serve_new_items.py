@@ -54,7 +54,7 @@ from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links import (
     console_tune, for_you_page, new_item_dialog, page_frame, reply_tokens, review_link, review_submissions,
     accounts_page, alerts_page, answer_sources, change_browser, change_page, console, image_store, images,
-    investigations_page, list_page, new_item, placement_disk, review_actions, review_page, review_items, send_hold,
+    list_page, new_item, placement_disk, review_actions, review_page, review_items, send_hold,
     serve, settings_page, studio_page,
 )
 from scripts.lib import atomic_file, conf, live_settings, user_zone, zone
@@ -1353,7 +1353,7 @@ addEventListener('DOMContentLoaded', async () => {
             list_page.PAGE_PATH: studio_page.PAGE_PATH,
             "/console/changes.html": review_page.PAGE_PATH,
             "/console/questions.html": review_page.PAGE_PATH,
-            investigations_page.PAGE_PATH: review_page.PAGE_PATH,
+            "/console/investigations.html": review_page.PAGE_PATH,
         }
         self.assertEqual(set(routes.values()) | {"list"}, shared)
         browser = shared_chrome(self)
