@@ -2017,14 +2017,17 @@ def waits_text(opened: datetime, today: datetime) -> str:
 
 
 def go_box(cards: Sequence[GoCard], secret: str, names: staff_names.StaffNames, today: datetime) -> str:
-    """Show the open Go requests at the top of the Studio, oldest first. With no open request, show no box."""
+    """Show one closed line that counts the open Go requests above the Studio filters; it opens to the requests, oldest first.
+
+    With no open request, show no box.
+    """
     if not cards:
         return ''
     ordered = sorted(cards, key=lambda card: card.ask.opened)
-    return ('<section class="go-box" id="go-requests" data-go-box aria-labelledby="go-box-heading">'
-            + f'<h2 id="go-box-heading">Waiting for your Go <span class="go-count">{len(ordered)}</span>'
-            + '<small>oldest first · work stops until you answer</small></h2>'
-            + '<ol>' + ''.join(go_card_html(card, secret, names, today) for card in ordered) + '</ol></section>')
+    return ('<details class="go-box" id="go-requests" data-go-box>'
+            + f'<summary id="go-box-heading">Waiting for your Go <span class="go-count">{len(ordered)}</span>'
+            + '<small>oldest first · work stops until you answer</small><span class="go-toggle" aria-hidden="true"></span></summary>'
+            + '<ol>' + ''.join(go_card_html(card, secret, names, today) for card in ordered) + '</ol></details>')
 
 
 def go_card_html(card: GoCard, secret: str, names: staff_names.StaffNames, today: datetime) -> str:
@@ -6346,11 +6349,16 @@ font-weight:600;cursor:pointer}
 .list-go-sent{margin:0 0 12px;padding:10px 14px;border-left:3px solid var(--done);border-radius:4px;background:var(--done-bg);
 overflow-wrap:anywhere}
 .list-go-sent b{color:var(--done)}
-.go-box{border:1px solid var(--warning);border-radius:14px;padding:14px 16px 16px;margin:0 0 18px}
-.go-box h2{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:center;margin:0 0 12px;font-size:1.02rem;color:var(--warning)}
+.go-box{border:1px solid var(--warning);border-radius:14px;padding:10px 16px;margin:0 0 18px}
+.go-box[open]{padding-bottom:16px}
+.go-box summary{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:center;font-size:1.02rem;font-weight:700;color:var(--warning);
+cursor:pointer;list-style:none}
+.go-box summary::-webkit-details-marker{display:none}
 .go-box .go-count{padding:0 10px;border-radius:999px;background:var(--warning);color:#1b1503;font-size:.88rem}
-.go-box h2 small{color:var(--ink-3);font-weight:400;font-size:.86rem}
-.go-box ol{display:grid;gap:10px;margin:0;padding:0;list-style:none}
+.go-box summary small{color:var(--ink-3);font-weight:400;font-size:.86rem}
+.go-toggle{margin-inline-start:auto;color:var(--accent);font-size:.88rem;font-weight:600}
+.go-toggle::after{content:"Show"}.go-box[open] .go-toggle::after{content:"Hide"}
+.go-box ol{display:grid;gap:10px;margin:12px 0 0;padding:0;list-style:none}
 .go-card{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 24px;align-items:start;padding:13px 16px;
 border:1px solid var(--line);border-left:4px solid var(--warning);border-radius:10px}
 .go-card:has(>.list-go-sent){display:block;padding:0;border:0}
@@ -10182,6 +10190,12 @@ document.addEventListener('submit',async event=>{
   refreshAfterListSave(saved || refreshListToken);
  }
 });
+// The Go box is one closed line. The Go entry of the menu opens the Studio at #go-requests, and the box opens there.
+function openGoBox(){
+ if(location.hash==='#go-requests') content.querySelector('[data-go-box]')?.setAttribute('open','');
+}
+openGoBox();
+addEventListener('hashchange',openGoBox);
 // A Go box form sends Go or No for one request. The card shows where the answer went; the next refresh drops it.
 document.addEventListener('submit',async event=>{
  const form=event.target instanceof Element ? event.target.closest('form[data-go-box-form]') : null;
@@ -10490,6 +10504,7 @@ function applyListSnapshot(fresh){
  }
  restoreEvidenceDetails(fresh);
  logFolds.restore(fresh);
+ if(content.querySelector('[data-go-box]')?.open) fresh.querySelector('[data-go-box]')?.setAttribute('open','');
  keepClosedRows(fresh);
  const linked=tableView.linkedItem;
  const linkedArrives=linked && !rowIn(content,linked) && rowIn(fresh,linked);

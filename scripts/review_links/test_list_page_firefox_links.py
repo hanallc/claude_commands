@@ -1755,6 +1755,13 @@ const settle=async (done,message)=>{
   check(cards()[0].querySelector('h3')?.textContent==='Merge needsme to main.','The oldest request is first: '+cards().map(card=>card.querySelector('h3')?.textContent).join(' | '));
   check(box().compareDocumentPosition(doc.querySelector('[data-record-filters]'))&Node.DOCUMENT_POSITION_FOLLOWING,
    'The box is above the filters.');
+  check(!box().open,'The box is one closed line.');
+  check(doc.querySelector('[data-record-filters]').getBoundingClientRect().top-box().getBoundingClientRect().bottom<40,
+   'The filters follow the closed line.');
+  check(frame.contentWindow.getComputedStyle(box().querySelector('.go-toggle'),'::after').content==='"Show"',
+   'The closed line says Show.');
+  box().querySelector('summary').click();
+  await settle(()=>box().open,'A click on the line opens the requests.');
   check(doc.getElementById('filter-show-needs-me').dataset.filterCount==='0','Needs me does not count Go requests.');
   check(doc.querySelector('.list-show-note')?.textContent==='Go requests are not counted here and do not show in this list.',
    'The Show line says that Go requests are not counted.');
@@ -1770,6 +1777,7 @@ const settle=async (done,message)=>{
    'Go changes the card to the Go sent line.');
   await settle(()=>cards().length===1 && box().querySelector('.go-count')?.textContent==='1',
    'The refresh keeps one request in the box.');
+  check(box().open,'The refresh keeps the box open.');
   cards()[0].querySelector('[data-go-box-form="no"] button').click();
   await settle(()=>!box(),'The refresh removes the box after the last answer.');
  }catch(error){errors.push(String(error));}
