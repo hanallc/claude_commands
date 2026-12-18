@@ -10562,6 +10562,37 @@ print('200', end='')
             self.assertEqual((reply.assignment, reply.reason, reply.retry),
                              (assignment, reason, placement.DoNotRetry(reason)))
 
+    def test_controller_outside_run_slice_ends_the_gate_once(self) -> None:
+        cloud_gate.save(self.state / 'gate-deployment.json', {'image': 'fixture-image', 'template': 'fixture-template'})
+        target = aws_gate_assignment()
+        binding, sidecar = self.route_binding(target.assignment)
+        service = mock.Mock(side_effect=AssertionError('The service must not start'))
+
+        def run_command(_args: gate.GateArguments, _target: gate.GateTarget) -> int:
+            result = cloud_gate_run.route(self.repo, mode=gate.SuiteMode.GATE, full=True,
+                                          module_time_limit_s=1800, assignment=target.assignment)
+            return int(not result.passed)
+
+        with (mock.patch.dict(os.environ, {process_stop.DETACHED_SLICE_ENV: 'builds-detached-other.slice',
+                  'BUILDLOG_PLACEMENT_SIDECAR': str(sidecar), 'BUILDLOG_PLACEMENT_FILE': str(self.root / 'assignment')}),
+              mock.patch.object(process_stop, 'cgroup_path', return_value=Path('/builds.slice/fixture.scope')),
+              mock.patch.object(gate, 'checked_gate_target', return_value=target),
+              mock.patch.object(gate, 'run_gate_command', side_effect=run_command),
+              mock.patch.object(admission_client, 'consume_permission',
+                                return_value=wire.FirstAuthorization(target.assignment, binding.claim)),
+              mock.patch.object(admission_client, 'report_execution') as report,
+              mock.patch.object(cloud_gate_run, 'run', side_effect=partial(cloud_gate_run.run, service=service)),
+              redirect_stderr(StringIO()) as errors):
+            status = gate.main(['--tests-only', '--repo', str(self.repo)])
+
+        self.assertEqual(status, 1, errors.getvalue())
+        service.assert_not_called()
+        report.assert_called_once()
+        sent = cast(wire.ExecutionReport, report.call_args.args[0])
+        self.assertTrue(sent.aws_run_word_refused)
+        self.assertIsInstance(sent.outcome, placement.AttemptCancelled)
+        self.assertRegex(errors.getvalue(), r'\AREFUSED: cloud-gate-[^\n]+: the caller is outside its run slice\n\Z')
+
     def test_controller_exit_after_submission_can_retry(self) -> None:
         record = self.root / 'fixture.controller'
         command = ['systemd-run', f'--setenv={process_stop.GATE_CONTROLLER_ENV}={record}', '--worker']
@@ -10586,6 +10617,27 @@ print('200', end='')
                 self.assertEqual(errors.getvalue(), detail + '\n')
 
         self.assert_aws_fallback_report(*(reason for _kind in cases))
+
+    def test_busy_controller_allows_another_placement(self) -> None:
+        cloud_gate.save(self.state / 'gate-deployment.json', {'image': 'fixture-image', 'template': 'fixture-template'})
+        assignment = aws_gate_assignment().assignment
+        binding, sidecar = self.route_binding(assignment)
+        busy = process_stop.GateControllerBusy('fixture: the controller submission is busy')
+        with (mock.patch.dict(os.environ, {'BUILDLOG_PLACEMENT_SIDECAR': str(sidecar)}),
+              mock.patch.object(admission_client, 'consume_permission',
+                                return_value=wire.FirstAuthorization(assignment, binding.claim)),
+              mock.patch.object(admission_client, 'report_execution') as report,
+              mock.patch.object(process_stop.GateController, 'register', side_effect=busy),
+              redirect_stderr(StringIO()), self.assertRaises(gate.AwsGateTookNoRun)):
+            _ = cloud_gate_run.route(self.repo, mode=gate.SuiteMode.GATE, full=True,
+                                     module_time_limit_s=1800, assignment=assignment)
+        report.assert_called_once()
+        sent = cast(wire.ExecutionReport, report.call_args.args[0])
+        self.assertFalse(sent.aws_run_word_refused)
+        refusal = sent.outcome
+        assert isinstance(refusal, placement.PrelaunchRefused), refusal
+        self.assertIsInstance(placement.retry_decision(assignment.destination, refusal.reason, 0, 0,
+                                                       refusal.decline_kind), placement.RetryAt)
 
     def test_controller_registration_write_error_uses_neutral_fallback_reason(self) -> None:
         cloud_gate.save(self.state / 'gate-deployment.json', {'image': 'fixture-image', 'template': 'fixture-template'})
