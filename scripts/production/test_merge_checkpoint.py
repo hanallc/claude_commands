@@ -525,6 +525,34 @@ class MergeCheckpointTests(CheckpointMergeFixture):
             merge.assert_called_once()
             self.assertEqual(cast(object, merge.call_args.kwargs["berth_session"]), earlier_key)
 
+    def test_failed_release_keeps_the_checkout_and_phase_state(self) -> None:
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            request, merged = self._saved_item_merge()
+            run = self.root / "run"
+            directory = phase_reservation.phase_directory(run, request.phase)
+            _ = phase_reservation.enroll(directory, request.phase, "board_ready")
+            _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(self.unit))
+            _ = (directory / work_name.WORK_NAME_FILE).write_text("fixture-key")
+            held = phase_reservation.Acquisition("r1", "c1", request.commit)
+            self.assertTrue(phase_reservation.record_active(directory, held))
+            phase_reservation.committed(directory, request.commit)
+            state = (directory / phase_reservation.STATE_FILE).read_bytes()
+            with (mock.patch.object(merge_checkpoint, "_checkpoint_work",
+                                    return_value=phase_reservation.CheckpointWork(run, request.phase)),
+                  mock.patch.object(phase_reservation, "_lifecycle", return_value={"status": "active"}),
+                  mock.patch.object(phase_reservation, "session_reservation", return_value=("r1", "c1")),
+                  mock.patch.object(phase_reservation, "_berth", return_value={"message": "ledger busy"}),
+                  mock.patch.object(merge_checkpoint, "record") as record,
+                  mock.patch.object(merge_checkpoint, "end_phase_scratch") as end,
+                  self.assertRaises(checkpoint_gate.Stop) as stopped):
+                merge_checkpoint.finish_checkpoint(request, merged, "green")
+            self.assertIn("ledger busy", stopped.exception.detail)
+            record.assert_not_called()
+            end.assert_not_called()
+            self.assertTrue(self.unit.is_dir())
+            self.assertEqual((directory / phase_reservation.STATE_FILE).read_bytes(), state)
+            self.assertFalse((directory / phase_reservation.RELEASED_FILE).exists())
+
     def test_bound_release_uses_the_same_earlier_run_as_the_merge(self) -> None:
         fixture_list_items(self.env, 2467)
         checkpoint = self.checkpoint(subject="Checkpoint work\n\nChange-Review: none — fixture\nChange-Review-Item: L2467")

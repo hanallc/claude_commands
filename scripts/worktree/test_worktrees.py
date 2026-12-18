@@ -479,6 +479,39 @@ class WorktreeLayoutFixture(WorktreeLifecycleFixture):
 
 
 class WorktreeLifecycleTests(WorktreeLayoutFixture):
+    def test_named_removal_confirms_the_reservation_before_the_first_notice(self) -> None:
+        from scripts.berth import work_name
+        from scripts.direct import phase_reservation
+
+        path = self.make_layout("fixture-unit", "p1")
+        run = self.root / "run"
+        directory = phase_reservation.phase_directory(run, "1")
+        _ = phase_reservation.enroll(directory, "1", "board_ready")
+        _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(path))
+        _ = (directory / work_name.WORK_NAME_FILE).write_text("fixture-key")
+        checkpoint = self.git(path, "rev-parse", "HEAD")
+        self.assertTrue(phase_reservation.record_active(directory, phase_reservation.Acquisition("r1", "c1", checkpoint)))
+        phase_reservation.committed(directory, checkpoint)
+        snapshot = staff.StaffSnapshot.decode(Path(self.environment["STAFF_FILE"]).read_text())
+        owner = next(row for row in snapshot.rows if row.name == "fixture-unit")
+        record = staff.StaffSnapshot((replace(owner, run=staff.OpenRun(run)),))
+
+        def notice(_folder: Path, _reason: str) -> None:
+            self.assertTrue(path.is_dir())
+            self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+            self.assertEqual((directory / phase_reservation.RELEASED_FILE).read_text().strip(), checkpoint)
+
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(worktrees, "staff_record", return_value=record),
+              patch.object(phase_reservation, "session_reservation", return_value=("r1", "c1")),
+              patch.object(phase_reservation, "_lifecycle", side_effect=[
+                  {"status": "active"}, {"status": "released_after_checkpoint", "protected_tip": checkpoint}]),
+              patch.object(phase_reservation, "_berth") as berth,
+              patch.object(worktrees, "report_retained_folder", side_effect=notice) as report):
+            self.assertEqual(worktrees.remove_named("fixture-unit", "p1"), [])
+        berth.assert_called_once_with(path, "release", "r1", session_key="fixture-key")
+        self.assertTrue(report.called)
+
     def test_cleanup_and_end_landed_keep_an_enrolled_integration_and_its_refs(self) -> None:
         _ = self.git(self.repository, "switch", "main")
         doc = self.repository / "docs/fixture-production-live.md"

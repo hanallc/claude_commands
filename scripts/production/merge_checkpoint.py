@@ -2865,15 +2865,16 @@ def publish_checkpoint(request: MergeRequest, log_folder: Path, tested_tip: str,
 def finish_checkpoint(request: MergeRequest, merge_head: str, tests_green: str, *, group_id: str = "") -> None:
     """Record one completed item and print its director's result."""
     promotion_done = production_checkpoint_step_record(request.production, merge_head, "promotion")
-    record(request, merge_head, tests_green)
     owner = (request.staff_record.by_id(request.unit.staff_id)
              if request.staff_record is not None else None)
-    if owner is not None and is_test_kind(owner.kind):
+    if owner is not None and (is_test_kind(owner.kind) or isinstance(request.kind, CodeCheckpoint)):
         try:
             work = _checkpoint_work(request, owner)
-            _ = phase_reservation.release_bound_checkpoint(owner, request.phase, request.commit, merge_head, work=work)
+            _ = phase_reservation.release_bound_checkpoint(owner, request.phase, request.commit, merge_head,
+                                                           work=work, repository=request.production.checkout)
         except (OSError, ValueError) as error:
             raise checkpoint_gate.Stop("record", "failed", str(error), "Retry the bound phase release.") from error
+    record(request, merge_head, tests_green)
     end_phase_scratch(request)
     record_land(request, landed=True, group_id=group_id)
     promotion.report_checkpoint_publication(showrunner_checkout(request.production), request.production.merge_branch,
