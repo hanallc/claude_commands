@@ -2348,14 +2348,20 @@ class PromptSubmissionTests(unittest.TestCase):
         )
 
     def test_codex_placeholder_must_fill_the_composer(self) -> None:
-        for hint in ("Ask Codex to do anything", "\x1b[2mAsk Codex to do anything\x1b[0m",
-                     "\x1b[2mAsk Codex to do any…\x1b[0m", "Ask Codex…"):
-            with self.subTest(hint=hint):
-                self.screen = f"› {hint}\n\n  model"
-                self.assertEqual(self.client.composer("destination:p1", codex=True), herdr.ComposerInput(""))
-        for draft in ("…", "Ask Codex", "Ask Codex to do anything else", "Ask Codex…\n   keep this"):
+        for full, prefix in (("Ask Codex to do anything", "Ask Codex to do any"),
+                             ("Ask a follow-up question", "Ask a follow-up ques")):
+            for hint in (full, f"\x1b[2m{full}\x1b[0m", f"\x1b[2m{prefix}…\x1b[0m",
+                         f"\x1b[2m{prefix}\x1b[0m…", f"{prefix}…"):
+                with self.subTest(hint=hint):
+                    self.screen = f"↓ Back to bottom\n\n› {hint}\n\n  model"
+                    self.assertEqual(self.client.composer("destination:p1", codex=True), herdr.ComposerInput(""))
+        self.screen = "↓ Back to bottom\n\n› \x1b[2m…\x1b[0m\n\n  model"
+        self.assertEqual(self.client.composer("destination:p1", codex=True), herdr.ComposerInput("…"))
+        for draft in ("…", "Ask Codex", "Ask Codex to do anything else", "Ask Codex…\n   keep this",
+                      "Ask a follow-up", "Ask a follow-up question…", "Ask a follow-up question now",
+                      "Ask a follow-up ques…\n   keep this"):
             with self.subTest(draft=draft):
-                self.screen = f"› {draft}\n\n  model"
+                self.screen = f"↓ Back to bottom\n\n› {draft}\n\n  model"
                 self.assertEqual(self.client.composer("destination:p1", codex=True),
                                  herdr.ComposerInput(draft.replace("\n   ", "\n")))
 
