@@ -80,6 +80,19 @@ class LocalKeyNoticeTests(unittest.TestCase):
                 patch.object(notices, "save_history", side_effect=AssertionError("no write")):
             notices.deliver(self.root, "fixture")
 
+    def test_saved_notice_ends_retries_but_an_active_send_keeps_ownership(self) -> None:
+        notices.record(self.root, "fixture", ["firstKey"])
+        for handoff, expected in (("", "pending"), ("SEND_HANDOFF: queued\n", "accepted")):
+            reply = subprocess.CompletedProcess(["send"], 5, "PENDING: one copy waits\n" + handoff)
+            with patch("subprocess.run", return_value=reply) as send:
+                notices.deliver(self.root, "fixture")
+            send.assert_called_once()
+            self.assertIn("--review-delivery", send.call_args.args[0])
+            self.assertEqual(notices.read_history(self.ledger)["fixture"]["firstKey"], expected)
+        with patch("subprocess.run") as send:
+            notices.deliver(self.root, "fixture")
+        send.assert_not_called()
+
     def test_timeout_and_failed_outcomes_retain_pending_notices(self) -> None:
         notices.record(self.root, "fixture", ["firstKey"])
         for result in (subprocess.TimeoutExpired("sender", 80), OSError("sender unavailable"),

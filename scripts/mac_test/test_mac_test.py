@@ -746,6 +746,13 @@ class MacTestCommandTests(NotificationGuardedTestCase):
         return cast(str, values["variable"])
 
 
+    def test_free_target_accepts_only_an_identical_waiting_copy(self) -> None:
+        for detail, accepted in (("one copy waits", True), ("delivery uncertain", False)):
+            reply = subprocess.CompletedProcess(["send"], 5, f"PENDING: {detail}\n", "")
+            with mock.patch.object(subprocess, "run", return_value=reply) as run:
+                self.assertEqual(mac_test.send_message("session:owner", "Free", "target", 30, "Free now."), accepted)
+            run.assert_called_once()
+
     def test_shared_copy_folder_takes_the_mirror_name_of_its_source_checkout(self) -> None:
         # copies.py puts a prepared or merged copy at <tool folder>/copies-source/source as a shared clone.
         origin = "https://fixture.invalid/hana"

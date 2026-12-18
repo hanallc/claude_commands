@@ -206,6 +206,36 @@ class SendTests(SendFixture):
         self.assertEqual(self.claims("notice"), {**native_claims,
                                                "staff:fixed": (started + timedelta(minutes=1)).isoformat()})
         self.assertEqual(len(self.relayed), 1)
+    def test_settings_retry_reads_the_saved_queue_handoff_from_send(self) -> None:
+        from scripts.settings import local_key_notices as notices
+
+        self.session("recipient", "recipient")
+        identity = staff.StaffId("recipient")
+        self.staff_rows[identity] = staff.StaffRow(identity, "producer", "recipient", staff.StaffRoot(),
+            current_session=identity, duties=(staff.Duty.SETTINGS_KEY_NOTICES,))
+        _ = (self.root / "config/settings.conf").write_text("local_key_notice_to=settings-key-notices\n")
+        notices.record(self.root, "fixture", ["firstKey"])
+        self.outcome = send.Result("queued", "Relay unavailable.")
+
+        def invoke(arguments: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            args = ["--here", *arguments[2:]]
+            with redirect_stdout(io.StringIO()) as first:
+                self.assertEqual(registered_main(args), 1, first.getvalue())
+            # The caller lost the first reply after Send saved the notice.
+            with redirect_stdout(io.StringIO()) as retry:
+                code = registered_main(args)
+            self.assertEqual(code, 5, retry.getvalue())
+            self.assertIn("SEND_HANDOFF: queued", retry.getvalue())
+            return subprocess.CompletedProcess(arguments, code, retry.getvalue(), "")
+
+        with (mock.patch.object(subprocess, "run", side_effect=invoke) as run,
+              mock.patch.object(review_hold, "batch_wait", return_value=review_hold.NoBatchWait.DIRECT)):
+            notices.deliver(self.root, "fixture")
+            notices.deliver(self.root, "fixture")
+        run.assert_called_once()
+        self.assertEqual(notices.read_history(self.root / notices.LEDGER)["fixture"]["firstKey"], "accepted")
+        self.assertEqual(len(self.relayed), 1)
+
     def test_pending_repeat_retains_a_settings_notice_until_a_retry_delivers(self) -> None:
         from scripts.settings import local_key_notices as notices
 

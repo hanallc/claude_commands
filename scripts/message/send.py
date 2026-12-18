@@ -2570,7 +2570,7 @@ def recorded_delivery(message: Message, repeat: timedelta | None, at: datetime, 
                     and not (reservation is not None and reservation["stage"] == "resolved"
                              and reservation["outcome"] == "delivered")):
                 continue
-            if replaces_waiting_text(message, state, address, last) or expired_review_guard_hold(message, state, address, last, at):
+            if replaces_waiting_text(message, state, address, last, paused=paused) or expired_review_guard_hold(message, state, address, last, at):
                 continue
             if at - datetime.fromisoformat(last) < repeat:
                 if live:
@@ -2599,10 +2599,11 @@ def accepted_wait(state: KeyState, address: str, timestamp: str) -> HandoffWait 
     return HandoffWait.RESUME if state.get("pause_acceptance", {}).get(address) == timestamp else None
 
 
-def replaces_waiting_text(message: Message, state: KeyState, address: str, stamp: str) -> bool:
+def replaces_waiting_text(message: Message, state: KeyState, address: str, stamp: str, *, paused: bool = False) -> bool:
     handoff = state.get("handoffs", {}).get(address)
     return bool(handoff and handoff["accepted_at"] == stamp and not message.once_per_key
-                and handoff["wait"] in (HandoffWait.QUEUED, HandoffWait.BATCH)
+                and (handoff["wait"] in (HandoffWait.QUEUED, HandoffWait.BATCH)
+                     or paused and handoff["wait"] == HandoffWait.RESUME)
                 and handoff.get("text_hash") != text_hash(message.text))
 
 
@@ -11738,7 +11739,10 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                         delivery_preview(text, urgent=options.urgent), sender_native_id(stamp),
                         key=key or "", key_recipient=stable.value, once_per_key=options.once_per_key)
                     message.acceptance.start()
-                    pause_hold.keep((review_hold.PauseHeldMessage.incoming(saved),), started.timestamp())
+                    if saved.key and not saved.once_per_key:
+                        pause_hold.keep_latest(saved)
+                    else:
+                        pause_hold.keep((review_hold.PauseHeldMessage.incoming(saved),), started.timestamp())
                     record_acceptance(replace(message, to=stable.value), started, wait=HandoffWait.RESUME)
                     _save_transport_proof(message.acceptance, "accepted")
                     result = PauseHandoff("kept", f"{director.name} is paused; held in {pause_hold.path}")

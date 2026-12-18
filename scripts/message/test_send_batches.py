@@ -240,6 +240,23 @@ class SendTests(SendFixture):
         self.assertEqual(self.continuation_file().read_bytes(), path.read_bytes())
         self.assertIn("URGENT: Read the new review finding.", path.read_text(encoding="utf-8"))
 
+    def test_paused_recipient_gets_only_the_latest_text_inside_the_repeat_window(self) -> None:
+        row = self.pause_recipient()
+        args = ["--to", "session:recipient", "--from", "reporter", "--repeat-minutes", "30"]
+        at = send.now()
+        for minute, key, body, expected in ((0, "status", "Old report.", "kept"),
+                                            (0, "other", "Separate report.", "kept"),
+                                            (1, "status", "Latest report.", "kept"),
+                                            (2, "status", "Latest report.", "pending")):
+            with mock.patch.object(send, "now", return_value=at + timedelta(minutes=minute)):
+                result = send.send(local_options([*args, "--key", key, "--text", body]))
+            self.assertEqual(result.outcome, expected, result.detail)
+        self.assertEqual(send.send(self.resume_recipient(row)).outcome, "sent")
+        contents = self.continuation_file().read_text()
+        self.assertNotIn("Old report.", contents)
+        self.assertEqual(contents.count("Latest report."), 1)
+        self.assertEqual(contents.count("Separate report."), 1)
+
     def test_review_send_reports_a_pause_handoff(self) -> None:
         row = self.pause_recipient()
         output = io.StringIO()
