@@ -275,6 +275,9 @@ A working pane or an uncertain pane state prevents input.
 A matching DONE blocks input when it covers every result of the pass.
 Use `assign.sh` for new work.
 A blocked Codex question receives only the supplied answer text.
+After a question box answer, `answer` waits up to `worker_settle_seconds` in `config/direct.conf` for transcript proof: the output of the question call or the answer text.
+Without that proof, `answer` exits uncertain with `answer delivery unknown` and does not report success.
+If the same question is still open, the pane is still blocked and the transcript shows no answer, a new answer replaces the pending one.
 Other answers include the saved completion ID in the DONE instruction.
 `answer` records the pending submission for the worker, pass, stage, and transcript position before it sends input.
 A retry for the same request sends no input.
