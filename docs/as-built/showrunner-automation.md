@@ -166,7 +166,9 @@ The merge push publishes the waiting rows to main under the main push lock that 
 It publishes only rows of the promoted repository. A failure is one `settings: warning` line, and the promotion stays green.
 When no merge runs, the quota part of the notes timer publishes them through `live_settings.publish_waiting()`.
 The timer skips while `main_push_lock.merge_running` finds a held `showrunner-merge-*.lock`, so main never moves under a merge because of a Save.
-The commit holds only that row and uses `tune(<file>): <key> <old> -> <new>` with a `User-Approved:` trailer.
+The commit holds only that row and uses `tune(<file>): <key> <old> -> <new>` with `User-Approved:` and `Changed-By:` trailers.
+`Changed-By:` names an agent by its staff name and session, `nate at a terminal` when no agent session runs the command, or `nate on the console` for a console Save.
+`git log --grep=Changed-By` on main lists who made each setting change.
 Other waiting rows in the same file stay live and uncommitted.
 A recorded change whose live value has changed again gets no commit; the newest value reaches main.
 A refused or busy main keeps the value live and the change recorded; the next publication sends it.

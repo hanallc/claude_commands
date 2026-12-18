@@ -6,6 +6,7 @@ from scripts.production import list_records
 from scripts.lint.memory_test_support import commit_config_fixture, write_config_fixture
 import io
 import builtins
+import errno
 import fcntl
 import hashlib
 import json
@@ -1464,7 +1465,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
               mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()) as queue):
             result = send.send(local_options(["--skip-closed", "--to", "codex:thread-one", "--text", "hello"]))
         self.assertEqual(result.outcome, "sent")
-        queue.assert_called_once_with(self.daemon_owner(), "thread-one", mock.ANY, timeout=send.delivery_timeout())
+        queue.assert_called_once_with(self.daemon_owner(), "thread-one", mock.ANY, timeout=send.delivery_timeout(), message_id=mock.ANY)
 
     def test_codex_thread_address_queues_after_one_local_roster_read(self) -> None:
         output = io.StringIO()
@@ -1481,7 +1482,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
         self.assertEqual(code, 0)
         self.assertEqual(output.getvalue(), "SENT: queued on Codex session thread-one\n")
-        queue.assert_called_once_with(self.daemon_owner(), "thread-one", mock.ANY, timeout=send.delivery_timeout())
+        queue.assert_called_once_with(self.daemon_owner(), "thread-one", mock.ANY, timeout=send.delivery_timeout(), message_id=mock.ANY)
         self.assertEqual(without_sent_header(cast(str, queue.call_args.args[2])), "hello\nSender native id: unavailable")
         read_roster.assert_called_once()
 
@@ -1500,10 +1501,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             ]))
 
         self.assertEqual(result, send.Result("sent", "queued on Codex session Codex window"))
-        queue.assert_called_once_with(self.daemon_owner(), "thread-window", mock.ANY, timeout=send.delivery_timeout())
+        queue.assert_called_once_with(self.daemon_owner(), "thread-window", mock.ANY, timeout=send.delivery_timeout(), message_id=mock.ANY)
         self.assertEqual(without_sent_header(cast(str, queue.call_args.args[2])), "hello\nSender native id: unavailable")
 
-    def test_codex_queue_failure_and_timeout_are_failed_and_never_kept(self) -> None:
+    def test_codex_keeps_a_timeout_but_preserves_refusals_and_move_ownership(self) -> None:
         failures = (
             (codex_daemon.QueueFailed("thread is closed"), "thread is closed"),
             (codex_daemon.QueueTimedOut(0.5), "timed out after 0.5 s"),
@@ -1521,9 +1522,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 result = send.send(options._replace(acceptance=acceptance))
                 self.assertEqual(type(result), send.Result)
                 self.assertTrue(acceptance.may_have_started)
-            self.assertEqual(code, 3)
-            self.assertEqual(output.getvalue(), f"FAILED: {detail}\n")
-        self.assertEqual(send.pending("codex:thread-one"), "")
+            if isinstance(queue_result, codex_daemon.QueueTimedOut):
+                self.assertEqual(code, 0)
+                self.assertEqual(output.getvalue(), f"KEPT: {detail}\n")
+                self.assertIn("hello", send.pending("codex:thread-one"))
+            else:
+                self.assertEqual(code, 3)
+                self.assertEqual(output.getvalue(), f"FAILED: {detail}\n")
+            self.assertEqual(send.pending("codex:thread-one"), "")
 
     def test_account_move_does_not_queue_a_second_copy_after_codex_rejects_the_request(self) -> None:
         from scripts.agents import stop_resume
@@ -1558,6 +1564,108 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 self.assertEqual(requests, [thread])
                 self.assertIn("resume message relay failed: thread/queue/add: fixture queue rejection", error.getvalue())
                 self.assertEqual([row for path in (self.root / "queue").glob("*.jsonl") for row in send.read_queue(path)], [])
+
+    def test_busy_codex_socket_keeps_one_copy_for_the_receiver_hook(self) -> None:
+        for number in (errno.EAGAIN, errno.EBUSY):
+            thread = f"busy-{number}"
+            address = f"codex:{thread}"
+            row = self.daemon_row(thread)
+            with (self.subTest(number=number),
+                  mock.patch.object(roster, "roster", return_value=roster.Roster([row], [])),
+                  mock.patch.object(codex_daemon, "_DaemonClient", side_effect=OSError(number, "fixture"))):
+                result = send.send(local_options(["--to", address, "--from", "fixture", "--text", "Report ready."]))
+                self.assertEqual(result.outcome, "kept", result.detail)
+                entry, = send.read_queue(send.queue_for(address))
+                self.assertEqual(entry["text"], "Report ready.")
+                self.assertIn("Report ready.", send.pending(address))
+                self.assertEqual(send.pending(address), "")
+
+    def test_codex_disconnect_keeps_one_copy_for_the_receiver_hook(self) -> None:
+        for close_frame in (False, True):
+            with self.subTest(close_frame=close_frame):
+                owner = replace(self.daemon_owner(), socket=self.root / f"disconnect-{close_frame}.sock")
+                thread = f"thread-{close_frame}"
+                row = daemon_session_row(owner, thread, thread)
+
+                def disconnect(connection: socket.socket) -> None:
+                    reply(connection, receive_frame(connection), {})
+                    self.assertEqual(receive_frame(connection)["method"], "initialized")
+                    self.assertEqual(receive_frame(connection)["method"], "thread/queue/add")
+                    if close_frame:
+                        connection.sendall(bytes((0x88, 0)))
+
+                address = f"codex:{thread}"
+                with (FakeDaemon(owner.socket, disconnect),
+                      mock.patch.object(roster, "roster", return_value=roster.Roster([row], []))):
+                    result = send.send(local_options(["--to", address, "--from", "fixture", "--text", "Report ready."]))
+                self.assertEqual(result.outcome, "kept", result.detail)
+                self.assertEqual(len(send.read_queue(send.queue_for(address))), 1)
+                self.assertIn("Report ready.", send.pending(address))
+                self.assertEqual(send.pending(address), "")
+
+    def test_staff_daemon_rejection_and_timeout_have_distinct_receipts(self) -> None:
+        _ = write_config_fixture(self.root / "config/staff.conf", "# range: 1..\ndelivery_receipt_days=7\n")
+        staff_path = self.root / "staff.json"
+        with (isolated_staff_file(staff_path, {"NOTIFIER_SESSIONS_DIR": str(self.root / "sessions")}),
+              mock.patch.object(staff, "snapshot", staff.mirror_authority_snapshot),
+              mock.patch.object(staff, "local_snapshot", staff.mirror_authority_snapshot),
+              mock.patch.object(staff, "authority_snapshot", staff.mirror_authority_snapshot)):
+            for reject in (True, False):
+                prefix = f"i1716-{uuid4().hex[:8]}-1"
+                owner = replace(self.daemon_owner(), socket=self.root / f"staff-{reject}.sock")
+                name = f"{prefix}-showrunner"
+                identity = staff.StaffId(fixture_runtime_id(f"{prefix}-staff"))
+                thread = staff.native_id(fixture_runtime_id(f"{prefix}-thread"))
+                member = staff.StaffRow(identity, "test_showrunner", name, staff.StaffRoot(), current_session=thread)
+                write_text_atomic(staff_path, json.dumps({"schema": 2, "rows": [member.to_json()]}))
+                _ = staff.publish_owner(member, thread, "codex", send.machine(), started_at=datetime.now(timezone.utc))
+                entry = daemon_session_row(owner, thread, name)
+                key = f"{prefix}-notice"
+                options = local_options(["--to", f"staff:{identity}", "--from", "fixture", "--text", "Staff notice.",
+                                         "--timeout", "1", "--delivery-id", key])
+
+                def respond(connection: socket.socket) -> None:
+                    reply(connection, receive_frame(connection), {})
+                    self.assertEqual(receive_frame(connection)["method"], "initialized")
+                    if not reject:
+                        self.assertEqual(connection.recv(1), b"")
+                        return
+                    request = receive_frame(connection)
+                    self.assertEqual(request["method"], "thread/queue/add")
+                    send_frame(connection, {"id": request["id"], "error": {"code": -32000, "message": "thread is closed"}})
+
+                call = codex_daemon._DaemonClient.call  # pyright: ignore[reportPrivateUsage]
+
+                def submit(client: codex_daemon._DaemonClient, method: str, params: dict[str, object], *,  # pyright: ignore[reportPrivateUsage]
+                           before_write: Callable[[], None] | None = None) -> dict[str, object]:
+                    if not reject and method == "thread/queue/add":
+                        assert before_write is not None
+                        before_write()
+                        raise TimeoutError
+                    return call(client, method, params, before_write=before_write)
+
+                address = f"codex:{thread}"
+                with (self.subTest(reject=reject), FakeDaemon(owner.socket, respond),
+                      mock.patch("scripts.message.codex_daemon._DaemonClient.call", autospec=True, side_effect=submit),
+                      mock.patch.object(roster, "roster", return_value=roster.Roster([entry], []))):
+                    result = send.send(options)
+                    if reject:
+                        self.assertEqual(result.outcome, "failed", result.detail)
+                        self.assertIn("thread is closed", result.detail)
+                        self.assertFalse(staff.delivery_recorded(identity, key))
+                        self.assertEqual(send.read_queue(send.queue_for(address)), [])
+                    else:
+                        self.assertEqual(result.outcome, "kept", result.detail)
+                        self.assertFalse(staff.delivery_recorded(identity, key))
+                        queued, = send.read_queue(send.queue_for(address))
+                        self.assertEqual((queued["key"], queued["text"]), (key, "Staff notice."))
+                        retry = send.send(options)
+                        self.assertEqual(retry.outcome, "kept", retry.detail)
+                        self.assertFalse(staff.delivery_recorded(identity, key))
+                        saved, = send.read_queue(send.queue_for(address))
+                        self.assertEqual((saved["key"], saved["text"]), (key, "Staff notice."))
+                        self.assertEqual(send.pending(address).count("Staff notice."), 1)
+                        self.assertEqual(send.pending(address), "")
 
     def test_staff_once_key_retries_expired_receipts_and_keeps_the_legacy_skip(self) -> None:
         _ = write_config_fixture(self.root / "config/staff.conf", "# range: 1..\ndelivery_receipt_days=7\n")
@@ -1689,7 +1797,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(result.outcome, "sent", result.detail)
         self.assertEqual(queue.call_args.args[:2], (self.daemon_owner(), thread))
 
-    def test_keyed_review_can_retry_when_the_deadline_precedes_the_queue_write(self) -> None:
+    def test_keyed_review_waits_in_the_queue_when_the_deadline_precedes_the_write(self) -> None:
         written: list[dict[str, object]] = []
 
         def daemon(connection: socket.socket) -> None:
@@ -1724,15 +1832,16 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             first = io.StringIO()
             with (mock.patch("scripts.message.codex_daemon._DaemonClient.call", autospec=True, side_effect=expire),
                   redirect_stdout(first)):
-                self.assertEqual(send.main(args), 3)
-            self.assertTrue(first.getvalue().startswith("FAILED: timed out after "))
+                self.assertEqual(send.main(args), 0)
+            self.assertTrue(first.getvalue().startswith("KEPT: timed out after "))
             self.assertEqual(written, [])
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(send.main(args), 0)
                 self.assertEqual(send.main(args), 0)
-        self.assertEqual(len(written), 1)
+        self.assertEqual(written, [])
+        self.assertIn("hello", send.pending("codex:thread-one"))
 
-    def test_keyed_review_reuses_the_daemon_message_id_after_a_queue_timeout(self) -> None:
+    def test_keyed_review_keeps_the_message_after_a_lost_daemon_reply(self) -> None:
         requests: list[dict[str, object]] = []
         accepted: set[str] = set()
 
@@ -1763,14 +1872,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")
               mock.patch.object(roster, "roster", return_value=self.recipient_roster([row], []))):
             first = io.StringIO()
             with redirect_stdout(first):
-                self.assertEqual(send.main(args), 5)
-            self.assertIn("PENDING: Codex queue acceptance is unconfirmed", first.getvalue())
+                self.assertEqual(send.main(args), 0)
+            self.assertIn("KEPT: Codex queue acceptance is unconfirmed", first.getvalue())
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(send.main(args), 0)
                 self.assertEqual(send.main(args), 0)
-        self.assertEqual(len(requests), 2)
-        self.assertEqual(requests[0], requests[1])
+        self.assertEqual(len(requests), 1)
         self.assertEqual(len(accepted), 1)
+        self.assertIn("hello", send.pending("codex:thread-one"))
 
     def test_local_roster_is_read_once_for_every_roster_address_and_bare_name(self) -> None:
         self.staff_member("thread-one", "thread-one")
@@ -1845,7 +1954,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             self.assertEqual(budgets[1][0] - budgets[0][0], 60)
             self.assertEqual(budgets[1][1] - budgets[0][1], 60)
 
-    def test_remote_reports_its_outcome_and_ssh_failure_is_failed(self) -> None:
+    def test_remote_reports_its_outcome_and_keeps_the_message_on_ssh_failure(self) -> None:
         commands: list[list[str]] = []
 
         def remote_run(command: list[str], stdin: str, timeout: float) -> tuple[int | None, str, str]:
@@ -1860,8 +1969,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertIn("--key k", commands[0][-1])
         self.assertIn("--here", commands[0][-1])
         self.assertEqual(send.pending("bogus"), "")
-        with mock.patch.object(send, "run", return_value=(255, "", "ssh: connect to host mac: timed out")):
-            self.assertEqual(self.send("--machine", "mac", "--text", "hi").outcome, "failed")
+        with (mock.patch.object(send, "run", return_value=(255, "", "ssh: connect to host mac: timed out")),
+              mock.patch.object(review_hold, "start_kept_delivery")):
+            self.assertEqual(self.send("--machine", "mac", "--text", "hi").outcome, "kept")
 
     def test_user_without_a_template_is_refused_before_any_delivery_work(self) -> None:
         for need, action in (("note", ["--no-action"]), ("decision", ["--action", "Choose retry"]),
