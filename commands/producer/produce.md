@@ -136,7 +136,7 @@ Keep the permission prompt open for nate to answer.
 Nate can change the top priority item on the Studio page.
 
 Add your own item with `the_list.py add --item-type <type> --owner <staff ID> --title <text> --source <source> --done-when <result>`.
-The type is one of Bug, Enhancement, Investigation, Proposal, Question or Task.
+The type is one of Bug, Enhancement, Feature, Investigation, Proposal, Question or Task.
 Give your item with no type its type with `the_list.py update --id L<n> --item-type <type> --source <source>`.
 `park`, `unpark`, `close`, and `reopen` use the List producer's folder.
 Park, unpark, close, or reopen your own item only on nate's word. Quote his words in `--source`.

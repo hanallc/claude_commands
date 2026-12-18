@@ -73,7 +73,7 @@ Each changed record keeps its request receipt for a retry.
 If an unlink write fails, the List tries to restore every record it tried to write before it releases the lock.
 The error names each record the List could not restore.
 
-Bug, Enhancement, Investigation, Change, and Validation use one report workflow.
+Bug, Enhancement, Feature, Investigation, Change, and Validation use one report workflow.
 The report type names the work in the List details.
 The details keep the user's words and the source evidence.
 The item shows when it entered its current state.

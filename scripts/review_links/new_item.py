@@ -58,6 +58,7 @@ class ItemType(StrEnum):
     PROPOSAL = "proposal"
     EFFICIENCY = "efficiency"
     ENHANCEMENT = "enhancement"
+    FEATURE = "feature"
     TASK = "task"
 
 
@@ -72,6 +73,7 @@ FILED_KINDS: dict[ItemType, _NewItemRequestKind] = {
     ItemType.PROPOSAL: new_item_dialog.SubmissionKind.PROPOSAL,
     ItemType.EFFICIENCY: new_item_dialog.SubmissionKind.INVESTIGATION,
     ItemType.ENHANCEMENT: "enhancement",
+    ItemType.FEATURE: "feature",
     ItemType.TASK: "task",
 }
 
@@ -560,7 +562,7 @@ def request_body(options: Options, item_type: ItemType, recipient: staff.StaffId
         "page": "list", "page_recipient": routing,
         ("assignee_id" if routing == new_item_dialog.PageRecipient.PRODUCER else "list_assignee"): assignee,
         **({"caller": caller.fields()} if not isinstance(caller, LegacyFilingCaller) else {}),
-        **({"mockup_first": mockup_first(words)} if item_type in (ItemType.BUG, ItemType.ENHANCEMENT) else {}),
+        **({"mockup_first": mockup_first(words)} if item_type in DESCRIPTION_KINDS else {}),
     }).encode()
 
 
@@ -568,7 +570,7 @@ _NO_MOCKUP = re.compile(r"\bno mockup\b", re.IGNORECASE)
 
 
 def mockup_first(words: str) -> bool:
-    """A Bug or Enhancement asks for a mockup first unless nate's words say "no mockup"."""
+    """A Bug, Enhancement or Feature asks for a mockup first unless nate's words say "no mockup"."""
     return _NO_MOCKUP.search(words) is None
 
 
@@ -746,7 +748,7 @@ def words_text(item_type: ItemType, description: str, extra: str) -> str:
     return first + (f"\n\n{extra.strip()}" if extra.strip() else "")
 
 
-DESCRIPTION_KINDS = frozenset({ItemType.BUG, ItemType.ENHANCEMENT})
+DESCRIPTION_KINDS = frozenset({ItemType.BUG, ItemType.ENHANCEMENT, ItemType.FEATURE})
 """nate's words for these kinds are the description, not a title (List 2493)."""
 
 
@@ -762,7 +764,7 @@ def _review_draft(key: review.QuestionKey, kind: str, words: str) -> None:
 
 
 def require_submitted_title(words: str, kind: object) -> None:
-    """Check the title line of a New item submission. A Bug or Enhancement has no title line."""
+    """Check the title line of a New item submission. A Bug, Enhancement or Feature has no title line."""
     if kind in DESCRIPTION_KINDS:
         return
     if title := new_item_dialog.submitted_title(words, kind):

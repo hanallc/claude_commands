@@ -4213,6 +4213,8 @@ def investigation_report_kind(record: investigation.Investigation) -> ReportKind
             return ReportKind.BUG
         case investigation.InvestigationPurpose.ENHANCEMENT:
             return ReportKind.ENHANCEMENT
+        case investigation.InvestigationPurpose.FEATURE:
+            return ReportKind.FEATURE
         case investigation.InvestigationPurpose.TASK:
             return ReportKind.TASK
         case investigation.InvestigationPurpose.LIST_INVESTIGATION:
@@ -4222,7 +4224,8 @@ def investigation_report_kind(record: investigation.Investigation) -> ReportKind
 
 
 def report_from_investigation(record: investigation.Investigation, kind: ReportKind, key: str) -> ListReport:
-    words = record.question.removeprefix("Enhancement: ") if kind is ReportKind.ENHANCEMENT else record.question
+    words = (record.question.removeprefix(f"{kind.value}: ") if kind in (ReportKind.ENHANCEMENT, ReportKind.FEATURE)
+             else record.question)
     return ListReport(kind, key, words, record.submission_scope or NoReportScope.NATIVE_RECORD)
 
 
