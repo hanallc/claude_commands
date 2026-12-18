@@ -1319,9 +1319,10 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
             for size, price in (('c7a.4xlarge', '0.13'), ('c7a.8xlarge', '0.29'))]
         modules = [f'test_{number}.py' for number in range(1173)]
         selected = [f'scripts/fixture/{module}' for module in modules]
-        self.request.update(full=True, modules=selected, expires=int(self.now) + 1477)
+        self.request.update(mode='gate', full=False, modules=selected, expires=int(self.now) + 1487,
+                            gate_job={'kind': 'StepJob', 'step': 'test-all', 'unit': '', 'branch': '', 'modules': 0})
         cloud_gate.save(self.folder / 'request.json', self.request)
-        self.record_gate_startup()
+        self.record_gate_startup(46.276)
         # Use the measured run durations. Distribute the module peaks across the runs.
         with closing(sqlite3.connect(index.index_path())) as connection, connection:
             for number, wall in enumerate((972.042, 974.714, 980.288, 984.018, 985.780)):
@@ -1337,7 +1338,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     [(run_id, started, started, module, 19.1 if position % 5 == number else 11.7)
                      for position, module in enumerate(modules)]).close()
         slow = cloud_gate.slow_module_seconds(selected, 16)
-        self.assertGreater(cloud_gate.module_run_estimate(list(slow.values()), 16, 1.25), 1477)
+        self.assertEqual(len(slow), len(selected))
+        self.assertGreater(cloud_gate.module_run_estimate(list(slow.values()), 16, 1.25), 1487)
         self.reserve_gate_for_ranking()
         worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=self.fake),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)

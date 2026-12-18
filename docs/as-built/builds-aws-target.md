@@ -1604,8 +1604,10 @@ Startup timing skips damaged rows. Spending checks still require valid rows.
 Before each launch send, it reserves test time, measured startup time, the AWS call timeout, and `result_margin_s`.
 For each module, admission uses its slowest recent pass at the candidate vCPU count.
 The worker divides the sum of module times by the vCPU count to estimate the parallel work.
-For a full run on 16 vCPUs with all module times, the worker uses the median duration of recent complete AWS runs when available.
-Those runs must use 16 jobs on 16 vCPUs and include tests.
+The worker identifies full runs by the queue step (`test-all` or `test-nightly`).
+If the request has no job record, the worker uses `gate` mode to identify a full run.
+For a full run with all module times, the worker uses the median duration of recent complete AWS runs when available.
+Those runs must match the candidate vCPU count, use one job per vCPU, and include tests.
 The worker excludes runs that reuse results from earlier boxes.
 This avoids adding module peaks from different runs.
 The worker uses the larger of the parallel estimate and the longest module time.

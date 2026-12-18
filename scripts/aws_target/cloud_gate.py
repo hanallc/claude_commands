@@ -381,6 +381,10 @@ def fill_launch_time(path: Path, launch: dict[str, object], launch_time: str) ->
         launch['launched_at'] = launched_at
 
 
+def _is_full_gate(gate_job: StepJob | GateJobNotRecorded, mode: str) -> bool:
+    return run_cost.is_full_gate_step(gate_job.step) if isinstance(gate_job, StepJob) else mode == 'gate'
+
+
 def saved_gate_job(record: dict[str, object]) -> StepJob | GateJobNotRecorded:
     """Read the saved job for an attempt."""
     try:
@@ -1636,7 +1640,7 @@ class GateWorker:
                     print(f'Cloud gate tries {variant.instance_type} in {variant.zone} last during the capacity pause.',
                           flush=True)
             return ranked
-        full_run = run_cost.is_full_gate_step(gate_job.step) if isinstance(gate_job, StepJob) else mode == 'gate'
+        full_run = _is_full_gate(gate_job, mode)
         min_runs = values.whole('min_runs_per_instance_type') if full_run and not outside_daily_limit else 0
         type_runs = Counter(placement.finished_runs)
         def capacity_order(variant: GateLaunchVariant) -> tuple[bool, bool, bool, bool]:
@@ -1788,8 +1792,10 @@ class GateWorker:
         deferred_spot_variants: list[GateLaunchVariant] = []
         launch_placements: dict[GateLaunchVariant, dict[str, object]] = {}
         saved_placement = request.get(GATE_PLACEMENT)
+        gate_job = saved_gate_job(request)
         eligible = self.rank_variants(candidates, history_mode, live_prices, request_expiry=expires,
-            live_policy=offer_policy, deferred_spot_variants=deferred_spot_variants, launch_placements=launch_placements,
+            gate_job=gate_job, live_policy=offer_policy, deferred_spot_variants=deferred_spot_variants,
+            launch_placements=launch_placements,
             dropped_offers=self.dropped_offer_evidence,
             placement=None if saved_placement is None else run_cost.GatePlacement.from_payload(ledger.mapping(saved_placement)))
         if not eligible:
@@ -1846,6 +1852,7 @@ class GateWorker:
                      and not request.get('deadline_part') and not request.get('retry_launch'))
         slow_history = cache(partial(slow_module_seconds, modules))
         full_history = cache(_full_gate_seconds)
+        full_run = _is_full_gate(gate_job, history_mode)
 
         def place(estimate_factor: float) -> str | CloudDeclined | None:
             with_headroom = estimate_factor > 1.0
@@ -1934,7 +1941,7 @@ class GateWorker:
                 missing_s = min(history_run_s, history_run_s * vcpus / len(modules)) if modules else 0.0
                 times = {module: slow.get(module, missing_s) for module in modules} if slow or missing_s else {}
                 full_run_s = 0.0
-                if (vcpus == 16 and request.get('full') is True and not request.get('split')
+                if (full_run and not request.get('split')
                         and not request.get('deadline_part') and slow and len(slow) == len(modules)):
                     full_run_s = full_history(vcpus)
                     if self.clock() >= expires:
