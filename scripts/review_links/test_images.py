@@ -1744,7 +1744,7 @@ class ImagesTests(ImagesFixture):
             online = True
             self.submit(body)
             self.submit(body)
-        self.assertEqual([recipient for recipient, _ in calls], [self.owner_id(), *([producer.id] * 4)])
+        self.assertEqual([recipient for recipient, _ in calls], [self.owner_id(), producer.id, producer.id])
         self.assertEqual(len({key for _, key in calls}), 1)
         saved = list_records.load(keeper.id, item.id)
         self.assertEqual(sum(isinstance(entry.what, str) and "Keep these words." in entry.what
@@ -2128,7 +2128,7 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
         with patch.object(change_page, "send_message", side_effect=RuntimeError("session gone")) as send:
             with self.assertRaisesRegex(images.AnswerNotSent, "session gone"):
                 self.submit(self.feedback_body(record, "Wrong colors."))
-        self.assertEqual(send.call_count, 3)
+        send.assert_called_once()
         self.assertEqual(images.records(self.root), [record])
         self.assertIn(record["id"], images.render(self.status).decode())
 
@@ -6126,7 +6126,7 @@ function refreshImages() {
             self.assertEqual(calls, before + [(producer.id, key)])
             self.assertEqual(self.legacy_answer_post(urlencode(retry))[0], 200)
 
-        self.assertEqual(calls, [(self.owner_id(), key), *([(producer.id, key)] * 4)])
+        self.assertEqual(calls, [(self.owner_id(), key), (producer.id, key), (producer.id, key)])
         self.assertEqual(list_records.load(keeper.id, item.id), saved)
         self.assertNotIn(key, self.http("GET", images.PAGE_PATH)[2].decode())
         _ = staff.rename(producer.id, producer.name)

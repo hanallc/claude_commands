@@ -6370,7 +6370,7 @@ addEventListener('DOMContentLoaded', async () => {
                     body = json.dumps({**fields, "request_id": draft}).encode()
                     receipt = self.submission_draft_folder(draft) / "receipt.json"
                 rejected = (send_result.UnconfirmedSendOutcome(), "The notice failed.")
-                with (patch.object(unrouted_alert, "message_outcome", side_effect=[rejected, (sent, ""), rejected, rejected])
+                with (patch.object(unrouted_alert, "message_outcome", side_effect=[rejected, (sent, "")])
                       as first, patch.object(unrouted_alert, "send_message")):
                     saved = self.new_item_http(body, finished=True)
                 self.assertEqual(saved.status, 200, saved.body)
@@ -6386,7 +6386,8 @@ addEventListener('DOMContentLoaded', async () => {
                             recover_list.assert_called_once_with(
                                 restarted.store_folder, send_notice=restarted.deliver_list_notice,
                                 stopping=ANY)
-                    retry.assert_called_once_with(*first.call_args.args)
+                    self.assertEqual([call.args[0] for call in first.call_args_list], [producer, showrunner])
+                    retry.assert_called_once_with(*first.call_args_list[0].args)
                     self.assertEqual(retry.call_args.args[0], producer)
                 self.assertEqual(cast(dict[str, object], json.loads(receipt.read_text()))["confirmed"],
                                  [showrunner, producer])

@@ -2828,8 +2828,8 @@ class ChangePageTests(unittest.TestCase):
         refused = subprocess.CompletedProcess([], 2, "", "send.py: the roster entry cannot receive messages")
         state = Path(self.enterContext(tempfile.TemporaryDirectory()))
         with (patch.dict(os.environ, {"XDG_STATE_HOME": str(state)}),
-              patch.object(change_page, "send_message", new=SEND_MESSAGE),
-              patch.object(subprocess, "run", return_value=refused) as send):
+              patch.object(change_page, "send_message", wraps=SEND_MESSAGE) as send,
+              patch.object(subprocess, "run", return_value=refused)):
             _ = change_page.send_once("fixture", (runner.id, runner.id), "Saved answer", key="review:fixture")
         send.assert_called_once()
         # List 1124: the limit that stopped the send writes one line to the shared stop record.
@@ -3154,20 +3154,14 @@ class ChangePageTests(unittest.TestCase):
         runner = fixture_member("showrunner", name="resources-unit", runtime_id=str(previous_session))
         owner = change_routing.StaffRoutedChange(self.unit.id, runner.id, runner.name)
         status = change_page.DeliveryStatus(self.root)
-        def send_after_account_move(recipient: str, sender: str, message: str, **_options: str) -> None:
-            if recipient == f"session:{previous_session}":
-                _ = staff.update_current_session(previous_session, new_session)
-                raise RuntimeError("the account moved")
-            self.capture_message(recipient, sender, message)
         for row, outcome, feedback in (("C1", "not works", ""), ("C2", "validate", "Check"), ("C3", "question", "Why?")):
-            with self.subTest(outcome=outcome), patch.object(change_page, "send_message", side_effect=send_after_account_move):
+            with self.subTest(outcome=outcome):
                 current = staff.snapshot().by_id(runner.id)
                 assert current is not None
                 _ = staff.update_current_session(current.current_session, previous_session)
                 page = change_page.AssignedReviewPage(self.review_list, self.production, (row,), self.page.token, owner)
                 delivery = change_page.submit(page, urlencode(self.answer(row, outcome, feedback)), status)
-                if outcome == "question":
-                    _ = staff.update_current_session(previous_session, new_session)
+                _ = staff.update_current_session(previous_session, new_session)
                 change_page.deliver(delivery, status)
         self.assertEqual(sum(recipient == f"session:{new_session}" for recipient, _, _ in self.raw_messages), 3)
         for detail in ("not works", "validate this", "user asks a question"):
@@ -4602,7 +4596,7 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(refreshed.counts["page-owner"], 2)
         self.assert_record_cleared()
 
-        for failures in (1, 3):
+        for failures in (0, 1):
             with self.subTest(user_question_failures=failures):
                 key = self.file_user_question("Choose retry " + str(failures))
                 path, forms, _ = self.browser("questions")
@@ -4622,8 +4616,8 @@ class ChangePageTests(unittest.TestCase):
                     saved = self.http_request(path, self.browser_fields(forms, key, "answer", "Keep it"))
                     self.assertEqual(saved.status, 200, saved.body)
                     self.assertTrue(self.delivery_done.wait(TEST_HANG_GUARD_SECS))
-                self.assertEqual(len(calls), 2 if failures == 1 else 4)
-                self.assertEqual(sum("delivery needs attention" in text for text in calls), int(failures == 3))
+                self.assertEqual(len(calls), 1 + failures)
+                self.assertEqual(sum("delivery needs attention" in text for text in calls), failures)
                 self.assertNotIn(key, self.browser("questions")[1].rows)
 
     def test_the_browser_refuses_extra_fields_bad_tokens_and_unshown_rows(self) -> None:
@@ -5217,7 +5211,7 @@ class ChangePageTests(unittest.TestCase):
             self.assertFalse(any(message.startswith("Change review: the user asks a question")
                                  for _, _, message in self.messages))
 
-        with self.subTest(delivery="feedback retries through the question path"):
+        with self.subTest(delivery="feedback uses the question path once"):
             attempts: list[str] = []
             def fail_once(recipient: str, sender: str, message: str, **_options: str) -> None:
                 attempts.append(message)
@@ -5228,8 +5222,8 @@ class ChangePageTests(unittest.TestCase):
             with patch.object(change_page, "send_message", side_effect=fail_once):
                 self.assertEqual(self.http_request(path, self.browser_fields(forms, "page-owner/C3", "feedback", "Add a title")).status, 200)
                 self.assertTrue(self.delivery_done.wait(TEST_HANG_GUARD_SECS))
-            self.assertEqual(len(attempts), 2)
-            self.assertTrue(all("the user sends feedback to act on" in message for message in attempts))
+            self.assertEqual(len(attempts), 1)
+            self.assertIn("the user sends feedback to act on", attempts[0])
             feedback = change_page.DeliveryStatus(self.root).slots(self.page, "C3").question
             self.assertIsInstance(feedback, change_page.OpenFeedback)
             assert isinstance(feedback, change_page.OpenFeedback)
@@ -6690,8 +6684,9 @@ class ChangePageTests(unittest.TestCase):
         with patch.object(change_page, "send_message", side_effect=fail_the_showrunner_once):
             reply = self.request(self.page_path, self.answer(outcome="not works"))
         self.assertEqual(reply.status, 303)
-        self.assertEqual(attempts, ["builder-unit", "page-owner"])
-        self.assertEqual([target for target, _, _ in self.messages], ["builder-unit"])
+        self.assertEqual(attempts, ["builder-unit", "page-owner", "page-owner"])
+        self.assertEqual([target for target, _, _ in self.messages], ["builder-unit", "page-owner"])
+        self.assertIn("delivery needs attention", self.messages[-1][2])
         self.assert_record_cleared()
 
     def test_saved_verdict_keeps_the_feature_closeout_until_its_alert_arrives(self) -> None:
