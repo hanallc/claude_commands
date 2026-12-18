@@ -1059,6 +1059,26 @@ class SendTests(SendFixture):
         self.assertTrue(send.once_accepted(batch.receipt))
         self.assertFalse(review_hold.has_producer_batch(key))
 
+    def test_transient_socket_faults_keep_the_message_until_recovery(self) -> None:
+        self.session("recipient", "Recipient")
+        row = sessions.addressed("session:recipient", sessions.live_sessions())
+        assert row is not None
+        for reason in ("the snapshot names a different Claude messaging socket", "the owner has no messaging socket",
+                       *(f"cannot check the messaging socket: [Errno {code}] error"
+                         for code in (errno.EMFILE, errno.EINTR, errno.EACCES))):
+            with (self.subTest(reason=reason), mock.patch.object(send, "relay", REAL_RELAY),
+                  mock.patch.object(send, "claude_binary", return_value="/fixture/claude"),
+                  mock.patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.LegacyHomeLaunch()),
+                  mock.patch.object(models_registry, "claude_model", return_value="fixture"),
+                  mock.patch.object(unit_lookup, "current_claude_record", return_value=row),
+                  mock.patch.object(unit_lookup, "connect_claude_socket", return_value=unit_lookup.SocketUnavailable(reason)),
+                  mock.patch.object(review_hold, "start_kept_delivery") as start):
+                result = send.send(local_options(["--to", "session:recipient", "--from", "fixture", "--text", reason]))
+                self.assertEqual(result.outcome, "kept", result.detail)
+                start.assert_called_once_with("session:recipient")
+            send.release_kept(staff.StaffId("session:recipient"), {}, ready=True)
+            self.assertEqual(self.relayed.pop().text, reason)
+
     def test_registered_send_refuses_a_wrong_peer_without_postmaster(self) -> None:
         self.session("recipient", "Recipient")
         row = sessions.addressed("session:recipient", sessions.live_sessions())
@@ -3427,11 +3447,25 @@ class SendTests(SendFixture):
         options = options._replace(peer_receipt="lost", forwarded_kept=True)
         with mock.patch.object(send, "send_with_membership",
                                return_value=send.UncertainRelayDelivery("failed", "no receipt")) as submit:
-            for _ in range(3):
+            for count in (1, 2):
                 _ = send.send(options)
-            self.assertIsInstance(send.send(options), send.DeliveryLimitReached)
+                self.assertEqual(send.delivery_copies(["peer-copy:lost"], options.to), count)
+            for _ in range(2):
+                self.assertIsInstance(send.send(options), send.DeliveryLimitReached)
             self.assertEqual(submit.call_count, 3)
-        self.assertEqual(send.delivery_copies(["peer-copy:lost"], options.to), 3)
+        self.assertNotIn("peer-copy:lost", send.read_key_states())
+        self.assertEqual(list((self.root / "delivery-locks").glob("*.lock")), [])
+
+    def test_one_hundred_settled_peer_sends_release_their_counters_and_locks(self) -> None:
+        options = local_options(["--to", "session:recipient", "--from", "fixture", "--text", "Report."])
+        with mock.patch.object(send, "send_with_membership", return_value=send.Result("sent", "accepted")) as submit:
+            for _ in range(100):
+                attempt = options._replace(peer_receipt=uuid4().hex)
+                self.assertEqual(send.send(attempt).outcome, "sent")
+                self.assertEqual(send.send(attempt).outcome, "skipped")
+            self.assertEqual(submit.call_count, 100)
+        self.assertFalse(any(key.startswith("peer-copy:") for key in send.read_key_states()))
+        self.assertEqual(list((self.root / "delivery-locks").glob("*.lock")), [])
 
     def test_unlock_precedes_the_timer_for_staff_and_native_mailboxes(self) -> None:
         self.session("recipient", "Recipient")
@@ -3554,6 +3588,69 @@ class SendTests(SendFixture):
         self.assertTrue(forwarded.to.endswith("director.sock"))
         self.assertIn("Offline report.", forwarded.text)
         self.assertEqual(self.kept_entries(member), [])
+
+    def test_removed_worker_and_unit_send_one_copy_to_the_saved_director(self) -> None:
+        self.session("director", "Director")
+        for kind in ("worker", "unit"):
+            member = replace(self.staff_rows["recipient"], kind=kind, parent=staff.ReportsTo(staff.StaffId("director")))
+            self.staff_rows["recipient"] = member
+            owner = send.staff_queue_key(member.id)
+            send.enqueue(send.Message(owner, "fixture", "", kind, None), "busy", send.now(),
+                         recipient=send.StableRecipient(owner), kept_after_busy=True)
+            del self.staff_rows["recipient"]
+            review_hold.mark_kept(member.id)
+            retries: dict[staff.StaffId, float] = {}
+            send.release_kept(member.id, retries)
+            send.release_kept(member.id, retries)
+            self.assertFalse(review_hold.kept_marker(member.id).exists())
+            self.assertEqual(retries, {})
+            self.assertEqual(send.read_queue(send.queue_path(owner)), [])
+            self.assertEqual(len(self.relayed), 1)
+            forwarded = self.relayed.pop()
+            self.assertTrue(forwarded.to.endswith("director.sock"))
+            self.assertIn(kind, forwarded.text)
+            self.staff_member("recipient", "Recipient")
+
+    def test_removed_staff_and_retired_session_notify_the_sender_once(self) -> None:
+        self.session("origin", "Origin")
+        for owner in ("staff:recipient", "session:retired"):
+            identity = staff.StaffId(owner.removeprefix("staff:"))
+            send.enqueue(send.Message(owner, "session:origin", "", "Old report.", None), "busy", send.now(),
+                         recipient=send.StableRecipient(owner), kept_after_busy=True)
+            _ = self.staff_rows.pop("recipient", None)
+            review_hold.mark_kept(identity)
+            retries: dict[staff.StaffId, float] = {}
+            with mock.patch.object(send, "_send_kept", return_value=send.KeptRecipientOffline("retry", "closed")):
+                send.release_kept(identity, retries)
+                send.release_kept(identity, retries)
+            self.assertFalse(review_hold.kept_marker(identity).exists())
+            self.assertEqual(retries, {})
+            self.assertEqual(len(self.relayed), 1)
+            notice = self.relayed.pop()
+            self.assertTrue(notice.to.endswith("origin.sock"))
+            self.assertEqual(notice.text, f"not delivered: {owner} no longer exists")
+
+    def test_unknown_native_address_gets_three_lookups_then_one_notice(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
+        self.session("origin", "Origin")
+        identity = staff.StaffId(f"session:{uuid4()}")
+        with (mock.patch.object(roster, "roster", return_value=roster.Roster([], [])),
+              mock.patch.object(roster, "peer_roster", return_value=roster.Roster([], ["peer not reached"])),
+              mock.patch.object(send, "_peer_has_live_session", return_value=False) as lookup,
+              mock.patch.object(review_hold, "start_kept_delivery") as start, redirect_stderr(io.StringIO())):
+            result = send.send(send.parse(["--to", identity, "--from", "session:origin", "--text", "Report."]))
+            self.assertEqual(result.outcome, "kept", result.detail)
+            start.assert_called_once_with(identity)
+            retries: dict[staff.StaffId, float] = {}
+            send.release_kept(identity, retries)
+            self.assertIn(identity, retries)
+            self.assertEqual(self.relayed, [])
+            send.release_kept(identity, retries, ready=True)
+            self.assertEqual(lookup.call_count, 3)
+            self.assertEqual(retries, {})
+        self.assertEqual([item.text for item in self.relayed], [f"not delivered: {identity} no longer exists"])
+        self.assertFalse(review_hold.kept_marker(identity).exists())
+        self.assertEqual(send.read_queue(send.queue_for(identity)), [])
 
     def test_known_session_waits_for_a_readable_registry(self) -> None:
         identity = staff.StaffId("session:recipient")
