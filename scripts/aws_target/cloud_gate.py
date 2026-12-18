@@ -885,13 +885,13 @@ def slow_module_seconds(modules: Sequence[str], vcpus: int) -> dict[str, float]:
     return {module: wall for module, (wall,) in zip(modules, rows, strict=True) if wall is not None}
 
 
-def _full_gate_seconds(vcpus: int) -> float:
+def _full_gate_seconds(vcpus: int, affected: dict[str, float]) -> float:
     """Measure whole AWS test runs. Exclude type checks alone and results from earlier boxes."""
     count = conf.read_or_repository('test_times').whole('slowest.claude_commands.runs')
     try:
         with closing(sqlite3.connect(buildlog_index.read_only_path_uri(buildlog_index.index_path()), uri=True)) as connection:
-            rows = cast(list[tuple[float]], connection.execute("""
-                SELECT r.wall_s FROM gate_runs AS r
+            rows = cast(list[tuple[str, float]], connection.execute("""
+                SELECT r.id, r.wall_s FROM gate_runs AS r
                 WHERE r.vcpus = ? AND r.max_jobs = ? AND r.status = 0 AND r.aborted = 0
                   AND r.selection = 'full' AND r.step = 'gate' AND r.wall_s > 0 AND r.modules_run > 0
                   AND r.src LIKE ?
@@ -899,9 +899,26 @@ def _full_gate_seconds(vcpus: int) -> float:
                   AND NOT EXISTS (SELECT 1 FROM gate_modules WHERE run_id = r.id AND module_started_at IS NULL)
                 ORDER BY r.started_at DESC, r.id DESC LIMIT ?
             """, (vcpus, vcpus, f'{store.CLOUD_GATE_PLACE}/%', count)).fetchall())
+            if not rows:
+                return 0.0
+            duration = median(wall for _, wall in rows)
+            if not affected:
+                return duration
+            modules = cast(list[tuple[str]], connection.execute("""
+                SELECT DISTINCT 'scripts/' || suite || '/' || module FROM gate_modules
+                WHERE run_id IN (SELECT value FROM json_each(?))
+            """, (json.dumps([run for run, _ in rows]),)).fetchall())
     except (OSError, sqlite3.Error):
         return 0.0
-    return median(wall for wall, in rows) if rows else 0.0
+    # Include new selected modules in both totals. Use the same peak history for both groups.
+    omitted = [module for module, in modules if module not in affected]
+    if len(omitted) == len(modules):
+        return 0.0
+    other = slow_module_seconds(omitted, vcpus)
+    if len(other) != len(omitted):
+        return 0.0
+    selected_s = sum(affected.values())
+    return duration * selected_s / (selected_s + sum(other.values()))
 
 
 def module_run_estimate(seconds: Sequence[float], vcpus: int, factor: float, *, full_run_s: float = 0.0) -> float:
@@ -1851,8 +1868,12 @@ class GateWorker:
         can_split = (len(modules) > 1 and not request.get('imports')
                      and not request.get('deadline_part') and not request.get('retry_launch'))
         slow_history = cache(partial(slow_module_seconds, modules))
-        full_history = cache(_full_gate_seconds)
         full_run = _is_full_gate(gate_job, history_mode)
+        affected = (gate_job.step if isinstance(gate_job, StepJob) else history_mode) == gate_routes.SuiteMode.TARGETED.value
+
+        @cache
+        def full_history(vcpus: int) -> float:
+            return _full_gate_seconds(vcpus, slow_history(vcpus) if affected else {})
 
         def place(estimate_factor: float) -> str | CloudDeclined | None:
             with_headroom = estimate_factor > 1.0
@@ -1941,7 +1962,7 @@ class GateWorker:
                 missing_s = min(history_run_s, history_run_s * vcpus / len(modules)) if modules else 0.0
                 times = {module: slow.get(module, missing_s) for module in modules} if slow or missing_s else {}
                 full_run_s = 0.0
-                if (full_run and not request.get('split')
+                if ((full_run or affected) and not request.get('split')
                         and not request.get('deadline_part') and slow and len(slow) == len(modules)):
                     full_run_s = full_history(vcpus)
                     if self.clock() >= expires:
