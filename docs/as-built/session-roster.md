@@ -462,7 +462,7 @@ The key file replacement syncs its content and directory before the next step st
 
 For an unconfirmed agent relay, each retry checks for a receipt without another relay.
 Review uses `delivery_tries` from `review_links.conf`, including the first send.
-Other sends allow `result_push_retries` from `detached_runs.conf` after the first send.
+For other unconfirmed relays, `result_push_retries` in `detached_runs.conf` limits retries after the first send.
 The sender counts an older claim without a count as one send.
 At the limit, the sender saves a resolved failure and blocks later sends for that key and recipient.
 Receipt queries do not use a try.

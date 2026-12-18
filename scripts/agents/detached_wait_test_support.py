@@ -11,7 +11,7 @@ import time
 from unittest.mock import patch
 
 from scripts.agents import detached_runs
-from scripts.lib import conf, process_start
+from scripts.lib import process_start
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.process_supervisor import launch
 
@@ -22,7 +22,6 @@ _REAL_SLEEP = time.sleep
 # Two fixtures invoke the original two-argument waiter protocol directly.
 _LEGACY_FIXTURE_START = """if [ -z "${DETACHED_WAIT_REPORT:-}" ]; then
     record=$1
-    delay=$2
     python=${0%/*}/../lib/py
     script=${0%/*}/detached_runs.py
     run() {
@@ -34,23 +33,13 @@ _LEGACY_FIXTURE_START = """if [ -z "${DETACHED_WAIT_REPORT:-}" ]; then
         printf '%s\\n' "$code" > "$status.tmp" && mv -f "$status.tmp" "$status"
     }
     run || exit 1
-    first=--first-attempt
-    while :; do
-        "$python" "$script" finish "$record" --save-only $first
-        code=$?
-        if [ "$code" -eq 0 ]; then
-            "$python" "$script" deliver-finished "$record" --automatic
-            code=$?
-        fi
-        first=
-        case "$code" in
-            0|78) exit "$code" ;;
-            79) run --unscoped || exit 1 ;;
-            80) exit 1 ;;
-            81) : ;;
-            *) sleep "$delay" ;;
-        esac
-    done
+    "$python" "$script" finish "$record" --first-attempt
+    code=$?
+    if [ "$code" -eq 79 ]; then
+        run --unscoped || exit 1
+        exec "$python" "$script" finish "$record"
+    fi
+    exit "$code"
 fi
 """
 
@@ -86,41 +75,11 @@ def run_command(command: list[str], environment: dict[str, str], log: Path) -> i
 def finish(path: Path, status: int, *, first: bool = False) -> int:
     """Save the exit and run one delivery attempt with the fixture mocks."""
     write_text_atomic(path.with_suffix(".exit"), f"{status}\n")
-    return finish_or_deliver(path, first=first)
+    return detached_runs.main(["finish", str(path), *(["--first-attempt"] if first else [])])
 
 
-def finish_or_deliver(path: Path, *, first: bool = False) -> int:
-    if path.with_suffix(".exit").is_file():
-        with patch.object(detached_runs, "_queue_delivery"):
-            status = detached_runs.command_finish(Namespace(record=str(path), first_attempt=first,
-                                                            signaled=False, save_only=True))
-        if status:
-            return status
-    owned = detached_runs._SUPERVISED_RECORD  # pyright: ignore[reportPrivateUsage]
-    token = owned.set(path)
-    try:
-        record = detached_runs._read_record_if_present(path)  # pyright: ignore[reportPrivateUsage]
-        if record is None:
-            return 0
-        status = detached_runs._attempt_finished_delivery(path, record)  # pyright: ignore[reportPrivateUsage]
-    except conf.Unusable:
-        raise
-    except (OSError, ValueError, SystemExit) as error:
-        print(f"detached_runs: {path.stem}: result delivery failed: {error}", file=sys.stderr)
-        return detached_runs.FINISH_RETRY
-    finally:
-        owned.reset(token)
-    if status not in (detached_runs.FINISH_RETRY, detached_runs.FINISH_RETRY_NOW, os.EX_CONFIG):
-        detached_runs._remove_waiter_pin(os.environ)  # pyright: ignore[reportPrivateUsage]
-    saved = detached_runs._read_record_if_present(path)  # pyright: ignore[reportPrivateUsage]
-    if status == 0 and saved is not None:
-        return int(bool(saved.get("scope_error") or detached_runs._result_push_failed(  # pyright: ignore[reportPrivateUsage]
-            saved.get("delivery", ""))))
-    return 1 if status == detached_runs.FINISH_FAILED else status
-
-
-def run_and_finish(path: Path, *, retry: bool = True) -> int:
-    """Use the fixture's command, then run finish until it saves a final result."""
+def run_and_finish(path: Path) -> int:
+    """Run the fixture command and finish it once."""
     if detached_runs.PIN_READY_FD in os.environ:
         _ = detached_runs.command_accept_pin(Namespace())
     (path.parent / ".start.lock").touch()
@@ -145,15 +104,7 @@ def run_and_finish(path: Path, *, retry: bool = True) -> int:
     if status == detached_runs.FINISH_WITHOUT_SCOPE:
         command = detached_runs.command_to_exec(record, path, environment, [])
         status = finish(path, run_command(command, environment, log))
-    if not retry:
-        return status
-    for _ in range(32):
-        if status == detached_runs.FINISH_RETRY:
-            time.sleep(conf.read("detached_runs").number("result_push_retry_seconds"))
-        elif status != detached_runs.FINISH_RETRY_NOW:
-            return status
-        status = finish_or_deliver(path)
-    raise AssertionError(f"{path}: finish did not settle")
+    return status
 
 
 def private_waiter(folder: Path, source: str) -> Path:

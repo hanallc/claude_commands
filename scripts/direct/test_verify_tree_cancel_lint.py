@@ -154,7 +154,7 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
         self.assertEqual(list((self.root / "verify-steps").glob("*.json")), [])
         self.assert_no_cache_verdict()
         with (patch.object(detached_runs, "_runs_dir", return_value=self.control),
-              patch.object(detached_runs, "deliver", return_value="private fixture") as delivery):
+              patch.object(detached_runs, "_send_result") as delivery):
             self.assertEqual(detached_runs.reap_orphans(str(self.board)), [])
             delivery.assert_not_called()
 
@@ -189,17 +189,10 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
         # Kill the fixture waiter while Verify cleans up.
         send_process_group(process.pid, signal.SIGKILL)
         self.assertEqual(process.wait(timeout=TEST_HANG_GUARD_SECS), -signal.SIGKILL)
-        from scripts.message import send
-
         path = self.control / "lint-run.json"
-        row = staff.StaffRow(staff.StaffId("fixture"), "worker", "test", staff.ReportsTo(staff.StaffId("director")),
-                             current_session=staff.StaffId("fixture-session"))
-        # Let deliver save its outcome so the next reap sees the accepted message.
         with (patch.object(detached_runs, "_runs_dir", return_value=self.control),
-              patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((row,))),
-              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
-              patch.object(detached_runs, "_worker_result_route", return_value=("", "")),
-              patch.object(send, "deliver_worker_text", return_value=send.Result("sent", "worker test at fixture")) as delivery):
+              patch.object(detached_runs, "_send_result") as delivery,
+              patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(()))):
             self.assertEqual(detached_runs.reap_orphans(str(self.board)), [])
             pending = cast(detached_runs.RunRecord, json.loads(path.read_text()))
             self.assertEqual(pending["status"], "running")
@@ -213,8 +206,7 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
             finished = cast(detached_runs.RunRecord, json.loads(path.read_text()))
             self.assertEqual((finished["status"], finished.get("exit_code")), ("finished", 143))
             delivery.assert_called_once()
-            self.assertEqual(finished.get("delivery"), "sent: worker test at fixture")
-            self.assertIn("Result: FAIL (exit 143)", cast(str, delivery.call_args.args[2]))
+            self.assertIn("exit 143", cast(str, delivery.call_args.args[2]))
             self.assertEqual(detached_runs.reap_orphans(str(self.board)), [])
             delivery.assert_called_once()
 
