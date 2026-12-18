@@ -9516,6 +9516,16 @@ def batch_release_failure(identity: str, detail: str, *, previous_session: str =
     return Result("failed", detail)
 
 
+def missing_producer(identity: str, detail: str) -> Result:
+    for key in review_hold.review_file_keys(identity):
+        with suppress(*review_hold.BATCH_READ_ERRORS):
+            for group in review_hold.claim_missing_producer_reports(key):
+                body = f"Saved messages for {identity} remain in {key.state_path}."
+                log(Message(identity, "send.py", "Batch release", body, f"missing-producer:{group}"),
+                    Result("kept", detail), now())
+    return Result("failed", detail)
+
+
 def try_producer_batch(key: review_hold.BatchRecipientKey, *, urgent_id: str = "", deadline: float = math.inf,
                        timer_unit: str = "", previous_session: str = "", worker: bool = False) -> Result:
     identity = staff.StaffId(key.value)
@@ -9536,7 +9546,7 @@ def try_producer_batch(key: review_hold.BatchRecipientKey, *, urgent_id: str = "
         if row is not None:
             if (isinstance(review_hold.batch_wait(row.kind), review_hold.NoBatchWait)
                     or isinstance(row.exited, staff.Exited) or isinstance(row.retirement, staff.RetiredProducer)):
-                return batch_release_failure(key.value, f"staff ID {key.value} has no current producer or showrunner")
+                return missing_producer(key.value, f"staff ID {key.value} has no current producer or showrunner")
             previous = membership.by_current_session(previous_session) if previous_session else None
             if previous is not None and previous.id != row.id:
                 return Result("refused", "the previous session belongs to another staff member")
@@ -9553,7 +9563,7 @@ def try_producer_batch(key: review_hold.BatchRecipientKey, *, urgent_id: str = "
                 return DirectorBatchLockBusy("kept", str(error))
     if timer_unit and review_hold.matches_producer_timer(key, timer_unit):
         return release_legacy_batch_timer(key, timer_unit, membership)
-    return batch_release_failure(key.value, f"staff ID {key.value} has no current producer or showrunner")
+    return missing_producer(key.value, f"staff ID {key.value} has no current producer or showrunner")
 
 
 def release_legacy_batch_timer(key: review_hold.BatchRecipientKey, unit: str,
@@ -9561,7 +9571,7 @@ def release_legacy_batch_timer(key: review_hold.BatchRecipientKey, unit: str,
     owner = review_hold.migrated_batch_owner(key.value, unit)
     if owner is None:
         if key.state_path.exists():
-            return batch_release_failure(key.value, f"staff ID {key.value} has no current producer or showrunner")
+            return missing_producer(key.value, f"staff ID {key.value} has no current producer or showrunner")
         review_hold.stop_producer_timer(unit)
         row = membership.by_current_session(key.value)
         if row is None:
@@ -9569,7 +9579,7 @@ def release_legacy_batch_timer(key: review_hold.BatchRecipientKey, unit: str,
     else:
         row = membership.by_id(staff.StaffId(owner))
         if row is None:
-            return batch_release_failure(owner, f"staff ID {owner} has no current review recipient")
+            return missing_producer(owner, f"staff ID {owner} has no current review recipient")
     if isinstance(review_hold.batch_wait(row.kind), review_hold.NoBatchWait):
         return release_legacy_review(row.current_session, membership)
     return release_producer_batch(review_hold.BatchRecipientKey(row.id))

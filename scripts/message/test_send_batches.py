@@ -1618,6 +1618,24 @@ class SendTests(SendFixture):
         delivered, = self.relayed
         self.assertIn("Urgent report.", delivered.text)
 
+    def test_missing_producer_timer_logs_once_per_group(self) -> None:
+        at = self.producer_batch()
+        key = review_hold.BatchRecipientKey("recipient")
+        for number in (1, 2):
+            with mock.patch.object(send, "now", return_value=at):
+                self.assertEqual(self.send_producer(f"Report {number}.").outcome, "kept")
+            timer = FakeProducerTimers(self.root).callbacks()[-1]
+            producer = self.staff_rows.pop("recipient")
+            for minute in (1, 2, 3):
+                self.run_producer_callback(at + timedelta(minutes=minute), timer, expected=send.EXIT["failed"])
+            rows = [row for row in self.log() if "no current producer" in str(row["detail"])]
+            self.assertEqual([row["outcome"] for row in rows], ["kept"] * number)
+            self.assertTrue(review_hold.has_producer_batch(key))
+            self.staff_rows["recipient"] = producer
+            at += timedelta(minutes=4)
+            self.run_producer_callback(at, timer)
+            self.assertFalse(review_hold.has_producer_batch(key))
+
     def test_release_errors_log_kept_only_for_saved_groups(self) -> None:
         _ = self.producer_batch()
         self.assertEqual(self.send_producer("Saved report.").outcome, "kept")
