@@ -235,10 +235,11 @@ After an unconfirmed Claude relay, Send checks the producer transcript from each
 A match for any copy confirms the group.
 Send skips malformed complete lines. It waits for a final line without a newline.
 A complete scan with no receipt permits another copy until `delivery_copy_limit` in `config/send.conf` (default 3).
-Refusals and incomplete checks share a separate count with the same limit.
-After either event, Send delivers urgent messages separately to preserve the count.
+A failed or refused release keeps the group for another attempt. Send delivers new urgent messages separately.
+Neither refusals nor incomplete scans count as stalls.
+A pending relay that cannot start a check counts as a stall. A new copy resets the stall count.
 Send checks again after `director_batch_retry_seconds` (default 30). Other groups can proceed.
-After the final complete miss or the separate limit, Send archives the group and stops its checks.
+Send archives the group after the final complete miss or when the stall count reaches `delivery_copy_limit`.
 
 The Codex daemon does not drop a second queue request with the same `clientUserMessageId`.
 So a new copy of a group goes only after a complete read finds no copy.
@@ -381,7 +382,7 @@ Each section lists the messages in sent order with the sender, sent time, and na
 The delivery includes the urgent text.
 At the producer retry limit, Send saves all bodies, including urgent text, in `~/.local/state/adhoc_review/.batches/<staff-id>.uncertain.jsonl`.
 Send logs `kept` and queues one notice per distinct sender before it removes the reservation.
-Each notice includes the group ID and archive path.
+Each notice includes the group ID, archive path and summaries of that sender’s messages.
 Send uses the saved staff ID or, if absent, the saved Claude session or Codex thread address.
 After an interruption during notification, Send resumes the notices without another producer delivery or archive entry.
 Only a group without a known sender sends a notice to the holder of `MESSAGE_OWNER_NOTICES`.

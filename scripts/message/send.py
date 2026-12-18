@@ -1180,6 +1180,10 @@ class ProducerRelayPending(Result):
     """Keep the group until the relay receipt resolves."""
 
 
+class ProducerRelayStalled(ProducerRelayPending):
+    """No receipt scan or new submission could start."""
+
+
 class ProducerCopiesExhausted(ProducerRelayPending):
     """The final complete scan found no receipt."""
 
@@ -2867,6 +2871,10 @@ def release_postmaster_claim(state: KeyState, recipient: str, pending: PendingDe
 
 class RepeatUnconfirmed(RepeatPending):
     """Publication can have happened even when its evidence no longer exists."""
+
+
+class ProducerScanIncomplete(RepeatPending):
+    """A partial transcript cannot prove a miss."""
 
 
 class ProducerCopyLimit(RepeatPending):
@@ -8425,9 +8433,10 @@ def once_relay_status(key: str, *, producer: bool = False, require_readable: boo
                 record_once(key)
                 return RepeatAccepted(ONCE_ACCEPTED)
             if None in results:
-                return RepeatPending(POSTMASTER_UNCONFIRMED)
+                return ProducerScanIncomplete(POSTMASTER_UNCONFIRMED)
             if len(saved) >= delivery_copy_limit():
                 return ProducerCopyLimit(POSTMASTER_UNCONFIRMED)
+        incomplete = False
         for address, attempt in pending.items():
             claim = attempt.get("postmaster")
             if claim is None or claim["stage"] != "relay-unconfirmed":
@@ -8441,8 +8450,12 @@ def once_relay_status(key: str, *, producer: bool = False, require_readable: boo
                                    for old in snapshot["producer_receipts"])
                 if True in results:
                     scanned[address] = (attempt, True)
-                elif producer and None not in results and "body_sha256" not in receipt:
+                elif producer and None in results:
+                    incomplete = True
+                elif producer and "body_sha256" not in receipt:
                     retry_misses[address] = attempt
+        if incomplete and not scanned:
+            return ProducerScanIncomplete(POSTMASTER_UNCONFIRMED)
     elif not director[2].get("director_relay_expired"):
         session, _, director_state = director
         pending = pending_deliveries(director_state)
@@ -8835,11 +8848,13 @@ def send_once(options: Options, key: str) -> Result:
     prior = once_relay_status(key, producer=batch_release, require_readable=pause_notice or bool(options.director_release))
     if isinstance(prior, RepeatAccepted):
         return _send_once_attempt(options, key) if _once_uses_staff_receipt(options) else Result("skipped", ONCE_ACCEPTED)
+    if isinstance(prior, ProducerScanIncomplete):
+        return ProducerRelayPending("pending", prior.reason)
     if isinstance(prior, ProducerCopyLimit):
         return ProducerCopiesExhausted("pending", prior.reason)
     if batch_release and isinstance(prior, RepeatPending) and (
             "producer_receipts" in state or any("postmaster" in attempt for attempt in pending_deliveries(state).values())):
-        return ProducerRelayPending("pending", prior.reason)
+        return ProducerRelayStalled("pending", prior.reason)
     if isinstance(prior, BatchSubmissionUnconfirmed):
         return UncertainBatchDelivery("pending", prior.reason)
     if isinstance(prior, RepeatUnconfirmed) and not (pause_notice or batch_release or options.director_release
@@ -10295,7 +10310,7 @@ def release_review_files(keys: tuple[review_hold.BatchRecipientKey, ...], select
 
 
 def batch_can_merge_urgent(batch: review_hold.ReservedMessageBatch) -> bool:
-    if batch.archived or batch.stalls or recover_once(batch.receipt) or not isinstance(
+    if batch.archived or batch.refused or batch.stalls or recover_once(batch.receipt) or not isinstance(
             once_relay_status(batch.receipt, require_readable=True), ClaimGranted):
         return False
     state = read_key_states(require_readable=True).get(batch.receipt, {"last": {}})
@@ -11060,26 +11075,31 @@ def report_archived_producer_batch(key: review_hold.BatchRecipientKey, batch: re
     if not batch.archived:
         log(Message(key.value, "send.py", "Producer group", body, batch.receipt), Result("kept", detail), now())
     membership = staff.authority_snapshot()
-    recipients: set[str] = set()
+    recipients: dict[str, list[str]] = {}
     for message in batch.messages:
         if isinstance(message, review_hold.DirectorReviewMessage):
-            recipients.add(staff_queue_key(message.sender_staff_id))
+            address = staff_queue_key(message.sender_staff_id)
         else:
-            with suppress(ValueError):
-                if not isinstance(read_sender_stamp(message.native_id), UnavailableSender):
-                    recipients.add(message.native_id)
+            try:
+                if isinstance(read_sender_stamp(message.native_id), UnavailableSender):
+                    continue
+            except ValueError:
+                continue
+            address = message.native_id
+        recipients.setdefault(address, []).append(_message_summary(message.text))
     if not recipients:
         holder = staff.duty_holder(membership, staff.Duty.MESSAGE_OWNER_NOTICES)
         if isinstance(holder, staff.NoDutyHolder):
             print(detail, file=sys.stderr)
             return
-        recipients.add(staff_queue_key(holder.id))
+        recipients[staff_queue_key(holder.id)] = [_message_summary(item.text) for item in batch.messages]
     states: KeyStates = read_key_states(require_readable=True) if batch.archived else {}
     for address in sorted(recipients):
         notice_key = f"missing-recipient:archive:{batch.receipt}:{address}"
         if notice_key in states and address in states[notice_key]["last"]:
             continue
-        notice = Message(address, "send.py", "Saved producer group", detail, notice_key, once_per_key=True)
+        text = "\n".join((detail, *recipients[address]))
+        notice = Message(address, "send.py", "Saved producer group", text, notice_key, once_per_key=True)
         enqueue(notice, "delivery notice", now(), recipient=StableRecipient(address),
                 membership=membership, kept_after_busy=True)
         review_hold.request_kept_delivery(staff.StaffId(address.removeprefix(STAFF_PREFIX)))
@@ -11115,10 +11135,15 @@ def release_reserved_batch(key: review_hold.BatchRecipientKey, selection: Recipi
             settlement = review_hold.BatchSettlement.ACCEPTED
         elif isinstance(result, ProducerCopiesExhausted):
             exhausted = True
-        elif isinstance(result, ProducerRelayPending) or (
-                result.outcome in ("failed", "refused") and not isinstance(result, UncertainRelayDelivery)):
+        elif isinstance(result, ProducerRelayStalled):
             exhausted = batch.stalls + 1 >= delivery_copy_limit()
             settlement = review_hold.BatchSettlement.STALLED
+        elif isinstance(result, ProducerRelayPending):
+            settlement = review_hold.BatchSettlement.RETRY
+        elif result.outcome in ("failed", "refused") and not isinstance(result, UncertainRelayDelivery):
+            settlement = review_hold.BatchSettlement.REFUSED
+        elif isinstance(result, UncertainRelayDelivery) and batch.stalls:
+            settlement = review_hold.BatchSettlement.PROGRESS
         elif isinstance(result, UncertainBatchDelivery) or (
                 result.outcome == "pending" and not isinstance(result, CodexBatchPending)
                 and batch_submission_started(batch.receipt)):
