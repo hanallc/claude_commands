@@ -150,14 +150,14 @@ class NumberedRecordsTests(unittest.TestCase):
         _ = self.git(doc.parent, "commit", "-m", "Set the proposals folder.")
         return self.git(doc.parent, "rev-parse", "HEAD")
 
-    def test_history_reuses_one_git_read_until_a_commit_changes(self) -> None:
+    def test_history_reuses_one_log_until_a_commit_changes(self) -> None:
         doc = self.git_history_fixture()
         old, new = (doc.parent / name for name in ("old", "new"))
         _ = self.commit_folder(doc, old)
         with patch.object(subprocess, "run", wraps=subprocess.run) as git:
             self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (old,))
             self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (old,))
-            git.assert_called_once()
+            self.assertEqual(git.call_count, 2)  # One tip read and one log read.
         _ = self.commit_folder(doc, new)
         self.assertEqual(set(record_store.historical_issue_folders(doc)), {old, new})
 
@@ -175,7 +175,7 @@ class NumberedRecordsTests(unittest.TestCase):
         cached_sources: list[Path] = []
         with patch.object(subprocess, "run", wraps=subprocess.run) as git:
             self.assertEqual(tuple(record_store.historical_issue_folders(doc, sources=cached_sources)), (folder,))
-            git.assert_called_once()
+            self.assertEqual(git.call_count, 2)  # One tip read and one log read.
         self.assertIn(doc.parent / ".git/refs/heads/main", cached_sources)
         self.assertCountEqual(uncached_sources, cached_sources)
 
@@ -215,7 +215,75 @@ class NumberedRecordsTests(unittest.TestCase):
         with patch.object(subprocess, "run", wraps=subprocess.run) as git:
             self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (folder,))
             self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (folder,))
-            git.assert_called_once()
+            self.assertEqual(git.call_count, 2)  # One tip read and one log read.
+
+    def test_history_timeout_reuses_only_the_same_tips(self) -> None:
+        doc = self.git_history_fixture()
+        folder = doc.parent / "proposals"
+        _ = self.commit_folder(doc, folder)
+        self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (folder,))
+        # The extra branch changes the stamps but points to the same commit.
+        _ = self.git(doc.parent, "branch", "review")
+        timeouts: list[int] = []
+
+        def timeout_log(command: list[str], *, capture_output: bool, text: bool,
+                        timeout: int) -> subprocess.CompletedProcess[str]:
+            if "log" in command:
+                timeouts.append(timeout)
+                raise subprocess.TimeoutExpired(command, timeout)
+            return run(command, capture_output=capture_output, text=text, timeout=timeout)
+
+        run = subprocess.run
+        with patch.object(subprocess, "run", side_effect=timeout_log):
+            sources = record_store.DerivedSources()
+            self.assertEqual(tuple(record_store.historical_issue_folders(doc, sources=sources)), (folder,))
+            self.assertIn(doc.parent / ".git/refs/heads/review", sources)
+            self.assertEqual(timeouts, [5])
+        _ = self.commit_folder(doc, doc.parent / "new")
+        with patch.object(subprocess, "run", side_effect=timeout_log):
+            with self.assertRaises(record_store.GitHistoryUnreadable):
+                _ = tuple(record_store.historical_issue_folders(doc))
+
+    def test_live_history_ignores_a_checkpoint_move_during_a_timeout(self) -> None:
+        home = self.git_history_fixture().parent
+        self.enterContext(patch.dict(os.environ, {"HOME": str(home)}))
+        root = home / ".claude"
+        doc = root / "docs/plans/sample-production.md"
+        doc.parent.mkdir(parents=True)
+        _ = self.git(root, "init", "-b", "main")
+        published, pending, ignored = (home / name for name in ("published", "pending", "ignored"))
+        first = self.commit_folder(doc, published)
+        merge = home / "integration"
+        _ = self.git(root, "worktree", "add", "-b", "integration", str(merge))
+        _ = self.commit_folder(merge / doc.relative_to(root), pending)
+        _ = self.git(root, "switch", "-c", "scratch")
+        other = self.commit_folder(doc, ignored)
+        _ = self.git(root, "switch", "main")
+        _ = self.git(root, "branch", "-D", "scratch")
+        live = doc.with_name("sample-production-live.md")
+        _ = live.write_text(f"- **Merge checkout:** `{merge}`\n")
+        checkpoint = root / ".git/refs/checkpoint-groups/sample"
+        checkpoint.parent.mkdir()
+        _ = checkpoint.write_text(first + "\n")
+        sources = record_store.DerivedSources()
+        self.assertEqual(set(record_store.historical_issue_folders(live, sources=sources)), {published, pending})
+        self.assertNotIn(checkpoint, sources)
+        # Repack the same tips to force a log read.
+        _ = self.git(root, "pack-refs", "--all")
+        run = subprocess.run
+
+        def move_checkpoint(command: list[str], *, capture_output: bool, text: bool,
+                            timeout: int) -> subprocess.CompletedProcess[str]:
+            self.assertIn("refs/heads/main", command)
+            self.assertIn("refs/heads/integration", command)
+            if "log" in command:
+                _ = checkpoint.write_text(other + "\n")
+                raise subprocess.TimeoutExpired(command, timeout)
+            return run(command, capture_output=capture_output, text=text, timeout=timeout)
+
+        with patch.object(subprocess, "run", side_effect=move_checkpoint):
+            self.assertEqual(set(record_store.historical_issue_folders(live)), {published, pending})
+        self.assertEqual(checkpoint.read_text().strip(), other)
 
     def test_history_retries_a_failed_git_read(self) -> None:
         doc = self.git_history_fixture()
@@ -231,7 +299,7 @@ class NumberedRecordsTests(unittest.TestCase):
         with patch.object(subprocess, "run", wraps=subprocess.run) as git:
             self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (folder,))
             self.assertEqual(tuple(record_store.historical_issue_folders(doc)), (folder,))
-            git.assert_called_once()
+            self.assertEqual(git.call_count, 2)  # One tip read and one log read.
 
     def test_history_skips_refs_to_missing_objects(self) -> None:
         doc = self.git_history_fixture()
