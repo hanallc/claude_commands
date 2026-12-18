@@ -7873,6 +7873,20 @@ print('200', end='')
         _ = gate.checked_git(self.repo, 'worktree', 'add', '--detach', str(other), 'HEAD')
         self.run_matching_requests(other, holder_has_result=True)
 
+    def test_same_request_reports_the_shared_pass(self) -> None:
+        self.run_matching_requests(self.repo, holder_has_result=True, passed=True)
+
+    def test_empty_shared_result_without_reuse_fails(self) -> None:
+        result = self.root / 'holder.json'
+        cloud_gate.save(result, {'attempt': 'fixture', 'result': gate_box.encode_run(gate.GateRun((), 1, 0))})
+        state = cloud_gate_run.AwsGateRequestWait('holder', self.root / 'removed.json', result)
+        with redirect_stdout(StringIO()) as output:
+            outcome = cloud_gate_run.wait_for_aws_gate_result(state, mock.Mock(), 0, 0)
+        assert isinstance(outcome, cloud_gate_run.CloudCompleted)
+        self.assertFalse(outcome.run.passed)
+        self.assertEqual(output.getvalue().splitlines(), [
+            'AWS gate: shared result from claim holder (gate-fixture). The gate failed with 0 modules.'])
+
     def test_same_request_launches_after_the_holder_ends_without_a_result(self) -> None:
         self.run_matching_requests(self.repo, holder_has_result=False)
 
@@ -7883,7 +7897,8 @@ print('200', end='')
     def test_a_waiter_claims_after_the_queue_removes_a_journal_with_no_result(self) -> None:
         self.run_matching_requests(self.repo, holder_has_result=False, journal_removed=True)
 
-    def run_matching_requests(self, other: Path, *, holder_has_result: bool, journal_removed: bool = False) -> None:
+    def run_matching_requests(self, other: Path, *, holder_has_result: bool, journal_removed: bool = False,
+                              passed: bool = False) -> None:
         self.configure_targets('\n'.join(('targets=natedev,claude-aws', 'kind.claude-aws=scaler',
                                          'settings.claude-aws=cloud_gate.conf', 'enabled.claude-aws=on')))
         deployment: dict[str, object] = {'image': 'fixture-image', 'template': 'fixture-template',
@@ -7908,21 +7923,23 @@ print('200', end='')
         release = threading.Event()
         fake = FakeGateAws()
         workers: list[str] = []
+        attempts: list[str] = []
 
         def service(command: Sequence[str]) -> int:
             folder = Path(command[command.index('--worker') + 1])
             request = cloud_gate.read(folder / 'request.json')
             claim = ledger.text(request, 'placement_claim')
             workers.append(claim)
+            attempts.append(folder.name)
             if claim == 'first':
                 started.set()
                 self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
                 if not holder_has_result:
                     return 0
-            run = gate.GateRun(tuple(gate.GateJobResult(suite, path.name, 1, 1, 'fixture failure')
+            run = gate.GateRun(tuple(gate.GateJobResult(suite, path.name, int(not passed), 1, '' if passed else 'fixture failure')
                                      for suite, path in self.modules), 1, 1)
             fake.result = {key: request[key] for key in ('attempt', 'commit', 'tree')}
-            fake.result.update(host='fixture-guest', verdict='fail', gate=gate_box.encode_run(run),
+            fake.result.update(host='fixture-guest', verdict='pass' if passed else 'fail', gate=gate_box.encode_run(run),
                 record=gate_box.completion_record(run, folder.name, ledger.text(request, 'commit'),
                     ledger.text(request, 'tree'), 'fixture-guest', now, now + 1, 'gate'))
             sidecar = Path(command[command.index('--sidecar') + 1])
@@ -7977,7 +7994,7 @@ print('200', end='')
             try:
                 self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
                 sleep = mock.Mock(side_effect=pause)
-                with mock.patch.object(cloud_gate_run, 'time', wraps=time, sleep=sleep):
+                with mock.patch.object(cloud_gate_run, 'time', wraps=time, sleep=sleep), redirect_stdout(StringIO()) as output:
                     second = run(other, dispatches['second'])
                 sleep.assert_called_once()
             finally:
@@ -7985,11 +8002,16 @@ print('200', end='')
             original = first.result(TEST_HANG_GUARD_SECS)
         self.assertIsInstance(second, cloud_gate_run.CloudCompleted)
         assert isinstance(second, cloud_gate_run.CloudCompleted)
-        self.assertFalse(second.run.passed)
+        self.assertEqual(second.run.passed, passed)
+        notices = [line for line in output.getvalue().splitlines() if line.startswith('AWS gate: shared result')]
         if holder_has_result:
+            verdict = 'passed' if passed else 'failed'
+            self.assertEqual(notices, [f'AWS gate: shared result from claim first (gate-{attempts[0]}). '
+                                       + f'The gate {verdict} with 2 modules.'])
             self.assertEqual(second, original)
             self.assertEqual(workers, ['first'])
         else:
+            self.assertEqual(notices, [])
             self.assertIsInstance(original, cloud_gate.CloudDeclined)
             self.assertEqual(workers, ['first', 'second'])
         imported.assert_called_once()
