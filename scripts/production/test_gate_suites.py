@@ -182,8 +182,11 @@ class MergeGateSuitesTests(MergeGateSuitesFixture):
               mock.patch.object(subprocess, "run", return_value=
                                 subprocess.CompletedProcess([], 0, "SENT: fixture owner", "")) as delivery,
               contextlib.redirect_stdout(io.StringIO())):
+            os.environ[file_lock.HELD_FDS_ENV] = "999999:/dev/null"
             gate.tell_memory_stop(self.checkout, job, 4, gate.SuiteMode.GATE, False)
+            self.assertEqual(os.environ[file_lock.HELD_FDS_ENV], "999999:/dev/null")
         delivery.assert_called_once()
+        self.assertNotIn(file_lock.HELD_FDS_ENV, delivery.call_args.kwargs["env"])
         arguments = cast(list[str], delivery.call_args.args[0])
         missing = "No staff row holds gate-alerts; run agents duty move gate-alerts --to STAFF.\n"
         self.assertEqual(arguments[2:4], ["--to", f"staff:{identity}"])
@@ -347,6 +350,7 @@ with file_lock.exclusive(Path(__file__).with_suffix(".lock")):
             parent = os.environ.copy()
             gate.tell_time_limit("fixture", self.checkout, run)
             self.assertEqual(os.environ.copy(), parent)
+        tell.assert_called_once()
         self.assertNotIn(file_lock.HELD_FDS_ENV, tell.call_args.kwargs["env"])
         self.assertEqual(printed.getvalue().strip(), "Gate time limit notice: SENT: fixture")
         self.assertEqual(sender.with_suffix(".txt").read_text(), notice)
