@@ -3804,6 +3804,22 @@ class ImagesServerTests(ImagesFixture):
         with patch.object(images, "submit", side_effect=submit_legacy):
             return self.http("POST", images.PAGE_PATH, body)
 
+    def watch_deliveries(self, *identities: str) -> Callable[[str], None]:
+        finished = {identity: threading.Event() for identity in identities}
+        deliver_saved = images.deliver_saved_answer
+
+        def deliver(saved: images.SavedImageAnswer) -> None:
+            try:
+                deliver_saved(saved)
+            finally:
+                finished[saved.identity].set()
+
+        def wait_for_delivery(identity: str) -> None:
+            self.assertTrue(finished[identity].wait(TEST_HANG_GUARD_SECS), f"Image {identity} delivery did not finish.")
+
+        _ = self.enterContext(patch.object(images, "deliver_saved_answer", side_effect=deliver))
+        return wait_for_delivery
+
     def test_held_approval_replies_before_a_slow_recipient_and_deduplicates_replays(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
         _, producer, item = self.list_item()
@@ -4214,6 +4230,7 @@ function refreshImages() {
 }
 """}, browser.session)
         browser.navigate(f"{url}#image={first}")
+        wait_for_delivery = self.watch_deliveries(first, second)
         first_hold = run(f"approveImage({json.dumps(first)})")
         self.assertIsInstance(first_hold, str)
         self.assertEqual(run("refreshImages()"), [second])
@@ -4255,6 +4272,8 @@ function refreshImages() {
         self.assertTrue(run(f"imageCard({json.dumps(first)}) === null"))
         with patch.object(images, "render", return_value=stale):
             self.assertEqual(run("refreshImages()"), [])
+        wait_for_delivery(first)
+        wait_for_delivery(second)
         self.assertEqual(len(self.sent), 2)
 
     def check_image_hold_reload(self, *, retry: bool, expire: bool = False, removed: bool = False) -> None:
@@ -4309,6 +4328,7 @@ function refreshImages() {
  if(!BLOCK_REPLY) await new Promise(resolve=>requestAnimationFrame(resolve));
  return hold;
 })()""".replace("BLOCK_REPLY", "false" if retry or expire else "true").replace("ACTION", "feedback" if retry else "approved")
+        wait_for_delivery = self.watch_deliveries(identity)
         hold = run(script)
         self.assertIsInstance(hold, str)
         path = f"{send_hold.HOLD_PATH}/{hold}"
@@ -4346,6 +4366,7 @@ function refreshImages() {
  }
  return {drafts:stored().length, forms:document.querySelectorAll('[data-images] form').length};
 })()"""), {"drafts": 0, "forms": 0})
+        wait_for_delivery(identity)
         self.assertEqual(len(self.sent), 1)
 
     def check_owner_delete_after_answer(self, *, lose_reply: bool) -> None:
@@ -4362,6 +4383,7 @@ function refreshImages() {
             return cast(dict[str, object], result["result"]).get("value")
 
         browser.navigate(f"http://127.0.0.1:{self.port}{images.PAGE_PATH}")
+        wait_for_delivery = self.watch_deliveries(identity)
         hold = run(r"""(async()=>{
  const request=fetch, held=Promise.withResolvers();
  window.fetch=async (...args)=>{
@@ -4381,9 +4403,7 @@ function refreshImages() {
         self.assertIsInstance(hold, str)
         if lose_reply:
             self.assertEqual(self.http("POST", f"{send_hold.HOLD_PATH}/{hold}/send")[0], 200)
-        deadline = time.monotonic() + 5
-        while not self.sent and time.monotonic() < deadline:
-            _ = threading.Event().wait(0.05)
+        wait_for_delivery(identity)
         self.assertTrue(self.sent)
         images.delete(self.root, identity)
         state = cast(dict[str, object], run(r"""(async()=>{
@@ -6066,12 +6086,14 @@ function refreshImages() {
         undone = hold()
         self.assertEqual(self.http("POST", undone + "/undo")[0], 200)
         self.assertEqual(self.http("GET", undone)[0], 404)
+        wait_for_delivery = self.watch_deliveries(identity)
         released = hold()
         self.assertEqual(self.http("POST", released + "/send")[0], 200)
         status, _, answer = self.http("GET", released)
         self.assertEqual(status, 200, answer)
         self.assertNotIn(b"notice", answer)
         self.assertEqual(self.http("GET", released)[2], answer)
+        wait_for_delivery(identity)
         saved = list_records.load(keeper.id, item.id)
         self.assertIs(saved.state, list_records.ItemState.WORKING)
         self.assertEqual(sum(isinstance(entry.what, str) and "Keep the title." in entry.what

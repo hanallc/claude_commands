@@ -118,8 +118,10 @@ SHARED_SHELL_CHECKS = (
     HookSpec("pre-tool-use-checkpoint-doc-gate.py", "Bash"),
     HookSpec("pre-tool-use-git-guard.py", "Bash", 10),
 )
+TRANSCRIPT_GUARD = HookSpec("pre-tool-use-transcript-guard.py", "Bash|Write|Edit|MultiEdit|NotebookEdit", 10)
 PRE_TOOL_USE = (
     *SHARED_SHELL_CHECKS,
+    TRANSCRIPT_GUARD,
     CopyPolicyHook(),
 )
 POST_TOOL_USE = (
@@ -142,7 +144,8 @@ CODEX_START = (
     HookSpec("showrunner-compaction.py", None, 10),
 )
 EVENTS = {"pre_tool_use": PRE_TOOL_USE, "post_tool_use": POST_TOOL_USE, "stop": STOP}
-CODEX_EVENTS = {"codex_pre_tool_use": ("pre_tool_use", SHARED_SHELL_CHECKS)}
+# Codex registers this event for its shell tool only (codex_hooks.py), so the guard checks Codex shell commands.
+CODEX_EVENTS = {"codex_pre_tool_use": ("pre_tool_use", (*SHARED_SHELL_CHECKS, TRANSCRIPT_GUARD))}
 HOOKS = Path(__file__).resolve().parent
 COPY_POLICY_PATH = (HOOKS / CopyPolicyHook.filename).resolve()
 
