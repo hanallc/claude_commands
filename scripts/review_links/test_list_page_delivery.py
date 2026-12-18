@@ -1475,6 +1475,61 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             _ = question_answers.answer(the_list.ListQuestionStore(MORTY.id), item.id, "Q1", "The gate.")
         self.assertEqual(locks, [file_lock.LockResult.BUSY] * 2)
 
+    def test_answer_saved_during_question_send_gets_no_later_sends(self) -> None:
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        item = self.add("Answer during delivery")
+        fields = self.fields(item, "question", words="Which check passed?")
+        delivery = list_page.submit(root, urlencode(fields), status)
+        answer = "The layout check passed."
+        sending = threading.Event()
+        answering = threading.Event()
+        saved = threading.Event()
+        locks: list[file_lock.LockAvailability] = []
+        sends_after_save: list[bool] = []
+        order: list[str] = []
+        lock_path = question_record.lock_path
+
+        def answer_lock(source: Path, question_id: str) -> Path:
+            path = lock_path(source, question_id)
+            locks.append(file_lock.probe_existing_exclusive(path))
+            answering.set()
+            return path
+
+        def save_answer() -> None:
+            self.assertTrue(sending.wait(TEST_HANG_GUARD_SECS))
+            # The List command calls question_answers.answer with the caller's ListQuestionStore.
+            with (patch.object(staff, "caller_identity", return_value=MORTY.current_session),
+                  patch.object(question_record, "lock_path", side_effect=answer_lock), redirect_stdout(io.StringIO())):
+                self.assertEqual(the_list.main(["answer", item.id, "--question", "Q1", "--text", answer]), 0)
+            saved.set()
+            order.append("answer saved")
+
+        def send(*_args: object) -> tuple[send_result.ConfirmedSendOutcome, str]:
+            sends_after_save.append(saved.is_set())
+            sending.set()
+            if answering.wait(TEST_HANG_GUARD_SECS):
+                order.append("send finished")
+            return question_outcome()
+
+        with patch.object(change_page, "send_question", side_effect=send):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                result = pool.submit(save_answer)
+                list_page.deliver(delivery)
+                result.result(timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(locks, [file_lock.LockAvailability.HELD])
+            self.assertEqual(order, ["send finished", "answer saved"])
+            list_page.deliver(delivery)
+            restarted = change_page.DeliveryStatus(root)
+            change_page.recover_review_messages(restarted)
+        self.assertEqual(len(sends_after_save), 1)
+        self.assertEqual(sum(sends_after_save), 0)
+        question, = the_list.ListQuestionStore(MORTY.id).questions(item.id)
+        assert question.answer is not None
+        self.assertEqual(question.answer.text, answer)
+        markup = self.render_card_fixture(root, include_counts=False, status=restarted).decode()
+        self.assertIn(answer, without_scripts(markup))
+
     def test_accepted_question_sends_once_when_job_cleanup_fails(self) -> None:
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
