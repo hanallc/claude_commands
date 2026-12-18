@@ -2848,10 +2848,12 @@ class SendTests(SendFixture):
                   recipient: send.StableRecipient | send.TransportQueueOwner = send.TRANSPORT_QUEUE_OWNER,
                   order: send.QueueOrder | send.LegacyQueueOrder = send.LEGACY_QUEUE_ORDER,
                   membership: staff.StaffSnapshot | None = None,
-                  mailbox: send.ClaudeMailbox | send.NoRelayReplyMailbox = send.NO_RELAY_REPLY_MAILBOX) -> None:
+                  mailbox: send.ClaudeMailbox | send.NoRelayReplyMailbox = send.NO_RELAY_REPLY_MAILBOX,
+                  kept_after_busy: bool = False) -> None:
             self.assertEqual(message.to, "session:recipient")
             (self.root / "sessions/recipient.json").unlink()
-            enqueue(message, reason, at, recipient=recipient, order=order, membership=membership, mailbox=mailbox)
+            enqueue(message, reason, at, recipient=recipient, order=order, membership=membership, mailbox=mailbox,
+                    kept_after_busy=kept_after_busy)
         with mock.patch.object(send, "enqueue", leave):
             result = send.send(local_options(["--to", address, "--from", "survey", "--text", "reply"]))
         self.assertEqual(result.outcome, "queued")
@@ -3278,13 +3280,14 @@ class SendTests(SendFixture):
         with mock.patch.object(send, "now", return_value=at) as clock:
             self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "kept")
             self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "kept")
-            self.assertEqual(len(self.relayed), 1)
+            self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "kept")
+            self.assertEqual(len(self.relayed), 2)
             self.assertTrue(review_hold.has_producer_batch(key))
             clock.return_value = at + timedelta(seconds=review_hold.batch_retry_seconds())
             with mock.patch.object(send, "director_relay_transcript_received", return_value=True) as scan:
                 self.assertEqual(send.release_director_batch("recipient", force=True).outcome, "skipped")
                 scan.assert_called_once()
-            self.assertEqual(len(self.relayed), 1)
+            self.assertEqual(len(self.relayed), 2)
             self.assertFalse(review_hold.has_producer_batch(key))
 
     def test_release_request_retries_a_timeout_with_the_same_live_recipient(self) -> None:
