@@ -501,7 +501,7 @@ class CurrentPanePass(Enum):
 
 def _dispatch_transcript(
     row: staff.StaffRow, line: str, done: DoneReply, *, require_transcript: bool,
-    previous: TranscriptCursor | LegacyDoneCursor | NoMatchingDone = NoMatchingDone.UNRECORDED,
+    previous: TranscriptCursor | _LegacyDoneCursor | NoMatchingDone = NoMatchingDone.UNRECORDED,
     notice_positions: NoticePositions = NO_NOTICE_POSITIONS,
     stopped: bool = False, late_result_ids: frozenset[str] = NO_RESULT_IDS,
     other_pass_results: frozenset[str] = NO_RESULT_IDS,
@@ -548,7 +548,7 @@ def _dispatch_transcript(
             return worker_panes.PromptMatch.NONE
         return worker_panes.PromptMatch.OTHER
 
-    records = worker_panes.transcript_record_cursors(source, stream, matches_prompt)
+    records = worker_panes.transcript_record_cursors(source, stream, matches_prompt, checkpoints=checkpoints)
     failure, matched = _read_transcript(records, exact, fallback, previous=checkpoints)
     receipt = exact.finish(failure, extends_saved=previous in matched,
                            notice_positions=notice_positions, matched_cursors=matched)
@@ -571,7 +571,7 @@ class ReadPassDone(Enum):
 
 
 @dataclass(frozen=True)
-class LegacyDoneCursor:
+class _LegacyDoneCursor:
     """Keep verified evidence without comparing a record number to a byte offset."""
 
     stream: str
@@ -584,7 +584,7 @@ class VerifiedPassDone:
     """Supply the verified occurrence and its run coverage."""
 
     reply: DispatchComplete
-    cursor: TranscriptCursor | LegacyDoneCursor
+    cursor: TranscriptCursor | _LegacyDoneCursor
     done_at: float | DoneTimeUnknown
     results_before_done: frozenset[str]
 
@@ -616,7 +616,7 @@ def _read_pass_done(path: Path, instance: object, stage: str) -> SavedPassDone |
     parsed = TranscriptCursor.from_json({**fields, "digest": fields["prefix"]} if legacy else fields)
     if not isinstance(parsed, TranscriptCursor):
         raise ValueError(f"{path}: invalid DONE cursor")
-    cursor = LegacyDoneCursor(parsed.stream, parsed.position, parsed.digest) if legacy else parsed
+    cursor = _LegacyDoneCursor(parsed.stream, parsed.position, parsed.digest) if legacy else parsed
     reply = saved.get("reply")
     if not isinstance(reply, str) or not worker_admission.reply_ends_dispatch(reply, stage):
         raise ValueError(f"{path}: invalid saved DONE reply")

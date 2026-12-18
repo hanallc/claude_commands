@@ -1253,9 +1253,23 @@ class PromptMatch(Enum):
 
 
 def transcript_record_cursors(
-    source: Path, stream: str, matches_prompt: Callable[[str], PromptMatch],
+    source: Path, stream: str, matches_prompt: Callable[[str], PromptMatch], *,
+    checkpoints: tuple[TranscriptCursor, ...] = (),
 ) -> Generator[tuple[dict[str, object] | worker_admission.TornTranscriptRecord, TranscriptCursor]]:
     """Keep only reply evidence during the reverse scan. Replay it in order at the prompt."""
+    saved = {item.position: item for item in checkpoints if item.stream == stream}
+
+    def line_cursor(end: int, line: bytes) -> TranscriptCursor:
+        # Count the final newline even when the writer has not added it yet.
+        if not line.endswith(b"\n"):
+            line += b"\n"
+            end += 1
+        # Earlier readers could save the last record without its newline.
+        previous = saved.get(end - 1)
+        if previous is not None and previous.digest == hashlib.sha256(line[:-1]).hexdigest():
+            return previous
+        return TranscriptCursor(stream, end, hashlib.sha256(line).hexdigest())
+
     with open_transcript(source) as reader:
         if reader.seekable():
             tail: list[tuple[dict[str, object] | worker_admission.TornTranscriptRecord, TranscriptCursor]] = []
@@ -1270,7 +1284,7 @@ def transcript_record_cursors(
                     if not text and not transcript_turn_boundary(entry) and not rollouts.is_compaction(
                             cast(rollouts.RolloutRecordJson, cast(object, entry))):
                         continue
-                cursor = TranscriptCursor(stream, offset + len(line), hashlib.sha256(line).hexdigest())
+                cursor = line_cursor(offset + len(line), line)
                 tail.append((entry, cursor))
                 if text.startswith("user:\n"):
                     match = matches_prompt(text.removeprefix("user:\n").strip())
@@ -1289,7 +1303,7 @@ def transcript_record_cursors(
             offset += len(line)
             entry = worker_admission.transcript_record(line)
             if entry is not None:
-                yield entry, TranscriptCursor(stream, offset, hashlib.sha256(line).hexdigest())
+                yield entry, line_cursor(offset, line)
 
 
 def transcript_turn_boundary(fields: dict[str, object]) -> bool:
