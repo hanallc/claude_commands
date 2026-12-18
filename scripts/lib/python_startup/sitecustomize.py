@@ -81,7 +81,6 @@ _SESSION_STARTUP = "session_python_startup"
 _CGROUP_ROOT = "/sys/fs/cgroup"
 # Each cgroup memory file and the scope property that keeps its limit.
 _MEMORY_LIMITS = (("memory.max", "MemoryMax"), ("memory.high", "MemoryHigh"), ("memory.swap.max", "MemorySwapMax"))
-_DIRECT_TEST_LIMIT_KEY = "direct_test.time_limit_seconds"
 _DIRECT_TEST_MAX_CASES = 1
 MULTI_TEST_REFUSAL = (
     "More than one test. Run the affected gate.\n"
@@ -520,15 +519,18 @@ def _begin_direct_test() -> str | None:
         with without_recording():
             if linux:
                 settings = conf.read("test_times")
-                limit = settings.origin(_DIRECT_TEST_LIMIT_KEY, conf.positive_whole)
-                if isinstance(limit, conf.UnavailableValue):
+
+                def direct_limit(key: str) -> int:
+                    limit = settings.origin(key, conf.positive_whole)
+                    if not isinstance(limit, conf.UnavailableValue):
+                        return limit.value
                     # The enforcing hook can come from a newer checkout than the test.
                     template = Path(__file__).resolve().parents[3] / "config/test_times.conf"
-                    seconds = conf.read(template).value(_DIRECT_TEST_LIMIT_KEY, conf.positive_whole)
-                else:
-                    seconds = limit.value
+                    return conf.read(template).value(key, conf.positive_whole)
+
+                seconds = direct_limit("direct_test.time_limit_seconds")
                 if _user_test_manager_available():
-                    _adopt_direct_test_scope(seconds)
+                    _adopt_direct_test_scope(seconds, direct_limit("direct_test.memory_max_mib") * 1_048_576)
                 else:
                     _start_direct_test_watchdog(seconds)
             if has_test_folder:
@@ -639,7 +641,7 @@ def _start_transient_unit(unit: str, properties: Sequence[Sequence[str]], descri
         raise ValueError(f"systemd could not start {unit}")
 
 
-def _adopt_direct_test_scope(seconds: int) -> None:
+def _adopt_direct_test_scope(seconds: int, memory_max_bytes: int) -> None:
     """Move this process into a deadline scope at the first unittest call.
 
     Known limit: a child that started before this call stays outside the scope.
@@ -649,7 +651,7 @@ def _adopt_direct_test_scope(seconds: int) -> None:
     from secrets import token_hex
 
     pid = os.getpid()
-    arguments = [sys.executable, "-IS", os.path.realpath(__file__), str(pid), str(seconds)]
+    arguments = [sys.executable, "-IS", os.path.realpath(__file__), str(pid), str(seconds), str(memory_max_bytes)]
     unit = f"{runtime_test_proof.DIRECT_TEST_UNIT_PREFIX}{token_hex(16)}"
     reader, writer = os.pipe()
     with os.fdopen(reader, encoding="utf-8") as ready, ExitStack() as close:
@@ -688,14 +690,14 @@ def _settle_direct_test_scope(unit: str) -> bool:
     return "Result=timeout" in state
 
 
-def _caller_memory_limits(cgroup: str) -> list[tuple[str, str, str]]:
-    """Return the lowest memory limits of the cgroups between the test and its nearest slice.
+def _scope_memory_limits(cgroup: str, memory_max_bytes: int) -> list[tuple[str, str, str]]:
+    """Apply the configured maximum and keep stricter limits below the nearest slice.
 
     The test scope leaves those cgroups, so it takes their limits. The slice and its parents stay above the scope.
     """
     parts = [part for part in cgroup.split("/") if part]
     below = next((index + 1 for index in range(len(parts) - 1, -1, -1) if parts[index].endswith(".slice")), 0)
-    lowest: dict[str, int] = {}
+    lowest = {"memory.max": memory_max_bytes}
     for depth in range(below + 1, len(parts) + 1):
         folder = os.path.join(_CGROUP_ROOT, *parts[:depth])
         for name, _ in _MEMORY_LIMITS:
@@ -709,7 +711,7 @@ def _caller_memory_limits(cgroup: str) -> list[tuple[str, str, str]]:
     return [(prop, "t", str(lowest[name])) for name, prop in _MEMORY_LIMITS if name in lowest]
 
 
-def _observe_direct_test(pid: int, seconds: int) -> None:
+def _observe_direct_test(pid: int, seconds: int, memory_max_bytes: int) -> None:
     """Set the scope limit and report an expired limit after the test exits."""
     import select
     import signal
@@ -727,7 +729,7 @@ def _observe_direct_test(pid: int, seconds: int) -> None:
             ("Slice", "s", slice_name),
             ("RuntimeMaxUSec", "t", str(seconds * 1_000_000)),
             ("KillSignal", "i", str(signal.SIGKILL.value)),
-            *_caller_memory_limits(cgroup),
+            *_scope_memory_limits(cgroup, memory_max_bytes),
         ), (descriptor,))
         _ = subprocess.run(["systemctl", "--user", "start", "--", unit], check=True)
         print(unit, flush=True)
@@ -827,4 +829,4 @@ if __name__ == "__main__":
     if sys.argv[1] == "watchdog":
         _watch_direct_test(int(sys.argv[2]))
     else:
-        _observe_direct_test(int(sys.argv[1]), int(sys.argv[2]))
+        _observe_direct_test(int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]))
