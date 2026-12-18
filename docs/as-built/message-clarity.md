@@ -382,6 +382,8 @@ The delivery includes the urgent text.
 At the producer retry limit, Send saves all bodies, including urgent text, in `~/.local/state/adhoc_review/.batches/<staff-id>.uncertain.jsonl`.
 Send logs `kept` and queues one notice per distinct sender before it removes the reservation.
 Each notice includes the group ID and archive path.
+Send uses the saved staff ID or, if absent, the saved Claude session or Codex thread address.
+After an interruption during notification, Send resumes the notices without another producer delivery or archive entry.
 Only a group without a known sender sends a notice to the holder of `MESSAGE_OWNER_NOTICES`.
 Send stops the timer when no work remains.
 A delivery retry uses the same release section and receipt.

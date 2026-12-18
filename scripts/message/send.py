@@ -10295,7 +10295,7 @@ def release_review_files(keys: tuple[review_hold.BatchRecipientKey, ...], select
 
 
 def batch_can_merge_urgent(batch: review_hold.ReservedMessageBatch) -> bool:
-    if batch.stalls or recover_once(batch.receipt) or not isinstance(
+    if batch.archived or batch.stalls or recover_once(batch.receipt) or not isinstance(
             once_relay_status(batch.receipt, require_readable=True), ClaimGranted):
         return False
     state = read_key_states(require_readable=True).get(batch.receipt, {"last": {}})
@@ -11057,22 +11057,32 @@ def report_archived_producer_batch(key: review_hold.BatchRecipientKey, batch: re
                                    body: str) -> None:
     path = review_hold.uncertain_batch_log(key.state_path)
     detail = f"Delivery to {key.value} remains unconfirmed. The timer stopped for group {batch.id}. Recover it from {path}."
-    log(Message(key.value, "send.py", "Producer group", body, batch.receipt), Result("kept", detail), now())
+    if not batch.archived:
+        log(Message(key.value, "send.py", "Producer group", body, batch.receipt), Result("kept", detail), now())
     membership = staff.authority_snapshot()
-    recipients, _ = director_notice_recipients(batch.messages, membership)
+    recipients: set[str] = set()
+    for message in batch.messages:
+        if isinstance(message, review_hold.DirectorReviewMessage):
+            recipients.add(staff_queue_key(message.sender_staff_id))
+        else:
+            with suppress(ValueError):
+                if not isinstance(read_sender_stamp(message.native_id), UnavailableSender):
+                    recipients.add(message.native_id)
     if not recipients:
         holder = staff.duty_holder(membership, staff.Duty.MESSAGE_OWNER_NOTICES)
         if isinstance(holder, staff.NoDutyHolder):
             print(detail, file=sys.stderr)
             return
-        recipients = [holder.id]
-    for identity in recipients:
-        address = staff_queue_key(identity)
+        recipients.add(staff_queue_key(holder.id))
+    states: KeyStates = read_key_states(require_readable=True) if batch.archived else {}
+    for address in sorted(recipients):
         notice_key = f"missing-recipient:archive:{batch.receipt}:{address}"
+        if notice_key in states and address in states[notice_key]["last"]:
+            continue
         notice = Message(address, "send.py", "Saved producer group", detail, notice_key, once_per_key=True)
         enqueue(notice, "delivery notice", now(), recipient=StableRecipient(address),
                 membership=membership, kept_after_busy=True)
-        review_hold.request_kept_delivery(identity)
+        review_hold.request_kept_delivery(staff.StaffId(address.removeprefix(STAFF_PREFIX)))
 
 
 def release_reserved_batch(key: review_hold.BatchRecipientKey, selection: RecipientSelection,
@@ -11082,10 +11092,13 @@ def release_reserved_batch(key: review_hold.BatchRecipientKey, selection: Recipi
         if not legacy and review_hold.has_pending_urgent(key) and batch_can_merge_urgent(batch):
             batch = review_hold.merge_pending_urgent(key, batch)
         summary = "Saved review messages" if legacy else "Messages for the producer"
-        body = summary if isinstance(hold, review_hold.DirectorPauseHold) else review_hold.file_release(key, batch, at)
+        body = (summary if batch.archived or isinstance(hold, review_hold.DirectorPauseHold)
+                else review_hold.file_release(key, batch, at))
     settlement = review_hold.BatchSettlement.RETRY
-    exhausted = False
+    exhausted = batch.archived
     try:
+        if batch.archived:
+            return Result("kept", f"Group {batch.id} is in {review_hold.uncertain_batch_log(key.state_path)}.")
         options = Options(selection, "send.py", summary, batch.receipt, None, LocalOnly(), delivery_timeout(),
                           "note", NoUserRecipient(), body, None, once_per_key=True, review_delivery=True,
                           sender_origin=BatchSender(),
