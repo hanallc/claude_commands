@@ -2190,8 +2190,9 @@ class HostEvidenceWorker:
                     if isinstance(evidence.eligibility, placement.AllowedHost) else GuestProbeResult.NO_ANSWER)
             if self.subscriptions.get(key) is not subscription:
                 return True
-            if guest:
+            if guest and not self._published_since(key, publications):
                 # Record the guest answer before settlement can delay it.
+                # Only a reading published during the probe stops it: a wall clock step must not drop a guest answer.
                 self._publish_evidence(evidence, observed_monotonic)
             read_launch_route = guest and bool(self.guest_outages)
             dispatches = tuple((attempt, probe) for attempt, probe in self.dispatch_probes.items() if probe.key == key)
@@ -2213,7 +2214,7 @@ class HostEvidenceWorker:
             current = self.observations.get(key)
             # A reading published after this probe started is newer, so this probe does not replace it.
             # The count catches a reading with the same clock time as the probe start.
-            superseded = (self.publications.get(key, 0) != publications
+            superseded = (self._published_since(key, publications)
                           or (current is not None and current.observed_at > observed_at))
             repeated = not guest and not dispatches_read and repeated_refusal(current, evidence)
             if not guest and not superseded:
@@ -2235,6 +2236,10 @@ class HostEvidenceWorker:
             except OSError:
                 return False
         return True
+
+    def _published_since(self, key: placement.HostEvidenceKey, publications: int) -> bool:
+        """Return whether a reading was published after the probe read the count. Call it with the lock held."""
+        return self.publications.get(key, 0) != publications
 
     def close(self) -> None:
         with self.lock:
