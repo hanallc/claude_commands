@@ -242,7 +242,8 @@ Completion clears the pending flags for settled results of the pass.
 A covering DONE leaves an unconfirmed delivery and its alert eligibility in the run record.
 Reap retries pending completion under the run's completion lock.
 The sender sends an ordinary message to a working, idle or done worker pane.
-It does not wait for idle, check for an empty input box or wait for a transcript receipt.
+It does not wait for idle or a transcript receipt.
+If Codex shows a draft, the sender leaves it intact and sends the message to the holder.
 The sender restores a worker that parked for this run.
 The holder receives the result for a blocked, stopped, retired, missing or otherwise closed worker.
 The holder also receives the result if Herdr refuses input to protect a draft or the delivery process fails before input.
