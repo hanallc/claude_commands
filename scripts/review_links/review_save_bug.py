@@ -311,14 +311,15 @@ def recover_pending_alerts(*, now: datetime | None = None) -> None:
 
 def _record(key: str, title: str, location: str, reason: str, attempt: str = "", source: str = "",
             *, now: datetime | None, source_path: Path | None = None,
-            snapshot: bool = False) -> tuple[float, str] | None:
+            snapshot: bool = False, shown_reason: str | None = None) -> tuple[float, str] | None:
     path = _state_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     at = (now or datetime.now(UTC)).timestamp()
     repeat = _repeat()
     cutoff = at - _retention() if attempt else 0
     enabled = switch.allowed(SAVE_FAULT_ALERT)
-    context = f"{title}\n{location}\nTime: {_time(at)}\n{_safe_reason(reason)}" if enabled else ""
+    shown = _safe_reason(reason) if shown_reason is None else shown_reason
+    context = f"{title}\n{location}\nTime: {_time(at)}\n{shown}" if enabled else ""
     with file_lock.exclusive(path.with_suffix(".lock")):
         state = _read(path)
         faults, attempts = state["faults"], state["attempts"]
@@ -451,7 +452,10 @@ def file_source_failure(label: str, reason: str, error: Exception | None = None,
         name = "Review source"
     cause = type(error).__name__ if error is not None else "Read error"
     location = f"Page: Review. Source: {name}. Stage: {stage}. Error: {cause}."
-    _ = _record("load", LOAD_TITLE, location, reason, source=label, source_path=path, now=now, snapshot=snapshot)
+    shown = (f"{error.machine} not reached."
+             if isinstance(error, staff.StaffUnreachable) and re.fullmatch(r"[\w.-]+", error.machine) else None)
+    _ = _record("load", LOAD_TITLE, location, reason, source=label, source_path=path, now=now, snapshot=snapshot,
+                shown_reason=shown)
 
 
 def failed_sources() -> set[str]:
