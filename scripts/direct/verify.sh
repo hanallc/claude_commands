@@ -3780,6 +3780,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         if [[ "$selected_target" == hana-gpu ]]; then
             runner="${LIVE_BUILD_TARGETS_SCRIPT:-$BUILD_TARGETS_SCRIPT}"
             if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 0 ]]; then
+                # A routed Hana step learns its AWS place here, so its cost line starts here (List 132).
+                HANA_GPU_COST_ACTIVE=1
                 HANA_GPU_COST_ARGS+=(--assignment "$PLACEMENT_EPISODE" "$PLACEMENT_ATTEMPT")
             fi
             runner_args=(run-hana-gpu --assignment-file "$PLACEMENT_ASSIGNMENT_FILE"

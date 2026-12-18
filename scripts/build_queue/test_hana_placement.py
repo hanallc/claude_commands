@@ -156,3 +156,58 @@ class HanaGpuQueueTests(unittest.TestCase):
             refused = subprocess.run(['bash', '-c', pinned_refusal, 'verify.sh', result.reason],
                                      capture_output=True, text=True, timeout=5)
             self.assertEqual((refused.returncode, refused.stderr), (2, f'verify.sh: target hana-gpu refused: {reason}\n'))
+
+
+class RoutedHanaGpuTests(unittest.TestCase):
+    """List 132: a Hana step with no machine pin can take the AWS place, last in the order."""
+
+    REPOSITORY: str = 'https://github.com/fixture/hana'
+
+    def candidates(self, kind: placement.CommandKind, command: tuple[str, ...], repository: str = REPOSITORY
+                   ) -> list[tuple[str, placement.HostEligibility]]:
+        from scripts.build_targets import build_targets
+
+        with PlacementFixture() as fixture:
+            _ = (fixture.root / 'cloud_gate.conf').write_text('execution_transport=hana-gpu\n'
+                + f'hana_gpu_repository={self.REPOSITORY}\ntest_machines=g6.2xlarge gpu 8\n'
+                + 'machines=c7a.4xlarge cpu 16\n# range: 1..60\napi_timeout_s=30\n')
+            _ = write_config_fixture(fixture.root / 'build_targets.conf',
+                'targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n'
+                + 'pinned_targets=hana-gpu\nkind.hana-gpu=ssh\nplatform.hana-gpu=linux\n'
+                + 'settings.hana-gpu=cloud_gate.conf\n' + UNREACHABLE_WAIT_FIXTURE)
+            account = target_config.ssh_target_state_directory('aws')
+            account.mkdir(parents=True)
+            _ = (account / 'gate-deployment.json').write_text(
+                '{"gpu_instance_types":["g6.2xlarge"],"instance_types":["c7a.4xlarge"]}')
+            with mock.patch.object(eligibility, 'repository_identity',
+                                   return_value=eligibility.KnownRepository('hana', repository)):
+                constraints = build_targets.fixed_placement_constraints(fixture.root, 'hana_core', kind, command,
+                    placement_request(fixture).constraints.session, execution_identity.SourceKeyKnown('source-a'))
+        self.assertEqual(constraints.selection, placement.ConfiguredOrder(), 'the run names no machine')
+        return [(candidate.destination.target, candidate.eligibility) for candidate in constraints.candidates]
+
+    def test_a_routed_hana_check_clippy_or_test_gets_the_aws_place_last(self) -> None:
+        cases: tuple[tuple[placement.CommandKind, tuple[str, ...]], ...] = (
+            ('check', ('cargo', 'check', '--workspace')),
+            ('lint', ('cargo', 'clippy', '--workspace', '--', '-D', 'warnings')),
+            ('test', ('cargo', 'nextest', 'run', '--workspace')))
+        for kind, command in cases:
+            with self.subTest(kind=kind):
+                self.assertEqual(self.candidates(kind, command),
+                                 [('natedev', placement.AllowedHost()), ('hana-gpu', placement.AllowedHost())])
+
+    def test_mend_a_tree_writing_clippy_and_other_kinds_get_no_routed_aws_place(self) -> None:
+        """An excluded place would make the route local, and a producer's hana-gpu pin would then refuse the step."""
+        cases: tuple[tuple[placement.CommandKind, tuple[str, ...]], ...] = (
+            ('lint', ('env', 'RUSTC_WRAPPER=', 'cargo', 'mend', '--all-targets')),
+            ('lint', (*hana_placement_adapter.GPU_CLIPPY_REPAIR_PREFIX, 'cargo', 'clippy', '--fix', '--workspace')),
+            ('lint', ('cargo', 'fmt', '--check')),
+            ('doc', ('cargo', 'doc', '--workspace')),
+            ('build', ('cargo', 'build', '--workspace')))
+        for kind, command in cases:
+            with self.subTest(command=command):
+                self.assertEqual(self.candidates(kind, command), [('natedev', placement.AllowedHost())])
+
+    def test_a_routed_step_of_another_repository_gets_no_aws_place(self) -> None:
+        self.assertEqual(self.candidates('check', ('cargo', 'check', '--workspace'), 'https://github.com/fixture/other'),
+                         [('natedev', placement.AllowedHost())])

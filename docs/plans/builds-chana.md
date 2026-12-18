@@ -26,7 +26,7 @@ The steps are `check`, `lint --check`, `doc`, `build`, `example` and `test`.
 | Route | State on 2026-11-30 |
 | --- | --- |
 | Kept Hana box (`hana-aws`) | One m7a.4xlarge Spot box in us-east-2, check and lint only, retained 300 GiB disk. `hana_aws.conf` is `enabled=off` since 11-28 19:21: "Hana on AWS stays off until its new image". The box is idle-stopped. |
-| Pinned GPU route (`hana-gpu`) | One temporary g4dn.2xlarge or g6.2xlarge box runs one nextest selection, `hana_mimesis_tools:shader_variants`. `hana_gpu_route_enabled=on`. |
+| Pinned GPU route (`hana-gpu`) | One temporary g4dn.2xlarge or g6.2xlarge box runs one nextest selection, `hana_mimesis_tools:shader_variants`. `enabled.hana-gpu=on`. |
 | Per-run gate boxes (`claude-aws`) | Each run takes the cheapest type, region and zone of 19 regions. claude_commands tests only. |
 | GPU size trial | It prepares a Hana source tar, locked Cargo inputs and a Nix closure. It runs one temporary box at a time under a USD cap and confirms cleanup. |
 

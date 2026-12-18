@@ -520,7 +520,11 @@ def fixed_placement_constraints(
     candidates: list[placement.PlacementCandidate] = []
     selected = selection.target if isinstance(selection, Pinned) and isinstance(rule, AnyTarget) else ""
     with conf.report_key_changes():
-        for target in read_targets(selected=selected, purpose=RegistryRead.PLACEMENT):
+        targets = read_targets(selected=selected, purpose=RegistryRead.PLACEMENT)
+        if not selected:
+            # A routed Hana step can also take the pinned-only Hana GPU target, last in the order (List 132).
+            targets += routed_gpu_targets()
+        for target in targets:
             if gpu_test_targets and target.name not in gpu_test_targets:
                 continue
             if isinstance(target, LocalTarget):
@@ -537,6 +541,23 @@ def fixed_placement_constraints(
     return placement.PlacementConstraints(source, command, str(repo_root), package, session, tuple(candidates),
         placement.PinnedHost(selection.target) if isinstance(selection, Pinned) else placement.ConfiguredOrder(),
         command_kind=kind)
+
+
+def routed_gpu_targets() -> tuple[SshTarget, ...]:
+    """Read the pinned-only targets that run Hana steps on the AWS box (List 132)."""
+    from scripts.build_targets import target_config
+
+    def runs_hana(target: SshTarget) -> bool:
+        try:
+            return isinstance(target_config.read_execution_transport(target), HanaGpuNextestTransport)
+        except conf.Unusable:
+            # A routed step skips an unreadable box; a pinned step reports the reason.
+            return False
+
+    registry = target_config.read_registry()
+    return tuple(target for name in target_config.pinned_target_names(registry)
+                 for target in read_targets(selected=name, purpose=RegistryRead.PLACEMENT, configuration=registry)
+                 if isinstance(target, SshTarget) and runs_hana(target))
 
 
 def current_fixed_eligibility(constraints: placement.PlacementConstraints, route: StepRoute,
@@ -596,16 +617,25 @@ def fixed_remote_candidates(
         if isinstance(transport, HanaGpuNextestTransport):
             scope = (claim_state.RepositoryScope(repository.name, repository.key)
                      if isinstance(repository, eligibility.KnownRepository) else claim_state.WHOLE_MAC)
-            if isinstance(rule, NatedevOnly):
+            key = repository.key if isinstance(repository, eligibility.KnownRepository) else ''
+            # The adapter loads the Hana box module, so only a Hana target imports it.
+            from scripts.aws_target import hana_placement_adapter
+            if not isinstance(selection, Pinned):
+                # A routed step gets the Hana GPU place only when it can use it (List 132). An excluded place would
+                # make the step's route local, and a producer's later hana-gpu pin would then refuse the step.
+                if isinstance(rule, NatedevOnly) or hana_placement_adapter.routed_gpu_refusal(kind, command):
+                    return ()
+                policy = hana_placement_adapter.fixed_gpu_step(transport, key, package, kind, command,
+                                                               configuration=configuration)
+                if not isinstance(policy, placement.AllowedHost):
+                    return ()
+            elif isinstance(rule, NatedevOnly):
                 policy = placement.FixedExclusion(rule.reason)
-            elif not isinstance(selection, Pinned) or selection.target != target.name:
-                policy = placement.FixedExclusion("This target requires a producer's hana-gpu permission")
+            elif selection.target != target.name:
+                policy = placement.FixedExclusion(hana_placement_adapter.GPU_PIN_REQUIRED)
             else:
-                # The adapter loads the Hana box module, so only a Hana target imports it.
-                from scripts.aws_target import hana_placement_adapter
-                policy = hana_placement_adapter.fixed_gpu_step(transport,
-                    repository.key if isinstance(repository, eligibility.KnownRepository) else '',
-                    package, kind, command, configuration=configuration)
+                policy = hana_placement_adapter.fixed_gpu_step(transport, key, package, kind, command,
+                                                               configuration=configuration)
             destination = placement.PlacementDestination('ssh', target.name, transport.host, scope, 1)
             return (placement.PlacementCandidate(destination, policy, settings),)
 
@@ -1175,7 +1205,8 @@ def ssh_target_eligibility(target: SshTarget, repo_root: Path, package: str,
         if isinstance(routing, LocalRequired):
             return ExcludedTarget(target, routing.reason)
         if not isinstance(selection, Pinned) or selection.target != target.name:
-            return ExcludedTarget(target, "This target requires a producer's hana-gpu permission")
+            from scripts.aws_target.hana_placement_adapter import GPU_PIN_REQUIRED
+            return ExcludedTarget(target, GPU_PIN_REQUIRED)
         identity = eligibility.repository_identity(repo_root)
         # The adapter loads the Hana box module, so only a Hana target imports it.
         from scripts.aws_target import hana_placement_adapter

@@ -4,7 +4,8 @@
 
 AWS runs temporary Spot boxes for gate jobs, paired AWS trials, and the GPU size trial.
 The configured build target order is `claude-aws,mac,mac-linux,natedev`.
-The pinned `hana-gpu` target runs Hana GPU verify steps.
+The `hana-gpu` target runs Hana GPU verify steps.
+A pinned run uses it for any Hana step kind. A run with no pin uses it for check, test and clippy steps (List 132).
 The former permanent `aws-build` target is absent.
 Cloud gates use `~/.local/state/build-targets/aws` without an `aws` target registration.
 `regions` and `spot_candidate_regions` in `cloud_gate.conf` list the same 11 US and EU regions.
@@ -2191,6 +2192,13 @@ Then the member runs `verify.sh` from the Hana checkout.
 ```sh
 ~/.claude/scripts/direct/verify.sh test hana_mimesis_tools --test shader_variants
 ```
+
+A Hana run with no pin also gets `hana-gpu` as the last place in the configured order (List 132).
+The queue gives this place to a waiting `check`, `test` or `lint` step of the `hana_gpu_repository` repository.
+A `cargo mend` step and a `cargo clippy --fix` step stay on natedev.
+Other step kinds still need a producer's hana-gpu permission.
+A routed step that the box cannot run gets no `hana-gpu` place, so a later producer pin still finds the step's route.
+The run names no machine. Verify prints the `hana-gpu cost:` line when the step ran on the box.
 
 The target accepts the repository in `hana_gpu_repository`.
 `lanes.hana-gpu.hana` limits all Hana work on this target.

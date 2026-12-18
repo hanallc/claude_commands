@@ -12,7 +12,8 @@ from scripts.lib.helper_tree_test_support import copy_helpers
 
 
 class VerifySshRoutingTests(VerifySshRoutingFixture):
-    def test_pinned_gpu_prints_the_cost_from_its_ledger(self) -> None:
+    def gpu_cost_helper(self) -> Path:
+        """Write a Hana GPU fixture whose build_targets.py runs no box and books a fixture cost."""
         self.configure_hana_gpu()
         self.add_hana_binary()
         _ = self.hold_memory()
@@ -131,6 +132,23 @@ if command == "hana-gpu-cost":
         raise SystemExit(build_targets_status())
 raise SystemExit(build_targets_status())
 ''')
+        return helper
+
+    def test_a_routed_hana_test_prints_its_cost_line(self) -> None:
+        """List 132: a run with no pin that the queue sends to hana-gpu prints the cost line too."""
+        helper = self.gpu_cost_helper()
+        result = self.verify("test", "sample", "--test", "shader_variants", "--no-cache",
+            extra={"BUILD_TARGETS_SCRIPT": str(helper), "TEST_GPU_COST_CASE": "reserved and launched"})
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        lines = [line for line in output.splitlines() if line.startswith("verify.sh: hana-gpu cost: ")
+                 or line.startswith("fixture GPU step result: ")]
+        self.assertEqual(lines[:1], ["fixture GPU step result: cargo nextest run"], output)
+        self.assertEqual(len(lines), 2, output)
+        self.assertRegex(lines[1], r"^verify\.sh: hana-gpu cost: 0\.350* USD, g6\.2xlarge in eu-west-3, 15(?:\.0+)? min")
+
+    def test_pinned_gpu_prints_the_cost_from_its_ledger(self) -> None:
+        helper = self.gpu_cost_helper()
         test = ("test", "sample", "--test", "shader_variants")
         cases = (
             ("final", ("final",), 0, Decimal("0.35"), 15,
