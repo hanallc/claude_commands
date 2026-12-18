@@ -1555,10 +1555,10 @@ def _production_document(plan_path: Path, reference: ProductionReference) -> Pat
 def _phase_note_name(production: str, unit: str, *, resolver: session_staff.RowResolver | None = None) -> str:
     resolver = resolver if resolver is not None else session_staff.RowResolver(staff.snapshot())
     name = unit
-    for owner in staff.active(resolver.record, "showrunner"):
+    for owner in staff.active(resolver.record, "showrunner") + staff.active(resolver.record, "test_showrunner"):
         if owner.name != production:
             continue
-        row = next((item for item in resolver.record.find(kind="unit", parent=owner.id)
+        row = next((item for item in resolver.record.children(owner.id, "unit")
                     if unit_names.name(item.name) == unit_names.name(unit)), None)
         if row is not None:
             name = row.name
@@ -1883,8 +1883,9 @@ def refresh(session_dir: Path) -> None:
             "phase note target is not owned by "
             + f"{production.name}/{reference.unit}: {target}"
         )
-    unit = next(row for row in resolver.record.find(kind="unit", parent=owner.id if owner else None)
-                if row.name == unit_names.name(reference.unit))
+    units = (resolver.record.children(owner.id, "unit") if owner else
+             [row for row in resolver.record.find() if base_kind(row.kind) == "unit"])
+    unit = next(row for row in units if row.name == unit_names.name(reference.unit))
     display_name = next((item["name"] for item in live if item["sessionId"] == unit.current_session), name)
     display_name = display_name.replace("/", "-").replace("\0", "-").lstrip(".") or reference.unit
     _write_note(

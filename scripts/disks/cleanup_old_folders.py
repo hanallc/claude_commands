@@ -343,14 +343,17 @@ def patterns(value: str, home: Path) -> tuple[Path, ...]:
     return tuple(found)
 
 
-def protected_build_name(name: str) -> bool:
-    return name == "cargo" or name.startswith("old-")
+def protected_build_name(name: str, archive: Path | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT) -> bool:
+    if isinstance(archive, conf.UseConfiguredValue):
+        archive = build_folders.archive_root()
+    return name == "cargo" or name.startswith("old-") or name.casefold() == archive.name.casefold()
 
 
 def protected_build_entries(build: Path) -> tuple[Path, ...]:
+    archive = build_folders.archive_root()
     try:
         with os.scandir(build) as entries:
-            return tuple(build / entry.name for entry in entries if protected_build_name(entry.name))
+            return tuple(build / entry.name for entry in entries if protected_build_name(entry.name, archive))
     except FileNotFoundError:
         return ()
 
@@ -425,6 +428,7 @@ class CleanupBounds:
     repositories: frozenset[str]
     gate: Path | GateRootNotSelected = GateRootNotSelected.NOT_SELECTED
     gate_device: int | GateDeviceUnavailable = GateDeviceUnavailable.UNKNOWN
+    archive: Path = field(default_factory=build_folders.archive_root, init=False)
 
     def is_gate_child(self, path: Path) -> bool:
         return path.parent == self.gate
@@ -434,12 +438,12 @@ class CleanupBounds:
         return build_folders.path_change_names(paths, build=self.build, gate=gate)
 
     def forbids_walk(self, path: Path) -> bool:
-        if path.is_relative_to(self.home / "rust/hanadocs"):
+        if path.is_relative_to(self.home / "rust/hanadocs") or build_folders.archive_path(path, self.build, self.archive):
             return True
         if not path.is_relative_to(LINUX_BUILD_ROOT):
             return False
         parts = path.relative_to(LINUX_BUILD_ROOT).parts
-        return bool(parts) and protected_build_name(parts[0])
+        return bool(parts) and protected_build_name(parts[0], self.archive)
 
     def require_walk(self, path: Path) -> None:
         if self.forbids_walk(path):

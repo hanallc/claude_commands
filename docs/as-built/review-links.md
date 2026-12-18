@@ -3714,8 +3714,8 @@ The notice uses the source saved with the close to name whose words they are.
 A notice failure leaves the close saved. Repeat the close to send only the notice.
 The notice uses the same delivery key on each attempt.
 A type edit requires a receipt for a due notice so the close command can still retry delivery.
-If the source question is missing or the exchange ID or asker differs, ask the List keeper to check the linked records.
-If two questions claim the same initial answer, ask the List keeper to resolve which question the reply answers.
+If the source question is missing or the exchange ID or asker differs, ask the List producer to check the linked records.
+If two questions claim the same initial answer, ask the List producer to resolve which question the reply answers.
 On a retry with a matching receipt, the command syncs the receipt directory before it removes the recovery record.
 The command syncs the directory again to save the removal.
 If this sync fails, the command restores the recovery record with mode `0600`.
@@ -3787,7 +3787,7 @@ The **Answered** filter includes parked question items with an unread reply.
 An **Answered** item shows the words box and **Mark read** even when another question awaits a reply.
 An **Answered** Question offers **Mark read** after its unread mark clears.
 **Ask a follow-up** appears in the button row whenever nate can ask a follow-up.
-It names the available item owner or the List keeper.
+It names the available item owner or the List producer.
 **Mark read** with words and **Tell** use the same recipient.
 Studio shows each saved question time and answer time once.
 The follow-up heading shows “Question from nate” and the time before and after the reply.

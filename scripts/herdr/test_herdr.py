@@ -4687,7 +4687,7 @@ with open({str(published)!r}, 'w') as output:
             client.run_in_pane("worker", ["codex", "resume", "thread"], terminal="terminal-one",
                                exit_marker="herdr-exit-0123456789")
         line = cast(str, run.call_args.args[3])
-        command, separator, ended = line.rpartition("; (")
+        command, separator, ended = line.rpartition("; (cd / && ")
         self.assertTrue(separator)
         self.assertIn("printf", command)
         hook, redirect = ended.split(" >/dev/null", 1)

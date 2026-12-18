@@ -1,4 +1,4 @@
-"""The List keeper holder is the native conversation on the producer row with the page.list.owner id."""
+"""The List producer holder is the native conversation on the producer row with the page.list.owner id."""
 from __future__ import annotations
 
 from unittest import mock
