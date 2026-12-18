@@ -9901,6 +9901,26 @@ def feedback_notice_time(item: ListItem) -> Timestamp:
     return NoTimestamp.UNSET
 
 
+@dataclass(frozen=True)
+class DeliveredTell:
+    """List 680: nate's Tell words reached their recipient at this time."""
+
+    feedback: PageFeedback
+    since: datetime
+
+
+def delivered_tell(item: ListItem) -> DeliveredTell | None:
+    """Find the latest Tell that reached its recipient, until a writer other than a page adds a log entry."""
+    if item.state is ItemState.CLOSED:
+        return None
+    for entry in reversed(item.log):
+        if not is_page_source(entry.source):
+            return None
+        if isinstance(entry.what, PageFeedback) and entry.what.action == "tell":
+            return DeliveredTell(entry.what, entry.time) if entry.what.state == "sent" else None
+    return None
+
+
 def order(item: ListItem | ListSummary) -> tuple[bool, bool, float, int]:
     """Put user decisions first, unread updates next, and early checks before late checks."""
     return (ItemMark.NEEDS_ME not in item.marks, not isinstance(item.unread_since, datetime),
