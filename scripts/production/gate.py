@@ -2153,6 +2153,49 @@ def report_selection(selection: AffectedSelection | FullSuite, total: int) -> No
         print(", ".join(f"{path.parent.name}/{path.name}" for path in selection.modules) or "(none)", flush=True)
 
 
+def placement_selection_file(repo: Path) -> Path | None:
+    """The queue keeps one assignment file across attempts, even when it starts a new gate process."""
+    path = os.environ.get("BUILDLOG_PLACEMENT_FILE")
+    if not path or not isinstance(routed_gate_tree(repo), RoutedGateTree):
+        return None
+    return Path(path + ".selection")
+
+
+def placement_selection(ledger: PassedTreeLedger, paths: list[Path], dirty: set[str]) -> AffectedSelection | FullSuite:
+    repo = ledger.repo
+    saved = placement_selection_file(repo)
+    if saved is None:
+        return select_affected(repo, ledger.certified_base(), paths, dirty, state_dir=gate_state_dir())
+
+    # Bind the list to the request and the exact checkout. Refuse a changed input on a replacement target.
+    routed = routed_gate_tree(repo)
+    assert isinstance(routed, RoutedGateTree)
+    commit = ledger.tree.commit if isinstance(ledger.tree, CleanTestTree) else checked_git(repo, "rev-parse", "HEAD")
+    names = {str(path.relative_to(repo)): path for path in paths}
+    inputs = [os.environ["BUILDLOG_PLACEMENT_EPISODE"], str(repo), commit, routed.tree, sorted(dirty), sorted(names)]
+    if not saved.exists():
+        selection = select_affected(repo, ledger.certified_base(), paths, dirty, state_dir=gate_state_dir())
+        result: object = selection.reason if isinstance(selection, FullSuite) else [
+            selection.base.commit, selection.base.at, selection.changed_files,
+            [str(path.relative_to(repo)) for path in selection.modules]]
+        if create_text_atomic(saved, json.dumps([inputs, result])):
+            return selection
+
+    try:
+        previous, result = cast(tuple[object, object], json.loads(saved.read_text()))
+        if previous != inputs:
+            raise GateRefused("The checkout or module list changed between gate attempts")
+        if isinstance(result, str):
+            return FullSuite(result)
+        base, at, changed, selected = cast(tuple[object, object, object, object], result)
+        if not isinstance(base, str) or not isinstance(at, str):
+            raise ValueError("invalid certified base")
+        return AffectedSelection(CertifiedBase(base, at), affected_modules.scan_strings(changed),
+                                 tuple(names[name] for name in affected_modules.scan_strings(selected)))
+    except (KeyError, ValueError, TypeError) as error:
+        raise GateRefused(f"Cannot read the gate selection from {saved}: {error}") from error
+
+
 def select_targeted_modules(repo: Path, tested_tree: CleanTestTree | UnrecordableTestTree,
                             modules: Sequence[tuple[str, Path]], *,
                             source: Literal["tests-only", "checkpoint"] = "tests-only"
@@ -2162,10 +2205,7 @@ def select_targeted_modules(repo: Path, tested_tree: CleanTestTree | Unrecordabl
         raise GateRefused("the test list is empty")
     ledger = PassedTreeLedger(repo, source, tested_tree, sorted({suite for suite, _ in modules}))
     dirty = set(tested_tree.dirty_paths) if isinstance(tested_tree, UnrecordableTestTree) else set[str]()
-    base = ledger.certified_base()
-    paths = [path for _, path in modules]
-    state_dir = gate_state_dir()
-    selection = select_affected(repo, base, paths, dirty, state_dir=state_dir)
+    selection = placement_selection(ledger, [path for _, path in modules], dirty)
     report_selection(selection, len(modules))
     return selection, ledger
 
@@ -2564,7 +2604,9 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
         ledger = PassedTreeLedger(repo, source, tested_tree, suites)
         if isinstance(selected, AllModules):
             required = full_required() if mode is SuiteMode.GATE else NO_FULL_RUN_REQUIRED
-            reused = not full and isinstance(required, NoFullRunRequired) and ledger.reuse()
+            saved = placement_selection_file(repo) if mode is SuiteMode.TARGETED else None
+            reused = (not full and isinstance(required, NoFullRunRequired)
+                      and (saved is None or not saved.exists()) and ledger.reuse())
             selection = FullSuite("passed tree reused")
             if not reused:
                 if isinstance(required, FullSuite):
@@ -5769,8 +5811,10 @@ def run_gate_suites(repo: Path, type_dirs: Sequence[str] = (),
             if isinstance(tested_tree, CleanTestTree) and tested_tree.tree != routed.tree:
                 raise GateRefused("The checkout changed before test selection")
             modules = discover_test_modules(repo)
+            saved = placement_selection_file(repo)
+            retry = saved is not None and saved.exists()
             selection, ledger = select_targeted_modules(repo, tested_tree, modules, source=source)
-            if ledger.reuse(report=not type_dirs):
+            if not retry and ledger.reuse(report=not type_dirs):
                 if type_dirs and isinstance(target, MacLinuxAssignment):
                     return run_selected(TreeSelection((), routed.tree), NoGateRecord())
                 return finish_remote(GateRun((), 0.0, 0.0, tests_reused=True))
