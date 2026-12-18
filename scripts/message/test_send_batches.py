@@ -1606,6 +1606,66 @@ class SendTests(SendFixture):
         transport.assert_called_once_with(os.environ, roster.ThisMachine(), membership=record, registry=registry,
                                           participants=roster.MessageParticipants(frozenset(("resources-current",))))
 
+    def test_urgent_release_error_logs_the_saved_body_as_kept(self) -> None:
+        at = self.producer_batch()
+        self.assertEqual(self.send_producer("Earlier report.").outcome, "kept")
+        with mock.patch.object(send, "release_producer_batch", side_effect=OSError("release unavailable")):
+            result = self.send_producer("Urgent report.", "--urgent")
+        self.assertEqual(result.outcome, "kept")
+        self.assertIn("release unavailable", result.detail)
+        self.assertEqual(self.log()[-1]["outcome"], "kept")
+        self.release_producer_batch(at + timedelta(minutes=2))
+        delivered, = self.relayed
+        self.assertIn("Urgent report.", delivered.text)
+
+    def test_release_errors_log_kept_only_for_saved_groups(self) -> None:
+        _ = self.producer_batch()
+        self.assertEqual(self.send_producer("Saved report.").outcome, "kept")
+        del self.staff_rows["recipient"]
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(send.main(["release-producer-batch", "recipient"]), send.EXIT["failed"])
+            with mock.patch.object(send, "release_producer_batch", side_effect=OSError("unavailable")):
+                self.assertEqual(send.main(["release-producer-batch", "recipient"]), send.EXIT["failed"])
+                self.assertEqual(send.main(["release-producer-batch", "empty"]), send.EXIT["failed"])
+        self.assertEqual([row["outcome"] for row in self.log()], ["kept"] * 3)
+        self.assertTrue(review_hold.has_producer_batch(review_hold.BatchRecipientKey("recipient")))
+
+    def test_exhausted_relay_logs_kept_for_a_reserved_group(self) -> None:
+        at = self.producer_batch()
+        self.assertEqual(self.send_producer("Saved report.").outcome, "kept")
+        key = review_hold.BatchRecipientKey("recipient")
+        with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)),
+              mock.patch.object(send, "once_relay_status", return_value=send.RelayTriesExhausted("no receipt"))):
+            self.assertEqual(send.release_producer_batch(key).outcome, "failed")
+        self.assertTrue(review_hold.has_producer_batch(key))
+        self.assertEqual([row["outcome"] for row in self.log()], ["kept", "kept"])
+        self.assertEqual(self.log()[-1]["detail"], "no receipt")
+
+    def test_kept_lookup_failure_does_not_report_a_lost_message(self) -> None:
+        member = self.staff_rows["recipient"]
+        self.session("recipient", "Recipient")
+        _ = self.keep_while_busy(member, "Saved report.")
+        with (mock.patch.object(send, "resolve_recipient", return_value=send.RecipientLookupFailed("bad route")),
+              mock.patch.object(failed_lookup, "report") as report, redirect_stderr(io.StringIO())):
+            self.assertEqual(send.deliver_kept(member.id), send.EXIT["failed"])
+            report.assert_not_called()
+        self.assertEqual([row["outcome"] for row in self.log() if row["detail"] == "bad route"], ["kept"])
+        self.assertEqual(len(self.kept_entries(member)), 1)
+
+    def test_failed_director_handoff_keeps_the_original_and_logs_kept(self) -> None:
+        self.session("director", "Director")
+        member = replace(self.staff_rows["recipient"], kind="worker", parent=staff.ReportsTo(staff.StaffId("director")))
+        self.staff_rows["recipient"] = member
+        address = send.staff_queue_key(member.id)
+        send.enqueue(send.Message(address, "fixture", "", "Saved report.", None), "busy", send.now(),
+                     recipient=send.StableRecipient(address), kept_after_busy=True)
+        entry, = self.kept_entries(member)
+        self.outcome = send.Result("failed", "director unavailable")
+        self.assertIs(send.hand_off_kept(member, entry, "test", 1), send.DirectorHandoff.RETRY)
+        self.assertEqual(self.log()[-1]["outcome"], "kept")
+        self.assertEqual(self.log()[-1]["detail"], "director unavailable")
+        self.assertEqual(self.kept_entries(member), [entry])
+
     def test_producer_release_keeps_the_batch_when_queue_order_cannot_take_shared_state(self) -> None:
         at = self.producer_batch()
         self.assertEqual(self.send_producer("Retry this report.").outcome, "kept")

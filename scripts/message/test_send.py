@@ -3884,6 +3884,7 @@ class SendTests(SendFixture):
                 for _ in range(4):
                     self.assertEqual(send.deliver_kept(identity), send.EXIT["failed"])
                 self.assertEqual(send.delivery_copies(keys, identity), int(submitted))
+                self.assertEqual(self.log()[-1]["outcome"], "kept")
                 queue.return_value = codex_daemon.Queued()
                 self.assertEqual(send.deliver_kept(identity), 0)
                 self.assertEqual(queue.call_count, 6)
@@ -4627,8 +4628,13 @@ class SendTests(SendFixture):
             self.assertTrue(row.get("kept_after_busy"))
             remote_send.assert_not_called()
             lookup.return_value = roster.Roster([peer], [])
+            remote_send.return_value = send.Result("failed", "peer unavailable")
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(send.deliver_kept(member.id), send.EXIT["failed"])
+            self.assertEqual([row["outcome"] for row in self.log() if row["detail"] == "peer unavailable"], ["kept"])
+            remote_send.return_value = send.Result("sent", "accepted")
             self.assertEqual(send.deliver_kept(member.id), 0)
-            remote_send.assert_called_once()
+            self.assertEqual(remote_send.call_count, 2)
             self.assertEqual(cast(send.Message, remote_send.call_args.args[0]).text, "Peer report.")
         self.assertEqual(self.kept_entries(member), [])
 
@@ -5112,6 +5118,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
             self.assertEqual(send.deliver_kept(member.id), send.EXIT["failed"])
             self.assertEqual(len(self.relayed), 1)
             self.assertEqual(len(self.kept_entries(member)), 2)
+            self.assertEqual(self.log()[-1]["outcome"], "kept")
             with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": str(member.current_session)}):
                 pending = send.pending(None)
                 self.assertEqual(pending.count("First report."), 1)
