@@ -1,4 +1,9 @@
-"""Find producer names in code and config (List 3016). A producer rename changes no code, only the test name list."""
+"""Find producer, showrunner and unit names in code and config, so a rename needs no code change.
+
+List 3016 removed the producer names. List 3019 removed the showrunner and unit names; `--sessions` finds those.
+The scan reads the names from the staff file at run time and stores none.
+`--sessions` checks only the forms in session_pattern, so 0 lines does not prove that no session name remains.
+"""
 from __future__ import annotations
 
 import argparse
@@ -8,7 +13,7 @@ import sys
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import override
+from typing import cast, override
 
 from scripts.production import staff
 from scripts.production.development_roles import base_kind
@@ -87,9 +92,35 @@ def tracked_files(root: Path) -> list[PurePosixPath]:
     return [PurePosixPath(name) for name in listed.decode().split("\0") if name]
 
 
-def name_hits(root: Path, paths: Iterable[PurePosixPath], names: Iterable[str]) -> list[NameHit]:
-    """List each line of a text file that holds a name."""
-    pattern = name_pattern(names)
+def session_pattern(names: Iterable[str], *, config: bool = False) -> re.Pattern[str]:
+    """Match a name only in a form that names a session; the same word in any other form has another meaning.
+
+    The forms, with NAME for a name: a change ID ("NAME/C9"), an address option ("--to NAME", "--owner list=NAME"),
+    an address value ("holder=NAME", "unit=NAME"), a role after the name ("the NAME showrunner") and a dated note
+    ("(NAME, Dec 13)"). In config, a line whose whole value is a name ("key=NAME") is a form too.
+    A unit type before a role ("the style showrunner") is a kind, not a name.
+    """
+    words = sorted(set(names), key=len, reverse=True)
+    if not words:
+        raise ValueError("no session names to find")
+
+    def alternation(choices: Iterable[str]) -> str:
+        return r"(?<![\w/.-])(?:" + "|".join(map(re.escape, choices)) + r")"
+
+    name = alternation(words)
+    named = alternation([word for word in words if word not in staff.UNIT_TYPES] or ["(?!)"])
+    return re.compile("|".join((
+        name + r"/C\d+",
+        r"--(?:to|from|production|owner|unit|showrunner)[ =](?:[\w-]+=)?" + name + r"(?![\w-])",
+        r"\b[Tt]he " + named + r" (?:showrunner|unit|production|session)\b",
+        r"(?<![\w.-])(?:holder|sender|owner|unit|showrunner|production)=" + name + r"(?![\w.(\[-])",
+        r"\(" + name + r", [A-Z][a-z]{2} \d",
+        *([r"^\s*[\w.-]+\s*=\s*" + name + r"\s*$"] if config else []),
+    )))
+
+
+def name_hits(root: Path, paths: Iterable[PurePosixPath], pattern: re.Pattern[str]) -> list[NameHit]:
+    """List each line of a text file that the pattern matches."""
     hits: list[NameHit] = []
     for path in paths:
         try:
@@ -101,6 +132,17 @@ def name_hits(root: Path, paths: Iterable[PurePosixPath], names: Iterable[str]) 
     return hits
 
 
+# Data files that hold copies of live records; their names are record data, not rules.
+RECORD_COPIES = frozenset({"builds_page_real_rows.json", "memory_page_proof.mjs", "fake_unit_host.py",
+                           "push_texts_reviewed.json"})
+
+
+def session_names(record: staff.StaffSnapshot) -> frozenset[str]:
+    """The current and former names of every showrunner and unit row, read from the staff file at run time."""
+    return frozenset(name for row in record.all_rows if base_kind(row.kind) in ("showrunner", "unit")
+                     for name in row.current_and_former_names)
+
+
 def producer_names(record: staff.StaffSnapshot) -> frozenset[str]:
     """The current and former names of every producer row, retired rows included, casefolded."""
     return frozenset(name.casefold() for row in record.all_rows if base_kind(row.kind) == "producer"
@@ -109,13 +151,18 @@ def producer_names(record: staff.StaffSnapshot) -> frozenset[str]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    _ = parser.parse_args(argv)
-    names = producer_names(staff.snapshot())
-    paths = tracked_files(ROOT)
-    code = name_hits(ROOT, code_paths(ROOT, paths), names)
-    config = name_hits(ROOT, filter(is_config_path, paths), names)
+    _ = parser.add_argument("--sessions", action="store_true", help="find showrunner and unit names")
+    sessions = cast(bool, parser.parse_args(argv).sessions)
+    record = staff.snapshot()
+    names = session_names(record) if sessions else producer_names(record)
+    pattern = session_pattern(names) if sessions else name_pattern(names)
+    config_pattern = session_pattern(names, config=True) if sessions else pattern
+    kind = "a showrunner or unit" if sessions else "a producer"
+    paths = [path for path in tracked_files(ROOT) if not sessions or path.name not in RECORD_COPIES]
+    code = name_hits(ROOT, code_paths(ROOT, paths), pattern)
+    config = name_hits(ROOT, filter(is_config_path, paths), config_pattern)
     for heading, hits in (("code", code), ("config", config)):
-        print(f"{heading}: {len(hits)} lines name a producer")
+        print(f"{heading}: {len(hits)} lines name {kind}")
         for hit in hits:
             print(f"  {hit}")
     return 1 if code or config else 0

@@ -263,7 +263,6 @@ The folder change updates these files.
 - `commands/showrunner/style_report.md`, `commands/showrunner/units.md`
 - `docs/as-built/showrunner-automation.md`, `docs/as-built/staff-accessors.md`, `docs/plans/builds-production-live.md`, `docs/plans/natedev-production.md`, `docs/plans/sdlc-production-live.md`, `docs/production_format.md`
 - `scripts/agents/shutdown_record.py`, `scripts/agents/test_shutdown.py`, `scripts/agents/test_shutdown_cli*.py`, `scripts/agents/test_shutdown_record.py`, `scripts/agents/test_stop_resume.py`
-- `scripts/astra/test_design_roles.py`
 - `scripts/bevy_upgrade/cli_test_support.py`, `scripts/bevy_upgrade/test_pins.py`, `scripts/bevy_upgrade/test_upgrade_record.py`, `scripts/bevy_upgrade/test_upgrade_report.py`
 - `scripts/direct/phase_table.py`, `scripts/direct/test_phase_table.py`, `scripts/direct/test_progress_history.py`
 - `scripts/lint/test_origin_deletion_guard.py`
@@ -321,16 +320,14 @@ The shared pane launch builder uses `set_home`.
 | `scripts/agents/test_agent_exec.sh` | read | staff.json (shell) |
 | `scripts/alerts/github_sign_in.py` | read | Uses `Duty.UNROUTED_ALERTS` and `duty_alert.recipient` to find the GitHub sign-in alert recipient. |
 | `scripts/astra/astra_review.py` | read and write | runtime_id, snapshot and reserve_document_job_host |
-| `scripts/astra/astra_roles.py` | write | local_snapshot, set_worker_role |
 | `scripts/astra/astra_work.py` | read | record_path locates the private job journals beside the selected staff file. |
-| `scripts/astra/design_role_test_support.py` | read | CodexBackend |
-| `scripts/astra/design_roles.py` | write | runtime_id, snapshot, by_id, seal_design_worker_start |
 | `scripts/bevy_upgrade/bevy_upgrade.py` | read | snapshot |
 | `scripts/bevy_upgrade/cli_test_support.py` | write | native_id, update_current_session |
 | `scripts/bevy_upgrade/upgrade_schedule.py` | read | snapshot |
 | `scripts/aws_target/aws_target.py` | read | Duty selects the AWS cost and gate fault notices. |
 | `scripts/aws_target/cloud_gate.py` | read | Duty selects the AWS gate fault notices. |
 | `scripts/aws_target/config.py` | read | Duty is the type of the alert recipient settings. |
+| `scripts/build_targets/exempt_test_support.py` | read | StaffId, StaffRow and StaffSnapshot; the fixture patches local_snapshot with the lane exempt unit row |
 | `scripts/build_targets/working_set.py` | read | local_snapshot |
 | `scripts/build_hold/build_hold.py` | read | snapshot, initial_snapshot, by_id, by_member_reference; holder keys are fixed staff ids, and the current name, session and message address come from the row |
 | `scripts/build_hold/owning_session.py` | read | local_snapshot, OpenRun; `run_resolution` matches the run folder to a row's open run and takes its current session |
@@ -344,7 +341,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/copies/remote_copy_records.py` | read | `RetiredCopyCleanupRequest` records the staff row, retirement token, and machine for mirror removal. |
 | `scripts/build_queue/build_queue.py` | read | caller_identity |
 | `scripts/build_queue/admission_alerts.py` | read | `Duty.BUILD_QUEUE_ALERTS` selects the recipient for a source refusal. |
-| `scripts/build_queue/admission_records.py` | read | caller_identity |
+| `scripts/build_queue/admission_records.py` | read | caller_identity; `land_runs.merge_unit` gives the current name of the lane exempt unit |
 | `scripts/build_queue/admission_client.py` | read | snapshot, by_id, StaffId; resolve BUILDLOG_OWNER_STAFF_ID only when the caller has no session identity |
 | `scripts/build_queue/admission_service.py` | read | `local_snapshot`, `by_member_reference`, `resolve_member_reference`, `unit_by_worktree`, and `by_worktree` resolve queue owners. `Duty` selects recipients for queue reading and placement alerts. |
 | `scripts/build_queue/admission_state.py` | read | `StaffId` identifies the gate slot owner in a saved grant. |
@@ -482,7 +479,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/producer_map.py` | read | snapshot, active, by_id, by_path and qualified_name resolve members, find the producer that each showrunner or unit reports to, and name the member to map |
 | `scripts/production/pause_tree.py` | read | `active` reads showrunners and units from the supplied snapshot. Row types and states identify which members belong to a pause or resume. |
 | `scripts/production/owner_move.py` | read | snapshot, active, by_id, page_name and qualified_name read the holder of each item, resolve its unit field and the Owner cells, and name its producer |
-| `scripts/production/producer_names.py` | read | snapshot gives the current and former names of each producer for the end check (List 3016) |
+| `scripts/production/producer_names.py` | read | snapshot gives the current and former names of each producer for the end check (List 3016), and of each showrunner and unit for `--sessions` (List 3019); UNIT_TYPES marks a kind word |
 | `scripts/production/producer_map_rows.py` | read | snapshot, active and by_id check and name each producer_map row that /tune saves |
 | `scripts/production/log_backup.py` | read | none (StaffRefused, StaffUnreadable exceptions) |
 | `scripts/backup/state_backup_peer.py` | read and write | Read the test member, owner generation, receipt, open run, and delivery evidence from the staff record. Use `row_operation`, `fence_switch_owner`, and `publish_switch_owner` for managed recovery. |
@@ -495,7 +492,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/fast_track.py` | read | copies.source_owner |
 | `scripts/production/waiting.py` | read | `snapshot` supplies staff rows. `Production.owner.id` identifies the owner. |
 | `scripts/production/gate.py` | read | snapshot, initial_snapshot, doc_owner |
-| `scripts/production/land_runs.py` | read | local_snapshot, by_current_session, parent_of |
+| `scripts/production/land_runs.py` | read | local_snapshot, by_current_session, parent_of; `resolve_member_reference` resolves `lanes.exempt_unit` (a staff ID or a unique name) for `merge_unit` |
 | `scripts/production/gate_test_support.py` | write | LiveDoc; fixture_member calls ensure |
 | `scripts/production/goal.py` | read | StaffId type for the producer and List owner |
 | `scripts/production/new_item_answer.py` | read | StaffId type for the List producer that the new item check passes on |
@@ -552,7 +549,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/update_registration_test_support.py` | write | by_id, initial_snapshot, set_doc |
 | `scripts/production/waits_on.py` | read | active, StaffRow, OpenRun |
 | `scripts/production/worker.py` | write | backend, snapshot, runtime_id, row_operation, retire, delivery_recorded |
-| `scripts/production/worker_admission.py` | write | by_current_session, ensure_worker with the design claim, native_id, runtime_id, resolve_native_owner, snapshot, update_current_session |
+| `scripts/production/worker_admission.py` | write | by_current_session, ensure_worker, native_id, runtime_id, resolve_native_owner, snapshot, update_current_session |
 | `scripts/production/worker_capacity.py` | read | snapshot, local_snapshot, WorkerName.parse, CodexBackend; staff writes go through restart.stop_row and worker_panes.close |
 | `scripts/review_links/accounts_page.py` | read | `local_snapshot`, `initial_snapshot`, `active`, `by_id`, `native_id`, and `row_activity` supply move and role evidence. `duty_holder` and `snapshot` resolve the Accounts fault duty holder. |
 | `scripts/review_links/alerts_page.py` | write | `snapshot` supplies receiver names and eligible staff. `move_duty` saves the selected holder. |
@@ -568,7 +565,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/for_you_page.py` | read | StaffSnapshot and StaffRow identify the requester and the List producer for the action card. |
 | `scripts/review_links/go_check.py` | read | snapshot, by_current_session and caller_identity find the caller's staff id, which the Go check sends to the server |
 | `scripts/review_links/go_ledger.py` | read | StaffId (type) names the List producer and each Go recipient in the ledger record |
-| `scripts/review_links/images.py` | read | snapshot().by_id checks each image owner at register and names the owner on the Mockups page |
+| `scripts/review_links/images.py` | read | snapshot().by_id checks each image owner at register and names the owner on the Mockups page; `review_submissions.page_owner` gives the last route for an answer |
 | `scripts/review_links/item_links.py` | read | StaffSnapshot and StaffId identify the main List producer and its folder aliases. |
 | `scripts/review_links/new_item_dialog.py` | read | StaffId (type) identifies the selected recipient and the recipient in the scoped reply key. |
 | `scripts/review_links/page_frame.py` | read | StaffRow and StaffSnapshot (types) carry the page owner and the staff rows that name it in the owner control. |
@@ -683,9 +680,8 @@ Deferred retirement removes the row when the checkout is absent and Git proves t
 Deferred retirement reports remote units as waiting on their worktree host.
 Parked configuration files retain only the retirement date and session.
 
-The staff authority saves a design claim in the worker row when it admits the worker.
-The authority preserves the link from the claim to the staff ID after it removes the row.
-A sealed claim prevents late admission when the design has no worker.
+The staff authority binds a fresh document job to the temporary worker and its native owner generation.
+The caller keeps the saved result after cleanup retires the worker.
 
 Folder moves use the staff row lock.
 Git stores the move lock at `<git-common-dir>/worktrees/<worktree-id>/locked`.

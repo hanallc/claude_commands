@@ -5251,6 +5251,26 @@ class PlacementTests(unittest.TestCase):
             self.assertNotIn(replacement.attempt, attempts)
             self.assertEqual(replacement.episode, request.episode)
 
+    def test_a_guest_probe_that_read_a_decline_keeps_a_newer_available_reading(self) -> None:
+        with (PlacementFixture() as fixture, mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)):
+            request = mac_linux_and_natedev_request(fixture, natedev=False)
+            key = fixture.server.host_evidence_key(request, request.constraints.candidates[0].destination)
+            _ = fixture.server.handle_request(request)
+            worker = fixture.server.host_readers[key].worker
+            assert isinstance(worker, ManualEvidenceWorker)
+            declined = publish_candidate(fixture, request, placement.TemporaryExclusion(MAC_LINUX_NO_ANSWER))
+            fixture.clock.advance(1)
+            newer: list[placement.HostEvidence] = []
+
+            def read_decline_then_publish(_key: placement.HostEvidenceKey) -> placement.HostEvidence:
+                # A slow probe read the decline; a newer reading arrives before the probe ends.
+                newer.append(publish_candidate(fixture, request))
+                return declined
+
+            fixture.server.host_probe = read_decline_then_publish
+            self.assertEqual(worker.probe_next(), key)
+            self.assertEqual(worker.evidence(key), newer[0])
+
     def test_settings_refusals_retry_after_the_provider_settings_change(self) -> None:
         for reason in ("off", "repo", "command"):
             with self.subTest(reason=reason), PlacementFixture() as fixture:

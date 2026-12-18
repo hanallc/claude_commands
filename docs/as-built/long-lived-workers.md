@@ -1,4 +1,4 @@
-# Long-lived workers and held Astra roles
+# Long-lived workers and fresh document jobs
 
 ## Native workers and detached commands
 
@@ -354,7 +354,6 @@ Named adversary and contract reviews use the same completion hook.
 Their DONE reply records `done` and sends one notice.
 The hook also saves an assigned style review result.
 A close anomaly retains the completed outcome and sends a separate diagnostic to the director.
-A held reviewer role remains held after submission. Completion ends that reviewer and releases the role.
 The close matches the pane's terminal identity and closes it without a foreground-process wait.
 Uncertain ownership or failed closure produces a retained-pane diagnostic.
 
@@ -387,7 +386,7 @@ Each registered Codex home must trust the shared `hooks.json` handlers.
 
 The installer reports the `turn-end` handler as trusted.
 The shared Stop hook needs no worker launch option.
-Private Codex accounts install and trust the additional `role-stop` handler with `install --private-role-home PATH`.
+Private Codex accounts install and trust the additional `role-stop` handler with `install --private-continuing-home PATH`.
 The private handler applies director pause and continuation rules. The shared `turn-end` handler records worker completion.
 Every Codex session runs the handler at each turn end. A non-worker turn exits as ignored and adds one line to `~/.local/state/herdr/turn-end-ignored.jsonl`.
 A Codex process that started before the Stop hook was installed (2026-11-09 08:27 EST) runs no Stop hook. Measured: such a process finished turns after that time and added no line.
@@ -456,7 +455,6 @@ An existing slot takes the row lock.
 `worker_operation` locks the admitted row.
 For a new slot, it first checks membership under the parent/name lock.
 Admission and publication use the same fixed staff reference.
-The held `workers.resolve` loop continues candidate selection after `AdmissionRefused`.
 
 ### Family handoff and retry
 
@@ -623,9 +621,7 @@ The marker's run precedes the other runs under the run roots.
 `run_folders` excludes each root's `active` directory.
 A failed scan still retains the marker's run.
 
-`end_session.sh` first removes held design bindings without ending their workers.
-A failed unbind prevents the later steps.
-It then removes phase workers and tracked run scratch.
+`end_session.sh` removes phase workers and tracked run scratch.
 Scratch removal keeps a checkout that contains a live detached command's working directory.
 It does not follow directory links or remove run logs, histories or the run directory.
 The later steps continue after a failure.
@@ -652,91 +648,30 @@ The report compares before and after windows, or daily windows around `DEFAULT_T
 It reports usage per checkpointed phase and names incomplete source evidence.
 Missing readings, credits or checkpoints produce explicit unavailable results.
 
-## Lasting roles
+## Fresh document jobs
 
-A design has one designer slot and one reviewer slot.
-Open roles retain fixed staff ids across rounds, bindings, restarts and account moves.
-The worker row's parent supplies its holder.
-`worker_parent` resolves that parent from the supplied staff snapshot.
-A rename never selects a replacement through the worker's former name.
+Producers, showrunners and unit directors can start a designer or reviewer job with or without an open phase.
+Test callers use the same commands.
+Use `assign.sh --role designer` or `assign.sh --role reviewer` with a request ID, prompt and checkout.
+The caller supplies the allowed plan paths for a designer.
+A reviewer has read-only access.
+The staff authority reserves each plan path for one open designer job.
+The launcher checks the native permissions before it sends the brief.
 
-### Store and types
+The caller and request ID identify one job.
+An account move restarts the open job in the same pane on the new account with its saved brief.
+`astra_work.py` saves the brief, input revisions, selected profile and launch state.
+Repeat the command with the same inputs to recover the job after an uncertain result.
+The job stays pending while the launcher checks the evidence for the first launch.
+Use a new request ID for another assignment.
+For an explicit Astra review, use `/astra_review --retry <run folder>` to recover the result.
 
-`design_roles.py` stores each design under `DESIGN_ROLES_STATE`.
-The default is `~/.local/state/astra/design-roles/<design id>/`.
-`design.json` stores placement, checkout ownership, document, area, binding, role slots and assignment claims.
-The record has no `holder` field.
-`prompts/`, `replies/` and `pending/<role>/` retain work and queued messages.
-`transition.json` retains an incomplete lifecycle operation.
-The binding is `DesignUnbound` or `DesignBoundToPhase(run_directory, phase, repository, output_paths)`.
-`HeldDesign` and `DesignBoundToPhase` have a keyword-only `checkout` field.
-Its value is `UnitCheckout(owner)` or `IndependentCheckout()`, with the independent checkout as the default.
-An explicitly unit-owned checkout stores `repository_owner: <unit staff id>` in the design and binding.
-The saved owner supplies the checkout path; matching paths never establish ownership.
-An owned record stores no `repository` path.
-Its `document` is relative to the checkout.
-`design_repository` and `binding_repository` resolve the owner's current staff worktree.
-`read_design` returns the current absolute repository and document paths.
-A worktree move therefore changes the resolved document path without rewriting the record.
-An independent checkout stores its absolute `repository` and `document` paths.
-
-The lifecycle is `RoleNotOpened`, `RoleOpen`, `RolePausedForMove`, `RoleNeedsRecovery` or `RoleEnded`.
-Open, paused and recovery states retain the fixed staff id.
-Ending an opened role retains its staff id.
-Ending an uncertain creation can record an empty id when no worker exists.
-`HeldWorker.thread_id` derives the current thread from staff.
-A role with a worker staff id stores no `name`.
-`instance_name` reads the current worker name for prompts, dispatch, recovery, end, and role lists.
-A role without a worker id stores its `name` as the creation claim.
-The roster's `_durable_roles` and `worker_shown_name` use `instance_name` and `design_repository` for display.
-An absent checkout owner raises `RoleRefused`.
-The roster reports that record as a warning and continues with other records.
-`ReadOnlyReviewer` and `PhaseBoundDesigner` define the access policy.
-`_read_designs` reports each skipped damaged record once per operation.
-It refuses a matching active design that needs recovery.
-`list` returns damaged record problems alongside readable roles.
-
-`DamagedDesignRecord` identifies the record path and damaged field.
-Record scans decide whether matching damage prevents the requested operation.
-`held_document` resolves owned document paths before it matches damaged records.
-Writes validate the complete design before publication.
-An omitted binding repository uses the authority checkout; an empty repository refuses.
-`rebind --unbind` or a complete replacement binding can repair an empty repository under the generation lock.
-Unrelated damaged records produce one warning per operation and do not stop other designs.
-`unbind-run` refuses matching damage, including damage without a live role.
-Plain `list` keeps diagnostics on stderr; JSON retains `problems`.
-An identical `rebind` retry completes only after launch context and census publication agree.
-
-### Operations
-
-`open` reserves placement, checks the binding and records creation intent before launch.
-An uncertain start retains its claim.
-`resume` requires an open or paused role, a valid binding and no active assignment claim.
-It saves the headed prompt, checks the current lifecycle and generation, then records the claim before dispatch.
-`recover` proves the recorded worker idle and clears its uncertain claim without creating a replacement.
-`rebind` requires a reason and the expected generation.
-It records a transition and advances the authority generation before it publishes a new binding, checkout or document.
-Rebind and checkout moves preserve the recorded checkout owner for any caller.
-Both operations preserve the binding's checkout reference.
-Each operation refreshes the census and clears the transition.
-An interrupted checkout move resumes its saved transition before applying any destination shortcut.
-The retry uses the saved target and generation after the staff worktree moves.
-`end` confirms release before it records `RoleEnded`.
-A failed end retains its transition record for retry.
-`list` shows an active role with an incomplete transition as `RoleNeedsRecovery`.
-`unbind-run` removes the binding without ending the role.
-`list` reports roles and problems without a network request for a local read.
-An ended identity cannot reopen.
-Producers, showrunners and unit directors start fresh designer and reviewer jobs by default. This includes test callers.
-Fresh requests preserve existing held roles.
-Use `/astra_review --resume <document>` to continue a held review.
-Use `assign.sh --resume` with the role, one document and a prompt file to continue a held role.
-Both commands refuse the request if the document lacks the requested held role.
 A staff handoff advances the live job binding. Job completion uses the native ID in the launch record.
 If a handoff changes the native ID before cleanup, the live job stays pending.
 Cleanup keeps the native transcript, saves a copy and a usage receipt, and retires the job worker.
 
-A design role uses `worker.py` operations.
+## Worker listings
+
 `worker.py list all --json` gives each retained worker row `name`, `id`, `current_session`, `state`, `role` and `activity`.
 The staff row supplies `role` and `home`. The `home` folder name supplies the account label.
 `work` is `idle`, `busy` or `unknown`, from `worker_panes.worker_state`.
@@ -760,43 +695,8 @@ Older id formats have no creation bound.
 The reader skips invalid lines and keeps history events absent from the current pass slots.
 Stored account history resolves only the unit group and reads its history once.
 
-The authority host comes from the `ownership` group in `config/design_roles.conf`.
-The configured authority host owns placement.
-Both roles remain on the design's recorded host.
-Host transfer is unsupported.
-Repository registration requires each host's checkout mapping.
-Supply every host mapping on the first registration.
-Use `register_repository` for multiple mappings.
-Use `register --repository-owner <unit staff id>` for a unit-owned checkout.
-The library accepts `UnitCheckout(owner)` for the same mapping.
-Path-only registration stays independent, including when its path matches a unit's worktree.
-`ConfiguredCheckout(path)` also records an independent mapping.
-Repeated registration must keep the same mappings.
-Placement uses a hash of the repository id and relative document path.
-The authority supports registration, reservation, lookup, generation advance, checkout changes, and aliases.
-An authority error stops the local lifecycle operation without changing placement.
-Renames and transfers retain worker staff ids.
-Readers resolve the worker's current parent from staff.
+## Detached worker results
 
-### Dispatch and messages
-
-`assign.pane_policy` selects designer and reviewer settings through `worker_panes.launch_policy` and the shared registry.
-A designer requires a phase binding and authorized output paths.
-A reviewer uses read-only access.
-`resume` saves one assignment claim and includes pending message ids in the prompt.
-Before recording the claim, `resume` rechecks the binding generation and fixed staff lifecycle.
-A pending binding transition prevents dispatch.
-The claim permits one `dispatch_turn` call through `assign.sh --target durable-design-role`.
-Success removes only the included pending messages.
-Failure retains pending input and records recovery state.
-A role's `send` queues text for its next authorized assignment without waking the role.
-An unbound design opens `astra-review` only when that phase is closed.
-Each `dispatch_turn` records `finish-phase` after assign returns, with `completed` or `error`.
-A failed recording after refusal preserves the dispatch refusal text.
-Ending an active unbound design records `finish-run --status completed` under the lock.
-A phase-bound design uses the unit run and records no separate design phase.
-The one-shot managed review closes its phase and run in `assign.py` after worker cleanup.
-`worker.dispatch` owns successful pass completion; `assign.py` records pass failure only.
 Detached worker results use `detached_runs.deliver` and `send.deliver_worker_text`.
 `detached_runs.py start` reads the caller's worker role from staff.
 It refuses `review` and `astra-reviewer` before it creates a folder, takes a lock, or saves a run record.
@@ -1048,22 +948,6 @@ An identical brief retry keeps the original file and assignment time.
 `astra_review.py` requires both phase flags or neither.
 An unresolved phase returns exit 2.
 
-### Census for cargo-handler
-
-`astra_roles.py` stores `staff_id` and `held_at` under `ASTRA_ROLES_STATE`.
-A process hold also stores `pid` and `pid_start` to identify its process lifetime.
-A durable hold stores `pid: null`, `design_id`, and `role_id`.
-The record stores no session directory, worker name, thread, account home, or manager.
-Staff supplies the current session, name, account, parent, and process-hold role.
-`hold` sets `astra-designer` or `astra-reviewer` through `staff.set_worker_role`.
-It separately records dated `impl` or `review` attribution when the agents log does not already show that assignment.
-Repeated holds with matching dated attribution append no duplicate assignment.
-`hold`, `release` and `live_roles` manage the census.
-Their record writes and removals share the exclusive `role_lock` under the state directory.
-A missing runtime does not erase a durable design identity.
-Cargo-handler reads staff names and parents from schema 2.
-The [session roster](session-roster.md) shows open roles through their current staff identity.
-
 ## Worker operation fencing
 
 `scripts/herdr/worker_panes.py` owns `worker_lock` and `WorkerLockHold`.
@@ -1185,7 +1069,7 @@ If the slot is interrupted or empty, `worker.py end` can use a newer retained ca
 It uses the saved STOPPED receipt to recover that pass.
 An unfinished saved completion in the interrupted slot blocks the switch.
 `end` keeps the worker and names the interrupted pass and its run.
-It keeps the staff row if the notice or role release remains pending.
+It keeps the staff row while the STOPPED notice remains pending.
 `worker.py end` and `worker.py answer` read the same receipt, `dispatch_receipt`, for the active pass.
 A detached run result that arrives after the DONE needs a new matching DONE.
 Until that DONE, `end` keeps the worker and `answer` sends input with the DONE instruction.
@@ -1285,7 +1169,7 @@ Codex keeps its own full-window limit.
 | `scripts/production/worker_admission.py` | Admission, publication and family changes. |
 | `scripts/direct/claude_worker.py` | Claude launch and retry. |
 | `scripts/herdr/worker_panes.py` | Native worker observation and pane operations. |
-| `scripts/astra/design_roles.py` | Held design identities and assignments. |
+| `scripts/production/document_job.py` | Launch, recovery and cleanup for fresh document jobs. |
 | `scripts/agents/worker_lifecycle.py` | Lifecycle locks, watchers and event records. |
 | `scripts/whoami/worker_usage.py` | Usage store report. |
 

@@ -1262,8 +1262,8 @@ document.body.append(result);
         delivery = self.add("Dwight's delivered task", list_records.ItemState.DELIVERED)
         for entry, producer in ((question, bob), (ask, bob), (delivery, DWIGHT)):
             _ = the_list.update(MORTY.id, entry.id, {"producer": producer.id}, source="morty")
-        _ = the_list.add_ask(MORTY.id, ask.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Check the result.",
-                             why="The result needs Nate's Go.", config=False, requester=MORTY.id, source="morty")
+        _ = the_list.add_ask(MORTY.id, ask.id, kind=list_records.AskKind.APPROVAL, target=OWNER.id, what="Check the result.",
+                             why="The result needs Nate's approval.", config=False, requester=MORTY.id, source="morty")
         root = self.root / "reviews"
         status = change_page.DeliveryStatus(root)
         _ = list_page.submit(root, urlencode(self.fields(question, "question", words="Does the result fit?")), status)
@@ -6221,8 +6221,8 @@ document.body.append(result);
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_browser_pending_park_and_remove_leave_needs_me_with_undo_off(self) -> None:
         item = self.add("Merge the unit", number=1)
-        _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Merge to main.",
-                             why="The merge needs nate's go.", config=False, requester=MORTY.id, source="morty")
+        _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.APPROVAL, target=OWNER.id, what="Merge to main.",
+                             why="The merge needs nate's approval.", config=False, requester=MORTY.id, source="morty")
         steps = r"""
  const [action,filter,label]=PREVIEW;
  const count=name=>document.querySelector('#filter-show-'+name).dataset.filterCount;
@@ -6235,7 +6235,7 @@ document.body.append(result);
   await changed;
  };
  show('needs-me');
- check(!row.hidden && count('needs-me')==='1','Needs me shows the open Go ask.');
+ check(!row.hidden && count('needs-me')==='1','Needs me shows the open approval ask.');
  form.elements.until.value='2026-12-03';
  submit(action);
  check(row.hidden && count('needs-me')==='0' && count(filter)==='1','The counts update before the reply.');

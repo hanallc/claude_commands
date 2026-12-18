@@ -38,7 +38,6 @@ from typing import Literal, Protocol, TextIO, cast, final
 from scripts.agents import detached_runs, pane_record, remote, shutdown_record, worker_lifecycle
 from scripts.herdr import herdr_types, pane_launch
 from scripts.accounts import accounts, session_state
-from scripts.astra import design_roles
 from scripts.direct import progress_history, recorder_state
 from scripts.herdr import worker_panes
 from scripts.herdr.worker_panes import (
@@ -1995,7 +1994,7 @@ def dispatch(parent: StaffId, name: WorkerName, role: WorkerRole, prompt: Path, 
                     print(error, file=sys.stderr)
                     return ExitCode.REFUSED
                 same_pass = _same_dispatch_pass(matched, previous)
-                pane = worker_panes.KeepCompletedPane.KEEP if same_pass else worker_panes.ReuseCompletedPane(completion_actions.held_role)
+                pane = worker_panes.KeepCompletedPane.KEEP if same_pass else worker_panes.ReuseCompletedPane()
                 try:
                     if not _awaiting_dispatch_hook(previous, same_pass=same_pass):
                         recovered = completion_notices.recover_completion(row, owner, recorded.directory, hold,
@@ -2807,16 +2806,13 @@ def _free_name(parent: StaffId, role: WorkerRole, record: staff.StaffSnapshot) -
     return WorkerName.parse(name)
 
 
-def launch(target: worker_panes.StaffWorker | worker_panes.DurableDesignRole,
+def launch(target: worker_panes.StaffWorker,
            policy: worker_panes.LaunchPolicy, *,
            lock: worker_panes.WorkerLockHold | worker_panes.WorkerLockAtUse = worker_panes.WorkerLockAtUse.ACQUIRE,
            phase: str | None = None,
            ) -> worker_panes.WorkerStart:
     """Start an explicit staff target with the supplied policy."""
     with staff.row_operation(target.parent):
-        if isinstance(target, worker_panes.DurableDesignRole):
-            return worker_panes.start_or_resume(target.parent, target.name, target.role, policy=policy, lock=lock, phase=phase,
-                                                dispatch_run=target.dispatch_run, design_claim=target.claim)
         return worker_panes.start_or_resume(target.parent, target.name, target.role, policy=policy, lock=lock,
                                             dispatch_run=target.dispatch_run, phase=phase)
 
@@ -3185,7 +3181,7 @@ def _answer_ended_pass(row: staff.StaffRow, run: Path, passed: dict[str, object]
         return _refuse_answer(name, "no active pass")
     if isinstance(completion, progress_history.HookCompletion) and completion.outcome == "stopped":
         recovery = _completion_notices().recover_completion(row, director, run, hold, record=record,
-                                                            pane=worker_panes.ReuseCompletedPane(delivery.actions.held_role))
+                                                            pane=worker_panes.ReuseCompletedPane())
         admission = _admit_completion(row, recovery)
         return _refuse_answer(name, "no active pass") if admission is ExitCode.OK else admission
     completion_id = delivery.completion_id or instance
@@ -4799,7 +4795,6 @@ def _launcher_arguments(text: str) -> list[str]:
 class Arguments(argparse.Namespace):
     command: str = ""
     parent: str = ""
-    design_role: str = ""
     role: str = ""
     name: str = ""
     prompt: str = ""
@@ -4840,7 +4835,6 @@ def main(arguments: list[str] | None = None) -> int:
             _ = child.add_argument("selection", nargs="?", type=WorkerFilter,
                                    choices=list(WorkerFilter), default=WorkerFilter.OPEN, metavar="open|closed|all")
             _ = child.add_argument("--all-parents", action="store_true", help="read saved dispatches for every parent")
-            _ = child.add_argument("--design-role", default="", help=argparse.SUPPRESS)
     answering = commands.add_parser("answer")
     _ = answering.add_argument("name")
     _ = answering.add_argument("--text", required=True)
@@ -4848,7 +4842,6 @@ def main(arguments: list[str] | None = None) -> int:
     _ = ending.add_argument("name", nargs="?", default="")
     _ = ending.add_argument("--session-dir", default="")
     _ = ending.add_argument("--parent", default="")
-    _ = ending.add_argument("--design-role", default="", help=argparse.SUPPRESS)
     adding = commands.add_parser("add")
     _ = adding.add_argument("role", choices=staff.WORKER_ROLES)
     _ = adding.add_argument("--name", default="")
@@ -4873,7 +4866,7 @@ def main(arguments: list[str] | None = None) -> int:
     _ = finishing.add_argument("--lock-fd", type=int, default=-1)
     _ = finishing.add_argument("--started-fd", type=int, default=-1)
     args = parser.parse_args(arguments, namespace=Arguments())
-    if args.command == "end" and not (args.name or args.design_role):
+    if args.command == "end" and not args.name:
         parser.error("end requires a worker name")
     if args.command in ("add", "assign"):
         if quota_state.no_worker_mode():
@@ -4906,21 +4899,7 @@ def main(arguments: list[str] | None = None) -> int:
             record = staff.local_snapshot()
             return _print_workers(list_all_workers(record, selection=args.selection, as_json=args.json), args.json, record)
         record = staff.snapshot()
-        if args.design_role:
-            claim = staff.DesignWorkerClaim.parse(args.design_role)
-            instance = design_roles.end_role(claim) if args.command == "end" else design_roles.recorded_role(claim)
-            lifecycle = instance.lifecycle
-            row = record.by_id(lifecycle.staff_id) if isinstance(lifecycle, design_roles.HeldWorker) else None
-            if args.command == "end" and row is None:
-                return ExitCode.OK
-            if row is not None:
-                owner = record.parent_of(row)
-                if owner is not None and base_kind(owner.kind) in ("unit", "showrunner") and args.command == "end":
-                    return end(owner.id, WorkerName.parse(row.name), expected_worker=row.id)
-            else:
-                owner = record.by_id(instance.parent) if isinstance(instance.parent, str) else None
-        else:
-            owner = record.by_id(StaffId(args.parent)) if args.parent else record.by_current_session(staff.runtime_id())
+        owner = record.by_id(StaffId(args.parent)) if args.parent else record.by_current_session(staff.runtime_id())
         if owner is None or base_kind(owner.kind) not in ("unit", "showrunner"):
             print(f"staff: caller: not opened: caller is not a unit or showrunner. {staff.ASTRA_REVIEW_HELP}", file=sys.stderr)
             return ExitCode.REFUSED

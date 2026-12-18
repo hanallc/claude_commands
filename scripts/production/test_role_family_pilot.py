@@ -20,8 +20,7 @@ from uuid import uuid4
 
 from scripts.accounts import accounts, moves, role_map, session_state
 from scripts.agents import member_launch, remote, restart, shutdown, shutdown_record, stop_resume
-from scripts.astra import astra_work, design_roles
-from scripts.astra.design_role_test_support import write_empty_binding_record
+from scripts.astra import astra_work
 from scripts.direct import assign
 from scripts.hooks import codex_hooks
 from scripts.hooks.test_codex_hooks import STUB
@@ -141,7 +140,6 @@ status.accounts.age_limit_seconds=45
         ]}), encoding="utf-8")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "HOME": str(self.root), "PATH": os.environ.get("PATH", os.defpath),
-            "DESIGN_ROLES_STATE": str(self.root / "held-designs"),
             "CONF_DIR": str(config), "STAFF_FILE": str(self.staff_file),
             "MODELS_CONFIG_FILE": str(self.registry), "MODELS_CONFIG_PUBLISH": "0", "MODELS_CONFIG_TIER_ONLY": "1",
             "XDG_STATE_HOME": str(self.root / "state"), "SHUTDOWN_STATE_DIR": str(self.root / "shutdown"),
@@ -154,7 +152,6 @@ status.accounts.age_limit_seconds=45
             "SESSION_FORMER_ROOT": str(self.root / "former-sessions"),
         }, clear=True)))
         _ = self.enterContext(patch.object(tempfile, "tempdir", str(self.root / "tmp")))
-        _ = self.enterContext(patch.object(design_roles, "designer_instructions", return_value="Read the pilot brief."))
         _ = self.enterContext(patch.object(conf, "_read_repository", side_effect=AssertionError("Repository config read.")))
         _ = self.enterContext(patch.object(role_map, "is_role_map_host", return_value=True))
         _ = self.enterContext(patch.object(role_map, "read_role_map", return_value=routes))
@@ -266,8 +263,6 @@ status.accounts.age_limit_seconds=45
         self.install_document_hooks()
         previous: list[str] = []
         sessions: set[str] = set()
-        binding = write_empty_binding_record(checkout)
-        original_binding = binding.read_bytes()
         roles: tuple[tuple[staff.DocumentJobRole, staff.WorkerRole], ...] = (
             ("designer", "astra-designer"), ("reviewer", "astra-reviewer"))
         profiles = tuple(replace(self.document_worker(role, worker_role, "claude", self.root / ".claude1"),
@@ -295,7 +290,6 @@ status.accounts.age_limit_seconds=45
             with self.subTest(role=role, family="codex"):
                 self.assert_document_job(checkout, role, name, "codex", previous, sessions)
         self.assertEqual(len(sessions), 4)
-        self.assertEqual(binding.read_bytes(), original_binding)
 
     def install_document_hooks(self) -> None:
         binary = self.root / "bin/codex"

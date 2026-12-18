@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import subprocess
 import tempfile
@@ -141,7 +143,7 @@ class PlannedTest(unittest.TestCase):
         with mock.patch.object(the_list, "records", return_value=[later, proposal]), \
                 mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())), \
                 mock.patch.object(old_changes, "merge_items", return_value=merges):
-            plan = old_changes.planned([])
+            plan = old_changes.planned([], old_changes.ListNames({Path("/repo"): "sdlc"}, "sdlc"))
         self.assertEqual([(row.item, row.merge, row.change) for row in plan.rows],
                          [("2579", "", "The prompt is centred.")])
         self.assertEqual(plan.skipped, {"no change: the item was a proposal": 1})
@@ -159,7 +161,7 @@ class PlannedTest(unittest.TestCase):
         with mock.patch.object(the_list, "records", return_value=[early, late, never]), \
                 mock.patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(())), \
                 mock.patch.object(old_changes, "merge_items", return_value={}):
-            plan = old_changes.planned([])
+            plan = old_changes.planned([], old_changes.ListNames({Path("/repo"): "sdlc"}, "sdlc"))
         self.assertEqual([(row.item, row.finished) for row in plan.rows],
                          [("283", datetime(2026, 12, 16, 13, 30, tzinfo=timezone.utc)), ("2651", None)])
         self.assertEqual(plan.skipped, {"no change: the item closed with no work": 1})
@@ -220,6 +222,26 @@ class OnMainCellTest(unittest.TestCase):
             self.assertEqual(list_page.on_main_cell(old_changes.WHOLE_ITEM, main), list_page.ON_MAIN)
             self.assertEqual(list_page.on_main_cell(f"2026-12-16 20:30 · {old_changes.WHOLE_ITEM}", main),
                              list_page.ON_MAIN)
+
+
+
+class OptionsTest(unittest.TestCase):
+    def test_the_repositories_and_the_default_list_come_from_the_options(self) -> None:
+        with mock.patch.object(old_changes, "run", return_value=[]) as run:
+            status = old_changes.main(["--production", "doc.md", "--repository", "~/one=alpha",
+                                       "--repository", "/two=beta", "--default-list", "gamma"])
+        self.assertEqual(status, 0)
+        self.assertEqual(run.call_args.args, (Path("doc.md"), old_changes.ListNames(
+            {Path("~/one").expanduser(): "alpha", Path("/two"): "beta"}, "gamma")))
+
+    def test_a_missing_option_or_a_pair_with_no_list_is_refused(self) -> None:
+        for arguments in (["--default-list", "gamma"], ["--repository", "/two=beta"],
+                          ["--repository", "/two", "--default-list", "gamma"]):
+            with (self.subTest(arguments=arguments), mock.patch.object(old_changes, "run") as run,
+                  contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stopped):
+                _ = old_changes.main(["--production", "doc.md", *arguments])
+            self.assertEqual(stopped.exception.code, 2)
+            run.assert_not_called()
 
 
 if __name__ == "__main__":

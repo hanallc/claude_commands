@@ -392,22 +392,10 @@ When you have no text for nate, end the turn with `—` alone.
 
 ---
 
-<HeldProductionDesign>
-Production design jobs start fresh by default.
-`assign.sh` and `/astra_review` use a held role only with `--resume`.
-`design_roles.py resume <instance_id> --prompt-file <file>` sends a brief directly to one held role.
-Use `assign.sh --role designer|reviewer --resume --document <path> --prompt <file>` or `/astra_review --resume <document>`.
-A held role keeps its native conversation across rounds, restarts and account moves.
-It uses a worker pane under the showrunner through `worker.py`.
-Configured `design_roles` models and explicit access policies apply. A writer needs an authorized
-production-design phase with exact output paths, baseline and reservation; until
-that phase exists, hold read-only roles only. New writing scope needs an idle
-rebind. Saved headed prompts and replies stay with the role; pending messages are
-added only to an authorized assignment. A busy, fenced or uncertain role blocks
-new work; never substitute a thread. Finish turns and unbind after reservation
-release; end only through the lifecycle. Existing DesignAuthority, DesignCheck,
-screenshot and visual acceptance duties remain.
-</HeldProductionDesign>
+<ProductionDesign>
+Start a fresh designer or reviewer job. Follow `docs/direct/ad_hoc_design_roles.md`.
+Keep the DesignAuthority, DesignCheck, screenshot and visual acceptance duties.
+</ProductionDesign>
 
 <ExecutionSteps>
 **EXECUTE IN ORDER:**
@@ -687,7 +675,7 @@ For each distinct user-visible result:
    `--unit`, and one `--old` per replaced live entry. When the merge has
    several results, pass `--separate-result` for every row. A row on hana's
    list uses the bare `C<n>` as its feature-log ID.
-   Other feature-log IDs retain the list name, such as `natedev/C3`.
+   Other feature-log IDs retain the list name, such as `<list>/C3`.
    The displayed review ID names the responsible showrunner and can differ from the feature-log ID.
 
 Several results get several rows. Internal-only work gets none; write
@@ -746,7 +734,7 @@ returns it to its unit.
    `scripts/feature_log/feature_log.py` to select projects, such as Hana and `~/.claude`. Other
    projects close out through `/validate_and_push`, so skip to step 2. The
    feature-log review ID remains bare `C<n>` on hana's list.
-   Other lists retain `<list>/C<n>`, using the list filename's showrunner, such as `natedev/C3`.
+   Other lists retain `<list>/C<n>`, using the list filename's showrunner.
    Use that stored ID even when the page displays a different responsible showrunner.
    A row with no proposal skips this step.
    - A landing row runs `add --review <id>`, or `supersede --review <id>` when
@@ -1019,7 +1007,7 @@ Use `cargo-berth sequence` for merge order.
    ships, and an approval only the user can give in a unit director's own
    session (a permission prompt, an action that cannot be undone). A unit's
    design choices and add-ons are yours (<Throughout/> → Designs and add-ons).
-6. **A block on the user is still yours** (user, 2026-10-03, after trunk sat
+6. **A block on the user is still yours** (user, 2026-10-03, after a showrunner sat
    13 hours overnight on one refused command). The user may be asleep or away,
    and units must keep working without them. On the first status check that shows a
    unit blocked on the user, do all of this in that turn:

@@ -35,7 +35,6 @@ from scripts.lib.groups_file_test_support import checked_groups_file, fixture_gr
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.agents import detached_run_process, detached_runs, restart_support, stop_resume, worker_lifecycle
 from scripts.agents import pane_record
-from scripts.astra import astra_roles
 from scripts.herdr import herdr_types, pane_launch
 from scripts.accounts import accounts, role_map, worker_names
 from scripts.accounts.nix_env_fake import installed_program
@@ -2467,62 +2466,6 @@ class WorkerCommandTests(unittest.TestCase):
                 self.assertNotIn(opened.pane, self.fixture.world.locations)
                 self.assertEqual(errors.getvalue(), "")
 
-    def test_held_astra_dispatch_skips_an_inherited_ended_run(self) -> None:
-        parent = self.fixture.parent
-        ended = self.run_dir.with_name("a-ended")
-        ended.mkdir()
-        ended_state = ended / unit_runs.STATE_FILE
-        earlier = self.fixture.worker("earlier-reviewer")
-        _ = ended_state.write_text(json.dumps({unit_runs.OWNER_FIELD: parent.id, "status": "completed", "finished_at": 1,
-            "pass": {earlier.name: {"worker_id": earlier.id, "instance_id": "earlier-pass", "status": "completed"}}}))
-        before = ended_state.read_bytes()
-        _ = staff.set_run(parent.id, staff.OpenRun(ended))
-        idle = self.fixture.worker("idle-reviewer")
-        router = PaneCommandRouter()
-        router.setup(self, self.fixture.root)
-
-        arguments = ["--role", "review", "--target", "durable-design-role", "--policy", "astra-reviewer",
-            "--parent", str(parent.id), "--to", "held-reviewer", "--phase", "8", "--session-dir", str(self.run_dir),
-            "--prompt", str(self.prompt), "--reply-file", str(self.reply)]
-        environment = dict(os.environ, UNIT_RUN_DIR=str(ended), ROSTER_RUN_ROOT=str(self.run_dir.parent))
-        with self.fixture.world.process_starts():
-            result = invoke_cli(assign, assign.main, arguments, environment, self.fixture.root)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "submitted")
-        self.assertEqual(self.fixture.world.requests[-1][2]["UNIT_RUN_DIR"], str(self.run_dir))
-        reviewer, = (row for row in staff.find(kind="worker", parent=parent.id) if row.name == "held-reviewer")
-        self.assertEqual(worker_panes.worker_pass(reviewer, self.run_dir)["status"], "active")
-        with patch.dict(os.environ, environment):
-            directories = worker_panes.worker_run_directories(staff.snapshot())
-            self.assertEqual(worker_panes.worker_run(earlier), ended)
-        self.assertEqual(directories.by_worker[idle.id][0], self.run_dir)
-        self.assertEqual(directories.by_worker[earlier.id][0], ended)
-        self.assertEqual(ended_state.read_bytes(), before)
-
-    def test_held_astra_dispatch_uses_the_explicit_run_when_two_runs_are_open(self) -> None:
-        parent = self.fixture.parent
-        run = self.run_dir.with_name("z-explicit")
-        run.mkdir()
-        _ = (run / unit_runs.STATE_FILE).write_bytes((self.run_dir / unit_runs.STATE_FILE).read_bytes())
-        ended = self.run_dir.with_name("a-ended")
-        ended.mkdir()
-        _ = (ended / unit_runs.STATE_FILE).write_text(json.dumps({unit_runs.OWNER_FIELD: parent.id,
-            "status": "completed", "finished_at": 1}))
-        router = PaneCommandRouter()
-        router.setup(self, self.fixture.root)
-
-        arguments = ["--role", "review", "--target", "durable-design-role", "--policy", "astra-reviewer",
-            "--parent", str(parent.id), "--to", "held-reviewer", "--phase", "8", "--session-dir", str(run),
-            "--prompt", str(self.prompt), "--reply-file", str(self.reply)]
-        environment = dict(os.environ, UNIT_RUN_DIR=str(ended), ROSTER_RUN_ROOT=str(run.parent))
-        with self.fixture.world.process_starts():
-            result = invoke_cli(assign, assign.main, arguments, environment, self.fixture.root)
-
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.fixture.world.requests[-1][2]["UNIT_RUN_DIR"], str(run))
-        reviewer, = staff.snapshot().find(kind="worker", parent=parent.id)
-        self.assertEqual(worker_panes.worker_pass(reviewer, run)["status"], "active")
-
     def test_dispatch_restarts_a_worker_from_another_run(self) -> None:
         opened = self.opened()
         world = self.fixture.world
@@ -2576,48 +2519,6 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertIn("run is not owned by", errors.getvalue())
         self.assertEqual(self.fixture.world.launches, [])
         self.assertEqual(self.agent.submitted, [])
-
-    def test_durable_launch_refuses_a_run_owned_by_another_parent(self) -> None:
-        parent = self.fixture.parent
-        foreign = staff.snapshot().parent_of(parent)
-        assert foreign is not None
-        run = self.run_dir.with_name("foreign-review")
-        run.mkdir()
-        state = unit_runs.read_run_fields(self.run_dir)
-        _ = (run / unit_runs.STATE_FILE).write_text(json.dumps({**state, unit_runs.OWNER_FIELD: foreign.id}))
-        target = worker_panes.DurableDesignRole(parent.id, staff.WorkerName.parse("held-reviewer"),
-                                              "astra-reviewer", worker_panes.DispatchRun(run))
-        result = worker.launch(target, worker_panes.launch_policy(target.role))
-
-        self.assertEqual(result, worker_panes.AdmissionRefused(f"{run}: the run is not owned by {parent.id}"))
-        self.assertEqual(self.fixture.world.launches, [])
-
-    def test_durable_launch_refuses_an_ended_run(self) -> None:
-        parent = self.fixture.parent
-        run = self.run_dir.with_name("ended-review")
-        run.mkdir()
-        state = unit_runs.read_run_fields(self.run_dir)
-        _ = (run / unit_runs.STATE_FILE).write_text(json.dumps({**state, "status": "completed", "finished_at": 1}))
-        target = worker_panes.DurableDesignRole(parent.id, staff.WorkerName.parse("held-reviewer"),
-                                              "astra-reviewer", worker_panes.DispatchRun(run))
-        result = worker.launch(target, worker_panes.launch_policy(target.role))
-
-        self.assertEqual(result, worker_panes.AdmissionRefused(f"{run}: the run has ended dispatch admission"))
-        self.assertEqual(self.fixture.world.launches, [])
-
-    def test_durable_launch_refuses_a_run_without_an_owner(self) -> None:
-        parent = self.fixture.parent
-        run = self.run_dir.with_name("ownerless-review")
-        run.mkdir()
-        state = unit_runs.read_run_fields(self.run_dir)
-        del state[unit_runs.OWNER_FIELD]
-        _ = (run / unit_runs.STATE_FILE).write_text(json.dumps(state))
-        target = worker_panes.DurableDesignRole(parent.id, staff.WorkerName.parse("held-reviewer"),
-                                              "astra-reviewer", worker_panes.DispatchRun(run))
-        result = worker.launch(target, worker_panes.launch_policy(target.role))
-
-        self.assertEqual(result, worker_panes.AdmissionRefused(f"{run}: the run is not owned by {parent.id}"))
-        self.assertEqual(self.fixture.world.launches, [])
 
     def test_explicit_start_keeps_working_worker_on_policy_and_family_changes(self) -> None:
         for family in ("codex", "claude"):
@@ -2831,34 +2732,6 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertIn("DONE ", self.reply.read_text())
         self.assertEqual((self.prompt.read_bytes(), self.prompt.stat().st_mtime_ns), before)
         self.assertNotIn("--until", self.agent.submitted[0][1])
-        for summary in ("", str(self.run_dir / "durable-reply.md")):
-            with self.subTest(durable_summary=summary):
-                name = "reviewer-default" if not summary else "reviewer-summary"
-                identities: list[str] = []
-                for round_number in (1, 2):
-                    prompt = self.prompt.with_name(f"{name}-{round_number}.md")
-                    atomic_file.write_text_atomic(prompt, f"Review round {round_number}.")
-                    destination = Path(summary).with_name(f"reply-{name}-{round_number}.md") if summary else prompt.with_name(prompt.stem + "_reply.txt")
-                    args = assign.Arguments(target="durable-design-role", parent=str(self.fixture.parent.id),
-                        to=name, policy="astra-reviewer", prompt=str(prompt), reply_file=str(destination) if summary else "",
-                        session_dir=str(self.run_dir), phase="8")
-                    router = PaneCommandRouter()
-                    with (patch.object(subprocess, "run", side_effect=router.run),
-                          patch.object(sys, "argv", ["assign.py", "--prompt", str(prompt)])):
-                        self.assertIs(assign.execute_durable(args), worker.DispatchSubmission.SUBMITTED)
-                    pane = self.agent.submitted[-1][0]
-                    row = self.agent.row(pane)
-                    identities.append(row.current_session)
-                    self.assertEqual(router.recorder_commands, [])
-                    self.assertFalse(destination.exists())
-                    self.assertEqual(worker_panes.worker_pass(row, self.run_dir)["status"], "active")
-                    self.assertEqual(self.finish(name), turn_end.TurnOutcome.DONE)
-                    self.assertIn(self.agent.final, destination.read_text())
-                    self.assertTrue(progress_history.reply_completed(self.run_dir, destination))
-                    self.assertEqual(worker_panes.worker_pass(row, self.run_dir)["status"], "completed")
-                    self.assertEqual(staff.snapshot().by_id(row.id), row)
-                    self.assertNotIn(pane, self.fixture.world.locations)
-                self.assertEqual(identities[0], identities[1])
 
     def test_no_initial_transcript_needs_no_compaction(self) -> None:
         current = self.opened("compact-new")
@@ -9842,9 +9715,7 @@ class WorkerCommandTests(unittest.TestCase):
         for pending in ("finished and delivered", "legacy finish at the preceding second"):
             with self.subTest(pending=pending):
                 self.check_end_with_delivered_result(pending)
-        for failure in ("notice send fails", "role release fails"):
-            with self.subTest(failure=failure):
-                self.check_end_retries_completion(failure)
+        self.check_end_retries_completion()
         with self.subTest(pending="delivered STOPPED notice after restore"):
             self.check_end_after_delivered_stop(late_done=False)
         with self.subTest(pending="verified late DONE after restore"):
@@ -9998,38 +9869,33 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertNotIn(pane, self.fixture.world.locations)
         self.assertIs(worker_lifecycle.read_json_object(path).get("completion_pending"), False)
 
-    def check_end_retries_completion(self, failure: str) -> None:
-        role_failure = failure == "role release fails"
+    def check_end_retries_completion(self) -> None:
         parent = self.fixture.parent.id
-        name = staff.WorkerName.parse("held-role" if role_failure else "pending-notice")
-        role = "private-role" if role_failure else ""
+        name = staff.WorkerName.parse("pending-notice")
         self.agent.finish_after = 1
-        actions = progress_history.CompletionActions(held_role=role)
         self.assertIs(worker.dispatch(parent, name, "impl", self.prompt,
             session_dir=self.run_dir, slot="impl", phase="8", kind="impl",
-            launcher_command=["assign.sh"], reply=self.reply, completion_actions=actions),
+            launcher_command=["assign.sh"], reply=self.reply),
             worker.DispatchSubmission.SUBMITTED)
         pane, _ = self.agent.submitted[-1]
         row = self.agent.row(pane)
         self.agent.complete(pane)
-        if not role_failure:
-            self.agent.notice_failures = 1
+        self.agent.notice_failures = 1
         notices = len(self.agent.notices)
-        with (patch.object(astra_roles, "release", side_effect=(OSError("role release failed"), None)) as release,
+        with (
               patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
               patch("scripts.production.staff_sources.require_worker_stopped"),
               redirect_stderr(io.StringIO()) as errors):
             self.assertEqual(worker.end(parent, name), worker.ExitCode.KEPT)
-            self.assertIn("role release failed" if role_failure else "director message failed", errors.getvalue())
+            self.assertIn("director message failed", errors.getvalue())
             self.assertIsNotNone(staff.by_id(row.id))
-            self.assertEqual(pane in self.fixture.world.locations, not role_failure)
+            self.assertIn(pane, self.fixture.world.locations)
             passed = worker_panes.worker_pass(row, self.run_dir)
             self.assertEqual(passed["status"], "completed")
             completion = progress_history.hook_completion(passed)
             assert isinstance(completion, progress_history.HookCompletion)
             self.assertFalse(completion.finished)
             self.assertEqual(worker.end(parent, name), worker.ExitCode.OK)
-            self.assertEqual(release.call_args_list, [call(role), call(role)] if role_failure else [])
         self.assertIsNone(staff.by_id(row.id))
         self.assertNotIn(pane, self.fixture.world.locations)
         self.assertEqual(sum(": done; reply " in notice for notice in self.agent.notices[notices:]), 1)

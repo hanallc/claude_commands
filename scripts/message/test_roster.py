@@ -41,9 +41,6 @@ from scripts.production.staff_test_support import (
     isolated_staff_file, private_publication_peer, production_membership, unit_membership, showrunner_relationship, showrunner_launch,
     fixture_worker, fixture_runtime_id, fixture_session, recorded_unit, fixture_member, recorded_showrunner,
 )
-from scripts.astra import design_roles
-from scripts.astra.design_role_test_support import designer_fixture
-from scripts.astra.design_role_test_support import write_empty_binding_record
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.socket_test_support import short_socket_directory
@@ -203,8 +200,6 @@ class RosterTests(unittest.TestCase):
             "HERDR_PANE_RECORD_DIR": str(self.root / "pane-records"),
             "ROSTER_PS_FIXTURE": str(self.ps_state),
             "PROCESS_TABLE_PS": f"cat {self.ps_state}",
-            "DESIGN_ROLES_STATE": str(self.root / "design-roles"),
-            "DESIGN_OWNERSHIP_STATE": str(self.root / "design-ownership"),
         }
         environment_patch = cast(
             AbstractContextManager[object],
@@ -894,82 +889,6 @@ class RosterTests(unittest.TestCase):
         self.assertEqual(len(lines), 1)
         self.assertTrue(lines[0].startswith(f"test_unit {unit.name} ["), lines[0])
 
-    def test_durable_role_roster_uses_holder_reach_after_its_run_folder_is_gone(self) -> None:
-        member = designer_fixture(unit_membership("alpha", "unit-one").id,
-                                  "lasting-astra-designer", self.root / "codex-home")
-        design = design_roles.HeldDesign(design_roles.DesignPlacement("00000000-0000-4000-8000-000000000046", "fixture-host", 2),
-            "fixture-repo", str(self.root / "checkout"), str(self.root / "checkout/design.md"), "design",
-            "2026-10-21T12:00:00+00:00", design_roles.DesignUnbound(),
-            (design_roles.RoleInstance("designer", "lasting-astra-designer", design_roles.RoleOpen(member.id)),
-             design_roles.RoleInstance("reviewer", "lasting-reviewer-alias", design_roles.RoleNotOpened())))
-        design_roles._save(design)  # pyright: ignore[reportPrivateUsage]
-        design_folder = design_roles.design_directory(design.placement.design_id)
-        found = self._entries()
-        entry = found["lasting-astra-designer"]
-        self.assertEqual(entry.thread, roster.CodexThread(member.current_session))
-        self.assertEqual(entry.role, "astra-designer")
-        self.assertEqual(entry.director, roster.UnderDirector("unit-one", "unit-one", "session:17e44ec4-3e24-5ae1-b10d-5cf30de9455b"))
-        self.assertEqual(entry.assignment, roster.HeldDesignRole("designer", str(design_folder)))
-        self.assertIsInstance(entry.reach, roster.CannotReceiveMessages)
-        self.assertEqual(sum(row.thread == roster.CodexThread(member.current_session) for row in found.values()), 1)
-
-    def test_durable_role_keeps_its_fixed_worker_after_a_rename_and_name_reuse(self) -> None:
-        parent = unit_membership("alpha", "unit-one")
-        checkout = self.root / "checkout"
-        parent = staff.set_worktree(parent.id, staff.PresentWorktree("fixture-host", checkout), expected=parent.worktree)
-        original = designer_fixture(parent.id, "held-designer", self.root / "codex-home")
-        design = design_roles.HeldDesign(
-            design_roles.DesignPlacement("00000000-0000-4000-8000-000000000047", "fixture-host", 1),
-            "fixture-repo", str(self.root / "checkout"), str(self.root / "checkout/design.md"), "design",
-            "2026-10-21T12:00:00+00:00", design_roles.DesignUnbound(),
-            (design_roles.RoleInstance("designer", original.name, design_roles.RoleOpen(original.id)),
-             design_roles.RoleInstance("reviewer", "held-reviewer", design_roles.RoleNotOpened())),
-            checkout=design_roles.UnitCheckout(parent.id))
-        save = cast(Callable[[design_roles.HeldDesign], None], getattr(design_roles, "_save"))
-        save(design)
-        with mock.patch.object(herdr.Herdr, "retitle_row", return_value=True):
-            renamed = staff.rename(original.id, "renamed-designer")
-        replacement = fixture_worker(original.name, parent.id,
-                                     runtime_id=fixture_runtime_id("replacement-held-designer"),
-                                     backend=staff.CodexBackend(self.root / "codex-home"))
-        destination = self.root / "moved-checkout"
-        _ = staff.set_worktree(parent.id, staff.PresentWorktree("fixture-host", destination), expected=parent.worktree)
-        found = roster.roster(os.environ, roster.ThisMachine())
-        entries = [entry for entry in found.entries if entry.role == "astra-designer" and entry.name == renamed.name]
-        self.assertEqual(found.warnings, [])
-        self.assertEqual(len(entries), 1)
-        self.assertEqual(entries[0].name, renamed.name)
-        self.assertEqual(entries[0].thread, roster.CodexThread(renamed.current_session))
-        self.assertEqual(entries[0].cwd, str(destination))
-        self.assertNotEqual(entries[0].thread, roster.CodexThread(replacement.current_session))
-        self.assertEqual(sum(entry.thread == roster.CodexThread(renamed.current_session) for entry in found.entries), 1)
-
-    def test_durable_role_roster_uses_its_snapshot_and_keeps_the_reviewer(self) -> None:
-        identifier = "00000000-0000-4000-8000-000000000048"
-        parent = unit_membership("alpha", "unit-one").id
-        claim = staff.DesignWorkerClaim(identifier, "designer")
-        designer = staff.ensure_worker(staff.native_id(fixture_runtime_id("pending-designer")), "pending-designer", parent,
-                                       design_claim=claim)
-        reviewer = designer_fixture(parent, "active-reviewer", self.root / "codex-home")
-        design = design_roles.HeldDesign(
-            design_roles.DesignPlacement(identifier, "fixture-host", 1), "fixture-repo",
-            str(self.root / "checkout"), str(self.root / "checkout/design.md"), "design",
-            "2026-10-21T12:00:00+00:00", design_roles.DesignUnbound(),
-            (design_roles.RoleInstance("designer", designer.name,
-                                       design_roles.RoleNotOpened("pane-start", "outcome_unknown"), parent=parent),
-             design_roles.RoleInstance("reviewer", reviewer.name, design_roles.RoleOpen(reviewer.id), parent=parent)))
-        design_roles._save(design)  # pyright: ignore[reportPrivateUsage]
-        membership = staff.snapshot()
-        membership = replace(membership, rows=tuple(row for row in membership.rows if row.id != designer.id))
-        self.assertEqual(membership.design_workers[claim], designer.id)
-
-        with mock.patch.object(staff, "authority_snapshot", side_effect=AssertionError("read staff again")):
-            found = roster.roster(os.environ, roster.ThisMachine(), membership=membership)
-        self.assertEqual(found.warnings, [])
-        entries = [entry for entry in found.entries if isinstance(entry.assignment, roster.HeldDesignRole)]
-        self.assertEqual([(entry.role, entry.thread) for entry in entries],
-                         [("astra-reviewer", roster.CodexThread(reviewer.current_session))])
-
     def test_every_role_and_status_is_returned_with_its_relationships(self) -> None:
         entries = self._entries()
         machine = roster.machine_name()
@@ -1590,8 +1509,7 @@ class RosterTests(unittest.TestCase):
                 self.assertEqual(decoded.reach, roster.Messageable("worker:run/fixed-address"))
 
 
-    def test_bad_durable_binding_leaves_a_named_peer_send_quiet(self) -> None:
-        _ = write_empty_binding_record(self.root)
+    def test_named_peer_send_is_quiet(self) -> None:
         peer = self._entry('natedev', 'freestanding', 'session:peer-session')
         os.environ['SSH_SNAPSHOT'] = roster.RosterSnapshot(roster.Roster([peer], [])).encode()
         output, errors = io.StringIO(), io.StringIO()
@@ -1614,56 +1532,6 @@ class RosterTests(unittest.TestCase):
         forwarded = cast(send.Message, deliver.call_args.args[0])
         self.assertEqual(forwarded.to, 'staff:peer-session')
         self.assertEqual(forwarded.text, 'owner update')
-
-    def test_durable_warnings_survive_snapshots_and_do_not_change_roster_exit_status(self) -> None:
-        runner = fixture_member("showrunner", name="alpha")
-        _ = staff.rename(runner.id, "runner")
-        bad = write_empty_binding_record(self.root)
-        for row, reason in (("invalid-repository", "missing or invalid repository"),
-                            ("missing-owner", "checkout owner is absent: missing-owner")):
-            with self.subTest(row=row):
-                if row == "missing-owner":
-                    fields = cast(dict[str, object], json.loads(bad.read_text()))
-                    del fields["repository"]
-                    fields["repository_owner"] = "missing-owner"
-                    fields["document"] = "broken-design.md"
-                    fields["binding"] = {"kind": "DesignUnbound"}
-                    _ = bad.write_text(json.dumps(fields))
-                code, output, errors = self._run_main('--json')
-                self.assertEqual(code, 0, errors)
-                report = cast(dict[str, object], json.loads('\n'.join(output)))
-                self.assertEqual(report['problems'], [])
-                self.assertEqual(report['warnings'], [f'durable role {bad}: {bad}: worker state unreadable: {reason}'])
-                self.assertEqual(errors, [f'could not read: warning: durable role {bad}: {bad}: worker state unreadable: {reason}'])
-                result = roster.roster(os.environ, roster.ThisMachine())
-                self.assertIn("runner", {entry.name for entry in result.entries})
-                decoded = roster.RosterSnapshot.decode(roster.RosterSnapshot(result).encode()).result
-                self.assertEqual(decoded.warnings, result.warnings)
-                self.assertEqual(decoded.problems, [])
-
-    def test_worker_titles_use_worker_parents_and_fall_back_when_the_design_is_unreadable(self) -> None:
-        design_id = "00000000-0000-4000-8000-000000000099"
-        unit = unit_membership("sdlc", "roles")
-        runner = showrunner_relationship("sdlc")
-        directory = str(design_roles.design_directory(design_id))
-        for parent, prefix in ((unit, "sdlc · roles"), (runner, "sdlc")):
-            designer = fixture_worker("design-address", parent.id)
-            reviewer = fixture_worker("review-address", parent.id)
-            design = design_roles.HeldDesign(design_roles.DesignPlacement(design_id, "fixture-host", 1),
-                "fixture-repo", str(self.root), str(self.root / "design.md"), "design",
-                "2026-10-21T12:00:00+00:00", design_roles.DesignUnbound(),
-                (design_roles.RoleInstance("designer", "design-address", design_roles.RoleOpen(designer.id)),
-                 design_roles.RoleInstance("reviewer", "review-address", design_roles.RoleOpen(reviewer.id))))
-            design_roles._save(design)  # pyright: ignore[reportPrivateUsage]
-            for held_role, name, job in (("designer", "design-address", "designer"),
-                                         ("reviewer", "review-address", "design reviewer")):
-                with self.subTest(parent=parent, role=held_role):
-                    shown = roster.worker_shown_name(directory, name, {"held_design_id": design_id, "held_role": held_role})
-                    self.assertEqual(shown.render(), f"{prefix} · {job}")
-                    self.assertEqual(shown.address, name)
-        _ = (design_roles.design_directory(design_id) / "design.json").write_text("broken JSON")
-        self.assertEqual(roster.worker_shown_name(directory, "review-address", {
-            "held_design_id": design_id, "held_role": "reviewer"}).render(), "review-address")
 
     def test_docless_row_keeps_repeated_worker_title_reads_silent(self) -> None:
         showrunner = fixture_member("showrunner", name="docless")
@@ -1696,46 +1564,6 @@ class RosterTests(unittest.TestCase):
         rows[0]["role"] = "unknown organization"
         with self.assertRaises(ValueError):
             _ = roster.RosterSnapshot.decode(json.dumps(document))
-
-    def test_held_design_roles_keep_jobs_json_and_legacy_snapshot_identity(self) -> None:
-        run_dir = str(self.root / "held-design")
-        base = replace(self._entry("unrelated-name", "worker", "worker:held/arbitrary", kind="codex"),
-                       showrunner=roster.ProductionWithoutRunningShowrunner("sdlc"),
-                       director=roster.UnderDirector("roles", "director", "session:director"))
-        entries = [
-            replace(base, role="astra-designer", name="design-address",
-                    assignment=roster.HeldDesignRole("designer", run_dir),
-                    reach=roster.Messageable("worker:held/design-address"),
-                    thread=roster.CodexThread("design-thread")),
-            replace(base, role="astra-reviewer", name="review-address",
-                    assignment=roster.HeldDesignRole("reviewer", run_dir),
-                    reach=roster.Messageable("worker:held/review-address"),
-                    thread=roster.CodexThread("review-thread")),
-        ]
-        document = cast(dict[str, object], json.loads(roster.RosterSnapshot(roster.Roster(entries, [])).encode()))
-        rows = cast(list[dict[str, object]], document["entries"])
-        for index, job in enumerate(("designer", "design reviewer")):
-            with self.subTest(job=job):
-                expected = entries[index]
-                self.assertEqual(roster.shown_name(expected).render(), f"sdlc · roles · {job}")
-                restored = roster.RosterSnapshot.decode(json.dumps(document)).result.entries[index]
-                self.assertEqual(restored, expected)
-                # A pre-change snapshot uses WorkerAssignment for the same held role.
-                rows[index]["assignment"] = {"tag": "WorkerAssignment", "slot_role": expected.role,
-                                             "session_dir": run_dir}
-                legacy = roster.RosterSnapshot.decode(json.dumps(document)).result.entries[index]
-                self.assertEqual(legacy, expected)
-
-        with mock.patch.object(roster, "roster", return_value=roster.Roster(entries, [])):
-            result, lines, errors = self._run_main("--json")
-        self.assertEqual((result, errors), (0, []))
-        rendered = cast(dict[str, object], json.loads("\n".join(lines)))
-        flat = cast(list[dict[str, object]], rendered["entries"])
-        for row, expected, job in zip(flat, entries, ("designer", "design reviewer"), strict=True):
-            self.assertEqual((row["name"], row["role"], row["slot_role"], row["session_dir"]),
-                             (expected.name, expected.role, expected.role, run_dir))
-            self.assertEqual(row["address"], f"worker:held/{expected.name}")
-            self.assertEqual(row["shown_name"], f"sdlc · roles · {job}")
 
     def test_own_production_and_unit_are_not_links_to_blank_sessions(self) -> None:
         entries = self._entries()
@@ -3252,7 +3080,6 @@ class CodexHolderLabelsTests(unittest.TestCase):
             "HERDR_BIN": str(SCRIPTS / "herdr/fake_herdr.py"),
             "ROSTER_CODEX_SOCKET": str(self.root / "no-daemon.sock"),
             "HERDR_PANE_RECORD_DIR": str(self.root / "pane-records"),
-            "DESIGN_ROLES_STATE": str(self.root / "design-roles"),
             "FAKE_HERDR_RESPONSES": str(self.root / "herdr.json"),
             "FAKE_HERDR_LOG": str(self.root / "herdr.log"),
         }

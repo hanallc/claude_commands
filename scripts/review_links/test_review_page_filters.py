@@ -129,7 +129,7 @@ class ReviewPageTests(ReviewPageFixture):
                                      [('Unit', unit.name), ('Showrunner', lead.name), ('Producer', producer.name)])
 
     def test_for_you_owner_leaves_service_keys_and_combined_rebuild_labels_unresolved(self) -> None:
-        cases: tuple[tuple[Literal['action', 'rebuild'], str], ...] = (('action', 'aws-unit'), ('rebuild', 'alice, bob'))
+        cases: tuple[tuple[Literal['action', 'rebuild'], str], ...] = (('action', PRICE_READ_REQUESTER), ('rebuild', 'alice, bob'))
         for kind, label in cases:
             with self.subTest(kind=kind):
                 member = replace(self.fixture.unit, name=label)

@@ -26,6 +26,18 @@ from scripts.message.send_test_support import (
 
 
 class SendTests(SendFixture):
+    def test_keyed_claim_and_acceptance_read_the_sender_start_once(self) -> None:
+        at = send.now()
+        key = "claim-owner"
+        message = send.Message("session:one", "Sender", "", "Notice", key)
+        recipient = send.StableRecipient(message.to)
+        with (mock.patch.object(send, "OWN_PROCESS_START", dict[int, process_start.Started]()),
+              mock.patch.object(process_start, "process_start", wraps=process_start.process_start) as read):
+            self.assertIsInstance(send.claim(message, recipient, None, at, delivery_limit=30), send.ClaimGranted)
+            send.accept_sent(key, recipient.value, at)
+            read.assert_called_once_with(os.getpid())
+        self.assertNotIn(recipient.value, send.pending_deliveries(send.read_key_states()[key]))
+
     def test_a_rejected_mailbox_replay_clears_its_claim_and_preserves_author_ids(self) -> None:
         self.check_managed_replay(timeout=False)
 

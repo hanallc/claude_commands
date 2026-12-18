@@ -95,7 +95,7 @@ _ENTRY_MODULES: Final = frozenset({
     "scripts.agents.pane_record", "scripts.agents.remote", "scripts.agents.shutdown_record",
     "scripts.agents.staff_record", "scripts.agents.stop_results", "scripts.agents.worker_lifecycle",
     "scripts.alerts", "scripts.alerts.registry", "scripts.alerts.switch", "scripts.astra",
-    "scripts.astra.astra_work", "scripts.astra.design_roles", "scripts.berth", "scripts.berth.work_order",
+    "scripts.astra.astra_work", "scripts.berth", "scripts.berth.work_order",
     "scripts.build_queue", "scripts.build_queue.admission_jobs", "scripts.build_queue.snapshot_codec",
     "scripts.buildlog", "scripts.buildlog.parse", "scripts.buildlog.repository", "scripts.buildlog.store",
     "scripts.buildlog.treekey", "scripts.direct", "scripts.direct.assign", "scripts.direct.assign_gate",
@@ -162,7 +162,7 @@ START_MODULES: Final = (_ENTRY_MODULES - {"scripts.direct.progress_history"}) | 
     "scripts.mac_test", "scripts.mac_test.claim_state", "scripts.mac_test.mirror_root",
 })
 FINISH_MODULES: Final = _ENTRY_MODULES | {
-    "scripts.astra.astra_roles", "scripts.build_hold.override_guard", "scripts.build_hold.shared_state_defaults",
+    "scripts.build_hold.override_guard", "scripts.build_hold.shared_state_defaults",
     "scripts.lint.style_review", "scripts.lib.process_stat", "scripts.lib.run_result",
 }
 # result_text reads the no-tests prefix from run_result.

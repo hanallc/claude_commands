@@ -748,7 +748,7 @@ unit.director=flex
         roles = registry_rows.parse_registry(self.registry.read_text())["roles"]
         self.assertEqual(roles["showrunner"], f"codex:sol:high, {previous}")
 
-    def test_set_model_workers_updates_held_design_defaults(self) -> None:
+    def test_set_model_workers_updates_document_defaults(self) -> None:
         _ = self.registry.write_text(REGISTRY)
         FakeHerdr.calls.clear()
         designer = replace(self.member("designer", "worker"), role=staff.KnownWorkerRole("astra-designer"))

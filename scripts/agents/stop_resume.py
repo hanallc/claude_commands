@@ -2235,13 +2235,13 @@ def _stop_recorded(session: str, kind: str = "", *,
     return result
 
 
-def request_document_job_stop(active: staff.ActiveDocumentJob) -> None:
-    """Record a stop request without waiting for the pane."""
-    from scripts.astra import astra_work
-
-    request = astra_work.document_job_stop_path(active.binding.job_id)
-    request.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    write_text_atomic(request, active.owner.native_session + "\n", new_file_mode=0o600)
+def stop_document_client(active: staff.ActiveDocumentJob) -> None:
+    """Stop only the native client during an account move."""
+    staff.require_current_owner(active.owner)
+    result = _stop(active.owner.native_session, active.owner.family, exact_native=True)
+    if not isinstance(result, (Stopped, NotRunning)):
+        reason = result.reason if isinstance(result, StopFailed) else "The document client is missing."
+        raise ValueError(f"{reason} {staff.DOCUMENT_JOB_STAFF_HELP}")
 
 
 def stop_document_job(record: StaffSnapshot, row: StaffRow) -> StopResult:
@@ -3264,7 +3264,7 @@ def _resume_from_names(session: str, names: LaunchNames, *, why: str, to: str | 
         member = matches[0]
         if member.is_document_worker:
             return ResumeFailed(session, "a fresh document job cannot resume as a continuing worker\n" +
-                                "Use `--resume` only for held roles. Run `/astra_review --retry <run folder>` or repeat the original `assign.sh` request with the same request ID.")
+                                "Run `/astra_review --retry <run folder>` or repeat the original `assign.sh` request with the same request ID.")
         if isinstance(member.worktree, staff.RemovedWorktree):
             return ResumeFailed(session, f"{member.name} is retired. Use agents retire {member.id} to remove the record.")
         machine = member_machine(member)
@@ -6767,7 +6767,6 @@ def _load_batch_modules() -> None:
         "scripts.agents.restart",
         "scripts.production.worker",
         "scripts.agents.inventory",
-        "scripts.astra.design_roles",
         "scripts.herdr.turn_end",
         "scripts.direct.assign",
         "scripts.direct.remove_run_scratch",

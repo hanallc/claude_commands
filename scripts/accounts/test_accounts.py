@@ -62,7 +62,7 @@ from scripts.production.staff_test_support import (
     StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, isolated_staff_file, private_publication_peer,
 )
 from scripts.agents import stop_resume
-from scripts.agents import remote, restart, stop_results, worker_lifecycle
+from scripts.agents import remote, stop_results, worker_lifecycle
 from scripts.agents.test_support import write_machine_config
 from scripts.accounts import pane_moves
 from scripts.message import codex_daemon, process_table, sessions
@@ -11462,47 +11462,6 @@ class PaneWorkerMoveTests(unittest.TestCase):
         before = (self.run_dir / "progress_history_state.json").read_bytes()
         progress_history.mark_pass_refused(self.run_dir, row.name)
         self.assertEqual((self.run_dir / "progress_history_state.json").read_bytes(), before)
-
-
-class PaneWorkerMoveLaunchTests(unittest.TestCase):
-    def test_member_account_move_keeps_saved_document_job_settings(self) -> None:
-        for role in ("designer", "reviewer"):
-            with self.subTest(role=role), ExitStack() as scope:
-                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests(test_roles=True))
-                name = f"i1716-00e4a339-6-{role}-move"
-                path = checked_groups_file(role_map.groups_file())
-                selections = cast(dict[str, object], json.loads(path.read_text()))
-                selections["test"] = {"claude": "claude2"}
-                _ = path.write_text(json.dumps(selections))
-                identity = staff.native_id(fixture_runtime_id(name))
-                claim = staff.DesignWorkerClaim(identity, role)
-                row = staff.ensure_worker(identity, name, fixture.owner.id, design_claim=claim)
-                fixture.world.add(row, "w1:p1", family="claude", live=True)
-                dispatch_role = "astra-designer" if role == "designer" else "astra-reviewer"
-                fixture.dispatch(row, role=dispatch_role)
-                role_key = "designer" if role == "designer" else "design_reviewer"
-                current = staff.by_id(row.id)
-                assert current is not None
-                _ = write_registry(fixture.root / "conf/models.conf", {
-                    "roles": {"worker.implement": "codex:gpt-test:high",
-                              role_key: "codex:gpt-test:high, claude:opus:high"},
-                }, update=True)
-                source = {"CLAUDE_CONFIG_DIR": str(fixture.root / ".claude1")}
-                saved = ["--model", "sonnet", "--effort", "medium"]
-                with (patch.object(restart, "session_launch", return_value=("claude", source, saved)),
-                      patch.object(pane_moves, "_continue_pass", return_value=True)):
-                    result = pane_moves.move_worker(current, staff.snapshot(), "claude2", "", fixture.run_dir)
-                self.assertIsInstance(result, stop_results.ClaudeUp, result)
-                (family, arguments, environment), = fixture.world.requests
-                self.assertEqual(family, "claude")
-                self.assertEqual(arguments[arguments.index("--resume") + 1], row.current_session)
-                self.assertEqual(arguments[arguments.index("--model") + 1], "sonnet")
-                self.assertEqual(arguments[arguments.index("--effort") + 1], "medium")
-                self.assertEqual(environment["CLAUDE_CONFIG_DIR"], str(fixture.root / ".claude2"))
-                moved = staff.by_id(row.id)
-                assert moved is not None
-                self.assertEqual(moved.role, staff.KnownWorkerRole(dispatch_role))
-                self.assertEqual((moved.current_session, moved.design_claim), (row.current_session, claim))
 
 
 class PickerTests(unittest.TestCase):

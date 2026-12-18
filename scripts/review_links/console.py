@@ -16,7 +16,7 @@ import sys
 from threading import Lock
 from time import monotonic
 from typing import Literal, NotRequired, TypedDict, cast
-from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.parse import unquote, urlencode, urlsplit, urlunsplit
 
 from scripts.accounts import accounts, moves, refusals
 from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows
@@ -44,7 +44,8 @@ REVIEW_PLACE_SCRIPT = review_legacy.SCRIPT + r"""function legacyReviewPlace(para
 }
 """
 ICON_NAMES = frozenset(("list-checks", "inbox", "hammer", "cloud", "server", "hard-drive", "image", "message-circle-question", "panel-left-close",
-                        "panel-left-open", "menu", "refresh-cw", "sparkle", "users", "search", "torus", "clapperboard", "bell", "plug"))
+                        "panel-left-open", "menu", "refresh-cw", "sparkle", "users", "search", "torus", "clapperboard", "bell", "plug",
+                        "hourglass"))
 SETTINGS_ICON = ('<svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
                  'stroke-width="1.8" stroke-linejoin="round"><path d="m9 3-.7 2.7-2 .9L3.8 6 2 9l1.9 1.9v2.2L2 15l1.8 3 '
                  '2.5-.6 2 .9L9 21h6l.7-2.7 2-.9 2.5.6 1.8-3-1.9-1.9v-2.2L22 9l-1.8-3-2.5.6-2-.9L15 3Z"/>'
@@ -952,6 +953,11 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
     entries.insert(position, f'<a class="nav-entry" href="{FOR_YOU_QUERY}" data-page="for-you" '
                    + f'data-url="{for_you_page.PAGE_PATH}" data-title="For you" aria-label="For you" hidden>'
                    + icon_svg("inbox") + '<span class="entry-label">For you</span><b data-for-you-count></b></a>')
+    if any(page.identity == "studio" and isinstance(page.destination, AvailablePage) for page in pages):
+        # The Go entry opens the Studio at its Go box. It is not a page, so the page code skips it.
+        entries.insert(position + 1, f'<a class="nav-entry" href="{GO_QUERY}" data-go-entry data-url="{GO_PLACE}" '
+                       + 'aria-label="Waiting for your Go" hidden>' + icon_svg("hourglass")
+                       + '<span class="entry-label">Go</span><b data-go-count></b></a>')
     content = (DOCUMENT.replace("<!-- ENTRIES -->", "\n".join(entries))
                .replace("/* New marks. */", page_frame.NEW_MARK_STYLE)
                .replace("/* Quota tokens. */", console_theme.QUOTA_TOKENS).replace("/* Shell tokens. */", SHELL_TOKENS)
@@ -990,9 +996,14 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
     return content.replace("/* Phone query */", PHONE_QUERY).encode("utf-8")
 
 
+GO_PLACE = page_frame.STUDIO_PAGE_PATH + "#go-requests"
+GO_QUERY = html.escape("?" + urlencode({"page": "studio", "at.studio": GO_PLACE}), quote=True)
+
+
 NAV_BADGES_SCRIPT = r'''
 function createNavBadges(showNavLabel){
  const entries=document.querySelectorAll('[data-page=for-you],[data-mobile-page=for-you]');
+ const goEntries=document.querySelectorAll('[data-go-entry]');
  const countKey='console.for-you.count';
  const actionFrame=()=>document.querySelector('iframe[data-console-page=for-you]:is(:not([hidden]),[data-clear-pending])');
  let count=0, fallbackCount=0, stale=false, reading=false, completionPending=false;
@@ -1040,6 +1051,15 @@ function createNavBadges(showNavLabel){
   quota.dataset.quotaLevel=alert.level;
   quota.innerHTML=quotaIcons[alert.level] || '';
  }
+ function drawGo(value){
+  if(!Number.isSafeInteger(value) || value<0) return;
+  for(const entry of goEntries){
+   entry.hidden=value===0;
+   entry.querySelector('[data-go-count]').textContent=String(value);
+   entry.setAttribute('aria-label','Waiting for your Go: '+value);
+  }
+  showNavLabel();
+ }
  const alertMark=document.getElementById('nav-alerts'),alertIcon=/* Alert icon. */ '';
  function drawAlerts(alert){
   if(!alertMark || !alert || !['none','warning','urgent'].includes(alert.level) || typeof alert.name!=='string') return;
@@ -1052,13 +1072,12 @@ function createNavBadges(showNavLabel){
   if(reading || document.visibilityState!=='visible') return;
   // The open page or its held Clear supplies the count.
   const readCount=!actionFrame(), own=source;
-  if(!readCount && !quota && !alertMark) return;
   const query=readCount ? (quota || alertMark ? '?view=console' : '') : '?view=badges';
   reading=true;completionPending=false;
   try{
    const response=await fetch('/console/for-you.json'+query,{cache:'no-store'});
    const value=await response.json();
-   drawQuota(value?.accounts_quota);drawAlerts(value?.alerts);
+   drawQuota(value?.accounts_quota);drawAlerts(value?.alerts);drawGo(value?.go_count);
    if(!readCount || own!==source) return;
    if(!response.ok || value?.available!==true || !Number.isSafeInteger(value.count) || value.count<0) throw Error('Invalid action count.');
    count=value.count;
@@ -1184,10 +1203,10 @@ border-radius:9px;background:var(--hover);color:var(--text);font-size:12px;font-
 /* Button states. */
 .rebuild-slot{display:none!important}
 .nav-bottom{margin-top:auto}
-[data-for-you-count]{margin-left:auto;min-width:23px;padding:0 5px;line-height:23px;border-radius:999px;
+:is([data-for-you-count],[data-go-count]){margin-left:auto;min-width:23px;padding:0 5px;line-height:23px;border-radius:999px;
  background:var(--accent);color:var(--nav);text-align:center;font-size:12px;font-weight:700}
 [data-stale] [data-for-you-count]{outline:1px dotted var(--accent);outline-offset:2px}
-.collapsed [data-for-you-count]{position:absolute;top:4px;right:4px;min-width:17px;line-height:17px;font-size:10px}
+.collapsed :is([data-for-you-count],[data-go-count]){position:absolute;top:4px;right:4px;min-width:17px;line-height:17px;font-size:10px}
 </style></head><body>
 <div class="shell" id="console-shell" <!-- SHELL -->>
 <header class="mobile-header"><button class="toggle" id="mobile-nav-toggle" type="button"
@@ -1235,7 +1254,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     const label = entry.querySelector('.entry-label').firstChild.textContent;
     const suffix = !entry.dataset.url ? ' · Not available'
       : entry.querySelector('.new-mark:not([hidden])') ? ' · New' : '';
-    tooltip.textContent = entry.querySelector('[data-for-you-count]') ? entry.getAttribute('aria-label') : label + suffix;
+    tooltip.textContent = entry.querySelector('[data-for-you-count],[data-go-count]') ? entry.getAttribute('aria-label') : label + suffix;
     tooltip.style.setProperty('--label-left', (viewport.right + 10) + 'px');
     tooltip.style.setProperty('--label-top', middle + 'px');
   }
@@ -1252,7 +1271,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
   addEventListener('resize', showNavLabel);
   const rebuildLink = document.getElementById('rebuild-link');
   // The rebuild link opens its page as a navigation entry does, so it is one of the pages.
-  const pages = [...entries, rebuildLink];
+  const pages = [...entries.filter(entry => !entry.hasAttribute('data-go-entry')), rebuildLink];
   const pageLinks = [...pages, mobileForYou];
   const linkPage = link => link.dataset.page ?? link.dataset.mobilePage;
   const frameArea = document.querySelector('.frame-area');
@@ -1534,6 +1553,17 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     openConsolePlace(entry, url);
   }
   document.addEventListener('click', openFrameLink);
+  // The Go entry opens the Studio at its Go box. An open Studio keeps its filters and scrolls to the box.
+  const goEntry = document.querySelector('[data-go-entry]');
+  goEntry?.addEventListener('click', event => {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || !studioEntry) return;
+    event.preventDefault();
+    const box = () => frames.get('studio')?.contentDocument?.getElementById('go-requests');
+    if (frames.has('studio') && box()) {
+      select('studio', true);
+      box().scrollIntoView({block: 'start'});
+    } else openConsolePlace(studioEntry, new URL(goEntry.href, location.href));
+  });
   collapse(collapsed);
   pageLinks.forEach(entry => entry.addEventListener('click', event => {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;

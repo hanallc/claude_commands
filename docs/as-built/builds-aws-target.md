@@ -1609,7 +1609,12 @@ If the request has no job record, the worker uses `gate` mode to identify a full
 For a full run with all module times, the worker uses the median duration of recent complete AWS runs when available.
 Those runs must match the candidate vCPU count, use one job per vCPU, and include tests.
 The worker excludes runs that reuse results from earlier boxes.
-This avoids adding module peaks from different runs.
+For `test-affected`, the worker scales that median by the selected share of module time.
+The worker sums the slowest recent passes for the selected modules.
+It divides that sum by the total for all distinct modules in those runs and the request.
+This includes new selected modules in both totals.
+The worker keeps the sum per vCPU if the histories share no modules or lack times.
+Split parts keep the sum per vCPU.
 The worker uses the larger of the parallel estimate and the longest module time.
 The worker increases this estimate by `estimate_headroom_percent` for one box and for each split part.
 The default is 25%.

@@ -68,8 +68,7 @@ class DetachedTreeCancelTests(VerifyTreeCancelFixture):
         environment = {**fixture.environment, "CODEX_THREAD_ID": native,
                        "CLAUDE_CODE_SESSION_ID": "",
                        "CODEX_HOME": str(fixture.root / "codex"), "TEST_FINISH": "1",
-                       "TEST_DETACHED_PACKAGE": str(Path(__file__).resolve().parents[2]),
-                       "DESIGN_ROLES_STATE": str(fixture.root / "roles")}
+                       "TEST_DETACHED_PACKAGE": str(Path(__file__).resolve().parents[2])}
         done_flags: list[str] = []
         if done_message:
             done = fixture.root / "done-message.txt"

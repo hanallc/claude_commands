@@ -452,9 +452,10 @@ if not changed.exists():
                 return replace(production, owner=replace(production.owner, name="familyplan"))
             return production
 
-        def send(recipient: str, _sender: str, message: str, _failure_label: str, *, urgent: bool = False) -> None:
+        def send(recipient: str, _sender: str, message: str, _failure_label: str, *, urgent: bool = False) -> bool:
             self.assertIs(self.group().step, merge_group_record.Step.PROMOTED)
             notices.append((recipient, message, urgent))
+            return True
 
         with (self.gate(lambda _: self.red()),
               patch.object(merge_checkpoint.MergeRequest, "parent_production", property(parent)),
@@ -465,6 +466,9 @@ if not changed.exists():
             self.assertIs(self.group().step, merge_group_record.Step.PROMOTED)
             self.assertEqual(len(notices), 2)
             tip = self.origin_tip()
+            folder = self.checkout / ".git/checkpoint-completed" / tip
+            self.assertCountEqual([path.read_text() for path in folder.glob("owner-notice-*")],
+                                  [message + "\n" for _, message, _ in notices])
             resumed = self.batch(*rows, approve=False)
 
         self.assertEqual(resumed.returncode, 0, self.last_batch_output)
@@ -488,14 +492,21 @@ if not changed.exists():
         notice.assert_not_called()
         self.assertEqual(self.origin_tip(), self.start)
 
-    def test_a_failed_owner_notice_does_not_stop_the_group(self) -> None:
+    def test_a_failed_owner_notice_leaves_no_receipt_and_the_group_finishes(self) -> None:
         alpha = self.row("alpha", 1)
-        with (self.gate(lambda _: self.red()),
-              patch.object(merge_checkpoint, "send_showrunner_message", side_effect=OSError("sender unavailable"))):
+        self.executable(self.bin / "send.py", STUB + """
+print("sender unavailable", file=sys.stderr)
+raise SystemExit(1)
+""")
+        self.env["MERGE_CHECKPOINT_SEND"] = str(self.bin / "send.py")
+        with self.gate(lambda _: self.red()), patch.object(merge_checkpoint, "child_runner", return_value="session:test"):
             result = self.batch(alpha)
         self.assertEqual(result.returncode, 0, self.last_batch_output)
-        self.assertIn("publish notice for example: sender unavailable", self.last_batch_output)
+        self.assertIn("publish notice for example: send.py: stderr: sender unavailable", self.last_batch_output)
         self.outcomes(alpha=merge_bisect.Outcome.MERGED)
+        self.assertEqual(len(self.events("send.py")), 1)
+        folder = self.checkout / ".git/checkpoint-completed" / self.origin_tip()
+        self.assertEqual(list(folder.glob("owner-notice-*")), [])
 
     def test_a_push_with_no_connection_keeps_the_group_open_for_run_group(self) -> None:
         # List 2831 (Dec 14): a DNS fault failed a group push, and the stop told the units the showrunner would inspect it.
