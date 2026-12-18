@@ -392,22 +392,6 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
          '("PID mismatch", os.getppid(), (observation,), "", "failed"),'),
     )),
     *kept_sites("scripts/message/test_send.py", Access.PROCESS, Effect.READ,
-                "Use the runner’s parent PID to seed the fixture’s stale relay record.", (
-        ("test_recipient_outside_registry_keeps_full_relay_timeout",
-         'address = self.relay_record(os.getppid(), "bogus", stale=True)'),
-        ("test_registry_miss_relays_and_logs_unresolved_without_attempt",
-         'address = self.relay_record(os.getppid(), "bogus", stale=True)'),
-        ("test_a_refused_relay_socket_reaches_the_named_session_for_sends_and_drains",
-         'address = self.relay_record(os.getppid(), "verify", stale=True)'),
-        ("test_a_refused_socket_without_a_live_named_session_fails_loudly",
-         'address = self.relay_record(os.getppid(), "verify", stale=True)'),
-    )),
-    *kept_sites("scripts/message/test_send.py", Access.PROCESS, Effect.READ,
-                "Reads the runner parent's PID and start time.", (
-        ("test_legacy_direct_relay_reclaims_a_stopped_sender",
-         'pid = os.getppid()'),
-    )),
-    *kept_sites("scripts/message/test_send.py", Access.PROCESS, Effect.READ,
                 "Use the runner’s parent PID as a live supervisor that does not own the retired socket.", (
         ("test_retirement_skips_a_wrong_socket_peer_and_delivers_to_the_next_supervisor",
          'other_pid = os.getppid()'),

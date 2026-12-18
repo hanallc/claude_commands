@@ -2680,7 +2680,7 @@ class SendTests(SendFixture):
         self.assertEqual(self.relayed, [])
 
     def test_live_socket_with_a_different_process_identity_keeps_the_reply(self) -> None:
-        pid = os.getppid()
+        pid = os.getpid()
         address = self.relay_record(pid, "bogus", stale=True)
         directory = send.STATE / "relay_senders"
         publish_relay_identity(pid, "bogus", directory, sender_native_id="session:bogus")
@@ -2731,7 +2731,7 @@ class SendTests(SendFixture):
         self.assertEqual(set(self.claims("k")), {"staff:bogus", "staff:other"})
 
     def test_legacy_direct_relay_keeps_a_keyed_reply_after_a_stopped_sender(self) -> None:
-        pid = os.getppid()
+        pid = os.getpid()
         started = sessions.process_start(pid)
         assert started is not None
         address = self.relay_record(pid, "fixture", stale=True)
@@ -2929,8 +2929,8 @@ class SendTests(SendFixture):
 
     def test_a_live_relay_uses_the_native_address_for_sends_and_drains(self) -> None:
         self.session("verify-session", "verify")
-        address = self.relay_record(os.getppid(), "verify", stale=True)
-        publish_relay_identity(os.getppid(), "verify", send.STATE / "relay_senders", sender_native_id="session:verify-session")
+        address = self.relay_record(os.getpid(), "verify", stale=True)
+        publish_relay_identity(os.getpid(), "verify", send.STATE / "relay_senders", sender_native_id="session:verify-session")
         attempts: list[str] = []
         def relay(message: send.Message, timeout: float) -> send.Result:
             attempts.append(message.to)
@@ -2946,7 +2946,7 @@ class SendTests(SendFixture):
         self.assertFalse(path.exists())
 
     def test_a_live_legacy_relay_keeps_the_reply_even_with_a_matching_name(self) -> None:
-        address = self.relay_record(os.getppid(), "verify", stale=True)
+        address = self.relay_record(os.getpid(), "verify", stale=True)
         self.session("other", "verify")
         output, errors = io.StringIO(), io.StringIO()
         with redirect_stdout(output), redirect_stderr(errors):
