@@ -57,6 +57,7 @@ class InvestigationPurpose(StrEnum):
     BUG_REPORT = "bug report"
     MOVING_LEGACY_BUG = "moving legacy bug"
     ENHANCEMENT = "enhancement"
+    FEATURE = "feature"
     TASK = "task"
 
 

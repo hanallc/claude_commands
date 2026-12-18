@@ -73,7 +73,7 @@ def is_draft_id(value: object) -> bool:
 def submission_title(words: str, *, word_cut: bool = False) -> str:
     """The title of a New item: its first line with words, at most 120 characters.
 
-    With word_cut (a Bug or an Enhancement, List 2495), a longer line is cut at its last full word
+    With word_cut (a Bug, an Enhancement or a Feature, List 2495), a longer line is cut at its last full word
     and ends with an ellipsis. Other kinds keep the first 120 characters.
     """
     line = next(line.strip() for line in words.splitlines() if line.strip())
@@ -2936,7 +2936,7 @@ def _submit(request: NewItemRequest, *, members: staff.StaffSnapshot | None, lim
                                        page_state=request.page_state or NoBugPageState(), capture_intent=capture_intent,
                                        reply_proof=proof, notice=notice, assignment=request.assignment,
                                        image_digests=tuple((upload.reference.id, upload.digest) for upload in uploads))
-            title = submission_title(words, word_cut=kind == SubmissionKind.BUG or listed == "enhancement")
+            title = submission_title(words, word_cut=kind == SubmissionKind.BUG or listed in new_item_dialog.REPORT_LIST_KINDS)
             destinations: list[NativeSubmissionDestination] = []
             staging_started = False
 
