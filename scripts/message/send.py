@@ -579,7 +579,7 @@ class KeyState(CodexBatchReceiptTarget):
     once_remote: NotRequired[OnceRemoteDestination]
     once_delivery_interrupted: NotRequired[bool]
     director_retry: NotRequired[DirectorRetry]
-    delivery_attempts: NotRequired[int]
+    delivery_attempts: NotRequired[dict[str, int]]
     limit_notice_started: NotRequired[bool]
     director_relay_expired: NotRequired[Literal[True]]
     user_question: NotRequired[LegacyQuestionSend]
@@ -1823,7 +1823,8 @@ def enqueue(message: Message, reason: str, at: datetime, *,
         kept.insert(insertion, _new_queue_row(entry))
         if attempted and kept_after_busy:
             states = read_key_states(require_readable=True)
-            states[kept_attempt_key(entry)] = {"last": {}, "delivery_attempts": 1}
+            state = states.setdefault(kept_attempt_key(entry), {"last": {}})
+            state.setdefault("delivery_attempts", {})[_saved_mailbox_key(entry)] = 1
             write_key_states(states)
         _write_queue(path, kept)
         if message.once_per_key and message.key is not None and not director_group:
@@ -9520,15 +9521,15 @@ def delivery_attempt_limit() -> int:
     return conf.read("send").whole("delivery_attempt_limit")
 
 
-def reserve_delivery_attempt(keys: list[str], limit: int) -> int:
+def reserve_delivery_attempt(keys: list[str], recipient: str, limit: int) -> int:
     """Save the attempt before sending. A crash can consume a try but cannot permit an extra copy."""
     with key_states(require_readable=True) as states:
-        records = [states.setdefault(key, {"last": {}}) for key in keys]
-        previous = max(record.get("delivery_attempts", 0) for record in records)
+        counts = [states.setdefault(key, {"last": {}}).setdefault("delivery_attempts", {}) for key in keys]
+        previous = max(record.get(recipient, 0) for record in counts)
         if previous >= limit:
             return 0
-        for record in records:
-            record["delivery_attempts"] = record.get("delivery_attempts", 0) + 1
+        for record in counts:
+            record[recipient] = record.get(recipient, 0) + 1
         return previous + 1
 
 
@@ -9554,7 +9555,12 @@ def deliver_director_batch(mailbox: ConversationRecipient, receipt: str, text: s
                            target: DirectorGroupRelay) -> Result:
     timeout = operation_deadline.remaining(delivery_timeout())
     limit = delivery_attempt_limit()
-    attempt = reserve_delivery_attempt([receipt], limit)
+    recipient = mailbox.address
+    if isinstance(target.owner, FixedStaffLookup):
+        recipient = staff_queue_key(target.owner.to)
+    elif isinstance(target.owner, RetiredDirector):
+        recipient = staff_queue_key(target.owner.staff_id)
+    attempt = reserve_delivery_attempt([receipt], recipient, limit)
     if not attempt:
         return DeliveryLimitReached("kept", "The director group reached its delivery limit.")
     options = Options(RosterLookup(mailbox.address), "send.py", "Grouped messages", receipt, None,
@@ -10443,7 +10449,7 @@ def claim_kept(member: KeptMember) -> tuple[list[Path], list[QueuedMessage], str
         if len(entries) > 1:
             def group(entry: QueuedMessage) -> tuple[int, str]:
                 key = kept_attempt_key(entry)
-                count = states.get(key, {"last": {}}).get("delivery_attempts", 0)
+                count = states.get(key, {"last": {}}).get("delivery_attempts", {}).get(owner, 0)
                 return count, key if key.startswith("producer-batch:") else ""
 
             first = group(entries[0])
@@ -10518,7 +10524,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         return 0
     keys = [kept_attempt_key(item) for item in entries]
     limit = delivery_attempt_limit()
-    attempt = reserve_delivery_attempt(keys, limit)
+    attempt = reserve_delivery_attempt(keys, kept_owner(member), limit)
     entry: QueuedMessage = entries[0]
     pending = False
     if len(entries) > 1:
@@ -10547,7 +10553,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
     accepted = result.outcome in ("sent", "kept", "queued") or (
         result.outcome == "skipped" and is_once_accepted_skip(result.detail))
     if not accepted:
-        print(f"deliver-kept: {receipt}: {result.detail}", file=sys.stderr)
+        print(f"deliver-kept: {receipt}: {result.outcome}: {result.detail}", file=sys.stderr)
         exhausted = not attempt or attempt == limit
         if not exhausted and not isinstance(result, KeptRecipientOffline):
             return EXIT["failed"]
@@ -10556,11 +10562,10 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             write_atomic(archive, json.dumps(entry), new_file_mode=0o600)
             sync_folder(archive.parent)
             notify_delivery_limit(keys[0], kept_owner(member), archive)
-            accepted = True
+            # The next turn can still read the saved group from the mailbox.
         else:
-            accepted = hand_off_kept(member, entry, receipt, limit if exhausted else 0)
-            if not accepted and not exhausted and keys[0].startswith("producer-batch:"):
-                return EXIT["failed"]
+            sends = limit if exhausted and not isinstance(result, KeptRecipientOffline) else 0
+            accepted = hand_off_kept(member, entry, receipt, sends)
     with locked():
         if accepted:
             settle_queue_waits_locked(entries, member if isinstance(member, staff.StaffRow) else None)
@@ -11508,11 +11513,13 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
     if isinstance(route, (RecipientClosed, RecipientAbsent)):
         return route.as_result()
     if options.kept_entry is not None and isinstance(route, (QueuedStaffRecipient, ClaudeRecipient)):
-        if isinstance(plan, SessionIdWithoutLiveRecipient) or (
-                native_address and isinstance(sessions.session_liveness(native_address.removeprefix(SESSION_PREFIX)),
-                                              sessions.SessionNotLive)):
+        if isinstance(plan, SessionIdWithoutLiveRecipient):
             return KeptRecipientOffline("retry", "the director's session is not live" if isinstance(member, staff.StaffRow)
                                         else "the session is not live")
+        if native_address and isinstance(sessions.session_liveness(native_address.removeprefix(SESSION_PREFIX)),
+                                         sessions.SessionNotLive):
+            # The live socket and the process check disagree. Resolve the route again before a handoff.
+            return Result("retry", "the director's session is not live")
     if batch_delivery and not legacy_delivery and (not isinstance(director, staff.StaffRow)
                            or isinstance(wait, review_hold.NoBatchWait)
                            or isinstance(route, (QueuedStaffRecipient, RecipientLookupFailed, RemoteDelivery))

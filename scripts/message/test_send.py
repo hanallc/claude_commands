@@ -2846,11 +2846,11 @@ class SendTests(SendFixture):
                   order: send.QueueOrder | send.LegacyQueueOrder = send.LEGACY_QUEUE_ORDER,
                   membership: staff.StaffSnapshot | None = None,
                   mailbox: send.ClaudeMailbox | send.NoRelayReplyMailbox = send.NO_RELAY_REPLY_MAILBOX,
-                  kept_after_busy: bool = False) -> None:
+                  kept_after_busy: bool = False, attempted: bool = False) -> None:
             self.assertEqual(message.to, "session:recipient")
             (self.root / "sessions/recipient.json").unlink()
             enqueue(message, reason, at, recipient=recipient, order=order, membership=membership, mailbox=mailbox,
-                    kept_after_busy=kept_after_busy)
+                    kept_after_busy=kept_after_busy, attempted=attempted)
         with mock.patch.object(send, "enqueue", leave):
             result = send.send(local_options(["--to", address, "--from", "survey", "--text", "reply"]))
         self.assertEqual(result.outcome, "queued")
@@ -3289,6 +3289,7 @@ class SendTests(SendFixture):
 
     def test_director_group_stops_after_three_copies_and_notifies_the_user_once(self) -> None:
         at = self.director_batch()
+        _ = write_config_fixture(self.root / "config/send.conf", "delivery_attempt_limit=3")
         self.assertEqual(self.send_director("Original report.").outcome, "kept")
         key = review_hold.BatchRecipientKey.director("recipient")
         self.outcome = send.UncertainRelayDelivery("failed", "The socket timed out.")
@@ -3306,6 +3307,7 @@ class SendTests(SendFixture):
         self.assertIn("Original report.", archive.read_text())
 
     def test_kept_message_stops_after_three_copies_and_reaches_the_director_once(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "delivery_attempt_limit=3")
         self.session("recipient", "Recipient")
         self.session("director", "Director")
         member = replace(self.staff_rows["recipient"], parent=staff.ReportsTo(staff.StaffId("director")))
@@ -3324,7 +3326,8 @@ class SendTests(SendFixture):
         with ((folder / "owner").open("a") as owner, mock.patch.object(send, "relay", side_effect=relay),
               mock.patch.object(send, "relay_transcript_received", return_value=False), redirect_stderr(io.StringIO())):
             fcntl.flock(owner, fcntl.LOCK_EX)
-            result = send.send(local_options(["--to", member.name, "--from", "fixture", "--text", body]))
+            result = send.send(local_options(["--to", member.name, "--from", "fixture", "--text", body,
+                                              "--key", "missing-transcript"]))
             self.assertEqual(result.outcome, "kept")
             _ = send.drain_release_requests(folder, retries=retries)
             for _ in range(3):
@@ -3334,7 +3337,7 @@ class SendTests(SendFixture):
                     send.release_kept(member.id, retries)
             self.assertEqual(retries, {})
             self.assertEqual(send.deliver_kept(member.id), 0)
-        self.assertLessEqual(sum(item.to.endswith("recipient.sock") for item in self.relayed), 3)
+        self.assertEqual(sum(item.to.endswith("recipient.sock") for item in self.relayed), 3)
         forwarded, = [item for item in self.relayed if item.to.endswith("director.sock")]
         self.assertEqual(forwarded.text.splitlines()[0],
                          "Possibly delivered: Recipient may already have this message (3 sends, receipt not confirmed). "
@@ -3889,7 +3892,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")
         self.session("id-1", "id-1")
-        _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=1")
+        _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=1\ndelivery_attempt_limit=3")
         at = send.now()
         owner = send.StableRecipient(send.staff_queue_key(member.id))
         for text in ("First report.", "Second report."):
