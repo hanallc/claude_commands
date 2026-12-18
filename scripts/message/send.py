@@ -565,6 +565,7 @@ class LegacyWorkerPaneTarget(TypedDict):
 
 
 class KeyHandoff(TypedDict):
+    resume_key: NotRequired[str]
     text_hash: NotRequired[str]
     accepted_at: str
     wait: HandoffWait
@@ -2545,7 +2546,7 @@ def staff_session_delivery(message: Message, state: KeyState, pending: Mapping[s
 
 def recorded_delivery(message: Message, repeat: timedelta | None, at: datetime, *,
                       live: bool = False, aliases: tuple[str, ...] = (), push: PushIdentity | None = None,
-                      paused: bool = False, draining: bool = False
+                      resume_key: str = "", draining: bool = False
                       ) -> ClaimGranted | RepeatAccepted | RepeatPending:
     """Read prior delivery evidence before the next transport attempt."""
     if message.key is None:
@@ -2559,7 +2560,7 @@ def recorded_delivery(message: Message, repeat: timedelta | None, at: datetime, 
         return RepeatCodexPanePending(CODEX_PANE_UNCONFIRMED)
     if push is not None:
         addresses = (push_slot(state, push),)
-    if not draining and (copy := waiting_copy(message, state, addresses, paused=paused)):
+    if not draining and (copy := waiting_copy(message, state, addresses, resume_key=resume_key)):
         return copy
     if repeat is not None and repeat_window_applies(message):
         for address in dict.fromkeys(addresses):
@@ -2606,7 +2607,7 @@ def replaces_queued_text(message: Message, state: KeyState, address: str, stamp:
 
 
 def waiting_copy(message: Message, state: KeyState, addresses: tuple[str, ...], *,
-                 paused: bool = False) -> RepeatAccepted | None:
+                 resume_key: str = "") -> RepeatAccepted | None:
     """Check saved copies separately from attempts that a sender still owns."""
     if message.once_per_key or not repeat_window_applies(message):
         return None
@@ -2615,7 +2616,8 @@ def waiting_copy(message: Message, state: KeyState, addresses: tuple[str, ...], 
         if handoff is None or handoff["accepted_at"] != state["last"].get(address):
             continue
         wait = HandoffWait(handoff["wait"])
-        if wait in (HandoffWait.QUEUED, HandoffWait.BATCH) or paused and wait is HandoffWait.RESUME:
+        if (wait in (HandoffWait.QUEUED, HandoffWait.BATCH)
+                or wait is HandoffWait.RESUME and resume_key and handoff.get("resume_key") == resume_key):
             if handoff.get("text_hash") == text_hash(message.text):
                 return RepeatAccepted(ONE_COPY_WAITS, wait)
     return None
@@ -2633,9 +2635,13 @@ def text_hash(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def save_key_handoff(state: KeyState, slot: str, timestamp: str, wait: HandoffWait | None, digest: str = "") -> None:
+def save_key_handoff(state: KeyState, slot: str, timestamp: str, wait: HandoffWait | None,
+                     digest: str = "", *, resume_key: str = "") -> None:
     if wait is not None:
-        state.setdefault("handoffs", {})[slot] = {"accepted_at": timestamp, "wait": wait, "text_hash": digest}
+        handoff = KeyHandoff(accepted_at=timestamp, wait=wait, text_hash=digest)
+        if resume_key:
+            handoff["resume_key"] = resume_key
+        state.setdefault("handoffs", {})[slot] = handoff
     if wait is None and "handoffs" in state:
         _ = state["handoffs"].pop(slot, None)
         if not state["handoffs"]:
@@ -2647,7 +2653,7 @@ def save_key_handoff(state: KeyState, slot: str, timestamp: str, wait: HandoffWa
 
 
 def settle_queue_waits_locked(entries: Iterable[QueuedMessage], owner: staff.StaffRow | None, *,
-                              wait: HandoffWait | None = None) -> None:
+                              wait: HandoffWait | None = None, resume_key: str = "") -> None:
     keyed = tuple(entry for entry in entries if (key := entry["key"])
                   and (entry.get("kept_after_busy") or entry.get("review_recipient") or key.startswith("review:")))
     if not keyed:
@@ -2663,7 +2669,7 @@ def settle_queue_waits_locked(entries: Iterable[QueuedMessage], owner: staff.Sta
             state = states.setdefault(key, {"last": {}})
             if address not in state["last"]:
                 state["last"][address] = entry["time"]
-                save_key_handoff(state, address, entry["time"], wait, text_hash(entry["text"]))
+                save_key_handoff(state, address, entry["time"], wait, text_hash(entry["text"]), resume_key=resume_key)
                 changed = True
         elif state is None:
             continue
@@ -2673,7 +2679,7 @@ def settle_queue_waits_locked(entries: Iterable[QueuedMessage], owner: staff.Sta
         for address in addresses:
             if ((stamp := state["last"].get(address)) is not None and stamp == entry["time"]
                     and accepted_wait(state, address, stamp) is HandoffWait.QUEUED):
-                save_key_handoff(state, address, stamp, wait, text_hash(entry["text"]))
+                save_key_handoff(state, address, stamp, wait, text_hash(entry["text"]), resume_key=resume_key)
                 changed = True
     if changed:
         write_key_states(states)
@@ -2690,14 +2696,14 @@ def result_wait(result: Result) -> HandoffWait | None:
 
 
 def record_acceptance(message: Message, at: datetime, *, push: PushIdentity | None = None,
-                      wait: HandoffWait | None = None) -> None:
+                      wait: HandoffWait | None = None, resume_key: str = "") -> None:
     """Save an acceptance or a temporary repeat guard hold."""
     if message.key is not None:
         with key_states() as states:
             state = states.setdefault(message.key, {"last": {}})
             slot = message.to if push is None else migrate_push_slot(state, push)
             state["last"][slot] = at.isoformat()
-            save_key_handoff(state, slot, at.isoformat(), wait, text_hash(message.text) if wait else "")
+            save_key_handoff(state, slot, at.isoformat(), wait, text_hash(message.text) if wait else "", resume_key=resume_key)
 
 
 def record_released_acceptances(held: tuple[review_hold.ReviewMessage, ...], fallback_recipient: str, at: float) -> None:
@@ -4476,7 +4482,7 @@ def recover_socket_queues(registry: sessions.RegistryRead, at: datetime) -> tupl
                     row = checkpoint.save_identity(remaining, row, identity)
                     hold.keep((queued_pause_message(entry, identity),), at.timestamp())
                     with locked():
-                        settle_queue_waits_locked((entry,), owner, wait=HandoffWait.RESUME)
+                        settle_queue_waits_locked((entry,), owner, wait=HandoffWait.RESUME, resume_key=hold.continuation_key)
                     if queued_once(entry) and entry["key"] is not None:
                         record_once(entry["key"])
                     finish_socket_reply(checkpoint, remaining, row, f"KEPT: held in {hold.path}")
@@ -4805,7 +4811,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                     continue
                 held.append(queued_pause_message(entry, receipts[id(entry)]))
             hold.keep(tuple(held), now().timestamp())
-            settle_queue_waits_locked(entries, queue_owner, wait=HandoffWait.RESUME)
+            settle_queue_waits_locked(entries, queue_owner, wait=HandoffWait.RESUME, resume_key=hold.continuation_key)
             record_once_locked(entry["key"] for entry in entries
                                if entry["key"] is not None and queued_once(entry))
             entries = allowed
@@ -11701,7 +11707,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                             return BatchHandoff("skipped", ONCE_ACCEPTED if message.once_per_key else
                                                 f"key {key!r} is already held for {director.name}")
                     evidence = recorded_delivery(replace(message, to=stable.value), window, started,
-                                                 aliases=(attempt_recipient.value, destination), paused=True)
+                                                 aliases=(attempt_recipient.value, destination), resume_key=pause_hold.continuation_key)
                     if isinstance(evidence, RepeatAccepted):
                         return evidence.skipped(review_delivery=options.review_delivery)
                     if isinstance(evidence, RepeatPending):
@@ -11719,7 +11725,8 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                         key=key or "", key_recipient=stable.value, once_per_key=options.once_per_key)
                     message.acceptance.start()
                     pause_hold.keep((review_hold.PauseHeldMessage.incoming(saved),), started.timestamp())
-                    record_acceptance(replace(message, to=stable.value), started, wait=HandoffWait.RESUME)
+                    record_acceptance(replace(message, to=stable.value), started, wait=HandoffWait.RESUME,
+                                      resume_key=pause_hold.continuation_key)
                     _save_transport_proof(message.acceptance, "accepted")
                     result = PauseHandoff("kept", f"{director.name} is paused; held in {pause_hold.path}")
                     address = f"{CODEX_PREFIX if isinstance(route, (CodexPaneRecipient, CodexSessionRecipient))

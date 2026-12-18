@@ -251,8 +251,9 @@ Send checks the transcript outside the message state lock and confirms only the 
 The conversation lock for a staff recipient waits at most the delivery timeout.
 If the wait expires, Send checks the key again before it queues a kept message.
 The kept message names the recipient's staff ID and retains its key.
-An identical retry matches the key, recipient and text of a saved copy in a queue, batch or pause.
-Even without a repeat window, Send returns `SKIPPED: one copy waits` with exit 0 and the saved wait.
+Send checks the key, recipient and text of a saved copy in a queue or batch.
+During a pause, Send checks only the latest saved text for that key and recipient in the current pause.
+For a match, even without a repeat window, Send returns `SKIPPED: one copy waits` with exit 0 and the saved wait.
 The first sender still owns an active send. A retry returns `PENDING` with exit 5.
 For a regular key, the queue keeps the latest text. A producer batch skips changed text for a saved key.
 During a pause, Send skips changed text inside the repeat window and keeps both messages outside the window.

@@ -254,6 +254,23 @@ class SendTests(SendFixture):
         self.assertNotIn("Inside window.", contents)
         self.assertEqual(contents.count("Second report."), 1)
 
+    def test_a_previous_pause_cannot_suppress_the_same_report_in_a_new_pause(self) -> None:
+        row = self.pause_recipient()
+        report = local_options(["--to", "session:recipient", "--key", "status", "--text", "Report ready."])
+        self.assertEqual(send.send(report).outcome, "kept")
+        self.assertEqual(send.send(self.resume_recipient(row)).outcome, "sent")
+        first = self.continuation_file()
+        self.assertEqual(first.read_text().count("Report ready."), 1)
+        assert isinstance(row.paused, staff.Paused)
+        review_hold.PauseFiles(row.id, row.paused.resume_key(row.id)).discard_accepted(directory=send.STATE)
+        second = replace(row, paused=replace(row.paused, since="2026-11-30T21:59:00-05:00"))
+        self.staff_rows["recipient"] = second
+        self.assertEqual(send.send(report).outcome, "kept")
+        self.assertEqual(send.send(report), send.PauseHandoff("skipped", "one copy waits"))
+        self.assertEqual(send.send(self.resume_recipient(second)).outcome, "sent")
+        self.assertNotEqual(self.continuation_file(), first)
+        self.assertEqual(self.continuation_file().read_text().count("Report ready."), 1)
+
     def test_review_send_reports_a_pause_handoff(self) -> None:
         row = self.pause_recipient()
         output = io.StringIO()
