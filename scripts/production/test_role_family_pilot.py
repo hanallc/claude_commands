@@ -414,6 +414,10 @@ status.accounts.age_limit_seconds=45
                 raise HerdrFailure("no agent", "agent_not_found")
             return {"agent": {"agent": family, "terminal_id": pane["terminal_id"], "agent_status": "idle"}}
 
+        def transcript(native: str) -> Path:
+            return (home / "sessions" / f"rollout-{native}.jsonl" if family == "codex"
+                    else home / "projects" / "documents" / f"{native}.jsonl")
+
         def run_native(command: list[str]) -> subprocess.CompletedProcess[str]:
             started = subprocess.run(command, cwd=checkout, env=shell, capture_output=True, text=True, timeout=15, check=False)
             self.assertEqual(started.returncode, 0, started.stderr)
@@ -422,7 +426,7 @@ status.accounts.age_limit_seconds=45
             self.assert_fresh_launch(family, options)
             self.assertNotEqual(native, self.unit.current_session)
             self.assertNotIn(native, sessions)
-            self.assertFalse((home / f"{native}.jsonl").exists())
+            self.assertFalse(transcript(native).exists())
             self.assertEqual(cwd, str(checkout))
             self.assertEqual(environment["CLAUDE_CONFIG_DIR" if family == "claude" else "CODEX_HOME"], str(home))
             self.assertEqual(environment[member_launch.DOCUMENT_JOB_ENV], str(folder))
@@ -521,7 +525,9 @@ status.accounts.age_limit_seconds=45
                 {"type": "event_msg", "payload": {"type": "agent_message", "message": reply}},
                 {"type": "event_msg", "payload": {"type": "task_complete"}},
             ] if family == "codex" else [claude_record(0, "user", text), claude_record(1, "assistant", reply)])
-            _ = (home / f"{native}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in events), encoding="utf-8")
+            path = transcript(native)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _ = path.write_text("".join(json.dumps(row) + "\n" for row in events), encoding="utf-8")
 
         def hook_settings(launch: herdr.ForegroundLaunch) -> Path:
             if family == "codex":
@@ -583,7 +589,7 @@ status.accounts.age_limit_seconds=45
             (stop_command,) = self.job_hooks(hook_settings(launch), "Stop")
             _ = self.run_job_hook(stop_command, {
                 "hook_event_name": "Stop", "session_id": native, "cwd": str(checkout),
-                "transcript_path": str(home / f"{native}.jsonl"),
+                "transcript_path": str(transcript(native)),
             }, launch, stop=True)
             outcome = astra_work.read_document_job(folder).outcome
             assert isinstance(outcome, astra_work.DocumentJobOutcome), outcome

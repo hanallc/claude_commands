@@ -2788,9 +2788,10 @@ def change_verdict_cell(state: review_items.ReviewState,
 def on_main_cell(merged: str, main: change_review.MainReader) -> str:
     """Say if the row's work is on main.
 
-    A whole-item row stands for the work of an item closed before Dec 16, which is on main (nate, List 2929).
+    A whole-item row stands for the work of a finished item, which is on main (nate, List 2929).
+    A row of an item finished from Dec 16 on puts its finish time before the words: "2026-12-16 20:30 · whole item".
     """
-    if merged == old_changes.WHOLE_ITEM:
+    if merged.endswith(old_changes.WHOLE_ITEM):
         return ON_MAIN
     return ON_MAIN if main.on_main(merged) else NOT_ON_MAIN
 
