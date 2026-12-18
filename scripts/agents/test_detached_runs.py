@@ -921,7 +921,7 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertIn(f"run {record.stem} started detached for {WORKER} (pid 4321,", output.getvalue())
         self.assertEqual(errors.getvalue().splitlines(), [f"detached_runs: could not prune finished runs in {runs}: {error}"])
 
-    def test_start_refuses_systemd_run_without_an_exact_scope_prefix(self) -> None:
+    def test_start_refuses_systemd_run_without_a_scope_option(self) -> None:
         for command in (
             ["systemd-run", "--user", "--quiet", "--pipe", "--wait", "-p", "MemoryMax=4G", "true"],
             ["env", "/usr/bin/systemd-run", "--user", "--", "true", "--scope"],
@@ -929,7 +929,6 @@ class DetachedRunsTests(unittest.TestCase):
             ["systemd-run", "--description", "--scope", "true"],
             ["systemd-run", "--descript", "--scope", "--wait", "true"],
             ["systemd-run", "--scop", "true"],
-            ["systemd-run", "--quiet", "--scope", "true"],
             ["env", "-u", "X", "A=B", "systemd-run", "--wait", "true"],
             ["env", "-S", "systemd-run --wait true"],
             ["env", "-vu", "X", "systemd-run", "--wait", "true"],
@@ -941,12 +940,14 @@ class DetachedRunsTests(unittest.TestCase):
                 popen.assert_not_called()
                 self.assertFalse((self.session / detached_runs.DETACHED_RUNS_DIR).exists())
                 self.assertEqual(errors.getvalue().splitlines(), [
-                    "detached_runs: Start with systemd-run --scope --collect or systemd-run --user --scope --collect. "
-                    + "Use the exact option names in that order.",
+                    "detached_runs: Use systemd-run with --scope before the command. Use full option names.",
                 ])
 
     def test_start_accepts_scope_plain_command_and_shell_text(self) -> None:
         for command in (
+            ["systemd-run", "--quiet", "--scope", "true"],
+            ["systemd-run", "--user", "--quiet", "--scope", "true"],
+            ["systemd-run", "--quiet", "--scope", "--user", "true"],
             ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=2G", "--", "true"],
             ["env", "/usr/bin/systemd-run", "--scope", "true"],
             ["env", "-u", "X", "A=B", "systemd-run", "--scope", "true"],
@@ -2302,6 +2303,39 @@ sys.exit(1)
         self.assertEqual(commands[0], commands[1])
         self.assertIn("--on-active=1min", commands[1])
         self.assertNotIn("--scope", commands[1])
+
+    def test_scope_options_stop_at_the_child_command(self) -> None:
+        prefix = ["env", "A=B", "systemd-run"]
+        values = ["--unit", "fixture", "-p", "MemoryMax=2G", "--setenv", "A=B"]
+        for options, expected in (
+            (["--user", "--quiet", "--scope"], ["--user", "--quiet", "--scope", "--slice-inherit"]),
+            (["--quiet", "--scope", "--user"], ["--quiet", "--scope", "--slice-inherit", "--user"]),
+            ([*values, "--scope"], [*values, "--user", "--scope", "--slice-inherit"]),
+            (["--description", "--user", "--scope"], ["--description", "--user", "--user", "--scope", "--slice-inherit"]),
+            (["--scope", "--slice=custom.slice"], ["--user", "--scope", "--slice=custom.slice"]),
+        ):
+            with self.subTest(options=options):
+                child = ["true", "--user", "--slice-inherit"]
+                path = self.record([*prefix, *options, *child])
+                record = cast(detached_runs.RunRecord, json.loads(path.read_text()))
+                self.assertEqual(detached_runs.command_to_exec(record, path, {}, ["outer"]),
+                                 ["outer", *prefix, *expected, *child])
+
+    def test_existing_slice_and_non_scope_commands_stay_unchanged(self) -> None:
+        for options in (
+            ["--user", "--scope", "--slice-inherit", "true"],
+            ["--slice=custom.slice", "--scope", "--user", "true"],
+            ["--user", "--slice", "custom.slice", "--scope", "true"],
+            ["--wait", "true", "--scope"],
+            ["--user", "--", "--scope"],
+            ["--description", "--scope", "true"],
+            ["-qp", "--scope", "true"],
+        ):
+            with self.subTest(options=options):
+                command = ["systemd-run", *options]
+                path = self.record(command)
+                record = cast(detached_runs.RunRecord, json.loads(path.read_text()))
+                self.assertEqual(detached_runs.command_to_exec(record, path, {}, ["outer"]), ["outer", *command])
 
     def test_direct_scope_wrapper_inherits_the_run_slice(self) -> None:
         options = ["-p", "MemoryMax=2G", "--", "true"]

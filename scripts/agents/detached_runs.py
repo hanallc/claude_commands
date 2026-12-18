@@ -629,28 +629,52 @@ _SYSTEMD_RUN_VALUE_OPTIONS = frozenset({
 })
 
 
-def _scope_command_tail(command: Sequence[str]) -> list[str] | None:
-    """Read the command after a systemd-run scope wrapper."""
+@dataclass(frozen=True)
+class _ScopeWrapper:
+    scope_index: int
+    user: bool
+    has_slice: bool
+    command_start: int
+
+
+def _scope_wrapper(command: Sequence[str]) -> _ScopeWrapper | None:
+    """Read only the systemd-run options before the child command."""
     if not command or Path(command[0]).name != "systemd-run":
         return None
-    scope = False
+    scope_index = None
+    user = False
+    has_slice = False
+    start = len(command)
     options = iter(enumerate(command[1:], start=1))
     for index, option in options:
         if option in ("-", "--") or not option.startswith("-"):
             start = index + 1 if option == "--" else index
-            return list(command[start:]) if scope else None
+            break
         if option.startswith("--"):
             name, equals, _ = option.partition("=")
-            scope |= option == "--scope"
+            if option == "--scope":
+                scope_index = index
+            elif option == "--user":
+                user = True
+            elif name in ("--slice", "--slice-inherit"):
+                has_slice = True
             if not equals and name in _SYSTEMD_RUN_VALUE_OPTIONS:
                 _ = next(options, None)
+            elif not equals and any(value.startswith(name) for value in _SYSTEMD_RUN_VALUE_OPTIONS):
+                # An abbreviated option can consume --scope as its value.
+                return None
         else:
             for position, flag in enumerate(option[1:], start=2):
                 if flag in "HMupE":
                     if position == len(option):
                         _ = next(options, None)
                     break
-    return None
+    return None if scope_index is None else _ScopeWrapper(scope_index, user, has_slice, start)
+
+
+def _scope_command_tail(command: Sequence[str]) -> list[str] | None:
+    wrapper = _scope_wrapper(command)
+    return None if wrapper is None else list(command[wrapper.command_start:])
 
 
 def release_copies_source() -> None:
@@ -2334,7 +2358,7 @@ def unit_gate_activity(identity: staff.StaffId) -> GateActivity:
                 continue
             command = raw["command"]
             scope = _scope_command_tail(command[_command_program_index(command):])
-            argv = command if scope is None or _uses_unsupported_systemd_run(command) else scope
+            argv = command if scope is None else scope
             copied = copies_run_command(argv)
             if command_program(copied.arguments if isinstance(copied, CopiesRunCommand) else argv) not in ("gate.py", "verify.sh"):
                 continue
@@ -3034,8 +3058,7 @@ def _start_refusal(run: Path) -> str:
     return ""
 
 
-SCOPE_REFUSAL = ("detached_runs: Start with systemd-run --scope --collect or systemd-run --user --scope --collect. "
-                 + "Use the exact option names in that order.")
+SCOPE_REFUSAL = "detached_runs: Use systemd-run with --scope before the command. Use full option names."
 
 
 def _command_program_index(command: list[str]) -> int:
@@ -3052,26 +3075,24 @@ def _command_program_index(command: list[str]) -> int:
 
 
 def _uses_unsupported_systemd_run(command: list[str]) -> bool:
-    """Require an exact scope prefix when systemd-run is the program."""
+    """Require a scope when systemd-run is the program."""
     index = _command_program_index(command)
     if index < len(command) and command[index].startswith("-"):
         return any("systemd-run" in argument for argument in command[index:])
     return (index < len(command) and Path(command[index]).name == "systemd-run"
-            and command[index + 1:index + 2] != ["--scope"]
-            and command[index + 1:index + 3] != ["--user", "--scope"])
+            and _scope_wrapper(command[index:]) is None)
 
 
 def _place_command_in_run_slice(command: list[str]) -> list[str]:
     """Keep a direct systemd-run scope wrapper inside the caller's run slice."""
     index = _command_program_index(command)
-    if index >= len(command) or Path(command[index]).name != "systemd-run":
+    wrapper = _scope_wrapper(command[index:])
+    if wrapper is None:
         return command
-    args = command[index + 1:]
-    if args[:1] == ["--scope"]:
-        args = ["--user", *args]
-    if args[:2] != ["--user", "--scope"]:
-        return command
-    return [*command[:index + 1], *args[:2], "--slice-inherit", *args[2:]]
+    scope = index + wrapper.scope_index
+    user = [] if wrapper.user else ["--user"]
+    inherit = [] if wrapper.has_slice else ["--slice-inherit"]
+    return [*command[:scope], *user, "--scope", *inherit, *command[scope + 1:]]
 
 
 def _verify_command_pin(command: list[str]) -> verify_script_pin.VerifyScriptPin | verify_script_pin.UnpinnedVerify:
