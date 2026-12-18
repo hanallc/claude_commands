@@ -80,6 +80,7 @@ The record must be in the `detached_runs` folder of that staff row's open run. A
 A failed read refuses only that request; the service keeps serving.
 A unit that needs one machine sends a normal message to its producer. The producer runs `allow-machine`. The next run of that unit goes to that machine.
 The rule checks the permission at each send. The assignment of the run takes it, so a run that waits keeps the permission free until it starts.
+The first run that the permission pins keeps the pin past `--until` while it waits, for example for a busy Mac. Its assignment then takes the permission.
 A run or step that is in line at the grant does not take the permission. Only a run that starts after the grant takes it (L2602 part b).
 A producer can pin the next run of one staff member to one machine: `admission_client.py allow-machine <member> <machine> --until <time> "<reason>"` (List 2602).
 `<member>` is a staff name, staff id or session id.

@@ -10820,6 +10820,10 @@ done
             return placing
         if not isinstance(pinned, wire.Refused) and held is not None:
             self.pinned_episodes[pinned.episode] = held[0]
+            if isinstance(permission.run, wire.NoRun) and not (
+                    isinstance(permission.pinned, wire.RunIdentity) and self._run_alive(permission.pinned)):
+                # The first waiting run keeps the pin past the permission's end, until its assignment takes it.
+                self.machine_permissions[held[0]] = replace(permission, pinned=_permission_holder(placing))
             self.persist()
         return pinned
 
@@ -10989,6 +10993,11 @@ done
                     del self.machine_permissions[key]
                     changed = True
             elif now >= permission.until:
+                # A run that the permission pinned and that waits keeps it past the end (fusion 17:50 +07 Dec 18).
+                if isinstance(permission.pinned, wire.RunIdentity) and self._run_alive(permission.pinned):
+                    if run == permission.pinned:
+                        return key, permission
+                    continue
                 del self.machine_permissions[key]
                 changed = True
             elif unused is None and not self._in_line_at_grant(request, permission):

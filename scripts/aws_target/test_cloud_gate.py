@@ -9465,6 +9465,69 @@ print('200', end='')
         self.assertEqual(fake.terminated_instances, {'i-fixture'})
         self.assertTrue((old / 'request.json').is_file())
 
+    def test_import_saved_dry_run_writes_nothing(self) -> None:
+        folder = self._unimported_gate(status=1)
+        commit = ledger.text(cloud_gate.read(folder / 'request.json'), 'commit')
+        before = {file.name: file.read_bytes() for file in folder.iterdir() if file.is_file()}
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(cloud_gate_run.main(['--import-saved', '--dry-run', str(folder)]), 0)
+        self.assertEqual(output.getvalue(), f'would import {folder.name} gate fail {commit[:12]}\n')
+        self.assertEqual({file.name: file.read_bytes() for file in folder.iterdir() if file.is_file()}, before)
+        self.assertFalse((folder / 'imported.json').exists())
+        self.assertEqual(list(store.locked_rows(store.host_file('aws', 0))), [])
+
+    def test_import_saved_calls_the_writer_once_without_checking_head(self) -> None:
+        folder = self._unimported_gate()
+        arguments = ['--import-saved', str(folder)]
+        with (mock.patch.object(gate, 'checked_git', side_effect=AssertionError('No checkout check')),
+              mock.patch.object(cloud_gate_run, 'import_record', wraps=cloud_gate_run.import_record) as writer,
+              redirect_stdout(StringIO()) as output):
+            self.assertEqual(cloud_gate_run.main(arguments), 0)
+            marker = folder / 'imported.json'
+            stamp = marker.stat()
+            self.assertEqual(cloud_gate_run.main(arguments), 0)
+            self.assertEqual(marker.stat().st_mtime_ns, stamp.st_mtime_ns)
+        writer.assert_called_once()
+        self.assertEqual(output.getvalue(), f'imported {folder.name}\nskipped {folder.name} already imported\n')
+        self.assertEqual(cloud_gate.read(marker)['id'], 'gate-' + folder.name)
+        self.assertEqual([row['id'] for row in store.locked_rows(store.host_file('aws', 0))], ['gate-' + folder.name])
+
+    def test_import_saved_skips_incomplete_and_missing_folders_then_continues(self) -> None:
+        folder = self._unimported_gate()
+        incomplete = self.root / 'incomplete'
+        incomplete.mkdir()
+        cloud_gate.save(incomplete / 'outcome.json', {'status': 'interrupted'})
+        with redirect_stderr(StringIO()) as errors, redirect_stdout(StringIO()) as output:
+            status = cloud_gate_run.main(['--import-saved', str(incomplete), str(self.root / 'missing'), str(folder)])
+        self.assertEqual(status, 1)
+        self.assertIn('skipped incomplete outcome is not complete', errors.getvalue())
+        self.assertIn('skipped missing', errors.getvalue())
+        self.assertFalse((incomplete / 'imported.json').exists())
+        self.assertEqual(output.getvalue(), f'imported {folder.name}\n')
+        self.assertEqual([row['id'] for row in store.locked_rows(store.host_file('aws', 0))], ['gate-' + folder.name])
+
+    def test_import_saved_refuses_parts_plans_and_mismatched_results(self) -> None:
+        folder = self._unimported_gate()
+        request = cloud_gate.read(folder / 'request.json')
+        for change in ({'deadline_part': True}, {'split': True}, {'tree': 'wrong'}):
+            with self.subTest(change=change), redirect_stderr(StringIO()) as errors:
+                cloud_gate.save(folder / 'request.json', {**request, **change})
+                self.assertEqual(cloud_gate_run.main(['--import-saved', str(folder)]), 1)
+                self.assertIn(f'skipped {folder.name}', errors.getvalue())
+                self.assertFalse((folder / 'imported.json').exists())
+        self.assertEqual(list(store.locked_rows(store.host_file('aws', 0))), [])
+
+    def test_import_saved_guest_error_writes_only_the_marker(self) -> None:
+        folder = self._unimported_gate()
+        result = cloud_gate.read(folder / cloud_gate.RESULT_FILE)
+        result.update(verdict='error', error='guest failure')
+        cloud_gate.save(folder / cloud_gate.RESULT_FILE, result)
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(cloud_gate_run.main(['--import-saved', str(folder)]), 0)
+        self.assertEqual(output.getvalue(), f'imported {folder.name}\n')
+        self.assertEqual(cloud_gate.read(folder / 'imported.json'), {'id': 'gate-' + folder.name})
+        self.assertEqual(list(store.locked_rows(store.host_file('aws', 0))), [])
+
     def test_shell_resume_uses_the_saved_selection_after_current_changes(self) -> None:
         folder = self._unimported_gate(status=1)
         current = folder.parent / 'current.json'
