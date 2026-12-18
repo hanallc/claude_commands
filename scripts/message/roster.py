@@ -63,8 +63,7 @@ from scripts.agents import remote as remote  # noqa: E402
 from scripts.message.sessions import RegistryRead, SessionRecord, messaging_socket_exists  # noqa: E402
 
 Kind = Literal["claude", "codex"]
-Role = Literal["showrunner", "unit director", "worker", "producer", "session", "freestanding",
-               "astra-designer", "astra-reviewer"] | TestKind
+Role = Literal["showrunner", "unit director", "worker", "producer", "session", "freestanding"] | TestKind
 WorkerRole = staff.WorkerRole
 KNOWN_SLOT_ROLES = frozenset(staff.WORKER_ROLES)
 MESSAGEABLE_WORKER_STATUSES = frozenset(("running", "waiting_capacity"))
@@ -599,8 +598,7 @@ def _decode_entry(value: object) -> RosterEntry:
     if isinstance(attributed, AccountLabel):
         attributed = AccountLabel(note_file.canonical_label(attributed.label))
     role = _snapshot_string(values, "role")
-    if (role not in ("showrunner", "unit director", "worker", "producer", "session", "freestanding",
-                         "astra-designer", "astra-reviewer")
+    if (role not in ("showrunner", "unit director", "worker", "producer", "session", "freestanding")
             and role not in TEST_KINDS):
         raise ValueError(f"unknown snapshot organizational role {role}")
     test_role = values.get("test_role", False)
