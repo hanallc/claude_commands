@@ -715,6 +715,11 @@ async function sendSaved() {
    check(dialog.querySelector('[data-recipients-loading]').hidden && send.disabled,
          'A failed request clears loading and leaves Send disabled.');
    dialog.querySelector('[data-cancel]').click();
+   // Both viewport tests use the same tab. Clear the practice draft before the next test.
+   await open({page:'list'});
+   check(textarea.value === 'A practice item.', 'Cancel keeps the practice draft.');
+   type('');
+   dialog.querySelector('[data-cancel]').click();
    window.fetch = originalFetch;
   }
  } catch (failure) {
