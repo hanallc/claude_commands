@@ -93,6 +93,9 @@ def deliver(root: Path, machine: str) -> None:
                 sent = subprocess.run(command, input="", text=True, capture_output=True,
                                       check=False, timeout=send_budget.seconds())
                 outcome = send_result.send_outcome(sent.returncode, sent.stdout)
+                if isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.copy_waits and not outcome.header.wait:
+                    # The first sender still owns the result. Only that sender can confirm delivery.
+                    continue
                 accepted = (isinstance(outcome, send_result.ConfirmedSendOutcome)
                             and (outcome.header.copy_waits or outcome.header.outcome in {"sent", "skipped", "queued", "kept"}))
         except (OSError, subprocess.TimeoutExpired):
