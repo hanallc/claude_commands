@@ -5677,7 +5677,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             settings = conf.read("disks")
             report = server.disks_report.read(settings)
             if isinstance(report, report_health.UnavailableSizeReport):
-                saved = server.disks_samples.last_complete(settings)
+                saved = server.disks_samples.last_complete(settings) if report.fault else None
                 self.json_response(report.status, {"reason": report.reason, "size_report_fault": report.fault,
                                                    "last_report": saved if isinstance(saved, dict) else None})
                 return
@@ -7005,8 +7005,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             try:
                 disks_settings = conf.read("disks")
                 self.next_disks_check = now + disks_settings.whole("page.poll_seconds")
-                if report_health.grace_seconds(disks_settings):
-                    _ = self.disks_report.read(disks_settings)
+                _ = self.disks_report.read(disks_settings)
             except (OSError, ValueError) as error:
                 print(f"review-links Disks check: {error}", file=sys.stderr)
         if now >= self.next_list_projection_check:

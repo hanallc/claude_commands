@@ -1,7 +1,11 @@
 # Disks sizes
 
-Disks reads the version 2 cargo-tonnage report from `tonnage_file` in
-`config/disks.conf`. The default is `/run/cargo-tonnage/sizes.json`.
+A host expects a version 2 cargo-tonnage report only when it has a `tonnage_file` setting in `config/disks.conf`.
+Only natedev has this setting. It reads `/run/cargo-tonnage/sizes.json`.
+A missing or invalid report immediately opens one alert and shows the repair steps.
+Disks keeps the last complete sizes until a fresh valid report clears the alert.
+A host without a report path shows capacity only.
+
 Review Links writes capacity and the cleanup floor to `disks.json`. It
 refreshes the file when its age reaches `cache_seconds`. The `drives` setting
 selects the mount points for capacity.

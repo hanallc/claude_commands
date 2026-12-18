@@ -68,20 +68,30 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
 
     def test_disks_publishes_and_refreshes_capacity_without_a_size_report(self) -> None:
         from scripts.buildlog import filesystem
-        from scripts.disks import capacity
+        from scripts.disks import capacity, measure
 
         drive = str(self.root)
         published = self.root / "disks"
         _ = write_config_fixture(conf.path("disks"),
                                  f"output_folder={published}\ndrives={drive}\ndrives.natedev={drive}\n" +
-                                 f"tonnage_file={self.root / 'missing.json'}\ncache_seconds=600\n")
+                                 f"tonnage_file.natedev={self.root / 'missing.json'}\ncache_seconds=600\n")
         path = published / capacity.DATA_FILE
         device = self.root.stat().st_dev
-        with (patch.object(capacity, "drive_floors", return_value={device: 10}),
+        with (patch.object(conf, "local_host_key_name", return_value="mac"),
+              patch.object(measure.ReportSamples, "read") as samples,
+              patch.object(measure.ReportSamples, "last_complete") as cached,
+              patch.object(capacity, "drive_floors", return_value={device: 10}),
               patch.object(filesystem, "filesystem_usage", side_effect=[
                   filesystem.FilesystemUsage(used=50, free=40, total=100),
                   filesystem.FilesystemUsage(used=60, free=30, total=100),
               ]) as usage):
+            status, _, reply = self.head("/disks/sizes.json")
+            self.assertEqual(status, 404)
+            answer = cast(dict[str, object], json.loads(reply))
+            self.assertIs(answer["size_report_fault"], False)
+            self.assertIsNone(answer["last_report"])
+            samples.assert_not_called()
+            cached.assert_not_called()
             status, headers, body = self.head("/disks/disks.json")
             self.assertEqual((status, headers["cache-control"]), (200, "no-store"))
             self.assertEqual(body, path.read_bytes())
@@ -140,8 +150,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(self.head("/disks/sizes.json")[0], 404)
             _ = path.write_text('{"version": 1}')
             self.assertEqual(self.head("/disks/sizes.json")[0], 503)
-            _ = shutil.copyfile(FIXTURES / "additive-fields.json", path)
-            report = measure.read_report(path)
+            report = measure.read_report(FIXTURES / "additive-fields.json")
+            report["updated_at"] = int(time.time())
+            _ = path.write_text(json.dumps(report))
             for root in (self.root, None):
                 session_root.return_value = root
                 status, headers, response = self.head("/disks/sizes.json")
@@ -185,24 +196,18 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
 
     def test_disks_sizes_reports_a_fault_and_returns_the_last_complete_sizes(self) -> None:
         from scripts.alerts import active, registry
-        from scripts.disks import measure, report_health
+        from scripts.disks import measure
         from scripts.disks.test_measure import FIXTURES
 
         path = self.root.parent / "tonnage.json"
         _ = write_config_fixture(conf.path("disks"),
-                                 f"output_folder={self.root / 'disks'}\ntonnage_file={path}\n"
-                                 + f"{registry.DISKS_REPORT_GRACE_KEY}=60\n")
+                                 f"output_folder={self.root / 'disks'}\ntonnage_file={path}\n")
         report = measure.read_report(FIXTURES / "ready.json")
         _ = path.write_text(json.dumps(report))
         url = "/disks/sizes.json"
         self.assertEqual(self.head(url)[0], 200)
         path.unlink()
-        with patch.object(report_health, "monotonic", return_value=100.0) as clock:
-            status, _, body = self.head(url)
-            self.assertEqual(status, 404)
-            self.assertIs(cast(dict[str, object], json.loads(body))["size_report_fault"], False)
-            clock.return_value = 160.0
-            status, _, body = self.head(url)
+        status, _, body = self.head(url)
         self.assertEqual(status, 404)
         reply = cast(dict[str, object], json.loads(body))
         self.assertIs(reply["size_report_fault"], True)

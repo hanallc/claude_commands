@@ -50,11 +50,11 @@ class MountTests(unittest.TestCase):
 
 
 class MeasureTests(unittest.TestCase):
-    def test_report_gap_opens_one_alert_and_only_a_fresh_valid_report_clears_it(self) -> None:
+    def test_missing_report_opens_one_alert_immediately_and_only_a_fresh_valid_report_clears_it(self) -> None:
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(folder / "state")})))
         path, config, cache = folder / "sizes.json", folder / "disks.conf", folder / "last.json"
-        _ = write_config_fixture(config, f"tonnage_file={path}\n{registry.DISKS_REPORT_GRACE_KEY}=60\n")
+        _ = write_config_fixture(config, f"tonnage_file.natedev={path}\n")
         settings = conf.read(config)
         saved = measure.read_report(FIXTURES / "ready.json")
         start = saved["updated_at"]
@@ -62,21 +62,17 @@ class MeasureTests(unittest.TestCase):
         watch = report_health.SizeReportWatch(samples)
         number = registry.DISKS_REPORT_ALERT
         _ = path.write_text(json.dumps(saved))
-        with (mock.patch.object(report_health, "monotonic", return_value=100.0) as elapsed,
+        with (mock.patch.object(conf, "local_host_key_name", return_value="natedev"),
               mock.patch.object(report_health, "time", return_value=start + 100.0) as clock):
             self.assertIsInstance(watch.read(settings), dict)
             path.unlink()
             self.assertEqual(watch.read(settings),
-                             report_health.UnavailableSizeReport(404, "The size report is not available.", False))
-            self.assertEqual(active.active(), {})
-            elapsed.return_value = 159.0
+                             report_health.UnavailableSizeReport(404, "The size report is not available.", True))
+            first_alert = active.active()[number]
             _ = path.write_text("{")
             self.assertEqual(watch.read(settings),
-                             report_health.UnavailableSizeReport(503, "The size report could not be read.", False))
-            elapsed.return_value = 160.0
-            self.assertEqual(watch.read(settings),
                              report_health.UnavailableSizeReport(503, "The size report could not be read.", True))
-            first_alert = active.active()[number]
+            self.assertEqual(active.active(), {number: first_alert})
             clock.return_value = start + 101.0
             restarted_samples = measure.ReportSamples(cache)
             restarted = report_health.SizeReportWatch(restarted_samples)
@@ -90,6 +86,26 @@ class MeasureTests(unittest.TestCase):
             saved["updated_at"] = start + 101
             _ = path.write_text(json.dumps(saved))
             self.assertIsInstance(restarted.read(settings), dict)
+            self.assertEqual(active.active(), {})
+
+    def test_only_the_configured_host_reads_the_report_and_alerts_on_invalid_data(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(folder / "state")})))
+        path, config = folder / "sizes.json", folder / "disks.conf"
+        _ = write_config_fixture(config, f"tonnage_file.natedev={path}\n")
+        _ = path.write_text("{")
+        settings = conf.read(config)
+        samples = measure.ReportSamples()
+        watch = report_health.SizeReportWatch(samples)
+        with mock.patch.object(conf, "local_host_key_name", return_value="natedev"):
+            self.assertEqual(watch.read(settings),
+                             report_health.UnavailableSizeReport(503, "The size report could not be read.", True))
+            self.assertIn(registry.DISKS_REPORT_ALERT, active.active())
+        with (mock.patch.object(conf, "local_host_key_name", return_value="mac"),
+              mock.patch.object(samples, "read") as read):
+            self.assertEqual(watch.read(settings),
+                             report_health.UnavailableSizeReport(404, "This host has no size report setting.", False))
+            read.assert_not_called()
             self.assertEqual(active.active(), {})
 
     def test_the_report_keeps_samples_from_the_previous_walk(self) -> None:

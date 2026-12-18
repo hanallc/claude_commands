@@ -362,9 +362,9 @@ window.fetch = async (url, options) => {
             "large": ["≈1.0 TiB", 1024 * GIB, "1.0 TiB", "0.98 TiB", "≈0.98 TiB", 99.9 * GIB, "99.9 GiB"],
         })
 
-    def test_the_fault_waits_for_the_grace_period_and_keeps_the_last_sizes(self) -> None:
+    def test_the_fault_shows_immediately_and_only_configured_hosts_keep_sizes(self) -> None:
         self.assert_status_scenario(r"""
-let fault=false, available=false, free=40;
+let fault=true, available=false, free=41;
 const saved={version:2,updated_at:now/1000,roots:[{path:'/',folders:{'/':{bytes:20,measured_at:1}}}]};
 function render(){}
 const fetch=async(url)=>url===DATA_FILE ? jsonReply({drives:[{mount:'/',free}]})
@@ -373,15 +373,16 @@ START
 (async()=>{
  await pageRefresh.refresh();
  if(parts.word.textContent!=='Live') throw new Error(`Expected Live, got ${parts.word.textContent}.`);
- if(!repair.hidden || data.drives[0].tree.size!==20) throw new Error('The last sizes show during the grace period.');
- fault=true;
- free=41;
- await pageRefresh.refresh();
  if(repair.hidden || data.drives[0].tree.size!==20 || data.drives[0].free!==41)
   throw new Error('The fault shows with the last sizes and the current capacity.');
  available=true;
  await pageRefresh.refresh();
  if(!repair.hidden) throw new Error('The fault clears when the report arrives.');
+ available=false;
+ fault=false;
+ await pageRefresh.refresh();
+ if(!repair.hidden || !measureButton.hidden || data.drives[0].tree || data.drives[0].free!==41)
+  throw new Error('A host without a report path shows only capacity.');
  console.log('PASS');
 })().catch(error=>{console.error(error);process.exitCode=1;});
 """)
