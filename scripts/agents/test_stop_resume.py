@@ -3750,7 +3750,7 @@ class StopResumeTests(unittest.TestCase):
         run, cwd = str(self.root / "worker run"), str(self.root / "staff folder")
         task = ["--role", "review", "--model", "gpt-6.1", "--effort", "high",
                 "--image", "/image one.png", "--image", "/image two.png", "--operation", "follow",
-                "--held-role", "reviewer", "--held-design", "design-id", "--family", "codex",
+                "--family", "codex",
                 "--phase", "3t", "--lens", "contract", "--pass", "4", "--reply-file", "/summary file",
                 "--early-ready", "/ready file", "--style-since", "abc", "--style-until", "def",
                 "--diff", "/saved diff", "--log", "/saved log", "--id-file", "/saved id",
@@ -10833,7 +10833,7 @@ class FreshJobStopTests(StaffTestCase):
             resumed = resume_from_names(row.id, names, why="fixture", to=None, requester="",
                                        keep_workers=False, client=herdr.LaunchClientSource.NEW)
         self.assertEqual(resumed, stop_resume.ResumeFailed(row.id, "a fresh document job cannot resume as a continuing worker\n" +
-            "Use `--resume` only for held roles. Run `/astra_review --retry <run folder>` or repeat the original `assign.sh` request with the same request ID."))
+            "Run `/astra_review --retry <run folder>` or repeat the original `assign.sh` request with the same request ID."))
         pane: pane_reader.PaneIdentity = {"pane_id": launch.pane, "terminal_id": launch.terminal, "workspace_id": "w1",
                                    "session_id": native}
         with (patch.dict(os.environ, {"USAGE_STATE_DIR": str(self.root / "usage")}),

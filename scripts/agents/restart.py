@@ -291,7 +291,7 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
     role = base_kind(row.kind)
     if not is_test_kind(row.kind) or role == "session":
         raise ValueError("profile switches require a continuing test role")
-    if isinstance(row.design_claim, staff.DesignWorkerClaim):
+    if isinstance(row.job_binding, staff.DocumentJobBinding):
         raise ValueError("document jobs keep their launch profile")
     if isinstance(row.code_mode, staff.CodeMode) and settings.kind != "claude":
         raise ValueError("the current Code Mode role requires Claude")
@@ -2034,7 +2034,6 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             environment = {**names.environment(projected), **environment}
         launch_name = row.name
         if isinstance(idle_restart, IdleAgentRestart) and base_kind(row.kind) == "worker":
-            from scripts.astra.design_roles import PRIVATE_DESIGN_ROOT_ENV
             from scripts.herdr import worker_panes
 
             parent = record.parent_of(row)
@@ -2042,8 +2041,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                 raise OSError("The worker has no director")
             launch_name = worker_panes.agent_name(parent, row.name)
             source_environment = idle_restart.foreground.process.environment
-            for key in ("HOME", "UNIT_TEAM_ROLE", "UNIT_RUN_DIR", "DESIGN_ROLES_STATE", PRIVATE_DESIGN_ROOT_ENV,
-                        worker_panes.DESIGN_ID_ENV, worker_panes.DESIGN_ROLE_ENV, worker_panes.DESIGN_GENERATION_ENV):
+            for key in ("HOME", "UNIT_TEAM_ROLE", "UNIT_RUN_DIR"):
                 if key in source_environment:
                     environment[key] = source_environment[key]
             if kind == "claude":

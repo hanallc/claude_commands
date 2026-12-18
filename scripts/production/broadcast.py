@@ -385,10 +385,6 @@ def _recorded_test_recipient(entry: roster.RosterEntry, membership: staff.StaffS
     return bool(entry.staff_address) and _test_recipient(entry, membership)
 
 
-def _held_design_role(entry: roster.RosterEntry) -> bool:
-    return entry.role in ("astra-designer", "astra-reviewer") or isinstance(entry.assignment, roster.HeldDesignRole)
-
-
 def _worker_stopped(entry: roster.RosterEntry) -> bool:
     return roster.is_closed_worker(entry) or (
         entry.role == "worker" and isinstance(entry.reach, roster.CannotReceiveMessages)
@@ -400,7 +396,7 @@ def _eligible_recipient(entry: roster.RosterEntry, message_kind: SessionMessageK
     if message_kind is SessionMessageKind.USER_ANNOUNCEMENT:
         if producer or entry.role in ("showrunner", "unit director"):
             return True
-        if _held_design_role(entry) or roster.is_closed_worker(entry):
+        if roster.is_closed_worker(entry):
             return False
         if isinstance(entry.reach, roster.Messageable):
             return bool(entry.reach.address)
@@ -424,8 +420,6 @@ def _session_key(entry: roster.RosterEntry, *, recorded_test: bool) -> tuple[str
 
 def _worker_key(entry: roster.RosterEntry) -> tuple[str, ...]:
     assignment = entry.assignment
-    if isinstance(assignment, roster.HeldDesignRole):
-        return entry.kind, assignment.run, assignment.role
     run = assignment.session_dir if isinstance(assignment, roster.WorkerAssignment) else ""
     address = entry.reach.address if isinstance(entry.reach, roster.Messageable) else ""
     name = entry.name or (assignment.slot if isinstance(assignment, roster.WorkerAssignment) else "")

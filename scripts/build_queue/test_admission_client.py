@@ -809,7 +809,7 @@ print("placement image", flush=True)
                 "AGENT_NOTES_DIR": str(notes), "ROSTER_CODEX_SOCKET": str(address),
                 "NOTIFIER_SESSIONS_DIR": str(sessions), "NOTIFIER_STATE_DIR": str(root / "notifier"),
                 "ROSTER_RUN_ROOT": str(root / "runs"), "HERDR_PROC": str(root / "proc"),
-                "DESIGN_ROLES_STATE": str(root / "roles"), "XDG_STATE_HOME": str(root / "state"),
+                "XDG_STATE_HOME": str(root / "state"),
                 **config_environment(root / "config")}
             direct_config = root / "config/direct.conf"
             _ = direct_config.write_text(direct_config.read_text())

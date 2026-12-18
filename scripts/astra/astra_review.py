@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Ask gpt-6-astra to review one document.
 
-Usage: astra_review.py [--resume] [--run-directory <dir> --phase <id>] <document> [focus...]
+Usage: astra_review.py [--run-directory <dir> --phase <id>] <document> [focus...]
 
 The review uses the workers account with read-only access and xhigh reasoning.
 A managed review publishes its worker before it submits the prompt.
@@ -17,9 +17,9 @@ except FileNotFoundError:
     pass
 
 import os
+import shlex
 import subprocess
 import sys
-import time
 from tempfile import mkdtemp
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
@@ -30,7 +30,7 @@ from pathlib import Path
 from threading import Lock
 from typing import cast
 
-from scripts.astra import astra_work, design_roles  # noqa: E402
+from scripts.astra import astra_work  # noqa: E402
 from scripts.herdr import herdr, herdr_types, pane_launch, worker_panes
 from scripts.lib import file_lock, unit_runs
 from scripts.agents import remote
@@ -269,7 +269,13 @@ def run_review(review: Path, prompt: str, log: Path, *, cwd: Path | None = None,
         return _managed_review(review, log, target, cwd if cwd is not None else Path.cwd(), dispatch_lock)
 
 
-submitted_review = design_roles.submitted_review
+def submitted_review(reply: Path, run: Path) -> None:
+    root = Path(__file__).resolve().parents[2]
+    command = [str(root / "scripts/lib/py"), str(root / "scripts/astra/astra_review.py"), "--read", str(reply),
+               "--run-directory", str(run)]
+    print(f"Submitted: {reply}")
+    print("End this turn. Read the review after the hook reports completion.")
+    print(shlex.join(command))
 
 
 def read_review(reply: Path, run: Path) -> int:
@@ -292,42 +298,6 @@ def read_review(reply: Path, run: Path) -> int:
     return 0
 
 
-def held_review(design: design_roles.HeldDesign, focus: str, work: astra_work.PhaseWork | astra_work.StandaloneWork) -> int:
-    reviewer = next(instance for instance in design.roles if instance.role == "reviewer")
-    if not isinstance(reviewer.lifecycle, (design_roles.RoleOpen, design_roles.RolePausedForMove)):
-        if isinstance(reviewer.lifecycle, (design_roles.RoleNotOpened, design_roles.RoleEnded)):
-            print(f"astra_review: The document has no held reviewer. {staff.HELD_DESIGN_HELP}", file=sys.stderr)
-            return 2
-        state = ("The held reviewer needs recovery." if isinstance(reviewer.lifecycle, design_roles.RoleNeedsRecovery)
-                 else "Startup did not confirm the held reviewer pane.")
-        print(f"astra_review: {state} Run `~/.claude/scripts/lib/py ~/.claude/scripts/astra/design_roles.py "
-              + f"recover {design.placement.design_id}/reviewer`.", file=sys.stderr)
-        return 1
-    if isinstance(work, astra_work.PhaseWork):
-        if (not isinstance(design.binding, design_roles.DesignBoundToPhase)
-                or Path(design.binding.run_directory) != Path(work.run_directory)
-                or design.binding.phase != work.phase_id):
-            print("astra_review: held reviewer needs an idle rebind to the supplied phase", file=sys.stderr)
-            return 1
-    folder = design_roles.design_directory(design.placement.design_id)
-    request = folder / f"review-request-{os.getpid()}-{time.time_ns()}.txt"
-    try:
-        if isinstance(work, astra_work.StandaloneWork) and isinstance(design.binding, design_roles.DesignBoundToPhase):
-            _ = astra_work.phase_work(design.binding.run_directory, design.binding.phase)
-        write_text_atomic(request, f"Review {design.document}.\nFocus: {focus}\n")
-        submitted = design_roles.resume(design.placement.design_id + "/reviewer", request)
-        submitted_review(submitted.reply, submitted.run)
-        return 0
-    except recorder_state.OldRecorderState as error:
-        print(error, file=sys.stderr)
-        return 1
-    except (OSError, ValueError) as error:
-        print(f"astra_review: held reviewer busy or unavailable: {str(error).replace(chr(10), ' ')}", file=sys.stderr)
-        return 1
-    finally:
-        request.unlink(missing_ok=True)
-
-
 def main(arguments: list[str]) -> int:
     if len(arguments) == 2 and arguments[0] == "--retry":
         try:
@@ -341,18 +311,13 @@ def main(arguments: list[str]) -> int:
         except (OSError, ValueError, SystemExit) as error:
             print(f"astra_review: {error}", file=sys.stderr)
             return 1
-    usage = "usage: astra_review.py [--resume] [--run-directory <dir> --phase <id>] <document> [focus...]"
+    usage = "usage: astra_review.py [--run-directory <dir> --phase <id>] <document> [focus...]"
     if not arguments or arguments[0] in ("-h", "--help"):
         print(usage, file=sys.stderr)
         return 2
     options: dict[str, str] = {}
-    resume = False
     while arguments and arguments[0].startswith("--"):
         option = arguments[0]
-        if option == "--resume" and not resume:
-            resume = True
-            arguments = arguments[1:]
-            continue
         if option not in ("--run-directory", "--phase") or option in options or len(arguments) < 2:
             print(f"astra_review: {usage}", file=sys.stderr)
             return 2
@@ -374,13 +339,6 @@ def main(arguments: list[str]) -> int:
         print(f"astra_review: no document at {arguments[0]}", file=sys.stderr)
         return 2
     focus = " ".join(arguments[1:]).strip()
-    if resume:
-        try:
-            held = design_roles.require_held_role(document, "reviewer")
-        except (OSError, ValueError) as error:
-            print("astra_review:", " ".join(str(error).splitlines()), file=sys.stderr)
-            return 2
-        return held_review(held, focus, work)
     caller = read_review_caller() if os.environ.get("HERDR_PANE_ID") else ReviewCaller.UNREAD
     if (route := fresh_review_route(caller)) is not None:
         try:

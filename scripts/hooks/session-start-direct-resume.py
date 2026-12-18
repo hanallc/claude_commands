@@ -8,10 +8,9 @@ except FileNotFoundError:
     pass
 
 import json
-import os
 import sys
 from pathlib import Path
-from typing import Literal, TypedDict, cast
+from typing import TypedDict, cast
 
 from scripts.production.development_roles import base_kind
 from scripts.hooks.direct_run import active_run
@@ -64,9 +63,6 @@ def main() -> None:
         return
     row = staff.local_by_current_session(session_id)
     if row is None:
-        role = os.environ.get("HELD_DESIGN_ROLE")
-        if role in ("designer", "reviewer"):
-            emit_context(design_context(role))
         return
     if row.awaits_legacy_removal:
         return
@@ -121,10 +117,6 @@ def role_context(row: staff.StaffRow, source: str) -> str:
     if base_kind(row.kind) == "showrunner" and source in ("startup", "clear"):
         return "Read ~/.claude/commands/showrunner/produce.md in full."
     if base_kind(row.kind) == "worker" and isinstance(row.role, staff.KnownWorkerRole):
-        if row.role.value == "astra-designer":
-            return design_context("designer")
-        if row.role.value == "astra-reviewer":
-            return design_context("reviewer")
         from scripts.direct import pass_record, progress_history
 
         run = progress_history.recorded_dispatch_run(row.id)
@@ -132,13 +124,6 @@ def role_context(row: staff.StaffRow, source: str) -> str:
             return (f"Read your assignment in {pass_record.state_path(run.directory)}.\n"
                     "Follow its file limits, checks and completion instructions.")
     return ""
-
-
-def design_context(role: Literal["designer", "reviewer"]) -> str:
-    read = "Read the assigned document and brief."
-    if role == "designer":
-        return f"{read} Edit only the plan files named in the brief."
-    return f"{read} Use read-only access. Return the requested findings."
 
 
 if __name__ == "__main__":

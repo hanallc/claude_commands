@@ -8,7 +8,7 @@ The review uses Codex `gpt-6-astra` at `xhigh` on the workers account.
 The reviewer has read-only access to the checkout.
 Each finding names the section or file and line that supports it.
 
-**Usage:** `/astra_review [--resume] [--run-directory <dir> --phase <id>] <document path> [focus text]`
+**Usage:** `/astra_review [--run-directory <dir> --phase <id>] <document path> [focus text]`
 
 To read a completed review, use `/astra_review --read <reply path> --run-directory <run folder>`.
 `--read` only reads the saved result.
@@ -23,16 +23,13 @@ Use `/astra_review --retry <run folder>` to continue a fresh job or read its sav
    so and stop.
 2. Run the review as one command, with `dangerouslyDisableSandbox: true` (it
    reads `~/.codex*` and reaches the network):
-   `~/.claude/scripts/lib/py ~/.claude/scripts/astra/astra_review.py [--resume] [--run-directory <dir> --phase <id>] "<path>" <focus>`
+   `~/.claude/scripts/lib/py ~/.claude/scripts/astra/astra_review.py [--run-directory <dir> --phase <id>] "<path>" <focus>`
    Producers, showrunners and unit directors in a Herdr pane start a fresh review by default. This includes test callers.
    A fresh review keeps the phase header when the caller supplies a run and phase.
-   Use `--resume` to send the request to the held reviewer for this document.
-   The command returns exit 2 if the document has no held reviewer.
-   Report a busy or unavailable reviewer. Do not start a replacement.
    Other callers use the consultation route by default.
    The consultation pane uses Codex `gpt-6-astra` at `xhigh` with read-only access and approval `never`.
    The sandbox hides host processes. The `host_diagnostics` MCP tools show them: `list_processes`, `list_locks` and `read_process`.
-   Every Codex Astra reviewer gets these tools: the fresh job, the consultation pane, the unit route and the held reviewer.
+   Every Codex Astra reviewer gets these tools.
    These tools only read. They run outside the sandbox and need no approval.
    The launcher reads the review from the transcript, then closes the pane.
    - **Claude:** run it with `run_in_background: true`, tell the caller in one

@@ -622,7 +622,7 @@ TARGET_STATE_VARIABLES = frozenset({"BUILD_TARGETS_STATE_DIR", "MAC_TEST_STATE_D
 STAFF_CASES = frozenset({
     "RetireUnitFixture", "StandingCopyFixture",
     "StaffTestCase", "ShutdownTestCase", "ShutdownRepositoryFixture", "RestartTestCase",
-    "WorkerPaneTests", "HeldRolePaneCase", "AddShowrunnerFixture", "AddUnitTestCase",
+    "WorkerPaneTests", "AddShowrunnerFixture", "AddUnitTestCase",
     "AssignClaudeLauncherFixture", "FolderRenameFixture", "ShutdownFolderRenameFixture",
     "UnitRenameFixture", "UnitTransferFixture", "UnitConfigFixture", "ProducerFixture", "ReviewPageTests",
     "MergeGateFixture", "MergeCheckpointFixture", "CheckpointMergeFixture", "StallWatchFixture",
@@ -648,7 +648,6 @@ PRIVATE_CASE_PATHS = {
                     ("self.root", "self.home", "self.temporary")),
     "MergeGateFixture": ("self.root",),
     "StaffTestCase": ("self.root",),
-    "HeldRolePaneCase": ("self.panes.root",),
     "WorkerCommandTests": ("self.fixture.root",),
 }
 BINDING_CONTEXTS = frozenset({"enterContext", "enterClassContext", "enterModuleContext", "enter_context", "start"})
@@ -667,7 +666,6 @@ ENV_PATHS = {
     "CONF_DIR": Origin.CONFIG, "STAFF_FILE": Origin.STAFF,
 }
 STATE_ROOT_ENV = {
-    "design_roles.state_root": "DESIGN_ROLES_STATE", "astra_roles.state_root": "ASTRA_ROLES_STATE",
     "record_store.state_root": "SHOWRUNNER_STATE_DIR", "showrunner_state.state_root": "SHOWRUNNER_STATE_DIR",
 }
 ENVIRONMENT_PATH_NAMES = FIXTURE_ENV.keys() | TARGET_STATE_VARIABLES | set(STATE_ROOT_ENV.values())
@@ -919,7 +917,7 @@ def case_fixture(qualified: str, frame: Frame, receiver: str = "self") -> None:
         frame.isolation.covered.update({Access.HOME, Access.TEMPORARY})
     if name == "NixFixture":
         frame.isolation.covered.update({Access.HOME, Access.STATE})
-    if name in {"StaffTestCase", "HeldRolePaneCase", "ChangePageTests", "WorkerCommandTests"}:
+    if name in {"StaffTestCase", "ChangePageTests", "WorkerCommandTests"}:
         frame.isolation.covered.add(Access.HOME)
     if name == "StaffTestCase":
         frame.isolation.patched["ssh"] = frozenset()

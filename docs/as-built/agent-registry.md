@@ -339,11 +339,10 @@ Live roles keep their native session routes.
 The [worker design](long-lived-workers.md) describes admission, staff identity, family changes, retries, and messages.
 The plain `codex exec` worker fallback is absent.
 
-`design_roles.py` uses `worker.py add`, `assign`, and `end` for held Astra roles.
-These roles keep their staff row and current session in a pane.
-Held roles receive messages through `send.py`.
-An ad hoc Astra review starts through `assign.sh --target consultation-pane --operation astra-review`.
-An enrolled live showrunner uses this route for an unheld document, even without a recorded run.
+Producers, showrunners and unit directors start fresh document jobs through `assign.sh --role designer` or `assign.sh --role reviewer`.
+`/astra_review` starts a fresh read-only review for these callers.
+The caller can recover the result with `/astra_review --retry <run folder>`.
+An unregistered caller can use a standalone consultation.
 `side_pane.py` supplies pane functions for Astra consultations without a staff row.
 Its command interface retains `send` and `close`.
 A managed Astra review starts through `assign.sh --role review --operation astra-review`.
@@ -355,7 +354,6 @@ If the row wait times out, the launcher names the row and its holder when availa
 Both locks release before dispatch.
 Each reviewer uses its own worker lock through submission.
 Reviews can run in parallel after submission.
-The reviewer's role hold stays active until completion. After a failed close, the staff row remains the record of the reviewer.
 
 ### Catalog sync (`scripts/agents/sync_codex_catalog.sh`)
 
@@ -415,8 +413,8 @@ Invalid argument counts print usage and return 1.
 
 `agents set-model ROLE MODEL [EFFORT]` saves a role default.
 `agents set-model astra-designer astra xhigh` writes `designer=codex:astra:xhigh` in `[roles]`.
-With plain `astra-designer` and `astra-reviewer` commands, it also updates live sessions for that role.
-The command reports each session that it cannot update.
+The next designer or reviewer job uses the selected profile.
+An active job keeps its launch profile.
 
 `--dry-run` prints a preview without changes.
 Use `--account` with `--dry-run` to check the selected numbered account in a group preview.

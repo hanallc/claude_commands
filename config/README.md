@@ -172,12 +172,9 @@ Use a key in the `# own` group only when its comment explains the separate limit
 A tool that only waits for another process to end replaces itself with `scripts/lib/wait.sh` (exec).
 `scripts/lib/test_wait_shell.py` fails when the wait file uses more than this limit or starts python.
 
-## design_roles.conf
+## Document jobs in production.conf
 
-`host` selects the authority for design identities and checkout mappings.
-Both the request router and the local authority check ignore host overrides for this key.
-Designer and reviewer requests start fresh jobs by default.
-Use `--resume` with `assign.sh` or `/astra_review` to continue a held role.
+`document_job_idle_limit_minutes` sets the idle limit for designer and reviewer jobs.
 
 ## machines.conf
 
