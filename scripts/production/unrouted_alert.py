@@ -16,12 +16,18 @@ from scripts.message import send_result, session_send
 from scripts.production import duty_alert, staff
 
 
-def send_message(recipient: str, sender: str, message: str, *, timeout: float | None = None) -> None:
-    """Accept delivered messages and messages kept in the sender's queue. A time limit raises TimeoutExpired."""
-    outcome, error = message_outcome(recipient, sender, message, timeout=timeout)
+def send_message(recipient: str, sender: str, message: str, *, timeout: float | None = None, key: str = "") -> None:
+    """Accept delivered messages and messages kept in the sender's queue. A time limit raises TimeoutExpired.
+
+    With a key, send.py sends the message once for that key, and a skip means an earlier send was accepted.
+    """
+    options = ("--key", key, "--once-per-key") if key else ()
+    outcome, error = message_outcome(recipient, sender, message, *options, timeout=timeout)
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
         match outcome.header.outcome:
             case "sent" | "queued" | "kept":
+                return
+            case "skipped" if key:
                 return
             case "retry":
                 raise RuntimeError(f"RETRY: {outcome.header.detail}")
