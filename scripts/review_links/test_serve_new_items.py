@@ -12,6 +12,7 @@ import base64
 import hashlib
 import html
 import io
+from itertools import product
 import json
 import gzip
 import os
@@ -337,7 +338,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual({entry["id"] for entry in cast(list[dict[str, str]], fields["assignees"])},
                                  {owner.id, unit.id})
 
-    def test_a_new_bug_asks_its_producer_for_a_summary_title(self) -> None:
+    def test_each_new_item_asks_its_producer_for_a_summary_title(self) -> None:
         case = self.review_fixture()
         owner = case.ready_submission_recipient()
         producer = fixture_member("producer", name="dwight")
@@ -346,21 +347,29 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         self.addCleanup(cache.close)
         words = "The console page server uses 647 MB after 20 days of run time and it must use much less than that now."
-        for kind, asked in ((new_item_dialog.SubmissionKind.BUG, True), (new_item_dialog.SubmissionKind.INVESTIGATION, False)):
-            with (self.subTest(kind=kind), patch.object(self.server, "review_cache", cache),
+        kinds: tuple[new_item_dialog.SubmissionKind | new_item_dialog.ListKind, ...] = (
+            new_item_dialog.SubmissionKind.BUG, "enhancement", new_item_dialog.SubmissionKind.INVESTIGATION, "task",
+            new_item_dialog.SubmissionKind.QUESTION, new_item_dialog.SubmissionKind.PROPOSAL)
+        for kind, from_command in product(kinds, (False, True)):
+            with (self.subTest(kind=kind, from_command=from_command), patch.object(self.server, "review_cache", cache),
                   patch.object(self.server, "delivery_status", case.status), capture_sender("send_message") as send):
                 request = new_item_dialog.NewItemRequest(
                     "r6-" + uuid4().hex, kind, producer.id, words, new_item_dialog.NoEvidence(), page="list",
                     page_recipient=new_item_dialog.PageRecipient.PRODUCER, assignment=new_item_dialog.ProducerAssigns())
-                reply = self.new_item_http(self.new_item_body(request), finished=True)
+                body = cast(dict[str, object], json.loads(self.new_item_body(request)))
+                if from_command:
+                    # /new_item sends the List window fields with a command notice.
+                    body["notice"] = new_item_dialog.SubmissionNotice(kind, from_command=True).fields()
+                reply = self.new_item_http(json.dumps(body).encode(), finished=True)
                 self.assertEqual(reply.status, 200, reply.body)
                 saved = cast(dict[str, str], json.loads(reply.body))
                 row = list_records.load(morty.id, f"L{saved['list_number']}")
                 self.assertEqual(row.producer, producer.id)
                 send.assert_called_once_with(f"session:{producer.current_session}", change_page.SENDER, ANY)
                 message = cast(str, send.call_args.args[2])
-                self.assertEqual(the_list.summary_title_request(row.id) in message, asked)
-                self.assertEqual(f'update --id {row.id} --title "<title>"' in message, asked)
+                self.assertIn(the_list.summary_title_request(row.id, row.item_type), message)
+                fix = row.item_type in (list_records.ItemType.BUG, list_records.ItemType.ENHANCEMENT)
+                self.assertEqual('Start with "Fix:"' in message, fix)
 
     def test_new_item_route_files_for_the_producer_and_tracks_its_assignee(self) -> None:
         case = self.review_fixture()

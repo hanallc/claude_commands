@@ -1313,7 +1313,10 @@ In a short window, the body scrolls as one area.
 The screenshot thumbnail is 104 pixels high, so the whole window fits a 1440 by 900 browser window without a scroll.
 Before you choose a producer, the route ends with **The producer assigns it**.
 The producer notice says **You assign it.**
-For a Bug or Enhancement, the notice to the producer of its List row asks for a short summary title that starts with "Fix:", with the exact `the_list.py update --title` command.
+The New item message to the producer of its List row asks for a short summary title, with the exact `the_list.py update --title` command.
+This holds for the New item window and `/new_item`.
+A Bug or Enhancement title starts with "Fix:" and a verb, and states the result wanted. Other types use plain words.
+A Scheduled item gets no request: its instruction is its title.
 Changing the producer keeps **None** selected.
 The browser keeps the assignee choice in the submitted draft for recovery and Retry.
 **Undo** restores the assignee choice.

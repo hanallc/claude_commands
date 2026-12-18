@@ -6964,12 +6964,15 @@ def start_eta_command(keeper: staff.StaffId, identity: str) -> str:
     return f'{_LAUNCHER} start {identity} --keeper {shlex.quote(keeper)} --eta "<Mon D HH:MM ZONE>"'
 
 
-def summary_title_request(identity: str) -> str:
-    """Ask the producer of a new Bug or Enhancement to replace its cut title (List 604)."""
-    return ("Write a short summary title for this item now. "
-            + 'Start with "Fix:" and a verb in the imperative, and state the result you want. '
-            + "Give the number now and the number you want when there is one. Never write a fact sentence. "
-            + 'Example: "Fix: reduce the memory of the console page server from 647 MB to under 50 MB".\n'
+def summary_title_request(identity: str, item_type: list_records.ItemType | list_records.NoItemType) -> str:
+    """Ask the producer of a new item to replace its cut title with a short summary title (List 604)."""
+    if item_type in (list_records.ItemType.BUG, list_records.ItemType.ENHANCEMENT):
+        form = ('Start with "Fix:" and a verb in the imperative, and state the result you want. '
+                + "Give the number now and the number you want when there is one. Never write a fact sentence. "
+                + 'Example: "Fix: reduce the memory of the console page server from 647 MB to under 50 MB".')
+    else:
+        form = "Use plain words that state the work to do."
+    return ("Write a short, clear summary title for this item now. " + form + "\n"
             + f'`{_LAUNCHER} update --id {identity} --title "<title>"`')
 
 

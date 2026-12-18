@@ -1001,17 +1001,8 @@ SUBMISSION_TYPES = {new_item_dialog.SubmissionKind.BUG: list_records.ItemType.BU
                     new_item_dialog.SubmissionKind.INVESTIGATION: list_records.ItemType.INVESTIGATION}
 
 
-def _description_words(saved: review_submissions.SavedSubmission) -> bool:
-    """A Bug or an Enhancement: nate's words are a description, not a title line."""
-    # An Enhancement saves with words that start "Enhancement:".
-    return (saved.kind == new_item_dialog.SubmissionKind.BUG
-            or list_records.title_type(saved.words.lstrip()) == list_records.ItemType.ENHANCEMENT)
-
-
 def _summary_title_line(saved: review_submissions.SavedSubmission) -> str:
-    """Ask the producer of the List row that a Bug or an Enhancement filed for its summary title."""
-    if not _description_words(saved):
-        return ""
+    """Ask the producer of the List row that a New item filed for its summary title."""
     reserved = the_list.review_reservation(review_submissions.list_filing_reservation(saved))
     if not isinstance(reserved, list_destination.ListDestination):
         return ""
@@ -1019,7 +1010,7 @@ def _summary_title_line(saved: review_submissions.SavedSubmission) -> str:
         item = list_records.load(reserved.keeper, f"L{reserved.number}")
     except list_records.ListError:
         return ""  # The filing was skipped: no List row has a title to change.
-    return "\n\n" + the_list.summary_title_request(item.id) if item.producer == saved.owner else ""
+    return "\n\n" + the_list.summary_title_request(item.id, item.item_type) if item.producer == saved.owner else ""
 
 
 def _add_submission_list_row(saved: review_submissions.SavedSubmission, route: review_submissions.ListFilingRoute,
@@ -1028,7 +1019,10 @@ def _add_submission_list_row(saved: review_submissions.SavedSubmission, route: r
     evidence = studio_card_place(key)
     words = saved.words
     keeper = route["keeper"]
-    title = review_submissions.submission_title(words, word_cut=_description_words(saved))
+    # An Enhancement saves with words that start "Enhancement:".
+    word_cut = (saved.kind == new_item_dialog.SubmissionKind.BUG
+                or list_records.title_type(words.lstrip()) == list_records.ItemType.ENHANCEMENT)
+    title = review_submissions.submission_title(words, word_cut=word_cut)
     named = list_records.title_type(title)
     requester = (the_list.filing_requester(route["author"], members) if "author" in route
                  else list_records.RequestedBy.NATE)
