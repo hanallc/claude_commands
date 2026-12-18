@@ -11687,13 +11687,18 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
         return Result("failed", f"{reason} Archived the reply in {archive}")
 
     def queue_claude(queued: Message, result: Result, mailbox: ClaudeMailbox, order: QueueOrder | LegacyQueueOrder,
-                     *, attempted: bool = False) -> None:
+                     *, attempted: bool = False,
+                     generation: session_staff.ProvedProcessGeneration | NoQueuedProcessGeneration = NO_QUEUED_PROCESS_GENERATION) -> Result:
         kept = result.outcome == "kept" or (result.outcome == "queued" and ordinary_delivery)
+        if kept and (no_notice := reply_without_notice()) is not None:
+            return no_notice
         enqueue(replace(queued, to=stable_mailbox_key(mailbox), review_queue_recipient=stable.value), result.detail, started,
-                order=order, membership=membership, mailbox=mailbox, kept_after_busy=kept, attempted=attempted)
+                order=order, membership=membership, mailbox=mailbox, generation=generation,
+                kept_after_busy=kept, attempted=attempted)
         _save_transport_proof(queued.acceptance, "rejected")
         if kept:
             review_hold.request_kept_delivery(kept_identity(mailbox))
+        return result
 
     def keep_for_retry(result: Result) -> Result:
         if not isinstance(result, (ExhaustedRelayDelivery, UnconfirmedRepeatDelivery)):
@@ -11709,8 +11714,6 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             target = recipient
         if isinstance(target, NoRelayReplyMailbox):
             return result
-        if (no_notice := reply_without_notice()) is not None:
-            return no_notice
         reason = "The relay received no receipt. The recipient queue has the message."
         message.acceptance.start()
         if isinstance(result, UnconfirmedRepeatDelivery):
@@ -11718,11 +11721,15 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             if isinstance(director, staff.StaffRow) and key and key.startswith("worker-completion:"):
                 target = StaffClaudeRecipient(director.id, conversation_recipient(target))
         elif isinstance(director, staff.StaffRow) and key and key.startswith("worker-completion:"):
+            if (no_notice := reply_without_notice()) is not None:
+                return no_notice
             saved = keep_failed_worker_notice(director.id, sender, text, message.stamp, key)
             _save_transport_proof(message.acceptance, "rejected")
             return saved
-        kept = QueuedHandoff("kept", reason)
-        queue_claude(message, kept, target, new_queue_order(), attempted=isinstance(result, UnconfirmedRepeatDelivery))
+        kept = queue_claude(message, QueuedHandoff("kept", reason), target, new_queue_order(),
+                            attempted=isinstance(result, UnconfirmedRepeatDelivery))
+        if kept.outcome == "failed":
+            return kept
         if key is not None and (message.once_per_key or isinstance(target, ConversationRecipient)):
             with key_states() as states:
                 state = states.get(key, {"last": {}})
@@ -11753,8 +11760,10 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                     raise
                 if (prior := key_check(after_wait=True)) is not None:
                     return report(keep_for_retry(prior))
-                return keep_after_busy_lock(message, options, director, membership, started, str(error),
-                                            keeps=not batch_delivery and pause_delivery is PauseDelivery.ORDINARY)
+                keeps = not batch_delivery and pause_delivery is PauseDelivery.ORDINARY
+                if keeps and (no_notice := reply_without_notice()) is not None:
+                    return report(no_notice)
+                return keep_after_busy_lock(message, options, director, membership, started, str(error), keeps=keeps)
             if urgent_producer:
                 _ = conversation_lock.enter_context(review_hold.producer_release())
             current = staff.authority_snapshot().by_id(director.id)
@@ -12116,8 +12125,6 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             if pause_delivery is not PauseDelivery.ORDINARY:
                 return RecipientNotReached("failed", f"no live director answers to {route.name} ({route.session_id})")
             if route.incomplete_name_lookup:
-                if (no_notice := reply_without_notice()) is not None:
-                    return no_notice
                 result = QueuedHandoff("kept", f"The roster is incomplete. The staff queue for {route.name} has the message.")
             else:
                 result = Result("queued", f"no live Claude or Codex session answers to {route.name} ({route.session_id}),"
@@ -12125,7 +12132,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             assert isinstance(plan, SessionIdWithoutLiveRecipient)
             message.acceptance.start()
             queued = replace(message, key=None) if message.review_batch and not message.once_per_key else message
-            queue_claude(queued, result, plan.recipient, order)
+            result = queue_claude(queued, result, plan.recipient, order)
         elif isinstance(route, PaneWorkerRecipient):
             batch_prompt = (LegacyWorkerBatchPrompt(key) if legacy_delivery and key is not None
                             else OrdinaryWorkerPrompt.SEND)
@@ -12168,16 +12175,15 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                 if (isinstance(queue_recipient, RelayProcessRecipient)
                         and isinstance(queue_recipient.reply_to, ConversationRecipient)):
                     queue_recipient = queue_recipient.reply_to
-                if relayed_result.outcome == "kept" or isinstance(queue_recipient, RelayProcessRecipient):
+                if isinstance(queue_recipient, RelayProcessRecipient):
                     if (no_notice := reply_without_notice()) is not None:
                         return delivery_message, no_notice
-                if isinstance(queue_recipient, RelayProcessRecipient):
                     return delivery_message, _keep_relay_reply(
                         replace(delivery_message, review_queue_recipient=stable.value), started, submitted=submitted)
                 if isinstance(relay_message.acceptance, StaffTransportAcceptance):
                     relay_message.acceptance.start()
-                queue_claude(delivery_message, relayed_result, queue_recipient, order, attempted=submitted)
-                return delivery_message, relayed_result
+                return delivery_message, queue_claude(delivery_message, relayed_result, queue_recipient, order,
+                                                      attempted=submitted)
 
             def relay_with_claim(attempt: Message, timeout: float, entry_id: str) -> Result:
                 nonlocal claim_result
@@ -12214,12 +12220,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                     f"no live session answers to {plan.address}, so it is kept under that name",
                 )
                 message.acceptance.start()
-                enqueue(replace(message, review_queue_recipient=stable.value), result.detail, started,
-                        recipient=attempt_recipient, order=order, membership=membership, mailbox=plan.recipient,
-                        generation=plan.generation, kept_after_busy=ordinary_delivery)
-                if ordinary_delivery:
-                    review_hold.request_kept_delivery(kept_identity(plan.recipient))
-                _save_transport_proof(message.acceptance, "rejected")
+                result = queue_claude(message, result, plan.recipient, order, generation=plan.generation)
                 if isinstance(plan.generation, session_staff.ProvedProcessGeneration):
                     log_route = ClaudeRoute("queue", "unresolved", time.monotonic() - claude_started)
             else:

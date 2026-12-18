@@ -1102,6 +1102,7 @@ class SendTests(SendFixture):
         self.assertFalse((self.root / "queue").exists())
 
     def test_recovered_socket_lost_during_connect_queues_for_the_checked_conversation(self) -> None:
+        _ = self.enterContext(mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("survey")))
         self.session("recipient", "Recipient")
         original = f"uds:{self.root / 'recipient.sock'}"
         replacement = f"uds:{self.root / 'replacement.sock'}"
@@ -1296,6 +1297,7 @@ class SendTests(SendFixture):
         self.assertEqual(self.claims(key), {})
 
     def test_raw_socket_queue_keeps_the_recipient_selected_before_replacement(self) -> None:
+        _ = self.enterContext(mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("survey")))
         canonical, row = self.canonical_recipient()
         address = f"uds:{row['messagingSocketPath']}"
 
@@ -1319,6 +1321,7 @@ class SendTests(SendFixture):
         self.assertEqual(set(self.claims("race")), {"session:recipient"})
 
     def test_pending_checks_the_conversation_again_before_printing_the_queue(self) -> None:
+        _ = self.enterContext(mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("survey")))
         canonical, row = self.canonical_recipient()
         address = f"uds:{row['messagingSocketPath']}"
         self.outcome = send.Result("queued", "relay unavailable")
@@ -1416,6 +1419,7 @@ class SendTests(SendFixture):
         self.assertEqual([message.to for message in self.relayed], [f"uds:{self.root / 'original.sock'}"] * 3)
 
     def test_staff_and_native_queues_keep_separate_copies_after_staff_moves(self) -> None:
+        _ = self.enterContext(mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("survey")))
         self.session("original", "Original")
         member = staff.StaffRow(staff.StaffId("fixed"), "unit", "Resources", staff.StaffRoot(),
                                 current_session=staff.StaffId("original"))
@@ -3127,16 +3131,39 @@ class SendTests(SendFixture):
         notice, = send.read_queue(send.queue_for("session:survey"))
         self.assertIn("Lost timer", notice["text"])
 
-    def test_reply_without_a_notice_address_fails_and_archives_the_body(self) -> None:
-        address = self.relay_record(42, "verify")
+    def check_socket_reply_without_notice(self, address: str) -> None:
         with (mock.patch.object(send, "sender_stamp", return_value=send.UnavailableSender()),
+              mock.patch.object(review_hold, "start_kept_delivery") as start,
               redirect_stdout(io.StringIO()) as output):
             code = send.main(["--here", "--to", address, "--from", "unknown", "--text", "Full reply."])
-        self.assertEqual(code, 3)
+        self.assertEqual(code, 3, output.getvalue())
         self.assertTrue(output.getvalue().startswith("FAILED:"), output.getvalue())
-        self.assertFalse(any((send.STATE / "unresolved-replies").glob("*.jsonl")))
+        start.assert_not_called()
+        for folder in ("queue", "unresolved-replies"):
+            self.assertFalse(any((send.STATE / folder).glob("*.jsonl")))
         archive, = (send.STATE / "undelivered-replies").glob("*.jsonl")
         self.assertEqual(send.read_queue(archive)[0]["text"], "Full reply.")
+
+    def test_confirmed_relay_miss_with_a_conversation_requires_a_notice_address(self) -> None:
+        self.session("original", "verify")
+        address = self.relay_record(os.getpid(), "verify", stale=True)
+        self.outcome = send.ConfirmedSocketMiss("queued", "ENOENT")
+        offline = send.SessionIdWithoutLiveRecipient(send.ConversationRecipient(send.machine(), "original"))
+        with mock.patch.object(send, "_ordinary_claude_delivery_plan", return_value=offline) as replacement:
+            self.check_socket_reply_without_notice(address)
+        replacement.assert_called_once()
+        self.assertEqual([item.to for item in self.relayed], [address])
+
+    def test_socket_reply_to_an_offline_session_requires_a_notice_address(self) -> None:
+        self.session("original", "verify")
+        offline = send.SessionIdWithoutLiveRecipient(send.ConversationRecipient(send.machine(), "original"))
+        with mock.patch.object(send, "relay_plan", return_value=offline) as plan:
+            self.check_socket_reply_without_notice(f"uds:{self.root / 'original.sock'}")
+        plan.assert_called_once()
+        self.assertFalse(self.relayed)
+
+    def test_reply_without_a_notice_address_fails_and_archives_the_body(self) -> None:
+        self.check_socket_reply_without_notice(self.relay_record(42, "verify"))
 
     def test_expired_reply_allows_a_resend_with_the_same_once_key(self) -> None:
         address = self.relay_record(42, "verify")
@@ -3221,6 +3248,7 @@ class SendTests(SendFixture):
         self.assertEqual(send.read_queue(archive)[0]["text"], "Full reply.")
 
     def test_a_recipient_that_exits_after_the_queue_decision_keeps_its_session_key(self) -> None:
+        _ = self.enterContext(mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("survey")))
         self.session("recipient", "Recipient")
         address = f"uds:{self.root / 'recipient.sock'}"
         self.outcome = send.Result("queued", "relay timed out")
@@ -3230,11 +3258,12 @@ class SendTests(SendFixture):
                   order: send.QueueOrder | send.LegacyQueueOrder = send.LEGACY_QUEUE_ORDER,
                   membership: staff.StaffSnapshot | None = None,
                   mailbox: send.ClaudeMailbox | send.NoRelayReplyMailbox = send.NO_RELAY_REPLY_MAILBOX,
+                  generation: session_staff.ProvedProcessGeneration | send.NoQueuedProcessGeneration = send.NO_QUEUED_PROCESS_GENERATION,
                   kept_after_busy: bool = False, attempted: bool = False) -> None:
             self.assertEqual(message.to, "session:recipient")
             (self.root / "sessions/recipient.json").unlink()
             enqueue(message, reason, at, recipient=recipient, order=order, membership=membership, mailbox=mailbox,
-                    kept_after_busy=kept_after_busy, attempted=attempted)
+                    generation=generation, kept_after_busy=kept_after_busy, attempted=attempted)
         with mock.patch.object(send, "enqueue", leave):
             result = send.send(local_options(["--to", address, "--from", "survey", "--text", "reply"]))
         self.assertEqual(result.outcome, "queued")
@@ -3248,6 +3277,7 @@ class SendTests(SendFixture):
         self.assertFalse((self.root / "queue").exists())
 
     def test_a_registered_socket_that_dies_during_relay_queues_for_its_conversation(self) -> None:
+        _ = self.enterContext(mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("survey")))
         self.session("recipient", "Recipient")
         address = f"uds:{self.root / 'recipient.sock'}"
         def relay(message: send.Message, timeout: float) -> send.Result:
