@@ -30,7 +30,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from scripts.production import list_records
 from scripts.console_text import check as console_text
 from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text
-from scripts.review_links.browser_test_support import Chrome, assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results
+from scripts.review_links.browser_test_support import PROBE_SAVE_NOTICE, Chrome, assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results
 from scripts.review_links.test_staff_names import without_role_colors
 from scripts.lib import atomic_file, conf, file_lock, process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -621,7 +621,7 @@ class ImagesTests(ImagesFixture):
  }
  const restored = list().querySelector('form');
  check(restored.elements.feedback.value === 'Please retry.', 'failed feedback keeps its draft');
- check(restored.querySelector('[data-image-status]').textContent === 'The owner is unavailable.',
+ check(restored.querySelector('[data-image-status]').textContent.startsWith('Not saved: The owner is unavailable.'),
        'failed feedback keeps its status');
  const fetchPage = window.fetch.bind(window);
  let failedRefresh = false, holdNextRefresh = false, oldRefreshReady = false, oldRefreshReleased = false;
@@ -649,7 +649,7 @@ class ImagesTests(ImagesFixture):
  for (let step = 0; step < 100 && !failedRefresh; step++) await wait(20);
  check(failedRefresh, 'the refresh after refused feedback fails');
  check(restored.elements.feedback.value === 'Retry after refresh fails.', 'both failures keep the draft');
- check(restored.querySelector('[data-image-status]').textContent === 'The owner is unavailable.',
+ check(restored.querySelector('[data-image-status]').textContent.startsWith('Not saved: The owner is unavailable.'),
        'both failures keep the POST error');
  holdNextRefresh = true;
  submitFeedback('Keep until next feedback.');
@@ -689,6 +689,7 @@ class ImagesTests(ImagesFixture):
 </script>"""
         gets: list[str] = []
         posts: list[dict[str, list[str]]] = []
+        reports: list[str] = []
         results: list[list[str]] = []
         probe_complete = threading.Event()
         fixture = self
@@ -750,6 +751,13 @@ class ImagesTests(ImagesFixture):
                     self.end_headers()
                     return
                 fields = parse_qs(payload, keep_blank_values=True)
+                if self.path == page_frame.PAGE_SAVE_REPORT_PATH:
+                    reports.append(fields["outcome"][0])
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    _ = self.wfile.write(json.dumps(PROBE_SAVE_NOTICE).encode())
+                    return
                 posts.append(fields)
                 words = fields["feedback"][0]
                 refused = words in ("Please retry.", "Retry after refresh fails.", "Keep until next feedback.")
@@ -767,6 +775,7 @@ class ImagesTests(ImagesFixture):
 
         self.run_firefox(BrowserProbe, probe_complete, release=probe_complete.set)
         self.assertEqual(results, [[]], "The browser must complete every check without a failure.")
+        self.assertIn("failed", reports, "A failed feedback save sends its fault report (List 587).")
         self.assertEqual(len(gets), 12, "Load, update, reload, update, one refresh per POST, and the later update.")
         self.assertEqual([(post["action"], post["feedback"]) for post in posts], [
             (["approved"], [""]), (["feedback"], ["Too dark."]),
@@ -867,7 +876,7 @@ class ImagesTests(ImagesFixture):
   form.requestSubmit(form.querySelector('[value="question"]'));
   await until(() => host.querySelector('[data-send-undo] button'), 'The next Undo toast did not show.');
   host.querySelector('[data-send-undo]').getAnimations()[0].finish();
-  await until(() => status.textContent === 'The image send failed.', 'The card did not show the failure.');
+  await until(() => status.textContent.startsWith('Not saved: The image send failed.'), 'The card did not show the failure.');
   check(card.getClientRects().length && group() && form.elements.feedback.value === 'Too dark.',
         'A failed send restores the card, its group and its words.');
  } catch (error) {
@@ -1922,11 +1931,11 @@ if (sessionStorage.getItem('probe-phase')) document.querySelector('#image-SECOND
    for (let step = 0; step < 80 && !error()?.includes('offline'); step++) {
      await new Promise(resolve => setTimeout(resolve, 25));
    }
-   check(error() === 'The owner is offline.', 'The failed submission shows the error.');
+   check(error()?.startsWith('Not saved: The owner is offline.'), 'The failed submission shows the error.');
    sessionStorage.setItem('draft-probe', JSON.stringify(failures));
    location.reload();
  } else {
-   check(error() === 'The owner is offline.', 'The reload restores the error from the failed submission.');
+   check(error()?.startsWith('Not saved: The owner is offline.'), 'The reload restores the error from the failed submission.');
    await fetch('/results', {method:'POST',body:JSON.stringify([...JSON.parse(phase), ...failures])});
  }
 })().catch(error => fetch('/results', {method:'POST',body:JSON.stringify([String(error)])}));
@@ -2020,9 +2029,9 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
  for (let step = 0; step < 80 && first.isConnected; step++) {
    await new Promise(resolve => setTimeout(resolve, 25));
  }
- check(form('FIRST').querySelector('[data-image-status]').textContent === 'Fixture failure 0',
+ check(form('FIRST').querySelector('[data-image-status]').textContent.startsWith('Not saved: Fixture failure 0'),
        'The first card keeps its error.');
- check(form('SECOND').querySelector('[data-image-status]').textContent === 'Fixture failure 1',
+ check(form('SECOND').querySelector('[data-image-status]').textContent.startsWith('Not saved: Fixture failure 1'),
        'The second card keeps its error.');
  check(form('FIRST').elements.feedback.value === 'Keep the title.', 'The first card keeps its draft.');
  await realFetch('/results', {method:'POST',body:JSON.stringify(failures)});

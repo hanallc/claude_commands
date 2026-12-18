@@ -251,6 +251,16 @@ Send checks the transcript outside the message state lock and confirms only the 
 The conversation lock for a staff recipient waits at most the delivery timeout.
 If the wait expires, Send checks the key again before it queues a kept message.
 The kept message names the recipient's staff ID and retains its key.
+Send automatically retries each kept Claude message for the staff member or the original conversation, including messages with a once-only key.
+Send keeps the message if a temporary lookup error prevents delivery to a known recipient.
+Each scan tries all marked mailboxes. A saved deadline sets the next wake time.
+Send retries a kept message when the conversation lock opens or the recipient ends a turn.
+If Send misses the event, a timer retries after 1, 2 and 4 minutes, up to the batch interval.
+An idle Codex thread needs no new turn for the timer to submit the queued message.
+Only submitted copies count toward `delivery_copy_limit` for each message and recipient.
+Send forwards a stopped worker's message to its director.
+At the limit, Send warns the director once or keeps the message as delivered-unconfirmed.
+Send records a director group as possibly delivered at the limit.
 A worker pass notice settles when Send returns `queued`.
 The send then writes a mark beside the lock file and starts `send.py deliver-kept STAFF_ID`.
 Each holder checks the mark after it releases the conversation lock.

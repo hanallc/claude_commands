@@ -399,6 +399,27 @@ class ListPageTests(ListPageFixture):
 """, add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_saved_tell_shows_and_clears_who_has_the_words(self) -> None:
+        # List 680: the save result puts the note in the State cell, and an empty note removes it.
+        self.browser_action_sequence(r'''
+ const words=form.elements.words;
+ const note=()=>row.querySelector('[data-words-note]');
+ const send=async html=>{
+  words.value='Start the work.';words.dispatchEvent(new Event('input'));submit('tell');
+  finishPost({item_state:'Working',unread:'false',reply_chip:'answering',words_note_html:html});await flush();
+ };
+ await send('<small data-words-note>morty has your words since <time>09:41</time></small>');
+ check(note()?.getClientRects().length && note().textContent==='morty has your words since 09:41' &&
+  row.querySelector('td[data-label="State"]').contains(note()) && row.dataset.replyChip==='answering',
+  'The State cell names who has the words and since when.');
+ await send('<small data-words-note>morty has your words since <time>09:45</time></small>');
+ check(row.querySelectorAll('[data-words-note]').length===1 && note().textContent.endsWith('09:45'),
+  'A later Tell replaces the note.');
+ await send('');
+ check(!note(),'An empty note removes it.');
+''', reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_list_save_keeps_later_edits_and_ignores_a_response_after_reopen(self) -> None:
         self.browser_action_sequence(r'''
  const view=document.querySelector('[data-record-inline-view]');

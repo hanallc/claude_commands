@@ -42,6 +42,7 @@ from scripts.hooks.direct_run import active_run
 from scripts.hooks.conversation_pause import DirectorTurn, director_turn
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.unit_runs import report_anomaly
+from scripts.message import review_hold
 from scripts.production import staff
 from scripts.production.stall_watch_config import watch_config
 
@@ -219,6 +220,7 @@ def main() -> None:
         return
     if director_turn(session_id) is DirectorTurn.HOLD:
         return
+    review_hold.wake_kept_at_turn_end("session:" + session_id)
     session_dir = active_run(session_id)
     if session_dir is None:
         return

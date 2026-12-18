@@ -60,7 +60,7 @@
     "hana_gpu_spot_max_usd_per_hour": 94,
     "instance_types.default": 62,
     "lifetime_minutes": 131,
-    "machines": 62,
+    "machines": 144,
     "max_gate_minutes": 37,
     "region_transfer_usd": 98,
     "regions": 95,

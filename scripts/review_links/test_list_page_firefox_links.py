@@ -428,7 +428,7 @@ async function inspect(){
   check(win.getComputedStyle(cell).whiteSpace==='nowrap','The ID cell does not wrap.');
  }
  await animationFrames(win);
- const listURL=win.location.href,historyLength=history.length;
+ const listURL=win.location.href;
  const reviewPlace=()=>new URL(location.href).searchParams.get('at.review');
  let savedReviewPlace=reviewPlace();
  const search=doc.querySelector('#list-search');
@@ -442,6 +442,8 @@ async function inspect(){
  check(!win.recordIsOpen(waitingRow),'The waiting item starts closed.');
  waitingLink.scrollIntoView({block:'center',behavior:'instant'});
  const waitingCard=await readCard(waitingLink);
+ // Back leaves one forward entry. Later overlays must reuse it.
+ const historyLength=history.length;
  const waitingTop=waitingRow.getBoundingClientRect().top;
  // A phone shows the card full screen, and the List reflows under it at the full width.
  const reflows=matchMedia('(max-width:680px)').matches;
@@ -451,11 +453,15 @@ async function inspect(){
  check(heading()==='Item 113 · Check the linked reviews that are waiting',
   'The window heading names the item number and title.');
  check(win.recordIsOpen(waitingRow),'The summary opens its item behind the window.');
- check(waitingCard.querySelector('.review-box-meta').textContent.includes('The owner checks the error.'),
-  'The metadata shows the Waiting reason.');
+ check(waitingCard.querySelector('.list-row.open .review-waiting-why').textContent.includes('The owner checks the error.'),
+  'The open row shows the Waiting reason.');
+ check(win.getComputedStyle(dialog,'::backdrop').backgroundColor==='rgba(255, 255, 255, 0.08)',
+  'The light backdrop keeps the list visible.');
  check(!waitingCard.querySelector('[data-review-body] section').getClientRects().length,
   'The body hides the section that repeats the title.');
+ const closed=new Promise(resolve=>win.addEventListener('popstate',resolve,{once:true}));
  dialog.querySelector('button').click();
+ await closed;
  check(!dialog.open && win.recordIsOpen(waitingRow) && doc.activeElement===waitingLink,
   'Close keeps the item open and focuses its link.');
  const closedTop=waitingRow.getBoundingClientRect().top;
@@ -484,6 +490,12 @@ async function inspect(){
  done.body.dispatchEvent(new done.defaultView.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
  check(!dialog.open && doc.activeElement===doneLink && win.recordIsOpen(row()) && win.scrollY===doneScroll,
   'Escape closes the dialog, keeps the item open at its scroll position, and focuses its link.');
+ await readCard(doneLink);
+ win.history.back();
+ await changed(dialog,()=>!dialog.open,'Back closes the record');
+ await animationFrames(win);
+ check(doc.activeElement===doneLink && win.recordIsOpen(row()) && win.scrollY===doneScroll,
+  'Back returns to the source link at the same scroll position.');
  let readyLink=link('sdlc/C1');
  const ready=await readCard(readyLink);
  await animationFrames(win);
@@ -491,10 +503,11 @@ async function inspect(){
  const form=ready.querySelector('[data-review-form]');
  check(!!form.querySelector('[value="works"]') && !!form.querySelector('[value="feedback"]') &&
   !!form.querySelector('[data-later-toggle]'),'The card shows the Review actions.');
- const head=ready.querySelector('.review-box-header'),body=ready.querySelector('.review-box-scroll');
+ const head=ready.querySelector('.list-row.open'),body=ready.querySelector('.review-box-scroll');
  const foot=form.closest('footer'),panel=body.querySelector('.review-panel');
- check(head.querySelector('h1').textContent===expectedTitle && !ready.querySelector('.list-row'),
-  'The header shows the full title without a table row.');
+ check(head.querySelector('.review-title').textContent===expectedTitle &&
+  ready.querySelectorAll('.list-table .list-row').length===1 && panel.closest('[data-record-inline-detail]'),
+  'The open item row shows the full title and the inline record.');
  const box=ready.querySelector('.review-box'),frame=ready.defaultView.frameElement;
  if(box.hasAttribute('data-whole-scroll')){
   check(!direct && (short || params.has('cap')),'Only a short window scrolls the whole card.');
@@ -515,8 +528,8 @@ async function inspect(){
    'The frame contains the entire footer and at least 96 pixels of the body.');
  }
  await inspectLater(ready);
- const columns=ready.defaultView.getComputedStyle(panel).gridTemplateColumns.split(' ').length;
- check(columns===(ready.defaultView.innerWidth<800 ? 1 : 2),'The card changes columns at 800 pixels.');
+ check(panel.matches('.list-panel-column') && ready.defaultView.getComputedStyle(panel).display==='block',
+  'The record uses the item column at every width.');
  const phone=direct || document.querySelector('.mobile-header').getClientRects().length>0;
  check(phone===(direct || new URLSearchParams(location.search).has('phone')),'The List uses the expected layout.');
  const area=dialog.querySelector('[data-page-window-actions]');
@@ -546,7 +559,7 @@ async function inspect(){
   const tall=await readCard(link('sdlc/C3',extra));
   await animationFrames(tall.defaultView);
   const box=tall.querySelector('.review-box'),scroll=tall.querySelector('.review-box-scroll');
-  const tallFoot=tall.querySelector('.review-box-footer'),title=box.querySelector('h1');
+  const tallFoot=tall.querySelector('.review-box-footer'),title=box.querySelector('.list-row.open .review-title');
   check(title.textContent===tallTitle && box.scrollHeight>box.clientHeight,
    'The box scrolls with the full 12-line title.');
   box.scrollTop=box.scrollHeight;

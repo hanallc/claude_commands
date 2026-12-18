@@ -1702,6 +1702,34 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 self.assertEqual(''.join(notice.itertext()), text + ", 13:00 EST")
                 self.assertEqual(tuple(span.text for span in notice.findall('span')), colored)
 
+    def test_delivered_tell_names_who_has_the_words_until_the_producer_writes(self) -> None:
+        # List 680: a Blocked item leaves Blocked for Answering, and the row says who has the words and since when.
+        item = self.add("Words for the producer", marks=frozenset({list_records.ItemMark.BLOCKED}))
+        _ = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
+
+        def row() -> tuple[str, str]:
+            body = self.render_card_fixture(self.root / "reviews").decode()
+            chip = re.findall(r'data-reply-chip="([^"]*)"', body)
+            return chip[0], body.split('<td data-label="State">', 1)[1].split('</td>', 1)[0]
+
+        _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback(
+            "tell-680", "Start the work.", recipient=DWIGHT.id))
+        chip, cell = row()
+        self.assertNotIn("data-words-note", cell, "Words that wait for delivery show no note.")
+        self.assertNotEqual(chip, "answering")
+        the_list.deliver_feedback(MORTY.id, item.id, "tell-680", lambda _, feedback: replace(feedback, state="sent"))
+        chip, cell = row()
+        self.assertEqual(chip, "answering")
+        note = ElementTree.fromstring('<small>' + cell.split('<small data-words-note>', 1)[1].split('</small>', 1)[0]
+                                      + '</small>')
+        self.assertRegex(''.join(note.itertext()), r"^dwight has your words since \S")
+        self.assertEqual([span.text for span in note.findall('span')], ["dwight"])
+        self.assertIsNotNone(note.find('time'))
+        _ = the_list.update(MORTY.id, item.id, {"latest_status": "I started the work."}, source="dwight")
+        chip, cell = row()
+        self.assertNotIn("data-words-note", cell, "The note ends when the producer writes.")
+        self.assertNotEqual(chip, "answering")
+
     def test_list_question_delivery_accepts_a_keeper_folder_symlink(self) -> None:
         status = change_page.DeliveryStatus(self.root / "reviews")
         legacy_keeper = staff.StaffId("legacy-keeper")

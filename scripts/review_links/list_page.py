@@ -357,8 +357,9 @@ def item_reply(item: list_records.ListItem, *, parked: bool, unread_reply: bool,
         return ListReply(chip, reply_pill(item, pill))
     if open_followup is None:
         open_followup = the_list.has_open_followup(item)
+    # List 680: delivered Tell words put the item in Answering until its producer writes.
     state_reply = ListChip.CLOSED if item.state is list_records.ItemState.CLOSED else the_list.reply_chip(
-        open_question=open_question, open_followup=open_followup, parked=parked, open_ask=open_ask,
+        open_question=open_question or the_list.delivered_tell(item) is not None, open_followup=open_followup, parked=parked, open_ask=open_ask,
         question_to_nate=agent_question, question_state=question_state,
     )
     answered = unread_reply and (parked or not open_followup)
@@ -1636,6 +1637,16 @@ def question_answering_note(entry: ListRecord, names: staff_names.StaffNames, *,
             recipients[label] = None
     labels = ", ".join(recipients)
     return f'<small data-open-question-note>{labels} answering</small>' if labels else producer_answering_note(names)
+
+
+def words_note(entry: ListRecord, names: staff_names.StaffNames, today: datetime) -> str:
+    """List 680: name who has nate's delivered Tell words, and since when, until that person writes."""
+    tell = the_list.delivered_tell(entry.item)
+    if tell is None:
+        return ""
+    recipient = tell.feedback.recipient_id(entry.keeper)
+    return (f'<small data-words-note>{names.html(recipient, owner_name(names.members, recipient))} has your words since '
+            + time_html(tell.since, today) + '</small>')
 
 
 def question_time_html(stamp: str, today: datetime) -> str:
@@ -3615,6 +3626,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         state += '<small data-list-state-time>Since ' + time_html(datetime.fromisoformat(facts["state_entered"]), today) + '</small>'
     if open_question:
         state += question_answering_note(entry, names, followup=open_followup)
+    state += words_note(entry, names, today)
     state += check_row_html(item, today, parked=parked or scheduled)
     if scheduled:
         state += '<small data-scheduled-note>' + html.escape(schedule_label(schedule, today)) + '</small>'
@@ -3790,6 +3802,7 @@ class SavedActionState(TypedDict):
     waiting_for_answer: str
     open_question: str
     question_note_html: NotRequired[str]
+    words_note_html: str
     reply_chip: str
     reply_pill: str
     unpark_reply_chip: NotRequired[str]
@@ -3895,6 +3908,7 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
                                "check_html": check_row_html(item, local_today, parked=parked or scheduled),
                                "waiting_for_answer": str(waiting).lower(),
                                "open_question": str(open_question).lower(),
+                               "words_note_html": words_note(entry, staff_names.StaffNames(members), local_today),
                                "reply_chip": reply.chip.value, "reply_pill": reply.state_pill or "",
                                "unpark_reply_chip": unparked_reply.chip.value,
                                "unpark_reply_pill": unparked_reply.state_pill or "",
@@ -5973,22 +5987,18 @@ STYLE = (record_table.STYLE + record_table.DATE_TIME_STYLE + '<style>' + DONE_CO
 width:min(1060px,calc(100% - 48px));
 max-width:none;max-height:calc(100dvh - 32px - var(--page-window-top,0px));padding:0;
 border:1px solid var(--line);border-radius:12px;
-background:var(--card);color:var(--ink);overflow:hidden;box-sizing:border-box}
+background:var(--card);color:var(--ink);overflow:hidden;box-sizing:border-box;box-shadow:0 8px 32px #0003}
 [data-list-review-dialog][open]{display:flex;flex-direction:column}
-[data-list-review-dialog]::backdrop{background:#0007}
-.list-review-heading{display:flex;flex:none;align-items:flex-start;justify-content:space-between;gap:12px;
-padding:12px 24px;border-bottom:1px solid var(--line)}
-.list-review-heading h2{min-width:0;max-height:25dvh;overflow:auto;overflow-wrap:anywhere;
-margin:0;font-size:17px;line-height:32px}
+[data-list-review-dialog]::backdrop{background:rgb(255 255 255 / 8%)}
+.list-review-heading{display:flex;flex:none;justify-content:flex-end;padding:8px 20px;border-bottom:1px solid var(--line)}
 .list-review-close{flex:none;margin:0;min-height:32px;padding:4px 12px;
 font-size:13px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)}
 [data-list-linked-overlay]{min-height:0;overflow:auto;margin:0;border:0;border-radius:0}
 [data-list-linked-overlay] [data-list-item]{margin:0}
 [data-list-linked-overlay]>[role=status]{margin:0;padding:16px 24px}
-[data-list-review-dialog]:has([data-list-linked-overlay]:not([hidden])) .list-review-heading h2{
+.list-review-heading h2{
 position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden;white-space:nowrap}
 [data-list-linked-overlay]:not([hidden]){flex:0 1 auto}
-[data-list-review-dialog]:has([data-list-linked-overlay]:not([hidden])) .list-review-close{margin-inline-start:auto}
 [data-list-review-dialog] iframe{display:block;width:100%;height:var(--review-card-height,15rem);
 min-height:0;border:0}
 :root[data-list-review-open]{overflow:hidden}
@@ -6052,7 +6062,6 @@ font-weight:700}
 .item-links ul{list-style:none;padding:0;margin:0 0 16px}
 .item-links li{padding:6px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}
 .item-links li:first-child{padding-top:0;border-top:0}
-.list-panel.list-panel-column{display:block}
 .list-panel .list-created{display:block;margin:0 0 5px;font-size:12px;line-height:18px;color:var(--ink-2)}
 .list-status-heading{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:0 12px}
 .list-lead-cards:empty{display:none}
@@ -6358,20 +6367,7 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-state-column{width:var(--list-state-width,14%)}.list-next-step-column{width:var(--list-next-width,21%)}
 .list-table th,.list-table th button{font-size:13px;font-weight:600;color:var(--ink-2);text-transform:none;letter-spacing:0}
 .list-table thead th:not(:has(button)){padding:0 8px;vertical-align:middle}
-.list-table .list-row>td{padding:13px 8px 14px}
-.list-table .list-row>td:first-child{padding-left:20px}
-.list-table .list-row>td:last-child,.list-table thead th:last-child{padding-right:20px}
-.list-table th[data-list-eta],.list-table th[data-list-eta]>button,.list-table td[data-label="ETA"]{text-align:center}
-.list-table td[data-label="Item"] strong{font-size:15px;font-weight:600;line-height:22px;text-wrap:balance}
-.list-table td[data-label="State"] [data-new-answer]:not([data-item-mark]){
- display:block;margin-top:6px;font-weight:600;color:var(--working,#5aa8ff)}
-.list-table tbody[data-list-item]:has(>.list-row.open){background:var(--hover)}
-.list-table tbody[data-list-item]:has(>.list-row.open)>tr>td{border-bottom:0}
-.list-table .list-row.open>td:first-child{box-shadow:inset 3px 0 0 var(--accent)}
-.list-table tbody[data-list-item]:has(>.list-row.open)>[data-detail]>td{padding:4px 20px 0;border-bottom:1px solid var(--line);
- box-shadow:inset 3px 0 0 var(--accent)}
-.list-table [data-detail] .list-panel.list-panel-column{padding:0;border-left:0}
-}
+}''' + record_table.ITEM_VIEW_STYLE + '''
 .list-eta-text b{display:block;font-weight:400}
 .list-eta-text small{display:block;margin-top:0;font-size:12px;line-height:17px;color:var(--ink-3)}
 .list-eta.warning .list-eta-text small{color:var(--warning)}
@@ -6379,8 +6375,6 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-panel .list-lead-cards>.list-field-latest_status{padding:13px 16px 15px;border-color:color-mix(in srgb,var(--accent) 38%,var(--line));
  background:color-mix(in srgb,var(--accent) 9%,var(--card))}
 .list-panel .list-lead-cards>.list-field-latest_status h3{margin:0 0 5px;font-size:13px;line-height:19px;color:var(--working,#5aa8ff)}
-.list-panel-column h3{font-size:13px;font-weight:600;letter-spacing:0;text-transform:none;color:var(--ink-2);margin:16px 0 3px}
-.list-panel-column :is(p,li){text-wrap:pretty}
 .list-panel-column .description-box{padding:0;border:0;border-radius:0}
 .list-changes .link-table>li.link-head{font-size:12px;font-weight:400;letter-spacing:0;
  text-transform:none;color:var(--ink-3);padding:2px 0 7px}
@@ -8458,9 +8452,12 @@ function drawDeliveredMark(){
  const failure=keys.find(key=>deliverySaveFailures.has(key));
  if(notice) showActionFailure(notice,deliverySaveFailures.get(failure) ?? '');
 }
-async function markDeliveredSeen(){
+function applyPendingListSearch(){
  const search=content.querySelector('#list-search');
  search.dispatchEvent(new CustomEvent('filterchange',{bubbles:true,detail:filterControl.getWords(search)}));
+}
+async function markDeliveredSeen(){
+ applyPendingListSearch();
  for(const key of unseenDeliveryKeys()) pendingDeliveries.add(key);
  if(savingDeliveredNews || !pendingDeliveries.size) return;
  savingDeliveredNews=true;
@@ -8975,11 +8972,21 @@ function bindFeedbackForm(form,view=tableView){
      else anchor.after(content.querySelector('[data-producer-answering-template]').content.cloneNode(true));
     }
    }else questionNote?.remove();
+   // List 680: the note names who has the delivered Tell words, and since when.
+   if(typeof result.words_note_html==='string'){
+    const wordsNote=item.querySelector('[data-words-note]');
+    if(wordsNote) wordsNote.outerHTML=result.words_note_html;
+    else if(result.words_note_html){
+     const notes=stateCell.querySelectorAll('[data-open-question-note],[data-list-waits]:not([hidden]),'
+      +'[data-new-answer],[data-state-note]:not([hidden]),[data-list-state-time]');
+     (Array.from(notes).at(-1) ?? lastPill).insertAdjacentHTML('afterend',result.words_note_html);
+    }
+   }
    if(typeof result.check_html==='string'){
     const check=item.querySelector('[data-list-check]');
     if(check) check.outerHTML=result.check_html;
     else if(result.check_html){
-     const notes=stateCell.querySelectorAll('[data-open-question-note],[data-list-waits]:not([hidden]),'
+     const notes=stateCell.querySelectorAll('[data-open-question-note],[data-words-note],[data-list-waits]:not([hidden]),'
       +'[data-new-answer],[data-state-note]:not([hidden]),[data-list-state-time]');
      (Array.from(notes).at(-1) ?? lastPill).insertAdjacentHTML('afterend',result.check_html);
     }
@@ -10438,13 +10445,41 @@ function clearReviewReadFailure(key,href){
 const syncReviewOpen=trackDialogRoot(reviewDialog,'data-list-review-open');
 const syncReviewFullscreen=trackDialogRoot(reviewDialog,'data-list-review-fullscreen',
  '[open][data-fullscreen]',['open','data-fullscreen']);
+// One history entry covers all links that replace the contents of this dialog.
+let overlayURL='',returningFromOverlay=false,previousScrollMode;
+function restoreScrollMode(){
+ // The browser restores the saved scroll position after popstate.
+ requestAnimationFrame(()=>{
+  if(overlayURL || returningFromOverlay || !previousScrollMode) return;
+  history.scrollRestoration=previousScrollMode;
+  previousScrollMode=null;
+ });
+}
+function pushOverlay(){
+ if(overlayURL===location.href || returningFromOverlay || document.documentElement.hasAttribute('data-list-card-only')) return;
+ applyPendingListSearch();
+ previousScrollMode ??= history.scrollRestoration;
+ history.scrollRestoration='manual';
+ history.pushState(history.state,'');
+ overlayURL=location.href;
+}
 function showListReviewDialog(){
  if(reviewDialog.open) return;
+ pushOverlay();
  restoreDialogHost=fitReviewDialog();
  reviewDialog.showModal();
  syncReviewOpen();syncReviewFullscreen();
 }
 function closeListReviewDialog(){
+ // An immediate replacement keeps the entry and its new frame navigation.
+ if(overlayURL) queueMicrotask(()=>{
+  if(reviewDialog.open || !overlayURL) return;
+  const samePlace=location.href===overlayURL;
+  overlayURL='';
+  if(!samePlace) return restoreScrollMode();
+  returningFromOverlay=true;
+  history.back();
+ });
  reviewDialog.close();
  restoreDialogHost();
  syncReviewOpen();syncReviewFullscreen();
@@ -10771,11 +10806,7 @@ async function showListCard(key,label,returnFocus,{readMissing=false}={}){
   mountTitleControls(item);
   resetTitleEditor(item.querySelector('[data-title-editor]'));
   nameOverlayFields(item);
-  item.querySelector('[data-detail]').hidden=false;
-  item.querySelector('.list-row').classList.add('open');
-  const toggle=item.querySelector('.list-toggle');
-  setListRowToggle(toggle,true,'Hide item '+item.dataset.number);
-  toggle.addEventListener('click',()=>closeListCard());
+  openRecordOverlay(item,()=>closeListCard());
   const table=document.createElement('table');
   table.setAttribute('aria-label',label);
   table.append(source.closest('table').querySelector('colgroup').cloneNode(true),item);
@@ -11592,7 +11623,22 @@ content.addEventListener('keydown',event=>{
  tableView.closeCard(item.dataset.key);
  tableView.apply();
 });
-addEventListener('popstate',tableView.restorePlace);
+addEventListener('popstate',event=>{
+ if(returningFromOverlay){
+  returningFromOverlay=false;
+  if(reviewDialog.open) pushOverlay();
+  else restoreScrollMode();
+  return;
+ }
+ if(overlayURL){
+  overlayURL='';
+  closeActiveDialogCard();
+  if(reviewDialog.open) pushOverlay();
+  else restoreScrollMode();
+  return;
+ }
+ tableView.restorePlace(event);
+});
 addEventListener('hashchange',tableView.restorePlace);
 window.consoleNavigate=place=>{
  const target=new URL(place,location.href);
