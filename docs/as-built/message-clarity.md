@@ -236,6 +236,7 @@ A match for any copy confirms the group.
 Send skips malformed complete lines. It waits for a final line without a newline.
 A complete scan with no receipt permits another copy until `delivery_copy_limit` in `config/send.conf` (default 3).
 Refusals and incomplete checks share a separate count with the same limit.
+After either event, Send delivers urgent messages separately to preserve the count.
 Send checks again after `director_batch_retry_seconds` (default 30). Other groups can proceed.
 After the final complete miss or the separate limit, Send archives the group and stops its checks.
 
@@ -379,7 +380,9 @@ The delivery notice names the file and the release section.
 Each section lists the messages in sent order with the sender, sent time, and native ID.
 The delivery includes the urgent text.
 At the producer retry limit, Send saves all bodies, including urgent text, in `~/.local/state/adhoc_review/.batches/<staff-id>.uncertain.jsonl`.
-Send logs `kept` and queues one notice with the group ID and archive path for the holder of `MESSAGE_OWNER_NOTICES`.
+Send logs `kept` and queues one notice per distinct sender before it removes the reservation.
+Each notice includes the group ID and archive path.
+Only a group without a known sender sends a notice to the holder of `MESSAGE_OWNER_NOTICES`.
 Send stops the timer when no work remains.
 A delivery retry uses the same release section and receipt.
 A changed reservation gets a new section built from its saved entries.

@@ -10333,7 +10333,7 @@ def release_review_files(keys: tuple[review_hold.BatchRecipientKey, ...], select
 
 
 def batch_can_merge_urgent(batch: review_hold.ReservedMessageBatch) -> bool:
-    if recover_once(batch.receipt) or not isinstance(
+    if batch.stalls or recover_once(batch.receipt) or not isinstance(
             once_relay_status(batch.receipt, require_readable=True), ClaimGranted):
         return False
     state = read_key_states(require_readable=True).get(batch.receipt, {"last": {}})
@@ -11101,16 +11101,21 @@ def report_archived_producer_batch(key: review_hold.BatchRecipientKey, batch: re
     path = review_hold.uncertain_batch_log(key.state_path)
     detail = f"Delivery to {key.value} remains unconfirmed. The timer stopped for group {batch.id}. Recover it from {path}."
     log(Message(key.value, "send.py", "Producer group", body, batch.receipt), Result("kept", detail), now())
-    try:
-        membership = staff.authority_snapshot()
-        owner = staff.require_duty_holder(membership, staff.Duty.MESSAGE_OWNER_NOTICES)
-        address = staff_queue_key(owner.id)
-        notice = Message(address, "send.py", "Saved producer group", detail, f"archive:{batch.receipt}", once_per_key=True)
+    membership = staff.authority_snapshot()
+    recipients, _ = director_notice_recipients(batch.messages, membership)
+    if not recipients:
+        holder = staff.duty_holder(membership, staff.Duty.MESSAGE_OWNER_NOTICES)
+        if isinstance(holder, staff.NoDutyHolder):
+            print(detail, file=sys.stderr)
+            return
+        recipients = [holder.id]
+    for identity in recipients:
+        address = staff_queue_key(identity)
+        notice_key = f"missing-recipient:archive:{batch.receipt}:{address}"
+        notice = Message(address, "send.py", "Saved producer group", detail, notice_key, once_per_key=True)
         enqueue(notice, "delivery notice", now(), recipient=StableRecipient(address),
                 membership=membership, kept_after_busy=True)
-        review_hold.request_kept_delivery(owner.id)
-    except (OSError, ValueError, staff.StaffRefused) as error:
-        print(f"{detail} Notice error: {error}", file=sys.stderr)
+        review_hold.request_kept_delivery(identity)
 
 
 def release_reserved_batch(key: review_hold.BatchRecipientKey, selection: RecipientSelection,
@@ -11141,7 +11146,7 @@ def release_reserved_batch(key: review_hold.BatchRecipientKey, selection: Recipi
         elif isinstance(result, ProducerCopiesExhausted):
             exhausted = True
         elif isinstance(result, ProducerRelayPending) or (
-                result.outcome == "failed" and not isinstance(result, UncertainRelayDelivery)):
+                result.outcome in ("failed", "refused") and not isinstance(result, UncertainRelayDelivery)):
             exhausted = batch.stalls + 1 >= delivery_copy_limit()
             settlement = review_hold.BatchSettlement.STALLED
         elif isinstance(result, UncertainBatchDelivery) or (
@@ -11153,9 +11158,9 @@ def release_reserved_batch(key: review_hold.BatchRecipientKey, selection: Recipi
         with review_hold.read_and_format_review(key.state_path):
             if exhausted:
                 settlement = review_hold.BatchSettlement.UNCERTAIN
-            review_hold.settle_producer_batch(key, batch, now().timestamp(), settlement, schedule=not legacy)
-        if exhausted:
-            report_archived_producer_batch(key, batch, body)
+            review_hold.settle_producer_batch(
+                key, batch, now().timestamp(), settlement, schedule=not legacy,
+                after_archive=(lambda: report_archived_producer_batch(key, batch, body)) if exhausted else None)
 
 
 def repeat_guard_protected(message: Message) -> bool:
@@ -12409,7 +12414,7 @@ def report_routed_send(options: Options, message: Message, plan: RelayAttempt | 
         reported_to = result.receiver
     if not options.no_accounting:
         # The group still owns the message. Only a delivery receipt can settle it.
-        producer_kept = ((isinstance(result, UncertainRelayDelivery) or result.outcome == "failed")
+        producer_kept = ((isinstance(result, UncertainRelayDelivery) or result.outcome in ("failed", "refused"))
                          and not isinstance(options.producer_release, review_hold.NoReservedMessageBatch))
         logged = (result._replace(outcome="kept") if producer_kept or (
             (options.director_release or options.kept_entry is not None) and result.outcome == "failed") else result)
