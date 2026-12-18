@@ -212,7 +212,7 @@ The pending record identifies the pass and stage.
 The next turn event or a detached-run reap can retry the transcript read.
 Reap uses `result_push_retry_seconds` in `detached_runs.conf` as the minimum interval between attempts.
 Reap also checks pending verification for workers that have no detached runs.
-The hook can submit a finished result while verification remains pending.
+The sender can deliver a result while verification remains pending.
 Verification continues until completion or a pass or stage change.
 The `worker.py list` command shows `worker DONE` while the pass waits for the worker's DONE line.
 Recovery requires an occurrence cursor before it accepts a saved DONE.
@@ -227,7 +227,7 @@ It adds their late results above the DONE line in the saved reply.
 It also adds there the result of a run that finished before DONE when its delivery to the worker is still deferred or failed.
 The result can arrive later without requiring a new DONE.
 The delivery command records coverage and sends no result if it finds a covering DONE.
-The delivery command defers the result when transcript evidence is uncertain.
+Uncertain transcript evidence does not delay an ordinary worker message.
 If the run has no usable finish time, the receipt can use a recorded delivery before DONE.
 The receipt reports an anomaly if that delivery is absent from the transcript.
 A result without proof of coverage requires another matching DONE.
@@ -241,10 +241,12 @@ A finished run stays out of the live run list while its completion flag is pendi
 Completion clears the pending flags for settled results of the pass.
 A covering DONE leaves an unconfirmed delivery and its alert eligibility in the run record.
 Reap retries pending completion under the run's completion lock.
-The sender submits a detached result to an idle worker pane.
-The sender confirms delivery only when the transcript contains the run ID.
-The run record retains a result until the transcript confirms delivery or the holder receives it.
-The turn hook submits a retained result after the pane becomes idle.
+The sender sends an ordinary message to a working, idle or done worker pane.
+It does not wait for idle or a transcript receipt.
+If Codex shows a draft, the sender leaves it intact and sends the message to the holder.
+The sender restores a worker that parked for this run.
+The holder receives the result for a blocked, stopped, retired, missing or otherwise closed worker.
+The holder also receives the result if Herdr refuses input to protect a draft or the delivery process fails before input.
 A run event uses the stable staff ID to find the worker's current session.
 A session change during the hook keeps the run event pending.
 A worker puts its question in its reply and ends the turn.
@@ -299,11 +301,10 @@ An incomplete restore keeps the worker in the restart record.
 The hook runs saved completion actions and records delivery before it closes the pane.
 A failed delivery keeps the notice pending and the pane open.
 `detached_runs.py finish` loads the completion handler from the code on disk after the command exits.
-A prompt launch failure permits another input attempt.
-If the prompt may have sent input, replay reads the transcript receipt before it continues.
+The result sender uses the same prompt checks as an ordinary worker message.
 Unreadable completion evidence keeps the run completion pending.
-The result receipt alone does not clear the run completion flag.
-The next detached start in the run directory, worker restore, or the reap command retries a pending completion event.
+Delivery alone does not clear the run completion flag.
+The next detached start, worker restore or reap retries a pending completion event.
 The hook, restore, and assignment use the same completion recovery under the worker lock.
 Recovery continues a saved completion or checks for matching DONE in the transcript.
 The restart prefilter sends each saved worker to restore, including workers with no active pass.
@@ -711,7 +712,9 @@ After the waiter starts, `start` saves its identity and prints the start line.
 When old runs need cleanup, `start` launches `reap` in a separate process session and exits.
 The cleanup process delivers old results and prunes finished runs.
 The run log records cleanup errors (List 433).
-`send.py` uses the saved staff ID to deliver the result to the current session or queue it during a move.
+During an account move, `send.py` uses the saved staff ID to send an ordinary message to the current worker pane.
+The holder receives the result if the worker cannot accept it.
+The sender uses the same ordinary message for an unsent result from an older record.
 `detached_wait.sh` waits for the command. The waiter starts no Python process.
 `start` runs the waiter and the command's admission shell with `LC_ALL=C`, so neither loads a locale.
 The admission shell and the finish launcher give the caller's `LC_ALL` back before their exec, or unset it when the caller had none.
@@ -745,8 +748,7 @@ After a worker accepts a result, completion retries can run beside the next deli
 An EX_CONFIG exit stops new deliveries for the folder.
 The next exit can finish while a delivery is in progress.
 The folder finisher reads a record again only when the record, job, exit, queue link, or signal note changes.
-A result that needs a worker event releases the delivery slot. Later results can then reach other workers.
-The worker event resumes delivery or checks for a receipt. A deferred result waits without a delivery process, a transcript read, or a message lock.
+The turn hook checks completion. It never sends a result.
 `start` and `finish-pending` move legacy result entries into `$XDG_STATE_HOME/detached-run-results`.
 The state root defaults to `$HOME/.local/state`.
 The move preserves the queue links and signal notes. Each entry moves with one rename.
@@ -760,17 +762,11 @@ The finished run keeps its record and log.
 Pruning keeps a director's finished run for `finished_director_run_keep_seconds` (24 h) after its end, though a newer run started.
 The start lock serializes orphan scans.
 Only one start cleanup runs per folder. A second cleanup skips a busy folder.
-Cleanup saves the byte position after the last complete line for receipts with a verified prefix.
-When the transcript grows, cleanup checks the inode, the size and the hash of the last 4 KiB before the saved position.
-If the hash matches, cleanup decodes only the new lines.
-Cleanup checks the receipts again after a prefix change, a new receipt, or a transcript replacement.
 The reaper saves an ended orphan as finished before it makes one delivery attempt.
 Its result names the waiter loss. An unreadable exit file leaves that run pending while the scan continues.
 The reaper alerts the director if a finished run still has a failed push and its supervisor is gone.
 Before the reaper alerts for an unconfirmed push, it checks for a receipt.
-After the supervisor exits, a worker event records a delivery error even if it occurs before pane input.
-The worker event checks for a receipt and alerts the director if delivery fails or remains unconfirmed.
-The folder finisher schedules retries. The delivery process sends alerts.
+The folder finisher schedules completion checks and director alerts.
 It claims the run's retry lock. The existing delivery and transport locks still protect each send.
 A deferred replay keeps a saved push failure.
 The folder finisher uses `result_push_retry_seconds` from `detached_runs.conf` for delayed retries.
@@ -781,11 +777,10 @@ Not in a turn means no open pane, or an open pane with the status idle or done.
 The next worker turn end or a reap then completes the pass. A worker that is not in a turn writes no reply, so a retry cannot change the result.
 The memory test samples the waiter and its descendants and excludes the workload and the finisher after handoff.
 Each sample measures the sum of Pss and swap. The limit is `waiter.memory_limit_kb`.
-The delivery process sends again only when the previous attempt sent nothing.
-If a pane or relay does not confirm delivery, the delivery process checks for a receipt.
-The first failed push counts toward the limit in `result_push_retries`.
-At the limit, the delivery process alerts the director and stops automatic retries.
-A worker event can resume a failed submission. An uncertain submission still needs a receipt.
+The sender makes one attempt for a worker. An uncertain submission can trigger an alert to the director.
+The folder finisher can retry a refused director relay or a failed alert.
+If another process holds the worker lock, the result stays at `RESULT_RELAY_PENDING`.
+The folder finisher tries again after `result_push_retry_seconds`.
 The alert holds the delivery lock through submission and records the outcome after sender acceptance or a logged failure.
 The next reap can recover an alert if the process exits before the record saves its outcome.
 A rare exit or a retirement can repeat the alert once. It never repeats the result.
@@ -865,10 +860,11 @@ A retry saves the same confirmation when Herdr's pane list proves the saved term
 A retry returns `Closed` without confirmation when it finds a closed worker whose saved launch has no terminal ID.
 A stop that runs before the retry uses the usual cancellation rules if the park still lacks confirmation.
 The stop reads this confirmation under the worker lock.
-A confirmed park keeps the pass active for result delivery and its DONE reply.
-Restoring the pane for another result keeps the confirmation in the run record.
+A confirmed park keeps the pass active.
+The sender restores the pane for the result and keeps the park confirmation in the run record.
+The worker completes the pass with a DONE reply.
 A group stop with `self_stop: true` keeps the pass active and sends the result to the owning worker.
-Delivery stays pending if the worker cannot receive the result.
+The holder receives the result if the worker cannot take a message.
 If the worker's staff row is gone, the director receives the run result.
 New worker runs save the recorder pass ID or the reason the lookup failed.
 An unavailable pass ID prevents cancellation of the pass.
@@ -887,9 +883,9 @@ The recorder saves the canceled status, stopped outcome, reason, and notice in o
 After the stop or recorder cancellation, the normal close path closes the idle pane if no live run holds it.
 Restore can close the same idle pane while a stopped reply remains pending.
 A closed or stopped pane sends no DONE, so it ends the stopped reply wait for restore, `end`, and assignment.
-An unconfirmed result stops holding the pass after its alert is sent, when the open pane is idle and its transcript has no entry after the submit. The result is never sent twice; a late arrival reaches the worker once.
+A worker result uses the ordinary message path. The sender never repeats an uncertain submission.
 `end` can close an idle or stopped pane after an interrupted pass if no live run holds it.
-Restore skips a finished result marked `already delivered` with no receipt: the transcript proved that delivery.
+Restore accepts a sent worker message without a separate transcript receipt.
 The pane close keeps the staff row and native conversation.
 The close checks the current pass under the worker lock after the recorder releases its lock.
 `worker.py answer` reports `no active pass`.
@@ -914,22 +910,11 @@ A repeated request to stop a pass sends no additional signal or notice.
 If the supervisor dies, the orphan reaper finishes the record and delivers the result.
 The next start, worker restore, or explicit `detached_runs.py reap` invokes this recovery.
 The result carries `Detached run: <run_id>` as its stable marker.
-Under a per-run delivery lock, `detached_runs.deliver` checks the worker transcript for that marker.
-It skips delivery when a user entry already contains the marker.
-If the Codex input box contains a draft, the run record shows `deferred: a draft is in the input box`.
-The result and log stay available, and the worker's director receives one notice when the hold starts.
-The notice names the worker and the run. It omits the draft text.
-When the input box is empty, `detached_runs.py deliver <record>` sends the held result.
-The machine finisher and deferred helper leave held results for the park end event or an explicit `deliver` command.
-If a park restore fails, the run keeps the result until another park end event or an explicit worker restore.
-The list reads the held state with the detached run record.
-If the worker's staff row is missing or exited, the retry adds a final line to the result.
-It also adds this line if the sender's conversation differs from the current conversation in staff.
-The director receives the result with the original delivery key. The retry settles the notice after delivery.
-The sender submits to a proved worker pane or sends the result and cause to the current holder.
+The sender claims the run and records the attempt before transport. A repeat request skips a result that the sender already sent.
+The run record keeps the outcome, destination and delivery time.
 Before Herdr sends keys to Codex, `foreground_pane_owner` checks which descendants can hold the terminal.
 The function reads the kernel process state and skips each confirmed exited child.
-It checks stdin for the other descendants before Herdr checks the composer for a draft.
+It checks stdin for the other descendants.
 A pipe permits input to Codex.
 If a descendant uses the pane terminal or its stdin is unreadable, Herdr rejects the prompt.
 The holder receives the result with one anomaly line that names the program.
@@ -1046,19 +1031,16 @@ The completion hook closes a worker pane after DONE.
 An immediate repair or phase dispatch can retain the pane.
 A canceled pass permits closure when the agent is idle and no live run holds the pane.
 An interrupted pass permits closure under the same conditions before the matching DONE arrives.
-Pruning checks the saved receipt and reply for results from the current pass.
+Pruning keeps results while the current pass waits for DONE.
 A finished hook permits closure of an idle pane after pruning removes the detached run records.
 An idle worker parks when its pass waits only on live runs that name the pass.
 Parking closes the pane and keeps the pass, launch settings, and conversation.
 A failed close keeps the park marker while the pass waits only on live runs.
 A later event retries the close.
-The run record shows `deferred: the worker is parked` until the park end event can deliver the result.
-The park end event restores the worker when it still needs the result.
-An explicit `detached_runs.py deliver <record>` can also restore the worker and send the result.
-Restore uses the saved conversation and launch settings. It sends no new assignment.
-An account move also uses the saved conversation and launch settings for a parked worker.
-An explicit restore account applies when reap opens the pane during restore.
-The transcript receipt prevents repeated result input.
+When the run ends, the sender restores the parked pane with its saved launch settings and sends one ordinary message.
+If another process holds the worker lock, the result stays at `RESULT_RELAY_PENDING`.
+The folder finisher tries again after `result_push_retry_seconds`.
+If the pane cannot resume, the holder receives the result.
 A live detached run also keeps a stopped worker's pane at the shell, so the Codex capacity stop cannot close it.
 When that run ends, its run-end event checks whether the stopped pane can close.
 A run with a dead supervisor and a dead command stays live only if its saved group still has live members.
@@ -1135,9 +1117,9 @@ Open and closed filters use current pane evidence, including with `--all-parents
 
 Text output has aligned headers: `#`, `Name`, `Account`, `Activity`, `Pane`, `State`, and `Waiting on`.
 Activity uses the active dispatch kind, then the worker's role when no dispatch is active.
-Waiting on shows live detached run labels and held results with their reasons.
+Waiting on shows the labels of live detached runs or `worker DONE`.
 It shows `-` when the worker has nothing specific to wait for.
-JSON includes `waiting_on` when a result is held.
+JSON includes `waiting_on` for parked workers and workers that must send DONE.
 A parked worker shows `parked` in State.
 Text rows place open panes first and retain the current order inside each group.
 `_worker_pane_state` maps each observed worker to its pane and state words.
