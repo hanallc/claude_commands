@@ -36,7 +36,7 @@ from scripts.shot_report.transcripts import (
     parsed_tool_event_category, scan_calls,
 )
 from scripts.shot_report.transcripts import _classify, _claude_encoded, _parse_lines, _remember, _shell_classification  # pyright: ignore[reportPrivateUsage]
-from scripts.shot_report.transcripts import CachedScanEvidence, ScanIndex, _restore, _writer  # pyright: ignore[reportPrivateUsage]
+from scripts.shot_report.transcripts import CachedScanEvidence, ScanIndex, _restore, _signature, _writer  # pyright: ignore[reportPrivateUsage]
 
 
 def _legacy_cache(cache: PersistentScanCache) -> CachedScanEvidence:
@@ -582,7 +582,7 @@ class TranscriptTest(unittest.TestCase):
                 _ = target.write(json.dumps(written) + "\n")
             cached = scan_calls(root / "claude", root / "codex", cache=cache)
             complete = scan_calls(root / "claude", root / "codex")
-            self.assertEqual((cached.candidate_file_count, cached.bytes_read), (1, path.stat().st_size))
+            self.assertEqual((cached.candidate_file_count, cached.bytes_read), (1, len(json.dumps(written)) + 1))
             self.assertEqual(cached.candidate_file_count, complete.candidate_file_count)
             self.assertEqual(cached, complete)
 
@@ -642,7 +642,8 @@ class TranscriptTest(unittest.TestCase):
                     previous = 0
                     for stage, cut in enumerate(cuts):
                         with path.open("a") as target:
-                            _ = target.write("".join(lines[previous:cut]))
+                            appended = "".join(lines[previous:cut])
+                            _ = target.write(appended)
                         previous = cut
                         cached = scan_calls(scan_root / "claude", scan_root / "codex", cache=cache,
                                             scratchpad_roots=(root,))
@@ -654,8 +655,8 @@ class TranscriptTest(unittest.TestCase):
                         self.assertEqual(cached_fields, complete_fields)
                         self.assertEqual(cached.candidate_file_count, complete.candidate_file_count)
                         self.assertEqual(cached.candidate_file_count, int(stage >= 2))
-                        if stage == 2:
-                            self.assertEqual(cached.bytes_read, path.stat().st_size)
+                        self.assertEqual(cached.bytes_read, len(appended.encode()))
+                        self.assertEqual(cached.tool_events, complete.tool_events)
                     final_cached = scan_calls(scan_root / "claude", scan_root / "codex", cache=cache,
                                               scratchpad_roots=(root,))
                     self.assertEqual((len(final_cached), final_cached.bytes_read), (1, 0))
@@ -663,6 +664,118 @@ class TranscriptTest(unittest.TestCase):
                                      ("widget", ("/tmp/front.png",)))
                     self.assertEqual(final_cached[0].project_attribution,
                                      "scratchpad" if agent == "claude" else "repository")
+
+    def test_first_match_resumes_with_an_old_pending_tool_and_session(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "codex" / "large.jsonl"
+            cache = PersistentScanCache(root / "scan.pickle")
+            _fixture_rows(path, [
+                {"timestamp": START.isoformat(), "type": "session_meta",
+                 "payload": {"id": "original-session", "cwd": "/fictional/studio"}},
+                _codex_part(1, {"type": "function_call", "name": "exec_command", "call_id": "slow",
+                                "arguments": json.dumps({"cmd": "cargo build"})}),
+                _codex_part(2, {"type": "message", "content": "x" * 2_000_000}),
+                _codex_part(1800, {"type": "function_call", "name": "exec_command", "call_id": "read",
+                                   "arguments": json.dumps({"cmd": "cat file"})}),
+                _codex_part(1801, {"type": "function_call_output", "call_id": "read", "output": "ok"}),
+            ])
+            first = scan_calls(root / "claude", path.parent, cache=cache)
+            self.assertEqual((first.candidate_file_count, first.tool_events), (0, []))
+            rows = [
+                _codex_part(1900, {"type": "function_call", "name": "exec_command", "call_id": "first",
+                                   "arguments": json.dumps({"cmd": "grim /tmp/a.png"})}),
+                _codex_part(1902, {"type": "function_call_output", "call_id": "first", "output": "ok"}),
+                _codex_part(1910, {"type": "function_call_output", "call_id": "slow", "output": "ok"}),
+                _codex_part(1920, {"type": "function_call", "name": "exec_command", "call_id": "second",
+                                   "arguments": json.dumps({"cmd": "grim /tmp/b.png"})}),
+                _codex_part(1921, {"type": "function_call_output", "call_id": "second", "output": "ok"}),
+            ]
+            appended = "".join(json.dumps(row) + "\n" for row in rows).encode()
+            with path.open("ab") as target:
+                _ = target.write(appended)
+            cached = scan_calls(root / "claude", path.parent, cache=cache)
+            full = scan_calls(root / "claude", path.parent)
+            self.assertEqual(cached.bytes_read, len(appended))
+            self.assertEqual(len(cached), 2)
+            self.assertEqual(cached, full)
+            self.assertEqual(cached.tool_events, full.tool_events)
+            self.assertIn("slow", [event.tool_use_id for event in cached.tool_events if not event.unfinished])
+            for seconds in (300, 900):
+                self.assertEqual(split_episodes(cached, seconds, tool_events=cached.tool_events),
+                                 split_episodes(full, seconds, tool_events=full.tool_events))
+
+    def test_cursor_only_cache_recovers_the_first_episode_window(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "claude" / "session.jsonl"
+            cache = PersistentScanCache(root / "scan.pickle")
+            _fixture_rows(path, [
+                {"timestamp": START.isoformat(), "type": "system", "text": "x" * 200_000},
+                {"timestamp": (START + timedelta(seconds=99)).isoformat(), "type": "system"},
+                _claude_part(100, "session", "assistant", {"type": "tool_use", "id": "read",
+                             "name": "Read", "input": {}}),
+                _claude_part(101, "session", "user", {"type": "tool_result", "tool_use_id": "read",
+                             "content": "a" * 9000}),
+            ])
+            _ = scan_calls(path.parent, root / "codex", cache=cache)
+            index = cast(ScanIndex, pickle.loads(cache.path.read_bytes()))
+            record = root / "scan.pickle.records" / index.files[str(path)].record
+            entry = _restore(record)
+            entry.progress = transcripts.ClaudeTranscriptProgress()
+            entry.has_parser_context = False
+            with _writer(cache) as writer:
+                index.files[str(path)] = writer.save(entry)
+            _ = cache.path.write_bytes(pickle.dumps(index))
+            rows = [
+                _claude_part(1000, "session", "assistant", {"type": "tool_use", "id": "shot",
+                             "name": "Bash", "input": {"command": "grim /tmp/view.png"}}),
+                _claude_part(1005, "session", "user", {"type": "tool_result", "tool_use_id": "shot",
+                             "content": "saved /tmp/view.png"}),
+            ]
+            appended = "".join(json.dumps(row) + "\n" for row in rows).encode()
+            with path.open("ab") as target:
+                _ = target.write(appended)
+            cached = scan_calls(path.parent, root / "codex", cache=cache)
+            full = scan_calls(path.parent, root / "codex")
+            self.assertEqual(cached.bytes_read, 2 * 8192 + len(appended))
+            self.assertEqual(cached, full)
+            self.assertEqual(cached.tool_events, full.tool_events)
+            self.assertEqual(scan_calls(path.parent, root / "codex", cache=cache).bytes_read, 0)
+
+    def test_saved_signature_survives_close_and_metadata_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "claude" / "session.jsonl"
+            cache = PersistentScanCache(root / "scan.pickle")
+            _claude_case(path, [("Bash", "grim /tmp/a.png", "ok"), ("Bash", "grim /tmp/b.png", "ok")])
+            rows = path.read_bytes().splitlines(keepends=True)
+            tail = b"".join(rows[2:])
+            _ = path.write_bytes(b"".join(rows[:2]))
+            first = scan_calls(path.parent, root / "codex", cache=cache)
+            index = cast(ScanIndex, pickle.loads(cache.path.read_bytes()))
+            item = index.files[str(path)]
+            record = root / "scan.pickle.records" / item.record
+            self.assertEqual(item.signature, _signature(record))
+            os.utime(record, ns=(1, 1))
+            same = scan_calls(path.parent, root / "codex", cache=cache)
+            self.assertEqual(same.bytes_read, 0)
+            self.assertEqual(same, first)
+            stale = cache.path.read_bytes()
+            os.utime(record.with_suffix(".events"), ns=(1, 1))
+            with path.open("ab") as target:
+                _ = target.write(tail)
+            second = scan_calls(path.parent, root / "codex", cache=cache)
+            self.assertEqual(second.bytes_read, len(tail))
+            self.assertEqual(len(second), 2)
+            index = cast(ScanIndex, pickle.loads(cache.path.read_bytes()))
+            self.assertEqual(index.files[str(path)].signature, _signature(record))
+            # Simulate an interruption between the record save and index publication.
+            _ = cache.path.write_bytes(stale)
+            recovered = scan_calls(path.parent, root / "codex", cache=cache)
+            self.assertEqual(recovered.bytes_read, 0)
+            self.assertEqual(recovered, second)
+            self.assertEqual(recovered.tool_events, second.tool_events)
 
     def test_cached_state_omits_transcript_lines_and_image_payload(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

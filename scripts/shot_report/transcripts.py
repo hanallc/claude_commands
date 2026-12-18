@@ -497,6 +497,8 @@ class CachedTranscriptEvidence:
     evidence: TranscriptEvidence
     progress: TranscriptProgress
     candidate: bool
+    has_parser_context: bool = False
+    event_generation: bytes = b""
 
 
 @dataclass
@@ -604,9 +606,12 @@ class _RecordWriter:
     def save(self, entry: CachedTranscriptEvidence) -> TranscriptCheckpoint:
         for script in entry.progress.remembered_scripts.values():
             script.selected_content.clear()
+        entry.event_generation = os.urandom(16)
+        _ = self.db.execute("INSERT INTO generation VALUES (?)", (entry.event_generation,))
         with self.path.open("wb") as target:
             pickle.dump(replace(entry, evidence=replace(entry.evidence, tool_events=[])), target, protocol=5)
         self.flush()
+        self.db.close()
         return TranscriptCheckpoint(entry.device, entry.inode, entry.observed_size, entry.modified_ns,
                                     entry.cursor, entry.candidate, self.path.name, bool(entry.evidence.calls),
                                     _signature(self.path))
@@ -633,6 +638,9 @@ def _writer(cache: PersistentScanCache, record: str = "") -> Generator[_RecordWr
             """)
         else:
             _ = db.execute("DELETE FROM events WHERE pending=1")
+        # A batch commit before save must not identify a partial stream as complete.
+        _ = db.execute("CREATE TABLE IF NOT EXISTS generation (token BLOB)")
+        _ = db.execute("DELETE FROM generation")
         yield _RecordWriter(path, db)
 
 
@@ -671,6 +679,30 @@ class EpisodeEvents:
 def _restore(path: Path) -> CachedTranscriptEvidence:
     with path.open("rb") as source:
         return cast(CachedTranscriptEvidence, pickle.load(source))
+
+
+def _checked_checkpoint(path: Path, prior: TranscriptCheckpoint) -> TranscriptCheckpoint | None:
+    """Recover a completed record save if the scan stopped before it published the index."""
+    try:
+        signature = _signature(path)
+        if signature == prior.signature:
+            return prior
+        entry = _restore(path)
+        events = path.with_suffix(".events")
+        with closing(sqlite3.connect(events.absolute().as_uri() + "?mode=ro", uri=True)) as db:
+            _ = db.execute("SELECT 1 FROM events LIMIT 1")
+            if entry.event_generation:
+                if db.execute("SELECT token FROM generation").fetchone() != (entry.event_generation,):
+                    return None
+            elif signature[::2] != prior.signature[::2]:
+                return None
+        # A compression rename and an old prefilter-only append update only the index.
+        if entry.observed_size <= prior.observed_size or prior.inode != entry.inode:
+            return replace(prior, signature=signature)
+        return TranscriptCheckpoint(entry.device, entry.inode, entry.observed_size, entry.modified_ns,
+                                    entry.cursor, entry.candidate, prior.record, bool(entry.evidence.calls), signature)
+    except (OSError, sqlite3.Error, EOFError, pickle.UnpicklingError, AttributeError, ValueError, ImportError):
+        return None
 
 
 class _LegacyReader(Protocol):
@@ -2422,7 +2454,7 @@ def _parse_lines(path: Path, agent: Agent, lines: Iterable[bytes],
 class TranscriptContentRead:
     cursor: int
     content_bytes: int = 0
-    has_matching_line: bool = False
+    candidate: bool = False
 
 
 def _appended_lines(path: Path, agent: Agent, read: TranscriptContentRead) -> Iterator[bytes]:
@@ -2435,79 +2467,65 @@ def _appended_lines(path: Path, agent: Agent, read: TranscriptContentRead) -> It
                 release_cache_pages(source.fileno(), source.tell())
                 next_release = source.tell() + 16 * 1024 * 1024
             read.content_bytes += len(line)
+            read.candidate = read.candidate or _has_candidate_hint(agent, line)
             if not line.endswith(b"\n"):
                 break
             read.cursor = source.tell()
             if any(marker in line for marker in markers):
-                read.has_matching_line = True
                 yield line.rstrip(b"\n")
 
 
+def _legacy_window(source: BinaryIO, read: TranscriptContentRead, match: bytes) -> None:
+    """Find the first line in the episode window for an old cursor without parser state."""
+    stamp = _stamp(_read_json(match.decode("utf-8", errors="replace")).get("timestamp"))
+    if stamp is None:
+        return
+    cutoff = stamp - timedelta(seconds=900)
+    end = read.cursor
+    partial_line = b""
+    while end:
+        start = max(0, end - 8192)
+        _ = source.seek(start)
+        block = source.read(end - start)
+        lines = (block + partial_line).splitlines(keepends=True)
+        partial_line = lines.pop(0) if start else b""
+        for raw in reversed(lines):
+            when = _stamp(_read_json(raw.decode("utf-8", errors="replace")).get("timestamp"))
+            if when is not None and (when.tzinfo is None) == (stamp.tzinfo is None) and when < cutoff:
+                # The forward parser counts the window. Count only the extra boundary bytes here.
+                read.content_bytes = read.cursor - start
+                return
+            read.cursor -= len(raw)
+        end = start
+
+
 def _appended_candidate(path: Path, agent: Agent, read: TranscriptContentRead) -> bool:
+    """Upgrade a cursor-only record on its first hint. Count overlapping reads once."""
     with open_transcript(path) as source:
         _ = source.seek(read.cursor)
-        next_release = read.cursor + 16 * 1024 * 1024
+        saved_cursor = read.cursor
         while line := source.readline():
-            if source.tell() >= next_release:
-                release_cache_pages(source.fileno(), source.tell())
-                next_release = source.tell() + 16 * 1024 * 1024
+            if _has_candidate_hint(agent, line):
+                read.cursor = saved_cursor
+                read.content_bytes = 0
+                _legacy_window(source, read, line)
+                return True
             read.content_bytes += len(line)
             if line.endswith(b"\n"):
                 read.cursor = source.tell()
-            if _has_candidate_hint(agent, line):
-                return True
     return False
-
-
-def _complete_cursor(path: Path, size: int) -> int:
-    if size == 0:
-        return 0
-    with open_transcript(path) as source:
-        _ = source.seek(size - 1)
-        if source.read(1) == b"\n":
-            return size
-        _ = source.seek(max(0, size - 65_536))
-        tail_start = source.tell()
-        tail = source.read()
-    last_newline = tail.rfind(b"\n")
-    return tail_start + last_newline + 1 if last_newline >= 0 else 0
-
-
-def _new_file_evidence(file: tuple[Agent, Path, str], scratchpad_roots: tuple[Path, ...],
-                       writer: _RecordWriter, candidate: bool = True) -> CachedTranscriptEvidence:
-    agent, path, source_host = file
-    stat = path.stat()
-    progress = _new_progress(agent, path)
-    if not candidate:
-        return CachedTranscriptEvidence(agent, source_host, stat.st_dev, stat.st_ino,
-                                        _complete_cursor(path, stat.st_size), stat.st_size, stat.st_mtime_ns,
-                                        TranscriptEvidence([], []), progress, False)
-    complete = _complete_cursor(path, stat.st_size)
-    if complete == stat.st_size and path.suffix != ".zst":
-        lines = _matching_lines(path, _markers(agent))
-        evidence = _parse_lines(path, agent, lines, progress, scratchpad_roots, writer)
-        cursor = stat.st_size
-    else:
-        read = TranscriptContentRead(0)
-        evidence = _parse_lines(path, agent, _appended_lines(path, agent, read), progress, scratchpad_roots, writer)
-        cursor = read.cursor
-    evidence = TranscriptEvidence(
-        [replace(call, source_host=source_host) for call in evidence.calls], evidence.citations,
-        [],
-    )
-    return CachedTranscriptEvidence(agent, source_host, stat.st_dev, stat.st_ino, cursor, stat.st_size,
-                                    stat.st_mtime_ns, evidence, progress, True)
 
 
 def _append_file_evidence(prior: CachedTranscriptEvidence, path: Path, stat: os.stat_result,
                           scratchpad_roots: tuple[Path, ...], writer: _RecordWriter) -> int:
-    read = TranscriptContentRead(prior.cursor)
+    read = TranscriptContentRead(prior.cursor, candidate=prior.candidate)
     fresh = _parse_lines(path, prior.agent, _appended_lines(path, prior.agent, read), prior.progress, scratchpad_roots, writer)
     prior.evidence.calls.extend(replace(call, source_host=prior.source_host) for call in fresh.calls)
     prior.evidence.citations.extend(fresh.citations)
     prior.device, prior.inode = stat.st_dev, stat.st_ino
     prior.cursor, prior.observed_size, prior.modified_ns = read.cursor, stat.st_size, stat.st_mtime_ns
-    prior.candidate = prior.candidate or read.has_matching_line
+    prior.candidate = read.candidate
+    prior.has_parser_context = True
     return read.content_bytes
 
 
@@ -2584,9 +2602,16 @@ def _should_scan_in_parallel(total_bytes: int) -> bool:
 
 
 def _new_checkpoint(task: tuple[Agent, Path, str], scratchpad_roots: tuple[Path, ...],
-                    cache: PersistentScanCache, candidate: bool = True) -> TranscriptCheckpoint:
+                    cache: PersistentScanCache) -> TranscriptCheckpoint:
+    # Keep parser state and indexed events even before the first hint. A result can
+    # complete a tool use that started before the entire 900-second episode window.
+    agent, path, host = task
+    stat = path.stat()
+    entry = CachedTranscriptEvidence(agent, host, stat.st_dev, stat.st_ino, 0, 0, 0,
+                                     TranscriptEvidence([], []), _new_progress(agent, path), False)
     with _writer(cache) as writer:
-        return writer.save(_new_file_evidence(task, scratchpad_roots, writer, candidate))
+        _ = _append_file_evidence(entry, path, stat, scratchpad_roots, writer)
+        return writer.save(entry)
 
 
 def _cached_scan(claude_root: Path, codex_root: Path, timing_source: TimingSource,
@@ -2598,12 +2623,9 @@ def _cached_scan(claude_root: Path, codex_root: Path, timing_source: TimingSourc
     directory = _record_dir(cache)
     previous = {item.record for item in saved.files.values()}
     initial = not saved.files
-    candidates: set[str] = ({str(path) for path in (*_candidate_files(claude_root), *_codex_candidate_files(codex_root))}
-                            if initial else set())
     initial_results: dict[str, TranscriptCheckpoint] = {}
-    if candidates:
-        tasks: list[tuple[Agent, Path, str]] = [(inventory[name][0], inventory[name][1], source_host)
-                                                for name in candidates if name in inventory]
+    if initial and inventory:
+        tasks: list[tuple[Agent, Path, str]] = [(agent, path, source_host) for agent, path, _ in inventory.values()]
         tasks.sort(key=lambda item: inventory[str(item[1])][2].st_size, reverse=True)
         if _should_scan_in_parallel(sum(inventory[str(path)][2].st_size for _, path, _ in tasks)):
             with ProcessPoolExecutor(max_workers=min(4, os.cpu_count() or 2)) as workers:
@@ -2626,8 +2648,7 @@ def _cached_scan(claude_root: Path, codex_root: Path, timing_source: TimingSourc
     if renamed:
         saved.files = {renamed.get(name, name): prior for name, prior in saved.files.items()}
     changed = bool(renamed)
-    # Count unique source byte offsets inspected in this run. Cold prefilter and parser
-    # passes over the same file contribute its size once, even if both touch it.
+    # Count each source byte offset once, including compressed bytes for an archive.
     bytes_read = sum(stat.st_size for _, _, stat in inventory.values()) if initial else 0
     for name in set(saved.files) - set(inventory):
         del saved.files[name]
@@ -2635,11 +2656,11 @@ def _cached_scan(claude_root: Path, codex_root: Path, timing_source: TimingSourc
     for name, (agent, path, stat) in inventory.items():
         prior = saved.files.get(name)
         if prior is not None:
-            try:
-                if _signature(directory / prior.record) != prior.signature:
-                    prior = None
-            except OSError:
-                prior = None
+            checked = _checked_checkpoint(directory / prior.record, prior)
+            if checked is not None and checked is not prior:
+                saved.files[name] = checked
+                changed = True
+            prior = checked
         if prior is not None and (prior.device, prior.inode, prior.observed_size, prior.modified_ns) == (
             stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
         ):
@@ -2647,28 +2668,26 @@ def _cached_scan(claude_root: Path, codex_root: Path, timing_source: TimingSourc
         if (prior is not None and path.suffix != ".zst"
                 and prior.device == stat.st_dev and prior.inode == stat.st_ino
                 and stat.st_size > prior.observed_size):
-            if prior.candidate:
-                entry = _restore(directory / prior.record)
-                with _writer(cache, prior.record) as writer:
-                    bytes_read += _append_file_evidence(entry, path, stat, scratchpad_roots, writer)
-                    saved.files[name] = writer.save(entry)
-                del entry
-            else:
+            entry = _restore(directory / prior.record)
+            if not entry.candidate and not entry.has_parser_context:
+                # Older indexes advanced only the cursor before the first hint.
                 read = TranscriptContentRead(prior.cursor)
-                if _appended_candidate(path, agent, read):
-                    saved.files[name] = _new_checkpoint((agent, path, source_host), scratchpad_roots, cache)
-                    bytes_read += stat.st_size
-                else:
+                if not _appended_candidate(path, agent, read):
                     saved.files[name] = replace(prior, cursor=read.cursor, observed_size=stat.st_size,
                                                 modified_ns=stat.st_mtime_ns)
                     bytes_read += read.content_bytes
+                    changed = True
+                    continue
+                entry.cursor = read.cursor
+                bytes_read += read.content_bytes
+            with _writer(cache, prior.record) as writer:
+                bytes_read += _append_file_evidence(entry, path, stat, scratchpad_roots, writer)
+                saved.files[name] = writer.save(entry)
+            del entry
         elif name in initial_results:
             saved.files[name] = initial_results[name]
-        elif initial:
-            saved.files[name] = _new_checkpoint((agent, path, source_host), scratchpad_roots, cache, False)
         else:
-            saved.files[name] = _new_checkpoint((agent, path, source_host), scratchpad_roots, cache,
-                                                   _whole_file_candidate(path, agent))
+            saved.files[name] = _new_checkpoint((agent, path, source_host), scratchpad_roots, cache)
             bytes_read += stat.st_size
         changed = True
     if isinstance(timing_source, AvailableTimingSource):
@@ -2696,7 +2715,7 @@ def _cached_scan(claude_root: Path, codex_root: Path, timing_source: TimingSourc
     evidence: list[TranscriptEvidence] = []
     event_records: dict[str, EpisodeEvents] = {}
     for name, item in saved.files.items():
-        if not (item.has_calls or (item.candidate and not defer_events)):
+        if not item.candidate or (defer_events and not item.has_calls):
             continue
         record = directory / item.record
         entry = _restore(record)
