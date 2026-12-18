@@ -3627,7 +3627,8 @@ class SendTests(SendFixture):
                          recipient=send.StableRecipient(owner), kept_after_busy=True)
             del self.staff_rows["recipient"]
             self.check_absence_window(member.id)
-            self.assertEqual(send.read_queue(send.queue_path(owner)), [])
+            parked, = send.read_queue(send.queue_path(owner))
+            self.assertFalse(send.active_kept(parked))
             send.release_kept(staff.StaffId("director"), {})
             forwarded, = self.relayed
             self.relayed.clear()
@@ -3657,7 +3658,8 @@ class SendTests(SendFixture):
                      recipient=send.StableRecipient(owner), kept_after_busy=True)
         del self.staff_rows["recipient"]
         self.check_absence_window(staff.StaffId("recipient"))
-        self.assertEqual(send.read_queue(send.queue_path(owner)), [])
+        parked, = send.read_queue(send.queue_path(owner))
+        self.assertFalse(send.active_kept(parked))
         identity = staff.StaffId("session:origin")
         retries: dict[staff.StaffId, float] = {}
         with mock.patch.object(roster, "peer_roster", return_value=roster.Roster([], [])):
@@ -3690,6 +3692,23 @@ class SendTests(SendFixture):
             self.relayed.clear()
             self.assertEqual(notice.text, "not delivered: session:recipient has no usable messaging socket")
             self.assertIn(reason, send.pending(identity))
+
+    def test_staff_returns_with_a_new_session_after_the_absence_window(self) -> None:
+        self.session("origin", "Origin")
+        member = self.staff_rows["recipient"]
+        owner = send.staff_queue_key(member.id)
+        send.enqueue(send.Message(owner, "session:origin", "", "Saved report.", None), "busy", send.now(),
+                     recipient=send.StableRecipient(owner), kept_after_busy=True)
+        del self.staff_rows["recipient"]
+        self.check_absence_window(member.id)
+        send.release_kept(staff.StaffId("session:origin"), {})
+        notice, = self.relayed
+        self.assertIn("Saved report.", notice.text)
+        self.session("replacement", "Replacement")
+        del self.staff_rows["replacement"]
+        self.staff_rows["recipient"] = replace(member, current_session=staff.StaffId("replacement"))
+        self.assertIn("Saved report.", send.pending("session:replacement"))
+        self.assertEqual(send.pending("session:replacement"), "")
 
     def test_staff_account_move_delivers_to_the_new_session(self) -> None:
         member = self.staff_rows["recipient"]
@@ -3781,12 +3800,16 @@ class SendTests(SendFixture):
 
     def peer_command(self, command: list[str], text: str, _timeout: float) -> tuple[int, str, str]:
         args = shlex.split(command[-1])[2:]
-        self.assertIn("--forwarded-kept", args)
         with (mock.patch.dict(os.environ, {"SSH_CONNECTION": "fixture"}),
               mock.patch.object(send, "machine", return_value="mac"),
               mock.patch.object(send, "STATE", self.root / "peer-state"),
               redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err):
-            code = send.main([*args, "--text", text])
+            if args == ["receive-parked"]:
+                with mock.patch.object(sys, "stdin", io.StringIO(text)):
+                    code = send.main(args)
+            else:
+                self.assertIn("--forwarded-kept", args)
+                code = send.main([*args, "--text", text])
         return code, out.getvalue(), err.getvalue()
 
     def test_peer_socket_errors_stop_after_three_replies(self) -> None:
@@ -3801,7 +3824,7 @@ class SendTests(SendFixture):
                 for step in range(4):
                     send.release_kept(identity, retries, ready=True)
                     self.assertEqual(identity in retries, step < 2, reason)
-                self.assertEqual(ssh.call_count, 3)
+                self.assertEqual(ssh.call_count, 4)
             send.release_kept(staff.StaffId("session:origin"), {})
             notice, = self.relayed
             self.relayed.clear()
@@ -3813,14 +3836,16 @@ class SendTests(SendFixture):
         with (mock.patch.object(send, "run", side_effect=self.peer_command) as ssh,
               mock.patch.object(roster, "peer_roster", return_value=roster.Roster([], []))):
             self.check_absence_window(identity)
-            self.assertEqual(ssh.call_count, 5)
-        parked, = send.read_queue(send.queue_path(identity))
-        self.assertFalse(send.active_kept(parked))
+            self.assertEqual(ssh.call_count, 6)
+        self.assertEqual(send.read_queue(send.queue_path(identity)), [])
         send.release_kept(staff.StaffId("session:origin"), {})
         notice, = self.relayed
         self.assertEqual(notice.text, "not delivered: session:retired no longer exists\nMessage: Report")
         self.session("retired", "Resumed")
-        self.assertIn("Report.", send.pending("session:retired"))
+        self.assertEqual(send.pending("session:retired"), "")
+        with mock.patch.object(send, "STATE", self.root / "peer-state"):
+            self.assertIn("Report.", send.pending("session:retired"))
+            self.assertEqual(send.pending("session:retired"), "")
 
     def test_incomplete_staff_reads_preserve_the_notice_budget(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
@@ -3910,8 +3935,27 @@ class SendTests(SendFixture):
         notice, = self.relayed
         self.assertIn("Message: Report", notice.text)
         self.assertNotIn("no longer exists", notice.text)
+        self.assertEqual(parked.get("peer_host"), "mac")
         self.session("recipient", "Recipient")
-        self.assertIn("Report.", send.pending("session:recipient"))
+        options = send.parse(["--machine", "mac", "--to", "session:origin", "--from", "fixture", "--text", "Next."])
+        lose_reply = True
+
+        def contact(command: list[str], text: str, timeout: float) -> tuple[int, str, str]:
+            if command[-1].endswith(" receive-parked"):
+                reply = self.peer_command(command, text, timeout)
+                return (255, "", "reply lost") if lose_reply else reply
+            return 0, "SENT: accepted", ""
+        with mock.patch.object(send, "run", side_effect=contact):
+            message = send.Message("session:origin", "fixture", "", "Next.", None)
+            self.assertEqual(send.remote(message, "mac", options).outcome, "sent")
+            self.assertEqual(send.read_queue(send.queue_path(identity)), [parked])
+            with mock.patch.object(send, "STATE", self.root / "peer-state"):
+                self.assertIn("Report.", send.pending("session:recipient"))
+            lose_reply = False
+            self.assertEqual(send.remote(message, "mac", options).outcome, "sent")
+        self.assertEqual(send.read_queue(send.queue_path(identity)), [])
+        with mock.patch.object(send, "STATE", self.root / "peer-state"):
+            self.assertEqual(send.pending("session:recipient"), "")
 
     def test_unknown_native_address_waits_for_ssh_and_reaches_the_peer(self) -> None:
         native = str(uuid4())

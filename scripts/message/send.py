@@ -7136,6 +7136,57 @@ def recipient_report(errors: str) -> tuple[str, str]:
     return receiver, "\n".join(diagnostics)
 
 
+def receive_parked_message(body: str) -> int:
+    """Save one peer message for the next normal queue read. A lost reply must not duplicate it."""
+    entry = _queued_message(loads(body))
+    if (entry is None or "SSH_CONNECTION" not in os.environ or entry.get("kept_after_busy")
+            or not entry["to"].startswith((STAFF_PREFIX, SESSION_PREFIX, CODEX_PREFIX))):
+        return EXIT["refused"]
+    receipt = entry.get("kept_id", "")
+    if not re.fullmatch("[0-9a-f]{32}", receipt) or _saved_mailbox_key(entry) != "peer:" + receipt:
+        return EXIT["refused"]
+    _ = entry.pop("peer_host", None)
+    entry["stable_recipient"] = entry["to"]
+    key = "parked-peer:" + receipt
+    with locked():
+        states = read_key_states(require_readable=True)
+        prior = states.get("peer-results", {"last": {}}).get("peer_results", {}).get(receipt)
+        if prior != "accepted" and not states.get(key, {"last": {}}).get("once_accepted"):
+            path = queue_path(key)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _write_queue(path, [_new_queue_row(entry)])
+            sync_folder(path.parent)
+            record_once_locked((key,), states=states)
+    print("PARKED " + receipt)
+    return 0
+
+
+def forward_parked_messages(host: str) -> None:
+    """Keep the source until the receiving machine confirms the same receipt."""
+    for path in (STATE / "queue").glob("peer_*.jsonl"):
+        try:
+            for row in _read_queue_rows(path):
+                if not isinstance(row, ReadableQueueRow):
+                    continue
+                entry = row.message
+                if entry.get("peer_host") != host or entry.get("kept_after_busy") or "kept_id" not in entry:
+                    continue
+                body = row.raw.decode("utf-8")
+                code, out, _ = peer_reach.run(host, [REMOTE + " receive-parked"],
+                                               lambda command: run(command, body, delivery_timeout()))
+                if code != 0 or out.strip() != "PARKED " + entry["kept_id"]:
+                    return
+                with locked():
+                    current = _read_queue_rows(path)
+                    if row in current:
+                        current.remove(row)
+                        _rewrite_queue(path, current)
+                        sync_folder(path.parent)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"Cannot transfer parked messages to {host}: {error}", file=sys.stderr)
+            return
+
+
 def remote(message: Message, host: str, options: Options) -> Result:
     """Forward delivery and queue ownership; this invocation owns its accounting."""
     selection = options.selection
@@ -7231,6 +7282,8 @@ def remote(message: Message, host: str, options: Options) -> Result:
     budget = send_budget.remote_seconds(options.timeout)
     code, out, err = peer_reach.run(host, [remote_command], lambda command: run(command, message.text, budget))
     receiver, err = recipient_report(err)
+    if not isinstance(send_outcome(code, out), UnconfirmedSendOutcome):
+        forward_parked_messages(host)
     if options.kept_entry is not None or options.director_release:
         if "KEPT_COPY_LIMIT" in err.splitlines():
             return DeliveryLimitReached("retry", "the peer submitted the last permitted copy")
@@ -10944,7 +10997,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             reason = "no longer exists" if confirmed else "has no current staff record"
             for item in entries:
                 queue_delivery_notice(item, membership, reason)
-            park = not staff_target or not confirmed or isinstance(member, PeerMailbox)
+            park = True
             accepted = True
     elif not accepted:
         for key in keys:
@@ -10975,10 +11028,6 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                 if not isinstance(row, ReadableQueueRow) or row.message.get("kept_id", "") not in ids:
                     remaining.append(row)
                 elif park:
-                    if isinstance(member, PeerMailbox):
-                        # A resumed session reads its original address.
-                        _ = row.message.pop("peer_host", None)
-                        row.message["stable_recipient"] = row.message["to"]
                     _ = row.message.pop("kept_after_busy", None)
                     _ = row.message.pop("kept_receipt", None)
                     _ = row.message.pop("kept_notice_at", None)
@@ -10991,6 +11040,8 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         sync_folder(paths[0].parent)
         kept_claim_path(kept_owner(member)).unlink(missing_ok=True)
         _forget_kept_receipts_locked([receipt, *(key for key in keys if key.startswith("kept-attempt:"))])
+    if park and "peer_host" in entry and isinstance(result, (KeptRecipientOffline, KeptLookupMiss)):
+        forward_parked_messages(entry["peer_host"])
     return 0
 
 
@@ -12648,6 +12699,8 @@ def main(argv: list[str]) -> int:
         print("REFUSED: " + push_texts.TEMPLATE_REQUIRED)
         return EXIT["refused"]
     match argv:
+        case ["receive-parked"]:
+            return receive_parked_message(sys.stdin.read())
         case ["question-push-drain"]:
             return question_pushes.drain()
         case ["question-push-release"]:
