@@ -769,7 +769,8 @@ The sender calls `send.py` once with the staff ID from the record.
 The sender restores the pane if the worker parked for this run.
 For a stopped or closed worker, `send.py` routes the message to the holder.
 The run record saves only the outcome line from `send.py`.
-Detached runs create no delivery job, retry, or director alert.
+New runs create no delivery job, retry, or director alert.
+The reaper removes old queue links. It retries old pending results with the same key until the sender accepts them.
 The worker can complete its pass without a run result.
 The memory test samples the waiter and its descendants. It excludes the workload and stops when the waiter exits.
 Each sample measures the sum of Pss and swap. The limit is `waiter.memory_limit_kb`.
