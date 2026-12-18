@@ -392,6 +392,7 @@ KeyedMessage = TypedDict(
         "kept_id": NotRequired[str],
         "peer_host": NotRequired[str],
         "director_id": NotRequired[staff.StaffId],
+        "recipient_session": NotRequired[str],
         "prior_copies": NotRequired[int],
         "kept_notice_at": NotRequired[float],
     },
@@ -424,6 +425,7 @@ UnkeyedMessage = TypedDict(
         "kept_id": NotRequired[str],
         "peer_host": NotRequired[str],
         "director_id": NotRequired[staff.StaffId],
+        "recipient_session": NotRequired[str],
         "prior_copies": NotRequired[int],
         "kept_notice_at": NotRequired[float],
     },
@@ -588,7 +590,10 @@ class KeyState(CodexBatchReceiptTarget):
     once_delivery_interrupted: NotRequired[bool]
     director_retry: NotRequired[DirectorRetry]
     delivery_copies: NotRequired[dict[str, int]]
-    lookup_misses: NotRequired[int]
+    absence_start: NotRequired[float]
+    absence_last: NotRequired[float]
+    absence_checks: NotRequired[int]
+    socket_failures: NotRequired[int]
     peer_results: NotRequired[dict[str, Literal["accepted", "limit"]]]
     director_relay_expired: NotRequired[Literal[True]]
     user_question: NotRequired[LegacyQuestionSend]
@@ -1231,6 +1236,7 @@ NO_QUEUED_PROCESS_GENERATION = NoQueuedProcessGeneration()
 class SessionIdWithoutLiveRecipient(NamedTuple):
     recipient: ClaudeMailbox
     generation: session_staff.ProvedProcessGeneration | NoQueuedProcessGeneration = NO_QUEUED_PROCESS_GENERATION
+    socket_fault: str = ""
 
     @property
     def address(self) -> str:
@@ -1648,7 +1654,7 @@ def _queued_message(value: object) -> QueuedMessage | None:
             _ = read_sender_stamp(values["sender_native_id"])
         except ValueError:
             return None
-    if any(field in values and not as_str(values[field]) for field in ("sender_staff_id", "director_id", "kept_id", "kept_receipt", "peer_host")):
+    if any(field in values and not as_str(values[field]) for field in ("sender_staff_id", "director_id", "recipient_session", "kept_id", "kept_receipt", "peer_host")):
         return None
     if "kept_notice_at" in values:
         deadline = values["kept_notice_at"]
@@ -1753,11 +1759,14 @@ def enqueue(message: Message, reason: str, at: datetime, *,
             kept_after_busy: bool = False,
             attempted: bool = False,
             peer_host: str = "",
-            lookup_miss: bool = False,
+            socket_failure: bool = False,
             ) -> None:
     """Keep an undelivered message under its selected mailbox."""
     if peer_host:
         assert isinstance(recipient, StableRecipient)
+        path = queue_path(recipient.value)
+    elif (message.key and message.key.startswith("missing-recipient:") and kept_after_busy
+          and isinstance(recipient, StableRecipient) and recipient.value.startswith(STAFF_PREFIX)):
         path = queue_path(recipient.value)
     elif isinstance(mailbox, NoRelayReplyMailbox):
         path = queue_for(message.to, membership=membership)
@@ -1820,6 +1829,8 @@ def enqueue(message: Message, reason: str, at: datetime, *,
             native = message.to.partition(":")[2]
             target = (members.by_id(staff.StaffId(native)) if message.to.startswith(STAFF_PREFIX)
                       else members.by_current_session(native))
+            if target is not None and target.current_session:
+                entry["recipient_session"] = str(target.current_session)
             if (target is not None and base_kind(target.kind) in ("worker", "unit")
                     and isinstance(target.parent, staff.ReportsTo)):
                 entry["director_id"] = target.parent.id
@@ -1859,11 +1870,11 @@ def enqueue(message: Message, reason: str, at: datetime, *,
         if insertion == len(kept) and kept and not kept[-1].raw.endswith(b"\n"):
             insertion -= 1
         kept.insert(insertion, _new_queue_row(entry))
-        if (attempted or lookup_miss) and kept_after_busy:
+        if (attempted or socket_failure) and kept_after_busy:
             states = read_key_states(require_readable=True)
             state = states.setdefault(kept_attempt_key(entry), {"last": {}})
-            if lookup_miss:
-                state["lookup_misses"] = 1
+            if socket_failure:
+                state["socket_failures"] = 1
             if attempted:
                 state.setdefault("delivery_copies", {})[_saved_mailbox_key(entry)] = 1
             write_key_states(states)
@@ -6671,7 +6682,7 @@ def _ordinary_claude_delivery_plan(message: Message, mailbox: ClaudeMailbox, reg
     """Queue a staff message when the owner check fails."""
     plan = _claude_delivery_plan(message, mailbox, registry, records)
     if isinstance(plan, ClaudeRoutingFailed) and isinstance(mailbox, StaffClaudeRecipient):
-        return SessionIdWithoutLiveRecipient(mailbox)
+        return SessionIdWithoutLiveRecipient(mailbox, socket_fault=plan.failure.reason)
     return plan
 
 
@@ -6717,7 +6728,7 @@ def _claude_delivery_plan(message: Message, mailbox: ClaudeMailbox, registry: se
     if not path:
         if registry.unreadable:
             return ClaudeRoutingFailed(unit_lookup.SocketUnavailable("the Claude registry is unreadable"))
-        return SessionIdWithoutLiveRecipient(mailbox, generation)
+        return SessionIdWithoutLiveRecipient(mailbox, generation, "the owner has no messaging socket")
     attempt = ClaudeDeliveryAttempt(mailbox, generation.pid, generation.started, path)
     return RelayAttempt(replace(message, to=f"uds:{path}", claude_attempt=attempt))
 
@@ -10648,7 +10659,9 @@ def claim_kept(member: KeptMember) -> tuple[list[Path], list[QueuedMessage], str
         if len(entries) > 1:
             def group(entry: QueuedMessage) -> tuple[int, str]:
                 key = kept_attempt_key(entry)
-                if states.get(key, {"last": {}}).get("lookup_misses"):
+                if (isinstance(member, RemovedStaffMailbox) or (entry["key"] or "").startswith("missing-recipient:")
+                        or states.get(key, {"last": {}}).get("absence_checks")
+                        or states.get(key, {"last": {}}).get("socket_failures")):
                     return 0, key
                 count = states.get(key, {"last": {}}).get("delivery_copies", {}).get(owner, 0)
                 return count, key if key.startswith("producer-batch:") or (entry["key"] or "").startswith("kept-handoff:") else ""
@@ -10732,46 +10745,76 @@ def hand_off_kept(member: KeptMember, entry: QueuedMessage, receipt: str, sends:
     return DirectorHandoff.RETRY
 
 
-def settle_missing_recipient(entry: QueuedMessage, membership: staff.StaffSnapshot) -> bool:
-    """Use the saved director after staff removal. Send one notice per original message otherwise."""
+def queue_delivery_notice(entry: QueuedMessage, membership: staff.StaffSnapshot, reason: str) -> None:
+    """Give each notice its own receipt and retry budget before the original leaves the timer."""
     target = entry["to"]
     director = membership.by_id(entry["director_id"]) if "director_id" in entry else None
     if director is not None:
         address = staff_queue_key(director.id)
-        text = f"The session for {target} is not live.\nFrom {entry['from']}:\n{entry['text']}"
+        text = f"The session for {target} {reason}.\nFrom {entry['from']}:\n{entry['text']}"
     else:
         address = (staff_queue_key(entry["sender_staff_id"]) if "sender_staff_id" in entry
                    else entry.get("sender_native_id", "unavailable"))
         if address == "unavailable":
             address = entry["from"]
-        text = f"not delivered: {target} no longer exists"
-        if address in ("", "send.py", USER, target) or (entry["key"] or "").startswith("missing-recipient:"):
+        text = f"not delivered: {target} {reason}"
+        if address in ("", "send.py", USER, target):
             print(text, file=sys.stderr)
-            return True
+            return
+        if not address.startswith((SESSION_PREFIX, CODEX_PREFIX, STAFF_PREFIX)):
+            sender = resolve_staff_recipient(address, membership)
+            if not isinstance(sender, staff.StaffRow):
+                print(text, file=sys.stderr)
+                return
+            address = staff_queue_key(sender.id)
     key = "missing-recipient:" + kept_attempt_key(entry)
-    try:
-        result = send(parse(["--to", address, "--from", "send.py", "--text", text, "--key", key, "--once-per-key"]))
-    except RecipientResolutionFailed as error:
-        print(f"cannot reach {address}: {error.reason}", file=sys.stderr)
-        return True
-    return result.outcome in ("sent", "kept", "queued") or (
-        result.outcome == "skipped" and is_once_accepted_skip(result.detail))
+    if not once_accepted(key):
+        notice = Message(address, "send.py", "Delivery notice", text, key, once_per_key=True)
+        enqueue(notice, "delivery notice", now(), recipient=StableRecipient(address),
+                membership=membership, kept_after_busy=True)
+    review_hold.request_kept_delivery(staff.StaffId(address.removeprefix(STAFF_PREFIX)))
 
 
-def missing_recipient(member: KeptMember, result: Result, key: str, limit: int,
-                      membership: staff.StaffSnapshot) -> bool:
-    if isinstance(member, RemovedStaffMailbox):
-        return True
-    if not isinstance(member, (ConversationRecipient, CodexQueueOwner)):
+def bounded_socket_fault(reason: str) -> bool:
+    return ("no messaging socket" in reason or "EACCES" in reason or f"[Errno {errno.EACCES}]" in reason)
+
+
+def absent_on_both_machines(owner: str, session: str, membership: staff.StaffSnapshot) -> bool:
+    from scripts.message import roster
+
+    if membership.completeness is not staff.StaffCompleteness.COMPLETE:
         return False
-    if membership.by_current_session(member.conversation) is not None:
+    if session and not isinstance(sessions.session_liveness(session), sessions.SessionNotLive):
         return False
+    local = roster.roster(os.environ, roster.ThisMachine(), membership=membership)
+    peer = roster.peer_roster(os.environ, roster.peer_authority(membership))
+    for observed in (local, peer):
+        if observed.problems or observed.row_anomalies:
+            return False
+        for row in observed.entries:
+            if (row.staff_address == owner or isinstance(row.session, roster.ClaudeSession) and row.session.session_id == session
+                    or isinstance(row.thread, roster.CodexThread) and row.thread.thread_id == session
+                    or isinstance(row.reach, roster.Messageable) and row.reach.address == owner):
+                return False
+    return True
+
+
+def sustained_absence(key: str, absent: bool) -> bool:
+    """Count distinct timer checks. An unlock cannot replace the observation window."""
+    at = now().timestamp()
+    span = conf.read("send").number("session_batch_minutes") * 60
     with key_states(require_readable=True) as states:
-        state = states.get(key)
-        if state is None or "lookup_misses" not in state:
-            return isinstance(result, KeptRecipientOffline)
-        state["lookup_misses"] += 1
-        return state["lookup_misses"] >= limit
+        state = states.setdefault(key, {"last": {}})
+        if not absent:
+            _ = state.pop("absence_start", None)
+            _ = state.pop("absence_last", None)
+            _ = state.pop("absence_checks", None)
+            return False
+        start = state.setdefault("absence_start", at)
+        if "absence_last" not in state or at - state["absence_last"] >= min(60, span / 2):
+            state["absence_last"] = at
+            state["absence_checks"] = state.get("absence_checks", 0) + 1
+        return at - start >= span and state.get("absence_checks", 0) >= 3
 
 
 def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[QueuedMessage], receipt: str) -> int:
@@ -10779,6 +10822,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         return 0
     keys = [kept_attempt_key(item) for item in entries]
     owner = kept_owner(member)
+    notice = (entries[0]["key"] or "").startswith("missing-recipient:")
     handoff = (entries[0]["key"] or "").startswith("kept-handoff:")
     limit = 1 if handoff else delivery_copy_limit()
     copies = delivery_copies(keys, owner)
@@ -10811,13 +10855,51 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             result = Result("retry", str(error))
     accepted = result.outcome in ("sent", "kept", "queued") or (
         result.outcome == "skipped" and is_once_accepted_skip(result.detail))
-    if isinstance(result, (KeptLookupMiss, KeptRecipientOffline)):
+    park = False
+    if notice and not accepted:
+        if copies < limit:
+            copies = record_copy(keys, owner)
+        if copies < limit:
+            return EXIT["failed"]
+        park = not isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed)) and result.outcome != "pending"
+        accepted = park
+    elif not accepted and isinstance(result, (KeptLookupMiss, RecipientNotReached)) and bounded_socket_fault(result.detail):
+        for key in keys:
+            _ = sustained_absence(key, False)
         membership = staff.authority_snapshot()
-        if missing_recipient(member, result, keys[0], limit, membership):
-            if not all(settle_missing_recipient(item, membership) for item in entries):
-                return EXIT["failed"]
+        if membership.completeness is not staff.StaffCompleteness.COMPLETE:
+            return EXIT["failed"]
+        with key_states(require_readable=True) as states:
+            for key in keys:
+                state = states.setdefault(key, {"last": {}})
+                state["socket_failures"] = state.get("socket_failures", 0) + 1
+            exhausted_socket = all(states[key].get("socket_failures", 0) >= limit for key in keys)
+        if not exhausted_socket:
+            return EXIT["failed"]
+        for item in entries:
+            queue_delivery_notice(item, membership, "has no usable messaging socket")
+        park = accepted = True
+    elif isinstance(result, (KeptLookupMiss, KeptRecipientOffline)) and not isinstance(member, PeerMailbox):
+        membership = staff.authority_snapshot()
+        removed = isinstance(member, RemovedStaffMailbox)
+        session = entries[0].get("recipient_session", "") if removed else kept_session(member)
+        current = (membership.by_id(staff.StaffId(owner.removeprefix(STAFF_PREFIX)))
+                   if owner.startswith(STAFF_PREFIX) else membership.by_current_session(session))
+        worker = current is not None and base_kind(current.kind) == "worker" and not removed
+        absent = ((current is None or worker and isinstance(result, KeptRecipientOffline))
+                  and (not removed or not session or membership.by_current_session(session) is None)
+                  and absent_on_both_machines(owner, session, membership))
+        checks = [sustained_absence(key, absent) for key in keys]
+        if not all(checks):
+            return EXIT["failed"]
+        if not worker:
+            for item in entries:
+                queue_delivery_notice(item, membership, "no longer exists")
             accepted = True
-    if not accepted:
+    elif not accepted:
+        for key in keys:
+            _ = sustained_absence(key, False)
+    if not accepted and not notice:
         print(f"deliver-kept: {receipt}: {result.outcome}: {result.detail}", file=sys.stderr)
         if isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed)):
             copies = record_copy(keys, owner)
@@ -10842,6 +10924,11 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             for row in _read_queue_rows(path):
                 if not isinstance(row, ReadableQueueRow) or row.message.get("kept_id", "") not in ids:
                     remaining.append(row)
+                elif park:
+                    _ = row.message.pop("kept_after_busy", None)
+                    _ = row.message.pop("kept_receipt", None)
+                    _ = row.message.pop("kept_notice_at", None)
+                    remaining.append(_new_queue_row(row.message))
                 elif not accepted:
                     row.message["delivered_unconfirmed"] = True
                     row.message["reason"] = "delivered-unconfirmed"
@@ -10872,7 +10959,7 @@ def restore_kept_notices(mailboxes: set[staff.StaffId] | None = None) -> dict[st
             if mailboxes is not None:
                 mailboxes.add(identity)
             deadline = row.message.get("kept_notice_at")
-            if deadline is None or (row.message["key"] or "").startswith("group-delay:"):
+            if deadline is None or (row.message["key"] or "").startswith(("group-delay:", "missing-recipient:")):
                 continue
             notices[identity] = min(notices.get(identity, deadline), deadline)
     return notices
@@ -10895,7 +10982,7 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage]) -> float 
     states = read_key_states(require_readable=True)
     for entry in entries:
         deadline = entry.get("kept_notice_at")
-        if deadline is None or (entry["key"] or "").startswith("group-delay:"):
+        if deadline is None or (entry["key"] or "").startswith(("group-delay:", "missing-recipient:")):
             continue
         with suppress(OSError, ValueError, RecipientResolutionFailed, staff.StaffRefused):
             address = (staff_queue_key(entry["sender_staff_id"]) if "sender_staff_id" in entry
@@ -11603,7 +11690,8 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                      *, attempted: bool = False) -> None:
         kept = result.outcome == "kept" or (result.outcome == "queued" and ordinary_delivery)
         enqueue(replace(queued, to=stable_mailbox_key(mailbox), review_queue_recipient=stable.value), result.detail, started,
-                order=order, membership=membership, mailbox=mailbox, kept_after_busy=kept, attempted=attempted)
+                order=order, membership=membership, mailbox=mailbox, kept_after_busy=kept, attempted=attempted,
+                socket_failure=bounded_socket_fault(result.detail))
         _save_transport_proof(queued.acceptance, "rejected")
         if kept:
             review_hold.request_kept_delivery(kept_identity(mailbox))
@@ -11808,6 +11896,8 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
         if isinstance(route, QueuedStaffRecipient) and route.incomplete_name_lookup:
             return Result("retry", "the roster is incomplete")
         if isinstance(plan, SessionIdWithoutLiveRecipient):
+            if bounded_socket_fault(plan.socket_fault):
+                return KeptLookupMiss("retry", plan.socket_fault)
             return KeptRecipientOffline("retry", "the director's session is not live" if isinstance(member, staff.StaffRow)
                                         else "the session is not live")
         if native_address and isinstance(sessions.session_liveness(native_address.removeprefix(SESSION_PREFIX)),
@@ -11955,7 +12045,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                     message.acceptance.start()
                     enqueue(replace(message, to=address, review_queue_recipient=stable.value), route.reason, started,
                             recipient=StableRecipient(address), order=order, membership=membership,
-                            kept_after_busy=True, lookup_miss=unresolved)
+                            kept_after_busy=True, socket_failure=bounded_socket_fault(route.reason))
                     _save_transport_proof(message.acceptance, "rejected")
                     review_hold.request_kept_delivery(staff.StaffId(address.removeprefix(STAFF_PREFIX)))
                     return QueuedHandoff("kept", route.reason)

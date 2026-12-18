@@ -254,8 +254,12 @@ The kept message names the recipient's staff ID and retains its key.
 Send automatically retries each kept Claude message for the staff member or the original conversation, including messages with a once-only key.
 Send retries a valid native address after a temporary lookup or socket error.
 A known staff member keeps the timer while offline.
-For an unknown native address, Send counts failed lookups separately from submitted copies.
-After `delivery_copy_limit` failed lookups, Send tells the sender that the recipient no longer exists.
+Send requires at least three absence checks over `session_batch_minutes` before it reports a missing recipient.
+Each check requires complete staff data, both machine rosters and no live session.
+An incomplete read or an unreachable peer resets the observation window.
+Send queues each notice once and retries it up to `delivery_copy_limit` times.
+A missing socket or EACCES also limits attempts to `delivery_copy_limit`.
+After that limit, the recipient can read the original message from the queue. Send queues one notice about the socket.
 When a staff row disappears, Send forwards the message to the saved director of a worker or unit.
 Otherwise, Send notifies the sender once. This also applies to a retired session with no staff row.
 The peer removes the counter after acceptance or the last permitted copy. It removes the lock after each attempt.
