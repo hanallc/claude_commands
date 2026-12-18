@@ -2242,5 +2242,119 @@ for path in paths:
         self.assertFalse(record.exists())
 
 
+class BranchOnlyDeletionTests(WorktreeLifecycleFixture):
+    ref: str = "refs/heads/old"
+    previews: Path = Path()
+    log: Path = Path()
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.previews = self.root / "previews"
+        self.log = self.state / "discarded.log"
+        _ = self.git(self.repository, "branch", "old")
+        _ = self.git(self.repository, "push", "origin", self.ref)
+
+    def run_branch(self, *args: str | Path) -> subprocess.CompletedProcess[str]:
+        return self.command(self.repository, [sys.executable, str(WORKTREES), *map(str, args)])
+
+    def preview_branch(self, *path: Path, origin: str | None = None) -> str:
+        result = self.run_branch("branch-only-preview", *path, self.repository, self.ref, self.previews, "600")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        fields = cast(dict[str, object], json.loads(result.stdout))
+        self.assertEqual(fields["local_commit"], self.base)
+        if not path:
+            self.assertEqual(fields["origin_commit"], self.base if origin is None else origin)
+        preview = cast(str, fields["preview_id"])
+        confirmed = self.run_branch("confirm-deletion", self.previews, preview)
+        self.assertEqual(confirmed.returncode, 0, confirmed.stderr)
+        return preview
+
+    def delete_branch(self, preview: str, *path: Path) -> subprocess.CompletedProcess[str]:
+        return self.run_branch("delete-branch-only", self.previews, preview, *path, self.repository, self.ref)
+
+    def check_tips(self, local: str, origin: str) -> None:
+        for repo, tip in ((self.repository, local), (self.origin, origin)):
+            self.assertEqual(self.git(repo, "for-each-ref", "--format=%(objectname)", self.ref), tip)
+
+    def test_discard_logs_both_tips_before_origin_and_local_deletion(self) -> None:
+        remote = self.commit(self.repository, "later", "remote work")
+        _ = self.git(self.repository, "push", "origin", f"HEAD:{self.ref}")
+        preview = self.preview_branch(origin=remote)
+        hook = self.origin / "hooks/pre-receive"
+        line = f" branch=old local={self.base} origin={remote}"
+        _ = hook.write_text(
+            "#!/bin/sh\n"
+            + f"grep -F {shlex.quote(line)} {shlex.quote(str(self.log))} || exit 1\n"
+            + "unset $(git rev-parse --local-env-vars)\n"
+            + f"git -C {shlex.quote(str(self.repository))} show-ref --verify --quiet {self.ref}\n"
+        )
+        hook.chmod(0o755)
+        result = self.delete_branch(preview)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        entry, = self.log.read_text().splitlines()
+        self.assertTrue(entry.endswith(line))
+        self.check_tips("", "")
+
+    def test_discard_accepts_absent_origin_branch(self) -> None:
+        _ = self.git(self.origin, "update-ref", "-d", self.ref, self.base)
+        result = self.delete_branch(self.preview_branch(origin=""))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"branch=old local={self.base} origin=-", self.log.read_text())
+        self.check_tips("", "")
+
+    def test_discard_refuses_changed_local_tip(self) -> None:
+        preview = self.preview_branch()
+        new = self.commit(self.repository, "later", "new")
+        _ = self.git(self.repository, "update-ref", self.ref, new)
+        self.assertEqual(self.delete_branch(preview).returncode, 1)
+        self.check_tips(new, self.base)
+        self.assertFalse(self.log.exists())
+
+    def test_discard_refuses_changed_origin_tip(self) -> None:
+        preview = self.preview_branch()
+        new = self.commit(self.repository, "later", "new")
+        _ = self.git(self.repository, "push", "origin", f"HEAD:{self.ref}")
+        self.assertEqual(self.delete_branch(preview).returncode, 1)
+        self.check_tips(self.base, new)
+        self.assertFalse(self.log.exists())
+
+    def test_discard_refuses_main_checked_out_and_origin_default_branches(self) -> None:
+        _ = self.git(self.origin, "symbolic-ref", "HEAD", self.ref)
+        for branch, reason in (("main", "protected branch"), ("integration", "registered worktree"),
+                               ("old", "protected origin default branch")):
+            with self.subTest(branch=branch):
+                result = self.run_branch("branch-only-preview", self.repository, f"refs/heads/{branch}",
+                                         self.previews, "600")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(reason, result.stdout)
+        self.check_tips(self.base, self.base)
+
+    def test_discard_refuses_record_after_preview(self) -> None:
+        preview = self.preview_branch()
+        with patch.dict(os.environ, self.environment, clear=True):
+            worktrees.write_record(worktrees.new_record(self.root / "gone", "old", self.repository,
+                                                        self.base, "fixture-unit", "main"))
+        result = self.delete_branch(preview)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("worktree record", result.stderr)
+        self.check_tips(self.base, self.base)
+
+    def test_origin_failure_keeps_local_branch(self) -> None:
+        preview = self.preview_branch()
+        _ = self.git(self.origin, "config", "receive.denyDeletes", "true")
+        result = self.delete_branch(preview)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("delete failed", result.stderr)
+        self.check_tips(self.base, self.base)
+
+    def test_branch_only_with_path_keeps_origin(self) -> None:
+        gone = self.root / "gone"
+        result = self.delete_branch(self.preview_branch(gone), gone)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.check_tips("", self.base)
+        self.assertFalse(self.log.exists())
+
+
 if __name__ == "__main__":
     _ = unittest.main()
