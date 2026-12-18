@@ -8611,8 +8611,8 @@ def send_once(options: Options, key: str) -> Result:
     prior = once_relay_status(key, producer=batch_release, require_readable=pause_notice or bool(options.director_release))
     if isinstance(prior, RepeatAccepted):
         return _send_once_attempt(options, key) if _once_uses_staff_receipt(options) else Result("skipped", ONCE_ACCEPTED)
-    if batch_release and isinstance(prior, RepeatPending) and any(
-            "postmaster" in attempt for attempt in pending_deliveries(state).values()):
+    if batch_release and isinstance(prior, RepeatPending) and (
+            "producer_receipts" in state or any("postmaster" in attempt for attempt in pending_deliveries(state).values())):
         return ProducerRelayPending("pending", prior.reason)
     if isinstance(prior, BatchSubmissionUnconfirmed):
         return UncertainBatchDelivery("pending", prior.reason)
@@ -10073,7 +10073,7 @@ def batch_can_merge_urgent(batch: review_hold.ReservedMessageBatch) -> bool:
             once_relay_status(batch.receipt, require_readable=True), ClaimGranted):
         return False
     state = read_key_states(require_readable=True).get(batch.receipt, {"last": {}})
-    return "once_remote" not in state
+    return "once_remote" not in state and "producer_receipts" not in state
 
 
 def keep_failed_worker_notice(identity: staff.StaffId, sender: str, body: str, stamp: SenderStamp, key: str) -> Result:
@@ -10799,13 +10799,17 @@ def release_saved_batch(key: review_hold.BatchRecipientKey, selection: Recipient
         review_hold.record_resumed_producer_batches(key, at, STATE, schedule=not legacy)
         _ = review_hold.recover_batch_pause_transfer(key, hold, at, STATE)
     result = NO_MESSAGE_BATCH_DUE
+    attempted: set[str] = set()
     while True:
         with review_hold.read_and_format_review(key.state_path):
-            batch = review_hold.reserve_producer_batch(key, at, urgent_id=urgent_id, force=legacy, schedule=not legacy)
+            batch = review_hold.reserve_producer_batch(key, at, urgent_id=urgent_id, force=legacy,
+                                                       schedule=not legacy, attempted=attempted)
         if isinstance(batch, review_hold.NoReservedMessageBatch):
             return result
         result = release_reserved_batch(key, selection, hold, batch, at, legacy=legacy)
-        if not isinstance(result, UncertainBatchDelivery):
+        if isinstance(result, ProducerRelayPending):
+            attempted.add(batch.receipt)
+        elif not isinstance(result, UncertainBatchDelivery):
             return result
 
 

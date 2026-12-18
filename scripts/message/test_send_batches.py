@@ -1940,10 +1940,10 @@ class SendTests(SendFixture):
     def test_producer_batch_recovers_a_transcript_receipt_after_a_send_message_timeout(self) -> None:
         self.check_producer_receipt(late=False)
 
-    def test_producer_batch_retries_only_complete_misses_and_keeps_the_last_copy(self) -> None:
+    def test_producer_batch_reaches_the_copy_limit_and_allows_the_next_group(self) -> None:
         self.check_producer_receipt(late=True)
 
-    def test_producer_receipt_survives_a_definite_retry_failure(self) -> None:
+    def test_producer_receipt_survives_a_definite_retry_failure_and_an_urgent_send(self) -> None:
         self.check_producer_receipt(late=False, failed_retry=True)
 
     def check_producer_receipt(self, *, late: bool, failed_retry: bool = False) -> None:
@@ -1993,6 +1993,11 @@ class SendTests(SendFixture):
                     state = send.read_key_states()[saved.receipt]
                     self.assertFalse(send.pending_deliveries(state))
                     self.assertEqual(state["producer_receipts"], [claim["transcript_receipt"]])
+                    with mock.patch.object(send, "relay", new=self.relay):
+                        self.assertEqual(self.send_producer("Urgent report.", "--urgent").outcome, "sent")
+                    urgent, = self.relayed
+                    self.assertEqual(urgent.text, "Urgent report.")
+                    self.assertEqual(review_hold.reserved_batch(key), saved)
                     transcript.unlink()
                     self.assertEqual(send.release_producer_batch(key).outcome, "pending")
                     _ = transcript.write_bytes(original)
@@ -2006,6 +2011,13 @@ class SendTests(SendFixture):
                         self.assertIsInstance(send.release_producer_batch(key), send.UncertainRelayDelivery)
                     _ = transcript.write_bytes(original[:boundary])
                     self.assertEqual(send.release_producer_batch(key).outcome, "pending")
+                    self.assertEqual(review_hold.reserved_batch(key), saved)
+                    with mock.patch.object(send, "relay", new=self.relay):
+                        self.assertEqual(self.send_producer("Second report.").outcome, "kept")
+                        self.release_producer_batch(at + timedelta(minutes=4))
+                    second, = self.relayed
+                    self.assertIn("Second report.", self.batch_text(second))
+                    self.assertNotIn("Producer report.", self.batch_text(second))
                     self.assertEqual(review_hold.reserved_batch(key), saved)
                     _ = transcript.write_bytes(original)
                 recovered = send.release_producer_batch(key)

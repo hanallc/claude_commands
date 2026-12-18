@@ -3957,16 +3957,33 @@ class SendTests(SendFixture):
             self.assertEqual([row["detail"] for row in records[:-1]], [f"ABSENT checks={i}" for i in range(1, 6)])
 
     def test_refused_parked_transfer_stops_and_preserves_the_body(self) -> None:
+        self.check_refused_transfer(director=False)
+
+    def test_refused_peer_transfer_notifies_the_saved_director_and_the_sender(self) -> None:
+        self.check_refused_transfer(director=True)
+
+    def check_refused_transfer(self, *, director: bool) -> None:
         self.session("origin", "Origin")
-        identity = self.peer_after_ssh_failure("session:retired")
+        if director:
+            self.session("director", "Director")
+            self.staff_rows["recipient"] = replace(self.staff_rows["recipient"], kind="worker",
+                                                   parent=staff.ReportsTo(staff.StaffId("director")))
+        identity = self.peer_after_ssh_failure("session:recipient" if director else "session:retired")
         path = send.queue_path(identity)
+        if director:
+            del self.staff_rows["recipient"]
         with (mock.patch.object(send, "run", side_effect=self.peer_command),
               mock.patch.object(roster, "peer_roster", return_value=roster.Roster([], []))):
             self.check_absence_window(identity)
-        send.release_kept(staff.StaffId("session:origin"), {})
-        notice, = self.relayed
-        self.assertIn("Message: Report", notice.text)
-        self.assertIn(str(path), notice.text)
+        if director:
+            send.release_kept(staff.StaffId("director"), {})
+            forwarded, = self.relayed
+            self.assertTrue(forwarded.to.endswith("director.sock"))
+            self.assertIn("Report.", forwarded.text)
+        else:
+            send.release_kept(staff.StaffId("session:origin"), {})
+            notice, = self.relayed
+            self.assertIn(str(path), notice.text)
 
         def refuse(command: list[str], body: str, timeout: float) -> tuple[int, str, str]:
             self.assertTrue(command[-1].endswith(" receive-parked"))
@@ -3984,7 +4001,11 @@ class SendTests(SendFixture):
         self.assertFalse(send.parked_peer(saved))
         self.assertEqual(saved["text"], "Report.")
         send.release_kept(staff.StaffId("session:origin"), {})
-        self.assertEqual(self.relayed, [notice])
+        self.assertEqual(len(self.relayed), 2 if director else 1)
+        notice = self.relayed[-1]
+        self.assertTrue(notice.to.endswith("origin.sock"))
+        self.assertIn("Message: Report", notice.text)
+        self.assertIn(str(path), notice.text)
 
     def test_removed_peer_staff_parks_once_during_an_ssh_outage(self) -> None:
         self.session("origin", "Origin")
