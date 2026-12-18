@@ -69,6 +69,20 @@ class CostTests(unittest.TestCase):
             reading = costs.read_costs(connection, fixtures.START, fixtures.END)
         self.assertEqual(reading.first_sources["mac"], fixtures.START.timestamp()-3600)
 
+    def test_first_times_query_only_new_sources_and_retry_empty_sources(self) -> None:
+        with closing(self.fixture.connection(fixtures.build("local", 10))) as connection:
+            source = costs.IndexedMonthlySource("natedev", 0, 1, True, "natedev/profiles.jsonl")
+            empty = costs.IndexedMonthlySource("other", 0, 1, True, "other/empty.jsonl")
+            history = costs.FirstSourceTimes()
+            first = costs.first_source_times(connection, [source], history)
+            self.assertEqual(first, {"natedev": fixtures.START.timestamp() + 10})
+            queries: list[str] = []
+            connection.set_trace_callback(queries.append)
+            for _ in range(2):
+                self.assertEqual(costs.first_source_times(connection, [source, empty], history), first)
+            self.assertEqual(len(queries), 2)
+            self.assertTrue(all(empty.path in query and source.path not in query for query in queries))
+
     def test_empty_and_eventless_monthly_sources_never_activate_a_machine(self) -> None:
         path = self.fixture.fixture.root/"aws/2026-11.jsonl"
         path.parent.mkdir(parents=True)

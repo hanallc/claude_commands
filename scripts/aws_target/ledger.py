@@ -5755,24 +5755,7 @@ class CostLedger:
         path = self.launch_history_path
         if not path.exists():
             return ()
-        launched: dict[str, dict[str, object]] = {}
-        finished: dict[str, dict[str, object]] = {}
-        reasons: list[dict[str, object]] = []
-        with path.open('rb') as stream:
-            for line in stream:
-                row = _journal_row(line)
-                at = _report_row_time(row)
-                if at is None:
-                    continue
-                attempt, result = row.get('attempt'), row.get('result')
-                if isinstance(attempt, str) and isfinite(at) and int(at) >= 0:
-                    if result == 'launched' and attempt not in launched:
-                        launched[attempt] = {key: row[key] for key in _REPORT_RUN_FIELDS if key in row}
-                    elif result == 'finished':
-                        finished[attempt] = {'attempt': attempt, 'result': result, 'time': row['time']}
-                if 'reason' in row and at > since:
-                    reasons.append({'time': row['time'], 'reason': row['reason']})
-        return (*launched.values(), *finished.values(), *reasons)
+        return _report_launch_history(path).read(since)
 
     def price_gates(self, state: LedgerEvidence, readings: Sequence[ChargeRead], now: int,
                     *, launch_index: _LaunchIndex | None = None, memory: _GatePricing | None = None,
@@ -8601,6 +8584,59 @@ class _GateJournalMark:
 
     def digest(self, count: int) -> bytes:
         return sha256(repr((self.version, self.last_row_offset, count)).encode() + self.last_row_digest).digest()
+
+
+@dataclass
+class _ReportLaunchHistory:
+    """Keep only the launch fields for the Builds report. Each caller gets private rows."""
+    path: Path
+    mark: _GateJournalMark | None = None
+    launched: dict[str, dict[str, object]] = field(default_factory=dict)
+    finished: dict[str, dict[str, object]] = field(default_factory=dict)
+    reasons: list[tuple[float, dict[str, object]]] = field(default_factory=list)
+    lock: Lock = field(default_factory=Lock)
+
+    def read(self, since: float) -> tuple[dict[str, object], ...]:
+        with self.lock, self.path.open('rb') as stream:
+            version = _SpendingFileVersion.from_stat(os.fstat(stream.fileno()))
+            mark = self.mark
+            if mark is None or version != mark.version:
+                # A parse error must force a full read on the next request.
+                self.mark = None
+                if mark is None or not mark.append_matches(stream, version):
+                    self.launched.clear()
+                    self.finished.clear()
+                    self.reasons.clear()
+                    _ = stream.seek(0)
+                offset = stream.tell()
+                last = b''
+                for line in stream:
+                    self.add(_journal_row(line))
+                    offset += len(line)
+                    last = line
+                if offset == version.size:
+                    self.mark = _GateJournalMark.from_last_line(version, offset - len(last), last)
+            reasons = (row for at, row in self.reasons if at > since)
+            return deepcopy((*self.launched.values(), *self.finished.values(), *reasons))
+
+    def add(self, row: dict[str, object]) -> None:
+        at = _report_row_time(row)
+        if at is None:
+            return
+        attempt, result = row.get('attempt'), row.get('result')
+        if isinstance(attempt, str) and isfinite(at) and int(at) >= 0:
+            if result == 'launched' and attempt not in self.launched:
+                self.launched[attempt] = {key: row[key] for key in _REPORT_RUN_FIELDS if key in row}
+            elif result == 'finished':
+                self.finished[attempt] = {'attempt': attempt, 'result': result, 'time': row['time']}
+        if 'reason' in row:
+            self.reasons.append((at, {'time': row['time'], 'reason': row['reason']}))
+
+
+@lru_cache(maxsize=1)
+def _report_launch_history(path: Path) -> _ReportLaunchHistory:
+    """Share the history across short-lived CostLedger instances for one journal."""
+    return _ReportLaunchHistory(path)
 
 
 @dataclass(frozen=True)

@@ -193,8 +193,35 @@ class PageDataTests(ChartFixture):
             row = self.rows(1)[0]
         self.assertEqual(row.recent, charts.MeasuredCost(3600))
         self.assertEqual(row.window, charts.WindowDiffers(charts.MeasuredCost(3600 / 7)))
-        read.assert_called_once_with(mock.ANY, fixtures.END - timedelta(days=7), fixtures.END, boundary_context=True)
+        read.assert_called_once_with(mock.ANY, fixtures.END - timedelta(days=7), fixtures.END, boundary_context=True,
+                                     include_phases=False, history=mock.ANY, step_index=mock.ANY)
         opened.assert_called_once_with()
+
+    def test_page_matches_full_costs_without_phase_history(self) -> None:
+        with closing(self.fixture.connection(fixtures.build("wait", 10, mem_wait_s=3600))) as connection:
+            full = costs.read_costs(connection, fixtures.END - timedelta(days=7), fixtures.END, boundary_context=True)
+            with mock.patch.object(costs, "read_costs", return_value=full):
+                expected = self.rows()
+            with mock.patch.object(costs, "finished_phases", side_effect=AssertionError("unexpected phase read")):
+                self.assertEqual(self.rows(), expected)
+                self.fixture.progress([{"event_type": "phase_finished", "timestamp_epoch": fixtures.START.timestamp()}])
+                self.assertEqual(self.rows(), expected)
+
+    def test_moving_window_reuses_steps_and_includes_a_later_wait(self) -> None:
+        with closing(self.fixture.connection(
+            fixtures.build("old", 10, mem_wait_s=20),
+            fixtures.build("future", 2 * 86400 + 60, mem_wait_s=300),
+        )) as connection, closing(charts.PageIndex(index.read_only())) as page:
+            saved = page.steps
+            for minutes in (0, 5):
+                end = fixtures.END + timedelta(minutes=minutes)
+                start = end - timedelta(days=2)
+                expected = costs.read_costs(connection, start, end, boundary_context=True, include_phases=False)
+                self.assertEqual(charts.read_snapshot(page, start, end), expected)
+                if minutes == 0:
+                    saved = page.steps
+                else:
+                    self.assertIs(page.steps, saved)
 
     def test_window_lengths_come_from_config(self) -> None:
         self.configure("top_cost_recent_days", "1")

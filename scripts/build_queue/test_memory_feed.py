@@ -142,6 +142,30 @@ def outside_queue_fixture_groups(root: Path) -> dict[str, str]:
 
 
 class MemoryFeedTests(MemoryFeedFixture):
+    def test_report_reuses_only_an_unchanged_index_before_the_deadline(self) -> None:
+        path = index.index_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(path)) as writer, closing(memory_feed.ReportRefresh(7)) as reports, (
+            mock.patch.object(memory_feed, "report_reading", wraps=memory_feed.report_reading)
+        ) as read:
+            _ = writer.execute("CREATE TABLE events (at INTEGER)")
+            first = reports.current(scheduled=True)
+            self.assertIn('"top":', first)
+            self.assertEqual(reports.current(scheduled=False), first)
+            read.assert_called_once()
+            _ = writer.execute("INSERT INTO events VALUES (1)")
+            writer.commit()
+            _ = reports.current(scheduled=False)
+            self.assertEqual(read.call_count, 2)
+            _ = reports.current(scheduled=True)
+            self.assertEqual(read.call_count, 3)
+            replacement = path.with_suffix(".new")
+            with closing(sqlite3.connect(replacement)) as other:
+                _ = other.execute("CREATE TABLE replacement (at INTEGER)")
+            _ = replacement.replace(path)
+            _ = reports.current(scheduled=False)
+            self.assertEqual(read.call_count, 4)
+
     def test_outside_queue_counts_only_the_live_command_below_the_launcher(self) -> None:
         owners = memory_feed.FeedStaff(write_outside_queue_fixture(self.root))
         set_outside_launcher(self.root)

@@ -7176,6 +7176,28 @@ class SpotPriceEvidenceTests(CostFixture):
             self.assertEqual(counts, [65536])
         self.assertEqual(ledger.recent_gate_launches(self.root / 'absent', 100), ())
 
+    def test_report_launch_history_reads_only_appends_and_restarts_after_replacement(self) -> None:
+        book = ledger.CostLedger(self.state)
+        path = book.launch_history_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        launch = dict(attempt="a", time=1, result="launched")
+        finish = dict(attempt="a", time=2, result="finished")
+        reason = dict(time=3, reason="detail")
+        write_text_atomic(path, json.dumps(launch) + "\n")
+        with mock.patch.object(json, "loads", wraps=json.loads) as decode:
+            book.report_launch_rows(0)[0].clear()
+            self.assertEqual(book.report_launch_rows(0), (launch,))
+            decode.assert_called_once()
+            with path.open("a") as stream:
+                _ = stream.write(json.dumps(finish) + "\n" + json.dumps(reason) + "\n")
+            self.assertEqual(ledger.CostLedger(self.state).report_launch_rows(3), (launch, finish))
+            self.assertEqual(book.report_launch_rows(0), (launch, finish, reason))
+            self.assertEqual(decode.call_count, 3)
+            write_text_atomic(path, json.dumps(reason) + "\n")
+            self.assertEqual(book.report_launch_rows(0), (reason,))
+            _ = path.write_text("")
+            self.assertEqual(book.report_launch_rows(0), ())
+
     def test_launch_cache_refreshes_the_window_and_returns_private_rows(self) -> None:
         book = ledger.CostLedger(self.state)
         with book.transaction():
