@@ -491,6 +491,8 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
             "model.claude-opus-5-5",
             "model.gpt-6.2-astra",
             "model.gpt-6.2-sol",
+            "role.astra-designer",
+            "role.astra-reviewer",
             "role.unit-director",
         )),
     )
