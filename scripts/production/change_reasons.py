@@ -16,6 +16,7 @@ NOT_FINISHED = "the work is not finished"
 _NO_WORK = re.compile(r"^(question closed|you approved|you read|read by|nate removed|removed by|test item)"
                       + r"|\b(duplicate of|same fault|same request|repeats list|replaced by|obsolete|withdrawn)\b",
                       re.IGNORECASE)
+_NOT_STARTED_STATUS = "Not started"
 _FINISHED = frozenset({list_records.ItemState.DELIVERED, list_records.ItemState.CLOSED})
 _STARTED = frozenset({list_records.ItemState.WORKING, list_records.ItemState.ANSWERED})
 
@@ -33,6 +34,9 @@ def no_work(item: list_records.ListItem) -> str:
     if (reason := NO_CHANGE_KINDS.get(kind(item))) is not None:
         return reason
     if _NO_WORK.search(" ".join(item.closing_words.split())):
+        return CLOSED_WITH_NO_WORK
+    # A Closed item whose last status says the work never started has no change (List 2929, item 2992).
+    if item.state is list_records.ItemState.CLOSED and item.latest_status.startswith(_NOT_STARTED_STATUS):
         return CLOSED_WITH_NO_WORK
     return ""
 

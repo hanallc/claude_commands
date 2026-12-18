@@ -463,9 +463,9 @@ Retire, wrap, and promote stop workers and retain their rows and conversations f
 Only worker end or permanent unit removal deletes their rows.
 
 For each unit without a live unit director, run
-`$HOME/.claude/scripts/lib/py $HOME/.claude/scripts/production/add_unit.py --production <showrunner name> <name> --plan <unit plan>`.
+`$HOME/.claude/scripts/lib/py $HOME/.claude/scripts/production/add_unit.py --production <showrunner name> <name> [remit]`.
 `<name>` is the unit's staff row name; the existing row is adopted.
-Use `--standby` for a unit waiting for an assignment. Tell the user one line
+The remit is the unit plan path, the task in words, or none for a unit that waits. Tell the user one line
 per unit director: its session name and the place add_unit printed (its tab in `agents`).
 
 When a unit director is blocked on a full context, first read its pane with
@@ -474,7 +474,7 @@ to confirm the block remains and no compaction is running. Type `/compact` with
 `~/.claude/scripts/lib/py ~/.claude/scripts/production/session_pane.py type unit <showrunner name> <unit> /compact`.
 
 **Resume.** To bring back a unit director whose session ended, use
-   `$HOME/.claude/scripts/lib/py $HOME/.claude/scripts/production/add_unit.py --production <showrunner name> <name> --plan <unit plan> --resume <session-id> --cwd <recorded cwd>`.
+   `$HOME/.claude/scripts/lib/py $HOME/.claude/scripts/production/add_unit.py --production <showrunner name> <name> --resume <session-id> --cwd <recorded cwd>`.
    `add_unit.py` starts it on the pane launch's account, else the configured units account, using the latest turn's model and effort, launch or role defaults per field, and `--model` precedence.
    If it reports the units account is not configured, stop and tell the user its line: `accounts.py move units <claudeN>` sets it.
 </LaunchUnits>
@@ -654,6 +654,8 @@ notice to the unit director before any merge command runs:
    showrunner, green to the showrunner. It refuses `--shrink`, `--as-built`
    and `--from-child`. The script checks ancestry, origin, scope, conflicts, and overlaps before it merges.
    A group bisects red results and publishes each green part. Follow its recorded holds and returns.
+   After each successful promotion, the queue sends each owner showrunner one urgent notice for its rows.
+   The notice gives the main tip and each merge hash. Without promotion, it gives the branch and its tip with the merge hashes.
    Read the `send <unit>:` lines on every exit, including exit 0. Send each line to its unit director.
    A `merge director:` line names red tests or modules that are red on the
    base without the checkpoint. It goes to the merge director, who repairs

@@ -19,7 +19,8 @@ from uuid import uuid4
 
 from scripts.production.question_test_support import legacy_question_store
 from scripts.agents.remote import local_machine
-from scripts.lib import atomic_file, conf
+from scripts.lib import atomic_file, conf, showrunner_state
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.production import record_store, staff, test_record_store, update_registration
 from scripts.production.production_doc import production_backup_checkout
@@ -103,6 +104,23 @@ class ReplyProofTests(unittest.TestCase):
                 cache = review_page.ReviewSnapshotCache(review_link.review_root(), start_worker=False, initialize_on_start=True)
                 self.addCleanup(cache.close)
             self.assertTrue(str(path) in str(refusal.exception))
+
+    @legacy_question_store()
+    def test_server_with_private_state_leaves_the_external_vault_unchanged(self) -> None:
+        case = set_up_fixture(self.addCleanup, test_review_submissions.ReviewSubmissionTests())
+        question = review_submissions.submit(test_review_submissions.request(review_submissions.SubmissionKind.QUESTION))
+        _ = case.put_proof_in_old_note(question)
+        original = question.path.read_bytes()
+        _ = write_config_fixture(conf.path("staff"), f"producer_folder_root={case.issues}\n")
+        _ = write_config_fixture(conf.path("issue_score"))
+        (case.root / "rust").mkdir()
+        (case.root / "rust" / "hanadocs").symlink_to(case.issues)
+        with (patch.object(showrunner_state, "active_test_run_folder", return_value=None),
+              patch.object(record_store, "configured_review_vaults", configured_review_vaults)):
+            cache = review_page.ReviewSnapshotCache(review_link.review_root(), start_worker=False, initialize_on_start=True)
+            cache.close()
+        self.assertEqual(question.path.read_bytes(), original)
+        self.assertFalse(tuple(reply_proofs.folder().glob("*.json")))
 
     def test_dry_run_and_startup_name_the_unreadable_staff_record(self) -> None:
         question = self._archive_legacy_question_in_former_store()

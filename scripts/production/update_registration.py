@@ -2267,6 +2267,8 @@ def _write_question_text(record: QuestionRecord, text: str | None,
                          closed: list[Path] | None = None) -> None:
     if text is None:
         return
+    if not record_store.in_record_scope(record.path):
+        raise RegistrationFailure("questions", f"{record.path}: outside the private record folder")
     if list_question_path(record.path):
         if not preview:
             save = cast(Callable[[QuestionRecord], None], _list_module().save_question_registration)

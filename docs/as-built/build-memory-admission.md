@@ -870,6 +870,8 @@ The queue sends the same reason to `PlacementWait` and the waiting row, includin
 Publication checks that the assignment still holds the Mac. Settlement clears the reason before the next placement pass.
 A candidate can show a busy hold from an earlier waiter. Retry decisions and Mac busy holds use the original eligibility.
 The note and hover use the same wording for AWS spending limits.
+A spending limit wait reads, for example, `aws: the daily spending limit has no room for this gate now` (List 3070).
+The wait means that this gate does not fit in the limit now. A gate that ends early frees its reserve, and a waiting gate can then start.
 Claude gate rows show the reason for each excluded machine in the existing Because field.
 The feed reads the gate's target selection and the queue's eligibility for each candidate.
 The feed keeps a busy candidate in the waiting row and shows its reason.

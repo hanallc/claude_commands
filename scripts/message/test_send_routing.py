@@ -3179,12 +3179,41 @@ class PaneWorkerMessageTests(unittest.TestCase):
                         result.detail)
         self.assertEqual([command for command in self.fixture.world.commands if command[:2] == ("pane", "send-keys")], [])
 
+    def test_a_codex_result_reaches_a_scrolled_pane_with_a_cut_placeholder(self) -> None:
+        from scripts.production import worker_admission
+
+        worker, pane, _ = self.live_codex_worker()
+        world = self.fixture.world
+        source = self.fixture.root / "codex-result.jsonl"
+        source.touch()
+        text = "Detached run: codex-run\nResult: PASS"
+
+        def record_input(_time: float, _transcript: object) -> None:
+            prompt, = [cmd[3] for cmd in world.commands[before:] if cmd[:3] == ("agent", "prompt", pane)]
+            with source.open("a") as output:
+                _ = output.write(stream({"type": "event_msg", "payload": {
+                    "type": "user_message", "message": prompt}}))
+
+        with (mock.patch.object(worker_admission, "transcript_source", return_value=source),
+              mock.patch.object(review_hold, "message_state_directory", return_value=self.state)):
+            for full, prefix in (("Ask Codex to do anything", "Ask Codex to do any"),
+                                 ("Ask a follow-up question", "Ask a follow-up ques")):
+                for hint in (full, f"\x1b[2m{full}\x1b[0m", f"\x1b[2m{prefix}…\x1b[0m",
+                             f"\x1b[2m{prefix}\x1b[0m…", f"{prefix}…"):
+                    with self.subTest(hint=hint):
+                        world.screens[pane] = f"↓ Back to bottom\n\n› {hint}\n"
+                        before = len(world.commands)
+                        result = send.deliver_worker_text(worker, staff.snapshot(), text, sender="detached-runs",
+                            timeout=60, receipt=send.WorkerResultSubmission(at_boundary=record_input))
+                        self.assertIsInstance(result, send.WorkerResultSubmitted)
+
     def test_a_codex_result_waits_for_an_empty_input_box(self) -> None:
         worker, pane, _ = self.live_codex_worker()
         world = self.fixture.world
         # The screen can show a private draft, so the reason gives no screen text (List 2840).
         for screen, detail, kind in (
                 ("private draft\n\n  Update available\n", "the Codex input box is not shown", send.WorkerInputBoxNotReady),
+                ("↓ Back to bottom\n\n› Ask Codex to do more…\n", "the Codex input box holds other text", send.WorkerInputDraft),
                 ("› private draft\n", "the Codex input box holds other text", send.WorkerInputDraft)):
             with self.subTest(detail=detail[:40]):
                 world.screens[pane] = screen

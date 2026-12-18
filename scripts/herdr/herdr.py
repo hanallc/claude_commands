@@ -753,6 +753,14 @@ VISIBLE_SCREEN_LINES = 40
 
 _SGR = re.compile(r"\x1b\[([0-9;:]*)m")
 _ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_CODEX_PLACEHOLDERS = ("Ask Codex to do anything", "Ask a follow-up question")
+
+
+def _codex_placeholder(text: str) -> bool:
+    if not text.endswith("…"):
+        return text in _CODEX_PLACEHOLDERS
+    prefix = text[:-1]
+    return bool(prefix) and any(len(prefix) < len(hint) and hint.startswith(prefix) for hint in _CODEX_PLACEHOLDERS)
 
 
 def plain_screen(screen: str) -> str:
@@ -817,6 +825,13 @@ def _composer_region(screen: str, *, codex: bool = False,
                         or any(line.rstrip().endswith(("↑", "↓")) for line in lines[index:end])
                         or any(line.strip() and not line.startswith("  ") for line in lines[end:])):
                     break
+                # Codex can render only the ellipsis in normal intensity.
+                if end == index + 1:
+                    visible = lines[index][marker.end():].rstrip()
+                    if _codex_placeholder(visible):
+                        return ComposerRegion(end, ComposerInput(""))
+                    if visible == "…":
+                        return ComposerRegion(end, ComposerInput(visible))
                 draft = "\n".join((typed[index][marker.end():], *typed[index + 1:end])).rstrip("\xa0")
                 return ComposerRegion(end, ComposerInput(draft))
         return NoComposer()
