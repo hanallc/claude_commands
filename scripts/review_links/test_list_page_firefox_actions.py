@@ -9,7 +9,6 @@ from datetime import timedelta
 from typing import BinaryIO, cast, override
 from unittest.mock import patch
 from scripts.production import list_records
-from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff, the_list
 from scripts.review_links import list_page, serve, studio_page
@@ -402,16 +401,14 @@ const park=preset=>card=>{
                 else:
                     super().do_POST()
 
-        tries = conf.read("review_links").whole("delivery_tries")
         attempts: dict[tuple[staff.StaffId, str], int] = {}
 
         def send(recipient: staff.StaffId, _sender: str, message: str, *, key: str,
                  **_options: str) -> change_page.DeliveryOutcome:
             delivery = recipient, key
             attempts[delivery] = attempts.get(delivery, 0) + 1
-            pending_tries = tries if "Words for second Park." in message else int(
-                "Words for first Park." in message or recipient == OWNER.id)
-            if attempts[delivery] <= pending_tries:
+            pending = ("Words for second Park." in message or "Words for first Park." in message or recipient == OWNER.id)
+            if pending and attempts[delivery] == 1:
                 return change_page.DeliveryUnconfirmed()
             return change_page.DeliveryConfirmed()
 
@@ -436,9 +433,9 @@ const park=preset=>card=>{
         first_go = [call for call in sender.call_args_list if "What: Run the first check.\n" in cast(str, call.args[2])]
         second_go = [call for call in sender.call_args_list if "What: Run the second check.\n" in cast(str, call.args[2])]
         self.assertEqual([call.args[0] for call in first_park], [MORTY.id, MORTY.id])
-        self.assertEqual([call.args[0] for call in second_park], [DWIGHT.id] * (tries + 1))
+        self.assertEqual([call.args[0] for call in second_park], [DWIGHT.id] * 2)
         self.assertEqual(first_park[0], first_park[1])
-        self.assertEqual(second_park, [second_park[0]] * (tries + 1))
+        self.assertEqual(second_park, [second_park[0]] * 2)
         self.assertNotEqual(first_park[0].kwargs["key"], second_park[0].kwargs["key"])
         for sends in (first_go, second_go):
             self.assertEqual([call.args[0] for call in sends], [OWNER.id, MORTY.id, OWNER.id])
@@ -446,7 +443,7 @@ const park=preset=>card=>{
             self.assertIn("Nate's words:\nProceed.", cast(str, sends[-1].args[2]))
         self.assertNotEqual(first_go[0].kwargs["key"], second_go[0].kwargs["key"])
         self.assertEqual(sender.call_args_list[-2:], [second_go[-1], first_go[-1]])
-        self.assertEqual(len(sender.call_args_list), tries + 10)
+        self.assertEqual(len(sender.call_args_list), 11)
         park_log = list_records.load(MORTY.id, parked.id).log
         go_log = list_records.load(MORTY.id, asked.id).log
         self.assertEqual(sum(isinstance(change.what, list_records.FieldChange) and change.what.action == "Parked"

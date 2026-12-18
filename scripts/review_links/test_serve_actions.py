@@ -64,7 +64,6 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
     @patch.object(review_actions, "list_question_action", new=Mock(return_value=None))
     def test_studio_recovery_retries_only_the_answer(self) -> None:
         case, key, row = self.filed_studio_team_question()
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         words = ("Does the wide layout fit on a laptop?", "Use the wide layout.")
         with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()) as pending,
               patch.object(change_page, "studio_alert_targets", return_value=())):
@@ -98,7 +97,6 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
 
     def test_pending_studio_alert_with_a_missing_question_does_not_block_the_next_alert(self) -> None:
         case, key, row = self.filed_studio_team_question()
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         delivery = self.save_studio_question_for_recovery(case, key, row, "question", "Does the wide layout fit?")
         with (patch.object(change_page, "send_to_staff", side_effect=change_page.FinalSendFailure("The owner is offline.")),
               patch.object(change_page, "studio_alert_targets", return_value=())):
@@ -174,7 +172,6 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
 
     def test_studio_ask_input_error_releases_the_delivery_attempt(self) -> None:
         case, key, row = self.filed_studio_team_question()
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         delivery = self.save_studio_question_for_recovery(case, key, row, "question", "Does the wide layout fit?")
         with (patch.object(update_registration, "read_question_record",
                            side_effect=update_registration.InputError("The Question could not be parsed.")),

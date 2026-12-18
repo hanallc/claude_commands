@@ -289,8 +289,7 @@ class ListPageFixture(unittest.TestCase):
             "role.showrunner=#a379fd\nrole.unit-director=#ffaf02\n"
             + "role.producer=#90fe42\nrole.worker=#ff0404\n")
         _ = write_config_fixture(config / "review_links.conf",
-            "# whole: 1..20\ndelivery_tries=3\n# range: 0..300\ndelivery_pause_seconds=0\n"
-            + "# whole: 1..20\nfeedback_rows=5\n# whole: 1..20\nreview_words_rows=4\n"
+            "# whole: 1..20\nfeedback_rows=5\n# whole: 1..20\nreview_words_rows=4\n"
             + "# whole: 1..1440\nlater_soon_minutes=60\n"
             + "later_morning=09:00\n"
             + "later_week_day=Monday\nlater_week_time=09:00\n"
@@ -2808,7 +2807,7 @@ window.fixtureRefreshList=async()=>{
         lose_hold_result = scenario == "lost hold result"
         tell_after_failure = scenario == "tell"
         tell_words = "A separate Tell before the retry."
-        _ = write_config_fixture(conf.path("review_links"), f"undo_seconds={int(lose_hold_result)}\ndelivery_tries=1\n")
+        _ = write_config_fixture(conf.path("review_links"), f"undo_seconds={int(lose_hold_result)}\n")
         posted: list[dict[str, list[str]]] = []
         tells: list[str] = []
         accepted: set[tuple[staff.StaffId, str]] = set()
@@ -3223,7 +3222,6 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
         item = self.add("Keep the original priority request", number=1)
         second = self.add("Set a different priority", number=2)
         root = self.root / "reviews"
-        _ = write_config_fixture(conf.path("review_links"), "delivery_tries=1\ndelivery_pause_seconds=0\n")
         complete = threading.Event()
         write_started = threading.Event()
         release_write = threading.Event()

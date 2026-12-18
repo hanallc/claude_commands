@@ -958,7 +958,7 @@ def _deliver_scheduled_notice(notice: review_submissions.ListAssignmentNotice, i
                 notice.recipient, the_list.list_sender_name(members), message, key, notice.recipient, "--recipient-kind", notice.role)
         else:
             outcome, error = change_page.owned_words_outcome(owner, the_list.list_sender_name(members), message, key, "--recipient-kind", notice.role)
-    except (OSError, subprocess.SubprocessError, UnicodeError) as failure:
+    except (OSError, subprocess.SubprocessError, UnicodeError, change_page.FinalSendFailure) as failure:
         error = str(failure)
     else:
         if isinstance(outcome, change_page.UnprovedDelivery):
