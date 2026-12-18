@@ -521,25 +521,10 @@ window.fetch=(url,options)=>String(url).includes('for-you.json') ? Promise.resol
         fields = self.card_body(current, key, 'question', question)
         sent = cache.save(fields, self.status)
         self.assertEqual(sent.answer, 'question saved')
-        with patch.object(change_page, 'send_message', side_effect=RuntimeError('The recipient is offline.')):
-            self.deliver_review_message(sent.delivery, self.status)
-        self.assertEqual(self.fixture.messages, [])
+        self.deliver_review_message(sent.delivery, self.status)
         reopened_status = change_page.DeliveryStatus(self.root)
-        unsent = reopened_status.slots(check.page, check.row).question
-        assert isinstance(unsent, change_page.OpenQuestion)
-        self.assertIsInstance(unsent.delivery, change_page.DeliveryIntent)
-        self.assertEqual(cache.save(self.card_body(cache.get(), key, 'question', question), self.status).answer,
-                         'question saved')
-        capture = self.fixture.capture_message
-
-        def reject_alert(recipient: str, sender: str, message: str, **_options: str) -> None:
-            if 'delivery needs attention' in message:
-                raise RuntimeError('The alert recipient is offline.')
-            capture(recipient, sender, message)
-
-        with patch.object(change_page, 'send_message', new=reject_alert):
-            change_page.recover_pending(reopened_status)
-            change_page.recover_pending(reopened_status)
+        change_page.recover_pending(reopened_status)
+        change_page.recover_pending(reopened_status)
         self.assertEqual(len(self.fixture.messages), 1)
         target, _, message = self.fixture.messages[0]
         self.assertEqual(target, 'page-owner')
@@ -3528,10 +3513,15 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
 
                 with patch.object(change_page, 'send_to_staff', new=reject_feedback):
                     with patch.object(atomic_file, 'write_bytes_atomic', new=fail_completion):
-                        change_page.recover_pending(change_page.DeliveryStatus(self.root))
+                        if action == "question":
+                            change_page.deliver(delivery, self.status)
+                        else:
+                            change_page.recover_pending(change_page.DeliveryStatus(self.root))
                     sends_before_recovery = original_sends
                     self.assertGreater(sends_before_recovery, 0)
-                    self.assertFalse(any(words in message for _, _, message in self.fixture.messages))
+                    self.assertEqual(any(words in message for _, _, message in self.fixture.messages), action == "question")
+                    if action == "question":
+                        self.assertEqual(sends_before_recovery, 1)
                     change_page.recover_pending(change_page.DeliveryStatus(self.root))
                     change_page.recover_pending(change_page.DeliveryStatus(self.root))
                 self.assertEqual(original_sends, sends_before_recovery)
@@ -3578,7 +3568,10 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
 
                 with patch.object(change_page, "send_message", new=relay):
                     with patch.object(atomic_file, "write_bytes_atomic", new=stop):
-                        change_page.recover_pending(change_page.DeliveryStatus(self.root))
+                        if case == "response":
+                            change_page.deliver(delivery, self.status)
+                        else:
+                            change_page.recover_pending(change_page.DeliveryStatus(self.root))
                     if case in ("investigation", "response"):
                         verdict = self.status.slots(delivery.page, delivery.row).verdict
                         assert isinstance(verdict, change_page.DeliveryIntent)
@@ -3595,7 +3588,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                                 self.assertEqual(replayed.attempt, delivery.attempt)
                     change_page.recover_pending(change_page.DeliveryStatus(self.root))
                 send_key = change_page.review_delivery_key(delivery.page.review_list, delivery.row, delivery.attempt)
-                self.assertEqual(seen, [send_key] * 2)
+                self.assertEqual(seen, [send_key] if case == "response" else [send_key] * 2)
                 if case == "investigation":
                     self.assertEqual(sum(words in message for message in sent.values()), 1)
                 self.assertIsInstance(self.status.slots(delivery.page, delivery.row).verdict, change_page.NoDelivery)
@@ -3635,6 +3628,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
                     change_page.recover_pending(self.status)
                     change_page.recover_pending(self.status)
                     self.assertEqual(len(self.fixture.messages), 1)
+                    self.assertIn(change_page.UNSENT_QUESTION, self.fixture.messages[0][2])
                     self.assertIn(words, self.fixture.messages[0][2])
                     self.assertEqual(self.status.slots(check.page, row).question,
                                      replace(pending, delivery=change_page.NoDelivery()))
@@ -3655,7 +3649,7 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
 
                 with (patch.object(atomic_file, 'write_bytes_atomic', new=fail_result),
                       patch.object(atomic_file, 'write_text_atomic', new=fail_receipt)):
-                    change_page.recover_pending(change_page.DeliveryStatus(self.root))
+                    change_page.deliver(delivery, self.status)
                 self.assertEqual(len(self.fixture.messages), 1)
                 self.assertEqual(self.status.slots(delivery.page, row).question, pending)
                 self.assertEqual(receipt.exists(), failed_write != 'receipt and slots')

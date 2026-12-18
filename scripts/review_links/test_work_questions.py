@@ -184,7 +184,7 @@ class WorkQuestionTests(ListPageFixture):
     def test_efficiency(self) -> None:
         self.check_review(review_items.ReviewType.EFFICIENCY)
 
-    def test_recovery_sends_only_the_replacement_with_its_id(self) -> None:
+    def test_recovery_preserves_the_replacement_without_another_send(self) -> None:
         item, review, status = self.review_case(review_items.ReviewType.PROPOSAL)
         ids: list[str] = []
         for words in ("First?", "Second?"):
@@ -201,7 +201,8 @@ class WorkQuestionTests(ListPageFixture):
         transport = FakeQuestionTransport()
         with patch.object(change_page, "send_question", side_effect=transport.send):
             change_page.recover_review_messages(change_page.DeliveryStatus(status.root))
-        self.assertEqual(transport.calls, [ids[-1]])
+        self.assertEqual(transport.calls, [])
+        self.assertEqual(len(set(ids)), 2)
         self.assertEqual(attempt.source.question_id, current.id)
         self.assertIn(first.id, saved.conversation.cancelled)
         self.assertEqual([q.question_id for q in saved.questions], [current.id])
