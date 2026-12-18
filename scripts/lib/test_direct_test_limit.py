@@ -33,6 +33,8 @@ DIRECT_TEST_STARTUP = STANDALONE_TEST_STARTUP + """
 import os
 
 startup = sys.modules["_devtools_python_startup"]
+startup._direct_lock_root = lambda: os.path.join(os.environ["HOME"], "locks")
+startup._is_agent = lambda pid: False
 if sys.platform == "linux":
     inherited_cgroup = startup.runtime_test_proof.process_cgroup(os.getpid())
     direct_test_unit = startup.runtime_test_proof.direct_test_unit
@@ -207,6 +209,88 @@ runpy.run_module("unittest", run_name="__main__", alter_sys=True)
         _ = (berth / "test_two_cases.py").write_text(TWO_CASES)
         _ = (berth / "check_installed_hooks.py").write_text(TWO_CASES)
         return checkout
+
+    def test_successive_single_selections_refuse_the_second_case(self) -> None:
+        checkout = self.selection_checkout()
+        result = self.invoke(sys.executable, "-c", """
+import unittest
+from scripts.berth.tests.test_two_cases import Example
+runner = unittest.TextTestRunner()
+assert runner.run(Example("test_first")).wasSuccessful()
+runner.run(Example("test_second"))
+""", cwd=checkout)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertTrue(result.stderr.endswith(startup.MULTI_TEST_REFUSAL + "\n"), result.stderr)
+        self.assertTrue((checkout / "scripts/berth/tests/first-ran").exists())
+        self.assertFalse((checkout / "scripts/berth/tests/second-ran").exists())
+
+    @unittest.skipUnless(sys.platform == "linux", "The launcher identity uses the Linux process table")
+    def test_one_command_refuses_the_second_process_and_a_new_command_passes(self) -> None:
+        checkout = self.selection_checkout()
+        _ = (self.root / "startup/sitecustomize.py").write_text(
+            LIMIT_FIXTURE + f"startup._is_agent = lambda pid: pid == {os.getpid()}\n")
+        first = "scripts.berth.tests.test_two_cases.Example.test_first"
+        second = "scripts.berth.tests.test_two_cases.Example.test_second"
+        result = self.invoke("sh", "-c", '"$1" -m unittest "$2" && "$1" -m unittest "$3"; exit $?',
+                             "command", sys.executable, first, second, cwd=checkout)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertTrue(result.stderr.endswith(startup.MULTI_TEST_REFUSAL + "\n"), result.stderr)
+        marker = checkout / "scripts/berth/tests/second-ran"
+        self.assertTrue((marker.parent / "first-ran").exists())
+        self.assertFalse(marker.exists())
+        fresh = self.invoke(sys.executable, "-m", "unittest", second, cwd=checkout)
+        self.assertEqual(fresh.returncode, 0, fresh.stdout + fresh.stderr)
+        self.assertTrue(marker.exists())
+
+    def holding_test(self) -> subprocess.Popen[str]:
+        _ = (self.root / "holder.py").write_text("""
+import os, sys, unittest
+class Holder(unittest.TestCase):
+    def test_hold(self):
+        print(os.environ["DEVTOOLS_TEST_RUN_FOLDER"], flush=True)
+        sys.stdin.read(1)
+""")
+        child = subprocess.Popen([sys.executable, "-m", "unittest", "holder"], cwd=self.root, env=self.environment,
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(self.stop_holder, child)
+        assert child.stdout is not None
+        self.assertTrue(select.select([child.stdout], [], [], TEST_HANG_GUARD_SECS)[0])
+        line = child.stdout.readline().strip()
+        folder = child.stdout.readline().strip() if line == LIMIT_REQUEST else line
+        self.assertTrue(folder)
+        self.environment["DEVTOOLS_TEST_RUN_FOLDER"] = folder
+        return child
+
+    def stop_holder(self, child: subprocess.Popen[str]) -> None:
+        if child.poll() is None:
+            child.kill()
+            _ = child.communicate(timeout=TEST_HANG_GUARD_SECS)
+
+    def test_parallel_direct_runs_refuse_the_second_until_sigkill(self) -> None:
+        checkout = self.selection_checkout()
+        self.environment["UNIT_DETACHED_RUN"] = "1"
+        child = self.holding_test()
+        command = (sys.executable, "-m", "unittest", "scripts.berth.tests.test_two_cases.Example.test_first")
+        result = self.invoke(*command, cwd=checkout)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, startup.MULTI_TEST_REFUSAL + "\n")
+        marker = checkout / "scripts/berth/tests/first-ran"
+        self.assertFalse(marker.exists())
+        self.stop_holder(child)
+        self.assertEqual(child.returncode, -signal.SIGKILL)
+        fresh = self.invoke(*command, cwd=checkout)
+        self.assertEqual(fresh.returncode, 0, fresh.stdout + fresh.stderr)
+        self.assertTrue(marker.exists())
+
+    def test_another_callers_held_folder_does_not_exempt_a_suite(self) -> None:
+        checkout = self.selection_checkout()
+        self.environment["CODEX_THREAD_ID"] = "holder"
+        _ = self.holding_test()
+        self.environment["CODEX_THREAD_ID"] = "sibling"
+        result = self.invoke(sys.executable, "-m", "unittest", "scripts.berth.tests.test_two_cases", cwd=checkout)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, startup.MULTI_TEST_REFUSAL + "\n")
+        self.assertFalse((checkout / "scripts/berth/tests/first-ran").exists())
 
     def test_a_second_selection_still_checks_its_count(self) -> None:
         checkout = self.selection_checkout()

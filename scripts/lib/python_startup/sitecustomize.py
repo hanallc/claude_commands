@@ -185,7 +185,11 @@ def dataclass_code_root() -> str:
 
 
 def dataclass_code_usable(root: str, uid: int) -> bool:
-    """Whether root is a folder that uid owns and that no other user can open."""
+    return _private_directory(root, uid)
+
+
+def _private_directory(root: str, uid: int) -> bool:
+    """Check that only this user can open the directory."""
     try:
         status = os.lstat(root)
     except OSError:
@@ -199,7 +203,7 @@ def dataclass_code_folder(root: str) -> str:
         os.mkdir(root, 0o700)
     except OSError:
         pass
-    if not dataclass_code_usable(root, os.getuid()):
+    if not _private_directory(root, os.getuid()):
         return ""
     folder = os.path.join(root, sys.implementation.cache_tag)
     try:
@@ -303,12 +307,9 @@ def start_process(arguments: list[str]) -> str:
     return selected
 
 
-def _has_multiple_gate_tests(test: TestCase | BaseTestSuite) -> bool:
+def _gate_cases(test: TestCase | BaseTestSuite) -> Iterator[TestCase]:
     from pathlib import Path
     from unittest import FunctionTestCase, TestCase
-
-    if test.countTestCases() <= _DIRECT_TEST_MAX_CASES:
-        return False
 
     def cases(selection: TestCase | BaseTestSuite | None) -> Iterator[TestCase]:
         if isinstance(selection, TestCase):
@@ -318,21 +319,105 @@ def _has_multiple_gate_tests(test: TestCase | BaseTestSuite) -> bool:
                 yield from cases(child)
 
     repo = Path(sys.modules["_devtools_checkout"].__path__[0]).resolve()
-    selected: list[Path] = []
+    discovered: set[Path] | None = None
     for case in cases(test):
         owner = vars(case).get("_testFunc") if isinstance(case, FunctionTestCase) else type(case)
-        module_name = getattr(owner, "__module__", None)
-        module = sys.modules.get(module_name) if isinstance(module_name, str) else None
+        name = getattr(owner, "__module__", None)
+        module = sys.modules.get(name) if isinstance(name, str) else None
         filename = getattr(module, "__file__", None)
-        if isinstance(filename, str):
-            selected.append(Path(filename).resolve())
-    if len(selected) <= _DIRECT_TEST_MAX_CASES:
-        return False
+        if not isinstance(filename, str):
+            continue
+        source = Path(filename).resolve()
+        if not source.name.startswith("test_") or not source.is_relative_to(repo / "scripts"):
+            continue
+        if discovered is None:
+            from scripts.production.gate_modules import discover_test_modules
 
-    from scripts.production.gate_modules import discover_test_modules
+            discovered = {path.resolve() for _, path in discover_test_modules(repo)}
+        if source in discovered:
+            yield case
 
-    discovered = {path.resolve() for _, path in discover_test_modules(repo)}
-    return sum(path in discovered for path in selected) > _DIRECT_TEST_MAX_CASES
+
+def _refuse_tests() -> None:
+    print(MULTI_TEST_REFUSAL, file=sys.stderr, flush=True)
+    raise SystemExit(1)
+
+
+def _is_agent(pid: int) -> bool:
+    with open(f"/proc/{pid}/comm", "rb") as source:
+        return source.read().rstrip() in {b"codex", b"claude"}
+
+
+def _agent_command() -> str | None:
+    """Identify the child that the agent started for this command."""
+    if sys.platform != "linux":
+        return None
+    from scripts.lib.boot_identity import boot_identity
+    from scripts.lib.process_start import read_process_parent
+
+    pid = os.getpid()
+    while pid > 1:
+        link = read_process_parent(pid)
+        if link.parent <= 1:
+            break
+        if _is_agent(link.parent):
+            return f"{boot_identity()} {pid} {link.start_ticks}"
+        pid = link.parent
+    return None
+
+
+def _record_command(descriptor: int, command: str) -> None:
+    """Keep all live commands because two shells can alternate tests."""
+    from scripts.lib.process_start import read_process_parent
+
+    records = os.pread(descriptor, os.fstat(descriptor).st_size, 0).decode("ascii").splitlines()
+    if command in records:
+        _refuse_tests()
+    active = [command]
+    for record in records:
+        boot, pid, start = record.split()
+        if command.startswith(boot + " "):
+            try:
+                if read_process_parent(int(pid)).start_ticks == int(start):
+                    active.append(record)
+            except ProcessLookupError:
+                continue
+    data = ("\n".join(active) + "\n").encode("ascii")
+    if os.pwrite(descriptor, data, 0) != len(data):
+        raise OSError("could not record the direct test command")
+    os.ftruncate(descriptor, len(data))
+
+
+def _direct_lock_root() -> str:
+    return f"/var/tmp/claude-direct-tests-{os.getuid()}"
+
+
+def _claim_direct_test() -> int:
+    import fcntl
+    import hashlib
+
+    root = _direct_lock_root()
+    os.makedirs(root, mode=0o700, exist_ok=True)
+    if not _private_directory(root, os.getuid()):
+        raise ValueError(f"{root} is not a private directory")
+    caller = os.environ.get("CODEX_THREAD_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID") or str(os.getuid())
+    path = os.path.join(root, hashlib.sha256(os.fsencode(caller)).hexdigest() + ".lock")
+    descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+            raise ValueError(f"{path} is not a private lock file")
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            _refuse_tests()
+        command = _agent_command()
+        if command is not None:
+            _record_command(descriptor, command)
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
 
 
 def _unittest_boundary(module: ModuleType) -> None:
@@ -350,9 +435,16 @@ def _unittest_boundary(module: ModuleType) -> None:
     started = False
     enforce_case_count = False
     direct_folder: str | None = None
+    caller_lock: int | None = None
+    ran_case = False
 
     def reset_after_fork() -> None:
         nonlocal lock, started, enforce_case_count, direct_folder
+        nonlocal caller_lock, ran_case
+        if caller_lock is not None:
+            os.close(caller_lock)
+            caller_lock = None
+        ran_case = False
         lock = allocate_lock()
         started = False
         enforce_case_count = False
@@ -373,12 +465,24 @@ def _unittest_boundary(module: ModuleType) -> None:
                         direct_folder = _begin_direct_test()
                     started = True
 
-    def check(test: TestCase | BaseTestSuite) -> None:
-        nonlocal direct_folder
+    def check(test: TestCase | BaseTestSuite, *, entering: bool = False) -> None:
+        nonlocal direct_folder, caller_lock, ran_case
         begin()
-        if enforce_case_count and _has_multiple_gate_tests(test):
-            print(MULTI_TEST_REFUSAL, file=sys.stderr, flush=True)
-            raise SystemExit(1)
+        if enforce_case_count:
+            with lock:
+                if caller_lock is None:
+                    try:
+                        caller_lock = _claim_direct_test()
+                    except (ImportError, OSError, ValueError) as error:
+                        print(f"direct test: {error}", file=sys.stderr, flush=True)
+                        raise SystemExit(1) from None
+                if entering or ran_case or test.countTestCases() > _DIRECT_TEST_MAX_CASES:
+                    cases = _gate_cases(test)
+                    if next(cases, None) is not None:
+                        if ran_case or next(cases, None) is not None:
+                            _refuse_tests()
+                        if entering:
+                            ran_case = True
         folder = direct_folder
         if folder is not None:
             os.environ[_TEST_RUN_FOLDER_ENV] = folder
@@ -416,7 +520,7 @@ def _unittest_boundary(module: ModuleType) -> None:
     def wrap(owner: type[object], method: Callable[..., object]) -> None:
         @wraps(method)
         def run(test: TestCase | BaseTestSuite, /, *args: object, **kwargs: object) -> object:
-            check(test)
+            check(test, entering=owner is TestCase)
             return method(test, *args, **kwargs)
 
         setattr(owner, method.__name__, run)
@@ -473,10 +577,9 @@ def _has_inherited_test_folder() -> bool:
     if not path.is_absolute() or path.parent.name != "test-runs":
         return False
     try:
-        from scripts.lib import build_folder_lock
+        from scripts.lib.build_folders import inherited_test_run_folder
 
-        return path.is_dir() and build_folder_lock.probe(
-            path, path.parent, lambda: build_folder_lock.ProbeTiming(0.0, 0.0)) == "held"
+        return inherited_test_run_folder(path)
     except (ImportError, OSError, ValueError):
         return False
 
