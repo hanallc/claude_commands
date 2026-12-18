@@ -17,8 +17,8 @@ from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
 from scripts.build_queue.scope_activity import environment_values
-from scripts.lib import file_lock, process_lineage
-from scripts.lib.process_stat import PROC_ROOT
+from scripts.build_targets import target_config
+from scripts.lib import conf, file_lock, process_lineage
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.process_start import Started, Unreadable, process_start
 from scripts.production import staff
@@ -26,7 +26,6 @@ from scripts.production import staff
 # The results file keeps only this many newest rows.
 KEPT_RESULTS = 300
 DEFAULT_STATE_DIR = "~/.local/state/gate"
-NATEMERGE_STAFF_ID = staff.StaffId("506b6872-03cb-4a1a-9465-fbd9cf88975e")
 
 
 class LandRecord(TypedDict):
@@ -110,9 +109,46 @@ def _read_land(path: Path) -> LandRecord | None:
     return None
 
 
+STAFF_ROWS_COMMAND = "~/.claude/scripts/lib/py ~/.claude/scripts/production/staff.py show --live"
+
+
+def merge_unit(registry: conf.ConfigRead | None = None,
+               members: staff.StaffSnapshot | None = None) -> staff.StaffRow | None:
+    """Resolve lanes.exempt_unit, a staff ID or a unique exact name, to its staff row.
+
+    Give None when the value is unset or the machine has no staff file, such as an AWS gate host: no unit runs there.
+    Raise target_config.ConfigError when no single row matches or the staff file exists and is unreadable.
+    """
+    value = target_config.lane_exempt_staff(registry)
+    if not value:
+        return None
+    setting = f"{conf.path('build_targets')}: {target_config.LANE_EXEMPT_UNIT_KEY}={value!r}"
+    try:
+        members = staff.local_snapshot() if members is None else members
+    except staff.StaffAbsent:
+        return None
+    except staff.StaffUnreadable as error:
+        raise target_config.ConfigError(
+            f"{setting}: cannot read the staff file ({error}). Run `{STAFF_ROWS_COMMAND}` to show the rows.") from error
+    row = members.resolve_member_reference(value)
+    if row is staff.UnresolvedStaffName.AMBIGUOUS:
+        raise target_config.ConfigError(
+            f"{setting}: more than one staff row has this name. Run `{STAFF_ROWS_COMMAND}` to show the rows.")
+    if row is staff.UnresolvedStaffName.UNLISTED:
+        raise target_config.ConfigError(
+            f"{setting}: no staff row has this ID or name. Run `{STAFF_ROWS_COMMAND}` to show the rows.")
+    return row
+
+
+def merge_staff_id(members: staff.StaffSnapshot | None = None) -> staff.StaffId | None:
+    """Read the merge unit whose lands mark landing tests; give None when lanes.exempt_unit is unset."""
+    row = merge_unit(members=members)
+    return row.id if row is not None else None
+
+
 @dataclass(frozen=True)
-class NoNatemergeLand:
-    """The lineage has no verified natemerge land."""
+class NoMergeLand:
+    """The lineage has no verified land of the merge unit."""
 
 
 def session_staff_chain(members: staff.StaffSnapshot, session: str) -> Iterator[staff.StaffRow]:
@@ -127,9 +163,12 @@ def session_staff_chain(members: staff.StaffSnapshot, session: str) -> Iterator[
         member = members.parent_of(member)
 
 
-def natemerge_land(proc: Path, lineage: frozenset[process_lineage.ProcessIdentity]
-                  ) -> process_lineage.ProcessIdentity | NoNatemergeLand:
-    """Find the live land in the caller lineage and check its session in staff."""
+def merge_land(proc: Path, lineage: frozenset[process_lineage.ProcessIdentity]
+               ) -> process_lineage.ProcessIdentity | NoMergeLand:
+    """Find the live land in the caller lineage and check its session in staff.
+
+    A bad lanes.exempt_unit gives NoMergeLand here; read_memory_config refuses it to the admission pass and the gate.
+    """
     folder = lands_dir()
     for ancestor in sorted(lineage, key=lambda item: (int(item.start_time), item.pid), reverse=True):
         record = _read_land(folder / f"{ancestor.pid}.json")
@@ -138,25 +177,20 @@ def natemerge_land(proc: Path, lineage: frozenset[process_lineage.ProcessIdentit
         values = environment_values(proc / str(ancestor.pid) / "environ", ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"))
         session = values.get("CLAUDE_CODE_SESSION_ID") or values.get("CODEX_THREAD_ID", "")
         if not session or process_lineage.process_start_time(ancestor.pid, proc) != ancestor.start_time:
-            return NoNatemergeLand()
+            return NoMergeLand()
         try:
             members = staff.local_snapshot()
         except staff.StaffUnreadable:
-            return NoNatemergeLand()
-        if any(member.id == NATEMERGE_STAFF_ID for member in session_staff_chain(members, session)):
+            return NoMergeLand()
+        try:
+            merge = merge_staff_id(members)
+        except target_config.ConfigError:
+            return NoMergeLand()
+        if merge is not None and any(member.id == merge for member in session_staff_chain(members, session)):
             return ancestor
-        return NoNatemergeLand()
-    return NoNatemergeLand()
+        return NoMergeLand()
+    return NoMergeLand()
 
-
-def current_natemerge_land() -> process_lineage.ProcessIdentity | NoNatemergeLand:
-    """Find a live natemerge land in this process's lineage."""
-    proc = PROC_ROOT
-    pid = os.getpid()
-    lineage = process_lineage.read_caller_lineage(proc, pid, process_lineage.process_start_time(pid, proc))
-    if isinstance(lineage, process_lineage.ConfirmedCallerLineage):
-        return natemerge_land(proc, lineage.processes)
-    return NoNatemergeLand()
 
 
 def running_land_records(*, clean: bool = False) -> tuple[LandRecord, ...]:

@@ -18,6 +18,7 @@ from scripts.build_queue import (
     admission_client as client, admission_protocol as wire, admission_records, placement, queue_place,
 )
 from scripts.build_queue.admission_test_support import only_admitted
+from scripts.build_targets.exempt_test_support import EXEMPT_LINE, EXEMPT_NAME, exempt_staff
 from scripts.lib.release_waiter import LocalReleaseEvents
 from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, mac_linux_and_natedev_request
 from scripts.build_queue.queue_fixture import write_process
@@ -140,7 +141,7 @@ class MergeGateSuitesTests(MergeGateSuitesFixture):
         machine = "nixos"
         _ = self.git(checkout, "remote", "set-url", "origin", str(self.root / f"{repository}.git"))
         _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_targets.conf",
-                                 f"lanes.natedev.{repository}=2\nlanes.exempt_unit=natemerge\n")
+                                 f"lanes.natedev.{repository}=2\n{EXEMPT_LINE}")
         holder = Path(self.environment["BUILD_HOLD_DIR"]) / "fixture-holder"
         self.write(holder, "Fixture build hold\n")
 
@@ -171,7 +172,7 @@ class MergeGateSuitesTests(MergeGateSuitesFixture):
             return LocalReleaseEvents(holders, release)
 
         output = io.StringIO()
-        with (mock.patch.dict(os.environ, self.environment),
+        with (mock.patch.dict(os.environ, self.environment), exempt_staff(),
               mock.patch.object(self.admission.server, "host", machine),
               mock.patch.object(gate, "checked_gate_target", return_value="natedev"),
               mock.patch.object(self.admission.server, "reply_filter", observe),
@@ -187,7 +188,7 @@ class MergeGateSuitesTests(MergeGateSuitesFixture):
                     with self.admission.loop_turn():
                         occupied.append(only_admitted(self.admission.server.handle_request(request)))
                 self.admission.allow_next_start()
-                os.environ["BUILDLOG_UNIT"] = "natemerge"
+                os.environ["BUILDLOG_UNIT"] = EXEMPT_NAME
                 with (mock.patch.dict(os.environ, {"BUILDLOG_PREPARED_COPY": str(checkout)}),
                       mock.patch.object(caller_env, "take_prepared_gate_handoff", return_value=True)):
                     code = gate.main(["--affected", "--repo", str(checkout),

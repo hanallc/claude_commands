@@ -4087,7 +4087,8 @@ The server checks saved feedback during its maintenance pass.
 It uses the saved delivery key to send the words again.
 The server doubles the delay after each recovery attempt that still needs delivery.
 The recovery delay starts at 5 seconds and stops increasing at 300 seconds.
-If the picture owner is unavailable, the server sends the feedback and the reason to the item's producer or the Mockups unit.
+If the picture owner is unavailable, the server sends the feedback and the reason to the item's producer, else to the owner of `page.images.owner` or its fallback route.
+When that route has no row, the feedback waits and the next recovery pass sends it.
 If delivery fails after the save, Mockups returns HTTP 503 with a receipt for the saved words.
 The page clears the submitted draft and shows the saved words with their delivery status.
 Send uses the shared staff receipt to confirm acceptance if it cannot read the handoff on the recipient's machine.
@@ -4148,7 +4149,7 @@ A reload restores the drafts, including drafts for removed pictures.
 A complete snapshot restores an editable draft for a removed picture.
 The signed card reference supplies the picture owner and List item when the picture record disappears.
 When the picture or List record is missing, feedback goes to the owner without a List write.
-Feedback goes to the admin-console unit if the card has no known owner.
+Feedback goes to the Mockups page owner (`page.images.owner` in `config/console.conf`) if the card has no known owner.
 The tab saves a failed draft's error with its words and shows both after a reload.
 If draft storage fails, the page keeps the drafts in memory and blocks automatic reloads.
 While one request is active for a picture, its submit buttons are disabled.

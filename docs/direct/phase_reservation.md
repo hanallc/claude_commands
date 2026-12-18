@@ -3,7 +3,7 @@
 <PhaseReservationContract>
 Coordination applies to all unit work. Each piece of work has one name.
 New work usually uses the unit name and the UTC start time, including seconds.
-For example, `organon.2026-12-05.12:13:07` is a work name.
+For example, `<unit name>.2026-12-05.12:13:07` is a work name.
 When a name already exists, use the next free second.
 Open work with an old name keeps its session ID for the checkout.
 New phase and ad hoc work in that checkout use the same session ID and the new work ID.

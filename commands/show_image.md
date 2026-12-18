@@ -29,7 +29,7 @@ Check the light mode and phone width yourself when the change needs them.
      --purpose "Find the cards for one owner." \
      --changes "The Owner filter appears below State." \
      --decision "Approve the position of the Owner filter." \
-     --owner "$staff_id" --change sdlc/C12
+     --owner "$staff_id" --change <list>/C12
    ```
    - Use `--image PATH` for a single image.
    - Use `--before PATH --after PATH` to show the same view before and after a change.

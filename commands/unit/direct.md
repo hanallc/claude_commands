@@ -390,8 +390,8 @@ only to complete a report.
 - For a run in the memory queue, cancel its owning run as above. The queue
   drops dead callers on its next read. It has no separate cancel command;
   `memory_admit.py release` only releases a reservation. A clean queue cancel
-  and one command for all run kinds are not built yet
-  (`docs/plans/sdlc-run-cancel-design.md`); report any run you cannot cancel.
+  and one command for all run kinds are not built yet; report any run you
+  cannot cancel.
 </WorkerRuns>
 
 <WorkerLaunchFailure>

@@ -347,7 +347,7 @@ def process_command_job(argv: Sequence[str], process: Path, *, start_time: str =
         return job
     from scripts.production import land_runs
 
-    if not isinstance(land_runs.natemerge_land(proc, lineage.processes), land_runs.NoNatemergeLand):
+    if not isinstance(land_runs.merge_land(proc, lineage.processes), land_runs.NoMergeLand):
         return StepJob("pre-merge-test")
     return job
 
