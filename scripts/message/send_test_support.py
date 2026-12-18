@@ -2043,7 +2043,7 @@ with open(sys.argv[1], "a") as lock:
                 with listener.accept()[0] as closed:
                     closed.settimeout(3)
                     self.assertEqual(closed.recv(1), b"")
-            if not review_rejection and fault not in ("exit", "connect"):
+            if not review_rejection and fault != "exit":
                 self.assertEqual(first.outcome, "kept", first.detail)
                 entry, = send.read_queue(queue)
                 self.assertEqual(entry["key"], None if unkeyed else fault)
