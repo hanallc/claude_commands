@@ -3622,7 +3622,9 @@ class SendTests(SendFixture):
 
     def test_removed_worker_and_unit_send_one_copy_to_the_saved_director(self) -> None:
         self.session("director", "Director")
+        expected: list[str] = []
         for kind in ("worker", "unit"):
+            expected.append(kind)
             member = replace(self.staff_rows["recipient"], kind=kind, parent=staff.ReportsTo(staff.StaffId("director")))
             self.staff_rows["recipient"] = member
             owner = send.staff_queue_key(member.id)
@@ -3630,13 +3632,15 @@ class SendTests(SendFixture):
                          recipient=send.StableRecipient(owner), kept_after_busy=True)
             del self.staff_rows["recipient"]
             self.check_absence_window(member.id)
-            parked, = send.read_queue(send.queue_path(owner))
-            self.assertFalse(send.active_kept(parked))
+            parked = send.read_queue(send.queue_path(owner))
+            self.assertEqual([row["text"] for row in parked], expected)
+            self.assertFalse(any(send.active_kept(row) for row in parked))
+            send.release_kept(staff.StaffId("director"), {})
             send.release_kept(staff.StaffId("director"), {})
             forwarded, = self.relayed
             self.relayed.clear()
             self.assertTrue(forwarded.to.endswith("director.sock"))
-            self.assertIn(kind, forwarded.text)
+            self.assertEqual(forwarded.text.splitlines()[-1], kind)
             self.staff_member("recipient", "Recipient")
 
     def test_removed_staff_and_retired_session_notify_the_sender_once(self) -> None:
