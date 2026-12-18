@@ -898,19 +898,26 @@ class AwsGateRequestWait:
     result_path: Path | None = None
 
 
-def _saved_aws_gate_result(path: Path | None) -> CloudCompleted | None:
+@dataclass(frozen=True)
+class SavedAwsGateResult:
+    attempt: str
+    run: gate.GateRun
+
+
+def _saved_aws_gate_result(path: Path | None) -> SavedAwsGateResult | None:
     if path is None:
         return None
     with suppress(FileNotFoundError):
-        result = gate_availability.read(path).get('result')
+        saved = gate_availability.read(path)
+        result = saved.get('result')
         if result is not None:
-            return CloudCompleted(gate_box.decode_run(result))
+            return SavedAwsGateResult(ledger.text(saved, 'attempt'), gate_box.decode_run(result))
     return None
 
 
 def check_aws_gate_request(state: AwsGateRequestWait) -> tuple[
         AwsGateRequestWait, gate_dispatch.GateDispatchRecord | None,
-        CloudCompleted | Literal['still live', 'ended with no result']]:
+        SavedAwsGateResult | Literal['still live', 'ended with no result']]:
     """Check the saved holder and its result without taking a lock."""
     journal = gate_dispatch.GateDispatchJournal(state.record_path)
     try:
@@ -938,8 +945,13 @@ def wait_for_aws_gate_result(state: AwsGateRequestWait, service: Callable[[Seque
     """Wait for a verdict or for the prior dispatch to close."""
     while True:
         state, record, outcome = check_aws_gate_request(state)
-        if isinstance(outcome, CloudCompleted):
-            return outcome
+        if isinstance(outcome, SavedAwsGateResult):
+            count = sum(job.kind is gate.GateJobKind.TEST_MODULE for job in outcome.run.jobs)
+            unit = 'module' if count == 1 else 'modules'
+            verdict = 'passed' if outcome.run.passed else 'failed'
+            print(f'AWS gate: shared result from claim {state.claim_id} (gate-{outcome.attempt}). '
+                  + f'The gate {verdict} with {count} {unit}.', flush=True)
+            return CloudCompleted(outcome.run)
         if outcome == 'ended with no result' and (
                 record is None or record.state != 'prelaunch' or reconcile_previous_dispatch(record, service)):
             return None
@@ -1748,7 +1760,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
             AwsGateRequestWait(claim_id, Path(journal), cast(Path | None, args.result_file)))
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.error(str(error))
-    print('result ready' if isinstance(outcome, CloudCompleted) else outcome)
+    print('result ready' if isinstance(outcome, SavedAwsGateResult) else outcome)
     return 0
 
 
