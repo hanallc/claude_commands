@@ -11,7 +11,7 @@ from typing import Literal, cast
 from unittest.mock import patch
 from uuid import uuid4
 
-from scripts.astra import astra_review, astra_work
+from scripts.astra import astra_review, astra_work, host_diagnostics
 from scripts.accounts import accounts, role_map
 from scripts.agents import member_launch, remote
 from scripts.direct import assign
@@ -435,7 +435,24 @@ class DocumentJobCleanupTests(StaffTestCase):
     def test_native_job_retry_sequence_on_test_accounts(self) -> None:
         self.check_native_job_dispatch_retries(test_caller=True)
 
+    def install_codex_servers(self) -> None:
+        codex = self.root / "bin" / "codex"
+        _ = codex.write_text("""#!/usr/bin/env python3
+import json
+import sys
+
+assert sys.argv[-3:] == ["mcp", "list", "--json"]
+servers = [{"name": name, "enabled": f"mcp_servers.{name}.enabled=false" not in sys.argv}
+           for name in ("fixture-tools", "fixture-search")]
+for name in ("host_diagnostics", "plan_write"):
+    if any(arg.startswith("mcp_servers." + name + "={") for arg in sys.argv):
+        servers.append({"name": name, "enabled": True})
+print(json.dumps(servers))
+""")
+        codex.chmod(0o700)
+
     def check_native_job_dispatch_retries(self, *, test_caller: bool) -> None:
+        self.install_codex_servers()
         parent = (fixture_member("test_showrunner", name="i1716-document-job-review") if test_caller else
                   fixture_member("showrunner", name="document-job-review"))
         config = Path(os.environ["CONF_DIR"])
@@ -640,7 +657,7 @@ print('[{"name":"plan_write","enabled":true},{"name":"other.tools","enabled":tru
         codex.chmod(0o700)
         arguments = ["-c", plan_write.codex_config(self.root)]
         with self.assertRaisesRegex(ValueError, "must enable only the plan_write server"):
-            document_job.check_plan_writer(self.root, self.root, arguments)
+            document_job.restrict_servers(self.root, self.root, arguments, plan_write.SERVER_NAME)
         self.assertEqual(arguments[-2:], ["-c", 'mcp_servers."other.tools".enabled=false'])
 
     def test_assign_dispatches_both_document_roles_from_each_test_parent(self) -> None:
@@ -667,16 +684,7 @@ print('[{"name":"plan_write","enabled":true},{"name":"other.tools","enabled":tru
                                     "session_id": ""}
         clients: list[herdr.ForegroundLaunch] = []
         verify_policy = document_job.verify_document_job_policy
-        codex = self.root / "bin" / "codex"
-        _ = codex.write_text("""#!/usr/bin/env python3
-import json
-import sys
-
-assert sys.argv[-3:] == ["mcp", "list", "--json"]
-enabled = "mcp_servers.fixture-tools.enabled=false" not in sys.argv
-print(json.dumps([{"name": "fixture-tools", "enabled": enabled}, {"name": "plan_write", "enabled": True}]))
-""")
-        codex.chmod(0o700)
+        self.install_codex_servers()
 
         def account(settings: models_registry.LaunchSettings) -> member_launch.ConfiguredLaunch:
             return member_launch.ConfiguredLaunch(NumberedAccountLabel(settings.kind, 1),
@@ -706,20 +714,25 @@ print(json.dumps([{"name": "fixture-tools", "enabled": enabled}, {"name": "plan_
                 with self.assertRaisesRegex(ValueError, "required --sandbox"):
                     verify_policy(current, folder, prepared.env["CODEX_HOME"], prepared.env, unsafe)
                 if current.brief.role == "designer":
-                    writer = plan_write.codex_config(folder)
-                    disable = "mcp_servers.fixture-tools.enabled=false"
-                    self.assertEqual([arg for arg in options if arg.startswith("mcp_servers")], [writer, disable])
-                    self.assertEqual(options[options.index(disable) - 1], "-c")
-                    verify_policy(current, folder, prepared.env["CODEX_HOME"], prepared.env,
-                                  [*options, "-c", 'mcp_servers."other.tools".enabled=false'])
-                    index = options.index(writer)
-                    for invalid in ([*options[:index], "mcp_servers={}", *options[index + 1:]],
-                                    [*options, "-c", "mcp_servers.x.enabled=true"],
-                                    [*options, "-c", "mcp_servers.plan_write.enabled=false"],
-                                    [*options, "-c", 'mcp_servers.extra={command="other"}'],
-                                    [*options[:index], plan_write.codex_config(folder.parent), *options[index + 1:]]):
-                        with self.assertRaisesRegex(ValueError, "plan_write"):
-                            verify_policy(current, folder, prepared.env["CODEX_HOME"], prepared.env, invalid)
+                    name, setting = plan_write.SERVER_NAME, plan_write.codex_config(folder)
+                else:
+                    name, setting = host_diagnostics.SERVER_NAME, host_diagnostics.codex_config()
+                expected = [setting, "mcp_servers.fixture-tools.enabled=false", "mcp_servers.fixture-search.enabled=false"]
+                self.assertEqual([arg for arg in options if arg.startswith("mcp_servers")], expected)
+                for entry in expected:
+                    self.assertEqual(options[options.index(entry) - 1], "-c")
+                verify_policy(current, folder, prepared.env["CODEX_HOME"], prepared.env,
+                              [*options, "-c", 'mcp_servers."other.tools".enabled=false'])
+                index = options.index(setting)
+                for invalid in (options[:index - 1] + options[index + 1:],
+                                [*options, "-c", setting],
+                                [*options, "-c", "mcp_servers={}"],
+                                [*options, "-c", "mcp_servers.x.enabled=true"],
+                                [*options, "-c", f"mcp_servers.{name}.enabled=false"],
+                                [*options, "-c", 'mcp_servers.extra={command="other"}'],
+                                [*options[:index], plan_write.codex_config(folder.parent), *options[index + 1:]]):
+                    with self.assertRaisesRegex(ValueError, name):
+                        verify_policy(current, folder, prepared.env["CODEX_HOME"], prepared.env, invalid)
                 context = (folder / "context.md").read_text()
                 self.assertIn(large_brief, context)
                 self.assertIn(large_document, context)

@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Literal, cast
 
 from scripts.accounts import accounts
 from scripts.agents import remote
-from scripts.astra import astra_work, design_roles
+from scripts.astra import astra_work, design_roles, host_diagnostics
 from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch, worker_panes
 from scripts.lib import atomic_file, conf, file_lock, models_registry, process_start, transcripts
 from scripts.message import session_send
@@ -73,18 +73,27 @@ def document_job_launch_options(job: astra_work.DocumentJob, folder: Path, *,
     return environment, arguments
 
 
-def _enabled_servers(home: Path, checkout: Path, arguments: list[str]) -> list[str]:
+def _role_server(role: staff.DocumentJobRole, folder: Path) -> tuple[str, str]:
+    if role == "designer":
+        return plan_write.SERVER_NAME, plan_write.codex_config(folder)
+    return host_diagnostics.SERVER_NAME, host_diagnostics.codex_config()
+
+
+def _enabled_servers(checkout: Path, arguments: list[str], environment: dict[str, str]) -> list[str]:
+    from scripts.agents import member_launch
     from scripts.lib.agent_program import resolve_program
 
     try:
-        result = subprocess.run([resolve_program("codex", include_home_installation=False), *arguments,
-                                 "mcp", "list", "--json"], cwd=checkout, env={**os.environ, "CODEX_HOME": str(home)},
+        program = resolve_program(tool="codex", environment=environment, include_home_installation=False)
+        command = member_launch.codex_command([*arguments, "mcp", "list", "--json"],
+                                              program=program, environment=environment)
+        result = subprocess.run(command.argv, cwd=checkout, env=command.environment,
                                 capture_output=True, text=True, check=True, timeout=10)
         servers = cast(object, json.loads(result.stdout))
     except (OSError, subprocess.SubprocessError, ValueError) as error:
-        raise ValueError("Codex could not verify the plan writer.") from error
+        raise ValueError("Codex could not read the MCP server list.") from error
     if not isinstance(servers, list):
-        raise ValueError("Codex could not verify the plan writer.")
+        raise ValueError("Codex could not read the MCP server list.")
     enabled: list[str] = []
     for server in cast(list[object], servers):
         match server:
@@ -93,7 +102,7 @@ def _enabled_servers(home: Path, checkout: Path, arguments: list[str]) -> list[s
             case {"enabled": False}:
                 continue
             case _:
-                raise ValueError("Codex could not verify the plan writer.")
+                raise ValueError("Codex could not read the MCP server list.")
     return enabled
 
 
@@ -104,23 +113,29 @@ def _disable_server(name: str) -> str:
     return f"mcp_servers.{key}.enabled=false"
 
 
-def check_plan_writer(home: Path, checkout: Path, arguments: list[str]) -> None:
+def restrict_servers(home: Path, checkout: Path, arguments: list[str], keep: str) -> None:
     """Disable inherited servers for this launch and verify the final server list."""
-    for name in _enabled_servers(home, checkout, arguments):
-        if name != plan_write.SERVER_NAME:
+    from scripts.lib import nix_env
+
+    loaded = nix_env.ensure(checkout)
+    if isinstance(loaded, nix_env.Refused):
+        raise ValueError(str(loaded))
+    environment = {**loaded.env, "CODEX_HOME": str(home)}
+    for name in _enabled_servers(checkout, arguments, environment):
+        if name != keep:
             arguments.extend(("-c", _disable_server(name)))
-    if _enabled_servers(home, checkout, arguments) != [plan_write.SERVER_NAME]:
-        raise ValueError("The Codex account must enable only the plan_write server.")
+    if _enabled_servers(checkout, arguments, environment) != [keep]:
+        raise ValueError(f"The Codex account must enable only the {keep} server.")
 
 
-def _server_disable(setting: str) -> bool:
+def _server_disable(setting: str, keep: str) -> bool:
     key = setting.removeprefix("mcp_servers.").removesuffix(".enabled=false")
     if key.startswith('"'):
         try:
             key = cast(str, json.loads(key))
         except ValueError:
             return False
-    return key != plan_write.SERVER_NAME and setting == _disable_server(key)
+    return key != keep and setting == _disable_server(key)
 
 
 def _document_job_launch(job: astra_work.DocumentJob, folder: Path,
@@ -154,13 +169,8 @@ def _document_job_launch(job: astra_work.DocumentJob, folder: Path,
             source = folder / name
             if source.is_file():
                 documents.append(source.read_text(encoding="utf-8"))
-        if job.brief.role == "designer":
-            options = ["-c", plan_write.codex_config(folder)]
-        else:
-            from scripts.astra import host_diagnostics
-
-            # Every Astra consult reads host processes and locks (List 3004); the server only reads.
-            options = ["-c", "mcp_servers={}", "-c", host_diagnostics.codex_config()]
+        keep, setting = _role_server(job.brief.role, folder)
+        options = ["-c", setting]
         if documents:
             context = "\n\n".join(documents)
             _ = atomic_file.create_text_atomic(context_path, context)
@@ -169,8 +179,7 @@ def _document_job_launch(job: astra_work.DocumentJob, folder: Path,
             options.extend(("-c", f"model_instructions_file={json.dumps(str(context_path))}"))
         arguments = member_launch.codex_command(options, settings=settings, sandbox="read-only",
                                                  trust_folder=checkout).arguments
-        if job.brief.role == "designer":
-            check_plan_writer(home, checkout, arguments)
+        restrict_servers(home, checkout, arguments, keep)
     return profile, {key: str(home), member_launch.DOCUMENT_JOB_ENV: str(folder)}, arguments
 
 
@@ -188,16 +197,13 @@ def verify_document_job_policy(job: astra_work.DocumentJob, folder: Path, accoun
         context = folder / "context.md"
         if context.is_file() and f"model_instructions_file={json.dumps(str(context))}" not in arguments:
             raise ValueError("The native client did not select the saved document job context.")
-        if job.brief.role == "designer":
-            writer = plan_write.codex_config(folder)
-            servers = [arg for arg in arguments
-                       if arg.removeprefix("--config=").removeprefix("-c").lstrip(" =").startswith(
-                           ("mcp_servers", '"mcp_servers"', "'mcp_servers'"))]
-            if (servers.count(writer) != 1 or ("-c", writer) not in zip(arguments, arguments[1:])
-                    or any(not _server_disable(arg) for arg in servers if arg != writer)):
-                raise ValueError("The designer requires only the plan_write server for this job.")
-        elif "mcp_servers={}" not in arguments:
-            raise ValueError("The native document job has MCP servers enabled.")
+        keep, setting = _role_server(job.brief.role, folder)
+        servers = [arg for arg in arguments
+                   if arg.removeprefix("--config=").removeprefix("-c").lstrip(" =").startswith(
+                       ("mcp_servers", '"mcp_servers"', "'mcp_servers'"))]
+        if (servers.count(setting) != 1 or ("-c", setting) not in zip(arguments, arguments[1:])
+                or any(not _server_disable(arg, keep) for arg in servers if arg != setting)):
+            raise ValueError(f"The {job.brief.role} requires only the {keep} server for this job.")
         if f"model_reasoning_effort={json.dumps(profile.effort)}" not in arguments:
             raise ValueError("The native client did not select the job's effort.")
     else:
