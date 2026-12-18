@@ -544,7 +544,7 @@ The gate permits only an exact match. A missing template id or failed gate check
   ```
   <message>
 
-  Sent by: hana · Template: auto_mode.refused
+  Sent by: hana · Template: session.needs_go
   ```
 
   - `Sent by` shows the source on one line. `notify.pushover.max_source_chars` limits the sender name and the parent command to 80 characters. The parent command is the source when the command has no `--source` option. A source of the form `send.py in <session>` shows the session name.
@@ -595,7 +595,7 @@ The gate permits only an exact match. A missing template id or failed gate check
 | `SENT: to the user, sent despite failed review: [rules]` | 0 | pushover 0 with `sent_despite_failed_review` |
 | `HELD: not sent, failed review: <why> This push was not sent because it failed review. Revise it and resend it with send.py; no fallback is allowed.` | 4 | pushover 6 |
 | `HELD: <pushover message>` | 4 | pushover 4 (no marker) |
-| `HELD: not sent: this push reports an auto-mode refusal. Send it with the auto_mode.refused template: <call>` | 4 | `send()`, before the claim and pushover (no marker) |
+| `HELD: not sent: an auto-mode refusal sends no push. Record it with <call>. If the refused step stops work, ask for a Go.` followed by the ask and send commands | 4 | `send()`, before the claim and pushover (no marker) |
 | `HELD: not sent: this push reports paid credit use. Send it with the quota.paid_credits template: <call>` | 4 | `send()`, before the claim and pushover (no marker) |
 | `HELD: not sent: this push asks for a Go.` followed by the ask and send commands | 4 | Before the claim and pushover |
 | `REFUSED: <reason>. Open the ask first with <command>` | 2 | `pushover.py` finds no Go box on the List item |
@@ -608,42 +608,29 @@ The gate permits only an exact match. A missing template id or failed gate check
 A failed phone send permits no other phone path.
 Legacy failure records remain readable by the existing tools.
 
-- An auto-mode refusal uses `--text-id auto_mode.refused`. A free-text refusal push is held before the claim.
+- An auto-mode refusal sends no push (List 659). `--text-id auto_mode.refused` records it:
+  `send()` opens its RCA case and prints `SKIPPED: no push: …` with the Go steps (exit 0).
+  A session that continues its work sends the user nothing.
+  When the refused step stops work, the item's producer opens the Go ask and the session sends `session.needs_go`, which names what waits.
+  A free-text refusal push is held before the claim.
   The check matches `auto mode` or `auto-mode`, plus `refused`, `denied` or `stopped`, in its title or text.
-  A resend with the template is not skipped by `--repeat-minutes`.
+  A record after a hold is not skipped by `--repeat-minutes`.
 - For a paid credit decision, use `--text-id quota.paid_credits` or `--text-id quota.paid_credits_queued`.
   `wrong_template()` holds a free-text or `nate.adhoc` push whose title, text, or action reports paid credit use.
 - The ordinary decision accepts `account`, `machine`, `credits`, `refill`, `next_reset`, and `credit_accounts`.
   The queued decision omits `next_reset`. Older callers can omit `credit_accounts` to use the live config.
   `paid_credits_values()` uses the session name as the sender. Without a session record, it uses `--value sender`, then `--from`.
   It refuses the call if it has no sender.
-- Use `--text-id auto_mode.refused` for an auto-mode refusal.
-  Give `session`, `machine` and one `command` for each refused command.
-  Give `waits` and `rule` when applicable.
-  For this template, `parse()` accepts repeated `command` values in the order given.
+- `--text-id auto_mode.refused` takes `session`, `machine` and one `command` for each refused command, and optional `waits` and `rule`.
+  `parse()` accepts repeated `command` values in the order given.
   Give at least one command and make each command nonempty.
   Describe only the work that waits in `waits`.
-  Put the user's instruction in the Action line.
-  `parse()` rejects `waits` values that tell the user what to type.
-  It also rejects `waits` values that name a pane or session.
-  It also rejects `--value sender`, `--from`, `--machine` and a send without a session record.
+  `parse()` rejects `waits` values that tell the user what to type or that name a pane or session.
+  It also rejects `--value sender`, `--from`, `--machine`, `--need`, `--clears-when` and a send without a session record.
   `auto_mode_values()` uses the sending session's name as the sender.
   It counts the commands, selects the singular or plural noun and removes final periods from `waits`.
-  The template shows the count in the title and the target session on the Session line.
-  It adds `waits` to the title if the result fits within 44 characters.
   `Options.commands` keeps each original command for the RCA case.
-  If the caller omits `--key`, `auto_mode_key()` uses the session and a hash of the commands.
-  It collapses whitespace, removes duplicates and sorts the commands before computing the SHA-256 hash.
-  The key uses `auto-mode:<session>:<first 12 hex digits>`.
-  `rca.py fixed` uses this key to retire the alert.
-  `reviewed_waits()` reviews the clause with the alert title and action.
-  The `waits_review_seconds` setting gives the review 30 seconds by default.
-  The send keeps the clause if the review approves it or flags only the fixed title or header.
-  Otherwise, the send omits the clause and prints the reason to stderr.
-  If review is off, the send uses the clause as given.
   `send.py --help` lists the templates in `SESSION_TEMPLATES`.
-  The help for `auto_mode.refused` gives the send rule.
-  Apply that rule before sending.
 - After `parse()` renders a registered text, it refuses the run when `action_conflicts()` gives a reason: `<id> gives a second action: <reasons>`. A template value cannot add a second action. Registered texts other than agent-written ids are sent as rendered and skip live review when approved (2026-10-23: a `waits` value told the user to type `! kill …` in a second session).
 - For a Go request, the item's producer first runs
   `the_list.py ask LN --kind go --target "<staff id>" --what "<change>" --why "<reason>"`.
@@ -756,13 +743,6 @@ New escalate holds retain their registered template and values.
   The gate omits the action line. The timer sends its own push with the `github-warmup` action when GitHub credentials are cold.
   Both push texts use sender `nightly` and need `note`.
   The gate reads `nightly_result_push` from `gate.conf` before it sends either push. Use `off` to disable the gate's pushes.
-- `auto_mode.refused` has need `decision`. Auto mode refuses commands; the session continues its other work.
-  Title: `{sender}: {session} {noun} refused`. The first body line is `Session: {session}`.
-  Action: `On {machine}, in the {session} pane, type: Go: run the refused {noun}`.
-  The body starts `Auto mode refused {action} in the {session} session.{waits_line}`.
-  Each refused command has its own line. Two paragraphs follow:
-  `Go: the session runs {this} {noun} now, and auto mode can refuse {this} {noun} again.`
-  `Allow rule: auto mode lets {this} {noun} run from then on.{rule_line}`.
 - The user approved `session.needs_go` on 2026-11-24. Its need is `decision`.
   The title is `{session} waits for your go`.
   The text shows `Session: {session}` and `Action: Press Go on List item {item}: {what}` above the standard footer.
@@ -884,7 +864,7 @@ The `start` and `fixed` commands send no follow-up push.
   `tell_owner()` waits for `send(argv)` and records the UTC time, key and outcome in `owner.log`.
   A new case starts with `owner_told=false`.
   It sets `owner_told=true` only after successful delivery.
-  The watcher and the auto-mode refusal send defer owner delivery to the next concurrent RCA batch.
+  The watcher and the auto-mode refusal record defer owner delivery to the next concurrent RCA batch.
   The batch shares the time that remains in the 110-second tick budget.
   The outer watchdog allows 120 seconds.
   Failed and timed-out owner notices remain pending for the next pass.
@@ -911,7 +891,7 @@ The `start` and `fixed` commands send no follow-up push.
     The action tells the user to open the unit's herdr tab and answer its prompt.
     The body shows the request in one line.
   - `stall_watch.py`: after a 60-second prompt wait, its owner receives the unit, machine and request first. The saved `told` mark stops repeated owner notices. The prompt start plus 60 seconds plus `prompt_grace_seconds` from `config/stall_watch.conf` determines user escalation, even if owner delivery keeps failing. Missing or invalid grace is reported and uses zero grace. A prompt that clears before that deadline sends no push. A prompt alert's `Delivery` carries an `rca.Report` (`prompt_report()`: the unit, the machine, kind `prompt`, the pending Bash call's command or else the pending tool's name, the session's transcript, the showrunner staff name, `stopped` (the wait's start), source `stall-watch` and key `stall-watch:prompt:<showrunner name>:<unit>`). `send_all()` immediately saves a successful alert's `alerted` flag and its report as `case_pending` in the prompt state. After the batch, `retry_cases()` attempts each pending case and clears its report only when the case opened or joined. A failed case retries on later ticks without another alert. When the prompt clears, its alert is retired as usual; successful retirement atomically moves a prompt with a pending case to `<report hash>.case.json` in the same stall-watch state directory. This saved snapshot is solely a case obligation, so a new prompt starts its own wait and can alert while the old case still fails. `retry_cases()` also reads these case files and removes each only after its case opened or joined. With no pending case, retirement deletes the prompt state. Failed alerts still retry with the same alert key.
-  - `send.py`: when a local `auto_mode.refused` push ends `sent` or `kept` (silence on), `send()` opens a case with `refusal_report()`: the `session` value (the session with refused commands, not the sender), the `machine` value, kind `auto_mode`, each `--value command=` as given (`Options.commands`, not cut), the waits sentence the alert showed (`""` when the review dropped it), and the alert's sender and key. It defers owner delivery to the next `rca.remind()` pass, so completing the refusal send does not wait for the owner. It gives no transcript, so rca.py finds that session's transcript by the `session` value. A held, replaced, refused or failed push opens no case. `auto_mode.refused` takes no `--machine`, so no remote send opens one.
+  - `send.py`: for each local `auto_mode.refused` record, `send()` opens a case with `refusal_report()` before the alert switch and any push: the `session` value (the session with refused commands, not the sender), the `machine` value, kind `auto_mode`, each `--value command=` as given (`Options.commands`, not cut), the `waits` sentence, and the sender. No alert went out, so the case has no alert key and `rca.py fixed` retires nothing. It defers owner delivery to the next `rca.remind()` pass, so the record does not wait for the owner. It gives no transcript, so rca.py finds that session's transcript by the `session` value. `auto_mode.refused` takes no `--machine`, so no remote send opens one.
 
 ### Question review in showrunner replies
 
