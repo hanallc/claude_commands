@@ -151,7 +151,7 @@ LINUX_ONLY_LOCAL_REASON = "the package has Linux-only code"
 
 
 def linux_targets(registry: conf.ConfigRead) -> frozenset[str]:
-    """The configured Linux targets, AWS included; a linux-only step goes to any free one (L2602 part a, bob 11:22)."""
+    """The configured Linux targets, AWS included; a linux-only step goes to any free one (L2602 part a, producer 11:22)."""
     return frozenset(target.name for target in read_registered_targets(configuration=registry, purpose=RegistryRead.PLACEMENT)
                      if isinstance(target, ScalerTarget) or target.platform == "linux")
 
@@ -190,6 +190,12 @@ ConfigError = conf.Unusable
 
 LANE_EXEMPT_UNIT_KEY = "lanes.exempt_unit"
 CLOUD_GATE_OFF_REASON = "cloud gates are off (check the switch and lane in build_targets.conf)"
+
+
+def lane_exempt_staff(registry: conf.ConfigRead | None = None) -> str:
+    """Read the raw value of the unit that can exceed a local run limit, a staff ID or a name; give "" when none is set."""
+    registry = conf.read("build_targets") if registry is None else registry
+    return registry.value(LANE_EXEMPT_UNIT_KEY, str, default="")
 
 
 class MacSwitchCheck(Enum):

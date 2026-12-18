@@ -17,7 +17,7 @@ command too.
 - `oldest` or `newest`, alone or with a kind: the oldest or newest item instead (user,
   2026-10-22).
 - `all-below`, with any of the above: also the items of every production below this one.
-- A change ID, such as `C1535` or `sdlc/C1535`: that one change row. Run
+- A change ID, such as `C1535` or `<list>/C1535`: that one change row. Run
   `next_item.py show --id <ID>` (with `--production` outside the showrunner session).
   It pins nothing. A row with a verdict, or an ID on no list, prints one line: show that line and stop.
 
@@ -113,7 +113,7 @@ it follows a staff id in its Production cell. A unit id gives that unit's curren
 production, and a showrunner id gives that showrunner's production. A Producer id
 with no staff row is unrouted. Any other row belongs to its list's production.
 Mark: `change_review.py mark-important --row <id>`.
-Pass the displayed ID, such as `sdlc/C9`.
+Pass the displayed ID, such as `<list>/C9`.
 Its prefix names the responsible showrunner from the shared staff resolver.
 The list-based ID remains valid; use `--list <path>` when the displayed ID matches several lists.
 Say what changed, how to try it, and what the user sees.

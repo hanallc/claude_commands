@@ -26,7 +26,6 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Literal, TextIO, cast, override
 from unittest.mock import Mock, patch
-from uuid import uuid4
 
 from scripts.accounts.home_test_support import scratch_account_home
 from scripts.accounts.move_test_support import write_claude_move_credentials
@@ -860,6 +859,26 @@ class MoveRegistryTests(unittest.TestCase):
                                         "name": "fixture", "messagingSocketPath": "", "updatedAt": 1}))
         return path
 
+    def test_clear_keeps_the_original_move_until_its_retry_ends(self) -> None:
+        at = datetime.now(timezone.utc)
+        row = moves.MoveMemberProgress(moves.MoveMember(self.identity, "director"),
+                                       moves.MemberMoveFailed(at, timedelta(), "busy", "claude3"))
+        parent = moves.MoveProgress("a" * 32, "units", "claude3", "", moves.MoveInitiator.AUTOMATIC, at, (row,))
+        owner = moves.own_claim_owner()
+        moves.finish_move_progress(moves.TrackedMove(parent, owner, at))
+        retry = replace(parent, batch_id="b" * 32, retry_of=parent.batch_id, initiator=moves.MoveInitiator.CONSOLE,
+                        members=(replace(row, state=moves.MemberMoving(at, "claude3"), waited_for="the check of the session tabs"),))
+        moves.write_move_progress(moves.TrackedMove(retry, owner, at))
+        self.assertEqual(moves.read_tracked_move(retry.batch_id).progress, retry)
+        with patch.object(moves, "group_batch_live", return_value=True):
+            self.assertEqual(moves.clear_moves(None), 0)
+            with self.assertRaisesRegex(moves.ActiveMoveNotCleared, "A retry is running"):
+                _ = moves.clear_moves(parent.batch_id)
+        done = replace(retry, members=(replace(row, state=moves.MemberMoved(at, timedelta(), target="claude3")),))
+        moves.finish_move_progress(moves.TrackedMove(done, owner, at))
+        self.assertEqual(moves.clear_moves(parent.batch_id), 1)
+        self.assertEqual(moves.read_move_progress(), ())
+
     def test_move_record_reads_step_times_and_legacy_records(self) -> None:
         batch = "b" * 32
         at = datetime(2026, 12, 12, tzinfo=timezone.utc)
@@ -1248,7 +1267,8 @@ class MoveRegistryTests(unittest.TestCase):
                 self.assertEqual([row.state for row in visible.members], expected if recovers else [failure] * len(members))
                 if machine:
                     self.assertEqual(visible, tracked.progress)
-                    self.assertEqual(moves.recorded_retryable_members((visible,)),
+                    checks = moves.recorded_move_retry_checks((visible,))
+                    self.assertEqual({key for key, check in checks.items() if isinstance(check, moves.MoveRetryAllowed)},
                                      {(move.batch_id, row.member.reference) for row in members})
 
     def test_move_progress_reads_machine_settings_once_only_when_a_row_can_recover(self) -> None:
@@ -1885,60 +1905,6 @@ class MoveJournalTests(unittest.TestCase):
         self.assertEqual(roles.stat().st_mtime_ns, unchanged)
 
 
-class DocumentJobMoveTests(StaffTestCase):
-    def test_account_move_requests_a_stop_without_waiting_for_the_test_job(self) -> None:
-        from scripts.astra import astra_work
-        from scripts.lib import process_start
-        from scripts.production import document_job
-
-        parent = fixture_member("test_showrunner", name=f"i1716-{uuid4().hex[:8]}-parent")
-        brief = astra_work.DocumentBrief(parent.id, "account-move", "designer", "", str(self.root.resolve()), "Design.", (), ())
-        folder = astra_work.job_folder(astra_work.document_job_id(parent.id, brief.request_id))
-        profile = astra_work.JobProfile("claude", "opus", "high", "", "claude1")
-        job = astra_work.reserve_document_job(folder, brief, profile)
-        home = folder / "native"
-        home.mkdir()
-        native = staff.native_id(fixture_runtime_id(job.name))
-        at = datetime.now(timezone.utc)
-        launch = astra_work.JobLaunchProved("natedev", at.isoformat(), "fixture-herdr", str(home),
-                                           native, "w1:p1", "fixture-terminal", str(home / "store"), 123)
-        astra_work.write_document_job(folder, replace(job, launch=launch))
-        row = staff.publish_document_job(parent, native, job.name, staff.SessionHome(home),
-                                         staff.NativeOwnerStart("claude", "natedev", at), job.id, brief.role)
-        pending = folder.parent / "pending" / job.id
-        pending.parent.mkdir()
-        _ = pending.write_text(str(folder) + "\n")
-        record = staff.snapshot()
-        live = replace(row, kind="worker", name="live-move-worker")
-        ordinary = accounts.SessionMoveRefused(live.id, "fixture ordinary move", 0)
-        with (file_lock.exclusive(folder / "document-job.lock"),
-              patch.object(document_job, "recover_document_job", side_effect=AssertionError("the move waited for cleanup")),
-              patch.object(pane_moves, "_worker_move", return_value=ordinary) as move):
-            result = pane_moves.move_worker(row, record, "claude2", "account change", self.root)
-            self.assertEqual(result, accounts.SessionMoveRefused(row.id, "the document job stop is scheduled", 0))
-            move.assert_not_called()
-            self.assertEqual(pane_moves.move_worker(live, record, "claude2", "account change", self.root), ordinary)
-            move.assert_called_once_with(live, record, "claude2", "account change", self.root)
-        self.assertIsInstance(astra_work.read_document_job(folder).outcome, astra_work.JobStillRunning)
-        pane: pane_reader.PaneIdentity = {"pane_id": launch.pane, "workspace_id": "w1", "terminal_id": launch.terminal,
-                                    "session_id": native}
-        with (patch.dict(os.environ, {"USAGE_STATE_DIR": str(self.root / "usage")}),
-              patch.object(pane_reader, "herdr_binary", return_value="fixture-herdr"),
-              patch.object(pane_reader.HerdrReader, "pane_row", return_value=pane),
-              patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneRunning(("fixture",))),
-              patch.object(herdr.Herdr, "quit_agent") as quit_agent,
-              patch.object(herdr.Herdr, "close_terminal_pane", return_value=True),
-              patch.object(process_start, "process_start", return_value=process_start.Gone()),
-              patch.object(document_job, "_deliver_document_job_notice", return_value=True)):
-            document_job.retry_document_jobs()
-        quit_agent.assert_not_called()
-        saved = astra_work.read_document_job(folder).outcome
-        assert isinstance(saved, astra_work.DocumentJobOutcome)
-        self.assertEqual(saved.status, "interrupted")
-        self.assertTrue(saved.cleaned)
-        self.assertFalse(astra_work.document_job_stop_path(job.id).exists())
-
-
 class WorkerGroupPendingTests(StaffTestCase):
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -2288,28 +2254,6 @@ class WorkerGroupAdmissionTests(unittest.TestCase):
                 ("local", "read_valid_entries"), ("initial", "agent_kind"), ("initial", "_record_home"),
                 ("initial", "write"), ("local", "worker_pass"), ("local", "_run_worker_moves"),
             ])
-
-    def test_workers_move_excludes_test_document_jobs(self) -> None:
-        from scripts.accounts.test_accounts import PaneWorkerMoveTests
-
-        for role in ("designer", "reviewer"):
-            with self.subTest(role=role), ExitStack() as scope:
-                fixture = set_up_fixture(scope.callback, PaneWorkerMoveTests(test_roles=True))
-                set_test_account("claude2")
-                name = f"i1716-gomez-4-{role}"
-                identity = staff.native_id(fixture_runtime_id(name))
-                design = staff.DesignWorkerClaim(identity, role)
-                row = staff.ensure_worker(identity, name, fixture.owner.id, design_claim=design)
-                fixture.world.add(row, "w1:p1", family="claude", live=True)
-                fixture.dispatch(row)
-                self.record_pane_receipts(fixture, row, "claude2")
-                result = fixture.move("claude2")
-                self.assertEqual(result.returncode, 0, result.stderr)
-                fixture.stop.assert_not_called()
-                self.assertEqual(fixture.world.requests, [])
-                current = staff.by_id(row.id)
-                assert current is not None
-                self.assertEqual((current.current_session, current.design_claim), (row.current_session, design))
 
     def test_worker_group_recovers_the_admitted_move(self) -> None:
         from scripts.accounts.test_accounts import PaneWorkerMoveTests
@@ -3051,8 +2995,7 @@ class ProfileWorkerGroupTests(unittest.TestCase):
         for index, role in enumerate(("designer", "reviewer"), start=2):
             name = f"i1716-gomez-2-{role}-{family}"
             identity = staff.native_id(fixture_runtime_id(name))
-            job = staff.ensure_worker(identity, name, fixture.owner.id,
-                                      design_claim=staff.DesignWorkerClaim(identity, role))
+            job = staff.ensure_worker(identity, name, fixture.owner.id)
             fixture.world.add(job, f"w1:p{index}", family=family)
             job = staff.by_id(job.id)
             assert job is not None

@@ -84,8 +84,8 @@ READER_EXCEPTIONS: tuple[ReaderException, ...] = (
         ExceptionLifetime.PERMANENT,
     ),
     ReaderException(
-        "scripts/astra/design_roles.py", ("designer.md",),
-        "Read config/design_roles/designer.md as data.", ExceptionLifetime.PERMANENT,
+        "scripts/production/document_job.py", ("designer.md",),
+        "Read config/designer.md as data.", ExceptionLifetime.PERMANENT,
     ),
     ReaderException(
         "scripts/direct/pass_record.py", ("direct.conf",),
@@ -142,6 +142,10 @@ VARIABLE_EXCEPTIONS: tuple[VariableException, ...] = (
 
 
 LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...] = (
+    InternalLiteral(
+        "scripts/production/fast_track.py", "CHECK_LIMIT_STATUS",
+        "The check-gate child and its fast-track parent share this exit status for the time limit.",
+    ),
     InternalLiteral(
         "scripts/agents/pane_record.py", "ANCESTOR_LIMIT",
         "Bound the process walk that identifies a pane.",

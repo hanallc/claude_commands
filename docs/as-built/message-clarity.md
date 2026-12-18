@@ -251,6 +251,14 @@ Send checks the transcript outside the message state lock and confirms only the 
 The conversation lock for a staff recipient waits at most the delivery timeout.
 If the wait expires, Send checks the key again before it queues a kept message.
 The kept message names the recipient's staff ID and retains its key.
+Send checks the key, recipient and text of a saved copy in a queue or batch.
+During a pause, Send checks only the latest saved text for that key and recipient in the current pause.
+For a match, even without a repeat window, Send returns `SKIPPED: one copy waits` with exit 0 and the saved wait.
+The first sender still owns an active send. A retry returns `PENDING` with exit 5.
+For a regular key, Send skips changed text inside the repeat window and keeps the first queued text.
+After the window expires or without a window, the latest text replaces the queued text.
+A producer batch skips changed text for a saved key.
+During a pause, Send skips changed text inside the repeat window and keeps both messages outside the window.
 Send automatically retries each kept Claude message for the staff member or the original conversation, including messages with a once-only key.
 Send keeps the message if a temporary lookup error prevents delivery to a known recipient.
 Each scan tries all marked mailboxes. A saved deadline sets the next wake time.
@@ -695,7 +703,7 @@ New escalate holds retain their registered template and values.
   - `fingerprint(entry)` is the sha256 over the templates and every example's values and filled text.
   - An example stores no agent name (List 3021). Each value that names an agent (session, unit, producer, owner, agent, holder, an agent sender, a tab name) holds the marker `push_texts.SAMPLE_AGENT`. The fingerprint covers the marker, so a new duty holder or a rename ends no approval.
     `push_samples.example_values(example)` puts in the current name of the `sample-alert-message-agent` duty holder. `review.py texts`, `texts --ask` and `show` use it.
-    With no holder, `show` and `texts --ask` exit 2 with: "No showrunner holds sample-alert-message-agent, so the examples have no agent name. Run: agents duty move sample-alert-message-agent --to <showrunner>".
+    With no holder, `show`, `texts` and `texts --ask` exit 2 before any review with: "No showrunner holds sample-alert-message-agent, so the examples have no agent name. Run: agents duty move sample-alert-message-agent --to <showrunner>".
   - `listing(entries)` gives one line per entry, sorted by id: the id in one column, then its purpose. `shown(entry)` gives the entry's purpose, its template with the `{placeholders}` (Title, Session, Action, body, as the phone lays them out) and its first example filled through `render_entry`. `review.py list` and `review.py show <id>` print them with no network and no reviewer; an unknown id prints `No template named <id>.` and the list, and exits 1. `/nate`, `/nate help` and `/nate usage` print the `adhoc`, `silence` and `show` lines and then `review.py list`; `/nate show <id>` prints `review.py show <id>` (user request, 2026-10-21).
   - `REVIEWED_FILE` and `catalog()`, which loads `push_catalog.ENTRIES` and checks for unique ids and named examples.
 - `scripts/notify/push_catalog.py` holds every fixed phone text, from scripts and from nixos, each with realistic examples. A comment says where the examples come from. Entry ids include `shutdown.*`, `quota.*`, `rust.*`, `sweep.disk_floor` and `nixos.{disk_low,gpu_stopped,ups_battery,ups_shutdown}`.

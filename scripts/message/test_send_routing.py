@@ -681,7 +681,10 @@ class SendTests(SendFixture):
         delivered, = self.relayed
         self.assertIn("Report to accept once.", self.batch_text(delivered))
         with mock.patch.object(send, "now", return_value=at + timedelta(seconds=90)):
+            self.assertEqual(self.send_producer("Report to accept once.", *args).outcome, "skipped")
             self.assertEqual(self.send_producer("Repeat after the write failed.", *args).outcome, "skipped")
+            _ = send.release_producer_batch(review_hold.BatchRecipientKey("recipient"))
+            self.assertEqual(self.send_producer("Repeat after recovery.", *args).outcome, "skipped")
         self.assertEqual(self.relayed, [delivered])
 
         def relay_batch(message: send.Message, timeout: float) -> send.Result:
@@ -3051,6 +3054,30 @@ class PaneWorkerMessageTests(unittest.TestCase):
         prompts = [command for command in self.fixture.world.commands if command[:2] == ("agent", "prompt")]
         self.assertEqual([command[2] for command in prompts], ["w2:p9"])
         self.assertIn("Use the current conversation.", prompts[0][3])
+
+    def test_a_codex_result_reaches_a_scrolled_pane_with_a_cut_placeholder(self) -> None:
+        worker, pane, _ = self.live_codex_worker()
+        world = self.fixture.world
+        text = "Detached run: codex-run\nResult: PASS"
+        with mock.patch.object(review_hold, "message_state_directory", return_value=self.state):
+            for full, prefix in (("Ask Codex to do anything", "Ask Codex to do any"),
+                                 ("Ask a follow-up question", "Ask a follow-up ques")):
+                for hint in (full, f"\x1b[2m{full}\x1b[0m", f"\x1b[2m{prefix}…\x1b[0m",
+                             f"\x1b[2m{prefix}\x1b[0m…", f"{prefix}…"):
+                    with self.subTest(hint=hint):
+                        world.screens[pane] = f"↓ Back to bottom\n\n› {hint}\n"
+                        self.assertEqual(world.composer(pane, codex=True), herdr.ComposerInput(""))
+                        before = len(world.commands)
+                        result = send.deliver_worker_text(worker, staff.snapshot(), text, sender="detached-runs", timeout=60)
+                        self.assertIsInstance(result, send.PaneTextDelivered, result.detail)
+                        prompt, = [cmd[3] for cmd in world.commands[before:] if cmd[:3] == ("agent", "prompt", pane)]
+                        self.assertIn(text, prompt)
+
+    def test_a_cut_codex_draft_is_not_a_placeholder(self) -> None:
+        _, pane, _ = self.live_codex_worker()
+        world = self.fixture.world
+        world.screens[pane] = "↓ Back to bottom\n\n› Ask Codex to do more…\n"
+        self.assertEqual(world.composer(pane, codex=True), herdr.ComposerInput("Ask Codex to do more…"))
 
     def test_unavailable_workers_route_the_original_message_and_one_reason_to_the_holder(self) -> None:
         for state in ("blocked", "stopped", "closed", "unknown", "uncertain", "unknown-status"):

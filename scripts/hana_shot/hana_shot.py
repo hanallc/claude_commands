@@ -43,7 +43,7 @@ from xml.parsers.expat import ExpatError
 
 from scripts.alerts import switch
 from scripts.lib import build_folders
-from scripts.lib import cancellation, conf, process_group, process_start, scratch
+from scripts.lib import cancellation, conf, process_group, process_start, process_stop, scratch
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.process_failure import failure_detail
 from scripts.notify import push_texts
@@ -3048,6 +3048,12 @@ def shutdown(port: int, process: subprocess.Popen[bytes] | None = None, *,
         )
 
 
+def warn_detached_launch() -> None:
+    if process_stop.DETACHED_SLICE_ENV in os.environ:
+        print("hana_shot: this Hana ends when the detached run ends. To keep Hana open, run launch from your session.",
+              file=sys.stderr)
+
+
 @contextmanager
 def instance(port: int, launch_first: bool, shutdown_after: bool, worktree: str | None, binary: str | None, purpose: str = "", owner: str = "", *,
     scene: Path | None = None,
@@ -3057,6 +3063,8 @@ def instance(port: int, launch_first: bool, shutdown_after: bool, worktree: str 
     if isinstance(hana_shot_settings, UseConfiguredValue):
         hana_shot_settings = conf.read("hana_shot")
     check_port(port, hana_shot_settings=hana_shot_settings)
+    if launch_first and not shutdown_after:
+        warn_detached_launch()
     with ExitStack() as shutdown_actions, ExitStack() as capture_cleanup:
         if isinstance(capture_session, Session):
             _ = capture_cleanup.callback(capture_session.close)
@@ -3599,6 +3607,7 @@ def views_check(args: Arguments, path: Path, invocation: InProgressCaptureInvoca
 def command_launch(args: Arguments, *,
     hana_shot_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
 ) -> int:
+    warn_detached_launch()
     state, _ = launch(args.port, args.worktree, args.binary, args.purpose, args.owner, scene=args.scene, hana_shot_settings=hana_shot_settings)
     print(json.dumps(state))
     return 0

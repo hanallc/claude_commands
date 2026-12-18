@@ -49,6 +49,9 @@ from scripts.direct import phase_reservation
 from scripts.whoami import agent_accounts
 from scripts.whoami.account import UnknownAccountName, UnreadableAccount, named_account_environment
 
+# The step for an error with no known repair.
+UNKNOWN_ERROR_STEP = "Nate sends this error to the top-level showrunner."
+
 if TYPE_CHECKING:
     from scripts.herdr.worker_panes import AllWorkers, SelectedWorkerRows as WorkerRowSelection
     from scripts.production.worker import RestoreReport
@@ -288,7 +291,7 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
     role = base_kind(row.kind)
     if not is_test_kind(row.kind) or role == "session":
         raise ValueError("profile switches require a continuing test role")
-    if isinstance(row.design_claim, staff.DesignWorkerClaim):
+    if isinstance(row.job_binding, staff.DocumentJobBinding):
         raise ValueError("document jobs keep their launch profile")
     if isinstance(row.code_mode, staff.CodeMode) and settings.kind != "claude":
         raise ValueError("the current Code Mode role requires Claude")
@@ -955,7 +958,7 @@ class BulkReport:
     def detached_row_failure(self, key: str, error: BaseException) -> None:
         status = "stopped" if self.command == "agents stop --all" else "back"
         reason = f"Could not confirm the session is {status}. {_error_reason(error)}"
-        self.issues[key] = FollowUp(self.targets[key], reason, "Nate sends this error to the efficiency unit.", operator=True)
+        self.issues[key] = FollowUp(self.targets[key], reason, UNKNOWN_ERROR_STEP, operator=True)
 
     def log_repair_step(self) -> str:
         error = self.log_error
@@ -973,12 +976,12 @@ class BulkReport:
             with suppress(OSError):
                 blocked = next((parent for parent in self.log.parents if parent.is_file()), None)
             if blocked is None:
-                return "Nate sends this error to the efficiency unit."
+                return UNKNOWN_ERROR_STEP
             repair = f"moves the file at {shlex.quote(str(blocked))} and creates a writable folder at that path"
         elif cause == errno.ENOSPC:
             repair = f"frees space on the filesystem that contains {path}"
         else:
-            return "Nate sends this error to the efficiency unit."
+            return UNKNOWN_ERROR_STEP
         return f"Nate {repair}. Then Nate runs {self.retry} again."
 
     def finish(self, key: str) -> None:
@@ -2031,7 +2034,6 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
             environment = {**names.environment(projected), **environment}
         launch_name = row.name
         if isinstance(idle_restart, IdleAgentRestart) and base_kind(row.kind) == "worker":
-            from scripts.astra.design_roles import PRIVATE_DESIGN_ROOT_ENV
             from scripts.herdr import worker_panes
 
             parent = record.parent_of(row)
@@ -2039,8 +2041,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
                 raise OSError("The worker has no director")
             launch_name = worker_panes.agent_name(parent, row.name)
             source_environment = idle_restart.foreground.process.environment
-            for key in ("HOME", "UNIT_TEAM_ROLE", "UNIT_RUN_DIR", "DESIGN_ROLES_STATE", PRIVATE_DESIGN_ROOT_ENV,
-                        worker_panes.DESIGN_ID_ENV, worker_panes.DESIGN_ROLE_ENV, worker_panes.DESIGN_GENERATION_ENV):
+            for key in ("HOME", "UNIT_TEAM_ROLE", "UNIT_RUN_DIR"):
                 if key in source_environment:
                     environment[key] = source_environment[key]
             if kind == "claude":
@@ -2778,7 +2779,7 @@ def _detach_stop(command: BulkCommand, selected: list[staff.StaffRow], record: s
             else:
                 report.writer = LogWriter.UNKNOWN
                 reason = detail
-                step = "Nate sends this error to the efficiency unit."
+                step = UNKNOWN_ERROR_STEP
         else:
             if not claimed:
                 report.writer = LogWriter.CHILD
@@ -3298,7 +3299,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                 step = _record_retry_step(resume_retry([member]))
             else:
                 reason = f"Could not save the restart record. {_error_reason(error)}"
-                step = "Nate sends this error to the efficiency unit."
+                step = UNKNOWN_ERROR_STEP
             issue = report.issues.get(member)
             report.issues[member] = (FollowUp(report.targets[member], reason, step, operator=True) if issue is None else
                 replace(issue, reason=f"{issue.reason.rstrip('.')}. {reason}", step=f"{issue.step} {step}", operator=True))
@@ -3715,7 +3716,7 @@ def _run_detached_child(action: Callable[[], int], report: BulkReport, log_fd: i
             if code:
                 detail = _error_reason(output.getvalue().strip() or stage).removeprefix("shutdown: ")
                 failure = report.issues.get("") or FollowUp(report.command, detail,
-                    "Nate sends this error to the efficiency unit.", operator=True)
+                    UNKNOWN_ERROR_STEP, operator=True)
             stage = "Could not write the report"
             result_offset = log.tell()
             save_report(log, failure)
@@ -3733,7 +3734,7 @@ def _run_detached_child(action: Callable[[], int], report: BulkReport, log_fd: i
             stage = f"Could not write the log at {report.log}. The command did not start"
             prefix = "\n"
         if report.stop_plan_recorded or result_offset is not None:
-            step = "Nate sends this error to the efficiency unit."
+            step = UNKNOWN_ERROR_STEP
         failure = FollowUp(report.command, f"{stage}. {detail}", step, operator=True)
         try:
             with io.FileIO(log_fd, "wb", closefd=False) as log:

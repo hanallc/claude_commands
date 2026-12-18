@@ -35,7 +35,6 @@ from scripts.lib.groups_file_test_support import checked_groups_file, fixture_gr
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.agents import detached_run_process, detached_runs, restart_support, stop_resume, worker_lifecycle
 from scripts.agents import pane_record
-from scripts.astra import astra_roles
 from scripts.herdr import herdr_types, pane_launch
 from scripts.accounts import accounts, role_map, worker_names
 from scripts.accounts.nix_env_fake import installed_program
@@ -2025,62 +2024,6 @@ class WorkerCommandTests(unittest.TestCase):
                 self.assertNotIn(opened.pane, self.fixture.world.locations)
                 self.assertEqual(errors.getvalue(), "")
 
-    def test_held_astra_dispatch_skips_an_inherited_ended_run(self) -> None:
-        parent = self.fixture.parent
-        ended = self.run_dir.with_name("a-ended")
-        ended.mkdir()
-        ended_state = ended / unit_runs.STATE_FILE
-        earlier = self.fixture.worker("earlier-reviewer")
-        _ = ended_state.write_text(json.dumps({unit_runs.OWNER_FIELD: parent.id, "status": "completed", "finished_at": 1,
-            "pass": {earlier.name: {"worker_id": earlier.id, "instance_id": "earlier-pass", "status": "completed"}}}))
-        before = ended_state.read_bytes()
-        _ = staff.set_run(parent.id, staff.OpenRun(ended))
-        idle = self.fixture.worker("idle-reviewer")
-        router = PaneCommandRouter()
-        router.setup(self, self.fixture.root)
-
-        arguments = ["--role", "review", "--target", "durable-design-role", "--policy", "astra-reviewer",
-            "--parent", str(parent.id), "--to", "held-reviewer", "--phase", "8", "--session-dir", str(self.run_dir),
-            "--prompt", str(self.prompt), "--reply-file", str(self.reply)]
-        environment = dict(os.environ, UNIT_RUN_DIR=str(ended), ROSTER_RUN_ROOT=str(self.run_dir.parent))
-        with self.fixture.world.process_starts():
-            result = invoke_cli(assign, assign.main, arguments, environment, self.fixture.root)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "submitted")
-        self.assertEqual(self.fixture.world.requests[-1][2]["UNIT_RUN_DIR"], str(self.run_dir))
-        reviewer, = (row for row in staff.find(kind="worker", parent=parent.id) if row.name == "held-reviewer")
-        self.assertEqual(worker_panes.worker_pass(reviewer, self.run_dir)["status"], "active")
-        with patch.dict(os.environ, environment):
-            directories = worker_panes.worker_run_directories(staff.snapshot())
-            self.assertEqual(worker_panes.worker_run(earlier), ended)
-        self.assertEqual(directories.by_worker[idle.id][0], self.run_dir)
-        self.assertEqual(directories.by_worker[earlier.id][0], ended)
-        self.assertEqual(ended_state.read_bytes(), before)
-
-    def test_held_astra_dispatch_uses_the_explicit_run_when_two_runs_are_open(self) -> None:
-        parent = self.fixture.parent
-        run = self.run_dir.with_name("z-explicit")
-        run.mkdir()
-        _ = (run / unit_runs.STATE_FILE).write_bytes((self.run_dir / unit_runs.STATE_FILE).read_bytes())
-        ended = self.run_dir.with_name("a-ended")
-        ended.mkdir()
-        _ = (ended / unit_runs.STATE_FILE).write_text(json.dumps({unit_runs.OWNER_FIELD: parent.id,
-            "status": "completed", "finished_at": 1}))
-        router = PaneCommandRouter()
-        router.setup(self, self.fixture.root)
-
-        arguments = ["--role", "review", "--target", "durable-design-role", "--policy", "astra-reviewer",
-            "--parent", str(parent.id), "--to", "held-reviewer", "--phase", "8", "--session-dir", str(run),
-            "--prompt", str(self.prompt), "--reply-file", str(self.reply)]
-        environment = dict(os.environ, UNIT_RUN_DIR=str(ended), ROSTER_RUN_ROOT=str(run.parent))
-        with self.fixture.world.process_starts():
-            result = invoke_cli(assign, assign.main, arguments, environment, self.fixture.root)
-
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.fixture.world.requests[-1][2]["UNIT_RUN_DIR"], str(run))
-        reviewer, = staff.snapshot().find(kind="worker", parent=parent.id)
-        self.assertEqual(worker_panes.worker_pass(reviewer, run)["status"], "active")
-
     def test_dispatch_restarts_a_worker_from_another_run(self) -> None:
         opened = self.opened()
         world = self.fixture.world
@@ -2134,48 +2077,6 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertIn("run is not owned by", errors.getvalue())
         self.assertEqual(self.fixture.world.launches, [])
         self.assertEqual(self.agent.submitted, [])
-
-    def test_durable_launch_refuses_a_run_owned_by_another_parent(self) -> None:
-        parent = self.fixture.parent
-        foreign = staff.snapshot().parent_of(parent)
-        assert foreign is not None
-        run = self.run_dir.with_name("foreign-review")
-        run.mkdir()
-        state = unit_runs.read_run_fields(self.run_dir)
-        _ = (run / unit_runs.STATE_FILE).write_text(json.dumps({**state, unit_runs.OWNER_FIELD: foreign.id}))
-        target = worker_panes.DurableDesignRole(parent.id, staff.WorkerName.parse("held-reviewer"),
-                                              "astra-reviewer", worker_panes.DispatchRun(run))
-        result = worker.launch(target, worker_panes.launch_policy(target.role))
-
-        self.assertEqual(result, worker_panes.AdmissionRefused(f"{run}: the run is not owned by {parent.id}"))
-        self.assertEqual(self.fixture.world.launches, [])
-
-    def test_durable_launch_refuses_an_ended_run(self) -> None:
-        parent = self.fixture.parent
-        run = self.run_dir.with_name("ended-review")
-        run.mkdir()
-        state = unit_runs.read_run_fields(self.run_dir)
-        _ = (run / unit_runs.STATE_FILE).write_text(json.dumps({**state, "status": "completed", "finished_at": 1}))
-        target = worker_panes.DurableDesignRole(parent.id, staff.WorkerName.parse("held-reviewer"),
-                                              "astra-reviewer", worker_panes.DispatchRun(run))
-        result = worker.launch(target, worker_panes.launch_policy(target.role))
-
-        self.assertEqual(result, worker_panes.AdmissionRefused(f"{run}: the run has ended dispatch admission"))
-        self.assertEqual(self.fixture.world.launches, [])
-
-    def test_durable_launch_refuses_a_run_without_an_owner(self) -> None:
-        parent = self.fixture.parent
-        run = self.run_dir.with_name("ownerless-review")
-        run.mkdir()
-        state = unit_runs.read_run_fields(self.run_dir)
-        del state[unit_runs.OWNER_FIELD]
-        _ = (run / unit_runs.STATE_FILE).write_text(json.dumps(state))
-        target = worker_panes.DurableDesignRole(parent.id, staff.WorkerName.parse("held-reviewer"),
-                                              "astra-reviewer", worker_panes.DispatchRun(run))
-        result = worker.launch(target, worker_panes.launch_policy(target.role))
-
-        self.assertEqual(result, worker_panes.AdmissionRefused(f"{run}: the run is not owned by {parent.id}"))
-        self.assertEqual(self.fixture.world.launches, [])
 
     def test_explicit_start_keeps_working_worker_on_policy_and_family_changes(self) -> None:
         for family in ("codex", "claude"):
@@ -2389,34 +2290,71 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertIn("DONE ", self.reply.read_text())
         self.assertEqual((self.prompt.read_bytes(), self.prompt.stat().st_mtime_ns), before)
         self.assertNotIn("--until", self.agent.submitted[0][1])
-        for summary in ("", str(self.run_dir / "durable-reply.md")):
-            with self.subTest(durable_summary=summary):
-                name = "reviewer-default" if not summary else "reviewer-summary"
-                identities: list[str] = []
-                for round_number in (1, 2):
-                    prompt = self.prompt.with_name(f"{name}-{round_number}.md")
-                    atomic_file.write_text_atomic(prompt, f"Review round {round_number}.")
-                    destination = Path(summary).with_name(f"reply-{name}-{round_number}.md") if summary else prompt.with_name(prompt.stem + "_reply.txt")
-                    args = assign.Arguments(target="durable-design-role", parent=str(self.fixture.parent.id),
-                        to=name, policy="astra-reviewer", prompt=str(prompt), reply_file=str(destination) if summary else "",
-                        session_dir=str(self.run_dir), phase="8")
-                    router = PaneCommandRouter()
-                    with (patch.object(subprocess, "run", side_effect=router.run),
-                          patch.object(sys, "argv", ["assign.py", "--prompt", str(prompt)])):
-                        self.assertIs(assign.execute_durable(args), worker.DispatchSubmission.SUBMITTED)
-                    pane = self.agent.submitted[-1][0]
-                    row = self.agent.row(pane)
-                    identities.append(row.current_session)
-                    self.assertEqual(router.recorder_commands, [])
-                    self.assertFalse(destination.exists())
-                    self.assertEqual(worker_panes.worker_pass(row, self.run_dir)["status"], "active")
-                    self.assertEqual(self.finish(name), turn_end.TurnOutcome.DONE)
-                    self.assertIn(self.agent.final, destination.read_text())
-                    self.assertTrue(progress_history.reply_completed(self.run_dir, destination))
-                    self.assertEqual(worker_panes.worker_pass(row, self.run_dir)["status"], "completed")
-                    self.assertEqual(staff.snapshot().by_id(row.id), row)
-                    self.assertNotIn(pane, self.fixture.world.locations)
-                self.assertEqual(identities[0], identities[1])
+
+    def test_no_initial_transcript_needs_no_compaction(self) -> None:
+        current = self.opened("compact-new")
+        with patch.object(worker_admission, "transcript_source", side_effect=ValueError("no source transcript found")):
+            plan = worker._compaction_plan(current.row)  # pyright: ignore[reportPrivateUsage]
+            self.assertIs(plan, worker.CompactionNotRequired.SKIP)
+
+    def test_dispatch_checks_the_token_limit_again_after_the_wait(self) -> None:
+        current = self.opened("compact-growth")
+        backend = staff.backend(current.row)
+        assert isinstance(backend, staff.CodexBackend)
+        source = worker_admission.transcript_source(current.row, backend)
+
+        def record_usage(tokens: int) -> None:
+            with source.open("a") as stream:
+                _ = stream.write(json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {
+                    "last_token_usage": {"input_tokens": tokens, "cached_input_tokens": 0, "output_tokens": 0}}}}) + "\n")
+
+        record_usage(43000)
+        self.agent.compact_proof = "absent"
+        wait = self.fixture.world.wait_turn_end
+
+        def finish_turn(pane: str, timeout_ms: int) -> herdr.ObservedAgentState | herdr.WaitTimedOut:
+            if pane not in self.agent.compacting:
+                record_usage(43001)
+                with source.open("a") as stream:
+                    _ = stream.write('{"type":"event_msg","payload":{"type":"item_started","item":{"type":"contextCompaction"}}}\n')
+            return wait(pane, timeout_ms)
+
+        with (worker_panes.worker_id_lock(current.row.id), redirect_stderr(io.StringIO()) as errors,
+              patch.object(self.fixture.world, "wait_turn_end", side_effect=finish_turn)):
+            result = worker.dispatch_turn(self.fixture.parent.id, replace(current, status=herdr.AgentStatus.WORKING),
+                self.fixture.world, "End your final reply with DONE growth", "growth", run=self.run_dir,
+                instance_id="growth", before_input=lambda _row: worker_panes.CloseAllowed())
+        self.assertEqual(result, worker.ExitCode.REFUSED)
+        self.assertIn("compaction has no transcript proof", errors.getvalue())
+        self.assertEqual(self.agent.submitted, [])
+        self.assertEqual(self.agent.compactions, [(current.pane, 0)])
+
+    def test_direct_compaction_keeps_the_requirement_after_the_receipt_check(self) -> None:
+        for change in ("missing", "shorter"):
+            with self.subTest(change=change):
+                current = self.opened("compact-" + change)
+                backend = staff.backend(current.row)
+                assert isinstance(backend, staff.CodexBackend)
+                source = worker_admission.transcript_source(current.row, backend)
+                with source.open("a") as stream:
+                    _ = stream.write(json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {
+                        "last_token_usage": {"input_tokens": 43001, "cached_input_tokens": 0, "output_tokens": 0}}}}) + "\n")
+
+                def change_after_receipt(_row: staff.StaffRow) -> worker_panes.CloseAllowed:
+                    if change == "missing":
+                        source.unlink(missing_ok=True)
+                    else:
+                        _ = source.write_text('{"type":"event_msg","payload":{"type":"item_started","item":{"type":"contextCompaction"}}}\n')
+                    return worker_panes.CloseAllowed()
+
+                with worker_panes.worker_id_lock(current.row.id), redirect_stderr(io.StringIO()) as errors:
+                    result = worker.dispatch_turn(self.fixture.parent.id, current, self.fixture.world,
+                        "End your final reply with DONE lost-proof", "lost-proof", run=self.run_dir,
+                        instance_id="lost-proof", before_input=change_after_receipt)
+                self.assertEqual(result, worker.ExitCode.REFUSED)
+                self.assertIn("no prompt sent", errors.getvalue())
+                self.assertEqual(self.agent.submitted, [])
+                self.assertEqual(self.agent.compactions, [])
 
     def test_compaction_proof_precedes_the_dispatch_prompt(self) -> None:
         class CompactionClock:
@@ -2527,6 +2465,7 @@ class WorkerCommandTests(unittest.TestCase):
         for outcome in ("new worker", "old helper arguments", "helper import failure", "exit zero without a byte",
                         "missing startup deadline", "failure before input", "failure after input",
                         "receipt with failed confirmation", "compacted", "timeout with proof", "no proof", "timeout", "no receipt", "first staff read",
+                        "prior start", "start only", "completed item", "missing transcript", "short transcript", "lower count",
                         "hook write",
                         "reply write", "notice failure", "attached", "admission waits for dispatch",
                         "live detached run", "busy twice", "confirmed before notice", "replaced before notice",
@@ -2548,6 +2487,9 @@ class WorkerCommandTests(unittest.TestCase):
                     _ = stream.write(json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {
                         "last_token_usage": {"input_tokens": 43000 if outcome == "attached" else 43001,
                                              "cached_input_tokens": 0, "output_tokens": 0}}}}) + "\n")
+                    if outcome == "prior start":
+                        _ = stream.write(json.dumps({"type": "event_msg", "payload": {
+                            "type": "item_started", "item": {"type": "contextCompaction"}}}) + "\n")
                 if outcome == "missing startup deadline":
                     config = self.fixture.root / "conf/direct.conf"
                     original = config.read_text()
@@ -2590,7 +2532,17 @@ class WorkerCommandTests(unittest.TestCase):
                 wait_turn_end = self.fixture.world.wait_turn_end
 
                 def finish_compaction(pane: str, timeout_ms: int) -> herdr.ObservedAgentState | herdr.WaitTimedOut:
-                    if outcome == "timeout":
+                    if outcome in {"start only", "completed item"}:
+                        event = "item_started" if outcome == "start only" else "item_completed"
+                        with source.open("a") as stream:
+                            _ = stream.write(json.dumps({"type": "event_msg", "payload": {
+                                "type": event, "item": {"type": "contextCompaction"}}}) + "\n")
+                        self.agent.compact_inputs[pane] = ""
+                        _ = wait_turn_end(pane, timeout_ms)
+                        if outcome == "completed item":
+                            order.append("compacted")
+                        return herdr.WaitTimedOut()
+                    if outcome in {"timeout", "prior start"}:
                         return herdr.WaitTimedOut()
                     if outcome == "run starts during compaction":
                         live_runs.enter_context(pane_fixtures.live_detached_run(self.run_dir, current.row))
@@ -2636,6 +2588,12 @@ class WorkerCommandTests(unittest.TestCase):
                     self.assertIn("compaction runs detached; the prompt follows", output.getvalue())
                     self.assertIsInstance(progress_history.active_dispatch(current.row.id, self.run_dir), progress_history.ActiveDispatch)
                     order.append("returned")
+                    if outcome == "short transcript":
+                        _ = source.write_text('{"type":"event_msg","payload":{"type":"item_started","item":{"type":"contextCompaction"}}}\n')
+                    if outcome == "lower count":
+                        with source.open("a") as stream:
+                            _ = stream.write(json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {
+                                "last_token_usage": {"input_tokens": 1, "cached_input_tokens": 0, "output_tokens": 0}}}}) + "\n")
                     if outcome in ("confirmed before uncertainty notice", "pass replaced after read failure"):
                         pending = worker_panes.worker_pass(current.row, self.run_dir)
                         completion_id = progress_history.dispatch_delivery(pending).completion_id
@@ -3083,6 +3041,17 @@ class WorkerCommandTests(unittest.TestCase):
                         return read_confirmation(run, instance, completion)
 
                     with ExitStack() as failures:
+                        if outcome == "missing transcript":
+                            _ = failures.enter_context(patch.object(worker, "dispatch_receipt",
+                                return_value=worker.DispatchNotSubmitted()))
+                            lookup = failures.enter_context(patch.object(worker_admission, "transcript_source",
+                                wraps=worker_admission.transcript_source))
+
+                            def missing_once(*_args: object) -> Path:
+                                lookup.side_effect = None
+                                raise ValueError("no source transcript found")
+
+                            lookup.side_effect = missing_once
                         if outcome == "first staff read":
                             _ = failures.enter_context(patch.object(staff, "snapshot", side_effect=staff_read))
                         if outcome == "hook write":
@@ -3099,7 +3068,22 @@ class WorkerCommandTests(unittest.TestCase):
                         if outcome == "reply write":
                             _ = failures.enter_context(patch.object(worker, "save_reply", side_effect=OSError("reply write failed")))
                         code = worker.main(commands[0][2:])
-                if outcome in {"compacted", "timeout with proof"}:
+                if outcome == "missing transcript":
+                    self.assertEqual(len(self.agent.submitted), before)
+                    self.assertEqual(len(self.agent.compactions), compacted)
+                    self.assertEqual(code, worker.ExitCode.REFUSED)
+                    self.assertEqual(errors.getvalue().splitlines(), [
+                        f"{current.row.name}: compaction failed: no source transcript found; no prompt sent"])
+                if outcome in {"prior start", "start only"}:
+                    self.assertEqual(len(self.agent.submitted), before)
+                    self.assertEqual(code, worker.ExitCode.REFUSED)
+                    self.assertEqual(len(errors.getvalue().splitlines()), 1)
+                    self.assertIn("compaction did not finish", errors.getvalue())
+                if outcome == "short transcript":
+                    self.assertEqual(code, worker.ExitCode.REFUSED)
+                    self.assertIn("shorter", errors.getvalue())
+                    self.assertEqual(len(self.agent.compactions), compacted)
+                if outcome in {"compacted", "timeout with proof", "completed item", "lower count"}:
                     self.assertEqual(code, worker.ExitCode.OK)
                     self.assertEqual(order, ["returned", "compacted", "prompt"])
                     self.assertEqual(len(self.agent.submitted), before + 1)
@@ -3126,7 +3110,13 @@ class WorkerCommandTests(unittest.TestCase):
                         self.assertEqual(len(self.agent.notices), notices_before + 1)
                         self.assertIn("error", self.agent.notices[-1])
                     else:
-                        self.assertEqual(len(self.agent.notices), notices_before + 1)
+                        if outcome == "short transcript":
+                            self.assertEqual(len(self.agent.notices), notices_before + 2, self.agent.notices[notices_before:])
+                            self.assertIn("error", self.agent.notices[notices_before])
+                            self.assertIn("kept pane", self.agent.notices[-1])
+                            self.assertEqual(len(self.agent.submitted), before)
+                            continue
+                        self.assertEqual(len(self.agent.notices), notices_before + 1, errors.getvalue())
                         self.assertIn("error", self.agent.notices[-1])
                     if outcome == "recover first confirmation failure":
                         self.assertEqual(code, worker.ExitCode.UNCERTAIN)
@@ -3549,7 +3539,8 @@ class WorkerCommandTests(unittest.TestCase):
             code = worker.finish_dispatch(parent, opened.row.id, self.run_dir, instance, second_id)
 
         dispatch.assert_called_once_with(parent, opened, self.fixture.world, second.line, second_id,
-                                         run=self.run_dir, instance_id=instance, before_input=ANY, on_submission=ANY)
+                                         run=self.run_dir, instance_id=instance, before_input=ANY,
+                                         compact_offset=None, on_submission=ANY)
         self.assertTrue(callable(cast(object, dispatch.call_args.kwargs["before_input"])))
         self.assertTrue(callable(cast(object, dispatch.call_args.kwargs["on_submission"])))
         self.assertEqual(code, worker.ExitCode.REFUSED)
@@ -8791,9 +8782,7 @@ class WorkerCommandTests(unittest.TestCase):
         for pending in ("finished and delivered", "legacy finish at the preceding second"):
             with self.subTest(pending=pending):
                 self.check_end_with_delivered_result(pending)
-        for failure in ("notice send fails", "role release fails"):
-            with self.subTest(failure=failure):
-                self.check_end_retries_completion(failure)
+        self.check_end_retries_completion()
         with self.subTest(pending="delivered STOPPED notice after restore"):
             self.check_end_after_delivered_stop(late_done=False)
         with self.subTest(pending="verified late DONE after restore"):
@@ -8947,38 +8936,33 @@ class WorkerCommandTests(unittest.TestCase):
         self.assertNotIn(pane, self.fixture.world.locations)
         self.assertIs(worker_lifecycle.read_json_object(path).get("completion_pending"), False)
 
-    def check_end_retries_completion(self, failure: str) -> None:
-        role_failure = failure == "role release fails"
+    def check_end_retries_completion(self) -> None:
         parent = self.fixture.parent.id
-        name = staff.WorkerName.parse("held-role" if role_failure else "pending-notice")
-        role = "private-role" if role_failure else ""
+        name = staff.WorkerName.parse("pending-notice")
         self.agent.finish_after = 1
-        actions = progress_history.CompletionActions(held_role=role)
         self.assertIs(worker.dispatch(parent, name, "impl", self.prompt,
             session_dir=self.run_dir, slot="impl", phase="8", kind="impl",
-            launcher_command=["assign.sh"], reply=self.reply, completion_actions=actions),
+            launcher_command=["assign.sh"], reply=self.reply),
             worker.DispatchSubmission.SUBMITTED)
         pane, _ = self.agent.submitted[-1]
         row = self.agent.row(pane)
         self.agent.complete(pane)
-        if not role_failure:
-            self.agent.notice_failures = 1
+        self.agent.notice_failures = 1
         notices = len(self.agent.notices)
-        with (patch.object(astra_roles, "release", side_effect=(OSError("role release failed"), None)) as release,
+        with (
               patch.object(sessions, "session_liveness", return_value=sessions.SessionNotLive()),
               patch("scripts.production.staff_sources.require_worker_stopped"),
               redirect_stderr(io.StringIO()) as errors):
             self.assertEqual(worker.end(parent, name), worker.ExitCode.KEPT)
-            self.assertIn("role release failed" if role_failure else "director message failed", errors.getvalue())
+            self.assertIn("director message failed", errors.getvalue())
             self.assertIsNotNone(staff.by_id(row.id))
-            self.assertEqual(pane in self.fixture.world.locations, not role_failure)
+            self.assertIn(pane, self.fixture.world.locations)
             passed = worker_panes.worker_pass(row, self.run_dir)
             self.assertEqual(passed["status"], "completed")
             completion = progress_history.hook_completion(passed)
             assert isinstance(completion, progress_history.HookCompletion)
             self.assertFalse(completion.finished)
             self.assertEqual(worker.end(parent, name), worker.ExitCode.OK)
-            self.assertEqual(release.call_args_list, [call(role), call(role)] if role_failure else [])
         self.assertIsNone(staff.by_id(row.id))
         self.assertNotIn(pane, self.fixture.world.locations)
         self.assertEqual(sum(": done; reply " in notice for notice in self.agent.notices[notices:]), 1)

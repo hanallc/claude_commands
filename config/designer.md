@@ -1,6 +1,6 @@
 # Astra designer
 
-Writes the assigned design and revises it in the same thread. Answers each
+Writes the assigned design. Answers each
 finding with a change or a cited disagreement.
 
 Does not accept its design, implement the feature, edit unassigned files,

@@ -32,7 +32,7 @@ import zlib
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.buildlog import store
 from scripts.hana_shot import hana_shot
-from scripts.lib import conf, process_group, process_start
+from scripts.lib import conf, process_group, process_start, process_stop
 from scripts.lib import scratch as scratch_folders
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -526,6 +526,7 @@ class HanaShotTest(BuildLogIsolatedTest):
             environment.update(interpreter_cache_environment(cache_home))
         for name in ("CLAUDE_SESSION_ID", "CODEX_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"):
             _ = environment.pop(name, None)
+        _ = environment.pop(process_stop.DETACHED_SLICE_ENV, None)
         if session_variables is not None:
             environment.update(session_variables)
         return environment
@@ -1775,6 +1776,63 @@ class PortGuardTests(HanaShotTest):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"camera  entity:{CAMERA_ENTITY}", result.stdout)
         self.assertTrue(self.fake.calls)
+
+    def test_detached_launch_warns_once_and_runs(self) -> None:
+        output = self.scratch / "shot.png"
+        state = {"pid": 424242, "port": self.port}
+        warning = "hana_shot: this Hana ends when the detached run ends. To keep Hana open, run launch from your session."
+        for command in (["launch"], ["shot", "--launch", "--mode", "home", "--out", str(output)]):
+            with (
+                self.subTest(command=command),
+                mock.patch.object(hana_shot, "launch", return_value=(state, mock.Mock())) as launch,
+                mock.patch.object(hana_shot, "shutdown") as shutdown,
+            ):
+                result = self.run_script(
+                    *command, "--port", str(self.port), "--purpose", "test launch",
+                    session_variables={process_stop.DETACHED_SLICE_ENV: "builds-detached-test.slice"},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr.splitlines().count(warning), 1, result.stderr)
+                launch.assert_called_once()
+                shutdown.assert_not_called()
+                if command[0] == "launch":
+                    self.assertEqual(json.loads(result.stdout), state)
+                else:
+                    self.assertTrue(output.is_file())
+
+    def test_detached_shot_can_launch_and_stop_hana(self) -> None:
+        output = self.scratch / "shot.png"
+        folder = self.scratch / "launch"
+        folder.mkdir()
+        process = mock.Mock()
+        with (
+            mock.patch.object(hana_shot, "launch", return_value=({"scratch": str(folder)}, process)) as launch,
+            mock.patch.object(hana_shot, "shutdown") as shutdown,
+        ):
+            result = self.run_script(
+                "shot", "--launch", "--shutdown", "--mode", "home", "--out", str(output),
+                "--port", str(self.port), "--purpose", "test launch",
+                session_variables={process_stop.DETACHED_SLICE_ENV: "builds-detached-test.slice"},
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("detached run", result.stderr)
+        launch.assert_called_once()
+        self.assertTrue(output.is_file())
+        shutdown.assert_called_once()
+        self.assertEqual(shutdown.call_args.args, (self.port, process))
+
+    def test_attached_launch_keeps_hana_open(self) -> None:
+        state = {"pid": 424242, "port": self.port}
+        with (
+            mock.patch.object(hana_shot, "launch", return_value=(state, mock.Mock())) as launch,
+            mock.patch.object(hana_shot, "shutdown") as shutdown,
+        ):
+            result = self.run_script("launch", "--port", str(self.port), "--purpose", "test launch")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), state)
+        self.assertNotIn("detached run", result.stderr)
+        launch.assert_called_once()
+        shutdown.assert_not_called()
 
     def test_launch_command_without_purpose_names_the_required_flag(self) -> None:
         result = self.run_script("launch", "--port", "15797")

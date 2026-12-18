@@ -3350,8 +3350,10 @@ def copy_tree(
         identity = controller.claim_identity
         if not isinstance(identity, claim_state.ClaimIdentity):
             raise ValueError("a fixed source transfer needs an exact claim")
+        receipt = fixed_folder_record(identity, request.target, controller.claim_scope_key)
         receiver_setup = (dispatch_fence_setup(identity, request.target, controller.claim_scope_key)
-                          + INHERIT_DISPATCH_FENCE)
+                          + INHERIT_DISPATCH_FENCE
+                          + f"export {floor_claims.FIXED_RECEIVE_RECEIPT}={remote_home_path(str(receipt.path))}\n")
     mirror = request_remote_folder(config, request, repository)
     try:
         with mirror_exclude_file(ignored) as exclude_path:

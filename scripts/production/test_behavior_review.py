@@ -39,7 +39,6 @@ from scripts.review_links import answer_sources, list_draft, question_record, re
 
 
 CLEAR_REPLY = '[{"test":"test_fixture.py::test_move","finding":"none"}]'
-REVIEWER = "fixture-reviewer"
 MOVE_QUOTE = "Move at once. Use scripts/direct/assign.py to restart the work."
 MOVE_REQUEST = "Wait for the running step."
 MOVE_REASON = "The change makes the move wait for the current step."
@@ -80,7 +79,6 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.environment["SHOWRUNNER_STATE_DIR"] = str(self.root / "showrunner")
-        self.environment["ASTRA_ROLES_STATE"] = str(self.root / "astra-roles")
         config = self.root / "config"
         _ = write_config_fixture(config / "console.conf", f"page.list.owner={self.keeper.id}\n")
         _ = (config / "prompt_ledger.conf").write_text(
@@ -274,6 +272,40 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         self.assertIn("no valid proof", self.cli("check", *args)[1])
         self.assertEqual(self.cli("status", "--key", key), refusal)
 
+    def test_evidence_reads_newest_transcripts_until_the_byte_limit(self) -> None:
+        args, _ = self.changed_range()
+        change = behavior_check.GitRange(self.repo, args[3], args[5])
+        tests = behavior_check.changed_tests(change)
+        assert isinstance(tests, behavior_check.ChangedTests)
+        part = behavior_review.ReviewPart(tests.tests, "", b"")
+        _ = self.write(self.root / "config/production.conf", "# whole: 1..\nreview_part_bytes=512\n")
+        old = self.write(self.home / ".claude/projects/a.jsonl", "")
+        new = self.write(self.home / ".claude/projects/z.jsonl", "")
+        os.utime(old, (1, 1))
+        words = nate_turns.NateWords("move " + "é" * 512, datetime.now(timezone.utc))
+        with (mock.patch.object(transcripts, "config_dirs", return_value=[self.home / ".claude"]),
+              mock.patch.object(behavior_request, "source_words", return_value=[words]) as read):
+            _ = behavior_review.prepare_review_evidence(change, part, self.folder, part.instructions)
+        read.assert_called_once_with(new.resolve())
+        evidence = (self.folder / "user-transcripts.txt").read_bytes()
+        self.assertIn(str(new).encode(), evidence)
+        self.assertIn(len(evidence), (511, 512))
+        self.assertIn("move", evidence.decode())
+
+    def test_review_skips_a_transcript_that_disappears_before_sorting(self) -> None:
+        args, _ = self.changed_range()
+        change = behavior_check.GitRange(self.repo, args[3], args[5])
+        tests = behavior_check.changed_tests(change)
+        assert isinstance(tests, behavior_check.ChangedTests)
+        part = behavior_review.ReviewPart(tests.tests, "", b"")
+        saved = self.transcript(self.typed_turn("Move at once."))
+        missing = saved.with_name("missing.jsonl")
+        with mock.patch.object(transcripts, "distinct_files", return_value=[missing, saved]):
+            _ = behavior_review.prepare_review_evidence(change, part, self.folder, part.instructions)
+        evidence = (self.folder / "user-transcripts.txt").read_text()
+        self.assertIn("Move at once.", evidence)
+        self.assertNotIn(str(missing), evidence)
+
     def split_range(self, shared_text: str) -> tuple[list[str], str]:
         config = self.root / "config"
         _ = self.write(config / "production.conf", "# whole: 1..\nreview_part_bytes=2400\n")
@@ -339,9 +371,6 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
     def test_split_review_reopens_only_the_part_whose_open_failed(self) -> None:
         args, key = self.split_range("VALUE = 'new'\n")
         attempts: dict[str, list[Path]] = {}
-        running = process_start.process_start(os.getpid())
-        assert isinstance(running, process_start.Started)
-        self.reviewer_process(running.start)
 
         def review_part(reply: Path, _prompt: str, _log: Path, **_options: object) -> int:
             folder = reply.parent
@@ -350,8 +379,7 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
             part_attempts.append(folder)
             if test_file == "test_second.py" and len(part_attempts) == 1:
                 return 2
-            record = {"status": "active", "delivery": {"actions": {"held_role": REVIEWER}}}
-            _ = self.write(pass_record.state_path(folder), json.dumps({"pass": {"review": record}}))
+            self.pass_status("active", folder)
             return worker.DispatchSubmission.SUBMITTED
 
         with (mock.patch.object(astra_review, "review_attempt_folder", side_effect=lambda: Path(mkdtemp(dir=self.root))),
@@ -807,9 +835,6 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
             code, output = self.cli("run", *args)
             self.assertEqual(code, 1, output)
             self.assertEqual(behavior_check.read_record(key), behavior_check.NoReview.MISSING)
-            running = process_start.process_start(os.getpid())
-            assert isinstance(running, process_start.Started)
-            self.reviewer_process(running.start)
             self.pass_status("active")
             self.assertIn("waits for the independent review", self.cli("run", *args)[1])
             self.pass_status("completed")
@@ -890,28 +915,27 @@ class BehaviorReviewTests(ScriptRepositoryTestCase):
         self.assertEqual(behavior_check.read_record(key), behavior_check.Clear(self.folder / "completed-reply.txt"))
         self.assertEqual((self.folder / "completed-reply.txt").read_text(), reply)
 
-    def pass_status(self, status: str) -> None:
-        record = {"status": status, "delivery": {"actions": {"held_role": REVIEWER}}}
-        _ = self.write(pass_record.state_path(self.folder), json.dumps({"pass": {"review": record}}))
-
-    def reviewer_process(self, start: str) -> None:
-        path = Path(self.environment["ASTRA_ROLES_STATE"]) / f"{REVIEWER}.json"
-        _ = self.write(path, json.dumps({"staff_id": REVIEWER, "pid": os.getpid(), "pid_start": start}))
+    def pass_status(self, status: str, folder: Path | None = None) -> None:
+        folder = folder or self.folder
+        if status == "active":
+            running = process_start.process_start(os.getpid())
+            assert isinstance(running, process_start.Started)
+            _ = self.write(folder / "reviewer-process", f"{os.getpid()} {running.start}\n")
+        record = {"status": status}
+        _ = self.write(pass_record.state_path(folder), json.dumps({"pass": {"review": record}}))
 
     def test_a_dead_reviewer_or_reused_pid_allows_a_new_dispatch(self) -> None:
         args, key = self.changed_range()
         pointer = behavior_check.record_path(key).with_suffix(".run")
         prior = self.root / "prior-review"
         normal_folder = self.folder
-        self.reviewer_process("original-start")
+        self.pass_status("active", prior)
+        _ = self.write(prior / "reviewer-process", f"{os.getpid()} original-start\n")
         self.reply(CLEAR_REPLY)
         for observed in (process_start.Gone(), process_start.Zombie("original-start"),
                          process_start.Started("different-start")):
             with self.subTest(observed=type(observed).__name__):
                 _ = self.write(pointer, f"{prior}\n")
-                self.folder = prior
-                self.pass_status("active")
-                self.folder = normal_folder
                 with (mock.patch.object(process_start, "process_start", return_value=observed) as process,
                       mock.patch.object(astra_review, "run_review", return_value=0) as runner):
                     self.assertEqual(self.cli("run", *args), (0, f"{key} clear\n"))

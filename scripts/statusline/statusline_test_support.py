@@ -74,7 +74,7 @@ def fixture_colors(path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     _ = path.write_text(
         "role.showrunner=purple\nrole.unit-director=yellow\nrole.worker=#ff04a3\n"
-        + "role.producer=#90fe42\nrole.astra-designer=mauve\nrole.astra-reviewer=bright-green\n"
+        + "role.producer=#90fe42\n"
         + "account.claude1=#53d5fd\naccount.claude2=#cd54f2\naccount.claude3=#ffc800\n"
         + "account.claude4=#ff8700\naccount.claude5=#19d772\naccount.codex1=#ff1261\naccount.codex2=#4bf331\n"
         + "counts.questions=bright-red\ncounts.proposals=purple\ncounts.adhoc_items=pink\n"

@@ -15,7 +15,7 @@ The hierarchy connects the user's product choices to work in separate repository
 | Showrunner | Coordinates units, resolves dependencies, integrates checkpoints, and presents user decisions. | `commands/showrunner/produce.md` |
 | Unit director | Defines assignments, dispatches workers, checks results, and prepares checkpoints. | `commands/unit/direct.md` |
 | Worker | Changes or inspects its assigned files through a native Claude or Codex conversation. | [Worker lifecycle](long-lived-workers.md) |
-| Held designer or reviewer | Serves one design through a fixed staff identity and an explicit binding. | `scripts/astra/design_roles.py` |
+| Designer or reviewer | Runs one fresh document job for a caller. | `scripts/production/document_job.py` |
 
 Morty, brain, and dwight have staff kind `producer` and no parent.
 They remain individual operators; their shared kind defines management.
@@ -99,7 +99,7 @@ A pending command result keeps the assignment active.
 Normal DONE closure retains the staff row and native conversation.
 The next assignment resumes that conversation in a new pane.
 An explicit worker end can retire the row.
-A managed design completion can end its worker and release its held role.
+Document job cleanup saves the result and retires the temporary worker.
 Closure uses pane and terminal identity. It does not wait for foreground process cleanup.
 Unknown pane ownership produces a retained-pane diagnostic.
 

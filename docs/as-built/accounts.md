@@ -541,7 +541,10 @@ The file holds the request ID and the account or group.
 The move checks each selected member under the native lock.
 This check includes group members that appear to be on the target.
 A member on the target clears its pending file.
-A busy lock makes an automatic move report the row as pending.
+An automatic move starts free rows first. At `move.stuck_seconds`, it sends SIGTERM to the confirmed holder of a busy row.
+It can interrupt a job that still makes progress, such as the check of the session tabs during a producer start.
+It sends SIGKILL if the same job still holds the row after the grace period.
+A row that another move marks as moving can return **not moved** at once.
 A user command waits for the row, and at its limit it prints a fresh `batch --target` command for an explicit target.
 For a group request, it prints `batch --group` so the batch reads the current group target under the session lock.
 `retry` can run only a saved request.
@@ -592,8 +595,8 @@ The refusal watcher skips members whose staff rows are busy.
 The watcher resolves refusing owners from the staff authority and live registry records.
 The watcher reads the staff authority only if a refusing session has an account and stops if that read fails.
 The owner lookup checks the PID and start time and skips the account inventory.
-An automatic move does not wait for a busy row; that member's move fails at once.
-The next refusal pass after the row is free moves that member to the group account.
+If a job takes a row lock after discovery, the automatic batch moves the free rows first.
+It retries each busy row in the same batch when the job releases the lock.
 The watcher uses one read of the move journal for all members.
 The watcher keeps a member on a different account when its latest individual move was by hand and newer than the group selection.
 Each new move request records a `scope` of `group` or `session`.
@@ -1276,7 +1279,7 @@ If the write reply times out, the Mac reads the move ID from the authority and r
 The Mac reports if the authority recorded the selection and records no refusal for the timeout.
 A lock file with no name gets ten more reads, 50 ms apart, before the hand move refuses.
 While it waits, its progress record has one request row in the `waiting` state with the holder's name.
-The Moves card shows **Now: Waits for the quota check to end.** for that row.
+The Moves card shows **Waits for the quota check to end.** for that row.
 The record goes when the wait ends; the move then writes its own record.
 A hand move from the Mac sends its selection to natedev, which cannot wait inside the ssh call.
 For a `by hand` selection, natedev refuses with **The quota check holds the group. The move tries again when it ends.** when the quota check holds the claim and no move is active.
@@ -1531,6 +1534,22 @@ The card omits missing or unusable checks and warm machines outside the notice p
 The page hides the card when it has no lines.
 
 ## Moves card and dialog
+
+**Move again** keeps the original card. The latest retry replaces only its session line in the card and dialog.
+
+Older retries without an original batch ID stay on separate lines.
+The card names the job that holds a session. The line shows **moved** after the session reaches the destination.
+The card uses neutral text and counts during the move. Only an ended move can show a red start failure.
+
+A later success replaces the failed count and line. An older session read cannot reverse that result.
+
+The card uses the longest successful start for this group on this machine before the move or latest retry.
+Without a sample, it uses `move.start_default_seconds` in `config/shutdown.conf` (72 seconds).
+It subtracts each row's elapsed time and shows the largest time left. Above 90 seconds it shows minutes.
+While a row waits, the status line omits the time left. The row shows the expected start duration after the job ends.
+A late row shows how much longer it takes than usual.
+
+The heading and attention table use the group name. Each count uses its own singular or plural form.
 
 The card and dialog read the same move progress records during each refresh.
 The Moves icon shows an accent dot and the title `Moves: N running` while moves run.

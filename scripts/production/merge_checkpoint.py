@@ -194,7 +194,9 @@ from scripts.aws_target.daily_limit import (OUTSIDE_DAILY_LIMIT_FLAG, CountedInD
 from scripts.copies import copies
 from scripts.build_queue.admission_records import ItemRecord
 from scripts.lib import build_folders, cancellation, code_pin, file_lock, git_files, git_merge_tree, merged_branch
-from scripts.lib.atomic_file import is_staging_file_name, prepared_replacement, sync_folder, write_text_atomic
+from scripts.lib.atomic_file import (
+    is_staging_file_name, prepared_replacement, sync_folder, write_text_atomic,
+)
 from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS
 from scripts.production import (behavior_check, change_record_alert, change_review, checkpoint_gate, land_queue,
                                 land_runs, merge_bisect)
@@ -693,7 +695,7 @@ def deliver_checkout_notices(production: GateProduction) -> None:
     notices = tuple(production.pending_checkout_notices)
     production.pending_checkout_notices.clear()
     for message in notices:
-        send_showrunner_message(production.showrunner.name, production.name, message, "showrunner checkout message")
+        _ = send_showrunner_message(production.showrunner.name, production.name, message, "showrunner checkout message")
 
 
 def fast_forward_showrunner_branch(checkout: Path, branch: str, before: str, tip: str) -> None:
@@ -3137,6 +3139,8 @@ def run(request: MergeRequest, *, push_scope: StandaloneCheckpointPush | Resumed
                             start_gate(request, paths, merge_head, tip)
                         gate_lock.close()
                         published = promote(request, tip, local_only=True)
+                        if bump_claim is not None:
+                            _notify_bump_owner(request, merge_head, tip)
                         delete_landed_branch(request, work_branch, published, tip)
             finally:
                 if tip:
@@ -5158,6 +5162,7 @@ def _complete_group_part(batch: _GroupBatch, group: merge_group_record.GroupReco
             delete_landed_branch(request, checkpoint_work_branch(request, already_merged=True), published, tip)
         finish_promotion(shared, published)
         group = group.begin(merge_group_record.Step.PROMOTED, tip=tip)
+    _notify_publish_owners(shared, tip, ((member.title, request, head) for member, request, head in rows))
     # A resumed completion can wake again; the key of the notice collapses the repeat.
     land_queue.wake_published(group.pinned.production, group.pinned.merge_branch, group.group_id, tip)
     group = group.begin(merge_group_record.Step.COMPLETING, tip=tip)
@@ -6010,26 +6015,74 @@ def record_handoff_merge(request: ChildHandoffRequest, merge_head: str) -> None:
         print("hand-off ledger: " + str(error).replace("\n", "; "), flush=True)
 
 
-def send_showrunner_message(recipient: str, sender: str, message: str, failure_label: str) -> None:
+def _notify_bump_owner(request: MergeRequest, head: str, tip: str) -> None:
+    label = f"{request.unit.name} {request.phase}"
+    try:
+        if row := land_queue.pending_bump():
+            label = row["label"]
+    except (OSError, ValueError, KeyError) as error:
+        print(f"bump notice: cannot read the row label for {label}: {error}", flush=True)
+    _notify_publish_owners(request, tip, ((label, request, head),))
+
+
+def _notify_publish_owners(shared: MergeRequest, tip: str,
+                           rows: Iterable[tuple[str, MergeRequest, str]]) -> None:
+    """Send one urgent notice per owner after the promotion step succeeds."""
+    production = shared.production
+    branch = production.merge_branch
+    location = (f"On main at {tip}." if isinstance(shared.promotion, production_doc.PromoteTo)
+                else f"Published to {branch} at {tip}.")
+    by_owner: dict[str, list[str]] = {}
+    for label, request, head in rows:
+        try:
+            owner = request.parent_production.owner.name
+        except (Refusal, staff.StaffRefused, OSError, ValueError) as error:
+            print(f"publish notice for {label}: {error}", flush=True)
+            continue
+        by_owner.setdefault(owner, []).append(f"{request.unit.name} phase {request.phase}, row {label}, merge {head}")
+
+    for owner, lines in by_owner.items():
+        failure = f"publish notice for {owner}"
+        key = hashlib.sha256(f"{branch}\n{owner}".encode()).hexdigest()
+        message = "\n".join([location, *lines])
+        try:
+            receipt = production_checkpoint_step_record(production, tip, f"owner-notice-{key}")
+            if receipt.exists():
+                continue
+            # Urgent: a normal send was kept 15 min (22:20 to 22:35 +07, Dec 17), which breaks the 5-minute rule of List 3064.
+            if send_showrunner_message(owner, production.name, message, failure, urgent=True):
+                write_text_atomic(receipt, message + "\n")
+        except (checkpoint_gate.Stop, Refusal, staff.StaffRefused, OSError, ValueError, subprocess.TimeoutExpired) as error:
+            print(f"{failure}: {error}", flush=True)
+
+
+def send_showrunner_message(recipient: str, sender: str, message: str, failure_label: str, *,
+                            urgent: bool = False) -> bool:
     try:
         script = checkpoint_gate.tool("send.py", session_send.SEND_SCRIPT, "MERGE_CHECKPOINT_SEND")
         address = child_runner("address", recipient)
         if not address:
             raise Refusal(f"no address for {recipient}")
+        settings = conf.read("send")
+        delivery_seconds = settings.number("delivery_timeout")
+        # The probe took 11.3 s. The group hit the 15 s timeout on Dec 18 at 08:43 +07.
+        process_timeout = delivery_seconds + settings.number("caller_margin_seconds")
         result = subprocess.run(session_send.send_argv("--to", address, "--from", sender,
             "--text", message,
-            "--timeout", "10", send_script=Path(script), python_interpreter=PYTHON,
-            urgent=False,
-        ), capture_output=True, text=True, check=False, timeout=15)
+            "--timeout", f"{delivery_seconds:g}", send_script=Path(script), python_interpreter=PYTHON,
+            urgent=urgent,
+        ), capture_output=True, text=True, check=False, timeout=process_timeout)
         if result.returncode:
             raise Refusal(f"send.py: {failure_detail(result)}")
+        return True
     except (Refusal, staff.StaffRefused, OSError, ValueError, subprocess.TimeoutExpired) as error:
         print(f"{failure_label}: " + " ".join(str(error).splitlines()), flush=True)
+        return False
 
 
 def acknowledge_handoff(request: ChildHandoffRequest, merge_head: str) -> None:
     message = f"hand-off {request.checkpoint[:7]} merged as {merge_head[:7]}."
-    send_showrunner_message(request.child.name, request.production.name, message, "hand-off acknowledgment")
+    _ = send_showrunner_message(request.child.name, request.production.name, message, "hand-off acknowledgment")
 
 
 def finish_handoff(request: ChildHandoffRequest, merge_head: str) -> None:

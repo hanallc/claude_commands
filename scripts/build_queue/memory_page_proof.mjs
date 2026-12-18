@@ -521,7 +521,7 @@ async function checkStandingOrders(navigate, evaluate, call, path, shotFolder) {
         ['wait:gate-proof-caller', 'mac-linux: requested by the caller · aws: requested by the caller'],
         ['wait:gate-proof-aws-off', 'aws: cloud gates are off (check the switch and lane in build_targets.conf)'],
         ['wait:gate-proof-guest-wait', 'natedev: requested by the caller · mac-linux: the target is busy · aws: requested by the caller'],
-        ['row:gate-proof-running', 'mac-linux: the target is busy · aws: the daily spending limit is reached'],
+        ['row:gate-proof-running', 'mac-linux: the target is busy · aws: the daily spending limit has no room for this gate now'],
       ];
       for (const [key, reason] of gateReasons) {
         const row = shown.rows.find(row => row.key === key);
@@ -1232,7 +1232,7 @@ try {
   let killHoldSeconds = 0;
   let killUndone = false;
   let submittedItem;
-  const rowRecipientReason = '(why bob? because bob is the producer of builds, and builds owns the Builds page)';
+  const rowRecipientReason = '(why avery? because avery is the producer of builds, and builds owns the Builds page)';
   let queueFixture = null;
   let queuePost;
   let queuePostCount = 0;
@@ -1305,8 +1305,8 @@ try {
       } else {
         const page = new URL(req.url, 'http://localhost').searchParams.get('page');
         res.end(JSON.stringify({token:'proof-token',recipients:[
-          {id:'fixture-hana',name:'hana',proposal:true}, {id:'fixture-bob',name:'bob',proposal:true}
-        ], ...(page === 'builds' ? {page_owner:'fixture-bob', row_recipient_reason:rowRecipientReason} : {})}));
+          {id:'fixture-hana',name:'hana',proposal:true}, {id:'fixture-avery',name:'avery',proposal:true}
+        ], ...(page === 'builds' ? {page_owner:'fixture-avery', row_recipient_reason:rowRecipientReason} : {})}));
       }
       return;
     }
@@ -4509,7 +4509,7 @@ try {
       }
 
       async function checkRunningTip(navigate, evaluate, call, desktopWidth) {
-        // nate, 12-01 (List 1086), bob 22:20: the tooltip is as wide as its longest line plus its padding.
+        // nate, 12-01 (List 1086), producer 22:20: the tooltip is as wide as its longest line plus its padding.
         // The values share one column, so the longest line is the larger of the title with its status
         // and the widest label plus the widest value. The charts and captions are not lines.
         const longestTipLine = `((card, labels) => {
@@ -7961,7 +7961,7 @@ try {
         })()`);
         const checkRowAsk = dialog => {
           assert.deepEqual({...dialog,evidence:undefined},
-            {open:true,recipient:'fixture-bob',reason:rowRecipientReason,kind:'question',
+            {open:true,recipient:'fixture-avery',reason:rowRecipientReason,kind:'question',
               sameTip:true,fits:true,evidence:undefined});
           assert.ok(dialog.evidence.includes(gateAbout) && dialog.evidence.includes('Overall memory'));
         };
@@ -7979,7 +7979,7 @@ try {
             return {closedAtSend,id:detail.id};
           })()`);
           assert.deepEqual(result, {closedAtSend:true,id:'Q1'});
-          assert.equal(submittedItem.recipient_id, 'fixture-bob');
+          assert.equal(submittedItem.recipient_id, 'fixture-avery');
           assert.equal(submittedItem.page, undefined);
           assert.equal(submittedItem.words, 'Can we check this gate?');
           const evidence = submittedItem.evidence;
@@ -7998,7 +7998,7 @@ try {
         await submitRowAsk(gateRow);
 
         const waiting = await openRowAsk("'tr.wait .row-add'");
-        assert.deepEqual([waiting.recipient, waiting.reason], ['fixture-bob', rowRecipientReason]);
+        assert.deepEqual([waiting.recipient, waiting.reason], ['fixture-avery', rowRecipientReason]);
         await evaluate("document.querySelector('dialog:modal [data-cancel]').click()");
 
         const evidenceReading = structuredClone(gateReading);

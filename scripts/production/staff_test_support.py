@@ -36,6 +36,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib import conf
 from scripts.lib.conf_fixture import APPROVED_CLI_CHOICES
 from scripts.lib.test_models_registry import write_registry
 from scripts.accounts import worker_names
@@ -106,8 +107,7 @@ DEFAULT_SHOWRUNNER_LOG = Path("production.log")
 _PREVIOUS_MAIN_GUARD = '''GUARD_ENROLLMENT_FIELDS = frozenset(("schema", "rows"))
 
 
-GUARD_UNRELATED_FIELDS = frozenset(("pending_retire", "inputs", "retirement_cleanup", "priority_request_proofs",
-                                   "design_workers", "sealed_design_starts"))
+GUARD_UNRELATED_FIELDS = frozenset(("pending_retire", "inputs", "retirement_cleanup", "priority_request_proofs"))
 
 
 def guard_member(fields: dict[str, object], session: str) -> MatchingShowrunner | GuardMembership:
@@ -142,10 +142,7 @@ _PREVIOUS_MAIN_WRITER = r'''def _store(rows: list[StaffRow], pending: set[StaffI
     retained = cast(dict[str, object], _decode(_file().read_text(encoding="utf-8"))) if _file().exists() else {}
     unknown = [row for row in cast(list[dict[str, object]], retained.get("rows", [])) if row["kind"] not in _KINDS]
     _validate(rows, unknown)
-    # Keep the design link when a staff transaction removes the worker row.
-    design_workers = _retain_design_workers(previous.design_workers, rows)
-    document: StaffRecord = {"schema": 2, "rows": [row.to_json() for row in rows] + unknown,
-                                   **_design_worker_fields(design_workers, previous.sealed_design_starts)}
+    document: StaffRecord = {"schema": 2, "rows": [row.to_json() for row in rows] + unknown}
     if pending:
         document["pending_retire"] = sorted(pending)
     if previous.retirement_cleanup:
@@ -480,6 +477,20 @@ def fixture_member(kind: staff.Kind, *, name: str,
                         worktree=worktree, doc=doc, showrunner_log=showrunner_log, runtime_id=identity)
 
 
+def fixture_list_producer(name: str = "list-producer") -> staff.StaffRow:
+    """Publish a private List producer and name it in the private page.list.owner (List 3016).
+
+    A producer rename or retire needs this row: the List producer check refuses it otherwise.
+    """
+    folder = conf.directory().resolve()
+    shared = (Path("~/.claude/config").expanduser().resolve(), Path(__file__).resolve().parents[2] / "config")
+    if "CONF_DIR" not in os.environ or folder in shared:
+        raise AssertionError(f"a fixture List producer needs a private CONF_DIR, not {folder}")
+    row = fixture_member("producer", name=name)
+    _ = write_config_fixture(folder / "console.conf", f"{staff.LIST_KEEPER_KEY}={row.id}\n")
+    return row
+
+
 def use_test_tree(root: staff.StaffRow) -> staff.StaffRow:
     """Mark one private fixture tree with test kinds."""
     path = staff.record_path()
@@ -781,8 +792,7 @@ def source_environment(source: Path) -> dict[str, str]:
         ("HERDR_PANE_RECORD_DIR", "panes"), ("NOTIFIER_SESSIONS_DIR", "sessions"),
         ("XDG_CONFIG_HOME", "config"),
         ("UNIT_WORKERS_STATE", "unit-workers"), ("ROSTER_RUN_ROOT", "runs"),
-        ("ASTRA_ROLES_STATE", "astra-roles"), ("ASTRA_REVIEW_DIR", "astra-runs"),
-        ("DESIGN_ROLES_STATE", "design-roles"), ("DESIGN_OWNERSHIP_STATE", "design-ownership"),
+        ("ASTRA_REVIEW_DIR", "astra-runs"),
     )}
 
 

@@ -183,8 +183,10 @@ def _prepare_notice(worker_name: str, parent: staff.StaffRow, run: Path, passed:
         launcher = passed.get("launcher_command")
         if isinstance(launcher, list) and launcher and all(isinstance(arg, str) for arg in cast(list[object], launcher)):
             message += "\nSaved launcher: " + shlex.join(cast(list[str], launcher))
+        offset = passed.get("compact_offset")
         message += "\nRetry this delivery: " + shlex.join(
-            worker.finish_dispatch_command(parent.id, identity, run, instance, completion_id))
+            worker.finish_dispatch_command(parent.id, identity, run, instance, completion_id,
+                                           offset if isinstance(offset, int) else None))
     if details:
         message += "\n" + details
     completion = progress_history.hook_completion(passed)
@@ -623,10 +625,6 @@ def _finalize_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
 
     try:
         name = staff.WorkerName.parse(row.name)
-        if (isinstance(pane, worker_panes.ReuseCompletedPane) and not completion.role_released
-                and delivery.actions.held_role == pane.held_role):
-            completion = replace(completion, role_released=True)
-            progress_history.save_hook_completion(run, instance, completion)
         if isinstance(pane, worker_panes.ReuseCompletedPane) and not completion.pane_closed:
             if completion.outcome in (TurnOutcome.DONE, TurnOutcome.LATE_DONE):
                 evidence = worker.completion_close_evidence(row, delivery, run=run, reply_file=completion.reply_file)
@@ -651,12 +649,6 @@ def _finalize_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
             else:
                 reason = closed.blocker if isinstance(closed, worker_panes.Kept) else closed.reason
                 diagnostics.append(_kept_pane_anomaly(row, state, reason))
-        if completion.pane_closed and not completion.role_released:
-            if delivery.actions.held_role:
-                from scripts.astra import astra_roles
-                astra_roles.release(delivery.actions.held_role)
-            completion = replace(completion, role_released=True)
-            progress_history.save_hook_completion(run, instance, completion)
     except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError,
             staff.StaffRefused, staff.StaffUnreadable) as error:
         diagnostics.append(_kept_pane_anomaly(row, state, str(error)))
@@ -669,7 +661,7 @@ def _finalize_completion(row: staff.StaffRow, parent: staff.StaffRow, run: Path,
     artifacts = worker.CompletionArtifacts(parent, run)
     stopped = outcome == TurnOutcome.STOPPED
     needs_recording_after_close = stopped or delivery.actions.finish_run and artifacts.protected
-    closed = completion.pane_closed and completion.role_released
+    closed = completion.pane_closed
     recording_done = completion.recording_done
     if not recording_done and (closed or not needs_recording_after_close):
         status = "stopped" if stopped else "completed" if outcome == TurnOutcome.DONE and completion.pane_closed else "error"
@@ -1209,8 +1201,7 @@ def _stopped_pane_use(row: staff.StaffRow, run: Path, receipt: progress_history.
         if (isinstance(current_instance, str) and current_instance and current_instance != receipt.instance_id
                 and isinstance(current_start, (int, float)) and isinstance(stopped_start, (int, float))
                 and current_start > stopped_start):
-            held = progress_history.dispatch_delivery(current).actions.held_role
-            return worker_panes.ReuseCompletedPane(held), StoppedPassPane.REPLACED
+            return worker_panes.ReuseCompletedPane(), StoppedPassPane.REPLACED
         if (current_run.resolve() == run.resolve() and current_instance == receipt.instance_id
                 and (not receipt.worker_session or receipt.worker_session == row.current_session)):
             return worker_panes.CloseCompletedPane.CLOSE, StoppedPassPane.CURRENT

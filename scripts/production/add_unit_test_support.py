@@ -540,7 +540,7 @@ def submit_command(argv):
             self.assertEqual(accounts.setup("claude2"), [])
             _ = (accounts.account_dir("claude2") / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "owner@example.com"}, "projects": self.trusted_projects()}))
         _ = self.select_unit_account("claude2")
-        self.prepare_herdr_launch("alpha", "--plan", "docs/plans/given.md")
+        self.prepare_herdr_launch("alpha", "docs/plans/given.md")
 
     def socket_reply(self, session: str, method: str, **params: object) -> dict[str, object]:
         if method != "pane.process_info":
@@ -725,10 +725,9 @@ def submit_command(argv):
     def prepare_herdr_launch(self, *args: str) -> None:
         parser = argparse.ArgumentParser()
         _ = parser.add_argument("name")
-        for flag in ("plan", "brief", "port", "resume", "attach", "cwd", "restart-note", "session-name", "host-session", "account", "config-dir", "model", "autocompact", "unit-type"):
+        _ = parser.add_argument("remit", nargs="?")
+        for flag in ("port", "resume", "attach", "cwd", "restart-note", "session-name", "host-session", "account", "config-dir", "model", "autocompact", "unit-type"):
             _ = parser.add_argument("--" + flag, type=int if flag == "port" else str)
-        _ = parser.add_argument("--standby", action="store_true")
-        _ = parser.add_argument("--permanent", action="store_true")
         _ = parser.add_argument("--responsibility", action="append", default=[])
         _ = parser.add_argument("--probe", action="store_true")
         _ = parser.add_argument("--source-fallback", action="store_true")
@@ -928,7 +927,7 @@ def submit_command(argv):
             patch.dict(os.environ, self.env),
             redirect_stderr(error),
         ):
-            arguments = ["--production", self.production_name, "alpha", "--plan", "unused"]
+            arguments = ["--production", self.production_name, "alpha", "unused"]
             result = add_unit.main(arguments)
         if result == 0:
             wait.assert_called_once_with(request)
@@ -1029,5 +1028,5 @@ def submit_command(argv):
         """A running unit's window, set as live: its row off the naming pattern and its plan since changed."""
         prior = self.root / "prior-session"
         prior.mkdir(exist_ok=True)
-        return self.successful("trunk", "--plan", "docs/plans/other.md", "--resume", "3001165e-ca76-59c2-9490-878224585fad",
+        return self.successful("trunk", "docs/plans/other.md", "--resume", "3001165e-ca76-59c2-9490-878224585fad",
                                "--cwd", str(prior), "--autocompact", value, *flags)

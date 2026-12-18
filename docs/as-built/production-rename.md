@@ -125,7 +125,7 @@ The command reports the records it restores.
 
 `agents rename OLD NEW` on a producer moves its document folder `<producer_folder_root>/OLD` to `<producer_folder_root>/NEW`.
 A document folder with another name stays in place.
-The command refuses morty, a remote producer, a pending admission, and a destination that exists.
+The command refuses the List producer, a remote producer, a pending admission, and a destination that exists.
 
 1. Write the rename journal with the folders, the live state, and one notice key.
 2. Stop the native session through the shared restart code.

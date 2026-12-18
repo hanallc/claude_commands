@@ -29,12 +29,12 @@ type ComparisonSide = Literal["before", "after"]
 
 
 @dataclass(frozen=True)
-class NoSdlcBaseline:
+class NoQuotedBaseline:
     pass
 
 
 @dataclass(frozen=True)
-class SdlcRange:
+class QuotedRange:
     low: float
     high: float
 
@@ -42,13 +42,13 @@ class SdlcRange:
 @dataclass(frozen=True)
 class BaselineFigure:
     key: MetricKey
-    value: float | SdlcRange
+    value: float | QuotedRange
     side: ComparisonSide = "before"
     basis: Literal["total", "rate"] = "rate"
 
 
 @dataclass(frozen=True)
-class SdlcBaseline:
+class QuotedBaseline:
     figures: tuple[BaselineFigure, ...]
     notes: tuple[str, ...] = ()
     window: Literal["adjacent", "week"] = "adjacent"
@@ -64,7 +64,7 @@ class BuildMoment:
     at: datetime
     name: str
     scope: Literal["all", "hana"]
-    baseline: SdlcBaseline | NoSdlcBaseline = NoSdlcBaseline()
+    baseline: QuotedBaseline | NoQuotedBaseline = NoQuotedBaseline()
     track: ClassVar[MomentTrack] = MomentTrack.BUILD
 
 
@@ -91,12 +91,12 @@ MOMENTS: tuple[Moment, ...] = (
     BuildMoment(datetime(2026, 10, 29, 6, 59, tzinfo=UTC), "hana opt-level 1", "hana"),
     BuildMoment(datetime(2026, 10, 29, 9, 33, tzinfo=UTC), "hana Bevy dylib", "hana"),
     BuildMoment(datetime(2026, 10, 29, 18, 26, tzinfo=UTC), "Floor sweep (e3b8e391)", "all",
-                SdlcBaseline((BaselineFigure("clone_repeats_pct", 52.7),
+                QuotedBaseline((BaselineFigure("clone_repeats_pct", 52.7),
                               BaselineFigure("clone_repeats_pct", 29.8, "after"),
                               BaselineFigure("clone_rebuilds", 124, "after", "total")),
-                             ("sdlc: clone repeats 52.7% before, 29.8% after; 124 clone rebuilds after.",))),
+                             ("Baseline: clone repeats 52.7% before, 29.8% after; 124 clone rebuilds after.",))),
     BuildMoment(datetime(2026, 10, 31, 10, 50, tzinfo=UTC), "Build rules 1 (Moment 1)", "all",
-                SdlcBaseline((
+                QuotedBaseline((
                     BaselineFigure("run_hours_all", 708, basis="total"),
                     BaselineFigure("run_hours_hana", 595, basis="total"),
                     BaselineFigure("wait_hours_all", 2125, basis="total"),
@@ -107,11 +107,11 @@ MOMENTS: tuple[Moment, ...] = (
                     BaselineFigure("clippy_per_phase", 8.4),
                     BaselineFigure("pass_reruns", 221, basis="total"),
                     BaselineFigure("pass_hours", 33.3, basis="total"),
-                    BaselineFigure("fail_hours", SdlcRange(50, 55), basis="total"),
+                    BaselineFigure("fail_hours", QuotedRange(50, 55), basis="total"),
                     BaselineFigure("clone_rebuilds", 805, basis="total"),
                     BaselineFigure("clone_hours", 231, basis="total"),
-                ), ("sdlc: clone rebuilds 805 runs, 231 of 327 hana nextest hours; 134 phases.",
-                    "Fail then fail differs (ours about 80 h, sdlc 50–55 h); per-phase rows differ because sdlc's 134 phases include the Mac."), "week")),
+                ), ("Baseline: clone rebuilds 805 runs, 231 of 327 hana nextest hours; 134 phases.",
+                    "Fail then fail differs (ours about 80 h, baseline 50–55 h); per-phase rows differ because the baseline's 134 phases include the Mac."), "week")),
     MemoryMoment(datetime(2026, 10, 31, 13, 33, tzinfo=UTC), "Build budget 21 → 24 GiB (e791376e)"),
     BuildMoment(datetime(2026, 10, 31, 20, 36, tzinfo=UTC), "Queue test-phase charge (2a819dfd)", "all"),
 )
@@ -143,7 +143,7 @@ def window_bounds(column: str) -> str:
             + f" AND julianday({column}) >= julianday(:start) AND julianday({column}) < julianday(:end)")
 
 
-# sdlc_recheck.sql's nat predicate, with the measured window parameterized.
+# The nat predicate of the recheck query that gave the quoted baseline, with the measured window parameterized.
 # Sessions include both hosts, as in that predicate; only the result is natedev.
 HANA_CTE = f"""
 WITH w AS (

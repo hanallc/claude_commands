@@ -72,7 +72,7 @@ class FastTrackGateCommand:
     source: str
     commit: str
     owner: str
-    deadline: str
+    limit_seconds: str
     arguments: tuple[str, ...]
 
 
@@ -270,11 +270,11 @@ def fast_track_gate_command(argv: Sequence[str]) -> FastTrackGateCommand | Other
     program = parse_command_program(argv)
     if isinstance(program, OtherCommand) or program[0] != "fast_track.py" or len(program[1]) < 9:
         return OTHER_COMMAND
-    action, source, commit, owner, deadline, separator, *arguments = program[1]
+    action, source, commit, owner, limit_seconds, separator, *arguments = program[1]
     if action != "check-gate" or separator != "--" or arguments[:3] != [
             "./scripts/lib/py", "scripts/production/gate.py", "--tests-only"]:
         return OTHER_COMMAND
-    return FastTrackGateCommand(source, commit, owner, deadline, tuple(arguments))
+    return FastTrackGateCommand(source, commit, owner, limit_seconds, tuple(arguments))
 
 
 def build_call_arguments(argv: Sequence[str]) -> Sequence[str]:
@@ -347,7 +347,7 @@ def process_command_job(argv: Sequence[str], process: Path, *, start_time: str =
         return job
     from scripts.production import land_runs
 
-    if not isinstance(land_runs.natemerge_land(proc, lineage.processes), land_runs.NoNatemergeLand):
+    if not isinstance(land_runs.merge_land(proc, lineage.processes), land_runs.NoMergeLand):
         return StepJob("pre-merge-test")
     return job
 

@@ -1,4 +1,4 @@
-"""Send Review and Studio save faults to the current duty holder."""
+"""Send console page save faults to the current duty holder (List 587)."""
 
 from __future__ import annotations
 
@@ -31,6 +31,14 @@ LOAD_TITLE = "Review could not load a file"
 class SavePage(StrEnum):
     REVIEW = "Review"
     STUDIO = "Studio"
+    IMAGES = "Images"
+    SETTINGS = "Settings"
+    ACCOUNTS = "Accounts"
+    ALERTS = "Alerts"
+
+
+CARD_PAGES = frozenset({SavePage.REVIEW, SavePage.STUDIO})
+"""Pages whose saves belong to a card. A save on another page names only the page."""
 
 
 class Fault(TypedDict):
@@ -101,7 +109,7 @@ def _read(path: Path) -> SavedFaults:
         pending = fields.get("pending", sent is None and fields.get("status") in (UNSENT, MISSING, PENDING))
         context = fields.get("context", LOAD_TITLE if key == "load" else f"{key} save failed")
         paths = _fields(fields.get("paths"))
-        if (key not in ("Review", "Studio", "load") or not isinstance(messages, int) or not 0 <= messages <= 4
+        if ((key != "load" and key not in SavePage) or not isinstance(messages, int) or not 0 <= messages <= 4
                 or not isinstance(pending, bool) or not isinstance(context, str)):
             continue
         status = fields.get("status", UNSENT)
@@ -191,7 +199,8 @@ def _send(message: str) -> str:
 
 
 def _repeat() -> int:
-    return conf.read_or_repository("accounts", missing_keys_from_repository=True).whole("fault_bug.repeat_minutes") * 60
+    settings = conf.read_or_repository("review_links", missing_keys_from_repository=True)
+    return settings.whole("save_fault.repeat_minutes") * 60
 
 
 def _retry_seconds() -> float:
@@ -395,8 +404,8 @@ def _clear(key: str, source: str = "", *, now: datetime | None, observed: float 
 def save_failed(page: SavePage, card: str, reason: str, attempt: str, *,
                 now: datetime | None = None) -> SaveNotice | None:
     identity = card if re.fullmatch(r"[\w.-]+/[CQIL]?[0-9]+", card) else "unavailable"
-    notice = _record(page.value, f"{page} save failed", f"Page: {page}. Card: {identity}.", reason, attempt,
-                     now=now)
+    location = f"Page: {page}. Card: {identity}." if page in CARD_PAGES else f"Page: {page}."
+    notice = _record(page.value, f"{page} save failed", location, reason, attempt, now=now)
     if notice is None:
         return None
     at, status = notice

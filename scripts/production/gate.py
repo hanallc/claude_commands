@@ -4027,10 +4027,22 @@ def send_nightly_red(directory: Path, result: NightlyRedResult) -> bool:
     return True
 
 
+def _caller_production(record: staff.StaffSnapshot) -> staff.StaffRow | None:
+    """Find the showrunner above the calling session, or None when the caller has no staff row."""
+    from scripts.production import staff
+    from scripts.production.development_roles import base_kind
+
+    member = record.by_current_session(staff.caller_identity())
+    while member is not None and base_kind(member.kind) != "showrunner":
+        member = record.parent_of(member)
+    return member
+
+
 def assign_nightly_red(unit: str, identity: str = "") -> int:
     from scripts.production import staff
     record = staff.snapshot()
-    row = record.by_member_reference(unit) or record.by_path(unit if "/" in unit else f"sdlc/{unit}")
+    production = None if "/" in unit else _caller_production(record)
+    row = record.by_member_reference(unit) or record.by_path(unit if production is None else f"{production.name}/{unit}")
     if row is None or row.kind != "unit" or record.parent_of(row) is None:
         raise GateRefused(f"{unit}: choose a unit director by staff ID or <production>/<unit> path")
     if re.fullmatch(r"[a-zA-Z0-9_-]+", identity) and (gate_state_dir() / "main-red" / f"{identity}.json").is_file():
@@ -5889,7 +5901,7 @@ def run_named_modules(repo: Path, names: Sequence[str], mode: SuiteMode, *,
     """Run the named modules through shared admission, with the hold exemption for the configured unit.
 
     The unit identity is not proof against a session that claims to be that unit.
-    It is the same trust that the run limit exemption uses, and builds accepts it.
+    It is the same trust that the run limit exemption uses.
     """
     from scripts.lint import memory_admit
     if (isinstance(local_grant, NoLocalGateGrant) and not GATE_CHOSE_NATEDEV.get()

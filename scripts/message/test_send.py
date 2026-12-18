@@ -2152,7 +2152,8 @@ class SendTests(SendFixture):
                         with self.assertRaises(KeyboardInterrupt):
                             _ = send.send(options)
                         retry = options._replace(selection=send.RosterLookup("session:recipient"))
-                        with mock.patch.object(process_start, "process_start", return_value=process_start.Started("replacement-owner")):
+                        with (mock.patch.object(send, "OWN_PROCESS_START", dict[int, process_start.Started]()),
+                              mock.patch.object(process_start, "process_start", return_value=process_start.Started("replacement-owner"))):
                             outcomes.append(send.send(retry).outcome)
                     else:
                         self.assertEqual(send.send(options).outcome, "queued" if transport == "relay-queue" else "sent")
@@ -2203,11 +2204,13 @@ class SendTests(SendFixture):
                 self.postmaster_heartbeat(clock)
                 texts: list[str] = []
                 self.postmaster_mod(clock, texts)
-                with mock.patch.object(process_start, "process_start", return_value=process_start.Started("original-owner")):
+                with (mock.patch.object(send, "OWN_PROCESS_START", dict[int, process_start.Started]()),
+                      mock.patch.object(process_start, "process_start", return_value=process_start.Started("original-owner"))):
                     reservation = send.reserve_postmaster_claim(identity, send.now(), options.timeout, postmaster.new_entry_id())
                     self.assertIsInstance(reservation, send.ClaimGranted)
                 observed = process_start.Started("replacement-owner" if owner_ended else "original-owner")
-                with mock.patch.object(process_start, "process_start", return_value=observed):
+                with (mock.patch.object(send, "OWN_PROCESS_START", dict[int, process_start.Started]()),
+                      mock.patch.object(process_start, "process_start", return_value=observed)):
                     result = send.send(options)
                 self.assertEqual(result.outcome, "sent" if owner_ended else "pending")
                 self.assertEqual(len(texts), 1 if owner_ended else 0)
@@ -2332,7 +2335,8 @@ class SendTests(SendFixture):
                     self.assertEqual(len(list((self.root / "postmaster/outbox").glob("*.json"))), 1)
                     for folder in ("outbox", "claimed", "results"):
                         shutil.rmtree(self.root / "postmaster" / folder, ignore_errors=True)
-                    with (mock.patch.object(process_start, "process_start", return_value=process_start.Started("replacement-owner")),
+                    with (mock.patch.object(send, "OWN_PROCESS_START", dict[int, process_start.Started]()),
+                          mock.patch.object(process_start, "process_start", return_value=process_start.Started("replacement-owner")),
                           redirect_stdout(io.StringIO()) as output):
                         self.assertEqual(send.main(options), 0)
                     self.assertTrue(output.getvalue().startswith("KEPT: "), output.getvalue())
@@ -2611,7 +2615,7 @@ class SendTests(SendFixture):
             with self.subTest(fault=fault), socket.socket(socket.AF_UNIX) as listener:
                 self.check_keyed_relay_retry(fault, detail, listener)
 
-    def test_postmaster_success_retires_queued_copy_for_key(self) -> None:
+    def test_postmaster_waits_for_the_queued_copy_before_reusing_the_key(self) -> None:
         clock = self.postmaster_clock()
         self.session("recipient", "Recipient")
         self.session("worker", "Postmaster")
@@ -2620,6 +2624,8 @@ class SendTests(SendFixture):
         self.assertEqual(send.send(options).outcome, "queued")
         self.postmaster_heartbeat(clock)
         self.postmaster_mod(clock, [])
+        self.assertEqual(send.send(options), send.QueuedHandoff("skipped", "one copy waits"))
+        self.assertEqual(send.pending("session:recipient").count("body"), 1)
         self.assertEqual(send.send(options).outcome, "sent")
         self.assertEqual(send.pending("session:recipient"), "")
         self.assertEqual(len(self.relayed), 1)
@@ -4413,7 +4419,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         self.assertEqual(self.relayed, [])
         self.assertEqual([entry["text"] for entry in self.kept_entries(member)], ["Kept during a pause."])
 
-    def test_a_delivered_keyed_send_retires_its_queued_copy(self) -> None:
+    def test_retirement_allows_a_new_keyed_send(self) -> None:
         self.session("id-1", "recipient")
         self.outcome = send.Result("queued", "relay unavailable")
         first = send.send(local_options([
@@ -4421,6 +4427,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
             "--text", "restart_support first",
         ]))
         self.assertEqual(first.outcome, "queued")
+        self.assertEqual(send.retire("session:id-1", "shutdown", "shutdown-owner-id-1"), 1)
 
         self.outcome = send.Result("sent", "ok")
         delivered = send.send(local_options([
@@ -4431,7 +4438,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         self.assertEqual(delivered.outcome, "sent")
         self.assertEqual(send.pending("recipient"), "")
 
-    def test_successful_keyed_send_by_roster_name_retires_queue_under_given_name(
+    def test_retirement_by_roster_name_allows_a_new_keyed_send(
         self,
     ) -> None:
         _ = self.staff_rows.pop("recipient")
@@ -4442,6 +4449,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
             "--text", "restart_support first",
         ]))
         self.assertEqual(queued.outcome, "queued")
+        self.assertEqual(send.retire("recipient", "shutdown", "shutdown-owner-id-1"), 1)
 
         self.session("id-1", "recipient")
         recipient = roster.RosterEntry(
@@ -5058,8 +5066,6 @@ class AccountDaemonRoutingTests(unittest.TestCase):
             "NOTIFIER_SESSIONS_DIR": str(self.root / "claude-sessions"),
             "NOTIFIER_STATE_DIR": str(self.root / "notifier"),
             "ROSTER_RUN_ROOT": str(self.root / "runs"),
-            "DESIGN_ROLES_STATE": str(self.root / "design-roles"),
-            "DESIGN_OWNERSHIP_STATE": str(self.root / "design-ownership"),
             "UNIT_HISTORY_DIR": str(self.root / "history"),
         }, clear=True)))
 

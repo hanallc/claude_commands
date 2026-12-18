@@ -527,11 +527,17 @@ def move_worker(row: staff.StaffRow, record: staff.StaffSnapshot, target: str, w
         active = staff.resolve_document_job(record, row.current_session)
         if not isinstance(active, staff.ActiveDocumentJob) or active.owner.staff_id != row.id:
             return accounts.SessionMoveRefused(row.id, f"The document job owner is unproved. {staff.DOCUMENT_JOB_STAFF_HELP}")
+        from scripts.production import document_job
+
+        caller = record.parent_of(row)
+        if caller is None:
+            return accounts.SessionMoveRefused(row.id, f"The document job caller is missing. {staff.DOCUMENT_JOB_STAFF_HELP}")
         try:
-            stop_resume.request_document_job_stop(active)
-        except (OSError, ValueError) as error:
+            request = document_job.DocumentJobMove(active, target, stop_resume.stop_document_client)
+            moved = document_job.move_document_job(request, caller)
+        except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
             return accounts.SessionMoveRefused(row.id, str(error))
-        return accounts.SessionMoveRefused(row.id, "the document job stop is scheduled", 0)
+        return stop_results.ClaudeUp(row.id, moved.pane, target)
     move = _worker_move(row, record, target, why, run)
     if isinstance(move, accounts.SessionMoveRefused):
         return move

@@ -24,7 +24,7 @@ from scripts.copies import remote_copy_records
 from scripts.copies import copies
 from scripts.copies import remote_test_support
 from scripts.copies.workspace_test_support import registered_workspace
-from scripts.copies.copies_test_support import publish_mirror
+from scripts.copies.copies_test_support import activate_fixture_receive, publish_mirror
 from scripts.herdr import pane_reader, herdr, worker_panes
 from scripts.herdr.herdr import HerdrPlace
 from scripts.herdr import test_worker_panes
@@ -793,9 +793,7 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
 
         self.enterContext(mock.patch.dict(os.environ, {"SHUTDOWN_STATE_DIR": str(self.root / "shutdown"),
                                                        "RETIRE_UNIT_RUN_ROOT": str(runs),
-                                                       "BUILD_HOLD_DIR": str(holds),
-                                                       "DESIGN_ROLES_STATE": str(self.root / "design-roles"),
-                                                       "DESIGN_OWNERSHIP_STATE": str(self.root / "design-ownership")}))
+                                                       "BUILD_HOLD_DIR": str(holds)}))
         _ = self.enterContext(mock.patch.object(shutdown, "MAC_CLAIMS", self.root / "claims"))
         _ = self.enterContext(mock.patch.object(shutdown, "retirement_production_of", production_of))
         _ = self.enterContext(mock.patch.object(shutdown, "retirement_run", self.fake_run))
@@ -1101,6 +1099,10 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
         else:
             self.assertEqual(staff.by_id(row.id), replacement)
 
+    def prepare_mirror_receiver(self) -> None:
+        _ = write_shutdown_fixture_setting(Path(os.environ["CONF_DIR"]) / "mac_test.conf", "mirror_root=~/mirrors\n")
+        _ = activate_fixture_receive(self.root)
+
     def check_deferred_retired_mirror(self, *, dashless: bool, linux_receiver: bool) -> None:
         self.park_without_worktree()
         row = staff.by_id(self.unit_staff_id)
@@ -1120,7 +1122,7 @@ class RetireUnitFixture(ShutdownRepositoryFixture):
             return cast(Callable[..., subprocess.CompletedProcess[str]], run)(command, **kwargs)
 
         with remote_test_support.local_remote_transport(self.root):
-            _ = write_shutdown_fixture_setting(self.root / ".claude/config/mac_test.conf", "mirror_root=~/mirrors\n")
+            self.prepare_mirror_receiver()
             self.assertEqual(publish_mirror(mirror), 0)
             with mock.patch.object(subprocess, "run", unavailable):
                 code, output = self.retire()

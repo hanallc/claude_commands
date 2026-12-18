@@ -2270,7 +2270,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         reply = self.root / "reply.txt"
         _ = reply.write_text(f"DONE {instance}\n")
         completion = progress_history.HookCompletion(turn_end.TurnOutcome.DONE, str(reply), actions_done=True,
-            pane_closed=True, role_released=True, recording_done=True, sender_native_id="codex:fixture")
+            pane_closed=True, recording_done=True, sender_native_id="codex:fixture")
         passed: dict[str, object] = {
             "status": "completed", "instance_id": instance, "hook_completion": asdict(completion),
         }

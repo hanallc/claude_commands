@@ -108,7 +108,8 @@ Add `--member NAME` to select one member. Use a staff ID or `SHOWRUNNER/UNIT` to
 Use `agents set-model units --member STAFF_ID --remove-override` to remove the selected override.
 The command reports the inherited profile after removal.
 
-`astra-designer` and `astra-reviewer` save the role default and update live sessions for that role.
+`astra-designer` and `astra-reviewer` save the role default.
+The next designer or reviewer job uses the selected profile. An active job keeps its launch profile.
 The command reports each session that it cannot update.
 Use `--account` with `--dry-run` to check the selected numbered account in a group preview.
 `--request-id` identifies the request.
@@ -134,10 +135,10 @@ Close the producer's open questions before you retire it.
 Provide `handoff.md` for a producer with no clone source.
 If the command requests the file, repeat the command after the file exists.
 The command stops the conversation and closes its tab before it moves any open List items.
-Open List items move to the selected producer or to morty by default.
+Open List items move to the selected producer or to the List producer by default.
 Use `--to` only with a producer whose conversation is live.
 The command removes the staff record and the saved pane records. It keeps the conversation files and document folder.
-You cannot rename or retire morty.
+You cannot rename or retire the List producer.
 
 Pause and exit record the time, caller, and reason. The board shows `paused` or `exited`.
 Resume removes the record. A paused director receives one continuation message.

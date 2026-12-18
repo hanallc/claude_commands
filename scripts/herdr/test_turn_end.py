@@ -33,11 +33,10 @@ from unittest.mock import patch
 from scripts.accounts import accounts, refusal_watch, refusals
 from scripts.agents import detached_wait_test_support as waiter_fixture
 from scripts.agents import detached_run_process, detached_runs, restart, shutdown, shutdown_record, stop_resume, worker_lifecycle
-from scripts.astra import astra_roles
 from scripts.direct import assign, progress_history
 from scripts.herdr import pane_reader, herdr, herdr_types, pass_notices, side_pane, turn_end, worker_panes
 from scripts.herdr.test_worker_panes import live_detached_run, prepare_recorder_history
-from scripts.lib import atomic_file, copy_record, process_start, scratch, unit_runs
+from scripts.lib import atomic_file, copy_record, scratch, unit_runs
 from scripts.message import codex_daemon, review_hold, roster, send
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
@@ -1384,7 +1383,6 @@ class TurnEndTests(unittest.TestCase):
         self.assertEqual(passed["status"], "completed")
         self.assertFalse(completion.finished)
         self.assertFalse(completion.pane_closed)
-        self.assertFalse(completion.role_released)
 
         following = run / "next-prompt.md"
         atomic_file.write_text_atomic(following, "Read the next assignment.\n")
@@ -1398,7 +1396,6 @@ class TurnEndTests(unittest.TestCase):
             assert isinstance(saved, progress_history.HookCompletion)
             self.assertTrue(saved.finished)
             self.assertTrue(saved.pane_closed)
-            self.assertTrue(saved.role_released)
             return begin_dispatch(*args, **kwargs)
 
         with (patch.object(progress_history, "begin_dispatch", side_effect=begin_after_cleanup) as begin,
@@ -4379,7 +4376,7 @@ class TurnEndTests(unittest.TestCase):
                     error_reply = run / "error.txt"
                     worker.save_reply(error_reply, "Dispatch ended at the compaction bound.")
                     progress_history.save_hook_completion(run, instance, progress_history.HookCompletion(
-                        "error", str(error_reply), actions_done=True, role_released=True, finished=True, recording_done=True))
+                        "error", str(error_reply), actions_done=True, finished=True, recording_done=True))
                 else:
                     self.assertEqual(progress_history.cancel_worker_passes(run, opened.row.id), 1)
 
@@ -4446,21 +4443,16 @@ class TurnEndTests(unittest.TestCase):
         self.assertIsNone(staff.by_id(row.id))
         self.assertEqual(turn_end.handle(turn_end.WorkerEvent(str(row.current_session))), turn_end.TurnOutcome.IGNORED)
 
-        for recovery in ("plain", "same hold", "failed notice"):
+        for recovery in ("plain", "managed review", "failed notice"):
             with (self.subTest(recovery="dispatch in another run", case=recovery),
-                  patch.dict(os.environ, {"ASTRA_ROLES_STATE": str(self.case.fixture.root / "holds")}),
                   self.case.fixture.world.process_starts()):
                 name = "late-" + recovery.replace(" ", "-")
-                role: staff.WorkerRole = "astra-reviewer" if recovery == "same hold" else "impl"
+                role: staff.WorkerRole = "astra-reviewer" if recovery == "managed review" else "impl"
                 self.case.agent.finish_after = 0
                 opened = self.case.opened(name, role)
                 row = opened.row
-                actions = (pass_recorder.CompletionActions(end_worker=True, held_role=str(row.id))
-                           if recovery == "same hold" else progress_history.NO_COMPLETION_ACTIONS)
-                if recovery == "same hold":
-                    pid = self.case.fixture.world.foreground[opened.pane][0]
-                    held = astra_roles.hold("reviewer", astra_roles.ExecProcess(pid), str(row.id))
-                    self.assertNotIsInstance(held, astra_roles.HoldWorkerUnavailable)
+                actions = (pass_recorder.CompletionActions(end_worker=True)
+                           if recovery == "managed review" else progress_history.NO_COMPLETION_ACTIONS)
                 first_run = self.case.run_dir
                 next_run = self.case.fixture.root / ("next-run-" + recovery.replace(" ", "-"))
                 next_state = cast(dict[str, object], json.loads((first_run / "progress_history_state.json").read_text()))
@@ -4477,16 +4469,12 @@ class TurnEndTests(unittest.TestCase):
                 instance = str(passed["instance_id"])
                 worker.save_reply(first_reply, self.case.agent.replies[-1])
                 progress_history.save_hook_completion(first_run, instance,
-                    progress_history.HookCompletion(turn_end.TurnOutcome.DONE, str(first_reply), role_released=False))
+                    progress_history.HookCompletion(turn_end.TurnOutcome.DONE, str(first_reply)))
                 self.assertEqual(worker_panes.worker_run(row), first_run)
                 notices = len(self.case.agent.notices)
                 closed = self.case.fixture.world.closed.copy()
                 self.case.agent.finish_after = 1
                 self.case.agent.notice_failures = int(recovery == "failed notice")
-                if recovery == "same hold":
-                    pid = self.case.fixture.world.foreground[pane][0]
-                    held = astra_roles.hold("reviewer", astra_roles.ExecProcess(pid), str(row.id))
-                    self.assertNotIsInstance(held, astra_roles.HoldWorkerUnavailable)
                 with redirect_stderr(io.StringIO()) as errors:
                     result = worker.dispatch(self.case.fixture.parent.id, staff.WorkerName.parse(name), role, self.case.prompt,
                         session_dir=next_run, slot=name, phase="8", kind=role, launcher_command=["next-assign"],
@@ -4508,9 +4496,7 @@ class TurnEndTests(unittest.TestCase):
                 notice = self.case.agent.notices[-1]
                 self.assertIn(f"; pass {instance}", notice)
                 self.assertIn(f"late result of pass {instance}", notice)
-                if recovery == "same hold":
-                    live, = astra_roles.live_roles(staff.snapshot())
-                    self.assertEqual(live["staff_id"], row.id)
+                if recovery == "managed review":
                     self.assertIsNotNone(staff.by_id(row.id))
                     self.assertEqual(errors.getvalue(), "")
                 self.assertIn(pane, self.case.fixture.world.locations)
@@ -4652,15 +4638,11 @@ class TurnEndTests(unittest.TestCase):
         following = self.case.prompt.with_name("review-b.md")
         atomic_file.write_text_atomic(following, "Review B.")
         self.case.agent.finish_after = 1
-        with (patch.dict(os.environ, {"ASTRA_ROLES_STATE": str(self.case.fixture.root / "holds")}),
-              self.case.fixture.world.process_starts()):
-            pid = self.case.fixture.world.foreground[current.pane][0]
-            held = astra_roles.hold("reviewer", astra_roles.ExecProcess(pid), str(current.row.id))
-            self.assertNotIsInstance(held, astra_roles.HoldWorkerUnavailable)
+        with self.case.fixture.world.process_starts():
             result = worker.dispatch(self.case.fixture.parent.id, staff.WorkerName.parse(name), "astra-reviewer", following,
                 session_dir=self.case.run_dir, slot="impl", phase="8", kind="astra", launcher_command=["review-b"],
                 reply=self.case.reply, started=current,
-                completion_actions=pass_recorder.CompletionActions(end_worker=True, held_role=str(current.row.id)))
+                completion_actions=pass_recorder.CompletionActions(end_worker=True))
             self.assertIs(result, worker.DispatchSubmission.SUBMITTED)
             active = progress_history.active_dispatch(current.row.id, self.case.run_dir)
             event = turn_end.hook_event({"hook_event_name": "Stop", "session_id": str(current.row.current_session),
@@ -4686,8 +4668,6 @@ class TurnEndTests(unittest.TestCase):
                     self.assertEqual(progress_history.active_dispatch(current.row.id, self.case.run_dir), active)
                     self.assertIn(current.pane, self.case.fixture.world.locations)
                     self.assertEqual(staff.by_id(current.row.id), current.row)
-                    live, = astra_roles.live_roles(staff.snapshot())
-                    self.assertEqual(live["staff_id"], current.row.id)
                     self.assertEqual(self.case.fixture.world.stops, stops)
 
     def test_a_failed_repair_action_records_error_and_sends_the_director_its_reason(self) -> None:
@@ -4728,70 +4708,6 @@ class TurnEndTests(unittest.TestCase):
             self.assertEqual(len(self.case.agent.notices), 2)
             self.assertIn("error reply write failed", self.case.agent.notices[-1])
             self.assertFalse(missing.exists())
-
-    def test_submission_keeps_the_held_role_until_the_hook_completes(self) -> None:
-        self.case.agent.finish_after = 1
-        row = self.case.opened("astra-reviewer", "astra-reviewer").row
-        process = self.case.fixture.world.foreground[next(pane for pane in self.case.fixture.world.foreground
-            if self.case.fixture.world.processes[self.case.fixture.world.foreground[pane][0]].current_identity == row.current_session)][0]
-        with patch.dict(os.environ, {"ASTRA_ROLES_STATE": str(self.case.fixture.root / "holds")}):
-            held = astra_roles.hold("reviewer", astra_roles.ExecProcess(process, process_start.Started("private-start")), str(row.id))
-            self.assertNotIsInstance(held, astra_roles.HoldWorkerUnavailable)
-            result = worker.dispatch(self.case.fixture.parent.id, staff.WorkerName.parse(row.name), "astra-reviewer", self.case.prompt,
-                session_dir=self.case.run_dir, slot=row.name, phase="8", kind="astra", launcher_command=["assign.sh"],
-                reply=self.case.reply, completion_actions=pass_recorder.CompletionActions(end_worker=True, held_role=str(row.id)))
-            self.assertIs(result, worker.DispatchSubmission.SUBMITTED)
-            hold = self.case.fixture.root / "holds" / f"{row.id}.json"
-            before = hold.read_bytes()
-            self.assertIsInstance(progress_history.active_dispatch(row.id, self.case.run_dir), progress_history.ActiveDispatch)
-            self.assertEqual(hold.read_bytes(), before)
-            self.assertEqual(staff.by_id(row.id), replace(row, role=staff.KnownWorkerRole("astra-reviewer")))
-            self.case.agent.complete(self.case.agent.submitted[-1][0])
-            self.assertEqual(self.case.finish(row.name), turn_end.TurnOutcome.DONE)
-            self.assertFalse(hold.exists())
-            self.assertIsNone(staff.by_id(row.id))
-
-    def test_the_astra_launcher_returns_with_an_active_pass_and_a_worker_process_hold(self) -> None:
-        router = test_worker.PaneCommandRouter()
-        router.setup(self, self.case.fixture.root)
-        args = assign.Arguments(new_worker="astra-reviewer", reply_file=str(self.case.reply), policy="astra-reviewer")
-        hold_role = astra_roles.hold
-        bootstrap_hooks: list[Future[turn_end.TurnOutcome]] = []
-
-        def bootstrap_during_hold(role: astra_roles.AstraRole, lifetime: astra_roles.ExecProcess | astra_roles.HeldDesignRole,
-                                  staff_id: str = "") -> astra_roles.HeldRole | astra_roles.HoldWorkerUnavailable:
-            row = staff.by_id(staff.StaffId(staff_id))
-            assert row is not None
-            state = worker_panes.observe_worker(self.case.fixture.parent.id, row, staff.snapshot())
-            assert isinstance(state, worker_panes.OpenWorker)
-            self.assertIsInstance(progress_history.active_dispatch(row.id, self.case.run_dir), progress_history.NoActiveDispatch)
-            with worker_panes.worker_lock(self.case.fixture.parent.id, staff.WorkerName.parse(row.name)) as competing:
-                self.assertIsInstance(competing, worker_panes.Kept)
-            bootstrap_hooks.append(hooks.submit(turn_end.handle, turn_end.WorkerEvent(str(row.current_session), reply="ready")))
-            self.assertIn(state.pane, self.case.fixture.world.locations)
-            return hold_role(role, lifetime, staff_id)
-
-        with (ThreadPoolExecutor(max_workers=1) as hooks,
-              patch.dict(os.environ, {"ASTRA_ROLES_STATE": str(self.case.fixture.root / "holds")}),
-              patch.object(astra_roles, "hold", side_effect=bootstrap_during_hold),
-              self.case.fixture.world.process_starts()):
-            code = assign.execute_astra_review_herdr(args, self.case.run_dir, self.case.fixture.root,
-                self.case.prompt, dict(os.environ))
-            self.assertIs(code, worker.DispatchSubmission.SUBMITTED)
-            self.assertEqual(bootstrap_hooks.pop().result(timeout=LauncherHangGuard("review bootstrap hook").remaining()),
-                             turn_end.TurnOutcome.IGNORED)
-            pane = self.case.agent.submitted[-1][0]
-            row = self.case.agent.row(pane)
-            hold = self.case.fixture.root / "holds" / f"{row.id}.json"
-            record = cast(dict[str, object], json.loads(hold.read_text()))
-            self.assertEqual(record["pid"], self.case.fixture.world.foreground[pane][0])
-            live, = astra_roles.live_roles(staff.snapshot())
-            self.assertEqual((live["staff_id"], live["thread_id"]), (row.id, row.current_session))
-            self.assertIsInstance(progress_history.active_dispatch(row.id, self.case.run_dir), progress_history.ActiveDispatch)
-            self.assertEqual(staff.by_id(row.id), row)
-            self.assertEqual(self.case.finish(row.name), turn_end.TurnOutcome.DONE)
-            self.assertFalse(hold.exists())
-            self.assertIsNone(staff.by_id(row.id))
 
 
 if __name__ == "__main__":
