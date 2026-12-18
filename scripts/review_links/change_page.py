@@ -1645,14 +1645,22 @@ class DeliveryStatus:
     def alert_studio_failure(self, delivery: MessageDelivery, failures: list[DeliveryFailure], tries: int, *,
                              item_owner: staff.StaffId | None = None, question: bool = False,
                              title: str = "Change review delivery needs attention") -> tuple[staff.StaffId, ...]:
+        message = delivery.message
+        if question:
+            # The owner can close the question during the send.
+            try:
+                message = studio_question_message(delivery, self)
+            except (OSError, ValueError):
+                # Keep the alert. The sender checks the command again before delivery.
+                pass
         try:
             with self.locked():
-                self.record_studio_failure_locked(delivery, failures, tries, message=delivery.message,
+                self.record_studio_failure_locked(delivery, failures, tries, message=message,
                                                   item_owner=item_owner, title=title, question=question)
         except (OSError, ValueError):
             # A question has no later delivery pass. Use the same alert key if the journal fails.
             if question:
-                for alert in studio_failure_alerts(delivery, failures, tries, delivery.message, item_owner, title, question=True):
+                for alert in studio_failure_alerts(delivery, failures, tries, message, item_owner, title, question=True):
                     for route in studio_alert_targets(alert):
                         try:
                             outcome = send_to_staff(route.staff_id, SENDER, route.message(alert["message"]),

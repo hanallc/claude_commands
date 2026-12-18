@@ -208,11 +208,17 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertNotIn("review_ask", saved.saved)
         self.assertFalse(saved.saved["saved"])
         restarted = change_page.DeliveryStatus(case.status.root)
-        with patch.object(change_page, "send_to_staff", return_value=None) as sent:
+        with (patch.object(change_page, "send_to_staff", return_value=None) as sent,
+              patch.object(restarted, "record_result_locked", wraps=restarted.record_result_locked) as record):
             change_page.recover_question_answers(restarted)
             change_page.recover_question_answers(restarted)
         sent.assert_called_once()
-        self.assertEqual(sent.call_args.kwargs["review_ask"], reference)
+        self.assertEqual(sent.call_args.kwargs["purpose"], "alert")
+        self.assertIn(change_page.UNSENT_QUESTION, sent.call_args.args[2])
+        record.assert_called_once()
+        recovered = cast(change_page.MessageDelivery, record.call_args.args[0])
+        assert isinstance(recovered.page, change_page.UserQuestionPage)
+        self.assertEqual(recovered.page.saved.get("review_ask"), reference)
 
     def test_studio_undo_replay_confirms_the_save_while_delivery_is_blocked(self) -> None:
         case, key, row = self.filed_studio_team_question()
