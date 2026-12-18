@@ -3169,6 +3169,23 @@ exit 143
         self.assertEqual(saved["delivery"], "kept: worker")
         self.assertNotIn("result_pending", saved)
 
+    def test_stop_before_receipt_leaves_no_result_for_reap(self) -> None:
+        for name, delivery in (("finish", "deferred: worker busy"), ("orphan", "submission failed: offline")):
+            with self.subTest(name=name):
+                path = self.record(["true"], run_id=name)
+                self.update_record(path, stop_reason="canceled", pane_dispatch_id="pass", delivery=delivery)
+                if name == "finish":
+                    self.assertEqual(finish(path, 143), 0)
+                else:
+                    self.update_record(path, pid=DEAD_PID)
+                    write_text_atomic(path.with_suffix(".exit"), "143\n")
+                    detached_runs.reap_orphan(path)
+                saved = worker_lifecycle.read_json_object(path)
+                self.assertEqual(saved["status"], "finished")
+                self.assertNotIn("result_pending", saved)
+                detached_runs.reap_orphan(path)
+                self.assertEqual(self.sent, [])
+
     def test_reap_retries_a_finish_send_exception_once_with_the_same_key(self) -> None:
         path = self.record(["true"], run_id="interrupted")
         with (patch.object(send, "send", side_effect=[OSError("offline"), send.Result("sent", "fixture")]) as sender,

@@ -1361,6 +1361,24 @@ def reap_orphans(session_dir: str, worker: str = "") -> list[str]:
     return result.run_ids
 
 
+def _stop_canceled_before_receipt(record: RunRecord) -> bool:
+    """An older sender deferred or failed submission before the worker stopped."""
+    linked = record.get("pane_dispatch_id")
+    delivery = record.get("delivery", "")
+    return bool(record.get("stop_reason") and isinstance(linked, str) and linked
+                and not record.get("self_stop") and not record.get("scope_error")
+                and "delivered_at" not in record and not record.get("worker_park_confirmed")
+                and delivery.startswith(("deferred: ", "submission failed: "))
+                and delivery != "deferred: the supervisor ended before delivery")
+
+
+def _finish_record_locked(path: Path, record: RunRecord) -> RunRecord:
+    record["status"] = "finished"
+    if not _stop_canceled_before_receipt(record):
+        record["result_pending"] = True
+    return _write_record_locked(path, record)
+
+
 def _reap_orphans_locked(runs: Path, worker: str = "", *, only: Path | None = None) -> OrphanReapResult:
     """Reap orphan records while the caller holds the runs-folder admission lock."""
     now = time.time()
@@ -1423,10 +1441,9 @@ def _reap_orphans_locked(runs: Path, worker: str = "", *, only: Path | None = No
                     record["exit_code"] = exit_code
                 record["ended"] = "supervisor gone"
                 text = _worker_result_message(record, command_result(record))
-                record["status"] = "finished"
-                record["result_pending"] = True
-                record = _write_record_locked(path, record)
-            result.pending_completions[path] = text
+                record = _finish_record_locked(path, record)
+            if record.get("result_pending"):
+                result.pending_completions[path] = text
             result.run_ids.append(record["run_id"])
             path.with_suffix(".exit").unlink(missing_ok=True)
         except (OSError, ValueError, SystemExit) as error:
@@ -3005,10 +3022,11 @@ def _finish_command(path: Path, *, first: bool, signaled: bool) -> int:
         if record["status"] == "finished":
             return 0
         text = _worker_result_message(record, command_result(record))
-        record["status"] = "finished"
-        record["result_pending"] = True
-        record = _write_record_locked(path, record)
-    _send_result(path, record, text)
+        record = _finish_record_locked(path, record)
+    if record.get("result_pending"):
+        _send_result(path, record, text)
+    elif _cancels_pass(record):
+        _complete_stopped_run(path, record)
     return 0
 
 
