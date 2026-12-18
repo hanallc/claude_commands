@@ -2853,6 +2853,33 @@ class SendTests(SendFixture):
         self.assertTrue(held["second"].exists())
         self.assertEqual([(m.to, m.text) for m in self.relayed], [(address, "first")])
 
+    def test_live_relay_counts_the_initial_uncertain_submission_at_the_copy_limit(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
+        address = self.relay_record(os.getpid(), "unregistered", stale=True)
+        self.outcome = send.UncertainRelayDelivery("failed", "no receipt")
+        with (mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("survey")),
+              mock.patch.object(review_hold, "start_kept_delivery") as start):
+            result = self.send("--to", address, "--from", "survey", "--text", "Reply text")
+            self.assertEqual(result.outcome, "kept", result.detail)
+            held, = (send.STATE / "unresolved-replies").glob("*.jsonl")
+            self.assertEqual(send.read_queue(held)[0].get("prior_copies"), 1)
+            identity = staff.StaffId(send.RELAY_REPLY_PREFIX + held.stem)
+            with send.kept_turn(identity) as acquired:
+                self.assertTrue(acquired)
+                _ = self.drain()
+                self.assertEqual(len(self.relayed), 1)
+            _ = self.drain()
+            self.assertEqual(send.read_queue(held)[0].get("prior_copies"), 2)
+            send.release_kept(identity, {})
+            self.assertFalse(held.exists())
+            _ = self.drain()
+            start.assert_called_once_with("session:survey")
+        self.assertEqual(len(self.relayed), 3)
+        notice, = send.read_queue(send.queue_for("session:survey"))
+        self.assertIn("reached the reply delivery limit", notice["text"])
+        self.assertIn("Reply text", notice["text"])
+        self.assertTrue((send.STATE / "undelivered-replies" / held.name).exists())
+
     def test_recovery_delivers_to_a_live_legacy_relay_without_another_address(self) -> None:
         address = self.relay_record(os.getpid(), "unregistered", stale=True)
         unreadable = sessions.RegistryRead((), (self.root / "sessions/broken.json",))

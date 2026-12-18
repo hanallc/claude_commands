@@ -4473,10 +4473,13 @@ def _socket_recovery_id(path: Path, index: int, row: ReadableQueueRow) -> str:
 RELAY_REPLY_PREFIX = "relay-reply:"
 
 
-def _keep_relay_reply(message: Message, at: datetime, mailbox: ClaudeMailbox | NoRelayReplyMailbox = NO_RELAY_REPLY_MAILBOX) -> QueuedHandoff:
+def _keep_relay_reply(message: Message, at: datetime, mailbox: ClaudeMailbox | NoRelayReplyMailbox = NO_RELAY_REPLY_MAILBOX,
+                      *, submitted: bool = False) -> QueuedHandoff:
     reason = "Waiting for a verified reply address"
     message.acceptance.start()
     entry = _queue_entry(message, reason, at)
+    if submitted:
+        entry["prior_copies"] = 1
     if message.urgent:
         entry["urgent"] = True
     if message.once_per_key and entry["key"] is not None:
@@ -4517,9 +4520,9 @@ def _reply_notice(entry: QueuedMessage, reason: str) -> None:
     queue_delivery_notice(entry, staff.snapshot(), reason)
 
 
-def _end_relay_reply(path: Path, entry: QueuedMessage) -> None:
+def _end_relay_reply(path: Path, entry: QueuedMessage, reason: str = "has no verified reply address") -> None:
     entry["kept_id"] = path.stem
-    _reply_notice(entry, "has no verified reply address")
+    _reply_notice(entry, reason)
     archive = STATE / "undelivered-replies" / path.name
     archive.parent.mkdir(parents=True, exist_ok=True)
     with suppress(FileNotFoundError):
@@ -4535,10 +4538,21 @@ def _recover_relay_replies(at: datetime, registry: sessions.RegistryRead) -> Non
 
 
 def _recover_relay_reply(path: Path, at: datetime, registry: sessions.RegistryRead) -> None:
+    with kept_turn(RELAY_REPLY_PREFIX + path.stem) as acquired:
+        if acquired:
+            _recover_claimed_reply(path, at, registry)
+
+
+def _recover_claimed_reply(path: Path, at: datetime, registry: sessions.RegistryRead) -> None:
     rows = _read_queue_rows(path)
     if len(rows) != 1 or not isinstance(rows[0], ReadableQueueRow):
         return
     entry = rows[0].message
+    copies = entry.get("prior_copies", 0)
+    limit = delivery_copy_limit()
+    if copies >= limit:
+        _end_relay_reply(path, entry, "reached the reply delivery limit")
+        return
     if at >= datetime.fromisoformat(entry["time"]) + timedelta(minutes=15):
         _end_relay_reply(path, entry)
         return
@@ -4561,10 +4575,6 @@ def _recover_relay_reply(path: Path, at: datetime, registry: sessions.RegistryRe
                           sent_header=queued_sent_line(entry["time"]), urgent=entry.get("urgent", False))
         live = _live_reply_attempt(message, pid, membership, entry.get("relay_started", ""))
         if live is not None:
-            copies = entry.get("prior_copies", 0)
-            if copies >= delivery_copy_limit():
-                _end_relay_reply(path, entry)
-                return
             entry["prior_copies"] = copies + 1
             _write_queue(path, [_new_queue_row(entry)])
             result = relay(live.message, delivery_timeout())
@@ -4573,8 +4583,8 @@ def _recover_relay_reply(path: Path, at: datetime, registry: sessions.RegistryRe
                 path.unlink(missing_ok=True)
                 return
             log(message, QueuedHandoff("kept", result.detail), at)
-            if copies + 1 >= delivery_copy_limit():
-                _end_relay_reply(path, entry)
+            if copies + 1 >= limit:
+                _end_relay_reply(path, entry, "reached the reply delivery limit")
                 return
             if not isinstance(result, ConfirmedSocketMiss):
                 return
@@ -4687,8 +4697,8 @@ def recover_socket_queues(registry: sessions.RegistryRead, at: datetime) -> tupl
         if archived:
             checkpoint.rewrite(remaining)
         positions = {id(row): index for index, row in enumerate(remaining)}
-        attempts = [(row, _socket_recovery_id(path, positions[id(row)], row)) for row in young]
-        for row, identity in attempts:
+        deliveries = [(row, _socket_recovery_id(path, positions[id(row)], row)) for row in young]
+        for row, identity in deliveries:
             entry = row.message
             mailbox = _saved_claude_mailbox(entry, membership)
             if isinstance(mailbox, NoRelayReplyMailbox):
@@ -12111,7 +12121,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                         and isinstance(queue_recipient.reply_to, ConversationRecipient)):
                     queue_recipient = queue_recipient.reply_to
                 if isinstance(queue_recipient, RelayProcessRecipient):
-                    return delivery_message, _keep_relay_reply(delivery_message, started)
+                    return delivery_message, _keep_relay_reply(delivery_message, started, submitted=submitted)
                 if isinstance(relay_message.acceptance, StaffTransportAcceptance):
                     relay_message.acceptance.start()
                 queue_claude(delivery_message, relayed_result, queue_recipient, order, attempted=submitted)
