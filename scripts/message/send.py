@@ -4328,6 +4328,8 @@ def socket_reply_outcomes() -> dict[str, SocketReplyOutcome]:
             with (STATE / filename).open(encoding="utf-8") as handle:
                 for line in handle:
                     entry = as_dict(loads(line))
+                    if "kept_event" in entry:
+                        continue
                     key = as_str(entry.get("key"))
                     if key.startswith("socket-recovery:"):
                         counts[key] = counts.get(key, 0) + 1

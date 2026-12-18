@@ -3018,6 +3018,21 @@ class SendTests(SendFixture):
         self.assertCountEqual([row["text"] for item in (self.root / "socket-queue-archive").iterdir()
                                for row in send.read_queue(item)], ["Expired", "Recent"])
 
+    def test_socket_recovery_and_daily_counts_ignore_kept_events(self) -> None:
+        at = datetime(2026, 12, 18, 12, tzinfo=timezone.utc)
+        sent = {"time": at.isoformat(), "key": "socket-recovery:sent", "outcome": "sent",
+                "via": "relay", "postmaster": "stale"}
+        pending = "socket-recovery:pending"
+        rows = [sent, {**sent, "kept_event": "removed", "outcome": "skipped"},
+                {**sent, "kept_event": "delivered", "key": pending}]
+        _ = (self.root / "log.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+        _ = (self.root / "socket-recovery-attempts.jsonl").write_text(json.dumps({"key": pending}) + "\n")
+        self.assertEqual(send.socket_reply_outcomes(), {
+            sent["key"]: send.SocketReplyOutcome.SENT, pending: send.SocketReplyOutcome.UNCONFIRMED})
+        with mock.patch.object(postmaster.time, "time", return_value=at.timestamp()), redirect_stdout(io.StringIO()) as output:
+            _ = postmaster.status(self.root)
+        self.assertIn("today: via relay=1; postmaster stale=1", output.getvalue().splitlines())
+
     def test_an_interrupted_socket_drain_retries_without_duplicate_or_lost_messages(self) -> None:
         self.session("verify-session", "verify")
         at = send.now()
