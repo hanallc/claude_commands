@@ -1603,7 +1603,12 @@ If an append interrupts the read after the journal bytes match, startup timing k
 Startup timing skips damaged rows. Spending checks still require valid rows.
 Before each launch send, it reserves test time, measured startup time, the AWS call timeout, and `result_margin_s`.
 For each module, admission uses its slowest recent pass at the candidate vCPU count.
-The estimate uses the larger of the longest module time and the sum of module times divided by the vCPU count.
+The worker divides the sum of module times by the vCPU count to estimate the parallel work.
+For a full run on 16 vCPUs with all module times, the worker uses the median duration of recent complete AWS runs when available.
+Those runs must use 16 jobs on 16 vCPUs and include tests.
+The worker excludes runs that reuse results from earlier boxes.
+This avoids adding module peaks from different runs.
+The worker uses the larger of the parallel estimate and the longest module time.
 The worker increases this estimate by `estimate_headroom_percent` for one box and for each split part.
 The default is 25%.
 Set the value to 0 to keep the previous estimate.
@@ -1677,6 +1682,7 @@ When the journal grows, the ranking history updates the streaks from the new row
 The ranking history ignores repeated launch records for an attempt.
 The worker uses the EC2 launch time when available.
 Successful and refused launch rows save `cheapest_zone` from the live offers within the price cap.
+Both rows keep `dropped_offers` with each skipped offer and its reason after the worker removes the gate folder.
 The journal saves the selected zone in `availability_zone`.
 `skipped_capacity_pauses` lists the pairs that ranked ahead by price and were skipped due to a pause.
 Each entry includes `pause_seconds` and `pause_ends_at` as Unix seconds for the end time.
