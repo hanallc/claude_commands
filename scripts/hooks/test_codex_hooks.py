@@ -1049,6 +1049,22 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
                 else:
                     self.assertEqual(result.stdout, "")
 
+    def test_private_shell_check_denies_a_conversation_file_change(self) -> None:
+        self.prepare_private_hooks()
+        hook = self.private_registration("PreToolUse", " codex_pre_tool_use", matcher="Bash")
+        path = "~/.claude/projects/project/session.jsonl"
+        for command, denied in ((f"rm -f {path}", True), (f"echo x >> {path}", True), (f"cat {path}", False)):
+            with self.subTest(command=command):
+                result = self.replay_hook(hook, {"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                                                  "cwd": str(self.root), "tool_input": {"command": command}})
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                if denied:
+                    output = cast(dict[str, dict[str, str]], json.loads(result.stdout))["hookSpecificOutput"]
+                    self.assertEqual(output.get("permissionDecision"), "deny")
+                    self.assertIn("conversation file", output.get("permissionDecisionReason", ""))
+                else:
+                    self.assertEqual(result.stdout, "")
+
     def test_private_codex_start_records_a_fresh_panes_report(self) -> None:
         from scripts.herdr import pane_launch
         from scripts.message import session_records
