@@ -1553,14 +1553,24 @@ def worker_dispatch_state(row: staff.StaffRow, run: Path,
     return newest
 
 
-def _worker_process_ended(row: staff.StaffRow, reason: str | CompletionRecovery, record: staff.StaffSnapshot) -> bool:
-    """Prove from the worker's own pane that its process ended; the launcher is not evidence."""
-    if reason in (CompletionRecovery.WAITING_ON_RUNS, CompletionRecovery.WAITING_ON_REAP):
-        return False
+def _worker_turn_ended(row: staff.StaffRow, reason: str | CompletionRecovery, passed: dict[str, object],
+                       record: staff.StaffSnapshot) -> bool:
+    """Prove from the worker itself that its turn ended and its process is gone; the launcher is not evidence."""
+    started = _pass_started_at(passed)
+    backend = staff.backend(row)
     parent = record.parent_of(row)
-    if parent is None:
+    if (reason in (CompletionRecovery.WAITING_ON_RUNS, CompletionRecovery.WAITING_ON_REAP)
+            or started == float("-inf") or not isinstance(backend, staff.CodexBackend) or parent is None):
         return False
-    # A dead worker sends no DONE. A live one, with or without its launcher, keeps the pass.
+    # A stopped turn with no turn end, as in an account move, resumes; only a finished turn sends no DONE.
+    try:
+        source = worker_admission.transcript_source(row, backend)
+        events = transcript_turn_events(source, file_lock.device_key(source), started)
+    except (OSError, ValueError):
+        return False
+    if not events or events[-1].error is None:
+        return False
+    # A live worker, with or without its launcher, keeps the pass.
     return isinstance(observe_worker(parent.id, row, record), (StoppedWorker, ClosedWorker))
 
 
@@ -1583,7 +1593,7 @@ def _pass_dispatch_state(row: staff.StaffRow, run: Path, passed: dict[str, objec
                                                0 if started_at == float("-inf") else started_at, live_runs_checked))
         if isinstance(hold, Kept):
             parked = progress_history.parked_worker_pass(passed)
-            if not parked and _worker_process_ended(row, hold.reason, record):
+            if not parked and _worker_turn_ended(row, hold.reason, passed, record):
                 return ReleasedWorkerPass.WORKER_ENDED
             return DispatchHoldsWorker(hold.reason, parked=parked)
         if active:
