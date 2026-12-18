@@ -5986,6 +5986,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertIs(list_records.item_type(stored), list_records.ItemType.ENHANCEMENT)
         expected = {list_records.ReportKind.BUG: list_records.ItemType.BUG, list_records.ReportKind.CHANGE: list_records.ItemType.BUG,
                     list_records.ReportKind.ENHANCEMENT: list_records.ItemType.ENHANCEMENT,
+                    list_records.ReportKind.FEATURE: list_records.ItemType.FEATURE,
                     list_records.ReportKind.INVESTIGATION: list_records.ItemType.INVESTIGATION,
                     list_records.ReportKind.VALIDATION: list_records.ItemType.TASK,
                     list_records.ReportKind.QUESTION: list_records.ItemType.QUESTION,
@@ -6001,7 +6002,8 @@ the_list.fire_scheduled(timedelta(minutes=2))
 
     def test_title_type_reads_a_type_word_before_a_colon(self) -> None:
         cases = {"Bug: the page is slow": list_records.ItemType.BUG, "enhancement : a wider box": list_records.ItemType.ENHANCEMENT,
-                 "Question: which plan?": list_records.ItemType.QUESTION, "Feature: a new page": list_records.NoItemType.ABSENT,
+                 "Question: which plan?": list_records.ItemType.QUESTION, "Feature: a new page": list_records.ItemType.FEATURE,
+                 "Goal: a new page": list_records.NoItemType.ABSENT,
                  "Bug fix without a colon": list_records.NoItemType.ABSENT, "List: Bug: two words": list_records.NoItemType.ABSENT}
         for title, expected in cases.items():
             with self.subTest(title=title):

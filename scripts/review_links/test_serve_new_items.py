@@ -2831,7 +2831,7 @@ addEventListener('DOMContentLoaded', async () => {
             kind=new_item.ItemType.FEATURE, review_type=review_items.ReviewType.INVESTIGATION,
             words_for_limit=lambda limit: first_line + "\n" + "x" * (limit - len(first_line) - 1),
             prefix="Feature: ")
-        self.assertEqual(item.item_type, list_records.ItemType.FEATURE)
+        self.assertIs(list_records.item_type(item), list_records.ItemType.FEATURE)
 
     def test_enhancement_command_reuses_the_draft_after_a_lost_reply(self) -> None:
         words = "Show the next check in the row."
