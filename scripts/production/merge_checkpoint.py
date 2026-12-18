@@ -195,7 +195,7 @@ from scripts.copies import copies
 from scripts.build_queue.admission_records import ItemRecord
 from scripts.lib import build_folders, cancellation, code_pin, file_lock, git_files, git_merge_tree, merged_branch
 from scripts.lib.atomic_file import (
-    create_text_atomic, is_staging_file_name, prepared_replacement, sync_folder, write_text_atomic,
+    is_staging_file_name, prepared_replacement, sync_folder, write_text_atomic,
 )
 from scripts.lib.build_steps import GATE_PRELAUNCH_REFUSED_STATUS
 from scripts.production import (behavior_check, change_record_alert, change_review, checkpoint_gate, land_queue,
@@ -695,7 +695,7 @@ def deliver_checkout_notices(production: GateProduction) -> None:
     notices = tuple(production.pending_checkout_notices)
     production.pending_checkout_notices.clear()
     for message in notices:
-        send_showrunner_message(production.showrunner.name, production.name, message, "showrunner checkout message")
+        _ = send_showrunner_message(production.showrunner.name, production.name, message, "showrunner checkout message")
 
 
 def fast_forward_showrunner_branch(checkout: Path, branch: str, before: str, tip: str) -> None:
@@ -6046,36 +6046,43 @@ def _notify_publish_owners(shared: MergeRequest, tip: str,
         key = hashlib.sha256(f"{branch}\n{owner}".encode()).hexdigest()
         message = "\n".join([location, *lines])
         try:
-            # Reserve the send before delivery. A stop can leave delivery uncertain.
             receipt = production_checkpoint_step_record(production, tip, f"owner-notice-{key}")
-            if create_text_atomic(receipt, message + "\n"):
-                # Urgent: a normal send was kept 15 min (22:20 to 22:35 +07, Dec 17), which breaks the 5-minute rule of List 3064.
-                send_showrunner_message(owner, production.name, message, failure, urgent=True)
+            if receipt.exists():
+                continue
+            # Urgent: a normal send was kept 15 min (22:20 to 22:35 +07, Dec 17), which breaks the 5-minute rule of List 3064.
+            if send_showrunner_message(owner, production.name, message, failure, urgent=True):
+                write_text_atomic(receipt, message + "\n")
         except (checkpoint_gate.Stop, Refusal, staff.StaffRefused, OSError, ValueError, subprocess.TimeoutExpired) as error:
             print(f"{failure}: {error}", flush=True)
 
 
 def send_showrunner_message(recipient: str, sender: str, message: str, failure_label: str, *,
-                            urgent: bool = False) -> None:
+                            urgent: bool = False) -> bool:
     try:
         script = checkpoint_gate.tool("send.py", session_send.SEND_SCRIPT, "MERGE_CHECKPOINT_SEND")
         address = child_runner("address", recipient)
         if not address:
             raise Refusal(f"no address for {recipient}")
+        settings = conf.read("send")
+        delivery_seconds = settings.number("delivery_timeout")
+        # The probe took 11.3 s. The group hit the 15 s timeout on Dec 18 at 08:43 +07.
+        process_timeout = delivery_seconds + settings.number("caller_margin_seconds")
         result = subprocess.run(session_send.send_argv("--to", address, "--from", sender,
             "--text", message,
-            "--timeout", "10", send_script=Path(script), python_interpreter=PYTHON,
+            "--timeout", f"{delivery_seconds:g}", send_script=Path(script), python_interpreter=PYTHON,
             urgent=urgent,
-        ), capture_output=True, text=True, check=False, timeout=15)
+        ), capture_output=True, text=True, check=False, timeout=process_timeout)
         if result.returncode:
             raise Refusal(f"send.py: {failure_detail(result)}")
+        return True
     except (Refusal, staff.StaffRefused, OSError, ValueError, subprocess.TimeoutExpired) as error:
         print(f"{failure_label}: " + " ".join(str(error).splitlines()), flush=True)
+        return False
 
 
 def acknowledge_handoff(request: ChildHandoffRequest, merge_head: str) -> None:
     message = f"hand-off {request.checkpoint[:7]} merged as {merge_head[:7]}."
-    send_showrunner_message(request.child.name, request.production.name, message, "hand-off acknowledgment")
+    _ = send_showrunner_message(request.child.name, request.production.name, message, "hand-off acknowledgment")
 
 
 def finish_handoff(request: ChildHandoffRequest, merge_head: str) -> None:
