@@ -1232,6 +1232,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(ledger.rows(saved, 'dropped_offers'), tuple(
             {'region': 'fixture-region', 'instance_type': f'm7a.{size}xlarge', 'zone': 'a', 'reason': 'launch_deadline'}
             for size in (16, 8)))
+        launched, = (row for row in self.book.launches() if row.get('attempt') == 'attempt' and row['result'] == 'launched')
+        self.assertEqual(launched['dropped_offers'], saved['dropped_offers'])
 
     def test_gate_stops_when_a_history_read_crosses_request_expiry(self) -> None:
         started = self.now
@@ -1307,6 +1309,42 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(times, dict.fromkeys(selected, 16))
         self.assertEqual(cloud_gate.module_run_estimate(list(times.values()), 2, 1), 24)
         self.assertEqual(cloud_gate.module_run_estimate([times[selected[0]]], 2, 1.25), 20)
+
+    def test_full_gate_uses_the_cheaper_box_when_measured_runs_fit(self) -> None:
+        self.configure_gate('machines=c7a.4xlarge cpu 16, c7a.8xlarge cpu 32')
+        override_fixture_settings(self.root / 'test_times.conf', 'slowest.claude_commands.runs=5')
+        self.fake.spot_history['fixture-region'] = [
+            dict(InstanceType=size, AvailabilityZone='a', SpotPrice=price,
+                 Timestamp=datetime.fromtimestamp(self.now, UTC).isoformat())
+            for size, price in (('c7a.4xlarge', '0.13'), ('c7a.8xlarge', '0.29'))]
+        modules = [f'test_{number}.py' for number in range(1173)]
+        selected = [f'scripts/fixture/{module}' for module in modules]
+        self.request.update(mode='gate', full=False, modules=selected, expires=int(self.now) + 1487,
+                            gate_job={'kind': 'StepJob', 'step': 'test-all', 'unit': '', 'branch': '', 'modules': 0})
+        cloud_gate.save(self.folder / 'request.json', self.request)
+        self.record_gate_startup(46.276)
+        # Use the measured run durations. Distribute the module peaks across the runs.
+        with closing(sqlite3.connect(index.index_path())) as connection, connection:
+            for number, wall in enumerate((972.042, 974.714, 980.288, 984.018, 985.780)):
+                run_id = f'run-{number}'
+                started = f'2026-01-0{number + 1}'
+                connection.execute("""INSERT INTO gate_runs
+                    (id, src, started_at, vcpus, max_jobs, status, aborted, selection, step, wall_s, modules_run)
+                    VALUES (?, 'aws/gate.jsonl', ?, 16, 16, 0, 0, 'full', 'gate', ?, ?)""",
+                    (run_id, started, wall, len(modules))).close()
+                connection.executemany("""INSERT INTO gate_modules
+                    (run_id, started_at, module_started_at, suite, module, attempt, restart, wall_s, status)
+                    VALUES (?, ?, ?, 'fixture', ?, 1, '', ?, 0)""",
+                    [(run_id, started, started, module, 19.1 if position % 5 == number else 11.7)
+                     for position, module in enumerate(modules)]).close()
+        slow = cloud_gate.slow_module_seconds(selected, 16)
+        self.assertEqual(len(slow), len(selected))
+        self.assertGreater(cloud_gate.module_run_estimate(list(slow.values()), 16, 1.25), 1487)
+        self.reserve_gate_for_ranking()
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=self.fake),
+            self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
+        self.assertEqual(worker.launch(self.folder, self.request, self.deployment), 'i-fixture')
+        self.assertEqual([row['InstanceType'] for row in self.fake.launches], ['c7a.4xlarge'])
 
     def test_gate_fixture_has_estimate_headroom(self) -> None:
         fixture = Path(__file__).with_name('fixtures') / 'cloud_gate.conf'
@@ -2375,7 +2413,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(current['variants'], saved['variants'])
         self.assertEqual(current['spot_price_reads'], saved['spot_price_reads'])
         launched, = (row for row in self.book.launches() if row.get('result') == 'launched')
-        for key in ('spot_price_reads', 'cheapest_zone', 'skipped_capacity_pauses'):
+        for key in ('spot_price_reads', 'cheapest_zone', 'skipped_capacity_pauses', 'dropped_offers'):
             self.assertEqual(launched[key], saved[key])
         self.assertEqual(launched['launched_at'], current['launched_at'])
         history = run_cost.read_placement_run_history(
@@ -5158,7 +5196,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(rows, ({'time': self.now, 'attempt': 'attempt', 'instance_type': 'm7a.8xlarge',
             'vcpus': 32, 'availability_zone': 'a', 'result': 'refused', 'mode': 'gate', 'error_code': 'InvalidParameterValue',
             'reason': reason, 'region': 'fixture-region', 'spot_price_reads': evidence,
-            'cheapest_zone': 'a', 'skipped_capacity_pauses': [], 'gate_job': {'kind': 'GateJobNotRecorded'}},))
+            'cheapest_zone': 'a', 'skipped_capacity_pauses': [], 'dropped_offers': [],
+            'gate_job': {'kind': 'GateJobNotRecorded'}},))
         self.assertEqual(output.getvalue(), 'Cloud gate refused: m7a.8xlarge in a: InvalidParameterValue\n')
         for private in ('123456789012', 'subnet-fixture', 'i-private', 'RED'):
             self.assertNotIn(private, output.getvalue() + str(outcome))
@@ -5170,7 +5209,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(rows, ({'time': self.now, 'attempt': 'attempt', 'instance_type': 'm7a.8xlarge',
             'vcpus': 32, 'availability_zone': 'a', 'result': 'launched', 'error_code': '', 'reason': '', 'mode': 'gate',
             'region': 'fixture-region', 'spot_price_reads': evidence, 'cheapest_zone': 'a',
-            'skipped_capacity_pauses': [], 'launch_confirmed': True, 'gate_job': {'kind': 'GateJobNotRecorded'}},
+            'skipped_capacity_pauses': [], 'dropped_offers': [], 'launch_confirmed': True,
+            'gate_job': {'kind': 'GateJobNotRecorded'}},
             {'time': self.now, 'attempt': 'attempt', 'instance_type': 'm7a.8xlarge',
              'vcpus': 32, 'result': 'finished', 'gate_s': 1.0, 'mode': 'gate', 'region': 'fixture-region',
              'gate_job': {'kind': 'GateJobNotRecorded'}}))

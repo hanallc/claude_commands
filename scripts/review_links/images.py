@@ -1824,7 +1824,7 @@ background:none;cursor:pointer;opacity:.6}
 </style>"""
 
 SCRIPT = (page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.CARD_SUBMIT_SCRIPT
-          + page_frame.MOTION_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.COUNTED_FOLD_SCRIPT) + r"""(() => {
+          + page_frame.MOTION_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.PAGE_SAVE_SCRIPT + page_frame.COUNTED_FOLD_SCRIPT) + r"""(() => {
 const answerPending = """ + json.dumps(ANSWER_PENDING) + r""";
 const waitWords = """ + json.dumps(dict(WAIT_WORDS)) + r""";
 const empty = document.querySelector('[data-empty]');
@@ -2248,7 +2248,8 @@ async function submit(event) {
       retryable = response.status >= 500;
       const reason = result?.reason;
       checkingSend = reason === unconfirmedSend || response.headers.get('X-Send-Hold-Outcome') === 'missing';
-      throw new Error(reason || 'HTTP ' + response.status);
+      throw response.status < 500 ? new PageSaveRefusal(reason || 'HTTP ' + response.status)
+        : new Error(reason || 'HTTP ' + response.status);
     }
     const completed = question || saved || (response.status === 200 && result?.state === 'done');
     if (!question && image === lastAnswerImage && completed) {
@@ -2260,7 +2261,8 @@ async function submit(event) {
       readEdit(form, state);
       saveDrafts();
     }
-    if (!completed) throw new Error('The server did not confirm the save.');
+    if (!completed) throw new PageSaveRefusal('The server did not confirm the save.');
+    noteSaveSuccess('Images');
     const draftConfirmed = state.revision === revision;
     if (draftConfirmed) clearDraft(state, form);
     if (question) {
@@ -2290,14 +2292,22 @@ async function submit(event) {
       state.answerGeneration = serverGeneration;
       hold.hide();
     } else hold.restore();
-    const message = undone ? error.message : saveTimeoutWords(error) || error.message;
+    const message = undone ? error.message
+      : checkingSend ? saveTimeoutWords(error) || error.message : pageSaveLine(error);
     state.draftError = message;
     if (!checkingSend && (!retryable || undone) && !question && state.revision === revision) {
       state.draft.retryAction = undone ? retryAction : undefined;
       state.draft.retryRound = undone ? retryRound : undefined;
     }
     saveDrafts();
-    showActionFailure(status, message);
+    if (undone || checkingSend) showActionFailure(status, message);
+    else void showSaveFailure(status, 'Images', error).then(shown => {
+      // A refresh can draw the card again, so the saved draft error keeps the full line.
+      if (shown === message || state.draftError !== message) return;
+      state.draftError = shown;
+      saveDrafts();
+      if (form.isConnected) showActionFailure(formStatus(form), shown);
+    });
     apply();
     if (undone) field?.focus();
   } finally {

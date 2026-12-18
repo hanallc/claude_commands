@@ -5,7 +5,11 @@ item gets one row: its Change-Review words, else its commit subject; the check f
 line. An item with no such merge gets one row for the whole item: its Done when line, with NO_CHECK. Every
 row goes straight to Reviewed with OLD_VERDICT, so it raises no count, no push and no Needs me mark (rule 4).
 Without --write the run writes copies of the lists and reports the rows (the rehearsal).
-Run merge_records.py add-entries first: an item whose merges are all from Dec 4 on is its work, not this tool's.
+A whole-item row of an item finished from Dec 16 on goes to To review as a normal change of its finish time,
+because OLD_VERDICT says "before Dec 16" (List 2929).
+Run merge_records.py add-entries first. An item whose merges are all from Dec 4 on and that still has no row gets
+a whole-item row: add-entries ties a merge to an item only by its item line, and a hana merge names its item only
+in its subject.
 """
 from __future__ import annotations
 
@@ -13,7 +17,7 @@ import argparse
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, time
 from pathlib import Path
 import re
 import subprocess
@@ -31,6 +35,8 @@ OLD_VERDICT = "before Dec 16, no check"
 NO_CHECK = "No check steps were recorded for this old change."
 WHOLE_ITEM = "whole item"
 BEFORE = "2026-12-04"
+# OLD_VERDICT says "before Dec 16": a whole-item row of an item finished from this day on is a normal change.
+CHECKED_FROM = date(2026, 12, 16)
 KEEPER = staff.StaffId("01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a")
 _TRAILER = re.compile(r"^Change-Review-Item:\s*L?(\d+)\s*$", re.MULTILINE)
 # A "Join <branch> into <branch>" subject is a merge subject too (change rows C131 and C303).
@@ -47,12 +53,18 @@ _NAMED = re.compile(r"\bList\s+(\d+)\b|\(L(\d+)\)|\bL(\d+)\b|\bList\s+item\s+(\d
 
 @dataclass(frozen=True)
 class OldChange:
-    """One closed row to add. merge is empty for a whole-item row."""
+    """One row to add. merge is empty for a whole-item row.
+
+    finished is the finish time of a whole-item row from CHECKED_FROM on: that row goes to To review, not closed.
+    producer is the item's producer, who owns such a row.
+    """
     item: str
     merge: str
     change: str
     check: str
     owner: str
+    finished: datetime | None = None
+    producer: str = ""
 
 
 def named_items(subject: str, body: str) -> set[str]:
@@ -204,11 +216,9 @@ def planned(paths: Sequence[Path], names: ListNames, *, every_item: bool = False
     lists = producer_lists(items, existing)
     producers = producer_names.producer_names(staff.snapshot())
     merges: dict[str, dict[str, tuple[MergeText, str]]] = {}
-    later: set[str] = set()
     for repository, owner in names.repositories.items():
         for item, found in merge_items(repository).items():
             merges.setdefault(item, {}).update((sha, (text, owner)) for sha, text in found.items() if text.before)
-            later.update(item for text in found.values() if not text.before)
     rows: list[OldChange] = []
     skipped: Counter[str] = Counter()
     for item in finished:
@@ -217,13 +227,33 @@ def planned(paths: Sequence[Path], names: ListNames, *, every_item: bool = False
             skipped["has a change row"] += 1
         elif found := merges.get(number):
             rows.extend(_merge_row(item, sha, text, owner, producers) for sha, (text, owner) in sorted(found.items()))
-        elif number in later:
-            skipped["only merges from Dec 4 on (add-entries)"] += 1
         elif not every_item and (reason := change_reasons.no_work(item)):
             skipped[f"no change: {reason}"] += 1
         else:
-            rows.append(OldChange(number, "", whole_item_change(item, producers), NO_CHECK, lists.get(str(item.producer), names.default)))
+            rows.append(_whole_item_row(item, lists.get(str(item.producer), names.default), producers))
     return Plan(rows, skipped)
+
+
+def finished_at(item: list_records.ListItem) -> datetime | None:
+    """The time of the last log change that gave the item its present finished state."""
+    times = [change.time for change in item.log
+             if isinstance(change.what, list_records.FieldChange)
+             and (change.what.fields.get("state") is item.state
+                  or (item.state is list_records.ItemState.CLOSED and change.what.action == "Closed"))]
+    if times:
+        return max(times)
+    return item.updated if isinstance(item.updated, datetime) else None
+
+
+def _whole_item_row(item: list_records.ListItem, owner: str, producers: frozenset[str]) -> OldChange:
+    """A whole-item row. An item finished from CHECKED_FROM on gets a normal row with its finish time."""
+    change = whole_item_change(item, producers)
+    finished = finished_at(item)
+    if finished is None or finished.astimezone(user_zone()) < datetime.combine(CHECKED_FROM, time(), user_zone()):
+        return OldChange(str(item.number), "", change, NO_CHECK, owner)
+    check = _words(item.done_when)
+    return OldChange(str(item.number), "", change, NO_CHECK if not check or check == change else check, owner,
+                     finished.astimezone(user_zone()), str(item.producer))
 
 
 def _cells(row: OldChange, number: int) -> dict[str, str]:
@@ -234,7 +264,10 @@ def _cells(row: OldChange, number: int) -> dict[str, str]:
 
 def write_rows(path: Path, rows: Sequence[OldChange], production: Path, day: date,
                rehearsal: change_review.ListRehearsal | None = None) -> list[dict[str, str]]:
-    """Add each row straight to Reviewed with OLD_VERDICT in one list edit. Return the cells of each row."""
+    """Add each row in one list edit. Return the cells of each row.
+
+    A row with no finish time goes straight to Reviewed with OLD_VERDICT. A row with one goes to To review.
+    """
     written: list[dict[str, str]] = []
 
     def write(lines: list[str]) -> bool:
@@ -242,6 +275,10 @@ def write_rows(path: Path, rows: Sequence[OldChange], production: Path, day: dat
         number = change_review.next_number("".join(lines))
         for offset, row in enumerate(rows):
             cells = _cells(row, number + offset)
+            if row.finished is not None:
+                _add_to_review(path, lines, cells, row)
+                written.append(cells)
+                continue
             # The backfill entry makes the verdict read as closed, not as nate's "not works".
             change_review.append_row_review_log(cells, review_events.ReviewLog(
                 datetime.now(user_zone()), change_review.BACKFILL_CLOSER, f"closed: {OLD_VERDICT}"))
@@ -258,6 +295,19 @@ def write_rows(path: Path, rows: Sequence[OldChange], production: Path, day: dat
         return written
     _ = change_review._edit(path, production, day, write, lambda _: "List 2929 old changes")  # pyright: ignore[reportPrivateUsage]
     return written
+
+
+def _add_to_review(path: Path, lines: list[str], cells: dict[str, str], row: OldChange) -> None:
+    """Add a normal To review row: its finish time as the merge time, owned by the item's producer."""
+    assert row.finished is not None
+    cells["Merged"] = f"{row.finished:%Y-%m-%d %H:%M} · {WHOLE_ITEM}"
+    cells[change_review.PRODUCER] = row.producer
+    cells[change_review.PRODUCTION] = row.producer
+    for column in (change_review.PRODUCTION, change_review.PRODUCER, change_review.ITEM):
+        change_review._add_column(path, lines, change_review.SECTION, column)  # pyright: ignore[reportPrivateUsage]
+    columns, _, end = change_review._table(path, lines, change_review.SECTION)  # pyright: ignore[reportPrivateUsage]
+    change_review._insert(lines, end, [change_review._row(  # pyright: ignore[reportPrivateUsage]
+        path, columns, {**dict.fromkeys(columns, ""), **cells})])
 
 
 def link_rows(owner: str, written: Sequence[Mapping[str, str]]) -> int:

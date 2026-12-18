@@ -419,6 +419,9 @@ Only a user command sets the user-command flag:
 
 A detached `move workers --follow-role` run gets the cause and the flag of the swap that started it.
 The move cause is only a label for the move journal; it does not set the flag.
+The move record names the job that holds the row. It omits the path and arguments.
+The same member changes from waiting to moving and keeps the job name in its result.
+
 A user command takes a row that another operation holds:
 
 1. The command moves the free rows at once, and keeps no lock on a held row.
@@ -427,6 +430,18 @@ A user command takes a row that another operation holds:
 4. The first hand move in the queue can claim a held row. A later hand move waits for it.
 5. An automatic move checks its claim before the stop. If a hand move replaced it, the automatic move skips the row.
 6. The command tries the held rows after each poll and moves a row when it becomes free.
+
+Automatic moves also keep rows that another job locks. They start the free members first.
+The scheduled move checks the remaining rows while the free members start. Each free row keeps its original batch.
+A hand claim still has priority.
+At `move.stuck_seconds`, both hand and automatic moves end the job that holds the row.
+They send SIGTERM even if the job still makes progress. The check of the session tabs can lose a producer start this way.
+They send SIGKILL if the same job still holds the row after `kill_grace_seconds`.
+After the wait, the scheduled move reads the panes and session registry again.
+A free member publishes its result and releases its row before the batch ends.
+The watchdog can recover a stopped unit while another member waits.
+The move sends pending alerts for completed members during the wait. It skips those alerts at the end.
+The batch ends when all members have results.
 
 A user claim is live while the process that wrote it lives, or while that process cannot be read.
 A command that cannot read its own process start after two reads records no start.
@@ -442,10 +457,10 @@ An automatic move cannot replace a live hand move claim or pass a live hand move
 The restart record check keeps the move out of the gap between the stop and the start of a restart.
 The restart record is the shared list of rows to restart, and it can keep rows that an earlier stop saved.
 While any restart is active, a user command waits for each row in the record, and an automatic move reports it as busy.
-A hand move starts its `move.stuck_seconds` timer when it first records a held row. The default is 60 seconds.
+Each move starts its `move.stuck_seconds` timer when it first records a held row. The default is 60 seconds.
 A detached hand move requires the parent's monotonic deadline from `--move-deadline`.
 If the parent finds no held row, it sets the deadline at handoff.
-A detached automatic move takes no deadline.
+A detached automatic move starts its own timer when it first records a held row.
 The child takes transferred hand move claims before it confirms readiness.
 The parent cleans up untaken hand move claims if the handoff fails.
 A local scheduled group move hands off the batch before it takes member locks or claims.
@@ -454,8 +469,11 @@ It locks and claims one member, then checks its source and sends SIGTERM before 
 A member that cannot stop does not delay other members.
 Each admitted member starts its resume after its own source exits.
 On the Mac, the child waits for the parent to acknowledge readiness before it starts a move.
-If a hand move includes a held row and the caller, the parent transfers the batch before it reads source accounts.
-The child starts the watch when it records a held row and keeps the parent's deadline.
+If a move includes a held row and the caller, the parent transfers the batch before it reads source accounts.
+An automatic move writes a request for a held row before transfer when the caller belongs to the batch or requests a detached move.
+Otherwise it writes the request when it takes the row.
+A recovery error after a confirmed start can skip the resume message, journal result, request removal and group admission completion.
+The child starts the watch when it records a held row. A hand move keeps the parent's deadline.
 A separate deadline check can prove and signal holders while the move prepares or starts a free row.
 The watch drops a row as soon as the move takes it.
 Before each signal, the watch checks that the move still waits for the row.
@@ -473,7 +491,8 @@ After the wait, the move sends `SIGKILL` only to a process that still holds a pr
 If it sends no `SIGKILL`, the move checks the same process for exit again.
 Each confirmed holder exit lets the move retry that row for up to `upkeep_row_wait_seconds`.
 The move retries recovered rows one at a time. The holder check can continue while a recovered row starts.
-Once the move confirms the target account, it removes the recovered restart entry under the row lock it holds.
+The batch saves the confirmed start before it removes the restart entry under the row lock.
+A cleanup error leaves the session result and the progress record marked as moved.
 This includes a row that was already on the target account.
 If removal fails, the move reports the row and the restart record path.
 If the move cannot end a proved holder or take the row, it reports the holder when known and gives a retry command.
@@ -490,10 +509,9 @@ When the caller is in the batch, the detached child takes the held rows with the
 The parent waits up to 15 seconds for the child to confirm its start.
 Before the child confirms, it writes its own pid and process start into each claim of its parent.
 So each claim stays live through the handoff.
-An automatic move never waits for a busy row and never writes a request for it, also when its cause is "by hand".
-It reports a move to the same account as in progress.
-Other busy rows remain pending while the batch moves available members, and the pending result gives a retry command.
-The batch omits busy members from the self-move handoff.
+An automatic move waits for the job that holds a row lock. A live hand move has priority.
+The batch reports an existing move to the same account as in progress.
+A background completion with the cause "by hand" still reports a busy row at once.
 Each attempt reads the member's live account while it holds the row lock.
 If the read fails, the batch leaves the request file and writes no journal request.
 For a live source, the stop must prove the same PID and start time before it records the request.
@@ -517,7 +535,8 @@ Success removes the move's own file under the locks.
 Failure leaves the file for retry.
 Each explicit group request checks all members, including members that appear to be on the target.
 If the live account matches the target, the request clears the earlier file under the native lock.
-A busy lock makes an automatic move report the row as pending.
+At `move.stuck_seconds`, an automatic move sends SIGTERM to the confirmed holder, even if the job still makes progress.
+It sends SIGKILL if the job still holds the row after the grace period.
 A user command waits for the row, and at its limit it prints a fresh `batch --target` command for an explicit target.
 For a group request, it prints `batch --group` so the batch reads the current group target under the session lock.
 The batch creates the default `move.log` directory and its parents before it opens the log.
@@ -535,10 +554,13 @@ The command uses `--group` when the legacy report names a group.
 The journal writer rolls back an incomplete append before it releases the journal lock.
 The refusal watcher reads the row lock, and the unit watchdog holds it through recovery.
 
-The batch keeps the showrunner notices and sends one phone push for the members that still need help.
+The batch keeps the showrunner notices and sends a phone alert for members that still need help.
+A scheduled move can send an alert during a wait. It retries unconfirmed alerts at the end.
+An alert error does not stop the move.
 The push shows qualified names and gives a short command to retry pending moves.
 If the names and the phone footer exceed the push limit, the message gives a command to read the full list.
 The group and target identify the phone push for repeat suppression.
+For an automatic group selection, the key also identifies the failed sessions. Long lists use separate alerts.
 `move_alert_repeat_minutes` sets the repeat window to 1,440 minutes by default.
 A standalone resume failure uses a keyed `shutdown.restart_failed` push.
 Standalone failures, watchdog recovery, and manual retries share one active failure ID per session and account.

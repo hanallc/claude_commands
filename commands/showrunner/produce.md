@@ -654,6 +654,8 @@ notice to the unit director before any merge command runs:
    showrunner, green to the showrunner. It refuses `--shrink`, `--as-built`
    and `--from-child`. The script checks ancestry, origin, scope, conflicts, and overlaps before it merges.
    A group bisects red results and publishes each green part. Follow its recorded holds and returns.
+   After each successful promotion, the queue sends each owner showrunner one urgent notice for its rows.
+   The notice gives the main tip and each merge hash. Without promotion, it gives the branch and its tip with the merge hashes.
    Read the `send <unit>:` lines on every exit, including exit 0. Send each line to its unit director.
    A `merge director:` line names red tests or modules that are red on the
    base without the checkpoint. It goes to the merge director, who repairs

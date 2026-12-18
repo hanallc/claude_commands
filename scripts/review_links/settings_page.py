@@ -488,7 +488,7 @@ def render(root: Path, config: conf.ConfigRead, token: str) -> bytes:
     return _document('<div class="settings-group">' + _theme_form(theme(root), token)
                      + settings_zone.form(PAGE_PATH, token) + form
                      + _studio_closed_form(studio_shows_closed(root), token) + '</div>' + unlock_card(),
-                     page_frame.HELD_SEND_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + THEME_SCRIPT
+                     page_frame.HELD_SEND_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.PAGE_SAVE_SCRIPT + THEME_SCRIPT
                      + settings_zone.SCRIPT + setting_controls.SCRIPT + SCRIPT + STUDIO_CLOSED_SCRIPT + UNLOCK_SCRIPT)
 
 
@@ -565,12 +565,11 @@ STUDIO_CLOSED_SCRIPT = r'''
   showActionFailure(error);
   try{
    const response=await fetch(form.action,{method:'POST',body});
-   const result=await response.json();
-   if(!response.ok){select(before);showActionFailure(error,result.reason || 'The switch could not be saved.');return;}
-   select(result.show_closed===true);
+   const result=await pageSaveReply(response);
+   select(result.show_closed===true);noteSaveSuccess('Settings');
   }catch(failure){
    select(before);
-   showActionFailure(error,'The switch could not be saved. '+(failure.message || ''));
+   showSaveFailure(error,'Settings',failure);
   }finally{delete form.dataset.saving;}
  });
 })();
@@ -601,12 +600,11 @@ THEME_SCRIPT = r'''
   showActionFailure(error);
   try{
    const response=await fetch(form.action,{method:'POST',body});
-   const result=await response.json();
-   if(!response.ok){showActionFailure(error,result.reason || 'The theme could not be saved.');return;}
-   select(result.theme);
+   const result=await pageSaveReply(response);
+   select(result.theme);noteSaveSuccess('Settings');
    for(const page of documents()) page.documentElement.dataset.theme=result.theme;
   }catch(failure){
-   showActionFailure(error,'The theme could not be saved. '+(failure.message || ''));
+   showSaveFailure(error,'Settings',failure);
   }finally{delete form.dataset.saving;}
  });
 })();
@@ -667,11 +665,12 @@ function connectSettingsSlider(root){
      showActionFailure(error,failure.message);
     });
    }else if(reason){
-    showActionFailure(error,reason);
+    showSaveFailure(error,'Settings',response.status>=500 ? new Error(reason) : new PageSaveRefusal(reason));
     if(!again) slider.setValue(slider.live);
    }
+   if(response.ok) noteSaveSuccess('Settings');
   }catch(failure){
-   showActionFailure(error,'The Undo time could not be saved. '+(failure.message || ''));
+   showSaveFailure(error,'Settings',failure);
    if(!again) slider.setValue(slider.live);
   }finally{
    delete form.dataset.saving;

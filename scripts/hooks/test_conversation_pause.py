@@ -335,6 +335,14 @@ class ConversationPauseTests(ConversationPauseFixture):
         self.assertTrue(conversation_pause.is_return_question(
             cross_session(relay_session_name(conversation_pause.WATCHER), QUESTION)))
 
+    def test_claude_notice_keeps_the_wrapped_message_source(self) -> None:
+        for sender, expected in (("send.py in linus", conversation_pause.PromptSource.PEER),
+                                 ("stall-watch", conversation_pause.PromptSource.SCHEDULED)):
+            with self.subTest(sender=sender):
+                envelope = cross_session(relay_session_name(sender), "Go.")
+                prompt = f"Another Claude session sent a message:\n{envelope}\n\nThis came from another Claude session."
+                self.assertIs(conversation_pause.prompt_source(prompt, frozenset, tuple), expected)
+
     def test_prompt_source_rows(self) -> None:
         def unexpected_sender_read() -> frozenset[str]:
             self.fail("sender files were read for a non-cross-session prompt")

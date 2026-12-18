@@ -23,10 +23,8 @@ import os
 from pathlib import Path
 import re
 import shlex
-import signal
 import subprocess
 import sys
-import threading
 import time
 from typing import Literal, TypedDict, cast
 from uuid import uuid4
@@ -43,6 +41,8 @@ from scripts.production.gate_modules import FAST_TRACK_IMPORTS, read_import_path
 CHECK_ENV_EXCLUSIONS = ("PYTHONUNBUFFERED", "REFUSAL_WATCH_INVENTORY", "STAFF_OPERATION_FD")
 CHECK_LIMIT_REFUSAL = "over the fast-track time limit; use the normal path"
 GATE_CLEANUP_SECONDS = 10
+# The check-gate exit status when the gate run passes the time limit.
+CHECK_LIMIT_STATUS = 3
 
 
 class Refused(Exception):
@@ -375,7 +375,9 @@ def mark_reviewed(unit: str, commits: list[str], review_pass: str) -> None:
 
 
 def wait_for_check_gate(process: process_supervisor.ManagedProcess[str], tree: Path, terminate: Callable[[], None], *,
-                        deadline: float, state: Path) -> int:
+                        limit_seconds: float, state: Path) -> int:
+    # List 3065: the limit starts when the gate starts, so the wait in the build line does not count.
+    deadline = time.monotonic() + limit_seconds
     try:
         status = process.wait(timeout=max(0, deadline - time.monotonic()))
     except (subprocess.TimeoutExpired, KeyboardInterrupt) as error:
@@ -407,45 +409,27 @@ def recover_check_gate(tree: Path, state: Path) -> None:
             raise Refused(f"fast-track time limit; gate cleanup failed: {error}") from error
 
 
-def run_check_gate(check: FastTrackGateCommand, deadline: float) -> int:
-    """Hold the placement and copy until the gate and its cleanup end."""
+def run_check_gate(check: FastTrackGateCommand, limit_seconds: float) -> int:
+    """Hold the placement and copy until the gate and its cleanup end. The limit covers only the gate run."""
     from scripts.build_queue.first_step import FirstStepRefused
     from scripts.copies import copies
     from scripts.production import land_runs
 
     args = copies.CopyArguments(repo=check.source, owner=check.owner)
     state = land_runs.state_dir().resolve()
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise Refused(CHECK_LIMIT_REFUSAL)
-    timer = threading.Timer(min(remaining, threading.TIMEOUT_MAX), signal.pthread_kill,
-                            (threading.get_ident(), signal.SIGTERM))
     try:
-        # Install the handler before the timer can stop copy preparation.
         with copies.term_ends_run():
-            try:
-                cancellation.start_masked_thread(timer)
-                status = copies.run_copy(args, check.arguments, copies.CommittedSource(check.commit), copies.NO_MERGE,
-                                         assignments={"GATE_STATE_DIR": str(state)},
-                                         wait_for_gate=partial(wait_for_check_gate, deadline=deadline, state=state))
-            finally:
-                with cancellation.defer_cleanup_signals():
-                    timer.cancel()
-                    if timer.ident is not None:
-                        timer.join()
+            return copies.run_copy(args, check.arguments, copies.CommittedSource(check.commit), copies.NO_MERGE,
+                                   assignments={"GATE_STATE_DIR": str(state)},
+                                   wait_for_gate=partial(wait_for_check_gate, limit_seconds=limit_seconds, state=state))
     except copies.RunTerminated as error:
-        if time.monotonic() >= deadline:
-            raise Refused(CHECK_LIMIT_REFUSAL) from error
         raise Refused("the queued fast check was stopped") from error
     except FirstStepRefused as error:
         raise Refused(" ".join(str(error).splitlines())) from error
-    if time.monotonic() >= deadline:
-        raise Refused(CHECK_LIMIT_REFUSAL)
-    return status
 
 
 def check_modules(repo: Path, commit: str, owner: str, modules: set[Path], imports: tuple[str, ...],
-                  deadline: float) -> None:
+                  limit_seconds: float) -> None:
     from scripts.copies import copies
     from scripts.production import land_runs
 
@@ -456,7 +440,7 @@ def check_modules(repo: Path, commit: str, owner: str, modules: set[Path], impor
         command.extend(("--module", module.relative_to("scripts").as_posix()))
     script = Path(__file__).resolve()
     arguments = [str(script.parents[1] / "lib/py"), str(script), "check-gate",
-                 str(repo), commit, owner, str(deadline), "--", *command]
+                 str(repo), commit, owner, str(limit_seconds), "--", *command]
     environment = {key: value for key, value in os.environ.items() if key not in CHECK_ENV_EXCLUSIONS}
     environment["GATE_STATE_DIR"] = str(land_runs.state_dir().resolve())
     _ = environment.pop(FAST_TRACK_IMPORTS, None)
@@ -468,14 +452,13 @@ def check_modules(repo: Path, commit: str, owner: str, modules: set[Path], impor
                 arguments, env=environment, pass_fds=COMMAND_LOCKS.get(), text=True))
     except copies.RunTerminated as error:
         raise Refused("the queued fast check was stopped") from error
-    if time.monotonic() >= deadline:
+    if status == CHECK_LIMIT_STATUS:
         raise Refused(CHECK_LIMIT_REFUSAL)
     if status:
         raise CheckFailed
 
 
 def fast_check(repo: Path, commit: str, owner: str, paths: list[str], config: FastTrackLimits) -> None:
-    deadline = time.monotonic() + config.check_time_limit_seconds
     check_paths(paths, config)
     python_paths = [Path(p) for p in paths if p.endswith(".py")]
     try:
@@ -489,7 +472,7 @@ def fast_check(repo: Path, commit: str, owner: str, paths: list[str], config: Fa
         for pattern in (f"test_{path.stem}.py", f"test_{path.stem}_*.py"):
             modules.update(p.relative_to(repo) for p in (repo / path.parent).glob(pattern))
     if modules or imports:
-        check_modules(repo, commit, owner, modules, imports, deadline)
+        check_modules(repo, commit, owner, modules, imports, config.check_time_limit_seconds)
 
 
 def drop_recovery_refs(runner: GitRunner, repo: Path, prefix: str) -> None:
@@ -891,16 +874,17 @@ def main(argv: list[str] | None = None) -> int:
             print("fast-track: invalid gate command", file=sys.stderr)
             return 2
         try:
-            deadline = float(check.deadline)
-            if not math.isfinite(deadline):
-                raise Refused("invalid gate deadline")
-            status = run_check_gate(check, deadline)
+            limit_seconds = float(check.limit_seconds)
+            if not math.isfinite(limit_seconds) or limit_seconds <= 0:
+                raise Refused("invalid gate time limit")
+            status = run_check_gate(check, limit_seconds)
             if status:
                 raise Refused(f"fast check failed (exit {status}): {' '.join(check.arguments)}")
             return 0
         except (Refused, CopyError, OSError, ValueError) as error:
-            if str(error) != CHECK_LIMIT_REFUSAL:
-                print(f"fast-track: {error}", file=sys.stderr)
+            if str(error) == CHECK_LIMIT_REFUSAL:
+                return CHECK_LIMIT_STATUS
+            print(f"fast-track: {error}", file=sys.stderr)
             return 2
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("--unit", required=True)

@@ -250,7 +250,9 @@ Use `land_queue.py resume-group <id>` to request more runs after a search limit 
 ## Reporting
 
 <MergeReporting>
-Report to the order's showrunner: production, unit, phase, checkpoint, result, resulting tip, destination, and evidence paths.
+After successful promotion, the queue sends each owner showrunner an urgent notice with the main tip and row merge hashes.
+Without promotion, the notice names the branch and its tip.
+Report the production, unit, phase, checkpoint, result, tip, destination, and evidence paths to the order's showrunner.
 Include worker and dispatch identities, gate receipts, build artifacts, active holds, and the next authorized order when relevant.
 Use the production's existing reporting schedule.
 Route user reports through the order's showrunner.
