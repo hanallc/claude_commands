@@ -3315,6 +3315,7 @@ class SendTests(SendFixture):
         folder = review_hold.release_inbox()
 
         def relay(message: send.Message, timeout: float) -> send.Result:
+            del timeout
             self.relayed.append(message)
             if message.to.endswith("director.sock"):
                 return send.Result("sent", "accepted")
@@ -3335,8 +3336,37 @@ class SendTests(SendFixture):
             self.assertEqual(send.deliver_kept(member.id), 0)
         self.assertLessEqual(sum(item.to.endswith("recipient.sock") for item in self.relayed), 3)
         forwarded, = [item for item in self.relayed if item.to.endswith("director.sock")]
+        self.assertEqual(forwarded.text.splitlines()[0],
+                         "Possibly delivered: Recipient may already have this message (3 sends, receipt not confirmed). "
+                         + "Check with Recipient before you act; do not do the work twice.")
         self.assertIn(body, forwarded.text)
         self.assertEqual(self.kept_entries(member), [])
+
+    def test_recipient_without_a_director_reads_its_queue_on_the_next_turn(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "delivery_attempt_limit=2")
+        for live in (False, True):
+            with self.subTest(live=live), redirect_stderr(io.StringIO()):
+                if live:
+                    self.session("recipient", "Recipient")
+                member = self.staff_rows["recipient"]
+                owner = send.staff_queue_key(member.id)
+                send.enqueue(send.Message(owner, "fixture", "", "Read this next turn.", None), "busy", send.now(),
+                             recipient=send.StableRecipient(owner), kept_after_busy=True)
+                retries: dict[staff.StaffId, float] = {}
+                self.outcome = send.UncertainRelayDelivery("failed", "The socket timed out.")
+                send.release_kept(member.id, retries)
+                if live:
+                    with mock.patch.object(send, "now", return_value=datetime.fromtimestamp(retries[member.id], timezone.utc)):
+                        send.release_kept(member.id, retries)
+                self.assertEqual(retries, {})
+                self.assertEqual(len(self.kept_entries(member)), 1)
+                self.assertEqual(send.deliver_kept(member.id), 0)
+                self.assertLessEqual(len(self.relayed), 2 if live else 0)
+                if not live:
+                    self.session("recipient", "Recipient")
+                with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "recipient"}):
+                    self.assertEqual(send.pending(None).count("Read this next turn."), 1)
+                    self.assertEqual(send.pending(None), "")
 
     def test_kept_message_for_a_dead_session_goes_to_the_director_once(self) -> None:
         self.session("director", "Director")
@@ -3367,7 +3397,7 @@ class SendTests(SendFixture):
             lookup.return_value = roster.Roster([peer], [])
             self.assertEqual(send.deliver_kept(member.id), 0)
             remote_send.assert_called_once()
-            self.assertEqual(remote_send.call_args.args[0].text, "Peer report.")
+            self.assertEqual(cast(send.Message, remote_send.call_args.args[0]).text, "Peer report.")
         self.assertEqual(self.kept_entries(member), [])
 
     def test_release_request_retries_a_timeout_with_the_same_live_recipient(self) -> None:

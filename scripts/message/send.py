@@ -2260,8 +2260,6 @@ DURABLE_ACCEPTANCE = "durable acceptance. "
 BEFORE_ACCEPTANCE = "delivery did not start. "
 ONCE_REMOTE_UNCONFIRMED = "the earlier remote delivery is unconfirmed"
 DIRECTOR_FALLBACK_PREFIX = "director-fallback:"
-# Include the first send. A missing receipt can mean that the recipient already has a copy.
-DELIVERY_ATTEMPT_LIMIT = 3
 
 
 def is_once_accepted_skip(detail: str) -> bool:
@@ -9518,12 +9516,16 @@ def queue_director_batch(mailbox: StaffClaudeRecipient, batch: review_hold.Reser
         return Result("retry", "the group queue has no acceptance receipt")
 
 
-def reserve_delivery_attempt(keys: list[str]) -> int:
+def delivery_attempt_limit() -> int:
+    return conf.read("send").whole("delivery_attempt_limit")
+
+
+def reserve_delivery_attempt(keys: list[str], limit: int) -> int:
     """Save the attempt before sending. A crash can consume a try but cannot permit an extra copy."""
     with key_states(require_readable=True) as states:
         records = [states.setdefault(key, {"last": {}}) for key in keys]
         previous = max(record.get("delivery_attempts", 0) for record in records)
-        if previous >= DELIVERY_ATTEMPT_LIMIT:
+        if previous >= limit:
             return 0
         for record in records:
             record["delivery_attempts"] = record.get("delivery_attempts", 0) + 1
@@ -9536,7 +9538,7 @@ def notify_delivery_limit(receipt: str, recipient: str, archive: Path) -> None:
         if state.get("limit_notice_started"):
             return
         state["limit_notice_started"] = True
-    description = (f"After {DELIVERY_ATTEMPT_LIMIT} attempts, delivery to {recipient} remains unconfirmed. "
+    description = (f"Delivery to {recipient} remains unconfirmed after the last attempt. "
                    f"The saved messages are in {archive} on {machine()}.")
     try:
         result = send(parse(["--to", "user", "--text-id", "nate.adhoc", "--value", "sender=send.py",
@@ -9551,7 +9553,8 @@ def notify_delivery_limit(receipt: str, recipient: str, archive: Path) -> None:
 def deliver_director_batch(mailbox: ConversationRecipient, receipt: str, text: str,
                            target: DirectorGroupRelay) -> Result:
     timeout = operation_deadline.remaining(delivery_timeout())
-    attempt = reserve_delivery_attempt([receipt])
+    limit = delivery_attempt_limit()
+    attempt = reserve_delivery_attempt([receipt], limit)
     if not attempt:
         return DeliveryLimitReached("kept", "The director group reached its delivery limit.")
     options = Options(RosterLookup(mailbox.address), "send.py", "Grouped messages", receipt, None,
@@ -9560,7 +9563,7 @@ def deliver_director_batch(mailbox: ConversationRecipient, receipt: str, text: s
                       sender_origin=BatchSender())
     with operation_deadline.within(time.monotonic() + timeout):
         result = send(options)
-        if attempt == DELIVERY_ATTEMPT_LIMIT and isinstance(result, (UncertainRelayDelivery, RelayTransportFailure)):
+        if attempt == limit and isinstance(result, (UncertainRelayDelivery, RelayTransportFailure)):
             retry = read_key_states(require_readable=True).get(receipt, {"last": {}}).get("director_retry")
             if retry and director_relay_transcript_received(retry["receipt"]) is True:
                 record_once(receipt)
@@ -9954,14 +9957,8 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                 except (OSError, ValueError) as error:
                     blocked = blocked or Result("retry", f"the undeliverable group record is unreadable at {archive}: {error}")
                     continue
-                if archived is not None and archived.relay_limit_reached and read_key_states(
-                        require_readable=True).get(batch.receipt, {"last": {}}).get("delivery_attempts", 0) >= DELIVERY_ATTEMPT_LIMIT:
-                    notify_delivery_limit(batch.receipt, session, archive)
-                    review_hold.settle_producer_batch(key, batch, now().timestamp(),
-                        review_hold.BatchSettlement.UNDELIVERABLE, schedule=schedule)
-                    released = Result("kept", archived.reason)
-                    continue
-                if archived is not None and archived.relay_limit_reached:
+                if archived is not None and archived.relay_limit_reached and "delivery_attempts" not in read_key_states(
+                        require_readable=True).get(batch.receipt, {"last": {}}):
                     # The reservation survived an older release. Its archive must not block a new receipt.
                     archive.unlink()
                     sync_folder(archive.parent)
@@ -9983,9 +9980,10 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                         continue
                 else:
                     remaining = replace(batch, messages=archived.messages)
-                    prior = DirectorBatchUndeliverable("failed", archived.reason)
+                    prior = (DeliveryLimitReached("kept", archived.reason) if archived.relay_limit_reached
+                             else DirectorBatchUndeliverable("failed", archived.reason))
                 transferred = False
-                if isinstance(prior, DirectorBatchUndeliverable):
+                if isinstance(prior, (DirectorBatchUndeliverable, DeliveryLimitReached)):
                     result = prior
                 elif isinstance(prior, RepeatAccepted) or not remaining.messages:
                     result = Result("skipped", ONCE_ACCEPTED)
@@ -10017,8 +10015,9 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                             result = deliver_to_retirement_supervisor(
                                 retired, batch.receipt, review_hold.director_batch_text(remaining.messages))
                 if isinstance(result, DeliveryLimitReached):
-                    write_atomic(archive, json.dumps({"reason": result.detail, "relay_limit_reached": True,
-                                                     **asdict(remaining)}), new_file_mode=0o600)
+                    if archived is None:
+                        write_atomic(archive, json.dumps({"reason": result.detail, "relay_limit_reached": True,
+                                                         **asdict(remaining)}), new_file_mode=0o600)
                     sync_folder(archive.parent)
                     notify_delivery_limit(batch.receipt, session, archive)
                     review_hold.settle_producer_batch(key, batch, now().timestamp(),
@@ -10398,6 +10397,7 @@ def kept_attempt_key(entry: QueuedMessage) -> str:
     key = entry["key"]
     if key and key.startswith("producer-batch:") and entry.get("review_batch") and queued_once(entry):
         return key
+    assert "kept_id" in entry
     return "kept-attempt:" + entry["kept_id"]
 
 
@@ -10479,12 +10479,13 @@ def claim_kept(member: KeptMember) -> tuple[list[Path], list[QueuedMessage], str
             write_atomic(path, json.dumps(claim))
         for entry in entries:
             entry["kept_receipt"] = receipt
-        _forget_kept_receipts_locked([entry["kept_receipt"] for entry in sent if "kept_receipt" in entry]
-                                     + [kept_attempt_key(entry) for entry in sent if kept_attempt_key(entry).startswith("kept-attempt:")])
+        finished = [entry["kept_receipt"] for entry in sent if "kept_receipt" in entry]
+        finished.extend(key for item in sent if (key := kept_attempt_key(item)).startswith("kept-attempt:"))
+        _forget_kept_receipts_locked(finished)
     return paths, entries, receipt
 
 
-def hand_off_kept(member: KeptMember, entry: QueuedMessage, receipt: str) -> bool:
+def hand_off_kept(member: KeptMember, entry: QueuedMessage, receipt: str, sends: int) -> bool:
     """Use one durable handoff key even if the process stops before queue cleanup."""
     membership = staff.authority_snapshot()
     row = (membership.by_id(member.id) if isinstance(member, staff.StaffRow)
@@ -10495,7 +10496,12 @@ def hand_off_kept(member: KeptMember, entry: QueuedMessage, receipt: str) -> boo
     if parent is None or parent.id == row.id:
         return False
     address = staff_queue_key(parent.id)
-    text = f"Delivery to {kept_owner(member)} is unconfirmed. From {entry['from']}:\n{entry['text']}"
+    if sends:
+        heading = (f"Possibly delivered: {row.name} may already have this message ({sends} sends, receipt not confirmed). "
+                   f"Check with {row.name} before you act; do not do the work twice.")
+    else:
+        heading = f"The session for {row.name} is not live."
+    text = f"{heading}\nFrom {entry['from']}:\n{entry['text']}"
     options = parse(["--to", address, "--from", "send.py", "--text", text,
                      "--key", "kept-handoff:" + receipt, "--once-per-key"])
     try:
@@ -10511,7 +10517,8 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
     if not entries:
         return 0
     keys = [kept_attempt_key(item) for item in entries]
-    attempt = reserve_delivery_attempt(keys)
+    limit = delivery_attempt_limit()
+    attempt = reserve_delivery_attempt(keys, limit)
     entry: QueuedMessage = entries[0]
     pending = False
     if len(entries) > 1:
@@ -10541,7 +10548,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         result.outcome == "skipped" and is_once_accepted_skip(result.detail))
     if not accepted:
         print(f"deliver-kept: {receipt}: {result.detail}", file=sys.stderr)
-        exhausted = not attempt or attempt == DELIVERY_ATTEMPT_LIMIT
+        exhausted = not attempt or attempt == limit
         if not exhausted and not isinstance(result, KeptRecipientOffline):
             return EXIT["failed"]
         if keys[0].startswith("producer-batch:") and exhausted:
@@ -10551,7 +10558,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             notify_delivery_limit(keys[0], kept_owner(member), archive)
             accepted = True
         else:
-            accepted = hand_off_kept(member, entry, receipt)
+            accepted = hand_off_kept(member, entry, receipt, limit if exhausted else 0)
             if not accepted and not exhausted and keys[0].startswith("producer-batch:"):
                 return EXIT["failed"]
     with locked():
