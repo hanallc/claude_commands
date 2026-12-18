@@ -6551,7 +6551,10 @@ def relay(message: Message, timeout: float) -> Result:
     if isinstance(observed, unit_lookup.ClaudeSocketAbsent):
         return ConfirmedSocketMiss("queued", observed.reason)
     if isinstance(observed, unit_lookup.SocketUnavailable):
-        return RelayNotStarted("failed", observed.reason)
+        reason = observed.reason.removeprefix("cannot check the messaging socket: ")
+        if _transient_socket_error(reason) or reason.endswith("is unreadable"):
+            return RelayNotStarted("failed", observed.reason)
+        return RecipientNotReached("failed", observed.reason)
     if isinstance(observed, Result):
         return observed
     code, out, err = observed.code, observed.stdout, observed.stderr
@@ -11744,7 +11747,9 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             push=push_identity)
     log_route: Route = NO_CLAUDE_ROUTE
     guarded = batch_guard or repeat_guard.Decision()
+    # A timer retries the same message. Only a new send counts toward the repeat guard.
     if (batch_guard is None and pause_delivery is PauseDelivery.ORDINARY
+            and (options.kept_entry is None or not active_kept(options.kept_entry))
             and not batch_delivery and not options.director_release
             and not refused and held is None and isinstance(claim_result, ClaimGranted)
             and not isinstance(route, (RecipientLookupFailed, RemoteDelivery))):
