@@ -21,7 +21,7 @@ import sys
 import time
 import threading
 import unittest
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from datetime import date, datetime, timedelta
@@ -275,7 +275,7 @@ class ReviewPageTests(ReviewPageFixture):
         for_you_started = threading.Event()
 
         @contextmanager
-        def acquire(target: Path, *, wait: bool = True) -> Iterator[file_lock.LockResult]:
+        def acquire(target: Path, *, wait: bool = True) -> Generator[file_lock.LockResult]:
             if target == path and studio_locked.is_set():
                 for_you_started.set()
             with file_lock.exclusive(target, wait=wait) as lock:
