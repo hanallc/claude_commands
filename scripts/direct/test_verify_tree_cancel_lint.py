@@ -146,7 +146,6 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
         log = (self.control / "lint-run.log").read_text()
         self.assertEqual((record["status"], record["exit_code"]), ("finished", 143), log)
         self.assertEqual(record["delivery"], "queued: private fixture")
-        self.assertNotIn("result_pending", record)
         for group in self.started_groups:
             self.assertEqual(self.live_group_processes(group), [], "lint kept a verify process")
         with self.admission.loop_turn():
@@ -211,7 +210,6 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
             self.assertEqual((finished["status"], finished.get("exit_code")), ("finished", 143))
             delivery.assert_called_once()
             self.assertIn("exit 143", cast(send.Options, delivery.call_args.args[0]).text or "")
-            self.assertNotIn("result_pending", finished)
             self.assertEqual(detached_runs.reap_orphans(str(self.board)), [])
             delivery.assert_called_once()
 

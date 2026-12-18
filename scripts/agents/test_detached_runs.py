@@ -3147,7 +3147,6 @@ with patch.object(send, "send", side_effect=accept):
             self.assertEqual(result.stdout, expected)
         saved = worker_lifecycle.read_json_object(path)
         self.assertEqual(saved["delivery"], "queued: private fixture")
-        self.assertNotIn("result_pending", saved)
 
     def test_old_delivery_commands_exit_without_changing_the_record_or_sending(self) -> None:
         path = self.finished_run("legacy", completion_pending=True)
@@ -3167,17 +3166,6 @@ with patch.object(send, "send", side_effect=accept):
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(detached_runs.main(["reap", "--session-dir", str(self.session), "--completion", str(path)]), 0)
         self.assertEqual(len(self.sent), 1)
-
-    def test_reap_drops_only_the_old_flag_and_retries_the_new_result(self) -> None:
-        old = self.finished_run("legacy", completion_pending=True)
-        new = self.finished_run("current", result_pending=True)
-        with contextlib.redirect_stderr(io.StringIO()) as errors:
-            _ = detached_runs.reap_orphans(str(self.session))
-        self.assertEqual(errors.getvalue(), "detached_runs: legacy: old pending result dropped\n")
-        self.assertNotIn("completion_pending", worker_lifecycle.read_json_object(old))
-        message, = self.sent
-        self.assertTrue(message.startswith("Detached run: current\n"))
-        self.assertEqual(worker_lifecycle.read_json_object(new)["delivery"], "queued: private fixture")
 
     def test_reap_drops_an_old_pending_result_once_without_sending_it(self) -> None:
         path = self.finished_run("legacy", completion_pending=True, exit_code=4)
@@ -3229,39 +3217,18 @@ with patch.object(send, "send", side_effect=accept):
         self.assertEqual(detached_runs.prune_finished(path.parent), ["expired"])
         self.assertFalse(path.exists())
 
-    def test_reap_ends_a_pending_result_for_a_closed_absent_or_refusing_recipient(self) -> None:
+    def test_finish_records_a_closed_absent_or_refusing_recipient(self) -> None:
         for result in (send.Result("closed", "stopped"), send.Result("absent", "gone"), send.Result("refused", "no route")):
             with self.subTest(outcome=result.outcome):
-                path = self.finished_run("legacy", result_pending=True)
+                path = self.record(["true"], run_id="recipient")
                 with (patch.object(send, "send", return_value=result) as sender,
                       contextlib.redirect_stderr(io.StringIO()) as errors):
-                    detached_runs.reap_orphan(path)
+                    self.assertEqual(finish(path, 0), 0)
                     detached_runs.reap_orphan(path)
                 sender.assert_called_once()
-                self.assertEqual(errors.getvalue().splitlines(), [f"detached_runs: legacy: {result.outcome}"])
+                self.assertEqual(errors.getvalue().splitlines(), [f"detached_runs: recipient: {result.outcome}"])
                 saved = worker_lifecycle.read_json_object(path)
-                self.assertNotIn("result_pending", saved)
                 self.assertEqual(saved["delivery"], f"{result.outcome}: {result.detail}")
-                self.assertEqual(detached_runs.prune_finished(path.parent), ["legacy"])
-
-    def test_failed_pending_result_survives_pruning_and_retries_with_the_same_key(self) -> None:
-        path = self.finished_run("retry", result_pending=True)
-        attempts = [send.Result("failed", "offline"), send.Result("retry", "busy"),
-                    OSError("offline"), send.Result("kept", "worker")]
-        with (patch.object(send, "send", side_effect=attempts) as sender,
-              contextlib.redirect_stderr(io.StringIO()) as errors):
-            for _ in range(3):
-                detached_runs.reap_orphan(path)
-                self.assertIs(worker_lifecycle.read_json_object(path)["result_pending"], True)
-                self.assertEqual(detached_runs.prune_finished(path.parent), [])
-            detached_runs.reap_orphan(path)
-            detached_runs.reap_orphan(path)
-        self.assertIn("offline", errors.getvalue())
-        options = [cast(send.Options, call.args[0]) for call in sender.call_args_list]
-        self.assertEqual([(option.key, option.once_per_key) for option in options], [("detached-run:retry", True)] * 4)
-        saved = worker_lifecycle.read_json_object(path)
-        self.assertEqual(saved["delivery"], "kept: worker")
-        self.assertNotIn("result_pending", saved)
 
     def test_stop_before_receipt_leaves_no_result_for_reap(self) -> None:
         for name, delivery in (("finish", "deferred: worker busy"), ("orphan", "submission failed: offline")):
@@ -3276,45 +3243,41 @@ with patch.object(send, "send", side_effect=accept):
                     detached_runs.reap_orphan(path)
                 saved = worker_lifecycle.read_json_object(path)
                 self.assertEqual(saved["status"], "finished")
-                self.assertNotIn("result_pending", saved)
                 detached_runs.reap_orphan(path)
                 self.assertEqual(self.sent, [])
 
-    def test_reap_retries_a_finish_send_exception_once_with_the_same_key(self) -> None:
+    def test_finish_logs_a_send_exception_once_and_reap_does_not_send_again(self) -> None:
         path = self.record(["true"], run_id="interrupted")
-        with (patch.object(send, "send", side_effect=[OSError("offline"), send.Result("sent", "fixture")]) as sender,
+        with (patch.object(send, "send", side_effect=OSError("offline\nnow")) as sender,
               contextlib.redirect_stderr(io.StringIO()) as errors):
-            self.assertEqual(finish(path, 0), detached_runs.FINISH_RETRY)
-            self.assertIn("offline", errors.getvalue())
+            self.assertEqual(finish(path, 0), 0)
             saved = worker_lifecycle.read_json_object(path)
             self.assertEqual(saved["status"], "finished")
-            self.assertIs(saved["result_pending"], True)
+            self.assertNotIn("delivery", saved)
+            self.assertFalse(any(key.endswith("_pending") for key in saved))
             self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
-            sender.assert_called_once()
             detached_runs.reap_orphan(path)
-            self.assertNotIn("result_pending", worker_lifecycle.read_json_object(path))
-            detached_runs.reap_orphan(path)
-        first, retry = [cast(send.Options, call.args[0]) for call in sender.call_args_list]
-        self.assertEqual((first.key, first.once_per_key), ("detached-run:interrupted", True))
-        self.assertEqual((retry.key, retry.once_per_key, retry.text), (first.key, True, first.text))
+        self.assertEqual(errors.getvalue(), "detached_runs: interrupted: result send raised: offline now\n")
+        sender.assert_called_once()
+        options = cast(send.Options, sender.call_args.args[0])
+        self.assertEqual((options.key, options.once_per_key), ("detached-run:interrupted", True))
+        self.assertEqual(worker_lifecycle.read_json_object(path), saved)
 
     def test_one_failed_orphan_send_does_not_block_the_next_result(self) -> None:
         for name in ("first", "second"):
             path = self.record(["true"], run_id=name)
             self.update_record(path, pid=DEAD_PID)
             write_text_atomic(path.with_suffix(".exit"), "0\n")
-        attempts = [OSError("offline"), send.Result("sent", "fixture"), send.Result("queued", "recovered")]
+        attempts = [OSError("offline"), send.Result("sent", "fixture")]
         first = self.session / detached_runs.DETACHED_RUNS_DIR / "first.json"
         with (patch.object(send, "send", side_effect=attempts) as sender,
               contextlib.redirect_stderr(io.StringIO()) as errors):
             self.assertEqual(detached_runs.reap_orphans(str(self.session)), ["first", "second"])
-            self.assertIs(worker_lifecycle.read_json_object(first)["result_pending"], True)
-            self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
-            self.assertEqual(worker_lifecycle.read_json_object(first)["delivery"], "queued: recovered")
+            self.assertNotIn("delivery", worker_lifecycle.read_json_object(first))
             self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
         self.assertIn("offline", errors.getvalue())
         self.assertEqual([(cast(send.Options, call.args[0]).text or "").splitlines()[0] for call in sender.call_args_list],
-                         ["Detached run: first", "Detached run: second", "Detached run: first"])
+                         ["Detached run: first", "Detached run: second"])
         self.assertEqual(detached_run_record.read_detached_record(self.session / detached_runs.DETACHED_RUNS_DIR / "second.json").get("delivery"), "sent: fixture")
 
     def test_failure_and_done_message_rules(self) -> None:

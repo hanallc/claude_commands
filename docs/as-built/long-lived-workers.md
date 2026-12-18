@@ -677,15 +677,17 @@ The stop command checks the identity again before it sends KILL after the grace 
 The waiter saves the exit status with an atomic rename.
 The launcher waits for the waiter to exit and starts `finish` from the saved source checkout.
 The command cleans the slice and marks the run finished under the record lock.
-The same write sets `result_pending`. The reaper also sets it when it finishes an orphan run.
-Each attempt uses the recorded staff ID and the key `detached-run:<run_id>` with `--once-per-key`.
+The command sends the result once through `send.py`. The reaper does the same when it finishes a running orphan.
+A run that the worker canceled before receipt sends no result.
+The sender uses the recorded staff ID and the key `detached-run:<run_id>` with `--once-per-key`.
 The sender restores the pane if the worker parked for this run.
 The sender does not wait for idle or a transcript receipt.
 If Codex shows a draft, the sender leaves it intact and sends the message to the holder.
 For a stopped or closed worker, `send.py` routes the message to the holder.
 The run record saves only the outcome line from `send.py`.
-Reap retries `result_pending` after a failure or exception. Prune keeps these records.
-Acceptance clears the flag. A closed, absent or refusing recipient also clears it and causes one log entry.
+If `send.py` raises an exception, the command writes one line to stderr. It saves no delivery outcome.
+The reaper never sends a result again.
+A closed, absent or refusing recipient causes one log entry.
 Reap removes old queue links and logs each old `completion_pending` flag that it clears without sending.
 Old delivery commands exit successfully without sending.
 The worker can complete its pass without a run result.
