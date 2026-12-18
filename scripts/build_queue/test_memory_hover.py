@@ -4,6 +4,7 @@ from scripts.build_queue import admission_records, admission_wire
 
 from collections.abc import Mapping
 from dataclasses import replace
+import html
 import json
 import os
 from datetime import UTC, datetime
@@ -1675,7 +1676,7 @@ document.querySelector('#result').textContent = JSON.stringify({
         root = ElementTree.fromstring(f"<root>{rendered}</root>")
         buttons = root.findall(".//button[@class='row-add']")
         self.assertEqual([button.get("aria-label") for button in buttons],
-                         ["New item for Running <gate>", "New item for Mac nextest",
+                         ["New item for Running <gate>", "New item for Mac nextest", "New item for Mac offline",
                           "New item for hana CI", "New item for Queued gate"])
         rows = root.findall(".//tr")
         self.assertEqual([row[-2].find("button") for row in rows if row[-2].find("button") is not None], buttons)
@@ -1684,6 +1685,36 @@ document.querySelector('#result').textContent = JSON.stringify({
             icon = button.find("{http://www.w3.org/2000/svg}svg")
             assert icon is not None
             self.assertEqual(icon.get("class"), "lucide lucide-plus")
+
+    def test_kept_places_and_runs_outside_the_queue_have_a_new_item_button(self) -> None:
+        # List 595: no Builds row leaves nate with nothing that he can do.
+        chrome = shutil.which("google-chrome")
+        if chrome is None:
+            self.skipTest("Chrome is required for the outside queue table.")
+        outside = {"command": "cargo test", "owner": "queue", "unit": "", "pid": 4321, "start_time": 7,
+                   "age_seconds": 60, "cpu_seconds": 12}
+        reading = {"total": 64, "read_at": 200, "walk": [], "waiters": [], "held_places": [self.kept_place_row()],
+                   "outside_queue": [outside], "ram": RAM_FIXTURE, "swap": SWAP_FIXTURE, "swap_by": []}
+        script = self.role_setup() + """
+const reading = __READING__;
+renderWalk(reading);
+renderOutsideQueue(reading);
+document.querySelector('#result').textContent = JSON.stringify([
+  [...document.querySelectorAll('#walk .row-add, #outside-queue-rows .row-add')].map(button => button.ariaLabel),
+  ['held:4242-99', 'outside:4321:7'].map(key => buildStepEvidence(
+    key, reading, actionRow(key, reading), [], tooltipRows(key, reading), __LIMITS__).evidence.title)]);
+""".replace("__READING__", json.dumps(reading)).replace("__LIMITS__", json.dumps(new_item_dialog.BUILD_EVIDENCE_LIMITS))
+        with tempfile.TemporaryDirectory(prefix="row-action-") as folder:
+            page = Path(folder) / PAGE_NAME
+            document = memory_feed.page_document(0).replace("</body>",
+                '<output id="result"></output><script>' + script + '</script></body>')
+            _ = page.write_text(document, encoding="utf-8")
+            result = chrome_page_dom(chrome, page.as_uri(), (1440, 900))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = result.stdout.partition('<output id="result">')[2].partition("</output>")[0]
+        self.assertEqual(cast(list[list[str]], json.loads(html.unescape(output))),
+                         [["New item for queue kept place", "New item for cargo test"],
+                          ["queue kept place", "cargo test"]])
 
     def test_new_item_evidence_uses_the_readings_memory_and_tooltip(self) -> None:
         limits = new_item_dialog.BUILD_EVIDENCE_LIMITS
