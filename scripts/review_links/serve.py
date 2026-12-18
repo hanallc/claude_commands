@@ -53,7 +53,7 @@ from scripts.lib.process_group import run_process_group
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_routing, change_review, investigation, record_store, staff, the_list, tidy_wrapped
 from scripts.production.development_roles import is_test_kind
-from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, investigations_page, list_page, review_items, review_page
+from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, list_page, review_items, review_page
 from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
 from scripts.review_links import for_you_page, org_chart, pause_actions, refusal_answer_index, settings_zone
@@ -2011,7 +2011,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 return None
             self.html_response(200, owned_document(content, "accounts", accounts_page.page_actions()), cache_gzip=True)
             return None
-        if route.path in (investigations_page.PAGE_PATH, "/console/questions.html", "/console/changes.html"):
+        if route.path in ("/console/investigations.html", "/console/questions.html", "/console/changes.html"):
             location = ''
             if any(name in parse_qs(route.query) for name in ('item', 'row', 'jump')):
                 with server.staff_read_scope():
@@ -2564,9 +2564,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 saved = self._write_post(self.image_post)
             if saved is not None and saved.claim is not None:
                 self._write_post(lambda: self.deliver_image_answer(saved))
-            return
-        if route.path == investigations_page.PAGE_PATH:
-            self._write_post(self.investigation_post)
             return
         if route.path in LIST_ACTION_PATHS:
             self._write_post(self.list_post)
@@ -5516,22 +5513,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.browser_failure(503, "The go ledger is not available.", error)
             return
         self.json_response(200 if answer["ok"] else 403, answer)
-
-    def investigation_post(self) -> None:
-        """Save Mark read and return an error for the card when the save fails."""
-        root = cast(ReviewLinksServer, self.server).root
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length <= 0:
-                raise ValueError("empty investigation request")
-            investigations_page.submit(root, self.rfile.read(length).decode("utf-8"))
-        except ValueError as error:
-            self.browser_failure(400, str(error), error)
-            return
-        except OSError as error:
-            self.browser_failure(503, "The investigation could not be changed. Try again.", error)
-            return
-        self.json_response(200, {"state": "read"})
 
     def image_post(self) -> images.SavedImageAnswer | None:
         """Reply with the saved answer before starting delivery."""

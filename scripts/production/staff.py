@@ -248,6 +248,14 @@ class StaffUnreadable(OSError):
     """The staff record could not be read or safely written."""
 
 
+class StaffUnreachable(StaffUnreadable):
+    """The staff owner machine did not answer over ssh."""
+
+    def __init__(self, machine: str) -> None:
+        super().__init__(f"{machine} not reached")
+        self.machine: str = machine
+
+
 class StaffAbsent(StaffUnreadable):
     """No staff record exists yet; a first seed may create it."""
 
@@ -2788,7 +2796,7 @@ def _remote(arguments: list[str], *, input_text: str | None = None, machine: str
             raise RetiredUnitRemovalUnconfirmed() from error
         if time.monotonic() >= worker_lifecycle.effective_deadline():
             raise worker_lifecycle.OperationDeadlineExpired("staff remote deadline expired") from error
-        raise StaffUnreadable(f"{machine} not reached") from error
+        raise StaffUnreachable(machine) from error
     if done.returncode and removes_retired_unit:
         raise RetiredUnitRemovalUnconfirmed()
     reason = done.stderr.strip()
@@ -2801,12 +2809,16 @@ def _remote(arguments: list[str], *, input_text: str | None = None, machine: str
             raise StaffRefused(reason.removeprefix("StaffRefused: "))
         if reason.startswith("StaffAbsent: "):
             raise StaffAbsent(reason.removeprefix("StaffAbsent: "))
+        if reason.startswith("StaffUnreachable: ") and reason.endswith(" not reached"):
+            raise StaffUnreachable(reason.removeprefix("StaffUnreachable: ").removesuffix(" not reached"))
         if reason.startswith("StaffUnreadable: "):
             raise StaffUnreadable(reason.removeprefix("StaffUnreadable: "))
         if reason.startswith("OperationDeadlineExpired: "):
             raise StaffUnreadable(reason)
     if done.returncode != 0:
-        raise StaffUnreadable(f"{machine} not reached" if done.returncode == 255 or not reason else reason)
+        if done.returncode == 255 or not reason:
+            raise StaffUnreachable(machine)
+        raise StaffUnreadable(reason)
     if done.stderr:
         print(done.stderr, end="", file=sys.stderr)
     reply = done.stdout

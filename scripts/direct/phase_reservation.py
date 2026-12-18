@@ -1633,18 +1633,16 @@ def _missing_checkout_release(directory: Path, repo: Path | None, reservation: s
         return f"Run `{clear_command}`."
     if status == "outstanding":
         return f"Berth still reports reservation {reservation} as outstanding. Keep the phase record."
-    retire_command = location + shlex.join([
-        "cargo-berth", "resolve", reservation, "--retire-orphan",
-        "--why", "The phase checkout is gone.", "--json",
-    ])
-    retire = f"Tell your showrunner. Run this only on its word: `{retire_command}`. Then run `{clear_command}`."
-    if status == ACTIVE:
-        return retire
-    query = location + shlex.join(["cargo-berth", "board", "--reservation", reservation, "--json"])
     checkout = "Use a surviving checkout of this repository. " if repo is None else ""
+    release = location + shlex.join(["cargo-berth", "release", reservation, "--json"])
+    recovery = (f"Run `{release}`. If Berth reports integrated, run `{clear_command}`. "
+                + f"If Berth refuses the release, keep the phase record. Report reservation {reservation} and the refusal to your producer.")
+    if status == ACTIVE:
+        return checkout + recovery
+    query = location + shlex.join(["cargo-berth", "board", "--reservation", reservation, "--json"])
     return (f"{checkout}Run `{query}`. Use the lifecycle for the matching reservation ID. "
             + f"For released_without_checkpoint or released_after_checkpoint, run `{clear_command}`. "
-            + f"For active, follow these steps. {retire} Keep the record if the query gives no proof.")
+            + f"For active, follow these steps. {recovery} Keep the record if the query gives no proof.")
 
 
 def _active_release_checkpoint(directory: Path, repo: Path, state: dict[str, object]) -> str:

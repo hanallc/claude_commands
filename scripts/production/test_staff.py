@@ -4450,6 +4450,7 @@ class StaffTests(StaffCommandTestCase):
             (17, "remote command interrupted", "remote command interrupted"),
             (255, "ssh: connection refused", "natedev not reached"),
             (2, "", "natedev not reached"),
+            (2, "StaffUnreachable: mac not reached", "mac not reached"),
         )
         with self.machine("mac"):
             for code, reason, expected in cases:
@@ -4459,7 +4460,12 @@ class StaffTests(StaffCommandTestCase):
                 }):
                     with self.assertRaises(staff.StaffUnreadable) as raised:
                         _ = staff.find()
-                    self.assertEqual(str(raised.exception), expected)
+                    error = raised.exception
+                    self.assertEqual(str(error), expected)
+                    unreachable = isinstance(error, staff.StaffUnreachable)
+                    self.assertEqual(unreachable, expected.endswith(" not reached"))
+                    if isinstance(error, staff.StaffUnreachable):
+                        self.assertEqual(error.machine, expected.removesuffix(" not reached"))
         self.assertFalse(local_file.parent.exists())
         self.assertEqual(self.staff_file.read_bytes(), before)
 

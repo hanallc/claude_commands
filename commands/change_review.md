@@ -444,7 +444,11 @@ Ask showrunner to check removes the row from every waiting count and Skip for no
 A direct link shows **The showrunner will validate this** without answer buttons.
 Ask a question uses the **Comment, question or feedback** field.
 It removes the row from every waiting count until the showrunner answers.
-A direct link shows **The showrunner will answer this** without answer buttons.
+A direct link shows **The showrunner will answer this**.
+On a standalone Review change, the words box stays editable while the question waits.
+Review keeps **Works**, **Does not work** and **Send feedback**.
+Feedback keeps the question open. A verdict ends the wait.
+Review hides **Ask question** until the showrunner answers.
 Send feedback asks the showrunner to act on the text.
 Open feedback removes the row from every waiting count until the showrunner records its action.
 A direct link shows **The showrunner will act on this** without answer buttons.
