@@ -1491,7 +1491,7 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
             if before_request is not None:
                 before_request()
             submitted.append((message_id, text))
-            if message_id and (not confirm_second or len(submitted) == 1):
+            if before_request is not None and (not confirm_second or len(submitted) == 1):
                 return codex_daemon.QueueUnconfirmed("fixture lost the queue reply")
             return codex_daemon.Queued()
 

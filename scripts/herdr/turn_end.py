@@ -35,7 +35,7 @@ from scripts.lib.script_envelope import script_prompt
 from scripts.lib import atomic_file, conf, scratch, unit_runs
 from scripts.herdr import pane_reader, herdr, pass_notices, worker_panes
 from scripts.herdr.worker_panes import StoppedDiagnosticRecovery
-from scripts.message import send, session_send
+from scripts.message import review_hold, send, session_send
 from scripts.production import staff, worker, worker_admission
 
 
@@ -2217,6 +2217,8 @@ def main(arguments: list[str] | None = None) -> int:
         value = cast(dict[str, object], json.loads(payload))
         if separate:
             event = hook_event(value)
+            if event.kind is EventKind.TURN_END and event.thread_id:
+                review_hold.wake_kept_at_turn_end("codex:" + event.thread_id)
             try:
                 _ = handle(event)
             except Exception as error:  # The detached child has no stderr, so each failure goes to the director.
