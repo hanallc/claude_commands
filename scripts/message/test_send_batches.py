@@ -1949,56 +1949,41 @@ class SendTests(SendFixture):
     def test_producer_finds_the_first_receipt_on_the_final_scan(self) -> None:
         self.check_producer_receipt(late=True, recovered_at_limit=True)
 
-    def test_producer_archives_after_repeated_incomplete_writes(self) -> None:
+    def test_producer_recovers_after_repeated_incomplete_writes(self) -> None:
         self.check_producer_receipt(late=False, torn=True)
 
-    def test_producer_archives_refused_urgent_text_and_stops_the_timer(self) -> None:
+    def test_producer_delivers_the_group_after_repeated_refusals(self) -> None:
         at = self.producer_batch()
         key = review_hold.BatchRecipientKey("recipient")
-        self.session("fixture", "fixture")
-        self.session("second", "second")
-        self.session("owner", "owner")
-        self.staff_rows["owner"] = replace(self.staff_rows["owner"], duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
-        with mock.patch.object(staff, "runtime_id", return_value="fixture"):
-            self.assertEqual(self.send_producer("Normal report.").outcome, "kept")
-        with mock.patch.object(staff, "runtime_id", return_value="second"):
-            self.assertEqual(self.send("--to", "session:recipient", "--from", "second", "--text", "Second.").outcome,
-                             "kept")
-        archive = review_hold.uncertain_batch_log(key.state_path)
-
-        def check_notice(identity: staff.StaffId) -> None:
-            saved = cast(dict[str, object], json.loads(key.state_path.read_text())["releasing"])
-            self.assertEqual(json.loads(archive.read_text())["id"], saved["id"])
-            notice, = send.read_queue(send.queue_path(send.staff_queue_key(identity)))
-            self.assertIn(str(archive), notice["text"])
-
+        self.assertEqual(self.send_producer("Normal report.").outcome, "kept")
         with (mock.patch.object(send, "relay", new=REAL_RELAY),
               mock.patch.object(send, "claude_binary", return_value="/fixture/claude"),
               mock.patch.object(send, "_relay_account", side_effect=accounts.AccountsError("relay refused")) as refused,
-              mock.patch.object(review_hold, "request_kept_delivery", side_effect=check_notice) as requested,
               mock.patch.object(send, "now", return_value=at + timedelta(seconds=10))):
-            with mock.patch.object(staff, "runtime_id", return_value="fixture"):
-                self.assertEqual(self.send_producer("Urgent report.", "--urgent").outcome, "kept")
+            self.assertEqual(self.send_producer("Urgent report.", "--urgent").outcome, "kept")
             batch = review_hold.reserved_batch(key)
             assert isinstance(batch, review_hold.ReservedMessageBatch)
-            self.assertEqual(batch.stalls, 1)
+            self.assertEqual(batch.stalls, 0)
             with mock.patch.object(send, "relay", new=self.relay):
                 self.assertEqual(self.send_producer("Separate report.", "--urgent").outcome, "sent")
             separate, = self.relayed
             self.assertEqual(separate.text, "Separate report.")
-            self.assertEqual(review_hold.reserved_batch(key), batch)
-            for _ in range(send.delivery_copy_limit() - 1):
+            for _ in range(send.delivery_copy_limit()):
                 self.assertEqual(send.release_producer_batch(key).outcome, "refused")
-            self.assertEqual(send.release_producer_batch(key).outcome, "skipped")
-            self.assertEqual(refused.call_count, send.delivery_copy_limit())
-            self.assertEqual(requested.call_args_list, [mock.call("fixture"), mock.call("second")])
-        messages = cast(list[dict[str, object]], json.loads(archive.read_text())["messages"])
-        self.assertEqual([item["text"] for item in messages],
-                         ["Normal report.", "Second.", "URGENT: Urgent report."])
-        self.assertEqual(FakeProducerTimers(self.root).active_callbacks(), [])
+        with mock.patch.object(send, "relay", return_value=send.Result("failed", "relay unavailable")):
+            for _ in range(send.delivery_copy_limit()):
+                self.assertEqual(send.release_producer_batch(key).outcome, "failed")
+        self.assertEqual(review_hold.reserved_batch(key), batch)
+        self.assertFalse(review_hold.uncertain_batch_log(key.state_path).exists())
         rows = [row for row in self.log() if row["key"] == batch.receipt]
-        self.assertEqual([row["outcome"] for row in rows], ["kept"] * (refused.call_count + 1))
-        self.assertIn(str(archive), cast(str, rows[-1]["detail"]))
+        self.assertEqual([row["outcome"] for row in rows], ["kept"] * (refused.call_count + send.delivery_copy_limit()))
+        retry, = FakeProducerTimers(self.root).active_callbacks()
+        self.run_producer_callback(at + timedelta(minutes=5), retry)
+        _, delivered = self.relayed
+        self.assertIn("Normal report.", self.batch_text(delivered))
+        self.assertIn("Urgent report.", delivered.text)
+        self.assertNotIn("Separate report.", self.batch_text(delivered))
+        self.assertEqual(FakeProducerTimers(self.root).active_callbacks(), [])
 
     def test_interrupted_archive_notices_reach_staff_and_native_senders_once(self) -> None:
         at = self.producer_batch()
@@ -2008,17 +1993,16 @@ class SendTests(SendFixture):
         del self.staff_rows["free"]
         with mock.patch.object(staff, "runtime_id", return_value="fixture"):
             self.assertEqual(self.send_producer("Staff report.").outcome, "kept")
-        for address in ("session:free", "codex:thread", "session:free"):
-            message = review_hold.ReviewMessage("Guest", at.timestamp(), "Guest report.", address)
+        for address, text in (("session:free", "First report."), ("codex:thread", "Thread report."),
+                              ("session:free", "Second report.")):
+            message = review_hold.ReviewMessage("Guest", at.timestamp(), text, address)
             _ = review_hold.keep_producer_message(key, message, urgent=False)
         archive = review_hold.uncertain_batch_log(key.state_path)
         with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)),
-              mock.patch.object(send, "delivery_copy_limit", return_value=1),
-              mock.patch.object(send, "relay", return_value=send.Result("refused", "relay refused")) as refused,
+              mock.patch.object(send, "send", return_value=send.ProducerCopiesExhausted("pending", "no receipt")),
               mock.patch.object(review_hold, "request_kept_delivery", side_effect=RuntimeError("interrupted"))):
             with self.assertRaisesRegex(RuntimeError, "interrupted"):
                 _ = send.release_producer_batch(key)
-            refused.assert_called_once()
         saved = review_hold.reserved_batch(key)
         assert isinstance(saved, review_hold.ReservedMessageBatch)
         self.assertTrue(saved.archived)
@@ -2029,18 +2013,27 @@ class SendTests(SendFixture):
               mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()) as queue):
             self.assertEqual(send.deliver_kept(staff.StaffId("codex:thread")), 0)
             queue.assert_called_once()
-            self.assertIn(str(archive), cast(str, queue.call_args.args[2]))
+            text = cast(str, queue.call_args.args[2])
+            self.assertIn(str(archive), text)
+            self.assertIn("Thread report.", text)
+            self.assertNotIn("Staff report.", text)
         with mock.patch.object(review_hold, "request_kept_delivery") as requested:
             self.assertEqual(send.release_producer_batch(key).outcome, "kept")
             self.assertEqual(requested.call_args_list, [mock.call("session:free"), mock.call("fixture")])
         self.assertEqual(archive.read_bytes(), original)
         rows = [row for row in self.log() if row["key"] == saved.receipt]
-        self.assertEqual([row["outcome"] for row in rows], ["kept", "kept"])
+        self.assertEqual([row["outcome"] for row in rows], ["kept"])
         self.assertEqual(FakeProducerTimers(self.root).active_callbacks(), [])
         for identity in ("session:free", "fixture"):
             self.assertEqual(send.deliver_kept(staff.StaffId(identity)), 0)
         self.assertEqual([message.to for message in self.relayed],
                          [f"uds:{self.root / 'free.sock'}", f"uds:{self.root / 'fixture.sock'}"])
+        guest, member = self.relayed
+        self.assertIn("First report.", guest.text)
+        self.assertIn("Second report.", guest.text)
+        self.assertNotIn("Staff report.", guest.text)
+        self.assertIn("Staff report.", member.text)
+        self.assertNotIn("First report.", member.text)
         for notice in self.relayed:
             self.assertIn(str(archive), notice.text)
 
@@ -2101,24 +2094,37 @@ class SendTests(SendFixture):
                     self.assertEqual(urgent.text, "Urgent report.")
                     self.assertEqual(review_hold.reserved_batch(key), saved)
                     transcript.unlink()
-                    self.assertEqual(send.release_producer_batch(key).outcome, "pending")
+                    for _ in range(send.delivery_copy_limit() + 1):
+                        self.assertEqual(send.release_producer_batch(key).outcome, "pending")
                     _ = transcript.write_bytes(original)
                 if late or torn:
                     original = transcript.read_bytes()
                     _ = transcript.write_bytes(original[:boundary] + b'{"type":')
-                    self.assertEqual(send.release_producer_batch(key).outcome, "pending")
+                    for _ in range(send.delivery_copy_limit() + 1):
+                        self.assertEqual(send.release_producer_batch(key).outcome, "pending")
                     relayed.assert_called_once()
+                    self.assertEqual(review_hold.reserved_batch(key), saved)
+                    self.assertFalse(review_hold.uncertain_batch_log(key.state_path).exists())
+                    if torn:
+                        _ = transcript.write_bytes(original)
                     if late:
+                        with mock.patch.object(send, "send", return_value=send.ProducerRelayStalled("pending", "busy")):
+                            _ = send.release_producer_batch(key)
+                        stalled = review_hold.reserved_batch(key)
+                        assert isinstance(stalled, review_hold.ReservedMessageBatch)
+                        self.assertEqual(stalled.stalls, 1)
                         for _ in range(send.delivery_copy_limit() - 1):
                             _ = transcript.write_bytes(original[:boundary] + b'bad json\n')
                             self.assertIsInstance(send.release_producer_batch(key), send.UncertainRelayDelivery)
+                            progress = review_hold.reserved_batch(key)
+                            assert isinstance(progress, review_hold.ReservedMessageBatch)
+                            self.assertEqual(progress.stalls, 0)
                         _ = transcript.write_bytes(original if recovered_at_limit else original[:boundary])
-                if late and not recovered_at_limit or torn:
+                if late and not recovered_at_limit:
                     self.session("owner", "owner")
                     self.staff_rows["owner"] = replace(self.staff_rows["owner"], duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
                     with mock.patch.object(review_hold, "request_kept_delivery") as requested:
-                        for _ in range(1 if late else send.delivery_copy_limit() - 1):
-                            self.assertEqual(send.release_producer_batch(key).outcome, "pending")
+                        self.assertEqual(send.release_producer_batch(key).outcome, "pending")
                         self.assertEqual(send.release_producer_batch(key).outcome, "skipped")
                         requested.assert_called_once_with("owner")
                     self.assertEqual(relayed.call_count, send.delivery_copy_limit() if late else 1)
