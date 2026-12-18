@@ -183,8 +183,10 @@ def _prepare_notice(worker_name: str, parent: staff.StaffRow, run: Path, passed:
         launcher = passed.get("launcher_command")
         if isinstance(launcher, list) and launcher and all(isinstance(arg, str) for arg in cast(list[object], launcher)):
             message += "\nSaved launcher: " + shlex.join(cast(list[str], launcher))
+        offset = passed.get("compact_offset")
         message += "\nRetry this delivery: " + shlex.join(
-            worker.finish_dispatch_command(parent.id, identity, run, instance, completion_id))
+            worker.finish_dispatch_command(parent.id, identity, run, instance, completion_id,
+                                           offset if isinstance(offset, int) else None))
     if details:
         message += "\n" + details
     completion = progress_history.hook_completion(passed)

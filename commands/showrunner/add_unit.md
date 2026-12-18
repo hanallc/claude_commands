@@ -1,14 +1,14 @@
 ---
 description: Add and start a production unit.
-argument-hint: "<name> [--unit-type direct|merge|style] [--profile FAMILY:MODEL:EFFORT] [--account ACCOUNT]"
+argument-hint: "<name> [remit] [--unit-type direct|merge|style] [--profile FAMILY:MODEL:EFFORT] [--account ACCOUNT]"
 ---
 
-**Usage:** `/showrunner:add_unit <name> [--unit-type direct|merge|style] [--profile FAMILY:MODEL:EFFORT] [--account ACCOUNT]`
+**Usage:** `/showrunner:add_unit <name> [remit] [--unit-type direct|merge|style] [--profile FAMILY:MODEL:EFFORT] [--account ACCOUNT]`
 
 Run this command from the parent showrunner:
 
 ```sh
-"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/production/add_unit.py" --production <parent> <name>
+"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/production/add_unit.py" --production <parent> <name> [remit]
 ```
 
 Pass the current production name with `--production`.
@@ -16,11 +16,13 @@ Pass a supplied `--unit-type` to the launcher.
 Select `style` for units in the production document's `Style units` table.
 New units default to `direct`; existing units retain their staff type when the option is absent.
 The launcher refuses an explicit type that conflicts with staff.
-The plan default comes from the unit worktree's `.unit.toml`.
-A missing default reports that path.
-Optional `--plan`, `--brief`, `--standby`, or `--permanent` selects the launch mode.
-Pass brief text without rewriting it.
-A permanent unit remains after wrap.
+Take the remit from the conversation. Do not ask the user for a mode.
+- A plan file for the unit: pass its path as the remit.
+- A task in words: pass the words as the remit, without rewriting them.
+- No task yet: pass no remit.
+A remit with no space that contains a slash or ends in `.md` is a plan path. Other words are a brief.
+With no remit, the unit uses the plan in its worktree's `.unit.toml`. With no `.unit.toml`, it waits on standby.
+A unit whose `.unit.toml` plan is `permanent` remains after wrap.
 Hana units receive the lowest free BRP port in the configured unit range when no port is recorded.
 Optional `--port` overrides the default for a new configuration.
 Repeat `--responsibility <name>` for short duty names.

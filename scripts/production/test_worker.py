@@ -2860,6 +2860,71 @@ class WorkerCommandTests(unittest.TestCase):
                     self.assertNotIn(pane, self.fixture.world.locations)
                 self.assertEqual(identities[0], identities[1])
 
+    def test_no_initial_transcript_needs_no_compaction(self) -> None:
+        current = self.opened("compact-new")
+        with patch.object(worker_admission, "transcript_source", side_effect=ValueError("no source transcript found")):
+            plan = worker._compaction_plan(current.row)  # pyright: ignore[reportPrivateUsage]
+            self.assertIs(plan, worker.CompactionNotRequired.SKIP)
+
+    def test_dispatch_checks_the_token_limit_again_after_the_wait(self) -> None:
+        current = self.opened("compact-growth")
+        backend = staff.backend(current.row)
+        assert isinstance(backend, staff.CodexBackend)
+        source = worker_admission.transcript_source(current.row, backend)
+
+        def record_usage(tokens: int) -> None:
+            with source.open("a") as stream:
+                _ = stream.write(json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {
+                    "last_token_usage": {"input_tokens": tokens, "cached_input_tokens": 0, "output_tokens": 0}}}}) + "\n")
+
+        record_usage(43000)
+        self.agent.compact_proof = "absent"
+        wait = self.fixture.world.wait_turn_end
+
+        def finish_turn(pane: str, timeout_ms: int) -> herdr.ObservedAgentState | herdr.WaitTimedOut:
+            if pane not in self.agent.compacting:
+                record_usage(43001)
+                with source.open("a") as stream:
+                    _ = stream.write('{"type":"event_msg","payload":{"type":"item_started","item":{"type":"contextCompaction"}}}\n')
+            return wait(pane, timeout_ms)
+
+        with (worker_panes.worker_id_lock(current.row.id), redirect_stderr(io.StringIO()) as errors,
+              patch.object(self.fixture.world, "wait_turn_end", side_effect=finish_turn)):
+            result = worker.dispatch_turn(self.fixture.parent.id, replace(current, status=herdr.AgentStatus.WORKING),
+                self.fixture.world, "End your final reply with DONE growth", "growth", run=self.run_dir,
+                instance_id="growth", before_input=lambda _row: worker_panes.CloseAllowed())
+        self.assertEqual(result, worker.ExitCode.REFUSED)
+        self.assertIn("compaction has no transcript proof", errors.getvalue())
+        self.assertEqual(self.agent.submitted, [])
+        self.assertEqual(self.agent.compactions, [(current.pane, 0)])
+
+    def test_direct_compaction_keeps_the_requirement_after_the_receipt_check(self) -> None:
+        for change in ("missing", "shorter"):
+            with self.subTest(change=change):
+                current = self.opened("compact-" + change)
+                backend = staff.backend(current.row)
+                assert isinstance(backend, staff.CodexBackend)
+                source = worker_admission.transcript_source(current.row, backend)
+                with source.open("a") as stream:
+                    _ = stream.write(json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {
+                        "last_token_usage": {"input_tokens": 43001, "cached_input_tokens": 0, "output_tokens": 0}}}}) + "\n")
+
+                def change_after_receipt(_row: staff.StaffRow) -> worker_panes.CloseAllowed:
+                    if change == "missing":
+                        source.unlink(missing_ok=True)
+                    else:
+                        _ = source.write_text('{"type":"event_msg","payload":{"type":"item_started","item":{"type":"contextCompaction"}}}\n')
+                    return worker_panes.CloseAllowed()
+
+                with worker_panes.worker_id_lock(current.row.id), redirect_stderr(io.StringIO()) as errors:
+                    result = worker.dispatch_turn(self.fixture.parent.id, current, self.fixture.world,
+                        "End your final reply with DONE lost-proof", "lost-proof", run=self.run_dir,
+                        instance_id="lost-proof", before_input=change_after_receipt)
+                self.assertEqual(result, worker.ExitCode.REFUSED)
+                self.assertIn("no prompt sent", errors.getvalue())
+                self.assertEqual(self.agent.submitted, [])
+                self.assertEqual(self.agent.compactions, [])
+
     def test_compaction_proof_precedes_the_dispatch_prompt(self) -> None:
         class CompactionClock:
             seconds: float = 100.0
@@ -2969,6 +3034,7 @@ class WorkerCommandTests(unittest.TestCase):
         for outcome in ("new worker", "old helper arguments", "helper import failure", "exit zero without a byte",
                         "missing startup deadline", "failure before input", "failure after input",
                         "receipt with failed confirmation", "compacted", "timeout with proof", "no proof", "timeout", "no receipt", "first staff read",
+                        "prior start", "start only", "completed item", "missing transcript", "short transcript", "lower count",
                         "hook write",
                         "reply write", "notice failure", "attached", "admission waits for dispatch",
                         "live detached run", "busy twice", "confirmed before notice", "replaced before notice",
@@ -2990,6 +3056,9 @@ class WorkerCommandTests(unittest.TestCase):
                     _ = stream.write(json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {
                         "last_token_usage": {"input_tokens": 43000 if outcome == "attached" else 43001,
                                              "cached_input_tokens": 0, "output_tokens": 0}}}}) + "\n")
+                    if outcome == "prior start":
+                        _ = stream.write(json.dumps({"type": "event_msg", "payload": {
+                            "type": "item_started", "item": {"type": "contextCompaction"}}}) + "\n")
                 if outcome == "missing startup deadline":
                     config = self.fixture.root / "conf/direct.conf"
                     original = config.read_text()
@@ -3032,7 +3101,17 @@ class WorkerCommandTests(unittest.TestCase):
                 wait_turn_end = self.fixture.world.wait_turn_end
 
                 def finish_compaction(pane: str, timeout_ms: int) -> herdr.ObservedAgentState | herdr.WaitTimedOut:
-                    if outcome == "timeout":
+                    if outcome in {"start only", "completed item"}:
+                        event = "item_started" if outcome == "start only" else "item_completed"
+                        with source.open("a") as stream:
+                            _ = stream.write(json.dumps({"type": "event_msg", "payload": {
+                                "type": event, "item": {"type": "contextCompaction"}}}) + "\n")
+                        self.agent.compact_inputs[pane] = ""
+                        _ = wait_turn_end(pane, timeout_ms)
+                        if outcome == "completed item":
+                            order.append("compacted")
+                        return herdr.WaitTimedOut()
+                    if outcome in {"timeout", "prior start"}:
                         return herdr.WaitTimedOut()
                     if outcome == "run starts during compaction":
                         live_runs.enter_context(pane_fixtures.live_detached_run(self.run_dir, current.row))
@@ -3078,6 +3157,12 @@ class WorkerCommandTests(unittest.TestCase):
                     self.assertIn("compaction runs detached; the prompt follows", output.getvalue())
                     self.assertIsInstance(progress_history.active_dispatch(current.row.id, self.run_dir), progress_history.ActiveDispatch)
                     order.append("returned")
+                    if outcome == "short transcript":
+                        _ = source.write_text('{"type":"event_msg","payload":{"type":"item_started","item":{"type":"contextCompaction"}}}\n')
+                    if outcome == "lower count":
+                        with source.open("a") as stream:
+                            _ = stream.write(json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {
+                                "last_token_usage": {"input_tokens": 1, "cached_input_tokens": 0, "output_tokens": 0}}}}) + "\n")
                     if outcome in ("confirmed before uncertainty notice", "pass replaced after read failure"):
                         pending = worker_panes.worker_pass(current.row, self.run_dir)
                         completion_id = progress_history.dispatch_delivery(pending).completion_id
@@ -3525,6 +3610,17 @@ class WorkerCommandTests(unittest.TestCase):
                         return read_confirmation(run, instance, completion)
 
                     with ExitStack() as failures:
+                        if outcome == "missing transcript":
+                            _ = failures.enter_context(patch.object(worker, "dispatch_receipt",
+                                return_value=worker.DispatchNotSubmitted()))
+                            lookup = failures.enter_context(patch.object(worker_admission, "transcript_source",
+                                wraps=worker_admission.transcript_source))
+
+                            def missing_once(*_args: object) -> Path:
+                                lookup.side_effect = None
+                                raise ValueError("no source transcript found")
+
+                            lookup.side_effect = missing_once
                         if outcome == "first staff read":
                             _ = failures.enter_context(patch.object(staff, "snapshot", side_effect=staff_read))
                         if outcome == "hook write":
@@ -3541,7 +3637,22 @@ class WorkerCommandTests(unittest.TestCase):
                         if outcome == "reply write":
                             _ = failures.enter_context(patch.object(worker, "save_reply", side_effect=OSError("reply write failed")))
                         code = worker.main(commands[0][2:])
-                if outcome in {"compacted", "timeout with proof"}:
+                if outcome == "missing transcript":
+                    self.assertEqual(len(self.agent.submitted), before)
+                    self.assertEqual(len(self.agent.compactions), compacted)
+                    self.assertEqual(code, worker.ExitCode.REFUSED)
+                    self.assertEqual(errors.getvalue().splitlines(), [
+                        f"{current.row.name}: compaction failed: no source transcript found; no prompt sent"])
+                if outcome in {"prior start", "start only"}:
+                    self.assertEqual(len(self.agent.submitted), before)
+                    self.assertEqual(code, worker.ExitCode.REFUSED)
+                    self.assertEqual(len(errors.getvalue().splitlines()), 1)
+                    self.assertIn("compaction did not finish", errors.getvalue())
+                if outcome == "short transcript":
+                    self.assertEqual(code, worker.ExitCode.REFUSED)
+                    self.assertIn("shorter", errors.getvalue())
+                    self.assertEqual(len(self.agent.compactions), compacted)
+                if outcome in {"compacted", "timeout with proof", "completed item", "lower count"}:
                     self.assertEqual(code, worker.ExitCode.OK)
                     self.assertEqual(order, ["returned", "compacted", "prompt"])
                     self.assertEqual(len(self.agent.submitted), before + 1)
@@ -3568,7 +3679,13 @@ class WorkerCommandTests(unittest.TestCase):
                         self.assertEqual(len(self.agent.notices), notices_before + 1)
                         self.assertIn("error", self.agent.notices[-1])
                     else:
-                        self.assertEqual(len(self.agent.notices), notices_before + 1)
+                        if outcome == "short transcript":
+                            self.assertEqual(len(self.agent.notices), notices_before + 2, self.agent.notices[notices_before:])
+                            self.assertIn("error", self.agent.notices[notices_before])
+                            self.assertIn("kept pane", self.agent.notices[-1])
+                            self.assertEqual(len(self.agent.submitted), before)
+                            continue
+                        self.assertEqual(len(self.agent.notices), notices_before + 1, errors.getvalue())
                         self.assertIn("error", self.agent.notices[-1])
                     if outcome == "recover first confirmation failure":
                         self.assertEqual(code, worker.ExitCode.UNCERTAIN)
@@ -3991,7 +4108,8 @@ class WorkerCommandTests(unittest.TestCase):
             code = worker.finish_dispatch(parent, opened.row.id, self.run_dir, instance, second_id)
 
         dispatch.assert_called_once_with(parent, opened, self.fixture.world, second.line, second_id,
-                                         run=self.run_dir, instance_id=instance, before_input=ANY, on_submission=ANY)
+                                         run=self.run_dir, instance_id=instance, before_input=ANY,
+                                         compact_offset=None, on_submission=ANY)
         self.assertTrue(callable(cast(object, dispatch.call_args.kwargs["before_input"])))
         self.assertTrue(callable(cast(object, dispatch.call_args.kwargs["on_submission"])))
         self.assertEqual(code, worker.ExitCode.REFUSED)
