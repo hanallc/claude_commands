@@ -21,6 +21,7 @@ from scripts.production.production_doc import read_new_production
 # Importable once merge_checkpoint has put scripts/lib on the path.
 
 
+from scripts.production.staff_test_support import fixture_member, isolated_staff_file
 from scripts.production.merge_checkpoint_test_support import DELIVERS, MergeCheckpointFixture, SCRIPT, STARTED, STUB, TRIAL, configure_test_environment
 
 
@@ -279,6 +280,30 @@ with (state / "validation-locks").open("a") as output:
         self.assertEqual(self.git("log", "-1", "--format=%B"),
                          subject + "\n\nDelivers one reusable checkpoint command.\n\n"
                          + "Co-authored-by: Test <test@example.invalid>\n\nChange-Review-Item: L1")
+    def test_a_unit_outside_the_merge_line_is_refused_before_merge(self) -> None:
+        sha = self.checkpoint()
+        with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
+            alpha, = (row for row in staff.snapshot().find(kind="unit") if row.name == "alpha")
+            helper = fixture_member("worker", name="alpha-helper", parent=alpha.id)
+        for caller in (alpha, helper):
+            with self.subTest(caller=caller.name):
+                self.env["CLAUDE_CODE_SESSION_ID"] = caller.current_session
+                result = self.run_checkpoint(sha)
+                self.assertEqual(result.process.returncode, 1)
+                self.assertIn(f"{caller.name} is not in the merge line of example: "
+                              + "queue the checkpoint with land_queue.py add", result.process.stdout)
+                self.assertEqual(self.git("rev-parse", "HEAD"), result.before)
+        self.assertEqual(self.events("checkpoint-test"), [])
+
+    def test_a_worker_of_the_showrunner_runs_the_merge(self) -> None:
+        sha = self.checkpoint()
+        with isolated_staff_file(Path(self.env["STAFF_FILE"]), self.env):
+            owner, = (row for row in staff.snapshot().find(kind="showrunner") if row.name == "example")
+            self.env["CLAUDE_CODE_SESSION_ID"] = fixture_member("worker", name="example-merge", parent=owner.id).current_session
+        result = self.run_checkpoint(sha)
+        self.assertEqual(result.process.returncode, 0, result.process.stdout + result.process.stderr)
+        self.assertNotIn("merge line", result.process.stdout)
+
     def test_missing_or_empty_delivers_is_refused_before_merge(self) -> None:
         sha = self.checkpoint()
         for delivers in (None, ""):

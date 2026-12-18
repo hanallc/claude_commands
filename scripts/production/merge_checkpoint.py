@@ -843,10 +843,25 @@ def fetch_queued_commit(destination: str, line: str) -> str:
     return ""
 
 
+def require_merge_line(production: Production, record: staff.StaffSnapshot) -> None:
+    """Refuse a staff caller other than the production's showrunner, its merge unit, and their workers.
+    A caller with no staff row, such as nate at a terminal, can run it."""
+    session = staff.caller_identity()
+    caller = record.by_current_session(session) if session else None
+    if caller is None:
+        return
+    member = record.owner_of(session)
+    merge = staff.serving_merge_unit(production.owner.id)
+    if member is None or member.id not in {production.owner.id, *((merge.id,) if merge is not None else ())}:
+        raise Refusal(f"{record.qualified_name(caller)} is not in the merge line of {production.owner.name}: "
+                      + "queue the checkpoint with land_queue.py add")
+
+
 def request_from(args: argparse.Namespace) -> MergeRequest:
     bump = user_bump(args)
     record = staff.snapshot()
     production = read_production(cast(str, args.production), record)
+    require_merge_line(production, record)
     name = cast(str, args.unit)
     selected, parent, rows, main_checkout = _checkpoint_staff(production, name, record)
     parent_production = read_production(parent) if parent is not None else StaffParentIsDestination()

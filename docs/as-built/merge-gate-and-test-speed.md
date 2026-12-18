@@ -1342,6 +1342,8 @@ Git, executable stand-ins, and selected unit and child-handoff cases retain real
 ### Land line
 
 The land line claims, tests and merges a row with no producer go.
+`merge_checkpoint.py` runs a unit checkpoint only for the production's showrunner, its serving merge unit and their workers.
+Another staff caller gets a refusal that names `land_queue.py add`. A caller with no staff row, such as nate at a terminal, can run it.
 `add --approved-by` and `approve --by` still record a go for an exact commit; a group member keeps it only for that commit.
 `add` and `migrate` refuse an invalid review trial line before they save the request.
 `claim-group` returns an eligible saved request with an invalid review trial line. It prints the `send` notice to stderr and continues with the other requests.
