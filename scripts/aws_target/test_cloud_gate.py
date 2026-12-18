@@ -1310,20 +1310,29 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(cloud_gate.module_run_estimate(list(times.values()), 2, 1), 24)
         self.assertEqual(cloud_gate.module_run_estimate([times[selected[0]]], 2, 1.25), 20)
 
-    def test_full_gate_uses_the_cheaper_box_when_measured_runs_fit(self) -> None:
-        self.configure_gate('machines=c7a.4xlarge cpu 16, c7a.8xlarge cpu 32')
+    def _launch_with_full_history(self, step: str, remaining: int) -> str | cloud_gate.CloudDeclined:
+        affected = step == 'test-affected'
+        self.configure_gate('machines=c7a.4xlarge cpu 16' if affected else 'machines=c7a.4xlarge cpu 16, c7a.8xlarge cpu 32')
         override_fixture_settings(self.root / 'test_times.conf', 'slowest.claude_commands.runs=5')
         self.fake.spot_history['fixture-region'] = [
             dict(InstanceType=size, AvailabilityZone='a', SpotPrice=price,
                  Timestamp=datetime.fromtimestamp(self.now, UTC).isoformat())
             for size, price in (('c7a.4xlarge', '0.13'), ('c7a.8xlarge', '0.29'))]
         modules = [f'test_{number}.py' for number in range(1173)]
-        selected = [f'scripts/fixture/{module}' for module in modules]
-        self.request.update(mode='gate', full=False, modules=selected, expires=int(self.now) + 1487,
-                            gate_job={'kind': 'StepJob', 'step': 'test-all', 'unit': '', 'branch': '', 'modules': 0})
+        selected = [f'scripts/fixture/{module}' for module in (modules[:733] if affected else modules)]
+        self.request.update(mode='test-affected' if affected else 'gate', full=False, modules=selected,
+                            expires=int(self.now) + remaining,
+                            gate_job={'kind': 'StepJob', 'step': step, 'unit': '', 'branch': '', 'modules': 0})
         cloud_gate.save(self.folder / 'request.json', self.request)
         self.record_gate_startup(46.276)
-        # Use the measured run durations. Distribute the module peaks across the runs.
+        # Distribute the peaks across the runs. The 733 selected modules total about 20,096 seconds.
+        def peak(position: int) -> float:
+            if not affected:
+                return 19.1
+            if position == 0:
+                return 363.3
+            return 26.958 if position < 733 else 4.69
+
         with closing(sqlite3.connect(index.index_path())) as connection, connection:
             for number, wall in enumerate((972.042, 974.714, 980.288, 984.018, 985.780)):
                 run_id = f'run-{number}'
@@ -1335,16 +1344,31 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 connection.executemany("""INSERT INTO gate_modules
                     (run_id, started_at, module_started_at, suite, module, attempt, restart, wall_s, status)
                     VALUES (?, ?, ?, 'fixture', ?, 1, '', ?, 0)""",
-                    [(run_id, started, started, module, 19.1 if position % 5 == number else 11.7)
+                    [(run_id, started, started, module, peak(position) if position % 5 == number else min(11.7, peak(position)))
                      for position, module in enumerate(modules)]).close()
         slow = cloud_gate.slow_module_seconds(selected, 16)
         self.assertEqual(len(slow), len(selected))
         self.assertGreater(cloud_gate.module_run_estimate(list(slow.values()), 16, 1.25), 1487)
+        if affected:
+            self.assertAlmostEqual(cloud_gate._full_gate_seconds(16, slow), 889, delta=1)
+            self.assertEqual(cloud_gate._full_gate_seconds(32, slow), 0)
         self.reserve_gate_for_ranking()
         worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=self.fake),
             self.book, self.settings, self.folder / 'reservation.cgroup', clock=lambda: self.now, pause=self.advance)
-        self.assertEqual(worker.launch(self.folder, self.request, self.deployment), 'i-fixture')
+        return worker.launch(self.folder, self.request, self.deployment)
+
+    def test_full_gate_uses_the_cheaper_box_when_measured_runs_fit(self) -> None:
+        self.assertEqual(self._launch_with_full_history('test-all', 1487), 'i-fixture')
         self.assertEqual([row['InstanceType'] for row in self.fake.launches], ['c7a.4xlarge'])
+
+    def test_733_affected_modules_fit_one_measured_box(self) -> None:
+        self.assertEqual(self._launch_with_full_history('test-affected', 1487), 'i-fixture')
+        self.assertEqual([row['InstanceType'] for row in self.fake.launches], ['c7a.4xlarge'])
+
+    def test_affected_modules_still_split_when_the_measured_time_exceeds_the_budget(self) -> None:
+        outcome = self._launch_with_full_history('test-affected', 900)
+        self.assertIsInstance(outcome, cloud_gate.CloudSplitRequired)
+        self.assertEqual(self.fake.launches, [])
 
     def test_gate_fixture_has_estimate_headroom(self) -> None:
         fixture = Path(__file__).with_name('fixtures') / 'cloud_gate.conf'
