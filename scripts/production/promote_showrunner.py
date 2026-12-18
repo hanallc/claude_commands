@@ -376,14 +376,13 @@ def account_line() -> str:
 
 
 def restore_line(promotion: Promotion) -> str:
-    """Resume the stopped unit with its saved plan and type."""
+    """Resume the stopped unit with its type. add_unit reads the saved plan from the unit record."""
     config = unit_config.read(promotion.worktree, cleanup=False)
     if isinstance(config, unit_config.ConfigMissing):
         return f"add_unit.py with --unit-type {promotion.unit_type} --resume {promotion.native.session_id}; {config.reason}"
     return "~/.claude/scripts/lib/py ~/.claude/scripts/production/add_unit.py " + shlex.join([
         "--production", promotion.parent.name, promotion.unit,
         "--unit-type", promotion.unit_type,
-        *unit_config.plan_arguments(config.plan),
         "--resume", promotion.native.session_id, "--cwd", str(promotion.worktree)])
 
 

@@ -67,9 +67,9 @@ The command keeps Git refs and folders.
 
 `add_unit.py` runs through `scripts/lib/py`.
 It takes `--production <showrunner name>` and the unit name.
-Its mode is `--plan <path>`, `--brief <words>`, or `--standby`.
-Other options include `--permanent`, `--account`, `--model`, `--port`, `--resume`, `--cwd`, `--timeout`, and `--check`.
-When the request omits a mode, `launch_request` reads it from the unit worktree's `.unit.toml`.
+An optional remit follows the name. A remit with no space that contains a slash or ends in `.md` is a plan path; other words are a brief.
+Other options include `--account`, `--model`, `--port`, `--resume`, `--cwd`, `--timeout`, and `--check`.
+With no remit, `recorded_plan` reads the mode from the unit worktree's `.unit.toml`. With no `.unit.toml`, the unit waits on standby. Only a `.unit.toml` plan of `permanent` makes a permanent unit.
 
 - **Request.** `launch_request` keeps the requested staff name. `UnitLaunchConfiguration` carries the production, branch, worktree, plan, port, session, timeout, and responsibilities. A resumed session requires `--cwd`.
   Shutdown restart resumes staff sessions directly. It does not call `add_unit.py`.
@@ -83,7 +83,7 @@ When the request omits a mode, `launch_request` reads it from the unit worktree'
   A rerun must use the recorded mode. `recorded_mode` reads the commit subject, plan, then stub source.
   A missing stub means brief mode. The worktree path must be free or already use the requested branch.
   Existing local or origin branches require the corresponding row and worktree.
-  A `--plan` file must exist on the merge branch. A plain resume accepts the existing row's recorded plan and transcript.
+  A plan path remit must exist on the merge branch. A plain resume accepts the existing row's recorded plan and transcript.
   A resume with a different plan refuses. An existing brief stub must contain the same words.
   Preflight returns `UnitLaunch(identity=UnitIdentity(unit, session), ...)` with the row and director.
   `session` is the requested launch name and is not recorded.
@@ -120,7 +120,7 @@ When the request omits a mode, `launch_request` reads it from the unit worktree'
   Unreadable records retain their error for the caller.
   The stall watch uses the current director's held runs, as described under Calibration and gotchas.
 
-- **Callers.** `produce.md` calls `add_unit.py --production <showrunner name> <staff name> --plan <unit plan>`. A waiting unit uses `--standby`. Promotion uses the same staff name with `--attach`, `--cwd`, and `--plan`. add_unit stops the old session, then runs the launch.
+- **Callers.** `produce.md` calls `add_unit.py --production <showrunner name> <staff name> [remit]`. A waiting unit gets no remit. Promotion uses the same staff name with the plan path, `--attach`, and `--cwd`. add_unit stops the old session, then runs the launch.
 
 ### Shared runtime configuration
 

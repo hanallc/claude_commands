@@ -48,17 +48,6 @@ class PermanentPlan:
     pass
 
 
-def plan_arguments(plan: PlanFile | StandbyPlan | PermanentPlan) -> list[str]:
-    """The add_unit launch mode for a plan."""
-    match plan:
-        case PlanFile(path):
-            return ["--plan", str(path)]
-        case StandbyPlan():
-            return ["--standby"]
-        case PermanentPlan():
-            return ["--permanent"]
-
-
 @dataclass(frozen=True)
 class AppPort:
     number: int
