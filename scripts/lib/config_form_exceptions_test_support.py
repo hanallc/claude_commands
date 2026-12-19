@@ -323,6 +323,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Bound the request ID that identifies a submission.",
     ),
     InternalLiteral(
+        "scripts/review_links/record_table.py", "MAX_WINDOW_ROWS",
+        "The page and the server share the row limit for one Studio batch request.",
+    ),
+    InternalLiteral(
         "scripts/review_links/reply_tokens.py", "KEY_BYTES",
         "Reply tokens use a fixed 32-byte key.",
     ),

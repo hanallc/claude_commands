@@ -265,32 +265,46 @@ def ensure(directory: Path, base_env: Mapping[str, str] = os.environ) -> Loaded 
 def _load_envrc(directory: Path, envrc: Path, environment: dict[str, str], command_env: Mapping[str, str], *,
                 pass_fds: tuple[int, ...] = ()) -> Loaded | Refused:
     """Prove the selected envrc and apply direnv's export."""
+    # Pay JSON's startup cost only when decoding direnv status or an export.
+    import json
     import subprocess
 
     timeout = _settings().number("command_timeout_seconds")
-    trusted = trusted_envrc(envrc)
-    commands = (["direnv", "allow", str(envrc)], ["direnv", "export", "json"]) if trusted else (
-        ["direnv", "export", "json"],)
-    exported = ""
-    try:
-        for command in commands:
-            result = subprocess.run(command, cwd=directory, env=command_env, capture_output=True,
-                                    text=True, timeout=_remaining_timeout(timeout), check=False, pass_fds=pass_fds)
-            if result.returncode:
-                reason = last_line(result.stderr, f"direnv exit {result.returncode}")
-                if not trusted and any(word in result.stderr.lower() for word in ("not allowed", "blocked", "denied")):
-                    # Pay shlex's startup cost only for an explicit approval hint.
-                    import shlex
 
-                    reason += "; run " + shlex.join(["direnv", "allow", str(envrc)])
-                return Refused(f"nix_env: {directory}: {reason}")
-            exported = result.stdout
+    def run(*args: str) -> str:
+        return subprocess.run(["direnv", *args], cwd=directory, env=command_env, capture_output=True,
+                              text=True, timeout=_remaining_timeout(timeout), check=True, pass_fds=pass_fds).stdout
+
+    def already_allowed() -> bool:
+        try:
+            match cast(object, json.loads(run("status", "--json"))):
+                case {"state": {"foundRC": {"path": str(found), "allowed": int(allowed)}}}:
+                    return type(allowed) is int and allowed == 0 and Path(found).resolve() == envrc.resolve()
+                case _:
+                    return False
+        except (subprocess.CalledProcessError, ValueError, OSError, RuntimeError):
+            return False
+
+    trusted = trusted_envrc(envrc)
+    try:
+        # Repeated approval changes the timestamp that nix-direnv uses to validate its cache.
+        if trusted and not already_allowed():
+            _ = run("allow", str(envrc))
+        exported = run("export", "json")
+    except subprocess.CalledProcessError as error:
+        detail = cast(object, error.stderr)
+        stderr = detail if isinstance(detail, str) else ""
+        reason = last_line(stderr, f"direnv exit {error.returncode}")
+        if not trusted and any(word in stderr.lower() for word in ("not allowed", "blocked", "denied")):
+            # Pay shlex's startup cost only for an explicit approval hint.
+            import shlex
+
+            reason += "; run " + shlex.join(["direnv", "allow", str(envrc)])
+        return Refused(f"nix_env: {directory}: {reason}")
     except subprocess.TimeoutExpired as error:
         detail = error.stderr
         stderr = detail.decode(errors="replace") if isinstance(detail, bytes) else detail or ""
         return Refused(f"nix_env: {directory}: " + last_line(stderr, f"direnv timed out after {timeout:g} s"))
-    # Pay JSON's startup cost only when decoding an envrc export.
-    import json
 
     # direnv's no-update path succeeds without emitting an export object.
     diff: object = json.loads(exported) if exported.strip() else {}

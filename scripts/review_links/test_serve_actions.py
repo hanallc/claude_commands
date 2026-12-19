@@ -46,7 +46,7 @@ from scripts.production.staff_test_support import fixture_member, production_sta
 from scripts.rebuild import need
 from scripts.review_links import (
     list_question_delivery, for_you_page, new_item_dialog, page_frame, question_record, reply_proofs,
-    review_submissions, studio_cache, alerts_page, answer_sources, change_browser, change_page, console, for_you,
+    record_table, review_submissions, studio_cache, alerts_page, answer_sources, change_browser, change_page, console, for_you,
     image_store, images, list_page, refusal_answer_index, review_actions, review_events,
     review_later, review_page, review_items, review_save_bug, send_hold, serve, settings_page, studio_page,
     test_review_page,
@@ -3348,6 +3348,16 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
         no_query = self.request(list_page.PAGE_PATH)
         self.assertEqual(no_query.headers["location"], studio_page.PAGE_PATH)
         self.assertIn(item.title.encode(), self.request(no_query.headers["location"]).body)
+
+    def test_studio_rejects_empty_and_oversized_row_batches(self) -> None:
+        page = self.server.studio_cache.read("")
+        count = record_table.MAX_WINDOW_ROWS + 1
+        screen = studio_cache.StudioScreen(0, 0, (), ((0, 1),) * count, b"")
+        with patch.object(self.server.studio_cache, "read", return_value=replace(page, screen=screen)):
+            for positions in ("", ",".join(map(str, range(count)))):
+                with self.subTest(positions=positions):
+                    reply = self.request(studio_page.PAGE_PATH, headers={"X-Studio-Rows": positions, "If-Match": page.etag})
+                    self.assertEqual(reply.status, 400)
 
     def test_studio_serves_the_list_rows_under_picture_tabs(self) -> None:
         keeper, item = self.list_keeper_item("Read the Studio page")
