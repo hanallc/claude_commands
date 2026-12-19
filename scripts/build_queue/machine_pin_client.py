@@ -5,6 +5,7 @@ costs about 0.2 CPU s to start, and this module about a fifth of that.
 """
 from __future__ import annotations
 
+import os
 import socket
 import sys
 import time
@@ -34,7 +35,9 @@ def machine_pin() -> wire.MachinePin:
     timeout = query_timeout_seconds()
     if timeout is None:
         return wire.MachinePin("")
-    request = wire.MachinePinRequest(code_version=admission_code.caller_code_version(), request_id=uuid.uuid4().hex)
+    # The run key lets the queue skip a permission that found this run in line (L3152).
+    request = wire.MachinePinRequest(code_version=admission_code.caller_code_version(), request_id=uuid.uuid4().hex,
+                                     run=wire.parse_run_identity(os.environ.get("BUILDLOG_RUN", "")))
     deadline = time.monotonic() + timeout
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:

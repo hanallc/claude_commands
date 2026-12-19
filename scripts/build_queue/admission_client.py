@@ -63,6 +63,7 @@ from scripts.build_queue.machine_pin_client import machine_pin as machine_pin
 from scripts.build_queue import admission_wire as status_wire
 from scripts.build_queue.admission_wire import NAMED_MACHINES_RULE, REPLACED_REASON, WITHDRAWN_REASON
 from scripts.build_queue.admission_wire import assignment_what
+from scripts.build_queue.admission_wire import parse_run_identity as parse_run_identity
 from scripts.build_queue.admission_wire import read_assignment as read_assignment
 from scripts.build_queue.admission_wire import write_assignment as write_assignment
 from scripts.build_hold import owning_session
@@ -2360,16 +2361,6 @@ def save_wait_notice(path: Path, output: WaitOutput,
                                  output.elapsed_memory_seconds, output.last_provider_diagnostics,
                                  sampled_at=sampled_at, episode=episode, exclusion_line=output.exclusion_line)
     write_text_atomic(path, wire.encode_record(notice), new_file_mode=0o600)
-
-
-def parse_run_identity(value: str) -> wire.RunIdentity | wire.NoRun:
-    """Parse the run identity at the client boundary."""
-    if sys.platform == "darwin":
-        return wire.NO_RUN
-    pid, separator, start = value.partition(":")
-    if separator and pid.isascii() and pid.isdecimal() and int(pid) > 0 and start.isascii() and start.isdecimal():
-        return wire.RunIdentity(int(pid), start)
-    return wire.NO_RUN
 
 
 @dataclass(frozen=True)

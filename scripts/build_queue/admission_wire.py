@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 from stat import S_ISREG
+import sys
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.build_hold.shared_state_defaults import DEFAULT_ADMISSION_SOCKET as DEFAULT_ADMISSION_SOCKET
@@ -463,8 +464,22 @@ class MachinePermissionRequest(CallerCode):
 
 @dataclass(frozen=True)
 class MachinePinRequest(CallerCode):
-    """verify.sh asks which machine a producer pinned the caller's next run to (List 2602)."""
+    """verify.sh asks which machine a producer pinned the caller's next run to (List 2602).
+
+    `run` is the verify run that asks; a run that was in line at the grant gets no pin (L3152).
+    """
     request_id: str
+    run: RunIdentity | NoRun = field(default=NO_RUN, kw_only=True)
+
+
+def parse_run_identity(value: str) -> RunIdentity | NoRun:
+    """Parse the run identity (BUILDLOG_RUN: pid and start time) at the client boundary."""
+    if sys.platform == "darwin":
+        return NO_RUN
+    pid, separator, start = value.partition(":")
+    if separator and pid.isascii() and pid.isdecimal() and int(pid) > 0 and start.isascii() and start.isdecimal():
+        return RunIdentity(int(pid), start)
+    return NO_RUN
 
 
 @dataclass(frozen=True)
@@ -474,6 +489,9 @@ class MachinePermission:
     The next run of the member takes the permission before `until`. Later steps of that run keep the pin until the run ends.
     A run or step that was in line at the grant never takes it: `older` names their run keys and episodes (L2602 part b).
     `pinned` names the run that the permission pinned before its assignment: it keeps the permission past `until`.
+    `member_id` is the holder (the unit of a worker). `named_id` is the staff member that the producer named.
+    A permission that names a worker covers only that worker; one that names its holder covers the holder's workers (L3152).
+    An empty `named_id` is a permission saved before L3152, and it covers the holder's workers.
     """
     member_id: str
     member: str
@@ -484,6 +502,7 @@ class MachinePermission:
     run: RunIdentity | NoRun = NO_RUN
     older: tuple[str, ...] = ()
     pinned: RunIdentity | NoRun = NO_RUN
+    named_id: str = ""
 
 
 @dataclass(frozen=True)

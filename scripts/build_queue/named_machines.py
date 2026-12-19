@@ -60,12 +60,14 @@ class NotProducer:
     holds against our tools' flags, arguments and fields, not against a process that forges its unit on purpose.
     The Mac smoke has no such service, so it needs a producer's permission (producer, 16:20).
     session_id is the current session of that staff row, read from the staff record and not from the request.
+    member_id is the permission holder of the row (a worker's unit); staff_id is the row itself (L3152).
     """
 
     reason: str
     member_id: str = ""
     mac_job: bool = False
     session_id: str = ""
+    staff_id: str = ""
 
 
 def permission_holder(row: staff.StaffRow) -> str:
@@ -245,7 +247,8 @@ def _role(row: staff.StaffRow | None, missing: str) -> CallerRole:
     if row is None:
         return NotProducer(missing)
     if row.kind != "producer":
-        return NotProducer(f"the {row.kind} {row.name}", permission_holder(row), session_id=str(row.current_session))
+        return NotProducer(f"the {row.kind} {row.name}", permission_holder(row), session_id=str(row.current_session),
+                           staff_id=str(row.id))
     return ProducerCaller(row.name)
 
 
