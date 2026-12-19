@@ -3488,9 +3488,9 @@ class PaneWorkerMessageTests(unittest.TestCase):
                 with (mock.patch.dict(os.environ, {"CODEX_THREAD_ID": str(sender.current_session)}),
                       mock.patch.object(roster, "roster", return_value=observed),
                       redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()),
-                      self.assertRaises(SystemExit) as refused):
-                    _ = self.deliver("test2", "Keep this message in the sender's unit.")
-                self.assertEqual(refused.exception.code, 2)
+                      mock.patch.object(review_hold, "start_kept_delivery")):
+                    result = self.deliver("test2", "Keep this message in the sender's unit.")
+                self.assertEqual(result.outcome, "kept", result.detail)
                 self.assertIn("ambiguous staff row for 'test2'", errors.getvalue())
                 for candidate, candidate_unit in zip(foreign, ("panes", "report")):
                     self.assertIn(f"builds/{candidate_unit}/test2", errors.getvalue())

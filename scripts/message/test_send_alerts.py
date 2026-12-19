@@ -763,7 +763,7 @@ class SendTests(SendFixture):
         with mock.patch.object(send, "now", return_value=started + timedelta(seconds=2)):
             self.assertEqual(send.send(options).outcome, "skipped")
         self.assertEqual([message.text for message in self.relayed], [options.text, options.text])
-        self.assertEqual([entry["outcome"] for entry in self.log()], ["failed", "sent", "skipped"])
+        self.assertEqual([entry["outcome"] for entry in self.log()], ["kept", "sent", "skipped"])
         self.assertEqual(self.claims("result"), {"staff:recipient": (started + timedelta(seconds=1)).isoformat()})
 
     def test_a_queued_keyed_session_send_keeps_one_copy_and_its_window(self) -> None:
@@ -915,7 +915,7 @@ class SendTests(SendFixture):
             self.assertEqual(send.send(options).outcome, "sent")
         with mock.patch.object(send, "now", return_value=started + timedelta(minutes=32)):
             self.assertEqual(send.send(options).outcome, "skipped")
-        self.assertEqual([entry["outcome"] for entry in self.log()], ["pending", "failed", "sent", "skipped"])
+        self.assertEqual([entry["outcome"] for entry in self.log()], ["pending", "kept", "sent", "skipped"])
         self.assertEqual(self.claims("result"), {"staff:bogus": (started + timedelta(minutes=31)).isoformat()})
 
     def test_github_cold_keys_share_one_claim_until_warm_even_after_phone_expiry(self) -> None:
