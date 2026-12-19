@@ -3781,7 +3781,7 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
               patch.object(serve, "tailscale_ip", return_value="100.64.0.9")):
             self.assertEqual(self.request(f"{studio_page.AVATAR_PATH}/all/01-64.webp").status, 403)
 
-    def test_list_serves_published_review_links_and_counts_in_separate_requests(self) -> None:
+    def test_studio_serves_published_review_links_and_counts_without_a_second_request(self) -> None:
         case = self.review_fixture(changes=1)
         cache = serve.ConsoleReviewSnapshotCache(case.root, start_worker=False)
         snapshot = cache.get()
@@ -3801,9 +3801,13 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
             markup = gzip.decompress(page.body)
             self.assertIn(b"Read the published review", markup)
             self.assertIn(b"1 change for you", markup)
-            self.assertIn(b'data-list-counts-url="/console/studio.html?counts=1"', markup)
-            self.assertNotIn(footer.encode(), markup)
-            counts.assert_not_called()
+            self.assertNotIn(b'data-list-counts-url=', markup)
+            self.assertIn(footer.encode(), markup)
+            etag = page.headers["etag"]
+            refresh = self.request(studio_page.PAGE_PATH, headers={"If-None-Match": etag, studio_page.DELTA_HEADER: "1"})
+            self.assertEqual((refresh.status, refresh.body, refresh.headers["etag"]), (304, b"", etag))
+            counts.assert_called_once()
+            counts.reset_mock()
             with patch.object(list_page, "records", side_effect=AssertionError("The counts request read the List.")):
                 response = self.request(f"{list_page.PAGE_PATH}?{list_page.COUNTS_QUERY}",
                                         headers=encoding)
@@ -3957,7 +3961,10 @@ check(page().querySelector('[data-for-you-retry]').getBoundingClientRect().width
                 self.assertIn(b"Checking linked reviews", page.body)
                 self.assertNotIn(b"Reviews done", page.body)
                 read.assert_not_called()
-                updates = self.request(f"{list_page.PAGE_PATH}?{list_page.COUNTS_AND_LINKS_QUERY}")
+                self.assertNotIn(b'?counts=1', page.body)
+                self.assertIn(f'?{list_page.LINKS_QUERY}'.encode(), page.body)
+                with patch.object(list_page, "counts_strip", side_effect=AssertionError("Links read the counts.")):
+                    updates = self.request(f"{studio_page.PAGE_PATH}?{list_page.LINKS_QUERY}")
                 read.assert_called_once()
                 request = uuid4().hex
                 fields = {"keeper": owner, "id": item.id, "request": request, "words": "Which check passed?",

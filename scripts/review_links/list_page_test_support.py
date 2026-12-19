@@ -373,7 +373,8 @@ class ListPageFixture(unittest.TestCase):
  const refreshPage=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  const fetchPage=window.fetch;
  const titlePosts=[];
- let responseType,etag,requestedTag,requestedDelta,change;
+ let responseType,etag,requestedTag,requestedDelta,change,reportFirst;
+ const firstResponse=new Promise(resolve=>reportFirst=resolve);
  window.fetch=async(path,options)=>{
   if(options?.method==='POST' && options.body?.get?.('action')==='edit-title') titlePosts.push(options.body);
   const response=await fetchPage(path,options);
@@ -384,6 +385,7 @@ class ListPageFixture(unittest.TestCase):
    requestedTag=headers.get('If-None-Match');
    requestedDelta=headers.get(DELTA_HEADER);
    change=responseType===DELTA_MEDIA ? await response.clone().json() : null;
+   reportFirst(response.clone());
   }
   return response;
  };
@@ -399,11 +401,18 @@ class ListPageFixture(unittest.TestCase):
   const top=headTop();
   check(scrollY>0 && top>0 && top<innerHeight,'The open card is visible after scrolling.');
   const initial=document.querySelector('[data-list]');
+  const kept=row(4),original=row(3);
+  const nodes=()=>document.querySelectorAll('[data-list-item] *').length;
+  const initialNodes=nodes();
+  const initialTag=document.querySelector('[data-page-status]').dataset.studioEtag;
   refreshPage();
-  await wait(()=>!initial.isConnected);
+  const first=await firstResponse;
   await paint();
-  check(responseType.startsWith('text/html') && !requestedDelta && !requestedTag && etag,
-   'The first refresh reads a full page without a validator.');
+  check(first.status===304 && (await first.text())==='' && requestedDelta==='1' && requestedTag===initialTag && etag===initialTag,
+   'The first refresh validates the page without a body.');
+  check(initial.isConnected && original===row(3),'The unchanged response keeps the page.');
+  check(!performance.getEntriesByType('resource').some(entry=>entry.name.includes('?counts=1')),
+   'The first render needs no counts request.');
   const {titleRequest,titleToken}=card().dataset;
   let shown=etag;
   for(const [step,applied,number] of [
@@ -427,6 +436,8 @@ class ListPageFixture(unittest.TestCase):
    check(recordIsOpen(card()) && words()?.value==='Keep this Studio draft.' && document.activeElement===words(),
     step+' keeps the open card, draft and focus.');
    check(Math.abs(headTop()-top)<2,step+' keeps the open row at its scroll position.');
+   check(row(4)===kept && !original.isConnected,step+' replaces only the changed rows.');
+   if(step==='change') check(nodes()===initialNodes,'A title change keeps the node count stable.');
    shown=etag;
   }
   const filter=value=>document.querySelector('[data-filter-row="type"] [data-filter-value="'+value+'"]');

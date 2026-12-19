@@ -8,7 +8,7 @@ import shutil
 import threading
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -646,15 +646,15 @@ async function inspect(){
   await animationFrames(window);
   check(listFrame.hidden && dialog.open,'Changing console pages keeps a card that has a draft.');
   const beforeReturn=row(),listBeforeReturn=doc.querySelector('[data-list]'),fetchBeforeReturn=win.fetch.bind(win);
-  let releaseCounts,countsStarted;
-  const heldCounts=new Promise(resolve=>{releaseCounts=resolve;});
-  const readingCounts=new Promise(resolve=>{countsStarted=resolve;});
+  let releaseLinks,linksStarted;
+  const heldLinks=new Promise(resolve=>{releaseLinks=resolve;});
+  const readingLinks=new Promise(resolve=>{linksStarted=resolve;});
   win.fetch=async(url,options)=>{
-   if(String(url).includes('?counts=')){countsStarted();await heldCounts;}
+   if(String(url).includes('?linked-reviews=1')){linksStarted();await heldLinks;}
    return fetchBeforeReturn(url,options);
   };
   document.querySelector('.nav-entry[data-page="studio"]').click();
-  await readingCounts;
+  await readingLinks;
   check(doc.querySelector('[data-list]')!==listBeforeReturn && row()===beforeReturn && win.recordIsOpen(row()),
    'The List refreshes and keeps the open row node while it reads links.');
   check(draft.querySelector('[name=feedback]').value==='Keep this draft when I switch tabs.',
@@ -663,7 +663,7 @@ async function inspect(){
   close.click();
   check(!dialog.open && retainedLink && doc.activeElement===retainedLink,
    'Close focuses the retained link while the List loads its links.');
-  releaseCounts();
+  releaseLinks();
   await animationFrames(win);
   check(doc.activeElement===link('sdlc/C1'),'Focus stays on the link after loading.');
   win.fetch=fetchBeforeReturn;
@@ -965,7 +965,10 @@ document.addEventListener('DOMContentLoaded',async()=>{
                             result = self.firefox_view(url, None, width, height, complete, dark=True)
                             self.assertEqual(result.returncode, 0, result.stderr)
                         else:
-                            with self.firefox().page(url, width, height, dark=True):
+                            # The desktop case holds the request for links that the published snapshot lacks.
+                            with (patch.object(server, "list_review_records", return_value=list_page.LinkedReviewRead.FROM_DISK)
+                                  if size == "1440,1000" else nullcontext(),
+                                  self.firefox().page(url, width, height, dark=True)):
                                 self.assertTrue(complete.wait(35), "The browser must report the overlay results.")
                     finally:
                         complete.set()
