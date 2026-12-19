@@ -50,6 +50,7 @@ class RefusedActionFixture(unittest.TestCase):
     projects: Path = Path()
     folder: Path = Path()
     alerts: list[list[str]] = []
+    reminders: list[list[str]] = []
     alert_status: int = 0
     members: staff.StaffSnapshot = staff.StaffSnapshot(())
     queue_decode: Callable[[Path, str, Path, float], None] = staticmethod(
@@ -79,6 +80,7 @@ class RefusedActionFixture(unittest.TestCase):
             "schema": 2, "rows": [row.to_json() for row in self.members.rows],
         }))
         self.alerts = []
+        self.reminders = []
         _ = self.enterContext(patch.object(refused_actions, "local_machine", return_value="natedev"))
         _ = self.enterContext(patch.object(refused_actions, "subprocess", SimpleNamespace(
             run=self.send, SubprocessError=subprocess.SubprocessError, CalledProcessError=subprocess.CalledProcessError)))
@@ -105,7 +107,10 @@ class RefusedActionFixture(unittest.TestCase):
         self.assertTrue(capture_output)
         self.assertFalse(check)
         self.assertGreater(timeout, 0)
-        self.alerts.append(command)
+        if command[command.index("--key") + 1].startswith("reminder:"):
+            self.reminders.append(command)
+        else:
+            self.alerts.append(command)
         return subprocess.CompletedProcess(command, self.alert_status)
 
     def call(self, tool_id: str, command: str | dict[str, object], at: float, *,
@@ -191,7 +196,8 @@ class RefusalWatchStartTests(RefusedActionFixture):
                 saved = self.saved_state()
                 self.assertEqual(saved["resumed_through"], NOW)
                 migrated = refused_actions.PendingRefusal(at=later["at"], tool="", text=later["label"],
-                                                           omitted=0, reason=later["reason"], notified=[UNIT.id, OWNER.id])
+                                                           omitted=0, reason=later["reason"], notified_at=NOW,
+                                                           notified=[UNIT.id, OWNER.id])
                 expected = {prefix + "later": migrated} if keep_later else {}
                 self.assertEqual(saved["refusals"], expected)
 
@@ -203,6 +209,56 @@ class RefusedActionTests(RefusedActionFixture):
         super().setUp()
         self.enterContext(accepting_console_text())
         self.scan(NOW - 61 * MINUTE)
+
+    def test_one_reminder_an_hour_after_the_first_notice(self) -> None:
+        self.call("move", "mv old new", NOW - 60 * MINUTE)
+        self.scan()
+        self.scan(NOW + 60 * MINUTE - 1)
+        self.assertEqual(self.reminders, [])
+        self.scan(NOW + 60 * MINUTE)
+        self.assertEqual(len(self.reminders), 2)
+        self.assertEqual({cmd[cmd.index("--to") + 1] for cmd in self.reminders},
+                         {f"staff:{UNIT.id}", f"staff:{OWNER.id}"})
+        for cmd in self.reminders:
+            self.assertIn("--once-per-key", cmd)
+            message = cmd[cmd.index("--text") + 1]
+            self.assertIn("mv old new", message)
+            self.assertIn("[Git Destructive].", message)
+            self.assertIn(f"refused_actions resumed {self.identity('move')}", message)
+            self.assertIn(f"refused_actions file {self.identity('move')}", message)
+        self.scan(NOW + 24 * 60 * MINUTE)
+        self.assertEqual(len(self.alerts), 2)
+        self.assertEqual(len(self.reminders), 2)
+        self.assertEqual(self.questions(), [])
+
+    def test_no_reminder_after_resume_or_filing(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.call("copy", "cp old new", NOW - MINUTE)
+        self.scan()
+        self.run_command("resumed", self.identity("move"))
+        self.file("copy")
+        self.scan(NOW + 60 * MINUTE)
+        self.assertEqual(self.reminders, [])
+        self.assertEqual(len(self.alerts), 4)
+        self.assertEqual(len(self.questions()), 1)
+
+    def test_old_notices_start_the_hour_once_and_keep_prior_filings(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        self.call("copy", "cp old new", NOW - MINUTE)
+        self.scan()
+        self.file("copy")
+        path = self.folder / f"{UNIT.id}.json"
+        saved = cast(refused_actions.UnitRefusals, json.loads(path.read_text()))
+        for refusal in saved["refusals"].values():
+            del refusal["notified_at"]
+            _ = refusal.pop("filed", None)
+        _ = path.write_text(json.dumps(saved))
+        self.scan(NOW + 60 * MINUTE)
+        self.assertEqual(self.reminders, [])
+        self.scan(NOW + 120 * MINUTE)
+        self.assertEqual(len(self.reminders), 2)
+        for cmd in self.reminders:
+            self.assertIn(self.identity("move"), cmd[cmd.index("--key") + 1])
 
     def test_file_reviews_the_question_context_and_each_choice(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)
@@ -487,7 +543,8 @@ class RefusedActionTests(RefusedActionFixture):
         self.assertIn(f"<pre><code>{text}</code></pre>", markup)
         migrated = cast(refused_actions.UnitRefusals, json.loads(path.read_text()))["refusals"]
         self.assertEqual(migrated[identity], {"at": NOW - MINUTE, "tool": "", "text": text, "omitted": 2500,
-                                              "reason": "Refused.", "notified": [UNIT.id, OWNER.id]})
+                                              "reason": "Refused.", "notified": [UNIT.id, OWNER.id],
+                                              "notified_at": NOW, "filed": True})
         self.assertEqual(migrated[short]["omitted"], 0)
 
     def test_file_accepts_the_stopped_and_cause_names_of_an_older_notice(self) -> None:

@@ -666,7 +666,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         self.assertEqual(sum(fixture_claude_pane_launch(row) for row in self.herdr_calls()), 1)
         self.assertEqual([row[-1] for row in self.herdr_calls() if row[2:4] == ["agent", "prompt"]], [])
         self.assertEqual([row[2:] for row in self.herdr_calls() if row[2:4] == ["pane", "send-keys"]],
-                         [["pane", "send-keys", "w1:p1", "Enter"]])
+                         [["pane", "send-keys", "w1:p1", key] for key in ("ctrl+g", "ctrl+g", "Enter")])
         self.assertEqual(self.parent_of("kid"), "top")
         self.assertEqual([row.id for row in staff.find(kind="showrunner") if row.name == "kid"], [native])
         child, parent = staff.by_path("kid"), staff.by_path("top")
@@ -875,9 +875,12 @@ class AddShowrunnerTests(AddShowrunnerFixture):
             screen = f"────────\n❯ {text}\n────────"
             turn(meta=True)
 
-        def enter(_client: herdr.Herdr, pane: str, *keys: str) -> None:
+        def send_keys(_client: herdr.Herdr, pane: str, *keys: str) -> None:
             nonlocal screen
-            self.assertEqual((pane, keys), ("destination:p1", ("Enter",)))
+            self.assertEqual(pane, "destination:p1")
+            if keys == ("ctrl+g",):
+                return
+            self.assertEqual(keys, ("Enter",))
             screen = "────────\n❯ \n────────"
             turn(meta=False)
 
@@ -904,11 +907,11 @@ class AddShowrunnerTests(AddShowrunnerFixture):
               patch.object(herdr.Herdr, "readiness", return_value={"agent_status": herdr.AgentStatus.IDLE, "interactive_ready": True}) as readiness,
               patch.object(herdr.Herdr, "_prompt", autospec=True, side_effect=typed) as prompt,
               patch.object(pane_reader.HerdrReader, "run", side_effect=visible),
-              patch.object(herdr.Herdr, "_send_keys", autospec=True, side_effect=enter) as keys):
+              patch.object(herdr.Herdr, "_send_keys", autospec=True, side_effect=send_keys) as keys):
             outcome = add_showrunner.launch(child, "opus", "high", native, self.root, selected)
         self.assertIsInstance(outcome, herdr.PromptSubmitted)
         self.assertEqual(prompt.call_count, 1)
-        self.assertEqual(keys.call_count, 1)
+        self.assertEqual([entry.args[2:] for entry in keys.call_args_list], [("ctrl+g",), ("ctrl+g",), ("Enter",)])
         self.assertEqual(readiness.call_args_list, [call("destination:p1")] * 3)
         self.assertEqual(tab.call_args.args[:3], ("agents", "kid", "kid"))
         self.assertGreaterEqual(elapsed, 5)
@@ -1202,8 +1205,9 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         result = self.run_command("kid")
         self.assertEqual(result.returncode, add_showrunner.SESSION_NOT_READY, result.stdout + result.stderr)
         self.assertIn(screen, result.stderr)
-        self.assertFalse(any(row[2:4] in (["agent", "prompt"], ["pane", "send-keys"],
-                                        ["pane", "send-text"]) for row in self.herdr_calls()))
+        actions = [row[2:5] if row[2:4] == ["pane", "run"] else row[2:] for row in self.herdr_calls()
+                   if row[2:4] in (["agent", "prompt"], ["pane", "send-keys"], ["pane", "send-text"], ["pane", "run"])]
+        self.assertEqual(actions, [["pane", "send-keys", "w1:p1", "ctrl+g"], ["pane", "run", "w1:p1"]] * 2)
         self.assertEqual(self.sent_to(), [])
         self.assertEqual(self.parent_of("kid"), "")
 

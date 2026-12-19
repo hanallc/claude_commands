@@ -3062,12 +3062,15 @@ It shows “No active parking time to clear” when the time is absent.
 Both results preserve the parking draft.
 A replay of a successful Unpark reports the original result and any newer active parking time.
 With Undo on, a cleared Unpark shows only the fading Undo message.
-With Undo off, a row that stays open shows “Unparked”.
-With Undo off, a row that leaves Parked shows “Item #N unparked.”
-The page shows confirmations for hidden rows next to the Show filter.
-It keeps one confirmation per hidden row after overlapping Unpark requests.
-Focus moves from **Unpark** to the Parked filter and brings the filter and confirmation into view.
-If All is active when Unpark saves, the item row stays open.
+With Undo off, an open row shows “Unparked”.
+The row shows its new state as soon as the user presses **Unpark**.
+The current filter keeps the row visible until the next refresh.
+The filter counts change immediately.
+If the row no longer matches the filter after the save, the page closes the details.
+Focus moves from **Unpark** to the selected filter and brings it into view.
+With Undo off, each closed detail adds its confirmation beside the filter.
+Undo and a failed save restore the parking details.
+The item shows the reason for a failed save.
 After Unpark, the item's saved state sets its status chip.
 After Park or Unpark saves, the List refreshes the server order even while the item waits for an answer.
 
@@ -3221,6 +3224,26 @@ The rebuilds count links to the Rebuilds page.
 With no waiting rebuild, the strip is absent.
 Closed items show no check text in the page or CLI.
 
+#### Immediate List actions (List 3134)
+
+The page changes the item on the press. The request continues in the background.
+A failed request restores the item with the failure message and the draft.
+
+- Tell hides the submitted words in the table. The priority button stays available until Undo starts.
+- Ask, follow-up, Not fixed, Works, Unpause and conversion to a work item hide the item.
+- Mark read, Close item, Park, schedule changes and Start now hide the item in the open card.
+- A verdict, a check request, a question or feedback hides the linked change.
+- An answer, a question or Later hides the Studio question.
+- Approved removes the request. Retry Go delivery and Retry words remove the retry entry.
+- Retry hides the failure message while Studio reads the List or the linked Review records.
+- Title and description edits show the new text. A failure opens the editor with the draft.
+- Sequence edits show the new number or wait. A failure restores the controls.
+
+After a linked change or Studio question saves, the old controls stay inactive until the new content arrives.
+If a title save fails after you close the row, the editor shows your draft and the error when you reopen it.
+
+The server still controls the Undo period. A second press during the same save sends no duplicate request.
+
 #### Asks for nate's Go
 
 ##### The Studio Go box
@@ -3246,6 +3269,7 @@ A Go or No press removes the request and updates the count before the server ans
 For you opens Studio for a `list-go` row. For you takes the matching request and closes the dialog.
 Both pages use `sendGoAnswer`. Go sends a signed POST to `/console/list-go`.
 A failed save restores the request and shows “Not sent: <reason>”.
+For you keeps each save failure on its own request card.
 A failed delivery shows a notice. The saved request stays closed.
 No sends a signed POST to `/console/list-go-no`. `the_list.close_go_no` closes the request.
 The server tells the team to drop the step. If the request has no team, the server tells the target.
@@ -3381,6 +3405,8 @@ The server reads the seen record for each Studio response and sends its keys in 
 A navigation also gets the keys in the `data-delivered-seen` attribute, so the server compresses that page again.
 The first read with no saved Delivered record saves the current deliveries as seen.
 Clicking Delivered saves only the unseen deliveries that match the active filters.
+The press removes New immediately. A failed save restores New and the retry message.
+A second press saves only deliveries that have no pending save.
 Each save keeps only the keys of current deliveries.
 The Studio sends the server request token with the save.
 The Studio treats an invalid seen record as empty, and the first read does not replace it.
@@ -3506,6 +3532,7 @@ Each tab shows a picture with the name and the item count on it. A click filters
 The counts change with the Owner, Show and words filters.
 
 `studio_avatar_root` in `config/review_links.conf` names the picture folder.
+A relative path is in the document folder of the List producer (`page.list.owner`); an absolute or `~` path is used as it is.
 The All tab reads the folder `all`. A producer tab reads the folder named by its staff ID.
 A picture has three files: `NN-64.webp`, `NN-128.webp` and `NN-256.webp`.
 Each render lists each folder and picks one picture number at random for each tab. The page does not read `index.json`.
@@ -5092,7 +5119,7 @@ A successful List refresh clears the error.
 A change browser answer goes back in the list with an **Open it** button.
 **Undo** restores the Review or List row in the current sort order.
 Undo after Unpark restores the row to Parked.
-Held Unpark hides a linked parked row during the hold. Undo restores the row and its link.
+Unpark keeps a linked row visible during Undo and preserves its link.
 Undo returns to a skipped question if the user stays at the next question.
 The page tracks the request from the first POST until the server confirms the result or Undo.
 The action POST uses `keepalive` for bodies of 64 KiB or less. Larger bodies use a regular POST.

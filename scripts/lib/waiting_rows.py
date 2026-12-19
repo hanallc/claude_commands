@@ -123,9 +123,9 @@ def cli_tier_text(source: str, key: str, value: str, action: SaveAction) -> str:
     return "".join(lines)
 
 
-def named_row(source: str, key: str, value: str, comment: str) -> str:
-    """Write a named row with its current name comment at the end of the line."""
-    row = f"{key} = {value}  {comment}"
+def named_row(source: str, key: str, value: str) -> str:
+    """Write a producer_map row as key = value; staff IDs only, so a rename changes no row (List 3019)."""
+    row = f"{key} = {value}"
     setting = conf.settings(source).get(key)
     if setting is None:
         return _append_line(source, row)

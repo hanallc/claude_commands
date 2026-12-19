@@ -161,12 +161,15 @@ def row_token(browser: ReviewBrowser, key: str) -> str:
 
 def change_orders(grouped: dict[str, list[WaitingChange]], source: change_review.PreparedChangeLists, first_root: str
                   ) -> tuple[dict[str, change_review.ChangeQueue], dict[str, tuple[str, ...]]]:
-    """Use each /next queue in turn for All and each showrunner's queue for its view."""
+    """Use each /next queue in turn for All and each showrunner's queue for its view.
+
+    first_root is the staff ID of the top-level showrunner whose changes come first in All.
+    """
     routing = source.routing
     waiting = {item.key: item for items in grouped.values() for item in items if item.waiting}
     queues: dict[str, change_review.ChangeQueue] = {}
     orders: dict[str, tuple[str, ...]] = {}
-    roots: dict[str, tuple[Path, next_item.Queue]] = {}
+    roots: dict[str, tuple[Path, next_item.Queue, staff.StaffId]] = {}
     for tab in sorted(grouped):
         runner = routing.runners_by_name.get(tab)
         doc = routing.production(tab) if runner is not None else None
@@ -183,10 +186,10 @@ def change_orders(grouped: dict[str, list[WaitingChange]], source: change_review
                             if (key := entry.key if "/" in entry.key else prefix + entry.key) in waiting
                             and waiting[key].tab == tab)
         if not isinstance(runner.parent, staff.ReportsTo) or runner.parent.id not in routing.runners:
-            roots[runner.name] = (path, next_item.change_queue(doc, below=True, prepared=source))
+            roots[runner.name] = (path, next_item.change_queue(doc, below=True, prepared=source), runner.id)
     all_keys: dict[str, None] = {}
-    for name in sorted(roots, key=lambda name: (name != first_root, name)):
-        path, queue = roots[name]
+    for name in sorted(roots, key=lambda name: (roots[name][2] != first_root, name)):
+        path, queue, _ = roots[name]
         prefix = path.stem.removeprefix(change_review.PREFIX) + "/"
         for entry in urgency.queue_order(queue.entries, queue.name):
             key = entry.key if "/" in entry.key else prefix + entry.key

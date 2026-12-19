@@ -9,6 +9,7 @@ from scripts.direct.verify_mac_offload_test_support import VerifyMacOffloadFixtu
 from scripts.direct.verify_metadata import CargoMetadata
 import signal
 from scripts.lib.process_group import fixture_process_lifeline, signal_descendant
+from scripts.lib.process_start import Gone, process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
@@ -64,6 +65,20 @@ class VerifyMacSignalBoundariesTests(VerifyMacOffloadFixture):
             self.skipTest("The caller ignores SIGINT.")
         self.check_signal_before_runner_start(delay_tee=False, in_waiter=True, signal_number=signal.SIGINT)
 
+    def test_mac_wait_detects_a_helper_that_did_not_stop(self) -> None:
+        if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+            self.skipTest("The caller ignores SIGINT.")
+        # Remove the stop only in the private script for this test.
+        source = self.verify_script.read_text()
+        stop = '    if [[ "$VERIFY_WAIT_KIND" != placement-request ]]; then stop_verify_helper; fi'
+        self.assertEqual(source.count(stop), 1)
+        try:
+            _ = self.verify_script.write_text(source.replace(stop, ""))
+            with self.assertRaisesRegex(AssertionError, r"Verify helper [0-9]+ has state Started during the Mac wait"):
+                self.check_signal_before_runner_start(delay_tee=False, in_waiter=True, signal_number=signal.SIGINT)
+        finally:
+            _ = self.verify_script.write_text(source)
+
     def check_signal_before_runner_start(self, *, delay_tee: bool, command: str = "test",
                                         before_pid: bool = False, signal_helper: bool = False,
                                         in_waiter: bool = False, signal_group: bool = False,
@@ -118,6 +133,7 @@ before_mac_runner() {
                 "$BASH_COMMAND" == 'exec_verify_wait mac-runner '* ) ]]; then
             trap - DEBUG
             if [[ "$TEST_STOP_IN_WAITER" == 1 ]]; then
+                printf '%s\n' "${VERIFY_HELPER_PID:?}" > "$TEST_HELPER_IDENTITY"
                 export TEST_MAC_WAITER_PID=$BASHPID
             else
                 # Hold Verify before it can exec wait.sh and lose its pending trap.
@@ -148,7 +164,7 @@ trap before_mac_runner DEBUG
                 "TEST_SIGNAL_BEFORE_PID": "1" if before_pid else "0",
                 "TEST_STOP_IN_WAITER": "1" if in_waiter else "0",
                 "TEST_PID_BOUNDARY": str(pid_boundary),
-                "TEST_HELPER_IDENTITY": str(helper_identity) if signal_helper else "",
+                "TEST_HELPER_IDENTITY": str(helper_identity) if signal_helper or in_waiter else "",
                 "TEST_PARENT_HOLD": str(parent_hold),
             },
         )
@@ -169,6 +185,10 @@ trap before_mac_runner DEBUG
                 self.assertEqual(pid_boundary.read_text().strip(), "before:unassigned")
             elif in_waiter:
                 self.assertEqual(pid_boundary.read_text().strip(), f"waiter:{process.pid}")
+                pid = int(helper_identity.read_text())
+                state = process_start(pid)
+                self.assertIsInstance(state, Gone,
+                                      f"Verify helper {pid} has state {type(state).__name__} during the Mac wait")
             else:
                 self.assertGreater(int(pid_boundary.read_text().strip().removeprefix("after:")), 0)
             if signal_group:
