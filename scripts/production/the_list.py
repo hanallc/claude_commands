@@ -10553,8 +10553,13 @@ def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evi
 
 
 def _review_cli_fields(draft: review.QuestionKey, changes: ItemChanges,
-                       add_evidence: str = "") -> list[review.QuestionKey]:
-    """Check every field before the first model refusal. Return the keys to clear after a save."""
+                       add_evidence: str = "", *, new_item: bool = False) -> list[review.QuestionKey]:
+    """Check every field before the first model refusal. Return the keys to clear after a save.
+
+    A call that sends a field with an earlier model refusal passes as a whole. A save clears the
+    refusals of the fields it sends, so a refused field that a later call omits passes when it comes back.
+    A new item clears every refusal, because the next new item of the caller uses the same draft.
+    """
     fields = [
         ("title", changes.get("title", "")), ("next_step", changes.get("next_step", "")),
         ("latest_status", changes.get("latest_status", "")), ("evidence", changes.get("evidence", "")),
@@ -10568,16 +10573,15 @@ def _review_cli_fields(draft: review.QuestionKey, changes: ItemChanges,
         fields.append(("next_check", next_check.text))
     fields.extend((f"blocked_by/{dependency.number}", dependency.condition) for dependency in changes.get("blocked_by", ()))
     console_text.require(tuple(words for _, words in fields), "list field", refusal=ListError)
+    sent = [(name, words, console_text.draft_field_key(draft, name)) for name, words in fields if words.strip()]
+    prior = console_text.draft_field_refusals(draft)
+    refused = {key.text for key in prior}
+    keys = [key for _, _, key in sent] + (prior if new_item else [])
     # Check once so a refusal in this call does not hide feedback for later fields.
-    if prior := console_text.draft_field_refusals(draft):
-        return prior
-    keys: list[review.QuestionKey] = []
+    if any(key.text in refused for _, _, key in sent):
+        return keys
     reasons: list[str] = []
-    for name, words in fields:
-        if not words.strip():
-            continue
-        key = console_text.draft_field_key(draft, name)
-        keys.append(key)
+    for name, words, key in sent:
         outcome = console_text.check(words, "list field", key=key)
         if reason := console_text.refusal_reason(outcome, "list field"):
             reasons.append(f"{name}: {reason}")
@@ -11196,7 +11200,7 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
     if owner is None:
         raise ListError(OWNER_REFUSAL)
     draft = console_text.draft_key("list-field", keeper, "new", caller_id)
-    review_keys = _review_cli_fields(draft, changes, add_evidence or "")
+    review_keys = _review_cli_fields(draft, changes, add_evidence or "", new_item=True)
     if add_evidence is not None:
         changes["evidence"] = _append_evidence(changes.get("evidence", ""), add_evidence)
     schedule_edits = _cli_schedule_edits(args)
