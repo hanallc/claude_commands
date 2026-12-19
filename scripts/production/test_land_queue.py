@@ -11,12 +11,15 @@ import tempfile
 import unittest
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
 from typing import cast, override
 from unittest.mock import Mock, patch
 
+from scripts.build_targets import target_config
+from scripts.build_targets.exempt_test_support import EXEMPT_ROW
 from scripts.production import list_records
 from scripts.lib import file_lock
 from scripts.lib.atomic_file import write_text_atomic
@@ -28,7 +31,7 @@ from scripts.production import (
 from scripts.production.land_queue import BlockingCause
 from scripts.production.list_destination import ListDestination
 from scripts.production.merge_checkpoint_test_support import STARTED, TRIAL
-from scripts.production.staff_rows_test_support import OTHER, RUNNER
+from scripts.production.staff_rows_test_support import OTHER, OWNER, RUNNER
 from scripts.production.staff_test_support import isolated_staff_file
 from zoneinfo import ZoneInfo
 
@@ -61,6 +64,7 @@ class LandQueueTests(unittest.TestCase):
         _ = self.enterContext(patch.object(land_queue, "send_merge_wake", side_effect=self._record_wake))
         self.merge_units = {}
         self.wake_keys = []
+        _ = self.enterContext(patch.object(target_config, "lane_exempt_staff", return_value=""))
         _ = self.enterContext(patch.object(land_queue, "merge_unit_of", side_effect=self._merge_unit_of))
         _ = self.enterContext(patch.object(staff, "caller_identity", return_value=""))
 
@@ -701,25 +705,50 @@ class LandQueueTests(unittest.TestCase):
         return (f"merge line: {reason}. Rows wait for {destination}. "
                 + "If no group of yours runs, run take-bump, then claim-group.")
 
-    def test_an_added_row_wakes_the_merge_unit_of_its_destination(self) -> None:
-        """sdlc Dec 13: a row added while another group runs waited 90 minutes for a message."""
+    def _line_unit(self) -> staff.StaffRow:
         self._private_list()
-        self.merge_units.update({"example": RUNNER})
-        self.assertEqual(self.run_line("add", *self._row_args("unit-1 l1", "1" * 40)), (0, "", ""))
-        self.assertEqual(self.wakes, [(RUNNER.id, self._wake("row unit-1 l1 added", "example"))])
+        owner = replace(RUNNER, name="linus")
+        unit = replace(EXEMPT_ROW, name="natemerge", parent=staff.ReportsTo(owner.id), unit_type=staff.UnitDetails("merge"))
+        other = replace(OWNER, name="cargo-liner-merges", unit_type=staff.UnitDetails("merge"))
+        self.merge_units.update({"linus": unit, "cargo-liner": other})
+        _ = (self.root / "staff.json").write_text(
+            json.dumps({"schema": 1, "rows": [row.to_json() for row in (OTHER, owner, unit)]}), encoding="utf-8")
+        _ = self.enterContext(patch.object(target_config, "lane_exempt_staff", return_value=unit.name))
+        return unit
 
-    def test_a_group_end_wakes_the_merge_unit_of_another_destination(self) -> None:
-        """sdlc Dec 13: the end of one unit's group woke only that unit; rows of another unit waited."""
-        self._private_list()
-        self.merge_units.update({"example": RUNNER, "different": OTHER})
-        self._add_approved("unit-1 l1", "1" * 40, destination="example")
-        self._add_approved("other-production l1", "a" * 40, destination="different")
-        claim = land_queue.claim_group(destination=("different", "production"),
-                                       requested=(land_queue.BatchCommit("other-production", "l1", "a" * 40),))
-        assert claim is not None
+    def test_each_destination_wakes_the_line_unit_once_on_add(self) -> None:
+        unit = self._line_unit()
+        for index, destination in enumerate(("cargo-liner", "linus"), 1):
+            label = f"unit-{index} l1"
+            self.wakes.clear()
+            args = self._row_args(label, str(index) * 40, destination=destination)
+            self.assertEqual(self.run_line("add", *args), (0, "", ""))
+            self.assertEqual(self.wakes, [(unit.id, self._wake(f"row {label} added", destination))])
+
+    def test_a_group_end_wakes_the_line_unit_once_for_all_other_destinations(self) -> None:
+        unit = self._line_unit()
+        self._add_approved("unit-1 l1", "1" * 40, destination="cargo-liner")
+        claim = self._claim()
+        self._add_approved("unit-2 l1", "2" * 40, destination="linus")
+        self._add_approved("unit-3 l1", "3" * 40, destination="different")
         self.wakes.clear()
         self._finish_claim(claim.group_id)
-        self.assertEqual(self.wakes, [(RUNNER.id, self._wake(f"group {claim.group_id} ended", "example"))])
+        self.assertEqual(self.wakes, [(unit.id, self._wake(f"group {claim.group_id} ended", "different, linus"))])
+
+    def test_a_waiting_cargo_row_wakes_the_line_unit_when_another_group_ends(self) -> None:
+        unit = self._line_unit()
+        self._add_approved("unit-1 l1", "1" * 40, destination="different")
+        claim = self._claim()
+        self._add_approved("unit-2 l1", "2" * 40, destination="cargo-liner")
+        self.wakes.clear()
+        self._finish_claim(claim.group_id)
+        self.assertEqual(self.wakes, [(unit.id, self._wake(f"group {claim.group_id} ended", "cargo-liner"))])
+
+    def test_the_line_unit_does_not_wake_itself(self) -> None:
+        unit = self._line_unit()
+        with patch.object(staff, "caller_identity", return_value=str(unit.current_session)):
+            self._add_approved("unit-1 l1", "1" * 40, destination="cargo-liner")
+        self.assertEqual(self.wakes, [])
 
     def test_a_publish_wakes_the_merge_unit_of_the_destination_with_its_own_key(self) -> None:
         """List 2467, Dec 14: a group published to cargo-liner-merges-integration; its merge unit heard nothing."""
@@ -735,8 +764,8 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(self.wakes, [])
 
     def test_a_group_end_does_not_wake_the_merge_unit_of_the_group(self) -> None:
-        self._private_list()
-        self.merge_units.update({"example": RUNNER, "different": RUNNER})
+        unit = self._line_unit()
+        self.merge_units.update({"example": unit, "different": unit})
         self._add_approved("unit-1 l1", "1" * 40, destination="example")
         self._add_approved("other-production l1", "a" * 40, destination="different")
         claim = land_queue.claim_group(destination=("different", "production"),
