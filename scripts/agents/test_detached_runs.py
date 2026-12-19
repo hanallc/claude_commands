@@ -8,6 +8,7 @@ from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
 
 import contextlib
+import errno
 import fcntl
 import hashlib
 import io
@@ -1086,6 +1087,36 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertEqual(self.run_files(path.stem), [])
         self.assertEqual(kept.read_bytes(), b"output")
         self.assertIn(str(kept), notice)
+
+    def test_prune_preserves_both_logs_with_the_same_run_id(self) -> None:
+        path = self.finished_run("duplicate")
+        kept = self.root / "buildlog" / "detached_runs" / "duplicate.log"
+        kept.parent.mkdir(parents=True)
+        _ = kept.write_bytes(b"first")
+
+        self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+        self.assertEqual(kept.read_bytes(), b"first")
+        other, = set(kept.parent.glob("duplicate*.log")) - {kept}
+        self.assertEqual(other.read_bytes(), b"output")
+        self.assertEqual(self.run_files(path.stem), [])
+
+    def test_prune_never_publishes_a_partial_log(self) -> None:
+        path = self.finished_run("partial")
+        files = self.run_files(path.stem)
+        folder = self.root / "buildlog" / "detached_runs"
+
+        def fail_copy(source: Path, destination: Path, **_options: object) -> None:
+            _ = Path(destination).write_bytes(Path(source).read_bytes()[:1])
+            raise OSError("copy interrupted")
+
+        with (patch.object(os, "rename", side_effect=OSError(errno.EXDEV, "different devices")),
+              patch.object(shutil, "copyfile", side_effect=fail_copy),
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(detached_runs.prune_finished(path.parent), [])
+        self.assertIn("copy interrupted", errors.getvalue())
+        self.assertEqual(self.run_files(path.stem), files)
+        self.assertEqual(path.with_suffix(".log").read_bytes(), b"output")
+        self.assertEqual(list(folder.iterdir()), [])
 
     def test_failed_log_move_keeps_the_run_for_retry(self) -> None:
         path = self.finished_run("retry")

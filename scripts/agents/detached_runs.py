@@ -31,6 +31,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -1546,6 +1547,21 @@ def _kept_log(run_id: str) -> Path:
     return store.root() / DETACHED_RUNS_DIR / f"{run_id}.log"
 
 
+def _keep_log(log: Path, run_id: str) -> None:
+    """Publish a complete copy without replacing another run's log."""
+    kept = _kept_log(run_id)
+    kept.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=kept.parent) as temporary:
+        _ = shutil.copyfile(log, temporary.name)
+        while True:
+            try:
+                os.link(temporary.name, kept)
+                break
+            except FileExistsError:
+                kept = kept.with_name(f"{run_id}-{secrets.token_hex()}.log")
+    log.unlink()
+
+
 def prune_finished(runs: Path) -> list[str]:
     """Keep finished logs in buildlog before removing the temporary run files."""
     if not _local_run_path(runs) or not runs.is_dir():
@@ -1600,9 +1616,7 @@ def _prune_finished_locked(runs: Path) -> list[str]:
             log = path.with_suffix(".log")
             try:
                 if log.exists():
-                    kept = _kept_log(run_id)
-                    kept.parent.mkdir(parents=True, exist_ok=True)
-                    _ = shutil.move(log, kept)
+                    _keep_log(log, run_id)
             except OSError as error:
                 print(f"detached_runs: kept {path}: could not move {log} to buildlog: {error}", file=sys.stderr)
                 continue
