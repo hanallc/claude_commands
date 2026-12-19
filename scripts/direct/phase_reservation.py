@@ -2075,6 +2075,22 @@ def release_claim(root: Path, reservation: str, name: str, *, keep_work: bool) -
     raise StateRefused(_string(reply.get("message")) or result.stderr.strip() or "Berth did not confirm release")
 
 
+def finish_completed(directory: Path) -> None:
+    """Keep each claim until its checkpoint release succeeds."""
+    location, state = _read_located_phase_state(directory)
+    kind = _string(state.get("kind"))
+    if location == directory and kind in BOARD_STATES.values():
+        _ = clear(directory)
+    elif kind in HOLDS_RESERVATION:
+        if kind == ACTIVE:
+            reservation = _recorded(state)
+            reason = "the active claim needs a checkpoint"
+        else:
+            reservation = _string(_object(state.get(PENDING_FIELD)).get("reservation_id"))
+            reason = "the checkpoint release is pending"
+        print(f"Phase {directory.name} reservation {reservation} stays held because {reason}.", file=sys.stderr)
+
+
 def release_stopped(directory: Path) -> None:
     """Keep the work on its branch when the recorder stops a phase."""
     reservation = "unknown"

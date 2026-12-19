@@ -2564,17 +2564,53 @@ else:
         self.assertEqual(self.released(calls), ["phase-1583"])
         self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
 
-    def finish_stopped(self, directory: Path) -> str:
-        result = subprocess.run(["scripts/lib/py", "scripts/direct/progress_history.py", "finish-phase",
-                               "--session-dir", str(directory.parent.parent), "--phase-id", "7",
-                               "--status", "stopped"], capture_output=True, text=True, check=True)
+    def close_claim_phase(self, directory: Path, command: str, *args: str) -> str:
+        result = subprocess.run(["scripts/lib/py", "scripts/direct/progress_history.py", command,
+                                 "--session-dir", str(directory.parent.parent), *args],
+                                capture_output=True, text=True, check=True)
         return result.stderr
+
+    def test_direct_drop_keeps_shared_work(self) -> None:
+        directory, _, _ = self.prepare_drop()
+        calls = self.fake_berth_release(shared=True)
+        _ = self.close_claim_phase(directory, "drop-phase", "--phase-id", "7", "--reason", "Stop work")
+        self.assertEqual(self.released(calls), ["phase-1583"])
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+
+    def test_direct_drop_retries_a_refused_release_once(self) -> None:
+        directory, events, calls = self.prepare_drop()
+        args = ("drop-phase", "--phase-id", "7", "--reason", "Stop work")
+        errors = self.close_claim_phase(directory, *args)
+        self.assertEqual(len(errors.splitlines()), 1, errors)
+        self.assertIn(BERTH_CLAIMS["phase-1583"], errors)
+        self.assertIn("waiting for integration", errors)
+        self.assertTrue((directory / phase_reservation.STATE_FILE).exists())
+        _ = self.close_claim_phase(directory, *args)
+        self.assertEqual(events.read_text().count('"phase_dropped"'), 1)
+        self.assertEqual(self.released(calls), ["phase-1583", "phase-1583"])
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+
+    def test_stopped_run_keeps_shared_work(self) -> None:
+        directory, _, _ = self.prepare_drop()
+        calls = self.fake_berth_release(shared=True)
+        _ = self.close_claim_phase(directory, "finish-run", "--status", "stopped")
+        self.assertEqual(self.released(calls), ["phase-1583"])
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+
+    def test_completed_phase_reports_held_claim(self) -> None:
+        directory, _, calls = self.prepare_drop()
+        errors = self.close_claim_phase(directory, "finish-phase", "--phase-id", "7", "--status", "completed")
+        self.assertEqual(len(errors.splitlines()), 1, errors)
+        self.assertIn(BERTH_CLAIMS["phase-1583"], errors)
+        self.assertIn("checkpoint", errors)
+        self.assertEqual(self.released(calls), [])
+        self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
 
     def test_stopped_phase_keeps_shared_work_on_the_branch(self) -> None:
         directory, _, _ = self.prepare_drop()
         name = work_name.read_work_name(directory)
         calls = self.fake_berth_release(shared=True)
-        _ = self.finish_stopped(directory)
+        _ = self.close_claim_phase(directory, "finish-phase", "--phase-id", "7", "--status", "stopped")
         self.assertEqual(self.released(calls), ["phase-1583"])
         self.assertEqual(calls.with_suffix(".names").read_text().splitlines(),
                          [json.dumps([BERTH_CLAIMS["phase-1583"], name])])
@@ -2582,7 +2618,7 @@ else:
 
     def test_stopped_phase_reports_a_refused_release(self) -> None:
         directory, _, calls = self.prepare_drop()
-        errors = self.finish_stopped(directory)
+        errors = self.close_claim_phase(directory, "finish-phase", "--phase-id", "7", "--status", "stopped")
         self.assertEqual(len(errors.splitlines()), 1, errors)
         self.assertIn(BERTH_CLAIMS["phase-1583"], errors)
         self.assertIn("waiting for integration", errors)
@@ -2593,9 +2629,11 @@ else:
         with mock.patch.object(style_ledger, "record_phase_berth_claim"):
             directory, _, calls = self.prepare_drop()
         self.checkpoint_ticket("1583", self.sources[0], "global:rust/berth-claim-1583.md", directory)
-        _ = subprocess.run(["scripts/lib/py", "scripts/direct/progress_history.py", "finish-phase",
-                            "--session-dir", str(directory.parent.parent), "--phase-id", "7",
-                            "--status", "completed"], check=True)
+        errors = self.close_claim_phase(directory, "finish-phase", "--phase-id", "7", "--status", "completed")
+        self.assertEqual(len(errors.splitlines()), 1, errors)
+        self.assertIn(BERTH_CLAIMS["phase-1583"], errors)
+        self.assertIn("pending", errors)
+        self.assertEqual(self.released(calls), [])
         with self.ledger() as ledger, self.assertRaisesRegex(style_ledger.LedgerError, "waiting for integration"):
             ledger.ticket_drop("1583")
         self.assertTrue((directory / phase_reservation.STATE_FILE).exists())

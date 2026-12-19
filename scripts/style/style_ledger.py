@@ -6024,7 +6024,7 @@ class Ledger:
             raise LedgerError(f"ticket {id}: cannot confirm the owner of phase {phase_id} in {run}")
         scripts = Path(__file__).resolve().parents[1]
         result = subprocess.run([str(scripts / "lib/py"), str(scripts / "direct/progress_history.py"),
-                                 "drop-phase", "--session-dir", str(run), "--phase-id", phase_id,
+                                 "drop-phase", "--ledger-release", "--session-dir", str(run), "--phase-id", phase_id,
                                  "--reason", f"Style ticket {id} dropped."],
                                 capture_output=True, text=True, check=False)
         if result.returncode:
