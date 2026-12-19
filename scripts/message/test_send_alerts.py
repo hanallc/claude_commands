@@ -1421,6 +1421,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(path.read_bytes(), original)
 
     def test_a_send_without_a_staff_row_uses_only_a_live_registry_name_without_a_named_queue(self) -> None:
+        _ = self.enterContext(mock.patch.object(failed_lookup, "report"))
         self.session("unowned", "registry-only", "former-only")
         self.staff_rows.clear()
         entry = roster.RosterEntry("machine", "claude", "freestanding", "", "running",
@@ -1449,6 +1450,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertFalse(send.queue_path("unknown-claude").exists())
 
     def test_a_send_to_a_former_name_names_the_new_name(self) -> None:
+        _ = self.enterContext(mock.patch.object(failed_lookup, "report"))
         self.staff_rows = {"renamed": staff.StaffRow(
             staff.StaffId("renamed"), "producer", "newname", staff.StaffRoot(),
             current_session=staff.StaffId("renamed-session"), former_names=("oldname",))}

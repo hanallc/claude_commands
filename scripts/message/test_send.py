@@ -3958,18 +3958,32 @@ class SendTests(SendFixture):
 
     def test_busy_timer_fires_and_sends_one_copy(self) -> None:
         self.session("recipient", "Recipient")
+        self.session("origin", "Origin")
         member = self.staff_rows["recipient"]
         owner = send.staff_queue_key(member.id)
         at = send.now()
-        send.enqueue(send.Message(owner, "send.py", "", "Timer report.", "group-delay:timer"), "busy", at,
+        _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=1")
+        send.enqueue(send.Message(owner, "session:origin", "", "Timer report.", None), "busy", at,
                      recipient=send.StableRecipient(owner), kept_after_busy=True)
         folder = review_hold.release_inbox()
+
+        def advance(timeout: float) -> list[object]:
+            self.assertLessEqual(select.call_count, 3)
+            clock.return_value = at + timedelta(seconds=timeout)
+            return []
+
+        def accept_notice(address: str, receiver: str, text: str, key: str) -> None:
+            self.assertEqual((address, receiver, text), ("session:origin", member.name, "Timer report."))
+            send.record_once(key)
+
         with ((folder / "owner").open("a") as lock, mock.patch.object(send, "now", return_value=at) as clock,
-              mock.patch.object(selectors.DefaultSelector, "select", side_effect=[[], []]), redirect_stderr(io.StringIO())):
+              mock.patch.object(send, "send_delay_notice", side_effect=accept_notice) as notice,
+              mock.patch.object(selectors.DefaultSelector, "select", side_effect=advance) as select, redirect_stderr(io.StringIO())):
             fcntl.flock(lock, fcntl.LOCK_EX)
             with mock.patch.object(send, "_send_kept", return_value=send.Result("retry", "busy")) as attempt:
                 self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
                 attempt.assert_called_once()
+                notice.assert_called_once()
             timers = [cast(list[str], json.loads(line)) for line in (self.root / "producer-timers").read_text().splitlines()
                       if "deliver-kept" in line]
             timer, = timers
