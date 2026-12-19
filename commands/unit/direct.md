@@ -353,7 +353,6 @@ started with `detached_runs.py start`, detaches and pushes its own result to the
 worker, per <WritePromptContract/> item 3. A live run keeps the worker's
 launcher attached, so the dispatch finishes only when the worker is done.
 Records are in `${SESSION_DIR}/detached_runs/`, each log beside its record.
-Cleanup moves each log to `~/.local/state/buildlog/detached_runs/<run-id>.log` before it deletes the record.
 For Python test runs, pass `--kind python-tests` before `--`.
 To limit memory for the detached command, use this scope form.
 

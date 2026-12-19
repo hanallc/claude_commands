@@ -341,7 +341,7 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
       A line inside a shell here-document can cause a false advisory report.
 
    Send the notice only when both runs are green. Name the join hash and both
-   results in it. Omit log paths from the notice. Buildlog keeps each log at `~/.local/state/buildlog/detached_runs/<run-id>.log`.
+   results in it. Name no log path: pass close deletes a worker's run logs.
    The showrunner reads each gate result from buildlog by the hash:
    `~/.claude/scripts/lib/py ~/.claude/scripts/buildlog/cli.py query "SELECT id, selection, status, modules_run FROM gate_runs WHERE sha = '<hash>'"`.
 

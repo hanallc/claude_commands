@@ -1391,9 +1391,7 @@ The shell saves the exit status before it invokes `finish`.
 The supervisor does not retry the send or issue an alert.
 If the waiter dies, the next start, worker restore, or explicit `detached_runs.py reap` checks the saved command identity.
 It completes the record after the command and its processes end.
-Until cleanup, the run folder's `detached_runs` directory holds the record, log and exit status.
-Cleanup keeps the log at `~/.local/state/buildlog/detached_runs/<run-id>.log`.
-If that name already exists, cleanup keeps the new log as `<run-id>-<unique-suffix>.log` in the same directory.
+The record, log and exit status stay in the run folder's `detached_runs` directory.
 A detached result does not require another DONE.
 
 `verify.sh final` detaches by itself only for a registered Codex worker.
