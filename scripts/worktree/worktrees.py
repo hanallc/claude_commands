@@ -96,6 +96,7 @@ class NotLanded:
 class Ended:
     path: Path
     branch: str
+    origin_kept: bool = False
 
 
 @dataclass(frozen=True)
@@ -953,10 +954,10 @@ def recorded_worktree_change(path: Path, repo: Path, branch: str, *, discard: bo
     return ""
 
 
-def adopt_head_branch(path: Path, record: WorktreeRecord) -> WorktreeRecord | Kept:
-    """Record the branch at HEAD when a clean checkout changed its branch after make and HEAD is on main.
+def adopt_head_branch(path: Path, record: WorktreeRecord, *, discard: bool = False) -> WorktreeRecord | Kept:
+    """Return the proposed record for a clean checkout without writing it.
 
-    The recorded branch stays as it is, so no work on it is lost.
+    An explicit discard can adopt a round branch with work outside main.
     """
     head = git(path, "symbolic-ref", "-q", "HEAD", check=False)
     ref = head.stdout.strip()
@@ -964,11 +965,22 @@ def adopt_head_branch(path: Path, record: WorktreeRecord) -> WorktreeRecord | Ke
         return record
     if isinstance(dirty_check(path, all_untracked=True), Kept) or isinstance(ignored_files_check(path), Kept):
         return record
-    adopted = replace(record, branch=ref.removeprefix("refs/heads/"))
-    found = main_cleanup_tips(adopted, merged_branch.AdvertisedHeads())
-    if isinstance(found, (NotOnMain, Kept)):
-        return Kept(path, f"HEAD is {ref}, not the recorded branch {record.branch}: {found.reason}")
-    write_record(adopted)
+    branch = ref.removeprefix("refs/heads/")
+    prefix = f"{record.branch}-"
+    if discard and (not branch.startswith(prefix) or branch == prefix):
+        return record
+    if git_files.at(path).common_dir != git_files.at(Path(record.repo)).common_dir:
+        return record
+    adopted = replace(record, branch=branch)
+    if discard:
+        log = git(path, "reflog", "show", "--format=%gs", "HEAD", check=False)
+        move = f"checkout: moving from {record.branch} to {branch}"
+        if log.returncode or move not in log.stdout.splitlines():
+            return record
+    else:
+        found = main_cleanup_tips(adopted, merged_branch.AdvertisedHeads())
+        if isinstance(found, (NotOnMain, Kept)):
+            return Kept(path, f"HEAD is {ref}, not the recorded branch {record.branch}: {found.reason}")
     return adopted
 
 
@@ -1197,10 +1209,12 @@ def end_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.Advertis
     if reason := protection(snapshot):
         return Kept(path, reason)
     local = tips.local.commit if isinstance(tips.local, merged_branch.PresentTip) else ""
+    origin_kept = False
     if discard:
         origin = evidence.push_tip.commit if isinstance(evidence.push_tip, merged_branch.PresentTip) else ""
         record_discard(branch, local, origin)
-    if isinstance(evidence.push_tip, merged_branch.PresentTip):
+        origin_kept = bool(origin) and (not local or not merged_branch.is_ancestor(run, origin, local))
+    if not origin_kept and isinstance(evidence.push_tip, merged_branch.PresentTip):
         if merged_branch.local_tip(run, ref) != local:
             return Kept(path, "the local branch changed after the cleanup check")
         deletion = origin_deletion.delete(repo, "origin", ref, evidence.push_tip.commit,
@@ -1225,7 +1239,7 @@ def end_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.Advertis
             raise Refused(1, failure_detail(config))
         release_worktree_pair(path)
         pending.record_path.unlink()
-    return Ended(path, branch)
+    return Ended(path, branch, origin_kept)
 
 
 def end_landed(repo: Path, merge_branch: str, *, present: bool | None = None) -> list[Ended | Kept]:
