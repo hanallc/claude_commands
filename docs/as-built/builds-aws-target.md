@@ -1629,6 +1629,8 @@ The worker skips that variant and checks the next one.
 The worker keeps the whole gate on one box.
 If the first pass starts no box, the worker tries offers that exceeded the time budget at factor 1.0.
 A capacity refusal excludes that offer from the second pass.
+The queue can retry if AWS lacks capacity for a fitting offer.
+A permission refusal alone cannot cause a retry.
 If no offer fits at factor 1.0, the worker refuses the request before launch.
 The reason gives the shortest estimate with its reserve, the box lifetime and the remaining time.
 The queue ends the request and shows the reason.

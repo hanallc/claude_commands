@@ -1850,10 +1850,11 @@ class GateWorker:
 
         # Only offers skipped for time can benefit from a second pass.
         without_headroom: list[int] = []
-        offer_refused = False
+        capacity_refused = False
+        permission_refusal: CloudDeclined | None = None
 
         def place(estimate_factor: float) -> str | CloudDeclined | None:
-            nonlocal offer_refused
+            nonlocal capacity_refused, permission_refusal
             with_headroom = estimate_factor > 1.0
             shortest_s = float('inf')
             time_refusal = CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
@@ -1873,7 +1874,7 @@ class GateWorker:
 
             skipped_for_time = False
             offsets = without_headroom if not with_headroom and without_headroom else range(next_variant, launch_end)
-            for position, offset in enumerate(offsets):
+            for offset in offsets:
                 earlier_call_may_have_launched = False
                 variant = variants[offset]
                 pool = ledger.SpotQuotaPool(variant.region, ledger.spot_quota_class(variant.instance_type))
@@ -2092,7 +2093,6 @@ class GateWorker:
                                 self.box_zone = zone
                                 return instance
                         except AwsUnavailable as error:
-                            offer_refused = True
                             reason = safe_launch_reason(str(error), links)
                             if not (not_sent(reason) or definite_refusal(reason) or capacity_error(reason)):
                                 earlier_call_may_have_launched = True
@@ -2118,6 +2118,7 @@ class GateWorker:
                         self.dropped_offer_evidence[offer_key] = {
                             **offer, 'reason': 'endpoint_unreachable' if not_sent(reason) else code}
                     if capacity_error(reason):
+                        capacity_refused = True
                         if code in run_cost.QUOTA_REFUSALS:
                             refused_pools.add(pool)
                         save(path, launch_order(offset + 1))
@@ -2133,12 +2134,9 @@ class GateWorker:
                         # The stack policy names its types, so another type can still launch.
                         unauthorized.append(size)
                         saved_order['unauthorized_types'] = unauthorized
-                        pending = list(offsets[position + 1:])
-                        if with_headroom:
-                            pending.extend(without_headroom)
-                        if any(variants[index].instance_type not in unauthorized for index in pending):
-                            save(path, launch_order(offset + 1))
-                            continue
+                        permission_refusal = CloudDeclined(f'{size} in {zone}: {code}', 'aws_closed')
+                        save(path, launch_order(offset + 1))
+                        continue
                     if not definite_refusal(reason):
                         raise
                     save(path, launch_order(offset + 1))
@@ -2149,15 +2147,17 @@ class GateWorker:
                     skipped_for_time = True
                     record_estimate(offset, expected_run_s, reserve_s)
                     # Keep the original cursor for a time-only second pass.
-                    cursor = next_variant if with_headroom and not offer_refused else offset + 1
+                    cursor = next_variant if with_headroom and not capacity_refused and not unauthorized else offset + 1
                     save(path, launch_order(cursor))
             if with_headroom and without_headroom and self.clock() < expires:
                 return None
             if skipped_for_time:
                 record_lifetime_stop(request, 'launch refused')
-                if not offer_refused and self.clock() < expires:
+                if not capacity_refused and self.clock() < expires:
                     return time_refusal
                 return CloudDeclined(GATE_REQUEST_EXPIRED_BEFORE_LAUNCH)
+            if permission_refusal and not capacity_refused:
+                return permission_refusal
             return CloudDeclined(NO_REGIONAL_SPOT_CAPACITY)
 
         estimate_factor = 1.0
