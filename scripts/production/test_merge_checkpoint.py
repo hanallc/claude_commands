@@ -30,9 +30,10 @@ from scripts.build_queue.admission_test_support import AdmissionFixture, caller_
 from scripts.production import delivery_store, merge_bisect, merge_checkpoint
 from scripts.berth import work_name
 from scripts.direct import phase_reservation, recorder_state
-from scripts.worktree import worktrees
+from scripts.worktree import finished_worktrees, worktrees
 from scripts.production import showrunners
 from scripts.production import change_review, production_doc
+from scripts.lib import build_folders_test_support, finished_output, removal_guard
 from scripts.lib import (
     build_folders, conf_fixture, main_publish, output_sweep_request, process_start, process_stop, step_report,
 )
@@ -986,7 +987,8 @@ class MergeCheckpointTests(CheckpointMergeFixture):
                 workspace = self.root / "workspace"
                 build = self.root / "build"
                 _ = write_config_fixture(self.root / "build_folders.conf",
-                                         f"roots.workspace={workspace}\nroots.build={build}\nroots.build.natedev={build}\n"
+                                         f"roots.workspace={workspace}\nroots.build={build}\n"
+                                         + build_folders_test_support.worktree_build_root_settings(build)
                                          + conf_fixture.main_checkout_setting("origin", self.checkout)
                                          + "locks.probe_wait_seconds=0.05\nlocks.probe_retry_seconds=0.005\n")
                 trees = {f"{unit}-work": workspace / "origin" / unit / "work" for unit in ("landed", "dirty", "absent")}
@@ -1039,12 +1041,23 @@ done
                     self.assertLess(result.stdout.index(absent_review), result.stdout.index(promotion))
                     self.assertFalse(absent.exists())
                 self.assertIn(str(trees["dirty-work"]), result.stdout)
-                ended = f"worktrees: ended — {absent}; branch absent-work"
-                self.assertEqual(ended in result.stdout, not promotion_fails)
+                self.assertNotIn(f"worktrees: ended — {absent}", result.stdout)
                 if promotion_fails:
                     self.assertIn("is on promotion-blocked, expected main", result.stdout)
                 else:
-                    self.assertLess(result.stdout.index(promotion), result.stdout.index(ended))
+                    output = build / "origin/absent/work"
+                    kept = f"worktrees: kept — {absent}: {output} stays: run worktrees.py finish {shlex.quote(str(absent))}"
+                    self.assertIn(kept, result.stdout.splitlines())
+                    self.assertLess(result.stdout.index(promotion), result.stdout.index(kept))
+                    self.assertTrue(output.is_dir())
+                    with mock.patch.dict(os.environ, self.env):
+                        names = removal_guard.KnownNames(frozenset({"origin"}), frozenset({"absent"}))
+                        guard = removal_guard.read(build_top=build, names=names, mount_reader=lambda: (Path("/"), build))
+                        with (mock.patch.object(removal_guard, "read", return_value=guard),
+                              mock.patch.object(finished_output, "form_folder_use", return_value="")):
+                            finished = finished_worktrees.finish(absent)
+                    self.assertEqual(finished, worktrees.Ended(absent, "absent-work"), finished)
+                    self.assertFalse(output.exists())
                 on_main = checkpoint in self.git("rev-list", "main", cwd=self.origin).splitlines()
                 self.assertEqual(on_main, not promotion_fails)
                 self.assertEqual(self.git("rev-parse", "HEAD"),

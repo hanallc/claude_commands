@@ -337,6 +337,14 @@ def checked_output(layout: RecordedWorktreeOutput) -> Path:
     return output
 
 
+def output_folder(record: WorktreeRecord) -> Path | None:
+    """The build output of the worktree when it exists."""
+    if not isinstance(record.layout, RecordedWorktreeOutput):
+        return None
+    output = checked_output(record.layout)
+    return output if os.path.lexists(output) else None
+
+
 def _target_matches(target: Path, output: Path) -> bool:
     return target.is_symlink() and target.readlink() == output
 
@@ -1095,7 +1103,7 @@ def review_present_record(record: WorktreeRecord, heads: OriginHeads | None = No
         return origin
     if local_branch_tip(repo, record.branch) != local:
         return Kept(path, "the local branch changed after the cleanup check")
-    if isinstance(record.layout, RecordedWorktreeOutput) and os.path.lexists(output := checked_output(record.layout)):
+    if (output := output_folder(record)) is not None:
         report_retained_folder(output, "the checkout landed")
     reason = "the checkout landed and requires manual review"
     report_retained_folder(path, reason)
@@ -1159,6 +1167,8 @@ def end_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.Advertis
 
     record = pending.record
     path, repo = Path(record.path), Path(record.repo)
+    if (output := output_folder(record)) is not None:
+        return Kept(path, f"{output} stays: run worktrees.py finish {shlex.quote(str(path))}")
     registered = worktree_branches(repo)
     if os.path.lexists(path) or path in registered:
         return Kept(path, "the worktree returned during cleanup")

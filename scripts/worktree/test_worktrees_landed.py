@@ -282,7 +282,7 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                                                 + f"branch {name} here and on origin\n")
                 self.assert_ended(tree, name)
 
-    def test_finish_removes_the_assigned_build_output(self) -> None:
+    def landed_with_output(self) -> tuple[Path, str, Path]:
         self.layout_fixture(source=self.repository)
         tree, branch = self.trees / "origin/fixture-unit/probe", "fixture-unit-probe"
         with patch.dict(os.environ, self.environment, clear=True):
@@ -303,14 +303,74 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
             return ""
 
         # No build runs in the fixture output; the host process scan is outside this test.
-        with (patch.object(removal_guard, "read", fixture_guard),
-              patch.object(finished_output, "form_folder_use", no_build_use)):
-            result = self.finish_worktree(tree)
+        _ = self.enterContext(patch.object(removal_guard, "read", fixture_guard))
+        _ = self.enterContext(patch.object(finished_output, "form_folder_use", no_build_use))
+        return tree, branch, layout.output
+
+    def test_finish_removes_the_assigned_build_output(self) -> None:
+        tree, branch, output = self.landed_with_output()
+        result = self.finish_worktree(tree)
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertFalse(os.path.lexists(layout.output))
+        self.assertFalse(os.path.lexists(output))
         self.assertFalse(os.path.lexists(tree))
         self.assert_ended(tree, branch)
+
+    def test_finish_retries_a_refused_output_removal(self) -> None:
+        tree, branch, output = self.landed_with_output()
+        with patch.object(finished_output, "remove_finished_output", return_value=removal_guard.Kept("busy")):
+            result = self.finish_worktree(tree)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"{output} kept: the checkout is removed; its build output stays: busy", result.stdout)
+        self.assertFalse(tree.exists())
+        self.assertTrue(self.record_path(tree).is_file())
+        self.assertTrue((output / "artifact").is_file())
+
+        retry = self.finish_worktree(tree)
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertFalse(output.exists())
+        self.assert_ended(tree, branch)
+
+    def test_end_landed_keeps_the_record_and_branches_until_finish_removes_output(self) -> None:
+        tree, branch, output = self.landed_with_output()
+        _ = self.git(self.repository, "worktree", "remove", str(tree))
+        saved = self.record_path(tree).read_bytes()
+        ref = f"refs/heads/{branch}"
+        tip = self.git(self.repository, "rev-parse", ref)
+
+        self.assertEqual(self.finish_landed(), [{"kind": "Kept", "path": str(tree),
+                                                "detail": f"{output} stays: run worktrees.py finish {shlex.quote(str(tree))}"}])
+        self.assertEqual(self.record_path(tree).read_bytes(), saved)
+        self.assertEqual((output / "artifact").read_text(), "build output")
+        for repo in (self.repository, self.origin):
+            self.assertEqual(self.git(repo, "rev-parse", ref), tip)
+
+    def test_finish_removes_only_finished_output_without_a_record(self) -> None:
+        tree, _branch, output = self.landed_with_output()
+        unrelated = self.root / "unrelated"
+        unrelated.mkdir()
+        for path in (unrelated, output):
+            refused = self.finish_worktree(path)
+            self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+            self.assertIn(f"{path} kept: the worktree has no record from worktrees.py make", refused.stdout)
+            self.assertTrue(path.is_dir())
+
+        _ = self.git(self.repository, "worktree", "remove", str(tree))
+        self.record_path(tree).unlink()
+        alias = self.root / "alias"
+        alias.symlink_to(output)
+        self.assertEqual(self.finish_worktree(alias).returncode, 1)
+        with patch.object(finished_output, "remove_finished_output", return_value=removal_guard.Kept("busy")):
+            busy = self.finish_worktree(output)
+        self.assertEqual(busy.returncode, 1, busy.stdout + busy.stderr)
+        self.assertIn(f"{output} kept: the checkout is removed; its build output stays: busy", busy.stdout)
+        self.assertTrue((output / "artifact").is_file())
+
+        result = self.finish_worktree(output)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, f"finished {output}: removed the build output\n")
+        self.assertFalse(output.exists())
+        self.assertTrue(unrelated.is_dir())
 
     def test_finish_keeps_a_gate_checkout_and_a_checkout_whose_lock_is_held(self) -> None:
         for case in ("gate", "locked"):
