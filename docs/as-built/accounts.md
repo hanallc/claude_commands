@@ -1542,7 +1542,9 @@ It ends at the last batch end.
 
 The page counts each member once. It uses the latest member timestamp across all batches.
 A later observation on the same account preserves the successful start time and the resume message receipt.
-The card reads the delivery result from the saved move record.
+The card and dialog read the delivery result from the saved move record.
+They count each running session once, whether the receipt arrives on time or late.
+Only an unknown delivery result adds a message to the attention table.
 
 **Move again** keeps the original card. The latest retry replaces only its session line in the card and dialog.
 Older retries without an original batch ID or selection ID stay on separate lines.

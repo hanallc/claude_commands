@@ -1730,6 +1730,15 @@ class StoppedGroupMove:
 
 
 @dataclass(frozen=True)
+class MoveCardSelection:
+    """A later result can hide the last active member of an earlier batch."""
+
+    live: bool
+    member_batches: Mapping[str, str]
+    starts: Mapping[str, datetime]
+
+
+@dataclass(frozen=True)
 class MoveProgress:
     batch_id: str
     group: str
@@ -1750,9 +1759,12 @@ class MoveProgress:
     ended_at: datetime | None = field(default=None, kw_only=True, compare=False)
     writer_dead: bool = field(default=False, kw_only=True, compare=False)
     retry_of: str = field(default="", kw_only=True)
+    card_selection: MoveCardSelection | None = field(default=None, kw_only=True)
 
     @property
     def active(self) -> bool:
+        if self.card_selection is not None:
+            return self.card_selection.live
         return any(isinstance(row.state, (MoveQueued, MemberWaiting, MemberMoving)) for row in self.members)
 
     @property

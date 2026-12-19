@@ -333,7 +333,10 @@ class MovesBoardTests(unittest.TestCase):
         board = accounts_page.moves_board((later, first), now, timezone.utc)
         self.assertIn('aria-label="1 waiting, 2 running"', board)
         self.assertIn("about 30 s left", board)
-        self.assertEqual(board.count("Moved and running on claude1."), 1)
+        self.assertNotIn(moved.member.name, board)
+        merged, = accounts_page.move_cards((later, first))
+        receipt = next(row.resume_message for row in merged.members if row.member == moved.member)
+        self.assertIs(receipt, moves.MoveResumeMessage.DELIVERED)
         hidden = replace(first, members=(starting,))
         card, = accounts_page.move_cards((later, hidden))
         self.assertTrue(card.active)
@@ -532,6 +535,19 @@ class MovesBoardTests(unittest.TestCase):
                 self.assertIn(f'<td class="left">{name}</td><td class="left"><strong>Moved and running on claude4.</strong>', view)
             self.assertEqual(view.count("Resume message delivery is unknown."), 4)
 
+    def test_normal_and_late_receipts_show_only_the_running_count(self) -> None:
+        move = move_progress_fixture()
+        moved = move.members[0]
+        normal = replace(moved, resume_message=moves.MoveResumeMessage.SENT)
+        late = replace(moved, member=moves.MoveMember("late", "linus/builds/aws"),
+                       resume_message=moves.MoveResumeMessage.DELIVERED)
+        history = (replace(move, members=(normal, late)),)
+        for view in (accounts_page.moves_board(history, AT, timezone.utc), accounts_page.moves_dialog(history, timezone.utc)):
+            self.assertIn('data-move-stage="running">2</b> running', view)
+            self.assertNotIn(normal.member.name, view)
+            self.assertNotIn(late.member.name, view)
+            self.assertNotIn("mv-attention", view)
+
     def _unconfirmed_move(self) -> tuple[moves.TrackedMove, str, str]:
         start = datetime.fromisoformat("2026-12-19T08:52:55+07:00")
         session = str(uuid4())
@@ -560,8 +576,9 @@ class MovesBoardTests(unittest.TestCase):
         self.assertEqual(saved.ended, record.updated)
         for view in (accounts_page.moves_board((saved.progress,), record.updated, timezone.utc),
                      accounts_page.moves_dialog((saved.progress,), timezone.utc)):
-            self.assertIn("linus/builds/aws", view)
-            self.assertIn("Moved and running on claude4.", view)
+            self.assertIn('data-move-stage="running">1</b> running', view)
+            self.assertNotIn("linus/builds/aws", view)
+            self.assertNotIn("Moved and running", view)
             self.assertNotIn("delivery is unknown", view)
             self.assertNotIn("needs attention", view)
 
