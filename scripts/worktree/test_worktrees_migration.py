@@ -732,8 +732,10 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         unknown = self.add_linked_tree(main, self.home / "rust/origin_input-filters", "extras-input-others")
         dry = self.command(self.root, self.migration_command("--all", "--dry-run"))
         self.assertEqual(dry.returncode, 0, dry.stderr)
-        for folder in (queue, home, self.trees / "origin/bob/awsconfig", self.trees / "origin/bob/awspage"):
+        for folder in (queue, self.trees / "origin/bob/awsconfig", self.trees / "origin/bob/awspage"):
             self.assertIn(f"keep {folder}: already at the destination", dry.stdout)
+        # The folder name "worktree" does not mark a home; only a staff row does.
+        self.assertIn(f"keep {home}: unit unknown", dry.stdout)
         new = self.trees / "origin/extras/input-modifiers"
         self.assertIn(f"move {extras} -> {new} | extras | input-modifiers | branch name | retired-unit", dry.stdout)
         self.assertIn(f"keep {unknown}: unit unknown", dry.stdout)

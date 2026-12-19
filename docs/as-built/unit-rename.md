@@ -70,6 +70,7 @@ The staff row's folder is the unit's home, whatever its short name.
 The home branch becomes `<new name>`, the branch that a new unit gets.
 `--to-branch NAME` sets that branch instead.
 A rename to the same name keeps the branch; `rename U U --to-branch U` repairs a home branch off the rule.
+A home that is a main working tree keeps its branch.
 In the managed layout, the checkout keeps its short name under the new unit folder.
 In the legacy layout, the command replaces a trailing `-<old name>` in the folder name with `-<new name>` and keeps the parent folder.
 An unmatched legacy folder name stays unchanged and prints one `anomaly:` line.

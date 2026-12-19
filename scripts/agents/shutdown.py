@@ -5323,6 +5323,9 @@ def rename_apply_unit(request: RenamePlan) -> RenamePlan:
                 unit_move.require_move_destination(record, row, destination)
                 checkout = unit_move.move_checkout(record, row)
                 branch = unit_move.checked_out_branch(checkout) if checkout.exists() else ""
+                # A main working tree keeps its branch: no new unit gets one, and Git cannot lock it.
+                if branch and git_files.at(checkout).git_dir == git_files.at(checkout).common_dir:
+                    branch = ""
                 # The staff row's folder is the unit's home; nate's --to-branch wins over the rule branch.
                 renamed_branch: str | unit_move.KeepBranch = (
                     request.move.branch if isinstance(request.move, UnitBranchMove)

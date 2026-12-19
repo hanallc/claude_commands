@@ -389,7 +389,7 @@ with build_folders.hold_publication_names((name,)):
         self.assertEqual((self.git("branch", "--show-current"), self.git("rev-parse", "HEAD"), index.read_bytes()),
                          ("main\n", head, before))
 
-    def test_unit_rename_records_the_main_and_extra_branch_targets(self) -> None:
+    def test_unit_rename_records_the_unit_name_as_the_home_branch_target(self) -> None:
         sources = self.root / "sources"
         output = self.root / "output"
         config = self.root / "config"
@@ -397,8 +397,8 @@ with build_folders.hold_publication_names((name,)):
             f"roots.workspace={sources}\nroots.build={output}\nroots.build.natedev={output}\n")
         cases = (
             ("pulse_shape", "pulse_wave", "worktree", "pulse_shape", "pulse_wave"),
-            ("synth", "voice", "review", "synth-review", "voice-review"),
-            ("oscillator", "tone", "worktree", "oscillator-worktree", "tone-worktree"),
+            ("synth", "voice", "review", "synth-review", "voice"),
+            ("oscillator", "tone", "worktree", "oscillator-worktree", "tone"),
         )
 
         def rename_owner(row: staff.StaffRow, name: str) -> staff.StaffRow:
