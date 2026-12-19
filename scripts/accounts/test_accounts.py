@@ -10773,6 +10773,28 @@ class PaneWorkerMoveTests(unittest.TestCase):
         self.assertEqual(self.world.closed, [])
         self.assertIn("w1:p0", self.world.foreground)
         self.assertEqual([item["kind"] for item in moves.read_moves()], ["requested", "confirmed"])
+
+    def test_a_move_sends_no_continue_to_a_worker_whose_turn_ended_with_a_reply(self) -> None:
+        # lfofix, Dec 19: the last turn ended with a reply that waited on a run, and the move told it to continue.
+        from scripts.production import worker_admission
+
+        row = self.worker()
+        row = staff.set_home(row.id, staff.SessionHome(self.root / ".claude1"))
+        self.dispatch(row)
+        backend = staff.backend(row)
+        assert isinstance(backend, staff.ClaudeBackend)
+        source = worker_admission.transcript_source(row, backend)
+        ended = [{"type": "assistant", "message": {"role": "assistant", "content": [
+                     {"type": "text", "text": "I submitted the chain. I wait for its result."}]}},
+                 {"type": "system", "subtype": "turn_duration", "durationMs": 1000}]
+        atomic_file.write_text_atomic(source, source.read_text() + "".join(json.dumps(entry) + "\n" for entry in ended))
+        result = self.move("claude2", why="quota")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.world.launches, [herdr.ExistingPane("w1:p1", "terminal-w1:p1")])
+        self.assertEqual([command for command in self.world.commands if command[:2] == ("agent", "prompt")], [])
+        moved = staff.by_id(row.id)
+        assert moved is not None
+        self.assertEqual(moved.home, staff.SessionHome(self.root / ".claude2"))
         self.assertEqual(moves.read_moves()[0].get("terminal"), "terminal-w1:p1")
 
     def test_idle_move_sends_no_prompt_and_does_not_touch_sibling_or_director(self) -> None:

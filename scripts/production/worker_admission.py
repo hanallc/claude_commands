@@ -385,6 +385,30 @@ def transcript_entries(source: Path, changed: set[str]) -> Generator[str | TornT
         yield fields if isinstance(fields, TornTranscriptRecord) else transcript_entry(fields, changed)
 
 
+def _normal_turn_end(fields: dict[str, object]) -> bool:
+    if fields.get("type") == "system" and fields.get("subtype") == "turn_duration":
+        return True
+    payload = fields.get("payload")
+    return (fields.get("type") == "event_msg" and isinstance(payload, dict)
+            and cast(dict[str, object], payload).get("type") == "task_complete")
+
+
+def turn_ended_with_reply(source: Path) -> bool:
+    """The last input got a final reply and a normal turn end; a stopped or aborted turn gives False."""
+    replied = ended = False
+    for fields in transcript_records(source):
+        if isinstance(fields, TornTranscriptRecord):
+            raise ValueError("the transcript has unreadable records")
+        entry = transcript_entry(fields, None)
+        if entry.startswith("user:\n"):
+            replied = ended = False
+        elif entry.startswith("assistant:\n"):
+            replied = True
+        elif _normal_turn_end(fields):
+            ended = replied
+    return ended
+
+
 def conversation_entries(row: staff.StaffRow, backend: staff.ClaudeBackend | staff.CodexBackend,
                          changed: set[str]) -> Generator[str | TornTranscriptRecord]:
     """Read a conversation; Claude has no entries before its first transcript."""
