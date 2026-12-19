@@ -1707,7 +1707,8 @@ window.fetch=(path,options)=>{
  draft.focus();draft.value='My unsent draft.';draft.dispatchEvent(new Event('input',{bubbles:true}));
  const initial=document.querySelector('[data-list]');
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
- await wait(()=>studioResponse===200 && !initial.isConnected);
+ await wait(()=>studioResponse!==undefined);
+ check(studioResponse===304 && initial.isConnected,'The first refresh keeps the original list.');
  const words=detail().querySelector('textarea[name="words"]');
  check(words?.value==='My unsent draft.' && reads===2,
   'The first refresh keeps the draft without another detail read.');
@@ -2800,7 +2801,7 @@ window.fetch=()=>new Promise(resolve=>{
  };
  refreshMarkup=INITIAL_PAGE;
  await refreshPage();
- check(requestedVersions[0]===null,'The first refresh requests a full page.');
+ check(requestedVersions[0]==='W/"first"','The first refresh sends the initial page version.');
  const originalTable=document.querySelector('[data-list]'),originalRow=originalTable.querySelector('[data-number="1"]');
  Date.now=()=>Number(status.dataset.readAt)*1000+65000;
  unchanged=true;

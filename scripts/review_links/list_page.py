@@ -49,7 +49,8 @@ STUDIO_CARD_PATH = review_actions.STUDIO_CARD_PATH
 STUDIO_DETAIL_END = page_frame.STUDIO_DETAIL_END
 COUNTS_QUERY = "counts=1"
 REVIEW_UNAVAILABLE = "Linked review status unavailable"
-COUNTS_AND_LINKS_QUERY = COUNTS_QUERY + "&linked-reviews=1"
+LINKS_QUERY = "linked-reviews=1"
+COUNTS_AND_LINKS_QUERY = COUNTS_QUERY + "&" + LINKS_QUERY
 # The page reads the Closed rows after its first paint.
 CLOSED_ROWS_QUERY = "closed-rows=1"
 DELIVERED_SEEN_QUERY = "delivered-seen=1"
@@ -5821,7 +5822,7 @@ class StudioRows(Enum):
 
 
 @record_store.shared_record_folders()
-def render(root: Path, *, include_counts: bool = True, defer_counts: bool = False,
+def render(root: Path, *, include_counts: bool = True, defer_counts: bool = False, defer_links: bool = False,
            status: change_page.DeliveryStatus | Literal["standalone"] = "standalone",
            review_records: ReviewRecords | LinkedReviewRead = LinkedReviewRead.FROM_DISK, query: str = "",
            held_unlinks: HeldSequenceUnlinks | None = None, rows_from: StudioRows = StudioRows.RECORDS,
@@ -5883,6 +5884,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     if status == "standalone":
         status = change_page.DeliveryStatus(root)
     reviews_by_row: dict[str, ReviewRecords] = {}
+    defer_links = defer_links or defer_counts
     defer_reviews = review_records is LinkedReviewRead.AFTER_RENDER
     review_links_unavailable = False
     review_sources = review_items.LinkedReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
@@ -5890,7 +5892,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     if review_rows and review_records is not LinkedReviewRead.AFTER_RENDER:
         try:
             selected = linked_review_rows(root, members, review_records, (entry.item for entry in review_rows),
-                                          defer_missing=include_counts and defer_counts, sources=review_sources,
+                                          defer_missing=include_counts and defer_links, sources=review_sources,
                                           original_questions=(facts[entry.key]["question_review_key"] for entry in review_rows))
             reviews_by_row = dict(zip((entry.key for entry in review_rows), selected, strict=True))
         except (OSError, ValueError, change_review.ChangeReviewError):
@@ -5978,7 +5980,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         detail_keys = review_detail_keys(entry.item, change_keys=change_keys, original_question=row_facts["question_review_key"])
         if detail_keys and (
             defer_reviews
-            or (include_counts and defer_counts and review_records is not LinkedReviewRead.FROM_DISK
+            or (include_counts and defer_links and review_records is not LinkedReviewRead.FROM_DISK
                 and any(key not in reviews for key in detail_keys))
         ):
             row_reviews = LinkedReviewRead.AFTER_RENDER
@@ -6049,12 +6051,12 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     parking = html.escape(json.dumps(record_table.park_settings(settings)), quote=True)
     log_max_height = record_table.log_max_height_rem(settings)
     producer_property = f';--producer-label-color:{producer_color.css}' if isinstance(producer_color, account_colors.StaffRoleColor) else ''
-    counts = ''
+    counts = counts_strip() if include_counts and not defer_counts else ''
     if defer_counts and (include_counts or deferred_links):
         counts_query = COUNTS_AND_LINKS_QUERY if deferred_links else COUNTS_QUERY
         counts = f'<div data-list-counts-url="{studio_page.PAGE_PATH}?{html.escape(counts_query)}"></div>'
-    elif include_counts:
-        counts = counts_strip()
+    elif defer_links and deferred_links:
+        counts += f'<div data-list-counts-url="{studio_page.PAGE_PATH}?{LINKS_QUERY}"></div>'
     unavailable = [f'List record {path.name}' for path in sorted(failures.unavailable)]
     if unindexed:
         unavailable.append("List rows awaiting an index update")
@@ -7376,14 +7378,14 @@ const studioDeltaHeader=''' + json.dumps(studio_page.DELTA_HEADER) + r''';
 const studioDeltaMedia=''' + json.dumps(studio_page.DELTA_MEDIA) + r''';
 let listSaveVersion=0,shownVersion=null;
 function studioTable(list){return list?.querySelector('table[aria-label="The List"]');}
-function readStudioRows(table){
- return Array.from(table.tBodies,row=>[row.dataset.key,{row:document.importNode(row,true),order:Number(row.dataset.order)}]);
-}
+// Keep the server order before filters sort the rows. Never keep a second tree.
 function studioRows(list,etag){
  const table=etag && location.pathname===studioPath && studioTable(list);
- return table ? new Map(readStudioRows(table)) : null;
+ return table ? new Map(Array.from(table.tBodies,row=>[row.dataset.key,Number(row.dataset.order)])) : null;
 }
 function studioVersion(etag,facts,rows){return etag ? {etag,facts,rows,saveVersion:listSaveVersion} : null;}
+const initialTag=studioStatus.dataset.studioEtag;
+if(initialTag) shownVersion=studioVersion(initialTag,pageRefreshFacts(),studioRows(content,initialTag));
 function hiddenListControl(control){
  return control.closest('[data-list-item][hidden],[data-list-item] [data-detail][hidden],[data-record-motion]');
 }
@@ -10630,21 +10632,38 @@ function applyStudioDelta(list,shown,delta){
  table.insertAdjacentHTML('beforeend',delta.rows);
  const rows=new Map(shown.rows);
  for(const key of delta.removed) rows.delete(key);
- for(const [key,row] of readStudioRows(table)) rows.set(key,row);
- for(const row of [...table.tBodies]) row.remove();
- const order=delta.order ?? Array.from(shown.rows,([key,row])=>[key,row.order]);
- const next=new Map(),body=list.ownerDocument.createDocumentFragment();
- for(const [key,index] of order){
-  const entry=rows.get(key);
-  if(!entry || next.has(key)) throw new Error('The Studio refresh has an invalid row order.');
-  next.set(key,{row:entry.row,order:index});
-  const row=list.ownerDocument.importNode(entry.row,true);
-  if(Number(row.dataset.order)!==index) row.dataset.order=index;
-  body.append(row);
+ for(const [key,index] of studioRows(list,shown.etag)) rows.set(key,index);
+ const next=delta.order ? new Map(delta.order) : rows;
+ if(next.size!==rows.size || (delta.order && next.size!==delta.order.length))
+  throw new Error('The Studio refresh is missing a row.');
+ // Leave the displayed rows in place until all holds and asynchronous reads finish.
+ const available=new Map(Array.from(content.querySelectorAll('[data-list-item]'),row=>[row.dataset.key,row]));
+ for(const row of table.tBodies) available.set(decodeURIComponent(row.dataset.key),row);
+ const ordered=new Map();
+ for(const [key,index] of next){
+  const row=available.get(decodeURIComponent(key));
+  if(!row || !rows.has(key)) throw new Error('The Studio refresh has an invalid row order.');
+  ordered.set(row,index);
  }
- if(next.size!==rows.size) throw new Error('The Studio refresh is missing a row.');
- table.append(body);
+ list.studioRows=ordered;
  return next;
+}
+function installStudioRows(list){
+ if(!list.studioRows) return;
+ const table=studioTable(content),incoming=studioTable(list);
+ const kept=list.studioRows;
+ // Leave removed rows in the previous list so keepClosedRows can retain newly closed items.
+ const previous=table.parentNode;
+ for(const row of [...incoming.tBodies]) if(row.hasAttribute('data-closed-row')) kept.set(row,Number(row.dataset.order));
+ incoming.replaceWith(table);
+ previous.append(incoming);
+ table.tHead.replaceWith(incoming.tHead);
+ for(const row of [...table.tBodies]) if(!kept.has(row)) incoming.append(row);
+ for(const [row,index] of kept){
+  if(row.parentNode!==table) table.append(row);
+  if(Number(row.dataset.order)!==index) row.dataset.order=index;
+ }
+ delete list.studioRows;
 }
 function finishListRefresh(){
  void loadListCounts();
@@ -10730,7 +10749,9 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
     rowIn(fresh,tableView.openItem.dataset.key)));
  if(held()) return newer;
  if(unchanged){
-  finishListRefresh();
+  if(closedRowsFailed) loadClosedRowsWhenShown();
+  if(content.querySelector('[data-list-review-version]')) void loadListCounts();
+  activeReview()?.frame.contentWindow?.postMessage('console-shown',location.origin);
   return {...shown.facts,answeredAt,aroundStatusDraw:keepRowBelowHeader};
  }
  if(!fresh) throw new Error('The page has no list.');
@@ -10801,9 +10822,11 @@ function applyListSnapshot(fresh){
  restoreEvidenceDetails(fresh);
  logFolds.restore(fresh);
  if(content.querySelector('[data-go-box]')?.open) fresh.querySelector('[data-go-box]')?.setAttribute('open','');
- keepClosedRows(fresh);
  const linked=tableView.linkedItem;
- const linkedArrives=linked && !rowIn(content,linked) && rowIn(fresh,linked);
+ const missingLink=linked && !rowIn(content,linked);
+ installStudioRows(fresh);
+ keepClosedRows(fresh);
+ const linkedArrives=missingLink && rowIn(fresh,linked);
  const key=tableView.openItem?.dataset.key;
  const nextItem=key && rowIn(fresh,key);
  if(nextItem && !recordDetails(nextItem).firstElementChild){
@@ -10814,7 +10837,8 @@ function applyListSnapshot(fresh){
  }
  if(nextItem) restoreLinkedChanges(recordDetails(nextItem),openLinkedChanges(recordDetails(tableView.openItem)));
  if(key && !nextItem) tableView.closeCard(key);
- const deferred=retainOpenStudioQuestion(tableView.openItem,nextItem);
+ const deferred=nextItem && nextItem===tableView.openItem ? studioQuestionUpdateIsPending(nextItem) :
+  retainOpenStudioQuestion(tableView.openItem,nextItem);
  // Keep the caret open when the refresh first measures the new header.
  if(nextItem && recordIsOpen(tableView.openItem)) nextItem.querySelector('.list-toggle').setAttribute('aria-expanded','true');
  const links=!deferred && nextItem && !nextItem.dataset.listReviewVersion &&

@@ -3842,8 +3842,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def list_document(self, path: str, query: str) -> None:
         """Serve the Studio document and the List read routes."""
         server = cast(ReviewLinksServer, self.server)
-        if query in (list_page.COUNTS_QUERY, list_page.COUNTS_AND_LINKS_QUERY):
-            self.list_counts(include_linked_reviews=query == list_page.COUNTS_AND_LINKS_QUERY)
+        if query in (list_page.COUNTS_QUERY, list_page.COUNTS_AND_LINKS_QUERY, list_page.LINKS_QUERY):
+            self.list_counts(include_counts=query != list_page.LINKS_QUERY, include_linked_reviews=query != list_page.COUNTS_QUERY)
             return
         if query == list_page.CLOSED_ROWS_QUERY:
             self.list_closed_rows()
@@ -5161,7 +5161,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             server.accounts_cache = AccountsPageCache()
             self.json_response(200, {"state": "saved"})
 
-    def list_counts(self, *, include_linked_reviews: bool) -> None:
+    def list_counts(self, *, include_counts: bool, include_linked_reviews: bool) -> None:
         """Serve the counts and any pending links after the List rows."""
         server = cast(ReviewLinksServer, self.server)
         live = server.mode is ServerMode.LIVE
@@ -5172,7 +5172,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         with server.staff_read_scope():
             try:
                 members = staff.snapshot()
-                content = list_page.counts_strip() if live else ""
+                content = list_page.counts_strip() if live and include_counts else ""
             except (OSError, ValueError) as error:
                 print(f"review-links List counts: {error}", file=sys.stderr)
                 self.send_detail(self.path, b"", started, status=503)
@@ -6713,7 +6713,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         """Render the Studio page with its owner control."""
         live = self.mode is ServerMode.LIVE
         reviews = self.list_review_records()
-        content = list_page.render(self.root, include_counts=live, defer_counts=True,
+        content = list_page.render(self.root, include_counts=live, defer_links=True,
                                    status=self.delivery_status, query=query, request_token=self.new_item_token,
                                    rows_from=list_page.StudioRows.PUBLISHED,
                                    source_stamps=studio_cache.source_stamps(),
