@@ -524,6 +524,9 @@ class ReservedMessageBatch:
     id: str
     messages: tuple[ReviewMessage, ...]
     urgent_id: str = ""
+    stalls: int = field(default=0, compare=False)
+    archived: bool = False
+    refused: bool = field(default=False, compare=False)
 
     @property
     def receipt(self) -> str:
@@ -601,6 +604,7 @@ class RecipientBatchState:
     director_owner: StaffId | NoDirectorBatchOwner = NoDirectorBatchOwner.UNSAVED
     merged_sources: tuple[str, ...] = ()
     open_timer: ScheduledProducerTimer | NoScheduledProducerTimer = NoScheduledProducerTimer.UNSCHEDULED
+    missing_producer_reports: tuple[str, ...] = ()
 
     @property
     def committed(self) -> tuple[ReviewMessage, ...]:
@@ -751,7 +755,8 @@ def _decode_state(path: Path, value: dict[str, object]) -> RecipientBatchState:
             pass
     messages = read_review_messages(value.get("messages", []))
     reservations = tuple(ReservedMessageBatch(str(release["id"]), read_review_messages(release["messages"]),
-                                             str(release.get("urgent_id", "")))
+                                             str(release.get("urgent_id", "")), int(cast(int, release.get("stalls", 0))),
+                                             release.get("archived") is True, release.get("refused") is True)
                          for release in _reservation_records(value))
     legacy = read_review_messages(value.get("reserved", []))
     def read_timer(name: str) -> ScheduledProducerTimer | NoScheduledProducerTimer:
@@ -777,7 +782,8 @@ def _decode_state(path: Path, value: dict[str, object]) -> RecipientBatchState:
                               if isinstance(pid, int) and isinstance(started, str)
                               else NoDirectorBatchGeneration.UNPROVED,
                               StaffId(owner) if isinstance(owner, str) and owner else NoDirectorBatchOwner.UNSAVED,
-                              tuple(cast(list[str], value.get("merged_sources", []))), read_timer("open_timer"))
+                              tuple(cast(list[str], value.get("merged_sources", []))), read_timer("open_timer"),
+                              tuple(cast(list[str], value.get("missing_producer_reports", []))))
 
 
 def read_review_messages(value: object) -> tuple[ReviewMessage, ...]:
@@ -823,6 +829,8 @@ def _write_state(path: Path, state: RecipientBatchState) -> None:
         record["generation"] = asdict(state.generation)
     if not isinstance(state.director_owner, NoDirectorBatchOwner):
         record["director_owner"] = state.director_owner
+    if state.missing_producer_reports:
+        record["missing_producer_reports"] = state.missing_producer_reports
     if state.merged_sources:
         record["merged_sources"] = list(state.merged_sources)
     write_text_atomic(path, json.dumps(record), new_file_mode=0o600)
@@ -2051,6 +2059,25 @@ def has_producer_batch(key: BatchRecipientKey) -> bool:
         return bool(_read_state(path).saved)
 
 
+def claim_missing_producer_reports(key: BatchRecipientKey) -> tuple[str, ...]:
+    """The first message identifies the group before and after reservation."""
+    path = key.state_path
+    if not path.exists():
+        return ()
+    with _locked(path):
+        record = _read_batch_record(path)
+        state = _decode_state(path, record)
+        groups = (state.messages, *(batch.messages for batch in state.reservations),
+                  *(transfer.messages for transfer in state.paused))
+        current = tuple(_identify_review_messages(path, group[:1])[0].message_id for group in groups if group)
+        new = tuple(identity for identity in current if identity not in state.missing_producer_reports)
+        if new:
+            # Preserve the file format for legacy groups.
+            record["missing_producer_reports"] = current
+            write_text_atomic(path, json.dumps(record), new_file_mode=0o600)
+        return new
+
+
 def has_saved_review(key: BatchRecipientKey) -> bool:
     try:
         with read_and_format_review(key.state_path):
@@ -2306,6 +2333,9 @@ def merge_pending_urgent(key: BatchRecipientKey, batch: ReservedMessageBatch) ->
 class BatchSettlement(Enum):
     ACCEPTED = "the batch has an acceptance receipt"
     RETRY = "the batch remains reserved"
+    STALLED = "the relay could not start a receipt check"
+    REFUSED = "the group waits for the recipient to accept a delivery"
+    PROGRESS = "the relay submitted another copy"
     UNCERTAIN = "the batch may have reached the recipient"
     UNDELIVERABLE = "the batch is saved without a recipient"
 
@@ -2321,7 +2351,8 @@ def _record_uncertain_batch(path: Path, batch: ReservedMessageBatch, at: float) 
 
 
 def settle_producer_batch(key: BatchRecipientKey, batch: ReservedMessageBatch, at: float,
-                          settlement: BatchSettlement, *, schedule: bool = True) -> None:
+                          settlement: BatchSettlement, *, schedule: bool = True,
+                          after_archive: Callable[[], None] | None = None) -> None:
     path = key.state_path
     with _locked(path):
         state = _read_state(path)
@@ -2331,8 +2362,22 @@ def settle_producer_batch(key: BatchRecipientKey, batch: ReservedMessageBatch, a
         if batch not in state.reservations:
             raise ValueError("the producer batch reservation changed")
         if settlement is BatchSettlement.UNCERTAIN:
-            _record_uncertain_batch(path, batch, at)
-        if settlement is not BatchSettlement.RETRY:
+            if not batch.archived:
+                _record_uncertain_batch(path, batch, at)
+                if after_archive is not None:
+                    # A retry must resume notification without another release or archive entry.
+                    pending = replace(state, reservations=tuple(
+                        replace(item, archived=True) if item == batch else item for item in state.reservations))
+                    _write_state(path, pending)
+            if after_archive is not None:
+                after_archive()
+        if settlement in (BatchSettlement.STALLED, BatchSettlement.REFUSED, BatchSettlement.PROGRESS):
+            stalls = batch.stalls + 1 if settlement is BatchSettlement.STALLED else 0
+            updated = replace(batch, stalls=stalls, refused=settlement is BatchSettlement.REFUSED)
+            if stalls != batch.stalls or updated.refused != batch.refused:
+                state = replace(state, reservations=tuple(updated if item == batch else item for item in state.reservations))
+                _write_state(path, state)
+        elif settlement is not BatchSettlement.RETRY:
             state = replace(state, reservations=tuple(item for item in state.reservations if item != batch))
             _write_state(path, state)
         _ = _schedule_pending(key, state, at, schedule=schedule)
