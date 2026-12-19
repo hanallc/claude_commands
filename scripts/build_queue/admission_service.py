@@ -1906,6 +1906,27 @@ class MacBerthInstall:
 
 
 @dataclass(frozen=True)
+class MacBerthInputs:
+    """The main commits that the Mac install builds from; a new commit starts a stopped install again."""
+
+    cargo_liner: str
+    claude: str
+
+
+def _mac_berth_inputs(claude_root: Path) -> MacBerthInputs:
+    """Read the local main refs; a cargo-liner merge pushes from natedev, so its origin/main ref is current."""
+    def revision(repository: Path, ref: str) -> str:
+        try:
+            return subprocess.check_output(["git", "-C", str(repository), "rev-parse", "--verify", "--quiet", ref],
+                                           stderr=subprocess.DEVNULL, text=True, timeout=2).strip()
+        except (OSError, subprocess.SubprocessError):
+            return "unavailable"
+
+    return MacBerthInputs(revision(Path.home() / "rust" / "cargo-liner", "refs/remotes/origin/main"),
+                          revision(claude_root, "refs/heads/main"))
+
+
+@dataclass(frozen=True)
 class MacOffProbe:
     controller: offload.ProcessController
     thread: threading.Thread
@@ -3370,8 +3391,8 @@ class AdmissionServer:
         self.mac_berth_pending_file: Path = state_dir / "mac-berth-pending"
         self.mac_berth_return: MacBerthReturn | None = self._read_mac_berth_return()
         self.mac_berth_install: MacBerthInstall | None = None
-        # A failed install starts again only after the Mac comes back or the service starts (L2074 MAC BLOCKED).
-        self.mac_berth_install_stopped: bool = False
+        # A failed install starts again only after a change: new main inputs, a Mac return or a service start (L5639).
+        self.mac_berth_stopped_inputs: MacBerthInputs | None = None
         self.mac_berth_outage_at: float | None = None
         self.mac_off_reading: MacOffReading | NoMacOffReading = NoMacOffReading()
         self.mac_off_probe: MacOffProbe | None = None
@@ -7221,7 +7242,7 @@ class AdmissionServer:
             if previous is not None and previous.reason == reason:
                 return
             self.mac_berth_return = MacBerthReturn(reason)
-            self.mac_berth_install_stopped = False
+            self.mac_berth_stopped_inputs = None
             if previous is None or previous.failed:
                 self._save_mac_berth_return("pending")
 
@@ -7253,15 +7274,19 @@ class AdmissionServer:
 
         with self.mac_recovery_lock:
             pending = self.mac_berth_return
-            if pending is None or self.mac_berth_install is not None or self.closed or self.mac_berth_install_stopped:
+            if pending is None or self.mac_berth_install is not None or self.closed:
                 return
+            inputs = _mac_berth_inputs(self.source_root)
+            if self.mac_berth_stopped_inputs == inputs:
+                return
+            self.mac_berth_stopped_inputs = None
             if not target_config.target_enabled(conf.read("build_targets"), "mac"):
                 return
             retrying = pending.failed
             if retrying or pending.reason in ("off", "backoff", "unreachable"):
                 pending = self.mac_berth_return = MacBerthReturn(MAC_BERTH_INSTALL_PENDING)
             controller = offload.ProcessController(launch_gate=self.capture_launch_gate)
-            thread = threading.Thread(target=self._install_mac_berth, args=(pending, controller),
+            thread = threading.Thread(target=self._install_mac_berth, args=(pending, controller, inputs),
                                       name="mac-berth-install", daemon=True)
             try:
                 thread.start()
@@ -7272,7 +7297,8 @@ class AdmissionServer:
                 if retrying:
                     self._save_mac_berth_return("pending")
 
-    def _install_mac_berth(self, pending: MacBerthReturn, controller: offload.ProcessController) -> None:
+    def _install_mac_berth(self, pending: MacBerthReturn, controller: offload.ProcessController,
+                           inputs: MacBerthInputs) -> None:
         from scripts.mac_test import offload
 
         try:
@@ -7296,18 +7322,18 @@ class AdmissionServer:
                 # A queue refusal ends when the placement can open, so the next probe tries again.
                 # Any other failure repeats until something changes, so it alerts once and waits for a change.
                 refused = "mac cargo gate refused:" in failure or "Refused:" in failure
-                self.mac_berth_install_stopped = not refused
+                self.mac_berth_stopped_inputs = None if refused else inputs
             else:
                 self.mac_berth_return = None
                 if (worker := self.host_targets.get(("mac", "mac"))) is not None:
                     worker.expedite_all()
                 return
-            stopped = self.mac_berth_install_stopped
+            stopped = self.mac_berth_stopped_inputs is not None
         if stopped and switch.allowed(PLACEMENT_ALERT):
             detail = " ".join(failure.split())
             _ = self.settlement_alert_send.send_build_queue_alert(
                 f"Build queue: the cargo-berth install failed on the Mac, so Mac work waits.\nFailure: {detail}\n"
-                + "The next install starts when the Mac comes back or the queue service reloads.",
+                + "The next install starts after a new cargo-liner or ~/.claude main commit, a Mac return or a queue service reload.",
                 once_key=f"mac-berth-install-failed:{detail}")
 
     def _request_mac_disk_recovery(self, host: str, request: MacDiskRecoveryRequest, *,
