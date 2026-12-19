@@ -18,9 +18,12 @@ from typing import final
 from scripts.production import land_queue, merge_checkpoint
 from scripts.production import showrunners
 from scripts.production.merge_checkpoint_test_support import DELIVERS, STARTED, STUB, TRIAL
-from scripts.production.checkpoint_merge_test_support import (
-    CheckpointMergeFixture, setUpModule as setUpModule,
-)
+from scripts.production.checkpoint_merge_test_support import CheckpointMergeFixture
+from scripts.production.checkpoint_run_test_support import set_up_checkpoint_merge
+
+
+def setUpModule() -> None:
+    set_up_checkpoint_merge()
 
 
 @final

@@ -13,6 +13,7 @@ from typing import cast, final
 from unittest import mock
 
 
+from scripts.production.checkpoint_run_test_support import use_forked_publisher
 from scripts.production.merge_checkpoint_test_support import MergeCheckpointFixture, configure_test_environment
 
 from scripts.production import merge_checkpoint
@@ -22,6 +23,7 @@ from scripts.production.production_doc import read_production
 
 def setUpModule() -> None:
     configure_test_environment()
+    use_forked_publisher()
 
 
 @final

@@ -15,12 +15,14 @@ from typing import cast, final
 # Importable once merge_checkpoint has put scripts/lib on the path.
 
 
+from scripts.production.checkpoint_run_test_support import use_forked_publisher
 from scripts.production.merge_checkpoint_test_support import MergeCheckpointFixture, SCRIPT, configure_test_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
 def setUpModule() -> None:
     configure_test_environment()
+    use_forked_publisher()
 
 
 @final

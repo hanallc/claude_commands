@@ -41,9 +41,12 @@ from scripts.lib.git_test_support import commit_repository, fixture_git_environm
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production.change_review_test_support import fixture_list_items
 from scripts.production.merge_checkpoint_test_support import STARTED, TRIAL
-from scripts.production.checkpoint_merge_test_support import (
-    CheckpointMergeFixture, setUpModule as setUpModule,
-)
+from scripts.production.checkpoint_merge_test_support import CheckpointMergeFixture
+from scripts.production.checkpoint_run_test_support import set_up_checkpoint_merge
+
+
+def setUpModule() -> None:
+    set_up_checkpoint_merge()
 
 
 MAC_RECOVERY = ("{ [ ! -f scripts/lib/waiting_rows.py ] || "

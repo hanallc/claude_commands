@@ -15,6 +15,7 @@ from scripts.lib import build_folders
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.message import sessions
 from scripts.production import staff
+from scripts.production.checkpoint_run_test_support import use_forked_publisher
 from scripts.production.merge_checkpoint_test_support import (
     BumpGateObservation, MergeCheckpointFixture, STUB, configure_test_environment,
 )
@@ -22,6 +23,7 @@ from scripts.production.merge_checkpoint_test_support import (
 
 def setUpModule() -> None:
     configure_test_environment()
+    use_forked_publisher()
 
 
 class InterruptedBeforePush(BaseException):
