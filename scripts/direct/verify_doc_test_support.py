@@ -26,6 +26,7 @@ import unittest
 
 from scripts.lint.memory_test_support import fake_memory_readings
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.direct import verify_lint_scope_test_support as lint_support
 from scripts.direct.verify_machine_pin_test_support import machine_pin
 
 VERIFY = Path(__file__).with_name("verify.sh")
@@ -89,6 +90,14 @@ def install_verify_answers(home: Path, answers: str = "") -> None:
     first, rest = shim.read_text().split("\n", 1)
     unpinned = 'if [[ ${1:-} == */build_queue/machine_pin_client.py && -z ${FIXTURE_MACHINE_PIN:-} ]]; then exit 0; fi\n'
     _ = shim.write_text(first + "\n" + unpinned + answers + rest)
+
+
+def use_private_lint_verify(fixture: lint_support.VerifyLintScopeFixture) -> None:
+    """Use the scripts in this case's home until the fixture cleans the case."""
+    home = Path(fixture.environment["HOME"])
+    install_verify_answers(home)
+    script = home / ".claude/scripts/direct/verify.sh"
+    _ = fixture.enterContext(mock.patch.object(lint_support, "VERIFY", script))
 
 
 class VerifyDocFixture(unittest.TestCase):
