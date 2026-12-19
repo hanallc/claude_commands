@@ -18,7 +18,7 @@ from enum import IntEnum, StrEnum
 from functools import cache
 from itertools import chain
 import json
-from math import ceil
+from math import ceil, nextafter
 import os
 from pathlib import Path
 import re
@@ -1758,6 +1758,8 @@ class GateWorker:
         if start.owner is None:
             start.owner = booking.owner
         expires = ledger.instant(request, 'expires')
+        # The launch deadline includes its endpoint. The booking and request exclude theirs.
+        last_valid_send = nextafter(min(expires, booking.expires), -float('inf'))
         path = folder / 'launch.json'
         resuming = path.exists()
         launch: dict[str, object] = read(path) if resuming else {}
@@ -1976,7 +1978,7 @@ class GateWorker:
                     record_deadline(variants[offset:launch_end] if not use_history_only else (variant,))
                     break
                 seconds = budget.seconds if isinstance(budget, gate_record.GateTimeLimit) else 0.0
-                latest_launch = float('inf')
+                latest_launch = last_valid_send
                 factor = 0.0
                 if isinstance(budget, gate_record.GateTimeLimit) and seconds > 0:
                     assert isinstance(budget.history_factor, float)
@@ -2000,7 +2002,7 @@ class GateWorker:
                     startup = startup_seconds()
                     if not isinstance(startup, GateStartupUnmeasured):
                         reserve_s += startup
-                    latest_launch = expires - reserve_s - expected_run_s
+                    latest_launch = min(last_valid_send, expires - reserve_s - expected_run_s)
                     if self.clock() > latest_launch:
                         record_deadline((variant,))
                         skipped_for_time = True
