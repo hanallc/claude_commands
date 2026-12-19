@@ -1906,6 +1906,20 @@ class Herdr(pane_reader.HerdrReader):
             if remaining <= 0:
                 raise failure
             time.sleep(min(PANE_POLL_SECONDS, remaining))
+        try:
+            screen = self.read(pane, 1, joined=True, ansi=False)
+        except HerdrFailure as error:
+            print(f"herdr {self.session}:{pane}: cannot read the shell prompt: {error}", file=sys.stderr)
+        else:
+            if screen.rstrip().rpartition("\n")[2].strip() in (">", "quote>", "dquote>"):
+                # Zsh accepts send-break even when the terminal disables signals.
+                try:
+                    self._send_keys(pane, "ctrl+g")
+                    screen = self.read(pane, 1, joined=True, ansi=False)
+                except HerdrFailure as error:
+                    raise HerdrFailure(f"{self.session}:{pane}: cannot clear the unfinished command: {error}") from error
+                if not screen.rstrip().endswith(("%", "$", "#", "❯")):
+                    raise HerdrFailure(f"{self.session}:{pane}: no clean shell prompt after Ctrl-G")
         line = shlex.join(command)
         if exit_marker:
             # Split the marker so the echo of the command cannot match it.
