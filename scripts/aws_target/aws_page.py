@@ -27,7 +27,7 @@ from html import escape
 from math import inf
 from pathlib import Path
 from statistics import median
-from typing import Literal, NotRequired, TypedDict
+from typing import Literal, NotRequired, TypedDict, overload
 
 from scripts.alerts import aws_reads
 from scripts.aws_target import (
@@ -1269,18 +1269,22 @@ def image_storage(directory: Path, now: int, regions: tuple[str, ...], configura
     return _image_storage_data(directory, at, now, scopes, readings)
 
 
+@overload
 def publish(directory: Path, now: int | None, folder: Path, *, settings_path: Path | None = None,
             image_api: AwsCli | None = None, force_image_read: bool = False,
-            notice_sender: aws_reads.NoticeSender | None = None) -> Path:
-    """Write the page with the tables of the local snapshot and run ledger."""
-    _ = _publish_page(directory, now, folder, settings_path=settings_path, image_api=image_api,
-                      force_image_read=force_image_read, notice_sender=notice_sender)
-    return folder / PAGE_NAME
+            notice_sender: aws_reads.NoticeSender | None = None, return_images: Literal[False] = False) -> Path: ...
 
 
-def _publish_page(directory: Path, now: int | None, folder: Path, *, settings_path: Path | None,
-                  image_api: AwsCli | None, force_image_read: bool,
-                  notice_sender: aws_reads.NoticeSender | None) -> PageData:
+@overload
+def publish(directory: Path, now: int | None, folder: Path, *, settings_path: Path | None = None,
+            image_api: AwsCli, force_image_read: bool = False, notice_sender: aws_reads.NoticeSender | None = None,
+            return_images: Literal[True]) -> ImageStorageData: ...
+
+
+def publish(directory: Path, now: int | None, folder: Path, *, settings_path: Path | None = None,
+            image_api: AwsCli | None = None, force_image_read: bool = False,
+            notice_sender: aws_reads.NoticeSender | None = None, return_images: bool = False) -> Path | ImageStorageData:
+    """Write the page and return its path or the inventory from this publication."""
     configuration = conf.read(settings_path) if settings_path else conf.read_or_repository('aws_target')
     folder.mkdir(parents=True, exist_ok=True)
     with exclusive(folder / '.aws-page.lock'):
@@ -1292,7 +1296,11 @@ def _publish_page(directory: Path, now: int | None, folder: Path, *, settings_pa
                             settings_path, image_api, force_image_read, private_notices=notice_sender is None)
     if image_api is not None and not force_image_read:
         aws_reads.deliver(directory, configuration, notice_sender=notice_sender)
-    return data
+    if return_images:
+        if 'image_storage' not in data:
+            raise ValueError('The AWS page has no image inventory.')
+        return data['image_storage']
+    return folder / PAGE_NAME
 
 
 def _read_spend(settings_path: Path, directory: Path, now: int, today: str, journal: ledger.GateLaunchHistory
@@ -1370,27 +1378,27 @@ def _publish(directory: Path, now: int, folder: Path, configuration: conf.Config
 
 def publish_configured(*, force_image_read: bool = False, notice_sender: aws_reads.NoticeSender | None = None) -> int:
     """Publish the configured AWS page."""
-    _ = _publish_configured(force_image_read, notice_sender)
+    directory, folder, settings_path, api = _publication_inputs()
+    _ = publish(directory, None, folder, settings_path=settings_path, image_api=api,
+                force_image_read=force_image_read, notice_sender=notice_sender)
     return 0
 
 
 def read_images_now() -> ImageStorageData:
     """Return the inventory from this publication, even if another writer replaces the page."""
-    page = _publish_configured(True, aws_reads.send_notice)
-    if 'image_storage' not in page:
-        raise ValueError('The AWS page has no image inventory.')
-    return page['image_storage']
+    directory, folder, settings_path, api = _publication_inputs()
+    return publish(directory, None, folder, settings_path=settings_path, image_api=api,
+                   force_image_read=True, notice_sender=aws_reads.send_notice, return_images=True)
 
 
-def _publish_configured(force_image_read: bool, notice_sender: aws_reads.NoticeSender | None) -> PageData:
+def _publication_inputs() -> tuple[Path, Path, Path, AwsCli]:
     from scripts.build_targets.target_config import ssh_target_state_directory
 
     folder = output_folder()
     settings_path = conf.path('aws_target')
     api = aws_target.scaler_snapshot_api(conf.read(settings_path), admin_secrets.credentials_file(),
                                          execute_command, single_attempt=True)
-    return _publish_page(ssh_target_state_directory('aws'), None, folder, settings_path=settings_path,
-                         image_api=api, force_image_read=force_image_read, notice_sender=notice_sender)
+    return ssh_target_state_directory('aws'), folder, settings_path, api
 
 
 def page_url() -> str:
