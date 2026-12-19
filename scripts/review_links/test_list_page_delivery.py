@@ -1110,7 +1110,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  submit('unpark');
  finishPost({item_state:'Working',parked:'false',parked_until:'',unpark_outcome:'cleared'});
  await flush();
- check(row.hidden,'Unpark removes the item from Parked');
+ check(!row.hidden && !recordIsOpen(row) && row.dataset.parked==='false','Unpark keeps the collapsed row visible');
  show('working');
  check(!row.hidden,'Unpark returns the item to Working');
  show('all');

@@ -3720,7 +3720,7 @@ window.scheduleChecks=(async function*(){
  check(document.activeElement===unpark,'a lost response returns focus to Unpark');
  check(submit('unpark').id===first.id,'an exact Unpark retry keeps its request ID');
  finishPost(SAVED_UNPARK);await flush();
- check(row.hidden && document.activeElement===document.querySelector('#filter-show-parked'),'focus moves to Parked');
+ check(!row.hidden && !recordIsOpen(row) && document.activeElement===document.querySelector('#filter-show-parked'),'focus moves to Parked');
  const status=document.querySelector('[data-hidden-action-status][role="status"]');
  check(!status.hidden && status.textContent==='Item #1 unparked.','Parked confirms Unpark.');
  show('all');
@@ -3774,7 +3774,7 @@ window.scheduleChecks=(async function*(){
  finishPost({item_state:'Working',parked:'false',parked_until:'',unpark_outcome:'expired'});
  await flush();
  const status=document.querySelector('[data-hidden-action-status]');
- check(row.hidden && !status.hidden && status.textContent==='Item #1: Parking time already expired.',
+ check(!row.hidden && !status.hidden && status.textContent==='Item #1: Parking time already expired.',
        'Parked reports that the parking time already expired.');
  show('all');
  check(form.querySelector('[data-send-status]').textContent==='Parking time already expired',
@@ -3818,7 +3818,7 @@ window.scheduleChecks=(async function*(){
  finishPost({item_state:'Working',parked:'false',parked_until:'',unpark_outcome:'no_active_parking'});
  await flush();
  const status=document.querySelector('[data-hidden-action-status]');
- check(row.hidden && !status.hidden && status.textContent==='Item #1: No active parking time to clear.',
+ check(!row.hidden && !status.hidden && status.textContent==='Item #1: No active parking time to clear.',
        'The result shows that there was no active parking time.');
  check(form.elements.until.value==='2026-12-03','The request preserves the parking draft.');
 ''', reduced_motion=True, add_item=False)
@@ -3832,27 +3832,29 @@ window.scheduleChecks=(async function*(){
  show('parked');
  const second=document.querySelector('[data-number="2"]');
  submit('unpark');
- check(row.hidden && !second.hidden,'The first press removes the first row from Parked.');
+ const visible=()=>[row,second].every(item=>item.getClientRects().length);
+ check(visible() && row.dataset.parked==='false' && second.dataset.parked==='true','Only the first row changes.');
  const finishFirst=finishPost;
  second.querySelector('.list-toggle').click();
  submit('unpark',recordDetails(second).querySelector('[data-feedback-form]'));
- check(row.hidden && second.hidden,'The second press removes the second row from Parked.');
+ check(visible() && second.dataset.parked==='false','Both rows now show their unparked state.');
  const result={item_state:'Working',parked:'false',parked_until:'',unpark_outcome:'cleared'};
  const status=document.querySelector('[data-hidden-action-status]');
  finishFirst(result);await flush();
- check(row.hidden && second.hidden && !status.hidden && status.textContent==='Item #1 unparked.',
+ check(visible() && !status.hidden && status.textContent==='Item #1 unparked.',
        'The first request shows its result while the second request runs.');
  finishPost(result);await flush();
- check(second.hidden && !status.hidden && status.textContent==='Item #1 unparked. Item #2 unparked.',
-       'Both results stay visible after both rows leave Parked.');
+ check(visible() && !status.hidden && status.textContent==='Item #1 unparked. Item #2 unparked.',
+       'Both results stay visible after both saves.');
  show('all');
  second.querySelector('.list-toggle').click();
  check(!status.hidden && status.textContent==='Item #1 unparked.' &&
        !second.hidden && recordIsOpen(second) &&
        recordDetails(second).querySelector('[data-send-status]').textContent==='Unparked',
        'All shows the first result above the table and the second result in the visible details.');
+ second.querySelector('.list-toggle').click();
  show('parked');
- check(!status.hidden && status.textContent==='Item #1 unparked. Item #2 unparked.',
+ check(visible() && !status.hidden && status.textContent==='Item #1 unparked. Item #2 unparked.',
        'Parked shows both results again.');
 ''', reduced_motion=True, add_item=False)
 
@@ -3886,7 +3888,7 @@ window.scheduleChecks=(async function*(){
  const screen=JSON.stringify({innerWidth,innerHeight,scrollY,
   focus:document.activeElement.id,top:bounds.top,
   hit:hit?.outerHTML.slice(0,150),pageStatus:document.querySelector('[data-page-status]').getBoundingClientRect().height});
- check(row.hidden && document.activeElement===filter && withinViewport(filter) && filter.contains(hit),
+ check(!row.hidden && document.activeElement===filter && withinViewport(filter) && filter.contains(hit),
        'Unpark moves focus and brings the Parked filter into view. '+screen);
  check(withinViewport(status) && status.textContent==='Item #1 unparked.',
        'The Unpark confirmation is visible. '+screen);
@@ -5887,7 +5889,7 @@ document.body.append(result);
  const count=name=>document.querySelector('#filter-show-'+name).dataset.filterCount;
  check(row.dataset.replyChip==='parked' && count('parked')==='1','The question starts in Parked.');
  submit('unpark');
- check(row.hidden && row.dataset.replyChip==='answering' && count('parked')==='0' && count('answering')==='1',
+ check(!row.hidden && row.dataset.replyChip==='answering' && count('parked')==='0' && count('answering')==='1',
   'Unpark moves the question to Answering at once.');
  finishPost({reason:'Fixture refuses Unpark.'});await flush();
  check(!row.hidden && row.dataset.replyChip==='parked' && count('parked')==='1' && count('answering')==='0',
@@ -5926,7 +5928,7 @@ document.body.append(result);
  submit('unpark');
  finishPost({parked:'false',parked_until:'',waiting_for_answer:'true',open_question:'true',unpark_outcome:'cleared'});
  await flush();
- check(row.hidden && chip.dataset.filterCount==='0','The waiting item leaves Parked and its count.');
+ check(!row.hidden && chip.dataset.filterCount==='0','The waiting item stays visible outside the Parked count.');
  check(document.activeElement===chip,'The Parked filter receives focus.');
  check(!document.hasFocus(),'Unpark does not activate the List tab.');
  check(!status.hidden && status.textContent==='Item #1 unparked.','Parked shows the Unpark confirmation.');
@@ -5970,7 +5972,7 @@ document.body.append(result);
  submit('unpark');
  finishPost({parked:'false',parked_until:'',waiting_for_answer:'true',open_question:'true',unpark_outcome:'cleared'});
  await flush();
- check(row.hidden && !recordIsOpen(row),'Unpark hides and closes the row.');
+ check(!row.hidden && !recordIsOpen(row),'Unpark closes the details and keeps the row visible.');
  check(document.activeElement===chip,'The Parked filter receives focus.');
 ''', reduced_motion=True, add_item=False)
 
