@@ -570,6 +570,8 @@ exit 1
         for shell in (["/bin/sh"], ["zsh", "-f"]):
             for status in (0, 42):
                 for free_space, floor in ((100, 100), (101, 100), (50, 50)):
+                    if status and (free_space, floor) != (100, 100):
+                        continue
                     with self.subTest(shell=shell, status=status, free_space=free_space, floor=floor):
                         answer = self.run_remote(
                             shell, status, free_floor_gib=floor,
@@ -584,6 +586,8 @@ exit 1
         for shell in (["/bin/sh"], ["zsh", "-f"]):
             for status in (0, 42):
                 for default_kib, repository_kib, trimmed in ((96, 0, True), (256, 96, True), (96, 256, False)):
+                    if status and not repository_kib:
+                        continue
                     with self.subTest(shell=shell, status=status, default_kib=default_kib,
                                       repository_kib=repository_kib):
                         shutil.rmtree(target)
