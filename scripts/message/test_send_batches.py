@@ -2755,7 +2755,7 @@ class SendTests(SendFixture):
         older, newer = self.relayed
         self.assertIn("Older report.", self.batch_text(older))
         self.assertIn("Newer report.", self.batch_text(newer))
-        self.assertEqual(review_hold.reservation_receipts(key), ())
+        self.assertEqual(review_hold.reservation_snapshot(key).reservations, ())
 
     def test_a_blocked_receipt_allows_the_next_ready_batch_in_the_same_release(self) -> None:
         at = self.producer_batch()
@@ -2774,14 +2774,47 @@ class SendTests(SendFixture):
         first, second = deliver.call_args_list
         self.assertEqual(first.args[0].key, older.receipt)
         self.assertNotEqual(second.args[0].key, older.receipt)
-        self.assertEqual(review_hold.reservation_receipts(key), (older.receipt,))
+        self.assertEqual(review_hold.reservation_snapshot(key).reservations, (older,))
         row, = [entry for entry in self.log() if entry.get("batch_receipt") == older.receipt]
         self.assertEqual(row["detail"], "receipt incomplete")
         self.assertEqual(row["worker_pid"], os.getpid())
         self.assertEqual(row["next_retry"], retry.isoformat())
         with mock.patch.object(send, "now", return_value=retry):
             self.assertEqual(send.release_producer_batch(key).outcome, "sent")
-        self.assertEqual(review_hold.reservation_receipts(key), ())
+        self.assertEqual(review_hold.reservation_snapshot(key).reservations, ())
+
+    def test_slow_receipt_scans_share_one_interval_before_a_ready_batch(self) -> None:
+        at = self.producer_batch()
+        key = review_hold.BatchRecipientKey("recipient")
+        receipts: list[str] = []
+        for text in ("First wait.", "Second wait.", "Ready report."):
+            message = review_hold.ReviewMessage("fixture", at.timestamp(), text)
+            _ = review_hold.keep_producer_message(key, message, urgent=False)
+            if text != "Ready report.":
+                batch = review_hold.reserve_producer_batch(key, at.timestamp(), force=True, attempted=receipts)
+                assert isinstance(batch, review_hold.ReservedMessageBatch)
+                receipts.append(batch.receipt)
+                with send.key_states() as states:
+                    states[batch.receipt] = {"last": {}, "producer_receipts": [
+                        {"session": "recipient", "text": text}, {"session": "recipient", "text": text}]}
+        elapsed = 0.0
+        interval = review_hold.batch_retry_seconds()
+
+        def slow_lookup(session: str) -> list[Path]:
+            nonlocal elapsed
+            self.assertEqual(session, "recipient")
+            elapsed += interval / 2
+            return []
+
+        with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=1)),
+              mock.patch.object(send.time, "monotonic", side_effect=lambda: elapsed),
+              mock.patch.object(sessions, "transcript_locations", side_effect=slow_lookup)):
+            self.assertEqual(send.release_producer_batch(key).outcome, "sent")
+        self.assertEqual(elapsed, interval)
+        delivered, = self.relayed
+        self.assertIn("Ready report.", self.batch_text(delivered))
+        self.assertEqual([row["batch_receipt"] for row in self.log() if row.get("batch_receipt")], receipts)
+        self.assertEqual([item.receipt for item in review_hold.reservation_snapshot(key).reservations], receipts)
 
     def test_busy_worker_logs_each_reservation_and_keeps_it_for_retry(self) -> None:
         at = self.producer_batch()
@@ -2791,12 +2824,12 @@ class SendTests(SendFixture):
         assert isinstance(batch, review_hold.ReservedMessageBatch)
         folder = review_hold.release_inbox()
         write_text_atomic(folder / "busy.json", json.dumps(["release-producer-batch", key.value]))
-        with review_hold.try_pause_lock(self.staff_rows["recipient"].id) as held:
+        with (review_hold.try_pause_lock(self.staff_rows["recipient"].id) as held, self.expire_lock_waits()):
             self.assertTrue(held)
             _ = send.drain_release_requests(folder)
         row, = [entry for entry in self.log() if entry.get("batch_receipt") == batch.receipt]
         self.assertIn("lock", str(row["detail"]))
-        self.assertEqual(review_hold.reservation_receipts(key), (batch.receipt,))
+        self.assertEqual(review_hold.reservation_snapshot(key).reservations, (batch,))
         self.assertEqual(self.relayed, [])
 
     def test_producer_timer_rearms_for_the_next_group_while_a_receipt_is_pending(self) -> None:
@@ -2822,6 +2855,8 @@ class SendTests(SendFixture):
         retry, = timers.active_callbacks()
         self.assertNotEqual(retry.unit, callback.unit)
         self.assertIn("--on-active=1.000000s", retry.arguments)
+        row, = [entry for entry in self.log() if entry.get("batch_receipt") == batch.receipt]
+        self.assertEqual(row["next_retry"], (at + timedelta(seconds=121)).isoformat())
 
     def test_director_stop_ends_the_timer_after_the_last_group_settles(self) -> None:
         _ = self.director_batch()

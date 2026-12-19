@@ -1630,7 +1630,7 @@ def arm_kept_timer(identity: StaffId, deadline: float) -> bool:
 
 
 def wait_for_release_turn(key: BatchRecipientKey) -> bool:
-    """Do not stall the shared worker behind a busy producer."""
+    """Wait for one conversation at a time without the message lock."""
     identity = key.value
     if identity.startswith(DIRECTOR_BATCH_PREFIX):
         owner = director_batch_owner(key)
@@ -1638,8 +1638,7 @@ def wait_for_release_turn(key: BatchRecipientKey) -> bool:
             identity = owner
     path = _pause_lock_path(cast("StaffId", identity))
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    timeout = batch_retry_seconds() if key.value.startswith(DIRECTOR_BATCH_PREFIX) else 0
-    with file_lock.exclusive_within(path, timeout) as result:
+    with file_lock.exclusive_within(path, batch_retry_seconds()) as result:
         return result is file_lock.LockResult.ACQUIRED
 
 
@@ -1807,7 +1806,9 @@ def _schedule_pending(key: BatchRecipientKey, state: RecipientBatchState, at: fl
                 state = _schedule(key, state, release, for_open_batch=True)
             else:
                 retry = min(retry, release.epoch)
-        return _schedule(key, state, ProducerReleaseTime(retry))
+        elapsed = (state.wait is not BatchWait.DIRECTOR and isinstance(state.timer, ScheduledProducerTimer)
+                   and state.timer.release.epoch <= at)
+        return _schedule(key, state, ProducerReleaseTime(retry), replace_active=elapsed)
     if state.ready or _pause_transfer_needs_recovery(key, state):
         return _schedule(key, state, ProducerReleaseTime(at))
     release = _release_time(state)
@@ -2179,9 +2180,9 @@ def keep_producer_message(key: BatchRecipientKey, message: ReviewMessage, *,
         return reported
 
 
-def reservation_receipts(key: BatchRecipientKey) -> tuple[str, ...]:
+def reservation_snapshot(key: BatchRecipientKey) -> RecipientBatchState:
     """Read the atomic snapshot without waiting for the busy owner."""
-    return tuple(f"producer-batch:{item['id']}" for item in _reservation_records(_read_batch_record(key.state_path)))
+    return _read_state(key.state_path)
 
 
 def reserved_batch(key: BatchRecipientKey) -> ReservedMessageBatch | NoReservedMessageBatch:

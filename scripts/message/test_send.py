@@ -4073,6 +4073,48 @@ class SendTests(SendFixture):
         self.assertEqual(deliver.call_count, 2)
         self.assertFalse(review_hold.kept_marker(identity).with_suffix(".retry").exists())
 
+    def test_expired_worker_logs_unarmed_retries_until_timer_handover(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf",
+                                 "# whole: 1..\nrelease_worker_max_seconds=7\nsession_batch_minutes=15")
+        folder = review_hold.release_inbox()
+        identity = self.staff_rows["recipient"].id
+        at = send.now()
+        owner = send.staff_queue_key(identity)
+        send.enqueue(send.Message(owner, "send.py", "", "Retry later.", None), "busy", at,
+                     recipient=send.StableRecipient(owner), kept_after_busy=True)
+        elapsed = 0.0
+
+        def pending(member: staff.StaffId) -> int:
+            nonlocal elapsed
+            self.assertEqual(member, identity)
+            elapsed = max(elapsed, 7.0)
+            return send.EXIT["failed"]
+
+        def reach_retry(timeout: float) -> list[object]:
+            nonlocal elapsed
+            elapsed += timeout
+            clock.return_value += timedelta(seconds=timeout)
+            return []
+
+        with (mock.patch.object(send, "now", return_value=at) as clock,
+              mock.patch.object(send.time, "monotonic", side_effect=lambda: elapsed),
+              mock.patch.object(review_hold, "arm_kept_timer", side_effect=[False, False, True, True]) as arm,
+              mock.patch.object(send, "deliver_kept", side_effect=pending) as deliver,
+              mock.patch.object(selectors.DefaultSelector, "select", side_effect=reach_retry)):
+            with (folder / "owner").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
+            rows = [row for row in self.log() if row["summary"] == "Release worker past lifetime"]
+            self.assertEqual([row["next_retry"] for row in rows],
+                             [(at + timedelta(seconds=seconds)).isoformat() for seconds in (60, 180)])
+            self.assertTrue(all(row["detail"] == "The delivery retry timer failed." for row in rows))
+            with (folder / "owner").open("a") as fresh:
+                fcntl.flock(fresh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(send.run_release_worker(folder, fresh.fileno()), 0)
+            self.assertEqual(deliver.call_count, 3)
+            self.assertEqual(arm.call_args_list, [mock.call(identity, at.timestamp() + seconds)
+                                                  for seconds in (60, 180, 420, 420)])
+
     def test_release_worker_arms_the_notice_before_a_later_delivery_retry(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf",
                                  "# whole: 1..\nrelease_worker_max_seconds=60\nsession_batch_minutes=1.5")
@@ -4131,6 +4173,25 @@ class SendTests(SendFixture):
         saved, = folder.glob("broken.*.invalid")
         self.assertEqual(saved.read_text(), '{"unfinished":')
         self.assertEqual(errors.getvalue().count(str(saved)), 1)
+
+    def test_failed_request_rename_does_not_repeat_the_drain(self) -> None:
+        folder = review_hold.release_inbox()
+        request = folder / "broken.json"
+        write_text_atomic(request, "{")
+        with ((folder / "owner").open("a") as lock, redirect_stderr(io.StringIO()) as errors,
+              mock.patch.object(selectors.DefaultSelector, "select", side_effect=[[]]),
+              mock.patch.object(Path, "rename", side_effect=PermissionError("rename denied")) as rename):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
+        rename.assert_called_once()
+        self.assertEqual(request.read_text(), "{")
+        self.assertEqual(errors.getvalue().count("rename denied"), 1)
+
+    def test_release_wait_retries_a_busy_log_once(self) -> None:
+        with mock.patch.object(repeat_guard, "append_jsonl", side_effect=[BlockingIOError(), None]) as append:
+            send.log_release_wait("recipient", "producer-batch:example", "busy", send.now().timestamp())
+        self.assertEqual(append.call_count, 2)
+        self.assertEqual(append.call_args_list[0], append.call_args_list[1])
 
     def test_release_worker_saves_an_unreadable_request_once(self) -> None:
         folder = review_hold.release_inbox()
