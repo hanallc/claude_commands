@@ -2214,7 +2214,11 @@ run_step() {
                 supervise_step=1
             elif [[ "$BASH_SUBSHELL" == 0 && -n "${VERIFY_HELPER_PID:-}" ]]; then
                 # A step without a supervisor sends its own completion signal.
-                exec {verify_completion_fd}<> <(:)
+                if [[ -z "${VERIFY_FAST_READ_S:-}" ]]; then
+                    VERIFY_FAST_READ_S=$(source "$VERIFY_START_DIR/../lib/conf.sh" && conf_value waits size.fast.seconds) || return 2
+                fi
+                verify_completion_fd=$(first_free_fd 74)
+                eval "exec $verify_completion_fd<> <(:)"
             fi
             # The step group stays in the caller's session for guardian cleanup.
             RUN_STEP_PREVIOUS_JOB=${!:-}
@@ -2232,8 +2236,8 @@ run_step() {
                 if ! save_verify_wait_state "$step_worker" ||
                     ! printf 'set -euo pipefail\nIFS= read -r -u %s _ || exit 2\nexec %s<&-\n' \
                         "$VERIFY_WAIT_GATE_READ" "$VERIFY_WAIT_GATE_READ" >> "$step_worker" ||
-                    ! printf '%s\n' 'exec {verify_done_fd}>&- 70>&- 71<&-' \
-                        'unset verify_done_fd VERIFY_HELPER_INPUT VERIFY_HELPER_OUTPUT' >> "$step_worker" ||
+                    ! printf 'exec %s>&- 70>&- 71<&-\nunset VERIFY_HELPER_INPUT VERIFY_HELPER_OUTPUT\n' \
+                        "$VERIFY_WAIT_GATE_WRITE" >> "$step_worker" ||
                     ! printf 'SECONDS=%q\nrun_local_step_child ' "$SECONDS" >> "$step_worker" ||
                     ! printf '%q ' "$step_log" "$@" >> "$step_worker" ||
                     ! printf '\n' >> "$step_worker"; then
@@ -2248,11 +2252,10 @@ run_step() {
                 step_ready_fd=$(first_free_fd 74)
                 set -m
                 eval "exec $step_ready_fd< "'<(
-                    eval "exec $VERIFY_WAIT_GATE_WRITE>&-"
+                    # Replace the gate writer with a copy of the PID pipe.
+                    eval "exec $VERIFY_WAIT_GATE_WRITE>&1"
                     if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then eval "exec $VERIFY_SESSION_TEMP_FD<&-"; fi
                     [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-                    exec {verify_done_fd}>&1
-                    export verify_done_fd
                     VERIFY_GROUP_WAIT_PY="${VERIFY_SESSION_TEMP_FD:+$PY}" \
                         VERIFY_GROUP_WAIT_SCRIPT="$BUILD_HELPER_ROOT/direct/verify_temp.py" \
                         exec "$BASH" "$VERIFY_START_DIR/verify_wait_child.sh" "$step_result" 1 \
@@ -2297,13 +2300,13 @@ run_step() {
                 save_verify_step_context
                 local VERIFY_WAIT_STEP_WORKER=$step_worker
                 exec_verify_wait local-step "$RUN_STEP_SUPERVISOR_PID" "$step_result" || release_verify_wait_gate
-                exec {verify_completion_fd}<&-
+                eval "exec $verify_completion_fd<&-"
                 wait_for_verify_child "$RUN_STEP_SUPERVISOR_PID" || status=$?
                 rm -f -- "$step_worker" "$step_result"
             else
                 if [[ -n "$verify_completion_fd" ]]; then
                     IFS= read -r -t "$VERIFY_FAST_READ_S" -u "$verify_completion_fd" _ || stop_verify_helper
-                    exec {verify_completion_fd}<&-
+                    eval "exec $verify_completion_fd<&-"
                 fi
                 wait_for_verify_child "$RUN_STEP_PID" || status=$?
             fi
@@ -3833,6 +3836,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         if [[ "${verify_can_handoff:-0}" == 1 && -r "$VERIFY_START_DIR/verify_wait_child.sh" ]]; then
             mac_worker=$(mktemp "$HOLD_WAIT_DIR/mac-worker.XXXXXX") || return $?
             mac_wait_file="$mac_worker.status"
+            local mac_pipe_fd
+            mac_pipe_fd=$(first_free_fd 74)
             {
                 printf 'set -euo pipefail\n'
                 declare -p runner_stdout_fd runner_stderr_fd runner_root runner runner_args VERIFY_MAC_ENVIRONMENT \
@@ -3840,14 +3845,13 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     VERIFY_EXIT_STDERR_FD MAC_LOG_FILE HANA_GPU_LOCAL_LINT TOKEN_HELD VERIFY_MAC_ENV_PY VERIFY_LIVE_PY \
                     VERIFY_LIVE_REAL_PY PY VERIFY_PY_TRACE VERIFY_TRACE_REAL_PY 2>/dev/null || true
                 declare -f exec_mac_runner exec_verify_live_python close_verify_exit_stderr
-                printf 'exec {verify_done_fd}>&-\nunset verify_done_fd\nexec_mac_runner\n'
+                printf 'exec %s>&-\nexec_mac_runner\n' "$mac_pipe_fd"
             } > "$mac_worker" || return $?
-            mac_ready_fd=$(first_free_fd 74)
+            mac_ready_fd=$mac_pipe_fd
             eval "exec $mac_ready_fd< "'<(
                 if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then eval "exec $VERIFY_SESSION_TEMP_FD<&-"; fi
                 [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
-                exec {verify_done_fd}>&1
-                export verify_done_fd
+                eval "exec $mac_ready_fd>&1"
                 exec "$BASH" "$VERIFY_START_DIR/verify_wait_child.sh" "$mac_wait_file" 0 \
                     "$runner_stdout_fd" "$runner_stderr_fd" "$BASH" "$mac_worker"
             )'
@@ -3872,7 +3876,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             if [[ ! -s "$mac_wait_file" ]]; then
                 exec_verify_wait mac-runner "$MAC_RUNNER_SUPERVISOR_PID" "$mac_wait_file" || true
             fi
-            exec {verify_completion_fd}<&-
+            eval "exec $verify_completion_fd<&-"
             wait "$MAC_RUNNER_SUPERVISOR_PID" || runner_status=$?
             rm -f -- "$mac_worker" "$mac_wait_file" || true
         elif wait "$MAC_RUNNER_PID"; then
@@ -4651,8 +4655,9 @@ exec_verify_wait() {
         return 1
     fi
     if [[ "$VERIFY_WAIT_KIND" == local-step || "$VERIFY_WAIT_KIND" == mac-runner ]]; then
-        # The waiter must own the gate when it must return a Cargo token on a stop.
-        if [[ "$VERIFY_WAIT_KIND" == mac-runner || "${TOKEN_HELD:-0}" == 0 ]]; then
+        # The waiter must own the gate for token release and temporary folder leases.
+        if [[ "$VERIFY_WAIT_KIND" == mac-runner ||
+                ( "${TOKEN_HELD:-0}" == 0 && -z "${VERIFY_SESSION_TEMP_FD:-}" ) ]]; then
             # Verify owns the stop traps and the recovery record during the fast read.
             # Only the supervisor keeps the PID pipe open until it writes the status.
             release_verify_wait_gate
@@ -4707,7 +4712,7 @@ exec_verify_wait() {
         stop="exec $fd>&-; verify_gate_opened=1; $stop"
     fi
     if [[ "$VERIFY_WAIT_KIND" == local-step || "$VERIFY_WAIT_KIND" == mac-runner ]]; then
-        exec {verify_completion_fd}<&-
+        eval "exec $verify_completion_fd<&-"
     fi
     # Keep Verify's stop traps active until exec. wait.sh installs its traps before parsing arguments.
     # A timed read in wait.sh returns nonzero while the child is still active.
