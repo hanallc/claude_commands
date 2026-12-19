@@ -2106,7 +2106,36 @@ window.fetch=(path,options)=>{
                     self.assertEqual(saved.title, revised)
                     self.assertEqual(saved.log[-1].source, "nate")
                     self.assertEqual(saved.log[-1].what, list_records.FieldChange("Updated", {"title": revised}))
-                    _ = self.title_eval(browser, f"{undo}.click()")
+                    if submit == "Enter":
+                        self.assertEqual(self.title_eval(browser, f"""
+(async () => {{
+ const original=window.fetch;
+ let release;
+ const reply=new Promise(resolve=>{{release=resolve;}});
+ window.fetch=(url,options)=>options?.body?.get?.('action')==='edit-title' ? reply : original(url,options);
+ const button={undo};
+ button.click();
+ const immediate=titleText(1);
+ window.fetch=original;
+ release(Response.json({{reason:'Title refused.'}},{{status:400}}));
+ await titleWait(()=>!button.disabled);
+ return [immediate,titleText(1),button.parentElement.querySelector('span').textContent];
+}})()
+"""), [item.title, revised, "Could not restore the title."])
+                    self.assertEqual(self.title_eval(browser, f"""
+(() => {{
+ const original=window.fetch;
+ let release;
+ const reply=new Promise(resolve=>{{release=resolve;}});
+ window.fetch=(url,options)=>options?.body?.get?.('action')==='edit-title'
+  ? reply.then(()=>original(url,options)) : original(url,options);
+ {undo}.click();
+ const immediate=titleText(1);
+ window.fetch=original;
+ release();
+ return immediate;
+}})()
+"""), item.title)
                     _ = self.title_eval(browser, """
  titleWait(()=>titleText(1)==='Review Studio labels' &&
                !document.querySelector('[aria-label="Undo title change"]'))
