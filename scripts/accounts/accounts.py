@@ -7502,12 +7502,8 @@ def _inherited_move_source(
     return run_out.UnknownMoveSource()
 
 
-# A weekly reading can still include restart work five minutes after the last session moves.
-RESTART_REPORT_DELAY = timedelta(minutes=5)
-
-
 def _role_arrivals(history: Sequence[moves.MoveProgress], selections: Sequence[RecordedRoleSelection],
-                   now: datetime) -> tuple[run_out.RoleArrival, ...]:
+                   now: datetime, report_delay: timedelta) -> tuple[run_out.RoleArrival, ...]:
     """Use account changes in the role history as arrivals."""
     by_role: dict[str, list[RecordedRoleSelection]] = {}
     for selection in selections:
@@ -7524,7 +7520,7 @@ def _role_arrivals(history: Sequence[moves.MoveProgress], selections: Sequence[R
         ended = now if move.active else max(
             (member.state.ended for member in move.members if isinstance(member.state, moves.MemberMoved)), default=None)
         if ended is not None:
-            until = ended + RESTART_REPORT_DELAY
+            until = ended + report_delay
             restart_until[key] = max(restart_until.get(key, until), until)
     arrivals: list[run_out.RoleArrival] = []
     for role, role_selections in by_role.items():
@@ -7562,13 +7558,15 @@ def read_role_selections() -> tuple[RecordedRoleSelection, ...]:
     return _role_selections(lines)
 
 
-def read_role_arrivals(history: Sequence[moves.MoveProgress], now: datetime) -> tuple[run_out.RoleArrival, ...]:
+def read_role_arrivals(history: Sequence[moves.MoveProgress], now: datetime, *,
+                       account_config: conf.ConfigRead) -> tuple[run_out.RoleArrival, ...]:
     """Read all role changes so later moves do not hide earlier departures."""
     try:
         selections = read_role_selections()
     except (OSError, UnicodeError):
         return ()
-    return _role_arrivals(history, [selection for selection in selections if not selection.stopped], now)
+    report_delay = timedelta(minutes=account_config.whole("rate.restart_report_delay_minutes"))
+    return _role_arrivals(history, [selection for selection in selections if not selection.stopped], now, report_delay)
 
 
 def weekly_rate_reading(row: StatusRow) -> tuple[run_out.Reading | run_out.WeeklyReadingUnavailable, datetime | note_file.NoResetKnown]:
@@ -7668,7 +7666,7 @@ def account_usage_rate(label: str, now: datetime, *, account_config: conf.Config
                        ) -> run_out.PageUsageRate:
     """Calculate the rate for an account from its weekly reading and role history."""
     if isinstance(inputs, ReadStoredAccountUsageRates):
-        arrivals = read_role_arrivals(moves.read_move_progress(), now)
+        arrivals = read_role_arrivals(moves.read_move_progress(), now, account_config=account_config)
         rows = _stored_claude_rate_rows(now, account_config, arrivals)
         inputs = read_account_usage_rate_inputs(rows, now, account_config=account_config, role_arrivals=arrivals)
     row = inputs.rows.get(label)

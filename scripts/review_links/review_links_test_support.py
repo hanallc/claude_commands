@@ -2535,6 +2535,7 @@ await until(()=>page()?.URL.endsWith('/console/for-you.html') && page().readySta
             + "# whole: 1..\ngroup_stop_drain_seconds=10\n"
             + "# whole: 1..\nrate.lookback_minutes=60\n"
             + "# whole: 1..\nrate.last_rise_reach_minutes=15\n"
+            + "# whole: 1..\nrate.restart_report_delay_minutes=5\n"
             + "# whole: 1..\nusage_stale_minutes=10\n"
             + "# whole: 1..\nprofile_publication.peer_timeout_seconds=3\n"
             + "# range: 0..100\nnext_move_percent=0\n"
