@@ -7711,14 +7711,18 @@ function keepClosedRows(fresh){
  }
 }
 async function loadStudioRows(savedTop){
- // The table records its own adjustment before the browser sends the scroll event.
- const cancel=()=>{if(scrollY!==recordScrollTop) savedTop=undefined;};
- if(Number.isFinite(savedTop)) addEventListener('scroll',cancel);
+ if(!Number.isFinite(savedTop)) return readStudioBatches();
+ const cancel=()=>{savedTop=undefined;};
+ cancelRecordRestore=cancel;
+ bindRecordScroll();
  try{
   const place=location.hash,list=content;
   await readStudioBatches();
   if(list===content && Number.isFinite(savedTop) && location.hash===place) scrollTo({top:savedTop,behavior:'instant'});
- }finally{removeEventListener('scroll',cancel);}
+ }finally{
+  if(cancelRecordRestore===cancel) cancelRecordRestore=undefined;
+  bindRecordScroll();
+ }
 }
 async function readStudioBatches(){
  const list=content;

@@ -2417,6 +2417,11 @@ window.fetch=(path,options)=>{
         setup = r"""
  const gate=Promise.withResolvers();
  const test=window.batchTest={release:gate.resolve,focusAfterQuestion,tableView,requests:[]};
+ test.addSpace=()=>{
+  recordSpaceAbove=setRecordSpace(createRecordSpace(tableView.openItem.closest('main'),true),50);
+  bindRecordScroll();
+  return recordSpaceAbove;
+ };
  const originalFetch=window.fetch;
  window.fetch=async(url,options)=>{
   if(new URL(url,location.href).searchParams.has('closed-rows')) await gate.promise;
@@ -2506,6 +2511,18 @@ function refreshAfterNewItem""", 1)
  test.release();await test.done;
  check(Math.abs(scrollY-300)<2,'Studio restores the saved position after browser anchoring.');
 """,
+            "scroll_before_alignment": adjust + r"""
+ const space=test.addSpace();
+ check(space.getBoundingClientRect().height===50,'The spacer adds 50 pixels above the card.');
+ window.dispatchEvent(new WheelEvent('wheel',{deltaY:110}));
+ scrollTo({top:290,behavior:'instant'});
+ const card=row(4).querySelector('.list-row'),top=card.getBoundingClientRect().top;
+ test.tableView.preserveRecordRowTop(()=>{});
+ await paint();
+ check(!space.isConnected,'The scroll event releases the spacer after alignment.');
+ test.release();await test.done;
+ check(Math.abs(card.getBoundingClientRect().top-top)<2,'Studio keeps the position that the user chose.');
+""",
             "wheel": adjust + r"""
  window.dispatchEvent(new WheelEvent('wheel',{deltaY:60}));
  scrollTo({top:240,behavior:'instant'});await paint();
@@ -2547,7 +2564,7 @@ function refreshAfterNewItem""", 1)
                 for name, steps in group.items():
                     with self.subTest(case=name):
                         self.chrome().navigate("about:blank")
-                        saved = name in ("scroll", "card", "automatic", "anchoring", "wheel")
+                        saved = name in ("scroll", "card", "automatic", "anchoring", "scroll_before_alignment", "wheel")
                         self.open_studio_review_fixture(origin, "#fixture=" + name if saved else "")
                         self.studio_review_check("const test=window.batchTest;check(!row(41),'The last row is pending.');" + steps)
 

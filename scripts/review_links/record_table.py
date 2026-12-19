@@ -499,7 +499,8 @@ const encodeIdentity=value=>value.replace(/[%\r\0]/g,character=>encodeURICompone
 const staffChipId=value=>decodeURIComponent(value.slice(staffChipPrefix.length));
 const staffChipValue=id=>staffChipPrefix+encodeIdentity(id);
 let recordSpaceAbove,recordSpaceBelow,recordScrollTop,trackedRecordRow;
-const recordScrollInputs=['wheel','touchmove','keydown'];
+let userScrollPending=false,cancelRecordRestore;
+const recordScrollInputs=['wheel','touchmove','keydown','pointerdown'];
 const recordScrollKeys=new Set(['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' ']);
 function recordSpaceHeight(space){return space?.getBoundingClientRect().height ?? 0;}
 function setRecordSpace(space,height){
@@ -514,12 +515,15 @@ function createRecordSpace(frame,above){
  return space;
 }
 function bindRecordScroll(){
- if(recordSpaceAbove || recordSpaceBelow || trackedRecordRow)
-  addEventListener('scroll',recordScrolled,{passive:true});
- else removeEventListener('scroll',recordScrolled);
+ const watching=recordSpaceAbove || recordSpaceBelow || trackedRecordRow || cancelRecordRestore;
+ if(watching) addEventListener('scroll',recordScrolled,{passive:true});
+ else{
+  removeEventListener('scroll',recordScrolled);
+  userScrollPending=false;
+ }
  for(const type of recordScrollInputs){
-  if(recordSpaceAbove) addEventListener(type,recordScrollAtLimit,{passive:true});
-  else removeEventListener(type,recordScrollAtLimit);
+  if(watching) addEventListener(type,recordScrollInput,{passive:true});
+  else removeEventListener(type,recordScrollInput);
  }
 }
 function stopTrackingRecordRow(){
@@ -538,14 +542,18 @@ function releaseRecordPosition(current){
  const target=Math.max(0,current-height);
  if(height && target!==window.scrollY) window.scrollTo({top:target,behavior:'instant'});
 }
-function recordScrolled(){
+function recordScrolled(event){
  const current=window.scrollY;
- if(current!==recordScrollTop) releaseRecordPosition(current);
+ // Motion checks also call this function. Only a scroll event consumes the input.
+ const userScroll=event && userScrollPending;
+ if(event) userScrollPending=false;
+ if(userScroll || current!==recordScrollTop){
+  if(event) cancelRecordRestore?.();
+  if(recordSpaceAbove || recordSpaceBelow || trackedRecordRow) releaseRecordPosition(current);
+ }
 }
-function recordScrollAtLimit(event){
- // Input at a scroll limit can leave the scroll position unchanged.
- const {scrollHeight,clientHeight}=document.scrollingElement;
- if(window.scrollY>0 && window.scrollY<scrollHeight-clientHeight) return;
+function recordScrollInput(event){
+ if(event.type==='pointerdown' && event.clientX<document.documentElement.clientWidth) return;
  if(event.defaultPrevented || (event.type==='wheel' && (!event.deltaY || event.ctrlKey))) return;
  if(event.type==='keydown'){
   if(!recordScrollKeys.has(event.key) || event.altKey || event.metaKey) return;
@@ -553,13 +561,18 @@ function recordScrollAtLimit(event){
   if(target?.closest('input,textarea,select,[contenteditable]:not([contenteditable="false"])') ||
      (event.key===' ' && target?.closest('button,summary,[role="button"]'))) return;
  }
- releaseRecordPosition(window.scrollY);
+ userScrollPending=true;
+ cancelRecordRestore?.();
+ // Input at a scroll limit can leave the scroll position unchanged.
+ if(!recordSpaceAbove) return;
+ const {scrollHeight,clientHeight}=document.scrollingElement;
+ if(window.scrollY<=0 || window.scrollY>=scrollHeight-clientHeight) releaseRecordPosition(window.scrollY);
 }
 function alignRecordRowTop(row,top,remainingShrink){
  const difference=row.getBoundingClientRect().top-top;
  if(!difference && !remainingShrink && !recordSpaceBelow){
-  // The browser can scroll to keep the row in place.
-  recordScrollTop=window.scrollY;
+  // The browser can anchor the row before it reports a user scroll.
+  if(!userScrollPending) recordScrollTop=window.scrollY;
   return;
  }
  const frame=row.closest('main');
@@ -608,7 +621,7 @@ function trackRecordRowDuringMotion(row,top,motions){
  });
  trackedRecordRow={row,top,observer};
  for(const {clip} of motions.values()) observer.observe(clip);
- recordScrollTop=window.scrollY;
+ if(!userScrollPending) recordScrollTop=window.scrollY;
  bindRecordScroll();
 }
 function activeChipLabels(content,selector){
