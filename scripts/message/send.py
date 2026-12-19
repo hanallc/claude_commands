@@ -1513,6 +1513,7 @@ class Options(NamedTuple):
     kept_handoff: bool = False
     peer_receipt: str = ""
     prior_copies: int = 0
+    failure_log: list[tuple[Message, datetime, Route]] | None = None
 
     @property
     def retains_body(self) -> bool:
@@ -1849,6 +1850,9 @@ def enqueue(message: Message, reason: str, at: datetime, *,
         entry["once_per_key"] = True
     with locked():
         path.parent.mkdir(parents=True, exist_ok=True)
+        if (message.once_per_key and message.key and message.key.startswith("missing-recipient:")
+                and _once_accepted_locked(message.key)):
+            return
         queues = [(path, _read_queue_rows(path))]
         if message.key is not None and isinstance(recipient, StableRecipient) and not director_group:
             for previous in path.parent.glob("*.jsonl"):
@@ -2305,6 +2309,9 @@ def log_attempt(options: Options, message: Message, result: Result, started: dat
         return
     if (result.outcome in ("failed", "refused") or isinstance(result, UncertainRelayDelivery)) and options.retains_body:
         result = result._replace(outcome="kept")
+    if options.failure_log is not None and result.outcome in ("failed", "refused"):
+        options.failure_log.append((message, started, route))
+        return
     log(message, result, started, route)
 
 
@@ -9235,7 +9242,61 @@ def _staff_accepted_skip(options: Options, owner: staff.StaffOwner, delivery_id:
     return forwarded_handoff("skipped", ONCE_ACCEPTED, wait, NO_FAILED_PUSH, "")
 
 
+def reader_address(sender: str, membership: staff.StaffSnapshot) -> str:
+    if sender.startswith((SESSION_PREFIX, CODEX_PREFIX, STAFF_PREFIX)):
+        return sender
+    member = membership.resolve_member_reference(sender)
+    return staff_queue_key(member.id) if isinstance(member, staff.StaffRow) else ""
+
+
+def keep_for_reader(target: str, sender: str, body: str, reason: str, receipt: str,
+                    membership: staff.StaffSnapshot, director: staff.StaffRow | None = None) -> Result:
+    """Give the reader one durable copy. The owner notice cannot create another notice."""
+    reader = director or staff.require_duty_holder(membership, staff.Duty.MESSAGE_OWNER_NOTICES)
+    address = staff_queue_key(reader.id)
+    key = ("missing-recipient:director:" if director else "missing-recipient:owner:") + receipt
+    text = f"Delivery to {target} from {sender} failed. {reason}\n{body}"
+    notice = Message(address, "send.py", "Delivery notice", text, key, once_per_key=True)
+    enqueue(notice, "delivery notice", now(), recipient=StableRecipient(address),
+            membership=membership, kept_after_busy=True)
+    review_hold.request_kept_delivery(reader.id)
+    return Result("kept", f"Saved the message for {address}. {reason}")
+
+
 def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
+    if (options.to == USER or options.human or options.retains_body or options.review_delivery
+            or not isinstance(options.selection, RosterLookup) or options.no_accounting):
+        return _attempt_send(options, membership=membership)
+    # A program can inherit the thread ID of the agent that started it.
+    sender = options.sender or sender_native_id(sender_stamp())
+    if reader_address(sender, membership):
+        return _attempt_send(options, membership=membership)
+    failures: list[tuple[Message, datetime, Route]] = []
+    text = body_text(options)
+    result = _attempt_send(options._replace(text=text, failure_log=failures), membership=membership)
+    if result.outcome not in ("failed", "refused"):
+        return result
+    if failures:
+        message, started, route = failures[-1]
+    else:
+        message = Message(options.to, options.sender or default_sender(), options.summary or "", text, options.key)
+        started, route = now(), NO_CLAUDE_ROUTE
+    target = resolve_staff_recipient(options.to, membership)
+    director = None
+    if isinstance(target, staff.StaffRow) and isinstance(target.parent, staff.ReportsTo):
+        director = membership.by_id(target.parent.id)
+        if director == target:
+            director = None
+    receipt = text_hash(repr((options.to, message.sender, options.key, text))) if options.once_per_key else uuid.uuid4().hex
+    try:
+        result = keep_for_reader(options.to, message.sender, text, result.detail, receipt, membership, director)
+    except staff.StaffRefused as error:
+        print(f"send.py: {error}", file=sys.stderr)
+    log(message, result, started, route)
+    return result
+
+
+def _attempt_send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
     with ExitStack() as notices, ExitStack() as delivery_access:
         origin = options.sender_origin
         if isinstance(origin, ForwardedSender) and not isinstance(origin.relay_staff, NoStaffSender):
@@ -10734,7 +10795,7 @@ def hand_off_kept(member: KeptMember, entry: QueuedMessage, receipt: str, sends:
             row = membership.by_id(staff.StaffId(target.removeprefix(STAFF_PREFIX)))
         else:
             row = membership.by_current_session(target.removeprefix(SESSION_PREFIX).removeprefix(CODEX_PREFIX))
-    if row is None or (not sends and base_kind(row.kind) != "worker"):
+    if isinstance(member, RemovedStaffMailbox) or row is None or (not sends and base_kind(row.kind) != "worker"):
         return DirectorHandoff.NO_DIRECTOR
     parent = membership.parent_of(row)
     if parent is None or parent.id == row.id:
@@ -10776,15 +10837,10 @@ def queue_delivery_notice(entry: QueuedMessage, membership: staff.StaffSnapshot,
         text += f"\nMessage: {subject}"
         if "peer_host" in entry:
             text += f"\nIf the peer refuses the transfer, recover the message from {queue_path(_saved_mailbox_key(entry))}"
-        if address in ("", "send.py", USER, target):
-            print(text, file=sys.stderr)
+        address = reader_address(address, membership)
+        if not address or address in (USER, target):
+            _ = keep_for_reader(target, entry["from"], entry["text"], reason, kept_attempt_key(entry), membership)
             return
-        if not address.startswith((SESSION_PREFIX, CODEX_PREFIX, STAFF_PREFIX)):
-            sender = resolve_staff_recipient(address, membership)
-            if not isinstance(sender, staff.StaffRow):
-                print(text, file=sys.stderr)
-                return
-            address = staff_queue_key(sender.id)
     key = "missing-recipient:" + kept_attempt_key(entry)
     if director is not None and "peer_host" in entry:
         key += ":director"
@@ -10922,6 +10978,9 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             copies = record_copy(keys, owner)
         if copies < limit:
             return EXIT["failed"]
+        if (entry["key"] or "").startswith("missing-recipient:director:"):
+            _ = keep_for_reader(entry["to"], entry["from"], entry["text"], result.detail,
+                                kept_attempt_key(entry), staff.authority_snapshot())
         park = not isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed)) and result.outcome != "pending"
         accepted = park
     elif not accepted and isinstance(result, (KeptLookupMiss, RecipientNotReached)) and bounded_socket_fault(result.detail):
@@ -10992,7 +11051,14 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                 return EXIT["failed"]
             accepted = parent is DirectorHandoff.ACCEPTED
             event = "handoff"
-        if not accepted and not exhausted:
+        if not accepted and (exhausted or isinstance(result, KeptRecipientOffline)):
+            membership = staff.authority_snapshot()
+            for item in entries:
+                _ = keep_for_reader(item["to"], item["from"], item["text"], result.detail,
+                                    kept_attempt_key(item), membership)
+            accepted = True
+            event = "handoff"
+        if not accepted:
             return EXIT["failed"]
     with locked():
         if accepted and not (entry.get("socket_reply") and event == "parked"):
@@ -11078,8 +11144,6 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage]) -> float 
                        else entry.get("sender_native_id", "unavailable"))
             if address == "unavailable":
                 address = entry["from"]
-            if not address or address in (USER, "send.py"):
-                continue
             receipt = entry.get("kept_id") or entry.get("kept_receipt")
             if not receipt:
                 continue
@@ -11089,6 +11153,13 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage]) -> float 
                 continue
             if deadline > at:
                 due.append(deadline)
+                continue
+            membership = staff.authority_snapshot()
+            address = reader_address(address, membership)
+            if not address:
+                _ = keep_for_reader(entry["to"], entry["from"], entry["text"], "The retry deadline passed.",
+                                    kept_attempt_key(entry), membership)
+                record_once(notice_key)
                 continue
             send_delay_notice(address, member.name if isinstance(member, staff.StaffRow) else member.address, entry["text"], notice_key)
             if not once_accepted(notice_key):

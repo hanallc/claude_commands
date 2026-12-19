@@ -2722,6 +2722,70 @@ class PaneWorkerMessageTests(unittest.TestCase):
                     self.assertEqual(send.pending(f"staff:{self.fixture.parent.id}"), "")
                     self.assertFalse(any(command[:2] == ("agent", "prompt") for command in world.commands))
 
+    def test_program_result_reaches_the_director_when_the_worker_has_no_holder(self) -> None:
+        worker, _, observed = self.live_codex_worker()
+        options = send.parse(["--here", "--to", worker.id, "--from", "detached-runs",
+                              "--text", "Run complete.", "--key", "detached-run:lost", "--once-per-key"])
+        with (mock.patch.object(roster, "roster", return_value=observed),
+              mock.patch.object(staff.StaffSnapshot, "parent_of", return_value=None),
+              mock.patch.object(review_hold, "start_kept_delivery")):
+            result = send.send(options)
+            self.assertEqual(result.outcome, "kept", result.detail)
+            self.assertEqual(send.send(options).outcome, "skipped")
+        entry, = send.read_queue(send.queue_path(send.staff_queue_key(self.fixture.parent.id)))
+        for part in (worker.id, "detached-runs", "worker holder is unavailable", "Run complete."):
+            self.assertIn(part, entry["text"])
+        self.assertEqual(json.loads((self.state / "log.jsonl").read_text().splitlines()[0])["outcome"], "kept")
+
+    def test_program_failure_without_a_director_reaches_the_duty_holder(self) -> None:
+        options = send.parse(["--here", "--to", "session:gone", "--from", "folder-audit", "--text", "Check the folder."])
+        with (mock.patch.object(send, "_staff_delivery_owner", return_value=send.NoStaffRecipient()),
+              mock.patch.object(staff, "require_duty_holder", return_value=self.fixture.parent) as duty,
+              mock.patch.object(review_hold, "start_kept_delivery")):
+            result = send.send(options._replace(owner_generation=1))
+        self.assertEqual(result.outcome, "kept", result.detail)
+        duty.assert_called_once_with(mock.ANY, staff.Duty.MESSAGE_OWNER_NOTICES)
+        self.assertIn("Check the folder.", send.pending(send.staff_queue_key(self.fixture.parent.id)))
+
+    def test_agent_failure_still_returns_exit_three(self) -> None:
+        options = send.parse(["--here", "--to", self.row.id, "--from", "codex:agent", "--text", "Check the folder."])
+        with mock.patch.object(send, "_staff_delivery_owner", return_value=send.NoStaffRecipient()):
+            result = send.send(options._replace(owner_generation=1))
+        self.assertEqual(send.EXIT[result.outcome], 3)
+        self.assertFalse(send.pending(send.staff_queue_key(self.fixture.parent.id)))
+
+    def test_removed_worker_at_the_deadline_reaches_the_owner(self) -> None:
+        worker = self.row
+        address = send.staff_queue_key(worker.id)
+        send.enqueue(send.Message(address, "detached-runs", "", "Run complete.", None), send.WORKER_UNCONFIRMED,
+                     send.now(), recipient=send.StableRecipient(address), kept_after_busy=True, attempted=True)
+        entry, = send.read_queue(send.queue_path(address))
+        membership = staff.StaffSnapshot(tuple(row for row in staff.snapshot().rows if row.id != worker.id))
+        deadline = datetime.fromtimestamp(entry.get("kept_notice_at", 0), timezone.utc)
+        with (mock.patch.object(send, "now", return_value=deadline),
+              mock.patch.object(staff, "authority_snapshot", return_value=membership),
+              mock.patch.object(staff, "require_duty_holder", return_value=self.fixture.parent) as duty,
+              mock.patch.object(review_hold, "start_kept_delivery"), redirect_stderr(io.StringIO())):
+            self.assertEqual(send.deliver_kept(worker.id), 0)
+        duty.assert_called_once_with(membership, staff.Duty.MESSAGE_OWNER_NOTICES)
+        self.assertFalse(send.read_queue(send.queue_path(address)))
+        self.assertIn("Run complete.", send.pending(send.staff_queue_key(self.fixture.parent.id)))
+
+    def test_late_and_missing_notices_without_a_reader_share_one_owner_copy(self) -> None:
+        membership = staff.snapshot()
+        entry = send._queue_entry(send.Message("session:gone", "detached-runs", "", "Run complete.", None),
+                                  "busy", send.now())
+        entry["kept_id"] = "notice"
+        entry["kept_notice_at"] = 1
+        with (mock.patch.object(staff, "require_duty_holder", return_value=self.fixture.parent),
+              mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(send, "send_delay_notice") as delay):
+            self.assertIsNone(send.report_late_kept(self.row, [entry]))
+            send.queue_delivery_notice(entry, membership, "no longer exists")
+        delay.assert_not_called()
+        copy, = send.read_queue(send.queue_path(send.staff_queue_key(self.fixture.parent.id)))
+        self.assertIn("Run complete.", copy["text"])
+
     def test_agent_not_running_keeps_one_result_until_the_worker_is_idle(self) -> None:
         worker, pane, observed = self.live_codex_worker()
         world = self.fixture.world

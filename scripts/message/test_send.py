@@ -3828,7 +3828,7 @@ class SendTests(SendFixture):
         self.assertFalse(review_hold.has_producer_batch(key))
         self.assertFalse(review_hold.uncertain_batch_log(key.state_path).exists())
 
-    def test_recipient_without_a_director_retains_the_unconfirmed_row_at_the_limit(self) -> None:
+    def test_recipient_without_a_director_passes_the_unconfirmed_row_to_the_owner_at_the_limit(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=2")
         self.session("recipient", "Recipient")
         member = self.staff_rows["recipient"]
@@ -3836,17 +3836,14 @@ class SendTests(SendFixture):
         send.enqueue(send.Message(owner, "fixture", "", "Read this.", None), "busy", send.now(),
                      recipient=send.StableRecipient(owner), kept_after_busy=True)
         self.outcome = send.UncertainRelayDelivery("failed", "The socket timed out.")
-        with redirect_stderr(io.StringIO()):
+        reader = self.staff_rows["supervisor"]
+        with (redirect_stderr(io.StringIO()), mock.patch.object(staff, "require_duty_holder", return_value=reader)):
             self.assertEqual(send.deliver_kept(member.id), send.EXIT["failed"])
             self.assertEqual(send.deliver_kept(member.id), 0)
-            _ = send.release_waiting_batches({})
         self.assertEqual(len(self.relayed), 2)
-        row, = self.kept_entries(member)
-        self.assertTrue(row.get("delivered_unconfirmed"))
-        self.assertTrue(row.get("kept_after_busy"))
-        self.assertEqual(send.pending(member.name), "")
-
-        self.assertEqual(sum(row.get("kept_event") == "delivered-unconfirmed" for row in self.log()), 1)
+        self.assertFalse(self.kept_entries(member))
+        notice, = self.kept_entries(reader)
+        self.assertIn("Read this.", notice["text"])
 
     def test_scan_delivers_to_a_recovered_recipient_before_the_saved_deadline(self) -> None:
         member = self.staff_rows["recipient"]
