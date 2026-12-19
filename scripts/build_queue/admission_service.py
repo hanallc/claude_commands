@@ -10632,6 +10632,7 @@ done
                 return [identity]
             item = previous.identity.item if previous is not None else None
             request = replace(request, identity=replace(identity, item=item or identity.item or records.MISSING_ITEM))
+            sent_constraints = request.constraints
             if previous is not None:
                 request = replace(request, constraints=episode_constraints(previous.constraints, request.constraints))
             elif (isinstance(folder := request.constraints.cargo_folder, placement.CargoFolder)
@@ -10644,7 +10645,8 @@ done
             if previous is None:
                 self._retire_previous_verify_wait(request)
             self._recover_abandoned_attempt(request)
-            if previous is not None and (quiet := self._quiet_repeat(previous, request, digest)) is not None:
+            if (previous is not None and sent_constraints == previous.constraints
+                    and (quiet := self._quiet_repeat(previous, request, digest)) is not None):
                 return [quiet]
             if self._needs_mac_linux_state(request):
                 setup = self._prepare_mac_linux_state()
@@ -10924,6 +10926,7 @@ done
 
         A verify client asks again with the same request and a new estimate time. The new time only moves the
         estimate expiry, so the next due pass reads the kept request. A pass at once is not needed.
+        A repeat that sends other constraints still runs a pass at once, as before.
         """
         config = self.last_usable_configuration
         published = self.published
