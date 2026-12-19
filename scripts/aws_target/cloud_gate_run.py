@@ -1083,11 +1083,13 @@ def run_cloud(repo: Path, *, mode: gate.SuiteMode, full: bool, module_time_limit
               selected: gate.AllModules | gate.TreeSelection = gate.ALL_MODULES,
               type_dirs: Sequence[str] = ()) -> cloud_gate.CloudDeclined | CloudCompleted:
     switch = attempt_launch_switch(attempt.dispatch)
+    refused = isinstance(key_refusal.read(attempt.directory), key_refusal.KeyRefused)
     if not isinstance(switch, AwsOn):
         reason = cloud_gate_off_reason(switch)
-        end_open_gates(attempt.directory, service)
+        if not refused:
+            end_open_gates(attempt.directory, service)
         return cloud_gate.CloudDeclined(reason, 'aws_closed')
-    if isinstance(key_refusal.read(attempt.directory), key_refusal.KeyRefused):
+    if refused:
         return cloud_gate.CloudDeclined(key_refusal.REFUSED_REASON, 'aws_closed')
     dispatch = attempt.dispatch
     root = Path(gate.checked_git(repo, 'rev-parse', '--path-format=absolute', '--git-path', 'cloud-gates'))

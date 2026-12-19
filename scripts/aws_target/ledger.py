@@ -7651,6 +7651,10 @@ class _GateStartInputs:
     def pricing(self) -> tuple[tuple[Path, _SpendingFileVersion | _SpendingFileMissing], ...]:
         return tuple(row for row in self.publication[1:] if self.launch_pricing is None or row[0] != self.launch_path)
 
+    def without_ledger(self) -> _GateStartInputs:
+        """Drop the ledger file version, the first publication row, for a key that reads the ledger content."""
+        return replace(self, ledger=_SpendingFileMissing(), publication=self.publication[1:])
+
     def with_launch_pricing(self, launches: _SpendingFileRead[GateLaunchHistory] | _SpendingFileMissing,
                             bookings: Sequence[GateReservation], readings: Sequence[ChargeRead],
                             now: int) -> _GateStartInputs:
@@ -8885,6 +8889,29 @@ class GateSpendingSnapshot:
 
 
 @dataclass(frozen=True)
+class _AvailabilityKey:
+    """The inputs of saved availability totals: the ledger content without heartbeats, the other files and the history."""
+
+    ledger: str
+    inputs: _GateStartInputs
+    history: _GateHistoryVersion
+
+
+def _heartbeat_free_digest(document: Mapping[str, object]) -> str:
+    """Digest the ledger without the record revision and each gate's instance_last_seen_at (L2074).
+
+    An open gate's heartbeat rewrites only these fields every few seconds, and no price or limit input reads them.
+    """
+    kept: dict[str, object] = {key: value for key, value in document.items() if key != 'revision'}
+    rows = document.get('gate_reservations')
+    if isinstance(rows, list):
+        kept['gate_reservations'] = [
+            {key: value for key, value in cast(Mapping[str, object], row).items() if key != 'instance_last_seen_at'}
+            if isinstance(row, dict) else row for row in cast(list[object], rows)]
+    return sha256(json.dumps(kept, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
 class _AvailabilityTotals:
     request: GateReservation
     until: int
@@ -8967,7 +8994,8 @@ class GateSpendingReader:
         self._ledger_rows: _LedgerRows = _LedgerRows()
         self._charge_files: dict[Path, _SpendingFileRead[_ChargeFileRead]] = {}
         self._pricing: _GatePricing = _GatePricing()
-        self._availability_totals: tuple[_GateStartInputs, _GateHistoryVersion, _AvailabilityTotals] | None = None
+        self._availability_totals: tuple[_AvailabilityKey, _AvailabilityTotals] | None = None
+        self._ledger_content: tuple[_SpendingFileVersion, str] | None = None
 
     @contextmanager
     def locked_snapshot(self) -> Generator[GateSpendingSnapshot]:
@@ -9236,11 +9264,12 @@ class GateSpendingReader:
             history_version = _GateHistoryVersion.read(history)
             if history_version is None:
                 raise SpendingInputsChanged('Cost files changed during the spending check')
+        key = _AvailabilityKey(self._ledger_content_digest(inputs.ledger), inputs.without_ledger(), history_version)
         saved = self._availability_totals
         snapshot = None
-        if (saved is not None and saved[:2] == (inputs, history_version) and saved[2].matches(request)
-                and saved[2].price_settings == saved[2].price_settings.current()):
-            projection = _GateBookingProjection(saved[2].reason(), availability_totals=saved[2])
+        if (saved is not None and saved[0] == key and saved[1].matches(request)
+                and saved[1].price_settings == saved[1].price_settings.current()):
+            projection = _GateBookingProjection(saved[1].reason(), availability_totals=saved[1])
         else:
             self._availability_totals = None
             snapshot = self.read_snapshot()
@@ -9261,8 +9290,22 @@ class GateSpendingReader:
                 self._availability_totals = None
                 raise SpendingInputsChanged('Cost files changed during the spending check')
             if isinstance(history_version.wal, _SpendingFileMissing):
-                self._availability_totals = inputs, history_version, totals
+                self._availability_totals = key, totals
         return projection.reason
+
+    def _ledger_content_digest(self, version: _SpendingFileVersion | _SpendingFileMissing) -> str:
+        """Digest the ledger of this version without its heartbeat fields; read the file only when the version changes."""
+        if isinstance(version, _SpendingFileMissing):
+            return 'missing'
+        saved = self._ledger_content
+        if saved is not None and saved[0] == version:
+            return saved[1]
+        with self._book.path.open('rb') as stream:
+            if _SpendingFileVersion.from_stat(os.fstat(stream.fileno())) != version:
+                raise SpendingInputsChanged('Cost files changed during the spending check')
+            digest = _heartbeat_free_digest(mapping(cast(object, json.loads(stream.read()))))
+        self._ledger_content = version, digest
+        return digest
 
     def recheck_start_record(self, snapshot: GateSpendingSnapshot, settings_path: Path,
                              booking: GateReservation, now: int) -> _GateBookingProjection:

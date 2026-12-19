@@ -33,8 +33,8 @@ import time
 import zlib
 from typing import Final, Literal, cast, final, get_args
 
-from scripts.aws_target import (admin_secrets, gate_box, gate_dispatch, gate_source, launch_watch, ledger, machines, run_cost,
-    s3_presign)
+from scripts.aws_target import (admin_secrets, gate_box, gate_dispatch, gate_source, key_refusal, launch_watch, ledger,
+    machines, run_cost, s3_presign)
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable, aws_error_code
 from scripts.aws_target.controller_lock import control_lock
 from scripts.aws_target.config import (AwsOn, SpotPolicy, account_settings_path, cloud_gate_launch_switch,
@@ -2924,6 +2924,9 @@ def main() -> int:
                           launch_cleanup=SERVICE_CLEANUP, start_launch_watch=launch_watch.start)
 
     if reconcile:
+        if isinstance(key_refusal.read(directory), key_refusal.KeyRefused):
+            print(key_refusal.REFUSED_REASON, file=sys.stderr)
+            return 1
         with ledger_writer(directory):
             gate_worker().reconcile()
         return 0
