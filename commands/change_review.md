@@ -543,7 +543,9 @@ It ends the row's scratch task: each scratch folder of the row stays for a manua
 It sends the row's try folder to removal (see "A folder for the user to try").
 The Producer cell stays with the row in Reviewed.
 Send a returning row and the user's words to its Producer staff id.
-Read its current session from the staff record at send time.
+The Producer cell can name a unit, a showrunner, or a producer.
+Read the current session from the staff record at send time.
+If a producer has no current session, keep the row unrouted.
 An empty Producer cell belongs to the list's showrunner.
 The fix returns as a new row.
 

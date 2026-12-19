@@ -28,6 +28,7 @@ from scripts.copies import copies
 from scripts.direct import progress_history
 from scripts.lib import build_folders
 from scripts.lib.build_steps import GATE_RESULT_UNKNOWN_STATUS, MAC_LINUX_PRELAUNCH_REFUSED_STATUS, TYPE_CHECK_BRANCH
+from scripts.production.nightly_test_support import nightly_gate
 from scripts.production import change_review, gate, nightly_run, nightly_schedule, staff, showrunners
 from scripts.production.staff_test_support import isolated_staff_file, fixture_member
 from scripts.production.gate_modules import GateRefused
@@ -1248,7 +1249,7 @@ class NightlyPushTests(unittest.TestCase):
     def test_hand_type_check_on_main_sends_no_notices_or_result(self) -> None:
         run, _ = self.type_failure()
         with (self.execution(run) as sent, mock.patch.object(showrunners, "send_to_address") as author,
-              redirect_stdout(io.StringIO())):
+              nightly_gate(), redirect_stdout(io.StringIO())):
             self.assertEqual(gate.main(["--types-only", "--repo", str(self.root),
                                         "--merge-branch", TYPE_CHECK_BRANCH, "--production", "sdlc"]), 1)
             cast(mock.MagicMock, gate.run_gate_suites).assert_called_once()
@@ -1429,6 +1430,31 @@ class NightlyPushTests(unittest.TestCase):
         self.assertNotIn("full-required marker exists", message)
         sent.assert_not_called()
         self.assertFalse((self.root / "state/nightly-red").exists())
+
+    def test_types_only_requires_a_live_nightly_process_even_with_reporting(self) -> None:
+        from scripts.lib import process_stop
+
+        for pid in ("", "invalid", "999999999", str(os.getpid())):
+            with (self.subTest(pid=pid), mock.patch.object(gate, "is_gate_guest", return_value=False),
+                  mock.patch.dict(os.environ, COPIES_RUN_PID=pid, GATE_GUEST_PARENT_PID=str(os.getpid())),
+                  mock.patch.object(process_stop, "cgroup_path", return_value=Path("/claude-nightly.service/other")
+                                    if pid == str(os.getpid()) else Path("/fixture/claude-nightly.service")),
+                  redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as stop):
+                _ = gate.main(["--types-only", "--nightly-report", "--merge-branch", "main"])
+            self.assertEqual(stop.exception.code, 2)
+            self.assertIn(nightly_run.TYPE_CHECK_REFUSAL, errors.getvalue())
+
+    def test_guest_type_check_needs_no_controller_process(self) -> None:
+        from scripts.lib import process_stop
+
+        with (mock.patch.dict(os.environ, BUILDLOG_PLACEMENT_FILE="fixture"),
+              mock.patch.object(gate, "is_gate_guest", return_value=True),
+              mock.patch.object(process_stop, "cgroup_path") as cgroup,
+              mock.patch.object(gate, "type_check", return_value=0) as check):
+            _ = os.environ.pop("COPIES_RUN_PID", None)
+            self.assertEqual(gate.main(["--types-only", "--merge-branch", "main"]), 0)
+            check.assert_called_once()
+            cgroup.assert_not_called()
 
     def test_types_only_refuses_test_options_and_nightly_reporting_needs_a_branch(self) -> None:
         for arguments, error in (

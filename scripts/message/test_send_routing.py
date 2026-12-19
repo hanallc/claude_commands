@@ -3281,6 +3281,25 @@ class PaneWorkerMessageTests(unittest.TestCase):
             with self.subTest(stop=stop):
                 self.check_legacy_worker_prompt_recovery(stop)
 
+    def test_legacy_worker_scan_stops_at_the_receipt_deadline(self) -> None:
+        from scripts.lib import operation_deadline
+        from scripts.production import worker_admission
+
+        target = send.LegacyWorkerPaneTarget(worker=str(self.row.id), session=str(self.row.current_session))
+        interval = review_hold.batch_retry_seconds()
+        elapsed = 0.0
+
+        def slow_records(*_args: object) -> Iterator[str]:
+            nonlocal elapsed
+            elapsed = interval
+            yield "user:\nUnrelated report."
+            self.fail("The scan read another record after the deadline.")
+
+        with (mock.patch.object(send.time, "monotonic", side_effect=lambda: elapsed),
+              mock.patch.object(worker_admission, "transcript_entries", side_effect=slow_records),
+              operation_deadline.within(interval), self.assertRaises(TimeoutError)):
+            _ = send.legacy_worker_prompt_received("producer-batch:slow", target)
+
     def check_legacy_worker_prompt_recovery(self, stop: str) -> None:
         from scripts.production import worker_admission
 

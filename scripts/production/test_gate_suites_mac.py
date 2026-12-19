@@ -938,7 +938,7 @@ class GateRouteSuitesTests(GateSuitesFixture):
         jobs = (gate.GateJobResult("lib", "test_first.py", 1, 1, "first failure"),
                 gate.GateJobResult("lib", "test_second.py", 2, 1, "second failure"),
                 gate.GateJobResult("hooks", "test_first.py", 0, 1, "passed job"))
-        result = mac_linux.MacLinuxGateRun(jobs, 3, 0, bundle_bytes=10, bundle_form=mac_linux.BundleForm.FIRST,
+        result = mac_linux.MacLinuxGateRun(jobs, 3, 0, max_jobs=2, bundle_bytes=10, bundle_form=mac_linux.BundleForm.FIRST,
                                           bundle_reason=mac_linux.BundleReason.FIRST_RUN, module_skips={})
         with (mock.patch.dict(os.environ, {"BUILDLOG_PLACEMENT_FILE": str(path)}),
               mock.patch.object(mac_linux, "route", return_value=result) as guest,

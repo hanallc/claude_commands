@@ -202,7 +202,7 @@ class KillActionTests(unittest.TestCase):
         _ = (proc / "cgroup").write_text("0::/app.slice/app-agents.slice/test.scope\n")
         self.assertEqual(kill_action.outside_stop_route(run, queued.recipient), kill_action.OutsideCommandTree())
 
-        def current_targets() -> dict[str, kill_action.OutsideKillTarget]:
+        def current_targets(_reads: kill_action.LiveReads) -> dict[str, kill_action.OutsideKillTarget]:
             route = kill_action.outside_stop_route(run, queued.recipient)
             if isinstance(route, kill_action.NoStopRoute):
                 return {}
@@ -476,7 +476,7 @@ class KillActionTests(unittest.TestCase):
         run = kill_action.OutsideKillCandidate(810, "200", "test.py")
         target = kill_action.OutsideKillTarget(run, kill_action.OutsideCommandTree(), staff.StaffId("fixture"),
                                                "test, worker", "test", "worker")
-        actions = kill_action.KillActions(self.root, lambda: {run.reference: target})
+        actions = kill_action.KillActions(self.root, lambda _: {run.reference: target})
         record = self.root / ".review-link-build-kill" / f"{run.reference}.json"
         expected = tuple(process_stop.ProcessLifetime(pid, observed[pid].start) for pid in (812, 813, 810))
 
@@ -564,7 +564,7 @@ class KillActionTests(unittest.TestCase):
         self.assertEqual(route, kill_action.OutsideCommandTree())
         assert isinstance(route, kill_action.OutsideCommandTree)
         target = kill_action.OutsideKillTarget(run, route, recipient, "test, worker", "test", "worker")
-        actions = kill_action.KillActions(self.root, lambda: {run.reference: target})
+        actions = kill_action.KillActions(self.root, lambda _: {run.reference: target})
         delivered: list[str] = []
 
         def deliver(action: kill_action.SavedKillAction) -> kill_action.DeliveryState:
@@ -742,7 +742,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         other_run = replace(run, row_pid=18)
         other_target = replace(target, candidate=other_run)
         targets = {run.reference: target, other_run.reference: other_target}
-        actions = kill_action.KillActions(self.root, lambda: targets)
+        actions = kill_action.KillActions(self.root, lambda _: targets)
         record = self.root / ".review-link-build-kill" / f"{run.reference}.json"
 
         def stop(service: kill_action.KillActions, reference: str) -> int | None:
@@ -759,7 +759,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             legacy_result = cast(dict[str, object], legacy["result"])
             _ = legacy_result.pop("kill_number", None)
             _ = record.write_text(json.dumps(legacy))
-            resumed = kill_action.KillActions(self.root, lambda: targets)
+            resumed = kill_action.KillActions(self.root, lambda _: targets)
             resumed.resume()
             _, (old_result,) = resumed.options(15)
             after_legacy = stop(resumed, run.reference)
@@ -793,7 +793,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
                 write_process(kill_action.PROC, 918, parent=run.row_pid, start="200")
                 _ = (kill_action.PROC / "918/cmdline").write_bytes(b"python3\0-m\0unittest\0")
 
-        actions = kill_action.KillActions(self.root, lambda: {run.reference: target})
+        actions = kill_action.KillActions(self.root, lambda _: {run.reference: target})
         with (patch.object(kill_action, "live_targets", return_value={}),
               patch.object(detached_runs, "_scope_stop_graces", return_value=(0.0, 0.0)),
               patch.object(detached_runs, "stop_command", wraps=detached_runs.stop_command) as stop,
@@ -1754,6 +1754,21 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             _ = self.enterContext(context)
         return target, table, member_scope
 
+    def test_one_kill_options_request_reads_the_queue_the_staff_rows_and_the_processes_once(self) -> None:
+        # List 2801: each target source read the whole admission view and the staff rows again.
+        target, _, _ = self.scoped_target()
+
+        def outside(reads: kill_action.LiveReads) -> dict[str, kill_action.OutsideKillTarget]:
+            _ = (reads.view, reads.members, reads.processes)
+            return {}
+
+        with (patch.object(admission_client, "view", wraps=admission_client.view) as view,
+              patch.object(staff, "snapshot", wraps=staff.snapshot) as members,
+              patch.object(memory_admit, "process_table", wraps=memory_admit.process_table) as processes):
+            offers, _ = kill_action.KillActions(self.root, outside).options(15)
+        self.assertEqual(list(offers), [target.candidate.reference])
+        self.assertEqual((view.call_count, members.call_count, processes.call_count), (1, 1, 1))
+
     def test_detached_route_matches_the_saved_slice_for_a_step_scope(self) -> None:
         target, table, member_scope = self.scoped_target()
         run, route = target.candidate, target.route
@@ -1950,8 +1965,8 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         _ = events.write_text("populated 1\n")
         _ = write_config_fixture(self.root / "shutdown.conf", "stop_grace_seconds=2\nkill_grace_seconds=5")
         actions = kill_action.KillActions(self.root)
-        (reference,) = kill_action.live_targets()
-        offered = kill_action.live_targets()[reference]
+        (reference,) = kill_action.live_targets(kill_action.LiveReads())
+        offered = kill_action.live_targets(kill_action.LiveReads())[reference]
         assert isinstance(offered, kill_action.KillTarget)
         self.assertEqual((offered.route, offered.recipient, offered.recipient_role),
                          (target.route, target.recipient, "unit director"))
@@ -2003,7 +2018,7 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
             self.assertEqual(pending["stop"], kill_action.StopState.STOPPING)
             stop.assert_called_once_with(route.run_slice, 2, 5)
             send.assert_not_called()
-            current = kill_action.live_targets()[reference]
+            current = kill_action.live_targets(kill_action.LiveReads())[reference]
             assert isinstance(current, kill_action.KillTarget)
             self.assertEqual(self.saved_action(current).remote_claims, (claim,))
 
@@ -2019,8 +2034,8 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         self.assertEqual(actions.options(15), ({}, []))
         self.write_run(target, command=["bash", "/fixture/verify.sh", "lint", "+", "test"])
 
-        (reference,) = kill_action.live_targets()
-        offered_call = kill_action.live_targets()[reference]
+        (reference,) = kill_action.live_targets(kill_action.LiveReads())
+        offered_call = kill_action.live_targets(kill_action.LiveReads())[reference]
         assert isinstance(offered_call, kill_action.KillTarget)
         initial, _ = actions.options(15)
         step_shell = table.pop(run.holder_pid).parent
@@ -2218,7 +2233,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         run = kill_action.OutsideKillCandidate(route.group, route.started, "test.py")
         target = kill_action.OutsideKillTarget(run, route, queued.recipient, queued.starter,
                                                queued.recipient_name, queued.recipient_role)
-        actions = kill_action.KillActions(self.root, lambda: {run.reference: target})
+        actions = kill_action.KillActions(self.root, lambda _: {run.reference: target})
 
         def term(_directory: int, run_slice: process_stop.RunSliceIdentity) -> None:
             self.assertEqual(run_slice, route.run_slice)
@@ -2424,7 +2439,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
                       patch.object(staff, "snapshot", return_value=snapshot),
                       patch.object(memory_admit, "process_table", return_value={}),
                       patch.object(kill_action, "stop_route", return_value=route)):
-                    (target,) = kill_action.live_targets().values()
+                    (target,) = kill_action.live_targets(kill_action.LiveReads()).values()
                 self.assertEqual(target.recipient, caller.id)
                 self.assertEqual(target.starter, f"current name, a {'unit director' if kind == 'unit' else kind}")
 
@@ -2519,7 +2534,7 @@ with (patch.object(process_stop, "CGROUP_ROOT", Path(sys.argv[2]).parent.parent 
         reference = target.candidate.reference
         actions = kill_action.KillActions(self.root)
 
-        def finish() -> dict[str, kill_action.KillTarget]:
+        def finish(_reads: kill_action.LiveReads) -> dict[str, kill_action.KillTarget]:
             self.finish_run(target)
             return {}
 

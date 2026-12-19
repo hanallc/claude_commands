@@ -23,7 +23,9 @@ from scripts.lib.release_waiter import LocalReleaseEvents
 from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, mac_linux_and_natedev_request
 from scripts.build_queue.queue_fixture import write_process
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.production.nightly_test_support import nightly_gate
 from scripts.production import checkpoint_gate, gate
+from scripts.production.gate_modules import GateRefused
 from scripts.build_queue.step_estimator import read_measures
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.copies import caller_env
@@ -68,21 +70,28 @@ class MergeGateSuitesTests(MergeGateSuitesFixture):
         def read_memory(roots: set[int]) -> dict[int, float]:
             return dict.fromkeys(roots, 6144.0)
 
-        cases = (gate.WholeMachine(), gate.WholeMachine(module_memory_stop=gate.BoxModuleMemoryStop(8)))
-        for index, machine in enumerate(cases):
-            with self.subTest(machine=machine):
+        cases = ((gate.WholeMachine(), 2, 1.0),
+                 (gate.WholeMachine(module_memory_stop=gate.BoxModuleMemoryStop(8)), 2, 1.0),
+                 (gate.WholeMachine(), 1, 2.0),
+                 (gate.WholeMachine(), 2, 1.25))
+        config = Path(self.environment["CONF_DIR"]) / "gate.conf"
+        for index, (machine, cpus, factor) in enumerate(cases):
+            with self.subTest(machine=machine, cpus=cpus, factor=factor):
                 if index:
                     self.restore_fixture(("lib",))
+                _ = write_config_fixture(config, f"whole_machine_jobs_per_cpu={factor}")
                 self.write(self.state / "barrier", "two")
                 output = io.StringIO()
                 with (mock.patch.dict(os.environ, self.environment),
-                      mock.patch.object(os, "cpu_count", return_value=2),
+                      mock.patch.object(os, "cpu_count", return_value=cpus),
+                      mock.patch.object(gate, "whole_machine_memory_mib", return_value=32768),
+                      mock.patch.object(gate, "SampledRSSAdmission", wraps=gate.SampledRSSAdmission) as admission,
                       mock.patch.object(os, "getloadavg", side_effect=[(1.25, 4.0, 5.0), (2.5, 6.0, 7.0)]),
                       mock.patch.object(gate, "typecheck_python", return_value=Path(sys.executable)),
                       mock.patch.object(gate, "process_memory_mib", side_effect=read_memory),
                       contextlib.ExitStack() as blocked, contextlib.redirect_stdout(output)):
                     for name in ("BuildHoldWait", "gate_reservation", "shared_cpu_pool",
-                                 "gate_memory_limit_gib", "SampledRSSAdmission",
+                                 "gate_memory_limit_gib",
                                  "PassedTreeLedger", "clean_test_tree"):
                         _ = blocked.enter_context(mock.patch.object(gate, name, side_effect=AssertionError(name)))
                     for name in ("queue_place", "suite_scope_prefix"):
@@ -90,6 +99,11 @@ class MergeGateSuitesTests(MergeGateSuitesFixture):
                     run = gate.run_suites(self.checkout, type_dirs=("scripts",), max_running_jobs=1, machine=machine)
                 self.assertTrue(run.passed, output.getvalue())
                 self.assertEqual(len(run.jobs), 3)
+                if factor == 1.0:
+                    admission.assert_not_called()
+                else:
+                    admission.assert_called_once_with(32768)
+                self.assertIn(f"whole machine, {cpus} CPUs", output.getvalue())
                 self.assertIn("at most 2 modules at once", output.getvalue())
                 self.assertIn("One-minute load: start=1.25 max=2.50 end=2.50", output.getvalue())
                 active: set[int] = set()
@@ -105,6 +119,11 @@ class MergeGateSuitesTests(MergeGateSuitesFixture):
                 self.assertFalse(any(call["tool"] in ("systemd-run", "ssh") for call in self.calls()))
                 for job in run.jobs:
                     self.assertIn(f"{job.suite}/{job.module} exit=0 seconds=", output.getvalue())
+
+        _ = write_config_fixture(config, "whole_machine_jobs_per_cpu=0.9")
+        with (mock.patch.dict(os.environ, self.environment),
+              self.assertRaisesRegex(GateRefused, "whole_machine_jobs_per_cpu='0.9'")):
+            _ = gate.run_suites(self.checkout, machine=gate.WholeMachine())
 
     @gate_suites("hooks")
     def test_whole_machine_does_not_rerun_a_failed_module(self) -> None:
@@ -414,6 +433,7 @@ write_process(Path(os.environ["BUILDLOG_PROC"]), os.getpid(), parent=os.getppid(
         ):
             output = io.StringIO()
             with (self.subTest(arguments=arguments), mock.patch.dict(os.environ, environment, clear=True),
+                  nightly_gate() if "--types-only" in arguments else contextlib.nullcontext(),
                   mock.patch.object(caller_env, "take_prepared_gate_handoff", return_value=True),
                   mock.patch.object(gate, "nightly_owner", return_value="fixture"),
                   contextlib.redirect_stdout(output), contextlib.redirect_stderr(output)):

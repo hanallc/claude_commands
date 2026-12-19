@@ -1800,10 +1800,15 @@ def _schedule_pending(key: BatchRecipientKey, state: RecipientBatchState, at: fl
         return state
     if state.reservations:
         retry = at + batch_retry_seconds()
-        release = _release_time(state) if state.wait is BatchWait.DIRECTOR else NoReservedMessageBatch.EMPTY
+        release = _release_time(state)
         if isinstance(release, ProducerReleaseTime) and release.epoch > at:
-            state = _schedule(key, state, release, for_open_batch=True)
-        return _schedule(key, state, ProducerReleaseTime(retry))
+            if state.wait is BatchWait.DIRECTOR:
+                state = _schedule(key, state, release, for_open_batch=True)
+            else:
+                retry = min(retry, release.epoch)
+        elapsed = (state.wait is not BatchWait.DIRECTOR and isinstance(state.timer, ScheduledProducerTimer)
+                   and state.timer.release.epoch <= at)
+        return _schedule(key, state, ProducerReleaseTime(retry), replace_active=elapsed)
     if state.ready or _pause_transfer_needs_recovery(key, state):
         return _schedule(key, state, ProducerReleaseTime(at))
     release = _release_time(state)
@@ -2023,6 +2028,8 @@ def producer_timer_fired(key: BatchRecipientKey, unit: str) -> bool:
                 and not _pause_transfer_needs_recovery(key, state)):
             release = _release_time(state)
             if isinstance(release, ProducerReleaseTime) and release.epoch > at and not state.ready:
+                if state.reservations:
+                    release = ProducerReleaseTime(min(release.epoch, at + batch_retry_seconds()))
                 _ = _schedule(key, state, release, replace_active=True)
                 return not director
         if not is_retry_timer:
@@ -2173,6 +2180,11 @@ def keep_producer_message(key: BatchRecipientKey, message: ReviewMessage, *,
         return reported
 
 
+def reservation_snapshot(key: BatchRecipientKey) -> RecipientBatchState:
+    """Read the atomic snapshot without waiting for the busy owner."""
+    return _read_state(key.state_path)
+
+
 def reserved_batch(key: BatchRecipientKey) -> ReservedMessageBatch | NoReservedMessageBatch:
     with _locked(key.state_path):
         reservations = _read_state(key.state_path).reservations
@@ -2299,7 +2311,8 @@ def reserve_producer_batch(key: BatchRecipientKey, at: float, *,
                 _ = _schedule_pending(key, state, at)
             return reserved
         if not state.messages or not (force or _ready(state, at)):
-            _ = _schedule_pending(key, state, at, schedule=schedule)
+            if not attempted:
+                _ = _schedule_pending(key, state, at, schedule=schedule)
             return NoReservedMessageBatch.EMPTY
         urgent_id = urgent_id or next((item.message_id for item in reversed(state.messages)
                                        if item.text.startswith(URGENT_PREFIX)), "")
