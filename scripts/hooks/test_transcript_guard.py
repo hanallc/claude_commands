@@ -119,6 +119,26 @@ class TranscriptGuardTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(self.bash(command), "")
 
+    def test_codex_patch_refuses_each_change_to_a_conversation_file(self) -> None:
+        path = f"~/.claude/projects/{PROJECT}/session.jsonl"
+        for header in ("Add File", "Update File", "Delete File"):
+            with self.subTest(header=header):
+                patch = f"*** Begin Patch\n*** {header}: {path}\n+x\n*** End Patch\n"
+                self.assertIn("conversation file", self.refusal("apply_patch", command=patch))
+        moved = f"*** Begin Patch\n*** Update File: /tmp/a.jsonl\n*** Move to: {path}\n*** End Patch\n"
+        self.assertNotEqual(self.refusal("apply_patch", command=moved), "")
+        self.assertNotEqual(self.refusal("apply_patch", self.folder, command="*** Add File: session.jsonl\n+x\n"), "")
+
+    def test_codex_patch_allows_memory_and_other_files(self) -> None:
+        for path in (str(self.memory), str(self.home / "notes.jsonl")):
+            with self.subTest(path=path):
+                self.assertEqual(self.refusal("apply_patch", command=f"*** Update File: {path}\n+x\n"), "")
+
+    def test_codex_shell_word_list_and_workdir_are_read(self) -> None:
+        payload = {"tool_name": "Bash", "cwd": str(self.home),
+                   "tool_input": {"command": ["bash", "-lc", "rm session.jsonl"], "workdir": str(self.folder)}}
+        self.assertNotEqual(transcript_guard.refusal(json.dumps(payload)), "")
+
     def test_other_tools_and_unreadable_payloads_pass(self) -> None:
         self.assertEqual(self.refusal("Read", file_path=str(self.conversation)), "")
         self.assertEqual(transcript_guard.refusal("not json"), "")
