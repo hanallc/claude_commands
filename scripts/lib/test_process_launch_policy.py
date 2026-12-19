@@ -79,20 +79,21 @@ ALLOWED_LAUNCHES = (
 
 def bare_launches(path: str, tree: ast.Module) -> list[tuple[LaunchSite, int]]:
     nodes = module_nodes(tree)
-    parents: dict[ast.AST, ast.AST] | None = None
+    calls: list[ast.Call] = []
     os_modules = {"os"}
     os_calls: dict[str, str] = {}
     for node in nodes:
-        if isinstance(node, ast.Import):
+        if isinstance(node, ast.Call):
+            calls.append(node)
+        elif isinstance(node, ast.Import):
             os_modules.update(alias.asname or alias.name for alias in node.names if alias.name == "os")
         elif isinstance(node, ast.ImportFrom) and node.module == "os":
             os_calls.update((alias.asname or alias.name, alias.name) for alias in node.names
                             if alias.name in {"fork", "setsid"})
 
     launches: list[tuple[LaunchSite, int]] = []
-    for call in nodes:
-        if not isinstance(call, ast.Call):
-            continue
+    parents: dict[ast.AST, ast.AST] | None = None
+    for call in calls:
         function = call.func
         os_call = ""
         if isinstance(function, ast.Name):
@@ -159,6 +160,14 @@ class LaunchScannerTests(unittest.TestCase):
 
 
 class ProcessLaunchPolicyTests(unittest.TestCase):
+    def test_aliases_in_nested_functions(self) -> None:
+        tree = ast.parse("def outer():\n    async def inner():\n        spawn()\n        system.setsid()\n"
+                         + "from os import fork as spawn\nimport os as system")
+        self.assertEqual(bare_launches("fixture.py", tree), [
+            (LaunchSite("fixture.py", "inner", "os.fork"), 3),
+            (LaunchSite("fixture.py", "inner", "os.setsid"), 4),
+        ])
+
     @repository_scan()
     def test_isolated_test_launches_have_a_guardian(self) -> None:
         scripts = Path(__file__).resolve().parents[1]

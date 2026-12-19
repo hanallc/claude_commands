@@ -34,6 +34,7 @@ from scripts.backup import state_backup, state_backup_peer
 from scripts.backup.state_backup import ALERT_KEY, READ_BLOCK_SIZE, LastBackup, checksum_path
 from scripts.direct import pass_record, phase_reservation, progress_history
 from scripts.herdr import pane_reader, herdr, worker_panes
+from scripts.lib.fork_test_support import forked_main
 from scripts.lib.atomic_file import AtomicPublicationFailed, prepared_replacement
 from scripts.production import showrunners, staff, worker
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE
@@ -760,10 +761,20 @@ os.execvp("mv", sys.argv)
             fields["frozen_main_agent"] = {"family": reviewer.ownership.family, "model": "saved-director-model", "effort": "low"}
         pass_record.write_state(run, fields)
 
+    def fork_peer(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        def run() -> int:
+            with open(os.devnull) as stream:
+                _ = os.dup2(stream.fileno(), 0)
+                sys.stdin = stream
+                return state_backup_peer.main(list(arguments))
+
+        return forked_main(run, [str(PEER_TOOL), *arguments], self.env, self.root, timeout=20)
+
     def export_fixture(self, source: Path, rows: tuple[staff.StaffRow, ...],
-                       work_order: str = "phases/3/work-order.md") -> subprocess.CompletedProcess[str]:
+                       work_order: str = "phases/3/work-order.md", *, fork: bool = False) -> subprocess.CompletedProcess[str]:
         selectors = [argument for row in rows for argument in ("--member", row.id)]
-        return self.command_line("peer-export", "--run", str(source), *selectors, "--work-order", work_order)
+        run = self.fork_peer if fork else self.command_line
+        return run("peer-export", "--run", str(source), *selectors, "--work-order", work_order)
 
     def test_peer_restore_preserves_final_review_bytes_for_both_native_families(self) -> None:
         self.use_private_recovery_config()
@@ -2436,14 +2447,14 @@ if path := os.environ.get("FIXTURE_CODEX_TRANSCRIPT"):
                 proof = state.ACCEPTED if name == "expired" else state.PREPARED
                 self.recorder_fixture(source, unit, reviewer, key, True, proof)
                 self.recorder_fixture(target, unit, reviewer, key, False, proof)
-                exported = self.export_fixture(source, rows)
+                exported = self.export_fixture(source, rows, fork=True)
                 self.assertEqual(exported.returncode, 0, exported.stderr)
                 if name == "newer":
                     reviewer = replace(reviewer, ownership=staff.RecordedOwnership(2, "claude", "natedev"))
                 _ = self.save_recovery_staff((*rows[:-1], self.reviewer_with_evidence(reviewer, completion, current)))
                 for _attempt in range(2):
-                    result = self.command_line("peer-restore", str(self.peer_archive(number)), "--into", str(target),
-                                               "--completion-id", completion)
+                    result = self.fork_peer("peer-restore", str(self.peer_archive(number)), "--into", str(target),
+                                            "--completion-id", completion)
                     self.assertEqual(result.returncode, status, result.stderr)
                     restored = pass_record.read_state(target, resolve_staff=False)
                     passed = pass_record.pass_slots(restored)["review"]
@@ -2469,8 +2480,8 @@ if path := os.environ.get("FIXTURE_CODEX_TRANSCRIPT"):
                 _ = self.save_recovery_staff((*rows[:-1], live_parent, live_unit, live))
                 before = record.read_bytes()
                 previous = pass_record.state_path(target).read_bytes()
-                refused = self.command_line("peer-restore", str(self.peer_archive(number)), "--into", str(target),
-                                            "--completion-id", completion)
+                refused = self.fork_peer("peer-restore", str(self.peer_archive(number)), "--into", str(target),
+                                         "--completion-id", completion)
                 self.assertEqual(refused.returncode, 1, refused.stderr)
                 self.assertIn("no continuing test role", refused.stderr)
                 self.assertEqual(record.read_bytes(), before)
