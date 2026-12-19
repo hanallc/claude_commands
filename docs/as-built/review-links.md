@@ -3506,6 +3506,7 @@ Each tab shows a picture with the name and the item count on it. A click filters
 The counts change with the Owner, Show and words filters.
 
 `studio_avatar_root` in `config/review_links.conf` names the picture folder.
+A relative path is in the document folder of the List producer (`page.list.owner`); an absolute or `~` path is used as it is.
 The All tab reads the folder `all`. A producer tab reads the folder named by its staff ID.
 A picture has three files: `NN-64.webp`, `NN-128.webp` and `NN-256.webp`.
 Each render lists each folder and picks one picture number at random for each tab. The page does not read `index.json`.

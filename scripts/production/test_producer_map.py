@@ -57,7 +57,7 @@ class ProducerMapTests(StaffTestCase):
 
     def rows(self, *pairs: tuple[staff.StaffRow, staff.StaffId]) -> None:
         _ = self.config.write_text(HEADER + "".join(
-            f"{member.id} = {producer}  {producer_map_rows.name_comment(member.id, producer)}\n"
+            f"{member.id} = {producer}\n"
             for member, producer in pairs), encoding="utf-8")
 
     def producer(self, member: staff.StaffRow) -> staff.StaffRow | producer_map.NoProducer:
@@ -76,7 +76,7 @@ class ProducerMapTests(StaffTestCase):
         def save(arguments: list[str]) -> int:
             calls.append(arguments)
             text = self.config.read_text(encoding="utf-8")
-            _ = self.config.write_text(waiting_rows.named_row(text, arguments[1], arguments[2], "# fixture"),
+            _ = self.config.write_text(waiting_rows.named_row(text, arguments[1], arguments[2]),
                                        encoding="utf-8")
             print("live now: tune detail")
             return 0
@@ -135,14 +135,20 @@ class ProducerMapTests(StaffTestCase):
         self.assertEqual(self.set_by(self.models), self.models)
 
     def test_a_row_names_an_active_showrunner_or_unit_and_an_active_producer(self) -> None:
-        self.assertEqual(producer_map_rows.checked_comment(self.models.id, self.bob.id), "# models = bob")
-        self.assertEqual(producer_map_rows.checked_comment(self.spacetime.id, self.dwight.id), "# spacetime = dwight")
+        producer_map_rows.check_row(self.models.id, self.bob.id)
+        producer_map_rows.check_row(self.spacetime.id, self.dwight.id)
         for key, value in ((self.dwight.id, self.bob.id), (self.models.id, self.spacetime.id),
                            ("models", self.bob.id), (self.models.id, "bob")):
             with self.subTest(key=key, value=value), self.assertRaises(conf.Unusable):
-                _ = producer_map_rows.checked_comment(key, value)
-        unknown = "00000000-0000-4000-8000-000000000000"
-        self.assertEqual(producer_map_rows.name_comment(self.models.id, unknown), f"# models = {unknown}")
+                producer_map_rows.check_row(key, value)
+
+    def test_a_saved_row_holds_staff_ids_and_no_name(self) -> None:
+        # List 3019: a rename must change no config line, so a row holds no name comment.
+        text = f"{HEADER}{self.models.id} = {self.bob.id}  # models = bob\n"
+        self.assertEqual(waiting_rows.named_row(text, self.models.id, self.dwight.id),
+                         f"{HEADER}{self.models.id} = {self.dwight.id}\n")
+        self.assertEqual(waiting_rows.named_row(HEADER, self.spacetime.id, self.dwight.id),
+                         f"{HEADER}{self.spacetime.id} = {self.dwight.id}\n")
 
     def test_a_unit_names_its_own_showrunner(self) -> None:
         members = staff.snapshot()
@@ -200,8 +206,7 @@ class ProducerMapTests(StaffTestCase):
         producer = fixture_member("test_producer", name="i1716-map-producer")
         runner = fixture_member("test_showrunner", name="i1716-map-runner")
         unit = fixture_member("test_unit", name="i1716-map-unit", parent=runner.id)
-        self.assertEqual(producer_map_rows.checked_comment(unit.id, producer.id),
-                         "# i1716-map-unit = i1716-map-producer")
+        producer_map_rows.check_row(unit.id, producer.id)
         calls, output = self.set_rows(unit.id, producer.id, "--unit-only", "--user-words", "Use the test producer.")
         self.assertEqual([call[1] for call in calls], [unit.id])
         self.assertEqual(output, "Saved: i1716-map-unit = i1716-map-producer.\n")
@@ -209,7 +214,7 @@ class ProducerMapTests(StaffTestCase):
         self.assertIs(self.producer(runner), producer_map.NO_ROW)
         for member, target in ((self.models, producer), (unit, self.dwight)):
             with self.subTest(member=member.name, target=target.name), self.assertRaises(conf.Unusable):
-                _ = producer_map_rows.checked_comment(member.id, target.id)
+                producer_map_rows.check_row(member.id, target.id)
 
     def test_unit_only_needs_a_unit_and_an_unknown_producer_is_refused(self) -> None:
         with mock.patch.object(tune, "main", return_value=0) as change:
