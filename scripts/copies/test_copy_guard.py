@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 from collections.abc import Sequence
 from dataclasses import dataclass
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ from uuid import uuid4
 
 from scripts.copies import copies, copy_guard, shell_syntax
 from scripts.lib import build_folders_test_support, conf, conf_fixture
+from scripts.lib.fork_test_support import forked_main
 from scripts.production.cli_fixture import ImmutableGitSeed
 
 
@@ -1370,13 +1372,23 @@ git_at(repo, "show", "clone")
                     self.assertNotIn("copies.py", message)
 
     def test_recorded_agent_commands_and_semantic_boundaries_have_exact_outcomes(self) -> None:
+        launched: set[tuple[str, bool]] = set()
         for case in repair_policy_cases():
             with self.subTest(case=case.name, provenance=case.provenance):
                 payload = json.dumps({
                     "tool_name": "Bash", "tool_input": {"command": case.command}, "cwd": str(self.root)})
                 if case.provenance in {"generated heredoc inspection", "completed shell inspection"}:
-                    result = subprocess.run([sys.executable, copy_guard.__file__], input=payload, text=True,
-                                            capture_output=True, check=False, timeout=10)
+                    launch = (case.provenance, bool(case.expected))
+                    if launch not in launched:
+                        result = subprocess.run([sys.executable, copy_guard.__file__], input=payload, text=True,
+                                                capture_output=True, check=False, timeout=10)
+                        launched.add(launch)
+                    else:
+                        def run_hook() -> None:
+                            sys.stdin = StringIO(payload)
+                            copy_guard.main()
+
+                        result = forked_main(run_hook, [copy_guard.__file__], os.environ.copy(), Path.cwd(), timeout=10)
                     self.assertEqual(result.returncode, 2 if case.expected else 0, result.stderr)
                     self.assertNotIn("Traceback", result.stderr)
                 reason = copy_guard.hook_refusal(payload)

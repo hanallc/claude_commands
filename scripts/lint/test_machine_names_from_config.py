@@ -200,6 +200,8 @@ def _holds(text: str, names: Sequence[str]) -> bool:
 
 def python_places(path: str, source: str, names: Sequence[str]) -> list[Place]:
     """Find name and string tokens that hold a refused name; comments and docstrings pass."""
+    if not _holds(source, names):
+        return []
     tokens = [token for token in tokenize.generate_tokens(io.StringIO(source).readline)]
     significant = [token for token in tokens if token.type not in SKIPPED_TOKENS]
     found: list[Place] = []
