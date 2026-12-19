@@ -1252,7 +1252,9 @@ After it, the target must have more than 0% left of all models; a group with Fab
 The watcher reads the target again after a passed reset, as for a percent entry.
 A blocked reset entry stays queued, and each pass tries it again with no limit.
 The move gives `<target> reset` as its reason.
-When Claude reports "hit your weekly limit" on the current group account, the watcher starts the head percent rule.
+The first valid "hit your weekly limit" refusal on the current group account starts the head percent rule.
+The watcher starts the group batch before it records the next member’s refusal.
+Later refusals in the same group do not start another rule in that pass.
 The trigger does not require a fresh source reading or a completed hold.
 The watcher uses the same target checks and fallbacks, and writes no wait for the triggering session.
 The watcher starts the weekly-limit move before it refreshes usage for other work in the same pass.

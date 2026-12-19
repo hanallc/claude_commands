@@ -2317,6 +2317,28 @@ class RefusalWatchTests(unittest.TestCase):
         moved, = self.moves.calls
         self.assertEqual((moved.session_id, moved.target), ("limited-unit", "claude2"))
 
+    def test_first_weekly_limit_starts_the_batch_before_the_next_refusal(self) -> None:
+        path = self.groups()
+        for identity in ("one", "two"):
+            _ = self.owner(identity, host="unit")
+            _ = self.transcript(identity, "You've hit your weekly limit.", entry_id=identity)
+        later = self.low_rule("later", target="claude3")
+        self.next_entries(self.hold_rule(), later)
+
+        def moved(call: MoveCall) -> None:
+            state = refusal_watch._load_state()  # pyright: ignore[reportPrivateUsage]
+            self.assertEqual(len(state["sessions"]), 1)
+            self.moved(call)
+
+        with patch.object(self.moves, "moved", side_effect=moved):
+            _ = refusal_watch.run(NOW, recover_units=False)
+
+        self.assertCountEqual([move.session_id for move in self.moves.calls], ["one", "two"])
+        self.assertEqual(stored_group_labels(path)["units"], "claude2")
+        self.assertEqual(next_moves.read_next_moves(), (later,))
+        state = refusal_watch._load_state()  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(set(state["sessions"]), {"one", "two"})
+
     def test_weekly_limit_refreshes_only_the_target_when_its_reading_is_unavailable(self) -> None:
         for reading in ("fresh", "stale", "missing"):
             with self.subTest(reading=reading):
