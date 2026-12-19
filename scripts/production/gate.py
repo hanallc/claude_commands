@@ -6043,15 +6043,6 @@ def parse_gate_arguments(arguments: Sequence[str], parser: argparse.ArgumentPars
         parser.error("--types-only cannot be combined with tests, --nightly or promotion")
     if args.nightly_report and not (args.types_only and args.merge_branch):
         parser.error("--nightly-report needs --types-only and --merge-branch")
-    if args.types_only:
-        from scripts.production import nightly_run
-
-        try:
-            pid = int(os.environ.get("COPIES_RUN_PID", ""))
-        except ValueError:
-            pid = 0
-        if pid <= 0 or not isinstance(process_start(pid), Started) or not nightly_run.started_by_nightly(pid):
-            parser.error(nightly_run.TYPE_CHECK_REFUSAL)
     if error := first_step.gate_module_mode_error(
             has_modules=bool(args.modules), tests_only=args.tests_only, affected=args.affected):
         parser.error(error)
@@ -6164,6 +6155,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
     parser = argparse.ArgumentParser(allow_abbrev=False)
     args = parse_gate_arguments(arguments, parser, repo_default=str(Path.cwd()))
+    # Only the controller can read the nightly service cgroup.
+    if args.types_only and not is_gate_guest():
+        from scripts.production import nightly_run
+
+        try:
+            pid = int(os.environ.get("COPIES_RUN_PID", ""))
+        except ValueError:
+            pid = 0
+        if pid <= 0 or not isinstance(process_start(pid), Started) or not nightly_run.started_by_nightly(pid):
+            parser.error(nightly_run.TYPE_CHECK_REFUSAL)
     args.command = ("gate.py", *arguments)
     args.gate_job = gate_job_for_command(args.command)
     source = (Path(__file__).resolve().parents[2] if args.nightly_copy_commit is not None

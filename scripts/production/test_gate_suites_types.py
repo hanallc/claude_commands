@@ -1394,13 +1394,26 @@ class NightlyPushTests(unittest.TestCase):
         from scripts.lib import process_stop
 
         for pid in ("", "invalid", "999999999", str(os.getpid())):
-            with (self.subTest(pid=pid), mock.patch.dict(os.environ, COPIES_RUN_PID=pid),
+            with (self.subTest(pid=pid), mock.patch.object(gate, "is_gate_guest", return_value=False),
+                  mock.patch.dict(os.environ, COPIES_RUN_PID=pid, GATE_GUEST_PARENT_PID=str(os.getpid())),
                   mock.patch.object(process_stop, "cgroup_path", return_value=Path("/claude-nightly.service/other")
                                     if pid == str(os.getpid()) else Path("/fixture/claude-nightly.service")),
                   redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as stop):
                 _ = gate.main(["--types-only", "--nightly-report", "--merge-branch", "main"])
             self.assertEqual(stop.exception.code, 2)
             self.assertIn(nightly_run.TYPE_CHECK_REFUSAL, errors.getvalue())
+
+    def test_guest_type_check_needs_no_controller_process(self) -> None:
+        from scripts.lib import process_stop
+
+        with (mock.patch.dict(os.environ, BUILDLOG_PLACEMENT_FILE="fixture"),
+              mock.patch.object(gate, "is_gate_guest", return_value=True),
+              mock.patch.object(process_stop, "cgroup_path") as cgroup,
+              mock.patch.object(gate, "type_check", return_value=0) as check):
+            _ = os.environ.pop("COPIES_RUN_PID", None)
+            self.assertEqual(gate.main(["--types-only", "--merge-branch", "main"]), 0)
+            check.assert_called_once()
+            cgroup.assert_not_called()
 
     def test_types_only_refuses_test_options_and_nightly_reporting_needs_a_branch(self) -> None:
         for arguments, error in (
@@ -1418,9 +1431,8 @@ class NightlyPushTests(unittest.TestCase):
                                               repo_default=str(self.root))
             self.assertEqual(stop.exception.code, 2)
             self.assertIn(error, errors.getvalue())
-        with nightly_gate():
-            args = gate.parse_gate_arguments(["--types-only"],
-                                             argparse.ArgumentParser(allow_abbrev=False), repo_default=str(self.root))
+        args = gate.parse_gate_arguments(["--types-only"],
+                                         argparse.ArgumentParser(allow_abbrev=False), repo_default=str(self.root))
         self.assertTrue(args.types_only)
         self.assertFalse(args.nightly_report)
         self.assertEqual(args.merge_branch, "")

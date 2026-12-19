@@ -1125,23 +1125,28 @@ class TypeCheckVerbTests(unittest.TestCase):
         with nightly_cgroup(), redirect_stderr(io.StringIO()):
             return copies.main(["basedpyright", "--repo", str(self.source), "--production", "sdlc", *extra])
 
-    def test_full_type_check_refuses_before_detach_fetch_or_placement(self) -> None:
+    def assert_type_check_refused(self, arguments: list[str]) -> None:
         from scripts.lib import process_stop
 
-        for arguments in (["basedpyright", "--repo", str(self.source), "--production", "fixture"],
-                          ["run", "--repo", str(self.source), "--commit", "HEAD", "--", "./scripts/lib/py",
-                           "scripts/production/gate.py", "--types-only", "--nightly-report", "--merge-branch", "main"]):
-            with (self.subTest(arguments=arguments), redirect_stderr(io.StringIO()) as errors,
-                  mock.patch.object(process_stop, "cgroup_path", return_value=Path("/fixture/worker.service")) as path,
-                  mock.patch.object(copies, "detach_run") as detach, mock.patch.object(nightly_run, "git") as git,
-                  mock.patch.object(copies, "run_copy") as run):
-                self.assertEqual(copies.main(arguments), 2)
-                self.assertEqual(errors.getvalue(), "copies: a full type check runs only in the nightly check "
-                                 + "(claude-nightly.service). Run basedpyright on your changed files.\n")
-                path.assert_called_once_with(os.getpid())
-                detach.assert_not_called()
-                git.assert_not_called()
-                run.assert_not_called()
+        with (redirect_stderr(io.StringIO()) as errors,
+              mock.patch.object(process_stop, "cgroup_path", return_value=Path("/fixture/worker.service")) as path,
+              mock.patch.object(copies, "detach_run") as detach, mock.patch.object(nightly_run, "git") as git,
+              mock.patch.object(copies, "run_copy") as run):
+            self.assertEqual(copies.main(arguments), 2)
+            self.assertEqual(errors.getvalue(), "copies: a full type check runs only in the nightly check "
+                             + "(claude-nightly.service). Run basedpyright on your changed files.\n")
+            path.assert_called_once_with(os.getpid())
+            detach.assert_not_called()
+            git.assert_not_called()
+            run.assert_not_called()
+
+    def test_basedpyright_refuses_before_fetch_or_placement(self) -> None:
+        self.assert_type_check_refused(["basedpyright", "--repo", str(self.source), "--production", "fixture"])
+
+    def test_run_refuses_the_type_gate_before_detach_or_placement(self) -> None:
+        self.assert_type_check_refused(["run", "--repo", str(self.source), "--commit", "HEAD", "--", "./scripts/lib/py",
+                                        "scripts/production/gate.py", "--types-only", "--nightly-report",
+                                        "--merge-branch", "main"])
 
     def test_nightly_run_accepts_the_type_gate(self) -> None:
         with (nightly_cgroup(), mock.patch.object(copies, "detach_run", return_value=None),

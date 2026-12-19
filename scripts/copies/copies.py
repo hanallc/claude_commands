@@ -2141,7 +2141,6 @@ def gate_command_source_check(command: Sequence[str], *,
         result = subprocess.run(
             [sys.executable, "-IB", "-c", GATE_CHECK_PROGRAM, str(GATE_CHECK_HELP), str(GATE_CHECK_REFUSED),
              str(parser_root), launcher.name, mode, *arguments],
-            env={**os.environ, "COPIES_RUN_PID": str(os.getpid())} if is_type_gate(command) else None,
             cwd=source, stdin=subprocess.DEVNULL, capture_output=True, text=True,
         )
         if result.returncode == GATE_CHECK_HELP:
