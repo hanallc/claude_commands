@@ -7503,7 +7503,7 @@ async function resolveMissingRow(key){
  }
  missingRows.delete(key);
  closedKeys.add(key);
- row.dataset.closedRow='';
+ row.dataset.closedRow='exact';
  content.querySelector('.list-table table').append(row);
  tableView.followItemLink({inheritFilters:true});
 }
@@ -7567,14 +7567,16 @@ function loadClosedRows(){
 function closedRowsShown(){
  if(!closedRowsSelection) return false;
  const {active,matches,count}=closedRowsSelection;
- if(closedKeys.has(tableView.linkedItem) || [...active.keys].some(key=>closedKeys.has(key))) return true;
+ // A direct lookup already supplied its row and detail.
+ const needsRows=key=>closedKeys.has(key) && rowIn(content,key)?.dataset.closedRow!=='exact';
+ if(needsRows(tableView.linkedItem) || [...active.keys].some(needsRows)) return true;
  if(!closedShown() || !closedPending.some(entry=>matches(entry,active))) return false;
  return active.show==='closed' || Boolean(active.query) || count===0 || closedRowsEndSeen;
 }
 // Rows that the page read once stay current on each new version.
 // A row that closed on this page stays in place until the read replaces it.
 function loadClosedRowsWhenShown(){
- if(closedShown() && (closedRowsLoaded || content.querySelector('[data-closed-row]') || closedRowsShown())) void loadClosedRows();
+ if(closedRowsLoaded || content.querySelector('[data-closed-row=""]') || closedRowsShown()) void loadClosedRows();
 }
 const closedRowsEnd=typeof IntersectionObserver==='function' ? new IntersectionObserver(entries=>{
  if(!entries.some(entry=>entry.isIntersecting)) return;
@@ -8692,7 +8694,7 @@ const tableView=createRecordTable({content:()=>content,
   const key=resolveListKey(content,raw);
   const number=key.match(/\/L([1-9]\d*)$/)?.[1];
   if(!number) return '';
-  if(!closedShown() || !closedKeys.has(key)){
+  if(!closedKeys.has(key)){
    if(!missingRows.has(key)){
     missingRows.set(key,'');
     queueMicrotask(()=>resolveMissingRow(key));
