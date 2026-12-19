@@ -77,6 +77,7 @@ from typing import Literal, NamedTuple, TypedDict, cast, overload
 from uuid import UUID, uuid4
 
 from scripts.herdr.pane_env import BERTH_SESSION_ENV
+from scripts.lib.patch_text import patch_paths as patch_paths
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, create_text_atomic, write_bytes_atomic, write_text_atomic
 from scripts.lib import berth_board, build_folders, copy_record, unit_runs
 from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT as BOUND_PHASE_ENVIRONMENT
@@ -138,7 +139,6 @@ SESSION_MAP_FILE = "session-identities.json"
 JOURNAL_FILE = "journal.ndjson"
 # A check over a phase's whole files list took 77 s on 2026-10-29, against a ten-second ledger deadline.
 CHECK_TIMEOUT_SECONDS = 90
-PATCH_PATH_HEADERS = ("*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: ")
 
 
 class Acquisition(NamedTuple):
@@ -211,17 +211,6 @@ def _object(value: object) -> dict[str, object]:
 
 def _string(value: object) -> str:
     return value if isinstance(value, str) else ""
-
-
-def patch_paths(patch: str) -> list[str]:
-    """Every path an `apply_patch` text writes, deletes or moves to, in patch order."""
-    found: list[str] = []
-    for line in patch.splitlines():
-        header = next((header for header in PATCH_PATH_HEADERS if line.startswith(header)), "")
-        path = line.removeprefix(header).strip() if header else ""
-        if path and path not in found:
-            found.append(path)
-    return found
 
 
 def repository_root(directory: Path) -> Path | None:

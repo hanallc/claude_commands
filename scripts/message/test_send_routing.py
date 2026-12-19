@@ -2722,6 +2722,79 @@ class PaneWorkerMessageTests(unittest.TestCase):
                     self.assertEqual(send.pending(f"staff:{self.fixture.parent.id}"), "")
                     self.assertFalse(any(command[:2] == ("agent", "prompt") for command in world.commands))
 
+    def test_agent_not_running_keeps_one_result_until_the_worker_is_idle(self) -> None:
+        worker, pane, observed = self.live_codex_worker()
+        world = self.fixture.world
+        original_run = world.run
+        key = "detached-run:private-run"
+        body = "Detached run: private-run\nResult: PASS"
+        options = send.parse(["--here", "--to", worker.id, "--from", "detached-runs",
+                              "--text", body, "--key", key, "--once-per-key"])
+        owner = send.staff_queue_key(worker.id)
+        path = send.queue_path(owner)
+        at = send.now()
+        retries: dict[staff.StaffId, float] = {}
+
+        def lose_receipt(*arguments: str, deadline: float = math.inf) -> str:
+            output = original_run(*arguments, deadline=deadline)
+            if arguments[:2] == ("agent", "prompt"):
+                raise herdr_types.HerdrFailure("agent_not_running", code="agent_not_running")
+            return output
+
+        with (mock.patch.object(roster, "roster", return_value=observed),
+              mock.patch.object(review_hold, "start_kept_delivery") as start,
+              mock.patch.object(send, "now", return_value=at) as clock):
+            with mock.patch.object(world, "run", side_effect=lose_receipt):
+                result = send.send(options)
+            self.assertEqual(result.outcome, "kept", result.detail)
+            self.assertEqual(json.loads((self.state / "log.jsonl").read_text().splitlines()[-1])["outcome"], "kept")
+            self.assertTrue(send.once_accepted(key))
+            self.assertEqual(send.send(options).outcome, "skipped")
+            start.assert_called_once_with(worker.id)
+            entry, = send.read_queue(path)
+            self.assertEqual((entry["key"], entry["text"]), (key, body))
+            self.assertEqual(send.delivery_copies([send.kept_attempt_key(entry)], owner), 1)
+            world.locations[pane]["agent_status"] = "blocked"
+            with redirect_stderr(io.StringIO()):
+                send.release_kept(worker.id, retries)
+            self.assertGreater(retries[worker.id], at.timestamp())
+            world.locations[pane]["agent_status"] = "idle"
+            send.release_kept(worker.id, retries)
+            self.assertEqual(len(send.read_queue(path)), 1)
+            clock.return_value = datetime.fromtimestamp(retries[worker.id], timezone.utc)
+            send.release_kept(worker.id, retries)
+        self.assertFalse(send.read_queue(path))
+        self.assertFalse(retries)
+        self.assertTrue(send.once_accepted(key))
+        prompts = [command for command in world.commands if command[:2] == ("agent", "prompt")]
+        self.assertEqual(len(prompts), 2)
+        for line in body.splitlines():
+            self.assertIn(line, prompts[-1][3].splitlines())
+
+    def test_unconfirmed_worker_prompt_reaches_the_director_at_the_retry_deadline(self) -> None:
+        worker, pane, observed = self.live_codex_worker()
+        self.fixture.world.locations[pane]["agent_status"] = "blocked"
+        owner = send.staff_queue_key(worker.id)
+        body = "The verification finished."
+        at = send.now()
+        send.enqueue(send.Message(owner, "detached-runs", "", body, "result", once_per_key=True),
+                     send.WORKER_UNCONFIRMED, at, recipient=send.StableRecipient(owner),
+                     kept_after_busy=True, attempted=True)
+        entry, = send.read_queue(send.queue_path(owner))
+        deadline = entry.get("kept_notice_at", 0)
+        retries: dict[staff.StaffId, float] = {}
+        with (mock.patch.object(roster, "roster", return_value=observed),
+              mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(send, "now", return_value=datetime.fromtimestamp(deadline - 1, timezone.utc)) as clock,
+              redirect_stderr(io.StringIO())):
+            send.release_kept(worker.id, retries)
+            self.assertEqual(retries[worker.id], deadline)
+            clock.return_value = datetime.fromtimestamp(deadline, timezone.utc)
+            send.release_kept(worker.id, retries)
+        self.assertFalse(send.read_queue(send.queue_path(owner)))
+        self.assertNotIn(worker.id, retries)
+        self.assertIn(body, send.pending(send.staff_queue_key(self.fixture.parent.id)))
+
     def test_worker_message_requires_one_prompt_to_start_a_turn(self) -> None:
         message = "Detached run: private-run\nResult: PASS"
         for status in ("idle", "working"):
