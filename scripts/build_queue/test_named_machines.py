@@ -621,14 +621,24 @@ class RealReadingTests(unittest.TestCase):
                 self.assertEqual(isinstance(mac.eligibility, placement.AllowedHost), mac_allowed)
                 self.assertEqual(saved.selection, placement.ConfiguredOrder())
 
-    def test_a_local_only_step_keeps_only_the_local_machine(self) -> None:
-        # A local cargo step of queue_place can run only a local grant; the Mac is free and allowed (L5641).
+    def test_an_install_keeps_only_the_local_machine(self) -> None:
+        # A cargo install can run only a local grant; the Mac is free and allowed (L5641, bob 02:46).
         self.mac_on()
-        request = replace(needs(self.only(self.step(), "natedev"), "local-only"), episode=uuid.uuid4().hex)
+        step = self.only(self.step(), "natedev")
+        install = replace(step, constraints=replace(step.constraints, command=("/nix/store/x/bin/cargo", "install", "--path", ".")))
+        request = replace(needs(install, "installs-here"), episode=uuid.uuid4().hex)
         self.assertEqual(self.refusals(request), [])
         saved = self.fixture.server.placement_requests[request.episode]
         self.assertEqual([candidate.destination.target for candidate in saved.constraints.candidates], ["natedev"])
-        self.assertEqual(saved.route, target_config.LocalRequired(target_config.ASKING_MACHINE_LOCAL_REASON))
+        self.assertEqual(saved.route, target_config.LocalRequired(target_config.INSTALL_LOCAL_REASON))
+
+    def test_only_an_install_keeps_the_local_machine_by_its_fact(self) -> None:
+        # A build step that sends installs-here keeps the Mac: only an install can send the fact (bob 02:46).
+        self.mac_on()
+        request = replace(needs(self.only(self.step(), "natedev"), "installs-here"), episode=uuid.uuid4().hex)
+        self.assertEqual(self.refusals(request), [])
+        saved = self.fixture.server.placement_requests[request.episode]
+        self.assertIn("mac", [candidate.destination.target for candidate in saved.constraints.candidates])
 
     def test_a_step_the_queue_cannot_read_is_refused(self) -> None:
         request = self.step()

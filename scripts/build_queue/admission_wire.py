@@ -191,7 +191,7 @@ class RunPlace:
 
 # What a step needs, from the code of the step: --needs, --writes-tree, --gpu-targets, the gate.py local-machine flags
 # and a gate without a prepared handoff (List 2760).
-StepFactWord = Literal["macos", "linux-only", "gpu", "tree-write", "local-only", "no-handoff"]
+StepFactWord = Literal["macos", "linux-only", "gpu", "tree-write", "local-only", "no-handoff", "installs-here"]
 
 
 @dataclass(frozen=True)

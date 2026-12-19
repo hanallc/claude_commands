@@ -110,6 +110,12 @@ def cargo_words(command: Sequence[str]) -> list[str] | None:
     return words
 
 
+def command_installs(command: Sequence[str]) -> bool:
+    """cargo install, also when the command names cargo by its path."""
+    words = cargo_words((Path(command[0]).name, *command[1:]) if command else ())
+    return words is not None and words[:1] == ["install"]
+
+
 def command_writes_tree(command: Sequence[str]) -> bool:
     """cargo fmt, or cargo mend or clippy with --fix, writes the tree; the same rule as step_writes_tree in verify.sh."""
     words = cargo_words(command)
@@ -148,8 +154,8 @@ class StepFact(StrEnum):
 
 # The local reason of a linux-only step when the local machine is the only Linux machine (L2602 part a).
 LINUX_ONLY_LOCAL_REASON = "the package has Linux-only code"
-# A local cargo step of queue_place runs only on the machine that asked: its wait can run only a local grant (L5641).
-ASKING_MACHINE_LOCAL_REASON = "the step runs on the machine that asked"
+# A cargo install runs only on the machine that asked: it installs there, and its wait can run only a local grant (L5641).
+INSTALL_LOCAL_REASON = "an install runs on the machine that asked"
 
 
 def linux_targets(registry: conf.ConfigRead) -> frozenset[str]:

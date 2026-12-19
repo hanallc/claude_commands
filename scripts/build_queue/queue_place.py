@@ -1220,7 +1220,7 @@ def admit_wait_files(folder: Path) -> PlaceOnceFiles:
 def local_placement_request(local: wire.AdmitRequest, repo: Path) -> wire.PlacementRequest:
     """The placement request of a step that runs only on this machine, with the local part of local."""
     from scripts.build_queue import execution_identity
-    from scripts.build_targets import build_targets
+    from scripts.build_targets import build_targets, target_config
     from scripts.mac_test import claim_state
 
     step = local.profile.step if isinstance(local.profile, admission_records.StepProfile) else "build"
@@ -1233,11 +1233,12 @@ def local_placement_request(local: wire.AdmitRequest, repo: Path) -> wire.Placem
     if not candidates:
         raise QueuePlaceRefused("build_targets.conf names no local target")
     owner = placement.SubmittingOwner(store.host_name(), local.owner.pid, local.owner.start_time)
-    # The queue makes the candidates itself (List 2760); local-only keeps the step on this machine (L5641).
-    facts = local.identity.facts if "local-only" in local.identity.facts else (*local.identity.facts, "local-only")
+    # The queue makes the candidates itself (List 2760); installs-here keeps an install on this machine (L5641).
+    identity = local.identity
+    if target_config.command_installs(local.argv) and "installs-here" not in identity.facts:
+        identity = replace(identity, facts=(*identity.facts, "installs-here"))
     return wire.PlacementRequest(local.episode, owner, local.since, local.profile,
-                                 replace(constraints, candidates=candidates), identity=replace(local.identity, facts=facts),
-                                 run=local.run,
+                                 replace(constraints, candidates=candidates), identity=identity, run=local.run,
                                  local=local_context(local), plan=local.plan)
 
 
