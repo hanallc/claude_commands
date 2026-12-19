@@ -4,6 +4,7 @@ from __future__ import annotations
 from scripts.mac_test import command_capture
 from scripts.build_queue import admission_state
 from scripts.build_queue import admission_alerts
+from scripts.alerts import switch
 from scripts.build_queue import execution_identity
 from scripts.lib import test_phase
 
@@ -4518,6 +4519,41 @@ class LocalHoldPlacementTests(unittest.TestCase):
             self.assertIn(f"MAC_PLACEMENT={grant.episode}/{grant.attempt}", remote)
             self.assertEqual(grant.destination.target, "mac")
             self.assertEqual(saved.item, records.ItemRecord("L3", "STANDING"))
+
+    def test_a_failed_mac_install_alerts_once_and_starts_again_only_after_a_change(self) -> None:
+        # Before, each Mac probe (about 2 min) started the same failing install, and no alert went out.
+        # Now a failed install alerts once for each failure text, and the next install waits for the Mac to come back.
+        from scripts.mac_test import offload
+
+        failure = "cargo-berth install failed during installed hook check: the new engine stays installed"
+        with self.mac_backoff_fixture(backoff=False) as fixture, \
+                mock.patch.object(switch, "allowed", return_value=True), \
+                mock.patch.object(offload, "refresh_cargo_berth", return_value=failure) as install:
+            server = fixture.admission.server
+            fixture.probe.reply(offload.CommandOutput(0, "free_gib=1000\nhost=fixture-mac\nrc=0\n", ""))
+            server._mark_mac_berth_return("unreachable")  # pyright: ignore[reportPrivateUsage]
+
+            def probe() -> None:
+                server.mac_recovery_retry_at.clear()
+                with mock.patch.object(threading.Thread, "start", autospec=True):
+                    _ = self.read_mac_return(server, fixture.key)
+                if (running := server.mac_berth_install) is not None:
+                    running.thread.run()
+
+            with mock.patch.object(server.settlement_alert_send, "send_build_queue_alert", return_value=True) as alert:
+                probe()
+                probe()
+                self.assertEqual(install.call_count, 1)
+                alert.assert_called_once()
+                message, = cast(tuple[str], alert.call_args.args)
+                self.assertIn(failure, message)
+                self.assertEqual(alert.call_args.kwargs, {"once_key": f"mac-berth-install-failed:{failure}"})
+                held = server.mac_berth_return
+                assert held is not None
+                self.assertEqual(held.reason, f"{service.MAC_BERTH_INSTALL_FAILED}: {failure}")
+                server._mark_mac_berth_return("unreachable")  # pyright: ignore[reportPrivateUsage]
+                probe()
+                self.assertEqual(install.call_count, 2)
 
     def test_refused_mac_install_retries_on_the_next_probe_without_holding_natedev(self) -> None:
         for restart in (False, True):
