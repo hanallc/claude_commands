@@ -2114,7 +2114,10 @@ addEventListener('DOMContentLoaded', async () => {
             evaluate(r"""
 (async()=>{
  document.querySelector('[data-send-undo] button').click();
- await settingsWhen(settingsDocument.body,()=>settingsNow.textContent==='Now 10 s');
+ settingsCheck(settingsNow.textContent==='Now 10 s','Undo restores the slider before the server replies.');
+ settingsCheck(!document.querySelector('[data-send-undo] button'),'Undo removes the button at the press.');
+ await settingsWhen(document.body,()=>!document.querySelector('[data-send-undo]'));
+ settingsCheck(settingsNow.textContent==='Now 10 s','The confirmed time stays at 10 s.');
  settingsCheck(settingsNow.hidden && settingsTick.hidden,'Undo restores the saved time and keeps the tick and caption hidden.');
  settingsCheck(!document.querySelector('[data-send-undo]'),'Undo removes the saved message.');
 })();
@@ -2175,6 +2178,10 @@ addEventListener('DOMContentLoaded', async () => {
             if proof := os.environ.get("THEME_PROOF"):
                 picture = cast(dict[str, str], browser.command("Page.captureScreenshot", {"format": "png"}, session))
                 _ = Path(proof).write_bytes(base64.b64decode(picture["data"]))
+            # The page changes at the press and the save runs after it (List 3134), so wait for the saved file.
+            deadline = time.monotonic() + 5
+            while settings_page.theme(self.root) is not settings_page.Theme.CONTRAST and time.monotonic() < deadline:
+                time.sleep(0.05)
             self.assertEqual(settings_page.theme(self.root), settings_page.Theme.CONTRAST)
 
     def test_a_held_new_item_waits_for_undo_time_then_files_once(self) -> None:

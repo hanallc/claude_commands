@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from copy import deepcopy
 from dataclasses import asdict, replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event
 from typing import final, TextIO, cast
@@ -43,7 +43,8 @@ from scripts.message import codex_daemon
 from scripts.message.codex_test_support import daemon_session_row
 from scripts.message import roster
 from scripts.message import sessions
-from scripts.accounts import accounts
+from scripts.accounts import accounts, role_map
+from scripts.whoami import usage_store
 from scripts.notify.user_action import ActionRequired, NoActionRequired
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production.staff_test_support import duty_holder_fixture, fixture_runtime_id
@@ -1964,6 +1965,101 @@ class SendTests(SendFixture):
         delivery = self.relayed[1]
         self.assertIn("Old report.", self.batch_text(delivery))
         self.assertIn("New report.", self.batch_text(delivery))
+
+    def test_producer_timer_uses_the_showrunner_account_when_the_home_has_no_credit(self) -> None:
+        self.check_timer_account()
+
+    def test_producer_timer_uses_the_saved_map_without_ssh_on_the_mac(self) -> None:
+        write_text_atomic(role_map.role_map_cache_file(), json.dumps({
+            "at": datetime.now(timezone.utc).isoformat(),
+            "map": {"groups": {"showrunners": "claude3"}, "workers": "codex1"}}))
+        with (mock.patch.object(role_map, "is_role_map_host", return_value=False),
+              mock.patch.object(role_map, "ssh_role_map", side_effect=AssertionError("unexpected SSH"))):
+            self.check_timer_account()
+
+    def check_timer_account(self) -> None:
+        at = self.producer_batch()
+        self.assertEqual(self.send_producer("Timer report.").outcome, "kept")
+        with self.spent_home_relay():
+            self.release_producer_batch(at + timedelta(minutes=1))
+        delivered, = self.relayed
+        self.assertIn("Timer report.", self.batch_text(delivered))
+        self.assertEqual(FakeProducerTimers(self.root).active_callbacks(), [])
+
+    def test_detached_result_uses_the_showrunner_account_when_the_home_has_no_credit(self) -> None:
+        from scripts.agents import detached_runs
+
+        self.session("recipient", "Recipient")
+        _ = write_config_fixture(self.root / "config/detached_runs.conf")
+        path = self.root / "run.json"
+        record: detached_runs.RunRecord = {
+            "run_id": "run", "status": "finished", "session_dir": str(self.root), "worker": "",
+            "staff_id": "recipient", "label": "check", "command": ["check"], "log": str(self.root / "run.log"),
+            "started_at": send.now().timestamp(), "pid": os.getpid(), "director_dir": str(self.root),
+            "done_message_file": "", "exit_code": 0,
+        }
+        write_text_atomic(path, json.dumps(record))
+        text = detached_runs.result_message(record, detached_runs.CompletedCommand(0))
+        with self.spent_home_relay():
+            detached_runs._send_result(path, record, text)  # pyright: ignore[reportPrivateUsage]
+        delivered, = self.relayed
+        self.assertEqual((delivered.sender, delivered.text), ("detached-runs", text))
+        self.assertIn('"delivery": "sent:', path.read_text())
+
+    @contextmanager
+    def spent_home_relay(self) -> Generator[None]:
+        notes = self.root / "notes"
+        _ = os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        os.environ["AGENT_NOTES_DIR"] = str(notes)
+        os.environ["SESSION_TEMP_ROOT"] = str(self.root / "relay-sessions")
+        _ = write_config_fixture(self.root / "config/accounts.conf", "claude_credit_accounts=none")
+        write_text_atomic(self.root / ".claude.json", "{}")
+        for label in ("claude1", "claude3"):
+            write_text_atomic(notes / f"{label}.md", f"---\nlogin: {label}@example.invalid\n---\n")
+            self.assertEqual(accounts.setup(label), [])
+            write_text_atomic(accounts.account_dir(label) / ".claude.json",
+                              json.dumps({"oauthAccount": {"emailAddress": f"{label}@example.invalid"}}))
+        write_text_atomic(self.root / ".claude.json", (accounts.account_dir("claude1") / ".claude.json").read_text())
+        write_text_atomic(fixture_groups_file(self.root), json.dumps({"showrunners": "claude3"}))
+        now = datetime.now(timezone.utc)
+        with usage_store.read_lock():
+            usage_store.write({"claude1@example.invalid": usage_store.StoredUsage(weekly=usage_store.StoredWindow(
+                left=0, at=now.isoformat(), resets=(now + timedelta(days=1)).isoformat()))})
+
+        def launch(message: send.Message, timeout: float, command: list[str], env: dict[str, str],
+                   attempt: send.ClaudeDeliveryAttempt) -> send.Result:
+            del command, attempt
+            self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(accounts.account_dir("claude3")))
+            return self.relay(message, timeout)
+
+        with (mock.patch.object(send, "relay", new=REAL_RELAY),
+              mock.patch.object(send, "claude_binary", return_value="/fixture/claude"),
+              mock.patch.object(models_registry, "claude_model", return_value="fixture"),
+              mock.patch("scripts.whoami.mac_fallback_token.prepare_child", return_value=False),
+              mock.patch.object(send, "_bound_relay", new=launch)):
+            yield
+
+    def test_producer_retries_the_group_without_repeating_refused_or_held_notices(self) -> None:
+        at = self.producer_batch()
+        self.session("fixture", "fixture")
+        key = review_hold.BatchRecipientKey("recipient")
+        with mock.patch.object(staff, "runtime_id", return_value="fixture"):
+            for body in ("First report.", "Second report."):
+                self.assertEqual(self.send_producer(body).outcome, "kept")
+        outcomes = (send.RefusedRelayRequest("refused", "no credit"), send.Result("held", "repeat guard"))
+        with (mock.patch.object(send, "relay", side_effect=outcomes) as relay,
+              mock.patch.object(send, "now", return_value=at) as clock):
+            for minute in range(2, 12):
+                clock.return_value = at + timedelta(minutes=minute)
+                send.report_overdue_messages(key)
+            self.assertEqual(relay.call_count, 2)
+            notices = [cast(send.Message, call.args[0]) for call in relay.call_args_list]
+            self.assertIn("First report.", notices[0].text)
+            self.assertIn("Second report.", notices[1].text)
+        self.release_producer_batch(at + timedelta(minutes=12))
+        delivered, = self.relayed
+        self.assertIn("First report.", self.batch_text(delivered))
+        self.assertIn("Second report.", self.batch_text(delivered))
 
     def test_producer_timer_checks_each_retry_while_the_lock_stays_busy(self) -> None:
         at = self.producer_batch()

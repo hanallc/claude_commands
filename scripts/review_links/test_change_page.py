@@ -39,7 +39,7 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from uuid import uuid4
 
 from scripts.review_links.browser_test_support import (
-    UNDO_ACTION_SCRIPT, assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results,
+    UNDO_ACTION_SCRIPT, source_retry_results, assert_status_states, firefox_probe_results, firefox_until_complete, newer_script_reload_results,
 )
 from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_staff_names import without_role_colors
@@ -6076,12 +6076,96 @@ class ChangePageTests(unittest.TestCase):
         self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_actions_advance_before_the_reply_and_restore_the_draft_on_failure(self) -> None:
+        _ = self.file_user_question("Pick a size")
+        probe = r"""<script>
+(async()=>{
+ const failures=[],realFetch=window.fetch.bind(window);
+ try{
+  const actions=kind==='questions' ? ['answer','followup'] : ['question','feedback','validate'];
+  for(const action of actions){
+   const row=current,form=row.querySelector('form'),field=form.elements.feedback;
+   field.value='Keep my words.';
+   let reply;
+   window.fetch=()=>new Promise(resolve=>{reply=resolve;});
+   const saving=save(row,form,action);
+   if(current===row || waiting().includes(row)) failures.push(action+' did not advance at once.');
+   await motion.settled();
+   reply(Response.json({reason:'Try again.'},{status:400}));
+   await saving;
+   if(current!==row) saveNotice.querySelector('button').click();
+   await motion.settled();
+   if(current!==row || row.hidden || form.hidden || !waiting().includes(row) ||
+      field.value!=='Keep my words.' || row.querySelector('[data-save-state]').textContent!=='Not saved: Try again.')
+    failures.push(action+' did not restore the card, words and reason.');
+  }
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        kinds: tuple[change_page.ReviewKind, ...] = ("changes", "questions")
+        for kind in kinds:
+            with self.subTest(kind=kind):
+                markup = self.browser(kind)[2].replace('</body>', probe+'</body>')
+                self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_retry_hides_the_source_failure_until_the_read_fails(self) -> None:
+        markup = self.browser()[2].replace(
+            '<div data-showrunner-filter>', '<p role="status">Source unavailable. '
+            + '<button type="button" data-retry-review-read>Retry</button></p><div data-showrunner-filter>')
+        self.assertEqual(source_retry_results(markup), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_undo_offers_the_card_before_the_reply(self) -> None:
+        _ = self.file_user_question("First question")
+        _ = self.file_user_question("Second question")
+        probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
+(async()=>{
+ const {realFetch,until}=fixtureUndo(),respond=window.fetch,failures=[];
+ let release;
+ window.fetch=(url,options)=>String(url).endsWith('/undo') ?
+  new Promise(resolve=>{release=()=>resolve(respond(url,options));}) : respond(url,options);
+ try{
+  for(const action of kind==='questions' ? ['answer','followup'] : ['feedback']){
+   const row=current,form=row.querySelector('form');
+   form.elements.feedback.value='Keep my words.';
+   const saving=save(row,form,action),next=current;
+   const button=()=>top.document.querySelector('[data-send-undo] button');
+   await until(button,'Undo did not appear.');
+   button().click();
+   const open=saveNotice.querySelector('button');
+   if(!release || !next || next===row || next!==current || !waiting().includes(row) || open?.textContent!=='Open it')
+    failures.push(action+' must offer Open it before the Undo reply.');
+   open?.click();
+   if(current!==row || form.hidden || form.elements.feedback.value!=='Keep my words.')
+    failures.push(action+' must restore the draft.');
+   const field=form.elements.feedback,submit=form.querySelector('[value="'+action+'"]');
+   field.value='My edited words.';
+   field.dispatchEvent(new Event('input',{bubbles:true}));
+   if(!submit.disabled) failures.push(action+' must stay disabled until Undo finishes.');
+   release();await saving;await motion.settled();
+   if(submit.disabled || field.value!=='My edited words.') failures.push(action+' must allow the edited draft after Undo.');
+  }
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        kinds: tuple[change_page.ReviewKind, ...] = ("changes", "questions")
+        for kind in kinds:
+            with self.subTest(kind=kind):
+                markup = self.browser(kind)[2].replace('</body>', probe+'</body>')
+                self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_browser_undo_restores_the_skipped_question(self) -> None:
         _ = self.file_user_question("Pick the first choice")
         _ = self.file_user_question("Pick the second choice")
         probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
 (async()=>{
- const {realFetch,posts,until,undo}=fixtureUndo();
+ const {realFetch,posts,until,undo}=fixtureUndo(),respond=window.fetch;
+ let release;
+ window.fetch=(url,options)=>String(url).endsWith('/undo') ?
+  new Promise(resolve=>{release=()=>resolve(respond(url,options));}) : respond(url,options);
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
  try{
   const row=current,form=row.querySelector('form'),words=form.querySelector('textarea');
@@ -6090,7 +6174,10 @@ class ChangePageTests(unittest.TestCase):
   words.value='Keep this answer.';
   form.querySelector('[value="skip"]').click();
   check(current!==row && !waiting().includes(row),'Skip advances at once.');
-  await undo();
+  const done=undo();
+  await until(()=>release,'Undo did not start.');
+  check(current===row && waiting().includes(row) && !form.hidden,'Undo restores the question before the reply.');
+  release();await done;
   await until(()=>current===row && !row.hidden && !form.hidden,'Undo did not restore the open question.');
   check(location.hash===place && order()===previous,'Undo restores the question order and location.');
   check(words.value==='Keep this answer.','Undo keeps the draft.');
@@ -6099,6 +6186,34 @@ class ChangePageTests(unittest.TestCase):
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
 </script>"""
+        markup = self.browser("questions")[2].replace('</body>', probe+'</body>')
+        self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_late_undo_shows_the_skip_result(self) -> None:
+        _ = self.file_user_question("Pick a size")
+        probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
+(async()=>{
+ const {realFetch,until}=fixtureUndo(),respond=window.fetch,failures=[];
+ const row=current,form=row.querySelector('form');
+ window.fetch=async(url,options)=>{
+  if(String(url).endsWith('/undo')) return Response.json({outcome:'already sent'},{status:409});
+  if(String(url).startsWith('/send-hold/')) return Response.json({answer:''});
+  return respond(url,options);
+ };
+ try{
+  form.elements.feedback.value='Keep the draft.';
+  const saving=save(row,form,'skip');
+  const button=()=>top.document.querySelector('[data-send-undo] button');
+  await until(button,'Missing Undo.');
+  button().click();
+  await saving;
+  if(current!==row || form.hidden || row.querySelector('[data-save-state]').textContent ||
+     saveNotice.hidden || saveNotice.textContent!=='Skipped.' || form.elements.feedback.value!=='Keep the draft.')
+   failures.push('A successful Skip must replace the rejected Undo and keep the draft.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
         markup = self.browser("questions")[2].replace('</body>', probe+'</body>')
         self.assertEqual(firefox_probe_results(markup.encode()), [[]])
 

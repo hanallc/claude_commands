@@ -1080,6 +1080,7 @@ MOVE_DIALOG_PROBE = '''<script>
     'invalid percent shows the form message and keeps the edit: '+invalid);
   }
   percent.value='9.25';save.click();
+  check(!dialog.open,'Save closes the dialog at the press');
   check(fields(0)===JSON.stringify({group:'units',to:'claude3',percent:'9.25',measure:'fable'}),
    'Save sends the target, percent, and measure');
   const saveReason='The queue is busy.';
@@ -1514,7 +1515,9 @@ window.fetch=(path,options)=>{
 (async()=>{
  const failures=[];
  try{
-  document.querySelector('[data-stop-move]').click();
+  const stop=document.querySelector('[data-stop-move]');
+  stop.click();
+  if(!stop.hidden) failures.push('Stop must leave at the press.');
   const [form,deadline,response]=posts[0];
   if(posts.length!==1 || JSON.stringify(form)!=='{"clear_moves":"stop/units"}') failures.push(form);
   if(deadline!==80000) failures.push(['Stop timeout',deadline]);
@@ -1557,6 +1560,52 @@ window.fetch=(path,options)=>{
         stop.assert_called_once_with("units")
         for batch in batches:
             self.assertIsInstance(moves.read_tracked_move(batch).progress.stopped, moves.StoppedGroupMove)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
+    def test_a_refused_stop_or_clear_brings_the_action_back(self) -> None:
+        running = replace(move_progress_fixture(), batch_id="a" * 32, selection_id="a" * 32, stop_allowed=True)
+        ended = replace(running, batch_id="c" * 32, selection_id="c" * 32, members=(running.members[1],))
+        setup = """<script>
+const realFetch=fetch, answers=[];
+window.fetch=(path,options)=>options?.method==='POST' ? new Promise(resolve=>answers.push(resolve))
+ : new Promise(()=>{});
+</script>"""
+        start = """<script>
+(async()=>{
+ const failures=[], check=(ok,label)=>{if(!ok) failures.push(label);};
+ const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const refuse=()=>answers.shift()({ok:false,status:400,json:async()=>({reason:'Fixture refusal.'})});
+ try{"""
+        end = """
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        stop = """
+  const stop=document.querySelector('[data-stop-move]');
+  stop.click();
+  check(stop.hidden,'Stop leaves at the press');
+  refuse();await paint();
+  check(!stop.hidden,'a refused Stop brings the button back');
+  check(document.querySelector('[data-color-save-error]').textContent==='Not saved: Fixture refusal.',
+   'a refused Stop shows the reason');"""
+        clear = """
+  const row=()=>document.querySelector('[data-moves-history] [data-move-row="BATCH"]');
+  row().querySelector('[data-clear-move]').click();
+  check(!row(),'Clear removes the move at the press');
+  refuse();await paint();
+  check(row(),'a refused Clear puts the move back');
+  check(document.getElementById('moves-clear-failure').textContent==='Not saved: Fixture refusal.',
+   'a refused Clear shows the reason');""".replace("BATCH", ended.batch_id)
+        for tracked, steps in ((moves.TrackedMove(running, moves.own_claim_owner(), AT), stop),
+                               (moves.TrackedMove(ended, moves.own_claim_owner(), AT, ended=AT), clear)):
+            moves.write_move_progress(tracked)
+            with (patch.object(accounts, "read_status", return_value=sort_reading()),
+                  patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(())),
+                  patch.object(staff, "row_activity", return_value=staff.RowAvailable())):
+                page = accounts_page.page().decode()
+            _ = moves.clear_moves(None)
+            page = page.replace("</head>", setup + "</head>").replace("</body>", start + steps + end + "</body>")
+            self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
     def test_move_again_uses_the_batch_machine(self) -> None:
         write_machine_config(Path(os.environ["CONF_DIR"]))
@@ -1633,7 +1682,7 @@ window.fetch=(path,options)=>{
  const button=document.querySelector('[data-retry-move]');
  button.click();
  button.click();
- check(button.disabled && retryPosts.length===1,'send only one retry while it is pending');
+ check(button.hidden && retryPosts.length===1,'the retry leaves at the press and sends one request');
  check(retryPosts[0]?.retry_move===before.dataset.moveDetails &&
        retryPosts[0]?.member===button.dataset.moveMember,'post the batch and the failed member');
  const refreshed=new Promise((resolve,reject)=>{
@@ -1649,20 +1698,20 @@ window.fetch=(path,options)=>{
   check(notice.hidden,'the server accepts the retry');
   const retryMessage=(retry=document.querySelector('[data-retry-move]'))=>new Promise(resolve=>{
    const observer=new MutationObserver(()=>{
-    if(!retry.disabled){observer.disconnect();resolve(notice.textContent);}
+    if(!retry.hidden){observer.disconnect();resolve(notice.textContent);}
    });
-   observer.observe(retry,{attributes:true,attributeFilter:['disabled']});
+   observer.observe(retry,{attributes:true,attributeFilter:['hidden']});
    retry.click();
   });
   dialog.showModal();
   const macRetry=dialog.querySelector('[data-retry-move="MAC_BATCH"]');
   const macMessage=new Promise(resolve=>{
    const observer=new MutationObserver(()=>{
-    if(!macRetry.disabled){
+    if(!macRetry.hidden){
      observer.disconnect();resolve(dialog.querySelector('#moves-clear-failure').textContent);
     }
    });
-   observer.observe(macRetry,{attributes:true,attributeFilter:['disabled']});
+   observer.observe(macRetry,{attributes:true,attributeFilter:['hidden']});
    macRetry.click();
   });
   completeRetry?.();
@@ -1805,7 +1854,7 @@ window.fetch=(path,options)=>{
         self.assertEqual(accounts_page.logins_board(reading), "")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
-    def test_read_now_shows_failures_enables_retry_and_removes_the_empty_card(self) -> None:
+    def test_read_now_leaves_at_the_press_shows_failures_and_removes_the_empty_card(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "page_refresh_seconds=15\naccounts_page_seconds=2.5\n")
         reading = self.login_card_reading()
         with patch.object(accounts, "read_status", return_value=reading):
@@ -1832,11 +1881,11 @@ window.fetch=(url,options)=>{{
   const message=document.querySelector('[data-login-read-error]');
   const rows=document.querySelector('.lg-card tbody').textContent;
   button.focus();button.click();button.dispatchEvent(new MouseEvent('click',{bubbles:true}));
-  check(button.disabled && requests.length===1,'One read starts while the button is disabled.');
+  check(button.hidden && requests.length===1,'Read now leaves at the press and starts one read.');
   check(requests[0].body==='read_logins=now','The read uses the Accounts POST.');
   requests[0].reply({ok:false,json:async()=>({reason:'The login dates could not be read.'})});
   await paint();
-  check(!button.disabled && !message.hidden,'A failed read enables the button and shows a message.');
+  check(!button.hidden && !message.hidden,'A failed read brings the button back and shows a message.');
   check(message.textContent==='The login dates could not be read.','The card shows one short message.');
   check(document.querySelector('.lg-card tbody').textContent===rows,'A failed read keeps the rows.');
   const timeout=AbortSignal.timeout, deadline=new AbortController();
@@ -1850,10 +1899,10 @@ window.fetch=(url,options)=>{{
    pending.signal.addEventListener('abort',()=>reject(pending.signal.reason),{once:true});
   })});
   await paint();
-  check(button.disabled && message.hidden,'The button stays disabled while the body is pending.');
+  check(button.hidden && message.hidden,'The button stays away while the body is pending.');
   deadline.abort(new DOMException('Deadline','TimeoutError'));
   await paint();
-  check(!button.disabled && !message.hidden,'The deadline enables the button and shows a message.');
+  check(!button.hidden && !message.hidden,'The deadline brings the button back and shows a message.');
   check(message.textContent==='The read timed out. Try again.','The deadline shows one retry message.');
   button.click();
   requests[2].reply({ok:true,json:async()=>({state:'saved'})});
@@ -2391,6 +2440,7 @@ window.fetch=(url,options)=>options?.method==='POST'
   // The fetch stub runs during dispatch. Click Clear before Firefox can resize the frame and close the panel.
   check(heldRefresh,'a refresh is in flight while the panel is open');
   clear.click();
+  check(panel.hidden && button.hidden,'Clear closes the panel and the alert leaves at the press');
   check(clearForm?.get('quota_account')==='claude1' && clearForm.get('quota_level')==='urgent',
    'Clear posts the account and level');
   await paint();
@@ -2400,6 +2450,39 @@ window.fetch=(url,options)=>options?.method==='POST'
   check(!document.querySelector('[data-quota-account=claude1]'),'a refresh from before the clear does not bring the alert back');
   check(percent.isConnected && percent.textContent==='4.0%' && getComputedStyle(percent).color===color,
    'the percentage keeps its color');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>"""
+        page = source.replace("</head>", setup + "</head>").replace("</body>", probe + "</body>")
+        self.assertEqual(firefox_probe_results(page.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_a_refused_quota_clear_brings_the_alert_back(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        reading = accounts.StatusReading((replace(status_row("claude1"), weekly_left_percent=4),),
+                                         (), (), timezone.utc, AT)
+        with patch.object(accounts, "read_status", return_value=reading), patch.dict(
+                os.environ, {"REVIEW_LINKS_ROOT": str(root)}):
+            source = accounts_page.page().decode()
+        setup = """<script>
+const realFetch=window.fetch.bind(window);let answer;
+window.fetch=(url,options)=>options?.method==='POST' ? new Promise(resolve=>{answer=resolve;})
+ : new Promise(()=>{});
+</script>"""
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const paint=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ try{
+  const button=document.querySelector('[data-quota-account=claude1]');
+  const clear=document.querySelector('#quota-panel [data-quota-clear]');
+  button.click();clear.click();
+  check(button.hidden,'the alert leaves at the press');
+  answer({ok:false,status:400,json:async()=>({reason:'Fixture refusal.'})});
+  for(let wait=0;wait<3;wait++) await paint();
+  check(button.isConnected && !button.hidden,'a refused clear brings the alert back');
+  check(document.querySelector('[data-color-save-error]').textContent==='Not saved: Fixture refusal.',
+   'a refused clear shows the reason');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
@@ -3279,12 +3362,10 @@ window.fetch=(url,options)=>{
 (async()=>{
  const errors=[];
  const check=(ok,label)=>{if(!ok) throw Error(label);};
- const save=button=>new Promise((resolve,reject)=>{
-  const observer=new MutationObserver(()=>{if(!button.disabled){observer.disconnect();resolve();}});
-  observer.observe(button,{attributes:true,attributeFilter:['disabled']});
-  button.click();
-  if(!button.disabled){observer.disconnect();reject(Error('Save must wait for the server.'));}
- });
+ const until=async(test,label)=>{
+  for(let frame=0;frame<300;frame++){if(test()) return;await new Promise(requestAnimationFrame);}
+  throw Error(label);
+ };
  try{
   const pencil=document.querySelector('[data-context-edit]');
   const saved=document.querySelector('#context-value-units');
@@ -3304,10 +3385,14 @@ window.fetch=(url,options)=>{
   check(draft.textContent==='225k','Increase by 25k.');
   for(let step=0;step<40;step++) plus.click();
   check(draft.textContent==='950k' && plus.disabled,'Stop at 950k.');
-  await save(button);
+  const failure=document.querySelector('[data-color-save-error]');
+  button.click();
+  check(saved.textContent==='950k' && saved.dataset.contextValue==='983000','Show the pressed value at the press.');
+  await until(()=>failure.textContent.startsWith('Not saved: Fixture write failed.'),'Show the write error.');
   check(draft.textContent==='251k' && saved.dataset.contextValue==='283800','Restore the last value after a failure.');
-  check(document.querySelector('[data-color-save-error]').textContent.startsWith('Not saved: Fixture write failed.'),'Show the write error.');
-  await save(button);
+  button.click();
+  check(saved.textContent==='251k' && saved.dataset.contextValue==='284000','Show the second value at the press.');
+  await until(()=>failure.hidden,'Clear the write error when the save succeeds.');
   check(saved.isConnected && saved.dataset.contextValue==='284000','Update the same page after Save.');
   check(draft.nextElementSibling.textContent==='Saves 284,000 so the session compacts at 251,000','Show the saved window.');
  }catch(error){errors.push(String(error));}

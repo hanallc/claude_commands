@@ -3411,6 +3411,24 @@ The Top priority band follows these filters and scrolls with the page.
 The band has 20 px of space above it and 20 px below it.
 A render failure gives a 503 page with **The Studio page is not available.** and logs `review-links studio:`.
 
+Saved Review links open the matching List item in Studio, even when the List hides closed items.
+Review asks the server for the item when a link uses `#jump=` or `#item=`.
+The server also checks these links.
+
+- `/console/review.html?body=`
+- `/console/review/attachment?key=`
+- `/console/studio/card?body=`
+- Console links with a Studio card in `at.studio`
+
+The server uses the List rows and native records from the Review snapshot.
+A key in `reviews` takes priority over a report destination, question source or submission key.
+The highest List number wins a tie.
+Text alone cannot link a record to an item.
+If a closed question has no matching item, Studio opens the stored question in the read-only item view.
+The question keeps its original record and gets no List number.
+Other records without a matching item keep their original link targets.
+Inline cards and embedded images still use their original content.
+
 Studio reads and saves linked cards at `/console/studio/card`.
 An inline Question read also supplies the key of its List item.
 The shared card save checks the token and revision before it writes the native record.
@@ -3422,7 +3440,7 @@ The Studio dialog and the New item command use `/console/studio/new-item`.
 The Studio also uses this route when its page is unavailable.
 When the receipt verifies a List item, its link opens the item in Studio and keeps the other console frames.
 New filings save the Studio card URL as evidence.
-The URL opens the card inside the console.
+The URL opens the matching item or the original card inside the console.
 Details uses the same URL form for saved Review links in Notes and other fields.
 A failed Studio card save names the Studio page and card in the save alert.
 The shared attachment handler serves saved images at `/console/attachment` and accepts the original attachment URLs.
@@ -3608,11 +3626,15 @@ It reads the chart again at each Studio refresh, but not while a drag or a save 
 - The count of a person is the count of its queue: Working, Queued and New. People go by count, then by name.
 
 Each producer, showrunner, and unit has a Run switch. A press starts `agents pause` or `agents resume` in the background.
+The switch changes at the press. No press disables another switch.
+The server runs one command at a time, so the page sends the presses in order.
 The column shows a count and a progress bar while the command runs.
-Each switch changes when the command reports that member's state.
+The other switches of the tree change when the command reports each member's state.
+A failed command puts its switch back and shows the reason above the chart.
 A paused member appears grey. A member paused with its parent has a disabled switch.
 
 A click on a person opens its queue under the chart. A second click or the fold button closes it.
+The old queue closes at the press. A failed read opens the old queue again and shows the reason above the chart.
 The queue reads `the_list.owner_queue` in the Phase 1 format (`the_list.queue_json`).
 It has three parts in this order: Working, Queued and New. An empty part does not show.
 - Each row shows the item number, the producer, the top priority flag, the type icon (`the_list.item_type`), the title and pills for the state mark, New answer and Parked.
@@ -3627,7 +3649,8 @@ Each action posts the signed List action body with one of the actions `queue-bot
 **Start now** gives an item without a date the ETA **No ETA yet**.
 Start now sends the owner the words `Studio: nate started item N from your queue.`
 When the item has no time, the message gives the owner a `the_list.py start` command to set its ETA.
-A failed save shows its reason in the queue head and reads the queue again.
+Each action moves its row at the press: Top and Bottom of queue into Queued, Start now into Working.
+A failed save puts the row back, shows its reason in the queue head and reads the queue again.
 
 #### Move question history on a copy
 

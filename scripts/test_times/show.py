@@ -42,7 +42,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.terminal_cells import print_table, seconds
 from scripts.lib.user_zone import user_zone
 from scripts.production.gate_modules import discover_test_modules
-from scripts.test_times.gate_record import TYPE_CHECK_JOB
+from scripts.test_times.gate_record import TYPE_CHECK_ALONE_SQL, TYPE_CHECK_JOB
 
 # Each AWS gate host name starts with this prefix; `top --host aws` selects every such host.
 AWS_HOST_PREFIX = "ip-"
@@ -610,7 +610,8 @@ def reds(connection: sqlite3.Connection, repo: Path, text: str, days: int) -> No
               + f"red in {len(candidate_red)} candidate runs.")
 
 
-TREND_CACHE_VERSION = 4
+TREND_CACHE_VERSION = 5
+TREND_LABELS = {"full": "full suite runs", "types": "type check alone runs", "affected": "targeted tests"}
 TREND_CACHE_NAME = "gate-trend.json"
 TREND_HEADERS = ["day", "runs", "CPU mean", "CPU p95", "wall mean", "wall p95",
                  "cost mean", "cost p95", "cost total"]
@@ -706,13 +707,15 @@ def trend_day(connection: sqlite3.Connection, day: date,
     start = datetime.combine(day, datetime.min.time(), zone)
     end = datetime.combine(day + timedelta(days=1), datetime.min.time(), zone)
     groups: dict[tuple[str, str], list[TrendRun]] = defaultdict(list)
-    for row in query_rows(connection, """
-        SELECT r.id, r.host, r.selection, r.wall_s, r.modules_run,
+    for row in query_rows(connection, f"""
+        SELECT r.id, r.host, r.wall_s, r.modules_run,
+               CASE WHEN r.selection = 'full' AND {TYPE_CHECK_ALONE_SQL}
+                    THEN 'types' ELSE r.selection END AS selection,
                (SELECT sum(m.cpu_s) FROM gate_modules m WHERE m.run_id = r.id) AS cpu_s
         FROM gate_runs r
         WHERE r.started_at >= ? AND r.started_at < ? AND r.status = 0
-          AND coalesce(r.aborted, 0) = 0 AND r.modules_run > 0
-          AND r.selection IN ('full', 'affected')
+          AND coalesce(r.aborted, 0) = 0
+          AND (r.selection = 'full' OR (r.selection = 'affected' AND r.modules_run > 0))
     """, (start.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S"),
           end.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S"))):
         if row["cpu_s"] is None:
@@ -760,7 +763,7 @@ def trend(connection: sqlite3.Connection, days: int) -> None:
         print("no gate runs recorded yet")
     for (place, selection), daily_rows in sorted(
             groups.items(), key=lambda item: (item[0][0], item[0][1] != "full")):
-        label = "targeted tests" if selection == "affected" else "full suite runs"
+        label = TREND_LABELS[selection]
         print(f"{place} {label}")
         headers = TREND_HEADERS + (["median modules run"] if selection == "affected" else [])
         rendered: list[tuple[str, ...]] = []
@@ -809,7 +812,7 @@ def arguments(argv: list[str]) -> ReportRequestArguments:
     _ = top_parser.add_argument("--repo", type=Path, default=Path.cwd())
     _ = top_parser.add_argument("--host", default=store.host_name())
     trend_parser = subcommands.add_parser("trend",
-        help="show daily CPU, wall time and cost for targeted tests and full suite runs")
+        help="show daily CPU, wall time and cost for full suites, type checks alone and targeted tests")
     _ = trend_parser.add_argument("--days", type=positive, default=conf.read("test_times").whole("trend_days"))
     suites_parser = subcommands.add_parser("suites", help="show gate runs")
     _ = suites_parser.add_argument("--days", type=positive, default=7)

@@ -1072,6 +1072,93 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
                 page = markup.replace('<head>', '<head>' + setup, 1).replace('</body>', probe + '</body>')
                 self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check the org chart actions.")
+    def test_browser_org_chart_actions_change_at_the_press_and_roll_back_on_failure(self) -> None:
+        _ = self.add("Check the new row", list_records.ItemState.NEW, number=51)
+        for title, number in (("First queued", 52), ("Second queued", 53)):
+            queued = self.add(title, list_records.ItemState.NEW, number=number)
+            _ = the_list.queue_item(MORTY.id, queued.id, top=False, source="nate")
+        root = self.root / "reviews"
+        markup = self.render_card_fixture(root, include_counts=False).decode()
+        org_markup = page_frame.complete_detail(org_chart.fragment(root, OWNER.id).encode()).decode()
+        setup = '''<script>
+localStorage.setItem('studio-view','org-chart');
+localStorage.setItem('studio-org-person',OWNER_ID);
+const studioTestFetch=window.fetch.bind(window);
+window.orgTest={chartFails:false,save:null,pause:null};
+const refused=reason=>({ok:false,status:409,json:async()=>({reason})});
+window.fetch=(path,options)=>{
+ const url=new URL(path,location.href);
+ if(url.searchParams.has('org-chart')) return Promise.resolve(orgTest.chartFails
+  ? {ok:false,status:503,text:async()=>''} : {ok:true,text:async()=>ORG_MARKUP});
+ if(options?.method==='POST' && url.pathname==='/console/pause-actions.json')
+  return orgTest.pause.then(()=>refused('The pause failed.'));
+ if(options?.method==='POST') return orgTest.save.then(()=>refused('The queue save failed.'));
+ return studioTestFetch(path,options);
+};
+</script>'''.replace('ORG_MARKUP', json.dumps(org_markup).replace('<', r'\u003c')).replace('OWNER_ID', json.dumps(OWNER.id))
+        probe = r'''<script>
+(async()=>{
+ const failures=[];
+ const check=(ok,message)=>{if(!ok) failures.push(message);};
+ const chart=document.querySelector('[data-org-view]');
+ const until=async test=>{for(let tries=0;tries<300 && !test();tries++) await new Promise(resolve=>setTimeout(resolve,10));return test();};
+ const settle=()=>new Promise(resolve=>setTimeout(resolve,50));
+ const gate=()=>{let release;const promise=new Promise(resolve=>release=resolve);return {promise,release};};
+ const part=node=>node?.closest('[data-org-part]')?.dataset.orgPart;
+ const queued=()=>[...chart.querySelectorAll('[data-org-part="Queued"] [data-org-row]')].map(node=>node.dataset.orgRow);
+ try{
+  check(await until(()=>chart.querySelector('.org-queue [data-org-part="New"]')),'The open queue has a New row.');
+  let save=gate();orgTest.save=save.promise;
+  const id=chart.querySelector('[data-org-part="New"] [data-org-row]').dataset.orgRow;
+  const row=()=>chart.querySelector('[data-org-row="'+id+'"]');
+  row().querySelector('[data-org-action="queue-top"]').click();
+  check(part(row())==='Queued' && queued()[0]===id,'Top of queue moves the row at the press.');
+  save.release();
+  check(await until(()=>part(row())==='New'),'A failed save puts the row back.');
+  check(await until(()=>chart.querySelector('[data-org-error]')?.textContent==='The queue save failed.'),
+   'The queue head shows the save failure.');
+  await settle();
+  save=gate();orgTest.save=save.promise;
+  const order=queued();
+  chart.querySelector('[data-org-row="'+order[0]+'"] [data-org-grip]')
+   .dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true,cancelable:true}));
+  check(queued()[1]===order[0],'ArrowDown moves the row at the press.');
+  save.release();
+  check(await until(()=>queued()[0]===order[0]),'A failed move puts the row back.');
+  await settle();
+  const pause=gate();orgTest.pause=pause.promise;
+  const control=()=>chart.querySelector('[data-pause-member="'+OWNER_ID+'"]');
+  const before=control().getAttribute('aria-checked');
+  const disabled=()=>[...chart.querySelectorAll('[data-pause-member]')].map(node=>node.disabled);
+  const enabled=disabled();
+  control().click();
+  check(control().getAttribute('aria-checked')!==before,'The switch changes at the press.');
+  check(JSON.stringify(disabled())===JSON.stringify(enabled),'A switch press disables no other switch.');
+  pause.release();
+  check(await until(()=>control().getAttribute('aria-checked')===before),'A failed pause puts the switch back.');
+  check(await until(()=>chart.querySelector('[data-org-pause-error]')?.textContent==='The pause failed.'),
+   'The chart shows the pause failure.');
+  await settle();
+  const other=[...chart.querySelectorAll('[data-org-person]')].find(node=>node.dataset.orgPerson!==OWNER_ID);
+  check(other,'The chart has a second person.');
+  orgTest.chartFails=true;
+  const owner=()=>chart.querySelector('[data-org-person="'+OWNER_ID+'"]');
+  other.click();
+  check(!chart.querySelector('.org-queue') && owner().getAttribute('aria-expanded')==='false' &&
+   other.getAttribute('aria-expanded')==='true','A queue press closes the old queue at once.');
+  check(await until(()=>chart.querySelector('.org-queue') && owner().getAttribute('aria-expanded')==='true'),
+   'A failed read opens the old queue again.');
+  check(chart.querySelector('[data-org-pause-error]')?.textContent==='The queue could not be read. Try again.',
+   'The chart shows the read failure.');
+  orgTest.chartFails=false;
+ }catch(error){failures.push(String(error));}
+ const result=parent.document.createElement('p');result.id='probe-results';
+ result.textContent=JSON.stringify(failures);parent.document.body.append(result);
+})();
+</script>'''.replace('OWNER_ID', json.dumps(OWNER.id))
+        self.browser_actions(markup, setup, probe)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check refresh position.")
     def test_browser_studio_refresh_keeps_open_row_below_the_grown_header(self) -> None:
         root = self.root / "reviews"
@@ -2019,7 +2106,36 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
                     self.assertEqual(saved.title, revised)
                     self.assertEqual(saved.log[-1].source, "nate")
                     self.assertEqual(saved.log[-1].what, list_records.FieldChange("Updated", {"title": revised}))
-                    _ = self.title_eval(browser, f"{undo}.click()")
+                    if submit == "Enter":
+                        self.assertEqual(self.title_eval(browser, f"""
+(async () => {{
+ const original=window.fetch;
+ let release;
+ const reply=new Promise(resolve=>{{release=resolve;}});
+ window.fetch=(url,options)=>options?.body?.get?.('action')==='edit-title' ? reply : original(url,options);
+ const button={undo};
+ button.click();
+ const immediate=titleText(1);
+ window.fetch=original;
+ release(Response.json({{reason:'Title refused.'}},{{status:400}}));
+ await titleWait(()=>!button.disabled);
+ return [immediate,titleText(1),button.parentElement.querySelector('span').textContent];
+}})()
+"""), [item.title, revised, "Could not restore the title."])
+                    self.assertEqual(self.title_eval(browser, f"""
+(() => {{
+ const original=window.fetch;
+ let release;
+ const reply=new Promise(resolve=>{{release=resolve;}});
+ window.fetch=(url,options)=>options?.body?.get?.('action')==='edit-title'
+  ? reply.then(()=>original(url,options)) : original(url,options);
+ {undo}.click();
+ const immediate=titleText(1);
+ window.fetch=original;
+ release();
+ return immediate;
+}})()
+"""), item.title)
                     _ = self.title_eval(browser, """
  titleWait(()=>titleText(1)==='Review Studio labels' &&
                !document.querySelector('[aria-label="Undo title change"]'))
