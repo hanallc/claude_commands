@@ -208,7 +208,7 @@ class ClaudeLauncherTests(unittest.TestCase):
                                 XDG_CACHE_HOME=str(self.home / "cache"), XDG_STATE_HOME=str(self.home / "state"),
                                 PATH=str(binary.parent) + os.pathsep + os.environ["PATH"])
 
-    def test_cli_agents_remove_operation_configuration_after_resolving_both_families(self) -> None:
+    def codex_workers_home(self) -> Path:
         notes = Path(self.environment["AGENT_NOTES_DIR"])
         _ = (notes / "codex1.md").write_text("---\nlogin: cli@example.invalid\n---\n")
         workers = self.home / ".codex1"
@@ -217,6 +217,10 @@ class ClaudeLauncherTests(unittest.TestCase):
         selection = worker_names.migrated_accounts_state(self.home).file
         selection.parent.mkdir(parents=True, exist_ok=True)
         _ = selection.write_text('{"workers":"codex1"}')
+        return workers
+
+    def test_cli_agents_remove_operation_configuration_after_resolving_both_families(self) -> None:
+        workers = self.codex_workers_home()
         binary = self.home / "bin/codex"
         _ = binary.write_text(f"#!{sys.executable}\nimport json, os\nfrom pathlib import Path\n"
                               + "Path(os.environ['TEST_AGENT_ENV']).write_text(json.dumps(dict(os.environ)))\n")
@@ -270,7 +274,16 @@ sys.setprofile(count_snapshot)
 """)
         environment = {**self.environment, "AGENT_EXEC_DRY_RUN": "1", "AGENT_EXEC_CLAUDE_MODEL": "opus",
                        "SNAPSHOT_LOG": str(log), "PYTHONPATH": str(self.home)}
-        for task in ("direct.impl", "cli.interactive"):
+        _ = self.codex_workers_home()
+        binary = self.home / "bin/codex"
+        _ = binary.write_text("#!/bin/sh\nexit 1\n")
+        binary.chmod(0o755)
+        _ = write_registry(models_registry.registry_path(self.environment), {
+            "roles": {"worker.test": "codex:gpt-test:high"},
+            "codex.agents": {"gpt-test": "high"},
+            "service_tiers": {"worker.test": "fast"},
+        }, update=True)
+        for task in ("direct.impl", "cli.interactive", "direct.test"):
             with self.subTest(task=task):
                 _ = log.write_text("")
                 command = ["bash", "-c", 'source "$1"; shift; agents_exec_main "$@"', "fixture",
@@ -280,6 +293,8 @@ sys.setprofile(count_snapshot)
                                         timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(log.read_text().splitlines(), ["snapshot"])
+                if task == "direct.test":
+                    self.assertIn('service_tier="fast"', shlex.split(result.stdout))
 
     def test_claude_exec_uses_the_worker_window_from_the_launch_snapshot(self) -> None:
         prompt = self.home / "prompt"
