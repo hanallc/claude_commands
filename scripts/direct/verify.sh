@@ -5127,7 +5127,7 @@ take_local_placement() {
 }
 
 route_test() {
-    local last_decline="" wait_reason="" wait_holder="" name eligibility reason settings platform refresh_source=0
+    local last_decline="" wait_reason="" wait_holder="" name eligibility reason settings platform refresh_source=0 doc_asked_again=0
     if [[ "${VERIFY_WAIT_RESTORING:-0}" == 1 ]]; then
         eval "$VERIFY_WAIT_ROUTE"
         if [[ "$VERIFY_WAIT_KIND" == placement-release ]]; then
@@ -5171,7 +5171,7 @@ route_test() {
                 (( admission == 0 || admission == 10 )) || return "$admission"
             fi
             if [[ "${verify_can_handoff:-0}" == 1 ]]; then
-                VERIFY_WAIT_ROUTE=$(declare -p last_decline wait_reason wait_holder refresh_source)
+                VERIFY_WAIT_ROUTE=$(declare -p last_decline wait_reason wait_holder refresh_source doc_asked_again)
                 VERIFY_WAIT_ADMISSION=$admission
             fi
             placement_once "$refresh_source" placement_wait_folder || placement_status=$?
@@ -5212,7 +5212,7 @@ route_test() {
                 # Host evidence can be pending after the local hold check finds a hold.
                 if (( admission == 10 )); then announce_routing_hold_wait; fi
                 if [[ "${verify_can_handoff:-0}" == 1 ]]; then
-                    VERIFY_WAIT_ROUTE=$(declare -p last_decline wait_reason wait_holder refresh_source)
+                    VERIFY_WAIT_ROUTE=$(declare -p last_decline wait_reason wait_holder refresh_source doc_asked_again)
                 fi
                 if [[ "$BASH_SUBSHELL" == 0 && "${verify_can_handoff:-0}" != 1 && -n "${VERIFY_HELPER_PID:-}" ]]; then
                     stop_verify_helper
@@ -5253,7 +5253,7 @@ route_test() {
             fi
             local verify_resume_token=${verify_can_handoff:-0}
             if [[ "$verify_resume_token" == 1 ]]; then
-                VERIFY_WAIT_ROUTE=$(declare -p last_decline wait_reason wait_holder refresh_source)
+                VERIFY_WAIT_ROUTE=$(declare -p last_decline wait_reason wait_holder refresh_source doc_asked_again)
                 VERIFY_WAIT_ADMISSION=$admission
             fi
             local token_status=0
@@ -5328,7 +5328,7 @@ route_test() {
         if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 && "$resuming_mac" == 0 ]]; then
             local verify_resume_token=${verify_can_handoff:-0}
             if [[ "$verify_resume_token" == 1 ]]; then
-                VERIFY_WAIT_ROUTE=$(declare -p last_decline wait_reason wait_holder refresh_source)
+                VERIFY_WAIT_ROUTE=$(declare -p last_decline wait_reason wait_holder refresh_source doc_asked_again)
                 VERIFY_WAIT_ADMISSION=$admission
             fi
             acquire_token local || return $?
@@ -5336,7 +5336,7 @@ route_test() {
             start_token_renewer || pinned_target_refuse 'the cargo token expired before local lint'
         fi
         if [[ "${verify_can_handoff:-0}" == 1 ]]; then
-            VERIFY_WAIT_ROUTE=$(declare -p last_decline wait_reason wait_holder refresh_source)
+            VERIFY_WAIT_ROUTE=$(declare -p last_decline wait_reason wait_holder refresh_source doc_asked_again)
             VERIFY_WAIT_ADMISSION=$admission
         fi
         try_reserved_target "$last_decline" || runner_status=$?
@@ -5387,11 +5387,18 @@ route_test() {
         if [[ "${LAST_TARGET_REASON:-}" == source_changed ]]; then
             verify_helper "$BUILDLOG_MEM_ADMIT_SCRIPT" cancel-placement --episode "$PLACEMENT_EPISODE" \
                 --pid "${PLACEMENT_OWNER_PID:-$$}" --reason "source changed before dispatch" >/dev/null || return $?
-            if [[ "$CMD" == doc ]]; then
-                echo 'verify.sh: the doc checkout changed before dispatch.' >&2
-                return "$TREE_CHANGED_STATUS"
-            fi
             PLACEMENT_EPISODE="" BUILDLOG_PLACEMENT_EPISODE=""
+            # The doc key is the staged tree of the call, so a refresh gives the same key.
+            # An unchanged staged tree asks again once with its first since, which keeps its place (L3159).
+            if [[ "$CMD" == doc ]]; then
+                if [[ "$doc_asked_again" == 1 || "$(doc_tree)" != "$DOC_TREE" ]]; then
+                    echo 'verify.sh: the doc checkout changed before dispatch.' >&2
+                    return "$TREE_CHANGED_STATUS"
+                fi
+                doc_asked_again=1
+                echo 'verify.sh: the doc checkout key did not match its staged tree; the doc step asks again in its place.' >&2
+                continue
+            fi
             refresh_source=1
         fi
     done
