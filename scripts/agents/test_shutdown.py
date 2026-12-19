@@ -652,6 +652,12 @@ class PauseWorkersTests(StaffTestCase):
         self.assertEqual(set(world.foreground), {"w1:p0"})
 
     def test_pause_reports_success_when_the_offline_notice_is_queued(self) -> None:
+        self.check_offline_pause("")
+
+    def test_pause_keeps_the_offline_notice_with_an_agent_stamp(self) -> None:
+        self.check_offline_pause("fixture-agent")
+
+    def check_offline_pause(self, thread: str) -> None:
         owner = fixture_member("showrunner", name="production")
         director = local_unit("selected", owner.id)
         queued = {"kind": "queued", "reason": "the director is offline"}
@@ -681,7 +687,8 @@ class PauseWorkersTests(StaffTestCase):
             return subprocess.CompletedProcess(command, code, sent.getvalue(), diagnostics.getvalue())
 
         with (self.subTest(notice="offline handoff"),
-              patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}),
+              patch.dict(os.environ, {"CODEX_THREAD_ID": thread}),
+              patch.object(staff, "runtime_id", return_value=""),
               patch.object(review_hold, "start_kept_delivery"),
               patch.object(herdr, "reboot_lock", side_effect=ExitStack),
               patch.object(stop_resume, "stop_unit_workers", return_value=()),

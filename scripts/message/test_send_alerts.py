@@ -1302,6 +1302,8 @@ class SendTests(SendFixture):
         self.assertEqual(len(self.emergencies()), 1)
 
     def test_log_keeps_full_text_for_every_outcome(self) -> None:
+        _ = self.enterContext(mock.patch.object(staff, "require_duty_holder", return_value=self.staff_rows["id-1"]))
+        _ = self.enterContext(mock.patch.object(review_hold, "start_kept_delivery"))
         _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         sent = "sent heading\nsent detail"
         skipped = "skipped heading\nskipped detail"
@@ -1312,9 +1314,9 @@ class SendTests(SendFixture):
         self.outcome = send.Result("queued", "relay unavailable")
         self.assertEqual(self.send("--text", queued).outcome, "queued")
         self.outcome = send.Result("failed", "relay failed")
-        self.assertEqual(self.send("--text", failed).outcome, "failed")
+        self.assertEqual(self.send("--text", failed).outcome, "kept")
         for entry, text, outcome in zip(self.log(), (sent, skipped, queued, failed),
-                                        ("sent", "skipped", "queued", "failed"), strict=True):
+                                        ("sent", "skipped", "queued", "kept"), strict=True):
             self.assertEqual((entry["from"], entry["to"], entry["outcome"], entry["text"]),
                              ("test", "session:bogus", outcome, text))
 
@@ -1430,6 +1432,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(path.read_bytes(), original)
 
     def test_a_send_without_a_staff_row_uses_only_a_live_registry_name_without_a_named_queue(self) -> None:
+        _ = self.enterContext(mock.patch.object(staff, "require_duty_holder", return_value=self.staff_rows["id-1"]))
+        _ = self.enterContext(mock.patch.object(review_hold, "start_kept_delivery"))
         _ = self.enterContext(mock.patch.object(failed_lookup, "report"))
         self.session("unowned", "registry-only", "former-only")
         self.staff_rows.clear()
@@ -1438,9 +1442,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             roster.NotAWorker(), session=roster.ClaudeSession("unowned"),
             registry_name=roster.RegistryName("registry-only"))
         _ = self.enterContext(mock.patch.object(roster, "roster", return_value=roster.Roster([entry], [])))
-        before = {path: path.read_bytes() for path in (self.root / "queue").glob("*.jsonl")}
         for target in ("unknown-claude", "registry-only", "former-only"):
             with self.subTest(target=target):
+                before = {path: path.read_bytes() for path in (self.root / "queue").glob("*.jsonl")}
                 errors = io.StringIO()
                 if target == "registry-only":
                     with redirect_stderr(errors):
@@ -1450,24 +1454,26 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     self.assertEqual(self.relayed[-1].to, f"uds:{self.root / 'unowned.sock'}")
                     self.assertEqual({path: path.read_bytes() for path in (self.root / "queue").glob("*.jsonl")}, before)
                     continue
-                with self.assertRaises(SystemExit) as stopped, redirect_stderr(errors):
-                    _ = send.send(local_options(["--to", target, "--from", "session:test", "--text", "anyone there"]))
-                self.assertEqual(stopped.exception.code, 2)
+                with redirect_stderr(errors):
+                    result = send.send(local_options(["--to", target, "--from", "session:test", "--text", "anyone there"]))
+                self.assertEqual(result.outcome, "kept", result.detail)
                 self.assertEqual(errors.getvalue(), f"send.py: no staff row or live session for {target!r}\n")
-                self.assertEqual({path: path.read_bytes() for path in (self.root / "queue").glob("*.jsonl")}, before)
+                self.assertFalse(send.queue_path(target).exists())
         self.assertEqual([message.to for message in self.relayed], [f"uds:{self.root / 'unowned.sock'}"])
         self.assertFalse(send.queue_path("unknown-claude").exists())
 
     def test_a_send_to_a_former_name_names_the_new_name(self) -> None:
+        _ = self.enterContext(mock.patch.object(staff, "require_duty_holder", return_value=self.staff_rows["id-1"]))
+        _ = self.enterContext(mock.patch.object(review_hold, "start_kept_delivery"))
         _ = self.enterContext(mock.patch.object(failed_lookup, "report"))
         self.staff_rows = {"renamed": staff.StaffRow(
             staff.StaffId("renamed"), "producer", "newname", staff.StaffRoot(),
             current_session=staff.StaffId("renamed-session"), former_names=("oldname",))}
         _ = self.enterContext(mock.patch.object(roster, "roster", return_value=roster.Roster([], [])))
         errors = io.StringIO()
-        with self.assertRaises(SystemExit) as stopped, redirect_stderr(errors):
-            _ = send.send(local_options(["--to", "oldname", "--from", "session:test", "--text", "anyone there"]))
-        self.assertEqual(stopped.exception.code, 2)
+        with redirect_stderr(errors):
+            result = send.send(local_options(["--to", "oldname", "--from", "session:test", "--text", "anyone there"]))
+        self.assertEqual(result.outcome, "kept", result.detail)
         self.assertEqual(errors.getvalue(), "send.py: oldname is now newname; send to newname\n")
         self.assertEqual(self.relayed, [])
 
@@ -1490,6 +1496,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             report.assert_not_called()
 
     def test_closed_worker_without_option_keeps_missing_route_failure(self) -> None:
+        _ = self.enterContext(mock.patch.object(staff, "require_duty_holder", return_value=self.staff_rows["id-1"]))
+        _ = self.enterContext(mock.patch.object(review_hold, "start_kept_delivery"))
         _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         output = io.StringIO()
         observed = roster.Roster([self.closed_codex_row()], [])
@@ -1497,11 +1505,13 @@ runpy.run_path(sys.argv[0], run_name="__main__")
               mock.patch.object(codex_daemon, "daemons", return_value=[]),
               mock.patch.object(failed_lookup, "report") as report):
             code = send.main(["--here", "--to", "codex:thread-one", "--from", "test", "--text", "hello"])
-        self.assertEqual(code, 3)
-        self.assertTrue(output.getvalue().startswith("FAILED: no live Codex daemon has thread thread-one loaded"))
-        report.assert_called_once()
+        self.assertEqual(code, 0)
+        self.assertIn("no live Codex daemon has thread thread-one loaded", output.getvalue())
+        report.assert_not_called()
 
     def test_skip_closed_reports_unreadable_codex_route(self) -> None:
+        _ = self.enterContext(mock.patch.object(staff, "require_duty_holder", return_value=self.staff_rows["id-1"]))
+        _ = self.enterContext(mock.patch.object(review_hold, "start_kept_delivery"))
         _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         output = io.StringIO()
         observed = roster.Roster([self.closed_codex_row()], ["Codex daemon fixture: socket unreadable"])
@@ -1509,9 +1519,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
               mock.patch.object(roster, "roster", return_value=observed),
               mock.patch.object(failed_lookup, "report") as report):
             code = send.main(["--here", "--skip-closed", "--to", "codex:thread-one", "--text", "hello"])
-        self.assertEqual(code, 3)
-        self.assertTrue(output.getvalue().startswith("FAILED:"))
-        report.assert_called_once()
+        self.assertEqual(code, 0)
+        self.assertTrue(output.getvalue().startswith("KEPT:"))
+        report.assert_not_called()
 
     def test_skip_closed_delivers_through_a_daemon_route_in_the_roster(self) -> None:
         daemon = self.daemon_row("thread-one")
@@ -1568,6 +1578,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(self.log()[-1]["outcome"], "unconfirmed")
 
     def test_codex_keeps_a_timeout_but_preserves_refusals_and_move_ownership(self) -> None:
+        _ = self.enterContext(mock.patch.object(staff, "require_duty_holder", return_value=self.staff_rows["id-1"]))
+        _ = self.enterContext(mock.patch.object(review_hold, "start_kept_delivery"))
         _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         failures = (
             (codex_daemon.QueueFailed("thread is closed"), "thread is closed"),
@@ -1591,8 +1603,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 self.assertEqual(output.getvalue(), f"KEPT: {detail}\n")
                 self.assertIn("hello", send.pending("codex:thread-one"))
             else:
-                self.assertEqual(code, 3)
-                self.assertEqual(output.getvalue(), f"FAILED: {detail}\n")
+                self.assertEqual(code, 0)
+                self.assertEqual(output.getvalue(), f"KEPT: Saved the message for staff:id-1. {detail}\n")
             self.assertEqual(send.pending("codex:thread-one"), "")
 
     def test_account_move_does_not_queue_a_second_copy_after_codex_rejects_the_request(self) -> None:

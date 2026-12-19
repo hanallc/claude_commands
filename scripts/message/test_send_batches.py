@@ -569,20 +569,27 @@ class SendTests(SendFixture):
             roster.NoDirector(), roster.NotAWorker(), session=roster.ClaudeSession(identity),
         )], [])
         _ = write_send_config(self.root / "config/send.conf", "failed_lookup_owners=shutdown=showrunner-faults")
-        notices: list[tuple[str, str]] = []
+        reader = self.staff_rows["id-1"]
+        notices: list[staff.StaffId] = []
 
-        def receive_notice(owner: str, text: str) -> None:
+        def receive_notice(owner: staff.StaffId) -> None:
             with review_hold.try_pause_lock(identity) as acquired:
                 if acquired:
-                    notices.append((owner, text))
+                    notices.append(owner)
 
         with (mock.patch.object(roster, "roster", return_value=observed),
-              mock.patch.object(failed_lookup, "send_notice", side_effect=receive_notice)):
+              mock.patch.object(staff, "require_duty_holder", return_value=reader),
+              mock.patch.object(failed_lookup, "report") as report,
+              mock.patch.object(review_hold, "start_kept_delivery", side_effect=receive_notice)):
             result = send.send(local_options(["--to", f"session:{identity}", "--from", "shutdown",
                 "--summary", "agents lifecycle", "--text", review_hold.PAUSE_NOTICE]))
-        self.assertEqual(result, send.Result("failed", "no messaging socket"))
-        self.assertEqual([owner for owner, _ in notices], ["staff:sdlc"])
-        self.assertIn("Reason: FAILED: no messaging socket", notices[0][1])
+        self.assertEqual(result.outcome, "kept", result.detail)
+        self.assertIn("no messaging socket", result.detail)
+        self.assertEqual(notices, [reader.id])
+        report.assert_not_called()
+        notice, = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
+        self.assertIn("no messaging socket", notice["text"])
+        self.assertIn(review_hold.PAUSE_NOTICE, notice["text"])
 
     def test_continuation_takes_the_queue_without_a_prior_drain(self) -> None:
         result = send.send(local_options(["--to", "session:recipient", "--text", "Pending when resume starts."]))

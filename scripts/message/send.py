@@ -2344,7 +2344,7 @@ def log(message: Message, result: Result, at: datetime, route: Route = NO_CLAUDE
     entry: LogEntry = {"time": at.isoformat(), "machine": machine(), "from": message.sender, "to": result.receiver or message.to,
                        "key": message.key, "summary": message.text.strip().splitlines()[0] if message.text.strip()
                        else "", "text": message.text, "outcome": result.outcome, "detail": result.detail}
-    if result.outcome == "failed" and isinstance(result, (UncertainRelayDelivery, UnconfirmedPush)):
+    if result.outcome == "failed" and isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed, UnconfirmedPush)):
         entry["outcome"] = "unconfirmed"
     entry["sender_native_id"] = sender_native_id(message.stamp)
     entry["human"] = message.human
@@ -7594,7 +7594,7 @@ class ArchivedRemoteReply(UncertainRelayDelivery):
 
 
 class ArchivedReply(Result):
-    """The socket sender needs the archive path and the original failure status."""
+    """The reader needs the path of the archived socket reply."""
 
 
 def reply_without_notice(message: Message, started: datetime, membership: staff.StaffSnapshot | None = None) -> Result | None:
@@ -7742,7 +7742,10 @@ def remote(message: Message, host: str, options: Options) -> Result:
                 and not isinstance(message.acceptance, MovePromptAcceptance)):
             queued_at = now()
             if (no_notice := reply_without_notice(message, queued_at)) is not None:
-                return ArchivedRemoteReply("failed", no_notice.detail)
+                # Keep the peer receipt open until the peer confirms delivery.
+                notice = keep_for_reader(options.to, message.sender, message.text, no_notice.detail,
+                                         failure_receipt(options, message.sender, message.text), staff.snapshot())
+                return ArchivedRemoteReply("failed", notice.detail)
             owner = "peer:" + peer_receipt
             enqueue(replace(message, to=target), f"ssh {host}: {why}", queued_at, recipient=StableRecipient(owner),
                     order=new_queue_order(), kept_after_busy=True, peer_host=host)
@@ -9319,14 +9322,28 @@ def keeps_failed_send(options: Options) -> bool:
         return False
     if options.once_per_key and options.sender == "shutdown" and options.summary == "agents lifecycle":
         return False
-    if (options.to == USER or options.human or options.retains_body or options.review_delivery
+    if (options.to == USER or options.retains_body or options.review_delivery
             or not isinstance(options.selection, RosterLookup) or options.no_accounting):
         return False
     return True
 
 
 def failure_receipt(options: Options, sender: str, body: str) -> str:
-    return text_hash(repr((options.to, sender, options.key, body)))
+    receipt = text_hash(repr((options.to, sender, options.key, body)))
+    if options.key:
+        return receipt
+    limits = repeat_guard.configuration()
+    if not isinstance(limits, repeat_guard.Limits):
+        return uuid.uuid4().hex
+    # Start the window at the first failure, even across a clock boundary.
+    with key_states(require_readable=True) as states:
+        state = states.setdefault("failure-window:" + receipt, {"last": {}})
+        at = now()
+        start = state["last"].get(options.to)
+        if start is None or (at - datetime.fromisoformat(start)).total_seconds() >= limits.window_seconds:
+            start = at.isoformat()
+            state["last"][options.to] = start
+        return text_hash(receipt + start)
 
 
 PENDING_READER = staff.StaffId("pending-message-reader")
@@ -9401,7 +9418,7 @@ def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
     if result.outcome not in ("failed", "refused"):
         return result
     # A repeat can reach this point only when the recipient queue could not keep it.
-    if (isinstance(result, (StaleContinuation, ArchivedReply, WorkerMessageUnconfirmed))
+    if (isinstance(result, (StaleContinuation, WorkerMessageUnconfirmed))
             or isinstance(result, UncertainRelayDelivery) and not isinstance(result, UnconfirmedRepeatDelivery)):
         if failures:
             message, started, route = failures[-1]
@@ -11924,7 +11941,7 @@ def _review_route(options: Options, membership: staff.StaffSnapshot,
 
             if options.retains_body:
                 log_unrouted_kept(options, error.reason)
-            else:
+            elif options.failure_log is None:
                 failed_lookup.report(options.sender or default_sender(), options.to, f"send.py: {error.reason}")
             raise
         except SystemExit as error:
@@ -12494,7 +12511,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                     _save_transport_proof(message.acceptance, "rejected")
                     review_hold.request_kept_delivery(staff.StaffId(address.removeprefix(STAFF_PREFIX)))
                     return QueuedHandoff("kept", route.reason)
-            if not options.retains_body:
+            if not options.retains_body and options.failure_log is None:
                 _ = notices.callback(failed_lookup.report, sender, options.to, f"FAILED: {route.reason}")
             result = RecipientNotReached("failed", route.reason)
         elif isinstance(route, RemoteDelivery):
