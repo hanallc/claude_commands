@@ -89,18 +89,25 @@ class VerifyMacReleaseEventsTests(VerifyMacOffloadFixture):
             self.assertIsNone(local_release_wait.check_local_release(
                 "call", marker.name, wait_for_assignment=True), "the state takes precedence over a stale marker")
 
-    def test_only_evidence_without_an_episode_watches_the_queue(self) -> None:
+    def test_evidence_watches_the_queue_with_or_without_an_episode(self) -> None:
         from scripts.direct import local_release_wait
 
         root = self.root / "wait-log"
-        queue = f"watch {root / 'admission/queue.json'}"
+        admission = root / "admission"
+        marker = admission / "episodes" / "step-1"
+        marker.parent.mkdir(parents=True)
+        _ = marker.write_text("waiting\n")
+        queue = f"watch {admission / 'queue.json'}"
         with mock.patch.dict(os.environ, self.environment | {"BUILDLOG_DIR": str(root)}):
-            for episode, evidence in (("", True), ("", False), ("step-1", True)):
+            for episode, evidence in (("", True), ("", False), ("step-1", True), ("step-1", False), ("step-2", True)):
                 with self.subTest(episode=episode, evidence=evidence):
                     watch = local_release_wait.check_local_release(
                         "call", episode, provider_evidence_pending=evidence, wait_for_assignment=True)
                     assert watch is not None
-                    self.assertEqual(queue in watch, evidence and not episode)
+                    if episode:
+                        self.assertIn(f"watch {marker.parent / episode}", watch)
+                        self.assertNotIn(f"watch {admission / 'state.json'}", watch)
+                    self.assertEqual(queue in watch, evidence)
 
     def publish_episode(self, episode: str, record: str) -> None:
         """Simulate the queue writer in the private admission fixture."""
