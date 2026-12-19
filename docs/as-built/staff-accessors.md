@@ -144,12 +144,12 @@ Each producer loads the common command and reads its job and current work from i
 
 | Staff name | Kind | Command | Job contract |
 |---|---|---|---|
-| `morty` | `producer` | `/producer:produce`, then `/producer:morty` | Tracks the user's items and coordinates their showrunners. |
+| `morty` | `producer` | `/producer:produce`, then `docs/producer/list-producer.md` | Tracks the user's items and coordinates their showrunners. |
 | `brain` | `producer` | `/producer:produce` | Does the Obsidian operations in the user's personal vault and in the hanadocs vault, and produces its List items for vault, security and accounts work. |
 | `dwight` | `producer` | `/producer:produce` | Manages its assigned productions. |
 
 The commands live in `commands/producer/`.
-Morty's operations document is `docs/producer/morty-operations.md`.
+The List rules are in `docs/producer/list-producer.md`. Its operations document is `docs/producer/list-producer-operations.md`.
 The Codex command sync names the common skill `producer-produce` and the List skill `producer-morty`.
 `producer_folder_root` in `config/staff.conf` selects the document root, with default `~/rust/hanadocs`.
 Each producer uses `<root>/<name>/README.md`.
@@ -295,7 +295,7 @@ The shared pane launch builder uses `set_home`.
 | `commands/show_image.md` | read | staff.py get (shell) |
 | `commands/showrunner/promote_unit.md` | read | staff.py get (shell) |
 | `commands/showrunner/units.md` | write | agents pause, exit, resume (shell; staff writes through shutdown.py) |
-| `docs/producer/morty-operations.md` | read | staff.json (shell) |
+| `docs/producer/list-producer-operations.md` | read | staff.json (shell) |
 | `docs/as-built/showrunner-automation.md` | write | agents pause, exit, resume (shell; staff writes through shutdown.py) |
 | `docs/as-built/session-notifier.md` | write | staff.py clear-run (documented shell command) |
 | `docs/as-built/unit-rename.md` | write | staff.py add-former-name (documented shell command) |
