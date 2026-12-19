@@ -4800,14 +4800,13 @@ def outside_queue_processes(inputs: admission_records.QueueInputs, staff_members
     return sorted(rows, key=lambda row: (-row["cpu_seconds"], row["pid"]))
 
 
-def live_outside_kill_targets() -> dict[str, kill_action.OutsideKillTarget]:
+def live_outside_kill_targets(reads: kill_action.LiveReads) -> dict[str, kill_action.OutsideKillTarget]:
     """Read the current outside rows and their registered owners."""
     limit = direct_test_time_limit_seconds()
     if limit is None or host_name() != "natedev":
         return {}
-    reading = admission_client.view()
-    members = staff.snapshot()
-    commands = outside_commands(outside_queue_inputs(reading), FeedStaff(members), limit, for_table=True)
+    members = reads.members
+    commands = outside_commands(outside_queue_inputs(reads.view), FeedStaff(members), limit, for_table=True)
     targets: dict[str, kill_action.OutsideKillTarget] = {}
     for command in commands:
         row, caller = command.row, command.caller
