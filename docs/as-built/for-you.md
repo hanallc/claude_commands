@@ -36,9 +36,12 @@ The filer updates a changed card and keeps its key, requester, and creation time
 An identical request keeps the existing record.
 
 The refusal scan runs every minute on natedev.
-It sends a notice to the unit and its showrunner for each refusal.
+It sends a notice to the unit and its showrunner for each new refusal.
+If the permission check refuses a response to the unit's pending refusal, the scan keeps the denial with the original refusal.
+It records the time, tool, command and reason. It sends no further notices or reminders for that refusal.
+Leave the card open for review. Do nothing more.
 One hour after the first notice, the scan checks whether the unit recorded a resume or filed a question.
-If the unit did neither, the scan sends one reminder to the unit and its showrunner.
+If the unit made no response attempt, the scan sends one reminder to the unit and its showrunner.
 For older notices without a time, the hour starts at the first scan after the update.
 Only the unit can file the question for Nate.
 Both messages give the command, the reason for the refusal, the refusal ID, and the commands for the unit.
@@ -48,7 +51,7 @@ The scan releases its locks before it sends messages.
 The stall watch also reports unresolved permission stops through its existing report.
 
 Run `env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions pending` from the staff session to list refusal IDs.
-The unit uses `resumed <refusal-id>` when work continues.
+The unit uses `resumed <refusal-id>` when work continued without the refused action.
 This closes each open card that has that refusal ID and records "work resumed".
 Use `resumed --all` to close all the unit's refusal cards.
 That command also covers refusals through the current time that the scan has yet to read.

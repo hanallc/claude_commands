@@ -1905,7 +1905,8 @@ def existing_holder(checkout: Path, source: str, reported: set[tuple[Path, str]]
 
 def _phase_record_worktree(directory: Path, run: Path, record: Path, saved: Path | None,
                            by_id: dict[str, staff.StaffRow], open_runs: dict[Path, staff.StaffRow],
-                           *, unit: str, keep_missing: bool, reported: set[tuple[Path, str]]) -> Path | None:
+                           *, repo: Path, unit: str, claim: str, keep_missing: bool,
+                           reported: set[tuple[Path, str]]) -> Path | None:
     path = directory / WORKTREE_FILE
     override_text = _optional_record_text(path)
     override = Path(override_text.strip()) if override_text is not None else None
@@ -1938,12 +1939,18 @@ def _phase_record_worktree(directory: Path, run: Path, record: Path, saved: Path
     if checkout is None:
         raise StateRefused(f"{directory}: the phase has no recorded holder")
     if keep_missing:
-        return holder_path(checkout)
+        try:
+            return holder_path(checkout)
+        except FileNotFoundError as error:
+            status = lifecycle(repo, claim)
+            if not status or status in (ACTIVE, "outstanding"):
+                reason = f"claim {claim} is {status}" if status else f"cannot read the Berth status of claim {claim}"
+                raise StateRefused(f"{record}: missing holder checkout {checkout}, {reason}") from error
     return existing_holder(checkout, f"record {str(record)!r}", reported)
 
 
 def _phase_claim(path: Path, run: Path, by_id: dict[str, staff.StaffRow],
-                 open_runs: dict[Path, staff.StaffRow], *, unit: str, keep_missing: bool,
+                 open_runs: dict[Path, staff.StaffRow], *, repo: Path, unit: str, keep_missing: bool,
                  reported: set[tuple[Path, str]]) -> tuple[str, Path] | None:
     try:
         state = _read_release_state(path)
@@ -1975,7 +1982,7 @@ def _phase_claim(path: Path, run: Path, by_id: dict[str, staff.StaffRow],
         claim, saved = berth_claim_id(pending.reservation_id, path), pending.worktree
     directory = _phase_directory_for_record(path, run, _required_field(path, claim_fields, "phase"))
     checkout = _phase_record_worktree(directory, run, path, saved, by_id, open_runs,
-                                      unit=unit, keep_missing=keep_missing, reported=reported)
+                                      repo=repo, unit=unit, claim=claim, keep_missing=keep_missing, reported=reported)
     return (claim, checkout) if checkout is not None else None
 
 
@@ -1986,7 +1993,7 @@ def _phase_directory_for_record(path: Path, run: Path, phase: str) -> Path:
     return directory
 
 
-def phase_claim_holders(checked: set[Path], unit: str, reported: set[tuple[Path, str]]) -> dict[str, Path]:
+def phase_claim_holders(repo: Path, checked: set[Path], unit: str, reported: set[tuple[Path, str]]) -> dict[str, Path]:
     """Read phase claims. Skip missing checkouts for other runs that the ledger does not name."""
     rows = _holder_staff_rows()
     by_id: dict[str, staff.StaffRow] = {}
@@ -2014,7 +2021,7 @@ def phase_claim_holders(checked: set[Path], unit: str, reported: set[tuple[Path,
     for run, phases in directories.items():
         for directory in (run, *phases):
             found = _phase_claim(directory / STATE_FILE, run, by_id, open_runs,
-                                 unit=unit, keep_missing=run in protected_runs, reported=reported)
+                                 repo=repo, unit=unit, keep_missing=run in protected_runs, reported=reported)
             if found is not None:
                 claim, checkout = found
                 if claims.setdefault(claim, checkout) != checkout:
