@@ -3221,6 +3221,22 @@ The rebuilds count links to the Rebuilds page.
 With no waiting rebuild, the strip is absent.
 Closed items show no check text in the page or CLI.
 
+#### Immediate List actions (List 3134)
+
+The page changes the item on the press. The request continues in the background.
+A failed request restores the item with the failure message and the draft.
+
+- Tell, Ask, follow-up, Not fixed, Works, Unpause and conversion to a work item hide the item.
+- Mark read, Close item, Park, schedule changes and Start now hide the item in the open card.
+- A verdict, a check request, a question or feedback hides the linked change.
+- An answer, a question or Later hides the Studio question.
+- Approved removes the request. Retry Go delivery and Retry words remove the retry entry.
+- Retry hides the failure message while Studio reads the List or the linked Review records.
+- Title and description edits show the new text. A failure opens the editor with the draft.
+- Sequence edits show the new number or wait. A failure restores the controls.
+
+The server still controls the Undo period. A second press during the same save sends no duplicate request.
+
 #### Asks for nate's Go
 
 ##### The Studio Go box
@@ -3381,6 +3397,8 @@ The server reads the seen record for each Studio response and sends its keys in 
 A navigation also gets the keys in the `data-delivered-seen` attribute, so the server compresses that page again.
 The first read with no saved Delivered record saves the current deliveries as seen.
 Clicking Delivered saves only the unseen deliveries that match the active filters.
+The press removes New immediately. A failed save restores New and the retry message.
+A second press saves only deliveries that have no pending save.
 Each save keeps only the keys of current deliveries.
 The Studio sends the server request token with the save.
 The Studio treats an invalid seen record as empty, and the first read does not replace it.
