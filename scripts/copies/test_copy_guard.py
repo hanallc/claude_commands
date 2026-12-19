@@ -4,7 +4,6 @@ from __future__ import annotations
 import ast
 from collections.abc import Sequence
 from dataclasses import dataclass
-from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -1385,8 +1384,12 @@ git_at(repo, "show", "clone")
                         launched.add(launch)
                     else:
                         def run_hook() -> None:
-                            sys.stdin = StringIO(payload)
-                            copy_guard.main()
+                            with tempfile.TemporaryFile() as stream:
+                                _ = stream.write(payload.encode("utf-8"))
+                                _ = stream.seek(0)
+                                _ = os.dup2(stream.fileno(), 0)
+                                sys.stdin = open(0, encoding="utf-8", closefd=False)
+                                copy_guard.main()
 
                         result = forked_main(run_hook, [copy_guard.__file__], os.environ.copy(), Path.cwd(), timeout=10)
                     self.assertEqual(result.returncode, 2 if case.expected else 0, result.stderr)

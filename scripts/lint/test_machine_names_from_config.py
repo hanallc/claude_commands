@@ -19,6 +19,7 @@ import tempfile
 import tokenize
 import unittest
 from contextlib import nullcontext
+from collections import deque
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from functools import cache
@@ -200,9 +201,11 @@ def _holds(text: str, names: Sequence[str]) -> bool:
 
 def python_places(path: str, source: str, names: Sequence[str]) -> list[Place]:
     """Find name and string tokens that hold a refused name; comments and docstrings pass."""
+    tokens = tokenize.generate_tokens(io.StringIO(source).readline)
     if not _holds(source, names):
+        # Preserve tokenizer errors without storing tokens that cannot match.
+        _ = deque(tokens, maxlen=0)
         return []
-    tokens = [token for token in tokenize.generate_tokens(io.StringIO(source).readline)]
     significant = [token for token in tokens if token.type not in SKIPPED_TOKENS]
     found: list[Place] = []
     for index, token in enumerate(significant):
@@ -404,6 +407,10 @@ class MachineNamesFromConfigTests(unittest.TestCase):
     def test_each_open_file_still_holds_a_literal_machine_name(self) -> None:
         holding = {place.path for place in repository_places()}
         self.assertEqual([], sorted(OPEN_FILES - holding), "remove these files from OPEN_FILES in this test")
+
+    def test_incomplete_python_without_a_machine_name_raises(self) -> None:
+        with self.assertRaises(tokenize.TokenError):
+            _ = python_places("scripts/fixture.py", "x = (", ("home-box",))
 
     def test_python_names_and_strings_fail_and_comments_and_docstrings_pass(self) -> None:
         names = ("home-box",)
