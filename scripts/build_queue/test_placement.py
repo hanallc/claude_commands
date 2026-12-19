@@ -3580,6 +3580,34 @@ class PlacementTests(unittest.TestCase):
             self.assertEqual(saved.since, rank.since)
             self.assertEqual((saved.move_id, saved.repository), ("", ""))
 
+    def test_a_repeated_placement_request_runs_no_pass_before_the_next_due_pass(self) -> None:
+        # A verify client asks again with the same request and a new estimate time; that changes no decision (L2074).
+        with PlacementFixture() as fixture:
+            fixture.free(0)
+            request = placement_request(fixture)
+            assert isinstance(request.profile, records.StepProfile)
+            request = replace(request, profile=replace(request.profile, estimated_at=fixture.clock.now()),
+                              constraints=replace(request.constraints, candidates=(local_candidate(fixture),)))
+            server = fixture.server
+            first = server.handle_request(request)[-1]
+            self.assertIsInstance(first, wire.PlacementWait)
+            fixture.clock.advance(0.5)
+            later = replace(request, profile=replace(request.profile, estimated_at=fixture.clock.now()))
+            for name, repeat in (("new estimate time", later), ("same bytes after an input event", later)):
+                with self.subTest(name):
+                    server.input_event_count += 1
+                    with mock.patch.object(server, "run_pass", wraps=server.run_pass) as passes:
+                        reply = server.handle_request(repeat)[-1]
+                    passes.assert_not_called()
+                    self.assertEqual(reply, first)
+                    self.assertGreater(server.next_pass, fixture.clock.monotonic())
+                    self.assertEqual(server.placement_requests[request.episode].profile, later.profile)
+            # A changed request still runs a pass at once.
+            changed = replace(later, profile=replace(later.profile, peak=replace(later.profile.peak, bytes=later.profile.peak.bytes + GIB)))
+            with mock.patch.object(server, "run_pass", wraps=server.run_pass) as passes:
+                _ = server.handle_request(changed)
+            passes.assert_called_once()
+
     def test_restart_requires_token_confirmation_before_a_local_grant(self) -> None:
         with PlacementFixture() as fixture:
             fixture.free(0)

@@ -2864,6 +2864,13 @@ def _guest_slot_name(assignment: placement.PlacementAssignment, request: wire.Pl
     return f"{project}: {step}" if project else step
 
 
+def _with_estimate_time(request: wire.PlacementRequest, estimated_at: float) -> wire.PlacementRequest:
+    profile = request.profile
+    if isinstance(profile, records.ProgramProfile):
+        return replace(request, profile=replace(profile, sizing=replace(profile.sizing, estimated_at=estimated_at)))
+    return replace(request, profile=replace(profile, estimated_at=estimated_at))
+
+
 def _holds_scaler_slot(saved: records.SavedPlacementAssignment) -> bool:
     return isinstance(saved.state, placement.CurrentAssignment) and saved.assignment.destination.provider == "scaler"
 
@@ -3985,6 +3992,14 @@ class AdmissionServer:
             self._unwatch(descriptor)
 
     def _prune_watches(self) -> None:
+        owners = self._watch_owners()
+        for descriptor, watch in list(self.watchers.items()):
+            if (isinstance(watch, OwnerWatch) and watch.owner not in owners
+                    or isinstance(watch, ScopeWatch) and watch.episode not in self.reservations):
+                self._unwatch(descriptor)
+
+    def _watch_owners(self) -> set[wire.Owner]:
+        """Name each owner whose exit can change a decision."""
         owners = {record.owner for record in self.reservations.values()}
         owners.update(waiting.request.owner for waiting in self.waiters.values())
         owners.update(place.owner for place in self.places.values())
@@ -3994,10 +4009,7 @@ class AdmissionServer:
                       for request in self.placement_requests.values() if request.owner.host == self.host)
         owners.update(self._claim_holders())
         owners.update(pending.group.coordinator for pending in self.pending_cloud_groups.values())
-        for descriptor, watch in list(self.watchers.items()):
-            if (isinstance(watch, OwnerWatch) and watch.owner not in owners
-                    or isinstance(watch, ScopeWatch) and watch.episode not in self.reservations):
-                self._unwatch(descriptor)
+        return owners
 
     def _local_hold_reasons(self) -> dict[str, records.HomeHeld | records.ReadingUnavailable]:
         """Hold each local waiter that a natedev hold applies to, at each pass."""
@@ -10657,6 +10669,7 @@ done
                 return [identity]
             item = previous.identity.item if previous is not None else None
             request = replace(request, identity=replace(identity, item=item or identity.item or records.MISSING_ITEM))
+            sent_constraints = request.constraints
             if previous is not None:
                 request = replace(request, constraints=episode_constraints(previous.constraints, request.constraints))
             elif (isinstance(folder := request.constraints.cargo_folder, placement.CargoFolder)
@@ -10669,6 +10682,9 @@ done
             if previous is None:
                 self._retire_previous_verify_wait(request)
             self._recover_abandoned_attempt(request)
+            if (previous is not None and sent_constraints == previous.constraints
+                    and (quiet := self._quiet_repeat(previous, request, digest)) is not None):
+                return [quiet]
             if self._needs_mac_linux_state(request):
                 setup = self._prepare_mac_linux_state()
                 if setup != self.mac_linux_state:
@@ -10940,6 +10956,33 @@ done
         if isinstance(built, str):
             return request
         return replace(request, constraints=replace(request.constraints, candidates=built))
+
+    def _quiet_repeat(self, previous: wire.PlacementRequest, request: wire.PlacementRequest,
+                      digest: bytes) -> wire.PlacementWait | None:
+        """Keep a repeat that changes no decision, and answer it with the published wait (L2074).
+
+        A verify client asks again with the same request and a new estimate time. The new time only moves the
+        estimate expiry, so the next due pass reads the kept request. A pass at once is not needed.
+        A repeat that sends other constraints still runs a pass at once, as before.
+        """
+        config = self.last_usable_configuration
+        published = self.published
+        if (not isinstance(config, records.MemoryConfig) or not isinstance(published, PublishedReplies)
+                or not isinstance(self.pending_configuration, NoPass) or self.pass_stale
+                or request.episode in self.current_assignments or request.episode in self.reservations
+                or self._needs_mac_linux_state(request) or self.clock.monotonic() >= self._pass_due_at()):
+            return None
+        wait = published.placement_waits.get(request.episode)
+        before, after = previous.profile.estimated_at, request.profile.estimated_at
+        if (wait is None or after < before
+                or self.clock.now() - before >= config.policy.timing.estimate_refresh_seconds
+                or _with_estimate_time(request, before) != previous):
+            return None
+        self.placement_requests[request.episode] = request
+        self.placement_request_digests[request.episode] = digest.hex()
+        self._save_place(request, self._placement_row(request))
+        published.placement_waits[request.episode] = replace(wait, request_digest=digest)
+        return wait.reply
 
     def _repeat_send(self, request: wire.PlacementRequest, connection: Connection | NoConnection) -> bool:
         """True when the caller sends again the same bytes that the service kept at the episode's first send."""
@@ -12617,24 +12660,29 @@ done
                 if self.stopped:
                     return
             elif watch is not None and self.watchers.get(descriptor) is watch:
+                # A pass runs at once only when the event ended a run or removed a waiter or a place (L2074).
+                ended = True
                 if isinstance(watch, ScopeWatch):
                     try:
                         _ = os.lseek(descriptor, 0, os.SEEK_SET)
-                        _ = os.read(descriptor, 4096)
+                        ended = b"populated 0" in os.read(descriptor, 4096)
                     except OSError as error:
                         if error.errno not in (errno.ENODEV, errno.ENOENT):
                             raise
                         self._unwatch(descriptor)
                 else:
                     self._unwatch(descriptor)
+                    ended = watch.owner in self._watch_owners()
                 owner_exit = watch if isinstance(watch, OwnerWatch) else None
+                kept = (len(self.places), len(self.waiters))
                 self._prune_places(owner_exit)
                 for waiting in tuple(self.waiters.values()):
                     owner = waiting.request.owner
                     if (owner_exit is not None and owner_exit.owner == owner) or not self._live(owner):
                         self._remove_waiter(waiting, claim_disposition=WaiterClaimDisposition.RETURN)
                 self._prune_watches()
-                self._schedule_pass()
+                if ended or kept != (len(self.places), len(self.waiters)):
+                    self._schedule_pass()
         self._finish_priority_roster()
         if not self.stopped and self.clock.monotonic() >= self._pass_due_at() and self._pass_gap_open():
             try:
