@@ -45,7 +45,8 @@ RECORD = Path(".local/state/transcript-guard/refusals.log")
 
 
 class ToolInput(TypedDict, total=False):
-    command: str
+    command: str | list[str]
+    workdir: str
     file_path: str
     notebook_path: str
 
@@ -203,7 +204,8 @@ def command_refusal(program: str, words: list[str], text: str, cwd: Path, roots:
             return "find that changes files in a projects folder"
     elif program in SHELLS:
         for index, word in enumerate(words):
-            if word == "-c" and index + 1 < len(words):
+            # A login shell joins its flags, as Codex runs bash -lc.
+            if word.startswith("-") and not word.startswith("--") and "c" in word[1:] and index + 1 < len(words):
                 return bash_refusal(words[index + 1], cwd, roots)
     elif program == "xargs":
         if names_projects(text, cwd, roots) and any(word in CHANGERS or word in COPIERS for word in words):
@@ -276,9 +278,37 @@ def refusal(raw: str) -> str:
     roots = projects_roots()
     if tool in FILE_TOOLS:
         return file_tool_refusal(tool, tool_input, cwd, roots)
+    cwd = working_folder(cwd, cast(object, tool_input.get("workdir")))
+    command = shell_command(cast(object, tool_input.get("command", "")))
     if tool == "Bash":
-        command = cast(object, tool_input.get("command", ""))
-        return bash_refusal(command, cwd, roots) if isinstance(command, str) else ""
+        return bash_refusal(command, cwd, roots)
+    if tool == "apply_patch":
+        return patch_refusal(command, cwd, roots)
+    return ""
+
+
+def shell_command(value: object) -> str:
+    """The command text. Codex can send a shell command as a list of words."""
+    import shlex
+
+    if isinstance(value, list):
+        words = cast(list[object], value)
+        return shlex.join(cast(list[str], words)) if all(isinstance(word, str) for word in words) else ""
+    return value if isinstance(value, str) else ""
+
+
+def working_folder(cwd: Path, workdir: object) -> Path:
+    """The folder a Codex command runs in: its workdir, joined to the payload cwd."""
+    return cwd / workdir if isinstance(workdir, str) and workdir else cwd
+
+
+def patch_refusal(patch: str, cwd: Path, roots: Sequence[Path]) -> str:
+    """The refusal for a Codex apply_patch text that adds, changes, deletes or moves to a conversation file."""
+    from scripts.lib.patch_text import patch_paths
+
+    for path in patch_paths(patch):
+        if target(expanded(path, cwd), roots) is Target.CONVERSATION:
+            return f"apply_patch on conversation file {path}"
     return ""
 
 

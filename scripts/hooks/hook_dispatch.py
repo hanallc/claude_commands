@@ -144,8 +144,8 @@ CODEX_START = (
     HookSpec("showrunner-compaction.py", None, 10),
 )
 EVENTS = {"pre_tool_use": PRE_TOOL_USE, "post_tool_use": POST_TOOL_USE, "stop": STOP}
-# Codex registers this event for its shell tool only (codex_hooks.py), so the guard checks Codex shell commands.
-CODEX_EVENTS = {"codex_pre_tool_use": ("pre_tool_use", (*SHARED_SHELL_CHECKS, TRANSCRIPT_GUARD))}
+# Codex runs the transcript guard as its own handler for every account (codex_hooks.py), not through this event.
+CODEX_EVENTS = {"codex_pre_tool_use": ("pre_tool_use", SHARED_SHELL_CHECKS)}
 HOOKS = Path(__file__).resolve().parent
 COPY_POLICY_PATH = (HOOKS / CopyPolicyHook.filename).resolve()
 
@@ -566,22 +566,16 @@ def deny_tool(reason: str) -> NoReturn:
 
 
 def codex_shell_payload(fields: dict[str, object]) -> str:
-    import shlex
+    from scripts.hooks.transcript_guard import shell_command, working_folder
 
     inputs = _mapping(fields.get("tool_input"))
-    command = inputs.get("command")
-    if isinstance(command, list):
-        arguments = cast(list[object], command)
-        if all(isinstance(word, str) for word in arguments):
-            command = shlex.join(cast(list[str], arguments))
-    if not isinstance(command, str) or not command.strip():
+    command = shell_command(inputs.get("command"))
+    if not command.strip():
         deny_tool("The shell tool check requires a command.")
     if runs_git_stash(command):
         deny_tool("The Git policy denies git stash.")
-    workdir = inputs.get("workdir")
-    if isinstance(workdir, str) and workdir:
-        cwd = fields.get("cwd")
-        fields["cwd"] = os.path.join(cwd if isinstance(cwd, str) else os.getcwd(), workdir)
+    cwd = fields.get("cwd")
+    fields["cwd"] = str(working_folder(Path(cwd if isinstance(cwd, str) else os.getcwd()), inputs.get("workdir")))
     return json.dumps({**fields, "tool_input": {**inputs, "command": command}})
 
 

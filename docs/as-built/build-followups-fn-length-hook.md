@@ -35,7 +35,7 @@ Claude's `Edit|MultiEdit|Write` PostToolUse group runs basedpyright and fn-lengt
 
 ### Codex registration and trust
 
-`scripts/hooks/codex_hooks.py install|check` manages fourteen handlers.
+`scripts/hooks/codex_hooks.py install|check` manages sixteen handlers.
 The `berth-shell` handler runs `post-tool-use-berth.py` at `PostToolUse` on `Bash`, with a 30-second timeout.
 The `queue-start` and `queue-tools` handlers run `codex-queue-drain.py` at `SessionStart` and `PostToolUse`.
 Both use matcher `*` and 10-second timeouts.
@@ -46,6 +46,7 @@ The scratch guard and build-hold guard use `PreToolUse` on `Bash`.
 The scratch guard reads `guard_timeout_seconds` from `config/copies.conf`; the build-hold guard uses 10 seconds.
 Codex uses `Bash` for shell commands, as Claude Code does.
 The guards run `copies/copy_guard.py` and `pre-tool-use-build-hold-guard.sh`.
+The `transcript-guard` and `transcript-guard-patch` handlers run `pre-tool-use-transcript-guard.py` at `PreToolUse`, on `Bash` and on `apply_patch`, with 10-second timeouts (List 922).
 
 The `compaction-marker` handler runs `pre-compact-marker.py --family codex` at `PreCompact`, with matcher `*`.
 It records the input `session_id` before manual or automatic compaction.
@@ -81,7 +82,7 @@ Claude registration in `settings.json` and Codex installation are separate deplo
 Claude's `SessionStart` registration runs `session-start-ste.py` with matcher `startup|resume|clear|compact`.
 Its `SubagentStart` registration runs the same script.
 On natedev and the Mac, `~/.codex`, `~/.codex1`, and `~/.codex2` share one `hooks.json`.
-Each home must trust its fourteen handlers separately.
+Each home must trust its sixteen handlers separately.
 
 Codex 0.167.0 requires integer `timeout` values in `hooks.json`. A floating value such as `10.0` rejects the whole file, including fn-length, STE, and queue handlers. The installer rounds configured timeouts up to whole seconds. It also rounds existing floating timeouts up to integers in every handler, including user handlers. It keeps every other field of a user handler unchanged. This preserves their groups and indexes. The listed `timeoutSec` is then an integer. No older-version matching rule is used.
 

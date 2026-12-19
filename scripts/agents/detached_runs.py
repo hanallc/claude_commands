@@ -105,7 +105,7 @@ _ENTRY_MODULES: Final = frozenset({
     "scripts.lib.git_exclude", "scripts.lib.git_files", "scripts.lib.installed_tools", "scripts.lib.intervals",
     "scripts.lib.legacy_identity", "scripts.lib.limit_stops", "scripts.lib.lock_holder", "scripts.lib.machines",
     "scripts.lib.models_registry", "scripts.lib.nix_env", "scripts.lib.operation_deadline",
-    "scripts.lib.operation_environment", "scripts.lib.path_within", "scripts.lib.peer_reach", "scripts.lib.probe_session",
+    "scripts.lib.operation_environment", "scripts.lib.patch_text", "scripts.lib.path_within", "scripts.lib.peer_reach", "scripts.lib.probe_session",
     "scripts.lib.proc_text", "scripts.lib.process_failure", "scripts.lib.process_group",
     "scripts.lib.process_start", "scripts.lib.process_stop", "scripts.lib.python_startup",
     "scripts.lib.python_startup.runtime_test_proof", "scripts.lib.python_startup.sitecustomize",
