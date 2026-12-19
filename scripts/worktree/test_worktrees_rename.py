@@ -11,7 +11,7 @@ from typing import cast, override
 from unittest.mock import patch
 
 from scripts.agents import remote
-from scripts.lib import build_folders, git_merge_tree, origin_deletion
+from scripts.lib import atomic_file, build_folders, git_merge_tree, origin_deletion
 from scripts.production import staff
 from scripts.worktree import worktree_records, worktrees
 from scripts.worktree.test_worktrees import WorktreeLayoutFixture
@@ -127,14 +127,88 @@ class RenameBranchTests(WorktreeLayoutFixture):
         self.assertEqual(self.git(self.origin, "rev-parse", "demo-round"), tip)
         self.assertEqual(self.git(self.origin, "rev-parse", "demo-fix"), moved)
 
-    def test_keep_old_origin_when_the_new_tip_differs(self) -> None:
+    def test_delete_an_old_origin_tip_that_is_a_strict_ancestor(self) -> None:
         self.publish(self.tree, "demo-round")
-        old = self.git(self.tree, "rev-parse", "HEAD").strip()
+        old = self.git(self.tree, "rev-parse", "HEAD")
         new = self.commit(self.tree, "fix.txt", "local\n")
+        self.assertIn(f"; delete origin/demo-round ({old})", self.rename(str(self.tree), "--check").stdout)
+        self.assertEqual(self.git(self.origin, "rev-parse", "demo-round"), old)
         result = self.rename(str(self.tree))
-        self.assertIn("kept origin/demo-round", result.stdout)
-        self.assertEqual(self.git(self.origin, "rev-parse", "demo-round").strip(), old)
-        self.assertEqual(self.git(self.origin, "rev-parse", "demo-fix").strip(), new)
+        self.assertIn(f"; deleted origin/demo-round ({old})", result.stdout)
+        self.assertEqual(self.git(self.origin, "branch", "--list", "demo-round"), "")
+        self.assertEqual(self.git(self.origin, "rev-parse", "demo-fix"), new)
+        self.assertIn(" origin_old=delete", (self.state / "renamed.log").read_text())
+
+    def test_keep_an_old_origin_tip_on_another_branch_of_history(self) -> None:
+        old = self.commit(self.merge_tree, "other.txt", "other\n")
+        _ = self.git(self.merge_tree, "push", "origin", "HEAD:refs/heads/demo-round")
+        new = self.commit(self.tree, "fix.txt", "local\n")
+        self.assertIn(f"; keep origin/demo-round ({old})", self.rename(str(self.tree), "--check").stdout)
+        result = self.rename(str(self.tree))
+        self.assertIn(f"; kept origin/demo-round ({old})", result.stdout)
+        self.assertEqual(self.git(self.origin, "rev-parse", "demo-round"), old)
+        self.assertEqual(self.git(self.origin, "rev-parse", "demo-fix"), new)
+        self.assertIn(" origin_old=keep", (self.state / "renamed.log").read_text())
+
+    def test_a_graft_cannot_make_the_old_origin_tip_an_ancestor(self) -> None:
+        old = self.commit(self.merge_tree, "other.txt", "other\n")
+        _ = self.git(self.merge_tree, "push", "origin", "HEAD:refs/heads/demo-round")
+        new = self.commit(self.tree, "fix.txt", "local\n")
+        grafts = Path(self.git(self.tree, "rev-parse", "--path-format=absolute", "--git-path", "info/grafts"))
+        grafts.parent.mkdir(exist_ok=True)
+        _ = grafts.write_text(f"{new} {old}\n")
+        _ = self.git(self.tree, "--no-replace-objects", "merge-base", "--is-ancestor", old, new)
+        self.assertIn(f"; keep origin/demo-round ({old})", self.rename(str(self.tree), "--check").stdout)
+        self.assertIn(f"; kept origin/demo-round ({old})", self.rename(str(self.tree)).stdout)
+        self.assertEqual(self.git(self.origin, "rev-parse", "demo-round"), old)
+
+    def test_legacy_pending_rename_keeps_a_strict_ancestor(self) -> None:
+        self.publish(self.tree, "demo-round")
+        old = self.git(self.tree, "rev-parse", "HEAD")
+        _ = self.commit(self.tree, "fix.txt", "local\n")
+        _ = self.git(self.origin, "config", "receive.denyDeletes", "true")
+        self.assertIn("origin step is pending", self.rename(str(self.tree), code=1).stderr)
+        pending = self.record_path(self.tree).with_suffix(".rename")
+        data = cast(dict[str, str], json.loads(pending.read_text()))
+        del data["origin_old"]
+        data["log_line"] = data["log_line"].replace(" origin_old=delete", "")
+        _ = (self.state / "renamed.log").write_text(data["log_line"])
+        _ = pending.write_text(json.dumps(data))
+        _ = self.git(self.origin, "config", "receive.denyDeletes", "false")
+        self.assertIn(f"; keep origin/demo-round ({old})", self.rename(str(self.tree), "--check").stdout)
+        self.assertIn(f"; kept origin/demo-round ({old})", self.rename(str(self.tree)).stdout)
+        self.assertEqual(self.git(self.origin, "rev-parse", "demo-round"), old)
+        self.assertFalse(pending.exists())
+
+    def test_keep_an_old_origin_tip_when_the_local_object_is_missing(self) -> None:
+        self.publish(self.tree, "demo-round")
+        old = self.git(self.origin, "commit-tree", "demo-round^{tree}", "-m", "origin only")
+        _ = self.git(self.origin, "update-ref", "refs/heads/demo-round", old)
+        self.assertIn(f"; keep origin/demo-round ({old})", self.rename(str(self.tree), "--check").stdout)
+        self.assertIn(f"; kept origin/demo-round ({old})", self.rename(str(self.tree)).stdout)
+        self.assertEqual(self.git(self.origin, "rev-parse", "demo-round"), old)
+
+    def test_lease_keeps_an_old_origin_tip_that_moves_after_the_plan(self) -> None:
+        self.publish(self.tree, "demo-round")
+        old = self.git(self.tree, "rev-parse", "HEAD")
+        moved = self.commit(self.tree, "first.txt", "first\n")
+        new = self.commit(self.tree, "second.txt", "second\n")
+        exact = origin_deletion.exact_tip
+
+        def advance(run: git_merge_tree.GitRunner, ref: str, origin: str = "origin") -> str:
+            _ = self.git(self.tree, "push", "origin", f"{moved}:refs/heads/demo-round")
+            return exact(run, ref, origin)
+
+        with patch.object(origin_deletion, "exact_tip", advance):
+            result = self.rename(str(self.tree), code=1)
+        self.assertIn(f"; kept origin/demo-round ({old})", result.stderr)
+        self.assertIn("origin_old=delete", (self.state / "renamed.log").read_text())
+        pending = self.record_path(self.tree).with_suffix(".rename")
+        self.assertIn('"origin_old": "delete"', pending.read_text())
+        self.assertIn(f"; keep origin/demo-round ({moved})", self.rename(str(self.tree), "--check").stdout)
+        self.assertIn(f"; kept origin/demo-round ({moved})", self.rename(str(self.tree)).stdout)
+        self.assertEqual(self.git(self.origin, "rev-parse", "demo-round"), moved)
+        self.assertEqual(self.git(self.origin, "rev-parse", "demo-fix"), new)
 
     def test_refuse_local_and_origin_targets_with_own_work(self) -> None:
         tip = self.commit(self.merge_tree, "other.txt", "other\n")
@@ -263,6 +337,53 @@ class RenameBranchTests(WorktreeLayoutFixture):
         self.assertIn("unchanged", self.rename(str(self.tree)).stdout)
         self.assertEqual(len((self.state / "renamed.log").read_text().splitlines()), 1)
 
+    def test_pending_rename_refuses_a_moved_ancestor_before_the_local_rename(self) -> None:
+        _ = self.git(self.tree, "push", "origin", "HEAD:refs/heads/demo-fix")
+        moved = self.commit(self.tree, "first.txt", "first\n")
+        tip = self.commit(self.tree, "second.txt", "second\n")
+        self.publish(self.tree, "demo-round")
+        pending = self.record_path(self.tree).with_suffix(".rename")
+
+        def interrupt(path: Path, text: str) -> None:
+            atomic_file.write_text_atomic(path, text)
+            if path == pending:
+                raise OSError("fixture stopped after saving the plan")
+
+        with patch.object(worktrees, "write_text_atomic", interrupt):
+            self.assertIn("fixture stopped after saving the plan", self.rename(str(self.tree), code=1).stderr)
+        _ = self.git(self.tree, "push", "origin", f"{moved}:refs/heads/demo-fix")
+        before = self.repository_state()
+        for args in (("--check",), ()):
+            result = self.rename(str(self.tree), *args, code=1)
+            self.assertIn("origin/demo-fix changed since the rename plan", result.stderr)
+            self.assertNotIn("local rename is done", result.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertEqual(self.git(self.tree, "branch", "--show-current"), "demo-round")
+            self.assertEqual(self.git(self.origin, "rev-parse", "demo-round"), tip)
+            self.assertEqual(self.git(self.origin, "rev-parse", "demo-fix"), moved)
+            self.assertEqual(self.repository_state(), before)
+            self.assertTrue(pending.exists())
+
+    def test_pending_preview_and_retry_refuse_a_divergent_origin_target(self) -> None:
+        _ = self.git(self.tree, "push", "origin", "HEAD:refs/heads/demo-fix")
+        old = self.commit(self.tree, "fix.txt", "local\n")
+        self.publish(self.tree, "demo-round")
+        hook = self.origin / "hooks/update"
+        hook.parent.mkdir(exist_ok=True)
+        _ = hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        self.assertIn("origin step is pending", self.rename(str(self.tree), code=1).stderr)
+        hook.unlink()
+        moved = self.commit(self.merge_tree, "other.txt", "other\n")
+        _ = self.git(self.merge_tree, "push", "origin", "HEAD:refs/heads/demo-fix")
+        preview = self.rename(str(self.tree), "--check", code=1)
+        self.assertIn("origin/demo-fix changed since the rename plan", preview.stderr)
+        self.assertNotIn("delete origin/demo-round", preview.stdout)
+        self.assertEqual(self.rename(str(self.tree), code=1).stderr, preview.stderr)
+        self.assertEqual(self.git(self.origin, "rev-parse", "demo-round"), old)
+        self.assertEqual(self.git(self.origin, "rev-parse", "demo-fix"), moved)
+        self.assertTrue(self.record_path(self.tree).with_suffix(".rename").exists())
+
     def test_checkout_lock_and_gate_owner_refuse_the_rename(self) -> None:
         with self.tree.with_name(self.tree.name + ".lock").open("a") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
@@ -341,6 +462,9 @@ class RenameBranchTests(WorktreeLayoutFixture):
             self.assertIn("fixture stopped under lock", self.rename(str(self.tree), code=1).stderr)
         before = self.repository_state()
         _ = self.queue.write_text(json.dumps([{"label": "new", "commits": [tip], "batch": ""}]))
+        preview = self.rename(str(self.tree), "--check", code=1)
+        self.assertIn("land queue row new", preview.stderr)
+        self.assertNotIn("pending origin rename", preview.stdout)
         self.assertIn("land queue row new", self.rename(str(self.tree), code=1).stderr)
         self.assertEqual(self.repository_state(), before)
         self.assertTrue(self.record_path(self.tree).with_suffix(".rename").exists())

@@ -62,15 +62,20 @@ The command uses `origin_deletion` to create and delete origin branches at the c
 If the new name points to an older ancestor, the command uses a plain fast-forward push to that URL.
 If Git rejects the push, the command reports the reason and keeps both origin names.
 It checks the exact new tip immediately before it requests deletion of the old name.
-The command requests deletion only if both origin tips match the local commit.
-A lease protects the old tip.
+The new origin tip must match the local commit.
+The command deletes the old name if its tip matches the local commit or is an ancestor of that commit.
+The ancestry check for deletion ignores grafts and replacement objects.
+If Git cannot confirm ancestry, the command keeps the old name.
+A lease prevents deletion if the old tip changes after the check.
 Another writer can delete the new name between the check and the deletion.
 The command sets the upstream when the new name holds the local commit.
 `renamed.log` beside `discarded.log` records the time, names and tips.
+The `origin_old` field records the plan from `--check` as `delete`, `keep` or `-` for no old origin name.
 
 Use `rename-branch --check` to see pending renames.
 Run the same rename command again after an interruption.
-The retry checks the checkout, land queue, destination and tips again.
+Both the preview and the retry check the checkout, land queue, destination and tips again.
+If a pending file lacks `origin_old`, the retry deletes the old name only when the tips match.
 The retry repairs the record and adds the log line only if it is missing.
 The command removes the pending file after all required steps succeed.
 
