@@ -1657,8 +1657,13 @@ class SendTests(SendFixture):
               mock.patch.object(send, "once_relay_status", return_value=send.RelayTriesExhausted("no receipt"))):
             self.assertEqual(send.release_producer_batch(key).outcome, "failed")
         self.assertTrue(review_hold.has_producer_batch(key))
-        self.assertEqual([row["outcome"] for row in self.log()], ["kept", "kept"])
-        self.assertEqual(self.log()[-1]["detail"], "no receipt")
+        rows = self.log()
+        self.assertEqual([row["outcome"] for row in rows], ["kept", "kept", "pending"])
+        self.assertEqual(rows[1]["detail"], "no receipt")
+        self.assertEqual(rows[2]["detail"], "no receipt")
+        batch = review_hold.reserved_batch(key)
+        assert isinstance(batch, review_hold.ReservedMessageBatch)
+        self.assertEqual(rows[2]["batch_receipt"], batch.receipt)
 
     def test_kept_lookup_failure_does_not_report_a_lost_message(self) -> None:
         member = self.staff_rows["recipient"]
