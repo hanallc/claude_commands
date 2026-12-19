@@ -11,7 +11,7 @@ from typing import cast, override
 from unittest.mock import patch
 
 from scripts.agents import remote
-from scripts.lib import build_folders
+from scripts.lib import build_folders, git_merge_tree, origin_deletion
 from scripts.production import staff
 from scripts.worktree import worktree_records, worktrees
 from scripts.worktree.test_worktrees import WorktreeLayoutFixture
@@ -63,7 +63,7 @@ class RenameBranchTests(WorktreeLayoutFixture):
         self.assertEqual(self.repository_state(), after)
         self.assertEqual(len((self.state / "renamed.log").read_text().splitlines()), 1)
 
-    def test_replace_ancestor_and_retire_the_equal_origin_tip(self) -> None:
+    def test_replace_local_ancestor_and_keep_both_origin_names_when_the_target_differs(self) -> None:
         _ = self.git(self.tree, "branch", "demo-fix")
         self.publish(self.tree, "demo-fix")
         previous = self.git(self.tree, "rev-parse", "HEAD").strip()
@@ -79,10 +79,10 @@ class RenameBranchTests(WorktreeLayoutFixture):
             self.assertFalse((self.state / "renamed.log").exists())
         result = self.rename(str(self.tree))
         self.assertIn(f"; replaced demo-fix ({previous})", result.stdout)
-        for repo in (self.repository, self.origin):
-            self.assertEqual(self.git(repo, "rev-parse", "refs/heads/demo-fix").strip(), tip)
-            self.assertEqual(self.git(repo, "branch", "--list", "demo-round"), "")
-        self.assertEqual(self.git(self.tree, "rev-parse", "--abbrev-ref", "@{upstream}").strip(), "origin/demo-fix")
+        self.assertIn("kept origin/demo-round", result.stdout)
+        self.assertEqual(self.git(self.repository, "rev-parse", "refs/heads/demo-fix"), tip)
+        self.assertEqual(self.git(self.repository, "branch", "--list", "demo-round"), "")
+        self.assertEqual(self.repository_state().origin_branches, before.origin_branches)
         self.assertIn(f"old=demo-round new=demo-fix local={tip} origin={tip} replaced=demo-fix tip={previous}",
                       (self.state / "renamed.log").read_text())
 
@@ -149,16 +149,17 @@ class RenameBranchTests(WorktreeLayoutFixture):
         self.assertEqual(self.repository_state().origin_branches, before)
         self.assertEqual(self.git(self.tree, "branch", "--show-current").strip(), "demo-fix")
 
-    def test_origin_rejection_leaves_the_old_name_and_no_new_name(self) -> None:
+    def test_origin_deletion_rejection_keeps_both_names(self) -> None:
         self.publish(self.tree, "demo-round")
         hook = self.origin / "hooks/update"
         hook.parent.mkdir(exist_ok=True)
         _ = hook.write_text('#!/bin/sh\n[ "$1" != refs/heads/demo-round ]\n')
         hook.chmod(0o755)
-        before = self.repository_state().origin_branches
+        tip = self.git(self.tree, "rev-parse", "HEAD")
         result = self.rename(str(self.tree), code=1)
         self.assertIn("origin step is pending", result.stderr)
-        self.assertEqual(self.repository_state().origin_branches, before)
+        for branch in ("demo-round", "demo-fix"):
+            self.assertEqual(self.git(self.origin, "rev-parse", branch), tip)
 
     def test_local_target_that_moves_before_deletion_stays(self) -> None:
         _ = self.git(self.tree, "branch", "demo-fix")
@@ -228,3 +229,93 @@ class RenameBranchTests(WorktreeLayoutFixture):
         directory = Path(self.git(self.tree, "rev-parse", "--absolute-git-dir"))
         (directory / worktrees.CHECKPOINT_GATE_OWNER).touch()
         self.refused("checkpoint gate owns")
+
+    def test_existing_origin_target_must_still_hold_the_tip_before_deletion(self) -> None:
+        self.publish(self.tree, "demo-round")
+        _ = self.git(self.tree, "push", "origin", "HEAD:refs/heads/demo-fix")
+        tip = self.git(self.tree, "rev-parse", "HEAD")
+
+        def remove_target(run: git_merge_tree.GitRunner, ref: str, origin: str = "origin") -> str:
+            _ = self.git(self.origin, "update-ref", "-d", ref, tip)
+            return exact(run, ref, origin)
+
+        exact = origin_deletion.exact_tip
+        with patch.object(origin_deletion, "exact_tip", remove_target):
+            result = self.rename(str(self.tree))
+        self.assertIn("kept origin/demo-round", result.stdout)
+        self.assertEqual(self.git(self.origin, "rev-parse", "demo-round"), tip)
+        self.assertEqual(self.git(self.origin, "branch", "--list", "demo-fix"), "")
+
+    def test_changed_push_url_cannot_redirect_the_origin_rename(self) -> None:
+        self.publish(self.tree, "demo-round")
+        other = self.root / "other.git"
+        _ = self.git(self.root, "clone", "--bare", str(self.origin), str(other))
+        before = self.git(other, "show-ref")
+        create = origin_deletion.create_branch
+
+        def redirect(run: git_merge_tree.GitRunner, push_url: str, ref: str,
+                     commit: str) -> subprocess.CompletedProcess[str]:
+            _ = self.git(self.tree, "remote", "set-url", "--push", "origin", str(other))
+            return create(run, push_url, ref, commit)
+
+        with patch.object(origin_deletion, "create_branch", redirect):
+            result = self.rename(str(self.tree), code=1)
+        self.assertIn("push destination changed", result.stderr)
+        self.assertEqual(self.git(other, "show-ref"), before)
+        self.assertEqual(self.git(self.origin, "rev-parse", "demo-round"), self.git(self.origin, "rev-parse", "demo-fix"))
+
+    def test_replacement_commit_cannot_make_the_target_an_ancestor(self) -> None:
+        target = self.commit(self.merge_tree, "other.txt", "other\n")
+        _ = self.git(self.tree, "branch", "demo-fix", target)
+        _ = self.commit(self.tree, "fix.txt", "work\n")
+        _ = self.git(self.tree, "replace", "--graft", "HEAD", target)
+        _ = self.git(self.tree, "merge-base", "--is-ancestor", target, "HEAD")
+        self.refused(f"demo-fix ({target})")
+
+    def test_record_failure_keeps_the_pending_rename_for_a_retry(self) -> None:
+        self.publish(self.tree, "demo-round")
+        pending = self.record_path(self.tree).with_suffix(".rename")
+        with patch.object(worktrees, "write_record", side_effect=OSError("fixture record failure")):
+            result = self.rename(str(self.tree), code=1)
+        self.assertIn("fixture record failure", result.stderr)
+        self.assertTrue(pending.exists())
+        self.assertEqual(self.git(self.tree, "branch", "--show-current"), "demo-fix")
+        self.assertIn("completed origin rename", self.rename(str(self.tree)).stdout)
+        self.assertEqual(worktree_records.read_record(self.record_path(self.tree)).branch, "demo-fix")
+        self.assertFalse(pending.exists())
+        self.assertEqual(self.git(self.origin, "branch", "--list", "demo-round"), "")
+        self.assertEqual(self.git(self.tree, "rev-parse", "--abbrev-ref", "@{upstream}"), "origin/demo-fix")
+
+    def test_queue_lock_covers_origin_and_a_retry_checks_new_rows(self) -> None:
+        tip = self.commit(self.tree, "fix.txt", "work\n")
+        self.publish(self.tree, "demo-round")
+
+        def locked(_run: git_merge_tree.GitRunner, _ref: str, _origin: str = "origin") -> str:
+            with self.queue.with_suffix(".json.lock").open("a") as lock:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            raise OSError("fixture stopped under lock")
+
+        with patch.object(origin_deletion, "exact_tip", locked):
+            self.assertIn("fixture stopped under lock", self.rename(str(self.tree), code=1).stderr)
+        before = self.repository_state()
+        _ = self.queue.write_text(json.dumps([{"label": "new", "commits": [tip], "batch": ""}]))
+        self.assertIn("land queue row new", self.rename(str(self.tree), code=1).stderr)
+        self.assertEqual(self.repository_state(), before)
+        self.assertTrue(self.record_path(self.tree).with_suffix(".rename").exists())
+
+    def test_bisect_in_a_detached_peer_reserves_the_target(self) -> None:
+        _ = self.git(self.tree, "branch", "demo-fix")
+        peer = self.root / "bisect"
+        _ = self.git(self.tree, "worktree", "add", "--detach", str(peer), "HEAD")
+        directory = Path(self.git(peer, "rev-parse", "--absolute-git-dir"))
+        _ = (directory / "BISECT_START").write_text("demo-fix\n")
+        self.refused("holds this branch for a Git operation")
+
+    def test_repository_check_reports_a_pending_origin_rename(self) -> None:
+        self.publish(self.tree, "demo-round")
+        with patch.object(origin_deletion, "create_branch", side_effect=OSError("fixture stopped")):
+            _ = self.rename(str(self.tree), code=1)
+        before = self.repository_state()
+        self.assertIn(f"pending origin rename {self.tree}: demo-round -> demo-fix", self.rename("--check").stdout)
+        self.assertEqual(self.repository_state(), before)
