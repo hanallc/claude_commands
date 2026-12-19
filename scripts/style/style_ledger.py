@@ -41,6 +41,7 @@ from scripts.lib import berth_board, conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.file_lock import exclusive
 from scripts.lib.git_blob import git_blob_id
+from scripts.lib.recorder_snapshot import OldRecorderState
 from scripts.lib.user_zone import user_zone
 from scripts.production import staff, session_staff
 
@@ -5942,13 +5943,11 @@ class Ledger:
             saved, pending_run, pending_phase = cast(tuple[str, str, str], self._connection.execute(
                 "SELECT run,phase_run,phase FROM pending_ticket_drops WHERE ticket=?", (id,)).fetchone())
         session, checkpoint = self._ticket_reservation(id)
-        checkpoint_claim = ""
         if session and checkpoint:
             checkpoint_folder = phase_reservation.phase_directory(Path(session), checkpoint)
             held = phase_reservation.saved_ticket_checkpoint(checkpoint_folder, id)
             if held is not None and held.worktree is not None:
-                checkpoint_claim = held.reservation_id
-                self._save_phase_claim(id, checkpoint_claim, held.worktree, checkpoint_folder, "dropped")
+                self._save_phase_claim(id, held.reservation_id, held.worktree, checkpoint_folder, "dropped")
         claims: list[tuple[str, str, str, str]] = []
         if self._has_berth_table("ticket_berth_claims"):
             has_work = self._has_berth_table("ticket_berth_claim_work")
@@ -6000,12 +5999,13 @@ class Ledger:
             with self._connection:
                 _ = self._connection.execute("UPDATE ticket_berth_claims SET released=1 WHERE reservation=? AND ticket=?",
                                              (reservation, id))
-                if reservation == checkpoint_claim:
-                    _ = self._connection.execute(
-                        "UPDATE tickets SET reservation_session_dir='',reservation_phase='' WHERE id=? "
-                        + "AND reservation_session_dir=? AND reservation_phase=?", (id, session, checkpoint))
 
-        with self._connection:
+        # A retry can reach this transaction after clear() removed the phase record.
+        with self._write_transaction(immediate=True):
+            if session or checkpoint:
+                _ = self._connection.execute(
+                    "UPDATE tickets SET reservation_session_dir='',reservation_phase='' WHERE id=? "
+                    + "AND reservation_session_dir=? AND reservation_phase=?", (id, session, checkpoint))
             _ = self._connection.execute("DELETE FROM pending_ticket_drops WHERE ticket=?", (id,))
 
     def _record_phase_drop(self, ticket: TicketRecord, run: Path, phase_id: str) -> None:
@@ -7951,7 +7951,7 @@ class Ledger:
             for (id,) in pending:
                 try:
                     self._drop_ticket_phases(self._ticket(id))
-                except (OSError, ValueError, sqlite3.Error, staff.StaffRefused) as error:
+                except (OSError, ValueError, OldRecorderState, sqlite3.Error, staff.StaffRefused) as error:
                     print(f"Style ticket {id} drop stays pending. {error}", file=sys.stderr)
         return plan
 

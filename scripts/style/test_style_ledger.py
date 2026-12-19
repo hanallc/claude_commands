@@ -2568,6 +2568,49 @@ else:
         self.assertEqual(self.released(calls), ["phase-1583", "phase-1583"])
         self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
 
+    def test_retry_clears_the_ticket_reference_after_phase_state_deletion(self) -> None:
+        directory, _, _ = self.prepare_drop()
+        _ = self.fake_berth_release()
+        self.checkpoint_ticket("1583", self.sources[0], "global:rust/berth-claim-1583.md", directory)
+        with self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection:
+            _ = connection.execute("CREATE TRIGGER interrupt_release BEFORE UPDATE OF released ON ticket_berth_claims "
+                                   + "BEGIN SELECT RAISE(ABORT,'interrupted'); END")
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "interrupted"):
+                ledger.ticket_drop("1583")
+            self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+            _ = connection.execute("DROP TRIGGER interrupt_release")
+        with self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection:
+            ledger.ticket_drop("1583")
+            self.assertEqual(connection.execute("SELECT ticket FROM pending_ticket_drops").fetchall(), [])
+            query = "SELECT reservation_session_dir,reservation_phase FROM tickets WHERE id='1583'"
+            self.assertEqual(connection.execute(query).fetchone(), ("", ""))
+
+    def test_old_recorder_state_does_not_block_another_unit(self) -> None:
+        directory, _, calls = self.prepare_drop()
+        snapshot = directory.parent.parent / recorder_state.STATE_FILENAME
+        current = snapshot.read_text()
+        _ = snapshot.write_text('{"phase_last_percent": 50}')
+        with self.ledger() as ledger, self.assertRaises(recorder_state.OldRecorderState):
+            ledger.ticket_drop("1583")
+        _ = self.modules_unit()
+        _ = self.assign_ticket("1589", self.sources[1], unit="modules")
+        rule = self.rule_dir / "berth-claim-1589.md"
+        _ = rule.write_text(rule.read_text() + "Changed body.\n")
+        definitions = {item.rule_id: item for item in rules.load_rules(self.repo)}
+        errors = io.StringIO()
+        with self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection, redirect_stderr(errors):
+            _ = ledger.withdraw_superseded(definitions)
+            self.assertIn("old shape", errors.getvalue())
+            self.assertEqual(ledger.ticket_get("1589")["state"], "dropped")
+            query = "SELECT ticket FROM pending_ticket_drops"
+            self.assertEqual(connection.execute(query).fetchall(), [("1583",)])
+            self.assertEqual(self.released(calls), [])
+            _ = snapshot.write_text(current)
+            _ = self.fake_berth_release()
+            _ = ledger.withdraw_superseded(definitions)
+            self.assertEqual(connection.execute(query).fetchall(), [])
+            self.assertEqual(self.released(calls), ["phase-1583"])
+
     def test_pending_drop_does_not_block_another_unit(self) -> None:
         _ = self.prepare_drop()
         calls = self.fake_berth_release(retry="phase-1583", retry_attempts=2)
