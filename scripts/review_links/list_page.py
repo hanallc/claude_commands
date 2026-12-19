@@ -17,12 +17,12 @@ from datetime import UTC, date, datetime, tzinfo
 from enum import Enum, StrEnum
 from functools import cache, cached_property, partial
 from pathlib import Path
-from typing import Literal, NamedTuple, NotRequired, TypedDict, cast
+from typing import Literal, NamedTuple, NotRequired, TypedDict, cast, override
 from urllib.parse import SplitResult, parse_qs, quote, unquote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 from scripts.accounts import account_colors
-from scripts.production import list_destination
+from scripts.production import issues, list_destination
 from scripts.production import list_records
 from scripts.review_links import console_paths
 from scripts.lib import conf
@@ -2138,7 +2138,7 @@ def item_progress(item: list_records.ListItem, names: staff_names.StaffNames, sc
     latest_status, status_time = item.latest_status, item.latest_status_time
     _, next_step = displayed_work(item, schedule)
     repair_producer_html = ""
-    show_next_step = True
+    show_next_step = bool(next_step) or not the_list.closed_import(item)
     if isinstance(item.report, list_records.ListReport):
         use_repair_status = True
         use_repair_step = item.state is list_records.ItemState.WORKING and not next_step
@@ -3077,7 +3077,7 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
         + (progress.next_step_html(link_urls=True) if field == "next_step" else field_html(field, value, today, names))
         + '</section>'
         for field, value in (("next_step", item.next_step), ("done_when", item.done_when))
-        if (field != "next_step" or progress.show_next_step) and (not question or value))
+        if (field != "next_step" or progress.show_next_step) and (value or not (question or the_list.closed_import(item))))
     # Item 1029: the question card shows the question, so the description does not repeat it.
     if repeats_question(the_list.item_description(item), asked) and any(
             exchange.source is not list_exchange.Source.LIST and exchange.source_key not in change_keys
@@ -3511,6 +3511,72 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
         failed_questions=failed, report_evidence=report_evidence(item, reviews))
 
 
+def imported_change(key: str) -> dict[str, str]:
+    """Read the exact Reviewed row without assigning a new review owner."""
+    pair = change_review.split_row_key(key)
+    if not pair:
+        return {}
+    owner, identity = pair
+    path = change_review.lists_directory() / f"{change_review.PREFIX}{owner}.md"
+    if path.is_file() and not path.is_symlink():
+        snapshot = change_review.review_snapshot(path, selected_rows=frozenset({identity}))
+        for row in snapshot.reviewed:
+            if row["#"] == identity:
+                return row
+    return {}
+
+
+def imported_proposal(key: str) -> str:
+    path = Path(key.removeprefix("proposal/"))
+    if (path.parent == Path.home() / "rust/hanadocs/issues" and path.suffix == ".md"
+            and not path.is_symlink() and path.is_file()):
+        return path.read_text()
+    return ""
+
+
+def import_details(keys: Sequence[str]) -> str:
+    """Show historical text without offering review actions."""
+    sections: list[str] = []
+    for key in keys:
+        if key.startswith("proposal/"):
+            text = imported_proposal(key)
+            if not text:
+                continue
+            header = issues.issue_text_header(text)
+            issue = issues.Issue(Path(key.removeprefix("proposal/")), header.decoded_fields())
+            title = issue.value("proposal_id") or issue.path.stem
+            body = text[len(header.opening) + sum(map(len, header.lines)) + len(header.closing):].strip()
+            fields = (("Proposal", body), ("Decision", issue.value("reason")), ("Date", issue.value("date_closed")))
+        else:
+            row = imported_change(key)
+            if not row:
+                continue
+            title = key
+            fields = tuple((label, row.get(column, "")) for label, column in (
+                ("Description", "Change"), ("How to try", "How to check"), ("Verdict", "Verdict"), ("Decision date", "Date")))
+        words = "".join(f"<h4>{label}</h4>" + item_text_html(value, paragraphs=True)
+                        for label, value in fields if value.strip())
+        if words:
+            sections.append(f'<section class="list-field-history"><h3>{html.escape(title)}</h3>{words}</section>')
+    return "".join(sections)
+
+
+def import_verdict(keys: Sequence[str]) -> str:
+    if not keys:
+        return ""
+    key = keys[0]
+    if key.startswith("proposal/"):
+        text = imported_proposal(key)
+        if not text:
+            return ""
+        fields = issues.issue_text_header(text).decoded_fields()
+        verdict = issues.Issue(Path(key), fields).value("reason")
+    else:
+        row = imported_change(key)
+        verdict = row.get("Verdict", "")
+    return f"<small>{html.escape(verdict)}</small>" if verdict else ""
+
+
 def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_names.StaffNames,
                   progress: ListProgress, replies: UnreadItemReplies, *,
                   reviews: ReviewRecords, root: Path | ListPictureLinks = ListPictureLinks.ADDRESSES_ONLY,
@@ -3518,6 +3584,9 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
                   links: ListLinks | None = None) -> str:
     item = entry.item
     links = ListLinks.loaded(entry.keeper) if links is None else links
+    history = import_details(item.reviews) if the_list.closed_import(item) else ""
+    if history:
+        changes_html = history
     sections = _report_review_details(item, reviews) + closed_note(item, names, today.tzinfo)
     menu = work_item_menu(item)
     if replies:
@@ -3530,7 +3599,8 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
         sections += '<p role="status" data-send-status hidden></p>'
     sections += saved_words_retry_source(entry, secret)
     return detail_panel(entry, sections, today, names, replies, progress, linked_items=linked_items,
-                        changes_html=changes_html, change_keys=change_keys, description=description_section(entry, secret, links, names), links=links,
+                        changes_html=changes_html, change_keys=change_keys, links=links,
+                        description="" if history and not item.description else description_section(entry, secret, links, names),
                         pictures=PictureLinkAccess(PictureLinkStore(root), secret) if isinstance(root, Path) else root,
                         report_evidence=report_evidence(item, reviews))
 
@@ -3541,10 +3611,12 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
     item = entry.item
     today = the_list.now().astimezone(user_zone())
     names = staff_names.StaffNames(staff.snapshot())
-    changes = item_changes(entry, review_page.read_linked_changes(root, set(item.reviews), names.members, zone=user_zone()))
+    imported = the_list.closed_import(item)
+    changes = (ItemChangesSection() if imported else item_changes(
+        entry, review_page.read_linked_changes(root, set(item.reviews), names.members, zone=user_zone())))
     replies = unread_item_replies(item, changes)
     reviews: ReviewRecords = {}
-    if review_detail_keys(item, change_keys=changes.keys):
+    if not imported and review_detail_keys(item, change_keys=changes.keys):
         # Only matching records need handoff checks. Keep the published copies when available.
         selected = review_page.resolve_list_reviews(
             {} if review_records is LinkedReviewRead.FROM_DISK else review_records,
@@ -3570,7 +3642,15 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
                    changes_html=render_item_changes(item, changes, change_card_browser(root) if changes.items else None,
                                                     frozenset(reply.change.key for reply in replies.linked), names.members),
                    change_keys=changes.keys)
-    return page_frame.complete_detail(f'<div data-list-card-detail>{body}</div>'.encode())
+    # A fragment can name a Closed item that the initial page omitted.
+    row = ""
+    if item.state is list_records.ItemState.CLOSED:
+        facts, _ = project_studio_row(entry.keeper, item, detail_revision(item, body, secret))
+        markup = linked_closed_row(entry, 0, names=names, today=today, secret=secret,
+                                   owner_display=owner_displays(names), links=links,
+                                   pictures=PictureLinkStore(root), facts=facts)
+        row = f'<template data-linked-row><table>{markup}</table></template>'
+    return page_frame.complete_detail(f'<div data-list-card-detail>{body}</div>{row}'.encode())
 
 
 # A pasted file path: in quotes, bare with plain spaces up to a file name, or bare with backslash spaces.
@@ -3743,7 +3823,9 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     parking_label = field_html("parked_until", item.parked_until, today, names) if parked else ""
     if parking_label:
         state += '<small data-parked-note>Parked until ' + parking_label + '</small>'
-    if any(identity not in change_keys for identity in keys):
+    if item.state is list_records.ItemState.CLOSED and the_list.projected_import(entry.keeper, item.id, facts):
+        state += import_verdict(item.reviews)
+    elif any(identity not in change_keys for identity in keys):
         if reviews is LinkedReviewRead.AFTER_RENDER:
             state += f'<small data-list-review-summary="{REVIEW_UNAVAILABLE}">Checking linked reviews…</small>'
         else:
@@ -5486,6 +5568,7 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
     progress = item_progress(item, names, schedule_display(item))
     facts: the_list.StudioRowFacts = {
         "revision": revision,
+        "closed_import": the_list.closed_import(item),
         "unread_at": item.unread_at.isoformat() if isinstance(item.unread_at, datetime) else "",
         "unread_delivery": the_list.unread_delivery(item),
         "asked_after_park": the_list.asked_after_park(item),
@@ -5553,7 +5636,7 @@ def closed_picture_versions(pictures: PictureLinkStore, urls: Iterable[str]) -> 
     return tuple(versions.values())
 
 
-def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay, index: int, *,
+def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay, index: int, *, verdicts: Mapping[str, str],
                names: staff_names.StaffNames, today: datetime, secret: str,
                owner_display: Callable[[list_records.ItemOwner], tuple[str, str, str]], links: ListLinks,
                pictures: PictureLinkStore) -> str:
@@ -5595,7 +5678,10 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
     state = item_state_badges(item, pill, show_saved_answer=False)
     if display["report"] and display["report_since"]:
         state += '<small data-list-state-time>Since ' + time_html(datetime.fromisoformat(display["report_since"]), today) + '</small>'
-    if display["review_keys"]:
+    if the_list.projected_import(item.keeper, item.id, row.studio.facts):
+        if item.reviews:
+            state += verdicts.get(item.reviews[0], "")
+    elif display["review_keys"]:
         state += '<small data-list-review-summary>' + REVIEW_UNAVAILABLE + '</small>'
     sent, recipient_id, alerted_to = display["feedback"]
     if sent:
@@ -5636,6 +5722,43 @@ def list_routing(members: staff.StaffSnapshot, settings: conf.ConfigRead) -> the
         members, check_available=partial(_list_producer_availability.check, max_age=availability_seconds))
 
 
+@dataclass(frozen=True)
+class ClosedChangeSelection(review_items.ReviewRecordPaths):
+    """Read complete tables for verdicts. Route only the linked changes."""
+
+    linked: set[str]
+
+    @override
+    def includes(self, path: Path, key: str = "") -> bool:
+        return path in self.paths and (not key or key in self.linked)
+
+
+def closed_reviews(root: Path, closed: Sequence[the_list.ListProjection], members: staff.StaffSnapshot,
+                   zone: ZoneInfo) -> tuple[ReviewRecords, dict[str, str]]:
+    keys = {key for row in closed for key in row.summary.reviews}
+    imports = {row.summary.reviews[0] for row in closed if row.summary.reviews
+               and the_list.projected_import(row.summary.keeper, row.summary.id, row.studio.facts)}
+    verdicts = {key: import_verdict([key]) for key in imports if key.startswith("proposal/")}
+    tables = review_page.linked_change_paths(frozenset(keys))
+    if not tables:
+        return {}, verdicts
+    # The reader retains complete tables even when a change has no current owner.
+    sources = review_items.LinkedReviewSourceStamps()
+    selection = ClosedChangeSelection({path: change_review.ALL_REVIEW_ROWS if imports.intersection(wanted)
+                                       else frozenset(wanted) for path, wanted in tables.items()}, keys)
+    changes = {item.key: review_items.normalize_times(item, zone) for item in
+               review_items.change_items(root, members, zone=zone, sources=sources, selection=selection)}
+    for (path, _), snapshot in sources.change_lists.items():
+        if path.is_symlink():
+            continue
+        owner = path.stem.removeprefix(change_review.PREFIX)
+        for fields in snapshot.reviewed:
+            key = owner + "/" + fields["#"]
+            if key in imports and (verdict := fields.get("Verdict")):
+                verdicts[key] = f"<small>{html.escape(verdict)}</small>"
+    return changes, verdicts
+
+
 def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None = None) -> bytes:
     """Render the Closed rows that the page reads after its first paint."""
     members = staff.snapshot()
@@ -5650,12 +5773,11 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
     folder_identity = cache(list_records.list_folder_identity)
     folder_links = projected_folder_links(scan, held_unlinks, folder_identity)
     pictures = PictureLinkStore(root)
-    keys = {key for row in closed for key in row.summary.reviews}
-    changes = review_page.read_linked_changes(root, keys, members, zone=zone)
+    changes, verdicts = closed_reviews(root, closed, members, zone)
     selected = ((row, row.closed) for row in closed if row.closed is not the_list.NoClosedRow.OPEN
                 and not any(True for change, _ in _linked_changes(row.summary.keeper, row.summary, changes).items
                             for _ in review_page.unread_linked_change_answers(change)))
-    body = ''.join(closed_row(row, display, index, names=names, today=today, secret=secret,
+    body = ''.join(closed_row(row, display, index, verdicts=verdicts, names=names, today=today, secret=secret,
                               pictures=pictures, owner_display=owner_display, links=folder_links[folder_identity(row.summary.keeper)])
                    for index, (row, display) in enumerate(selected)).encode()
     if scan.unindexed:
@@ -5718,10 +5840,21 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     if rows_from is StudioRows.PUBLISHED:
         fields = parse_qs(query)
         scan = the_list.list_projections(sources=failures, aliases=folder_aliases, source_stamps=source_stamps,
-                                         defer_imports=None if show_closed or fields.get("item") or fields.get("key") else imports)
+                                         defer_imports=None if show_closed else imports)
         snapshot = [ListRecord(row.summary.keeper, row.studio.display)
                     for row in sorted(scan.rows, key=lambda row: the_list.order(row.summary))]
         facts = {row.summary.key: row.studio.facts for row in scan.rows}
+        requested = set(fields.get("item", []) + fields.get("key", []))
+        for keeper, identities in imports.items():
+            aliases_for_folder = folder_aliases.get(folder_identity(keeper), [keeper])
+            for address in requested:
+                owner, _, identity = address.partition("/")
+                if owner not in aliases_for_folder or identity not in identities or f"{keeper}/{identity}" in facts:
+                    continue
+                item = list_records.load(keeper, identity)
+                entry = ListRecord(keeper, item)
+                snapshot.append(entry)
+                facts[entry.key] = project_studio_row(keeper, item, hashlib.sha256(repr(item).encode()).hexdigest())[0]
         folder_links = projected_folder_links(scan, held_unlinks, folder_identity)
         request_text = read_search_words() if parse_qs(query).get("q") else {}
         search_url = f' data-row-search-url="{studio_page.PAGE_PATH}?{ROW_SEARCH_QUERY}"'
@@ -5880,11 +6013,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                                    owner_display=owner_display,
                                    links=folder_links.get(folder_identity(entry.keeper), NO_LINKS),
                                    facts=facts[entry.key]))
-    for keeper, identities in imports.items():
-        for alias in shared_folders.get(keeper, ()):
-            aliases.update({f"{alias}/{identity}": f"{keeper}/{identity}" for identity in identities})
     closed_rows = closed_filter_rows(closed, owner_display, request_text)
-    import_keys = json.dumps(imports, separators=(",", ":"))
     search_version = hashlib.sha256("".join(row["revision"] for row in facts.values()).encode()).hexdigest()[:24]
     shows = show_chips(chip_totals["show"], item_type=selection.selected["type"], show=selection.selected["show"],
                        show_closed=show_closed)
@@ -5951,9 +6080,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' {card_motion.attributes()}'
                + f' data-item-aliases="{html.escape(json.dumps(aliases), quote=True)}"'
                + f' data-show-closed="{str(show_closed).lower()}"'
-               + f' data-closed-imports="{html.escape(import_keys, quote=True)}"'
                + f' data-closed-rows="{html.escape(closed_rows, quote=True)}"'
-               + f' data-closed-version="{closed_version(closed_rows + import_keys, today, pictures=pictures, closed=closed, facts=facts)}"'
+               + f' data-closed-version="{closed_version(closed_rows, today, pictures=pictures, closed=closed, facts=facts)}"'
                + f' data-row-search-version="{search_version}"'
                + search_url
                + f' data-closed-rows-url="{studio_page.PAGE_PATH}?{CLOSED_ROWS_QUERY}"'
@@ -7314,19 +7442,17 @@ async function waitForStudioPointerHold(){
 const actionPath=content.dataset.listPath || location.pathname;
 const goPath=''' + json.dumps(go_ledger.GO_PATH) + r''';
 const closedFilterRows=list=>JSON.parse(list.dataset.closedRows || '[]');
-// A fragment link needs only the key until the browser requests Closed rows.
-function closedRowKeys(list){
+function knownClosedRows(list){
  const keys=new Set(closedFilterRows(list).map(row=>row.key));
- for(const [keeper,ids] of Object.entries(JSON.parse(list.dataset.closedImports || '{}')))
-  for(const id of ids) keys.add(keeper+'/'+id);
+ for(const row of list.querySelectorAll('[data-list-item][data-state="Closed"]')) keys.add(row.dataset.key);
  return keys;
 }
-const hasClosedRow=(list,key)=>closedRowKeys(list).has(resolveListKey(list,key));
+const hasClosedRow=(list,key)=>knownClosedRows(list).has(resolveListKey(list,key));
 // The switch hides the Closed chip and its rows. Answered rows stay visible.
 const closedShown=()=>content.dataset.showClosed!=='false';
 const closedHidden=data=>!closedShown() && listRowChip(data)==='closed' &&
  data.key!==tableView.linkedItem && !tableView.opened.has(data.key);
-let closedKeys=closedRowKeys(content);
+let closedKeys=knownClosedRows(content);
 // Until the Closed rows load, the filters count them from their filter values.
 let closedPending=pendingClosedRows(content),closedRowsRead=null,closedRowsVersion='',closedRowsFailed=false;
 let closedRowsRetry=null;
@@ -7354,6 +7480,32 @@ async function readClosedRows(list){
   return await readStudioDetail(list.dataset.closedRowsUrl);
  }catch(_){}
  return undefined;
+}
+const missingRows=new Map();
+async function resolveMissingRow(key){
+ let row;
+ try{
+  const query=new URLSearchParams({item:key,detail:'1'});
+  const template=document.createElement('template');
+  template.innerHTML=await readStudioDetail(actionPath+'?'+query);
+  row=template.content.querySelector('[data-linked-row]')?.content.querySelector('[data-list-item]');
+  if(row){
+   row.dataset.key=decodeURIComponent(row.dataset.key);
+   if(row.dataset.key!==key) throw new Error('Wrong item');
+   recordDetails(row).innerHTML=template.content.querySelector('[data-list-card-detail]').innerHTML;
+  }
+ }catch(_){row=null;}
+ if(tableView.linkedItem!==key || rowIn(content,key)){missingRows.delete(key);return;}
+ if(!row){
+  missingRows.set(key,'Item #'+key.split('/L').pop()+' is not on the List');
+  tableView.apply(false);
+  return;
+ }
+ missingRows.delete(key);
+ closedKeys.add(key);
+ row.dataset.closedRow='exact';
+ content.querySelector('.list-table table').append(row);
+ tableView.followItemLink({inheritFilters:true});
 }
 function loadClosedRows(){
  const readFrom=content,version=readFrom.dataset.closedVersion;
@@ -7415,14 +7567,16 @@ function loadClosedRows(){
 function closedRowsShown(){
  if(!closedRowsSelection) return false;
  const {active,matches,count}=closedRowsSelection;
- if(closedKeys.has(tableView.linkedItem) || [...active.keys].some(key=>closedKeys.has(key))) return true;
+ // A direct lookup already supplied its row and detail.
+ const needsRows=key=>closedKeys.has(key) && rowIn(content,key)?.dataset.closedRow!=='exact';
+ if(needsRows(tableView.linkedItem) || [...active.keys].some(needsRows)) return true;
  if(!closedShown() || !closedPending.some(entry=>matches(entry,active))) return false;
  return active.show==='closed' || Boolean(active.query) || count===0 || closedRowsEndSeen;
 }
 // Rows that the page read once stay current on each new version.
 // A row that closed on this page stays in place until the read replaces it.
 function loadClosedRowsWhenShown(){
- if(closedRowsLoaded || content.querySelector('[data-closed-row]') || closedRowsShown()) void loadClosedRows();
+ if(closedRowsLoaded || content.querySelector('[data-closed-row=""]') || closedRowsShown()) void loadClosedRows();
 }
 const closedRowsEnd=typeof IntersectionObserver==='function' ? new IntersectionObserver(entries=>{
  if(!entries.some(entry=>entry.isIntersecting)) return;
@@ -7443,7 +7597,7 @@ function watchClosedRowsEnd(){
 // A refresh keeps each Closed row it already has, also a row that just closed; a new version reads them again.
 function keepClosedRows(fresh){
  const table=fresh.querySelector('.list-table table');
- const closed=closedRowKeys(fresh);
+ const closed=knownClosedRows(fresh);
  const present=new Set(Array.from(fresh.querySelectorAll('[data-list-item]'),row=>row.dataset.key));
  for(const row of content.querySelectorAll('[data-list-item]')){
   if(!closed.has(row.dataset.key) || present.has(resolveListKey(fresh,row.dataset.key))) continue;
@@ -8540,9 +8694,14 @@ const tableView=createRecordTable({content:()=>content,
   const key=resolveListKey(content,raw);
   const number=key.match(/\/L([1-9]\d*)$/)?.[1];
   if(!number) return '';
-  // A closed item opens when the Closed rows load.
-  if(closedKeys.has(key)) return closedRowsFailed ? 'Item #'+number+' is closed' : '';
-  return 'Item #'+number+' is not on the List';
+  if(!closedKeys.has(key)){
+   if(!missingRows.has(key)){
+    missingRows.set(key,'');
+    queueMicrotask(()=>resolveMissingRow(key));
+   }
+   return missingRows.get(key);
+  }
+  return closedRowsFailed ? 'Item #'+number+' is closed' : '';
  },
  applied:(_items,active,{rows,matches,count})=>{
   closedRowsSelection={active,matches,count};
@@ -10576,7 +10735,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  }
  if(!fresh) throw new Error('The page has no list.');
  const open=tableView.openItem;
- if(open && !rowIn(fresh,open.dataset.key) && hasClosedRow(fresh,open.dataset.key)){
+ if(open && !rowIn(fresh,open.dataset.key) && (hasClosedRow(fresh,open.dataset.key) || open.dataset.closedRow!==undefined)){
   const closed=await readListRow(open.dataset.key,signal).catch(()=>null);
   if(!current() || held() || open!==tableView.openItem) return newer;
   if(closed){
@@ -10668,7 +10827,7 @@ function applyListSnapshot(fresh){
  nextTop.replaceWith(top);
  picker?.blur();
  content.replaceWith(fresh);content=fresh;
- closedKeys=closedRowKeys(content);
+ closedKeys=knownClosedRows(content);
  closedPending=pendingClosedRows(content);
  bindListControls();tableView.replace();
  if(linkedArrives){
