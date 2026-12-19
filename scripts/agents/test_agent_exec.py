@@ -250,6 +250,37 @@ class ClaudeLauncherTests(unittest.TestCase):
                 else:
                     self.assertEqual(launched["CLAUDE_CONFIG_DIR"], str(accounts.account_dir("claude1")))
 
+    def test_agent_exec_builds_one_snapshot_per_start(self) -> None:
+        log = self.home / "snapshots"
+        prompt = self.home / "prompt"
+        _ = prompt.write_text("read the task")
+        # Count inherited snapshots too. They do not open the registry file.
+        _ = (self.home / "sitecustomize.py").write_text("""
+import os
+import sys
+from types import FrameType
+
+def count_snapshot(frame: FrameType, event: str, argument: object) -> None:
+    code = frame.f_code
+    if event == "call" and code.co_name == "_snapshot" and code.co_filename.endswith("/models_registry.py"):
+        with open(os.environ["SNAPSHOT_LOG"], "a") as log:
+            log.write("snapshot\\n")
+
+sys.setprofile(count_snapshot)
+""")
+        environment = {**self.environment, "AGENT_EXEC_DRY_RUN": "1", "AGENT_EXEC_CLAUDE_MODEL": "opus",
+                       "SNAPSHOT_LOG": str(log), "PYTHONPATH": str(self.home)}
+        for task in ("direct.impl", "cli.interactive"):
+            with self.subTest(task=task):
+                _ = log.write_text("")
+                command = ["bash", "-c", 'source "$1"; shift; agents_exec_main "$@"', "fixture",
+                           str(SCRIPTS / "agents/agent_exec.sh"), task, "readonly",
+                           str(self.home), str(prompt), str(self.home / "output"), str(self.home / "log")]
+                result = subprocess.run(command, env=environment, capture_output=True, text=True,
+                                        timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(log.read_text().splitlines(), ["snapshot"])
+
     def test_claude_exec_uses_the_worker_window_from_the_launch_snapshot(self) -> None:
         prompt = self.home / "prompt"
         _ = prompt.write_text("read the task")

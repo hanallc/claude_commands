@@ -205,11 +205,6 @@ _models_cli_rows() {
         cli-rows --family "$@"
 }
 
-_models_cli_value() {
-    MODELS_LAUNCH_CONFIGURATION="${MODELS_LAUNCH_CONFIGURATION:-}" \
-        "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" cli-value --task "$1"
-}
-
 _models_cli_family() {
     MODELS_LAUNCH_CONFIGURATION="${MODELS_LAUNCH_CONFIGURATION:-}" \
         "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" cli-family --task "$1"
@@ -694,19 +689,25 @@ _agents_resolve_task() {
 _agents_resolve_task_from_table() {
     local mode="$1" task="$2" family="${3:-}" key="${4:-}" default_key="${5:-}" unique_name="${6:-0}"
     local _role_profile_task="" _role_profile_family="" _role_profile_pair="" _role_profile_key="" _role_profile_tier=""
-    local -a arguments=(--task "$task")
+    local -a arguments=(--resolve-task "--task=$task")
     [[ -z "$family" ]] || arguments+=(--family "$family")
     [[ -z "$key" ]] || arguments+=(--role-key "$key" --role-default-key "$default_key")
     [[ "$unique_name" != 1 ]] || arguments+=(--unique-name)
-    if [[ "$mode" == --launch ]]; then
+    if [[ "$mode" == --exec ]]; then
+        _models_registry_parse --launch --worker-window --no-role-projection "${arguments[@]}" || return 1
+        export MODELS_LAUNCH_CONFIGURATION MODELS_CONFIG_FILE="$MODELS_REGISTRY_PATH"
+        if [[ "$task" == message_review.reviewer && -z "$_models_message_review_task" ]]; then
+            _role_profile_task=""
+        fi
+    elif [[ "$mode" == --launch ]]; then
         _models_registry_parse --launch "${arguments[@]}" || return 1
     elif [[ "${local_role_profile_checked:-0}" != 1 ]] &&
-        [[ -n "$key" || -n "$(_agents_read_role_key_from_table "$task")" ]]; then
+        [[ "$task" == cli.* || -n "$key" || -n "$(_agents_read_role_key_from_table "$task")" ]]; then
         _models_registry_command role-profile --registry "$MODELS_REGISTRY_PATH" "${arguments[@]}" || return 1
     fi
     if [[ -n "$_role_profile_task" ]]; then
         task="$_role_profile_task"
-        local local_role_service_tier="$_role_profile_tier"
+        local local_role_service_tier="$_role_profile_tier" local_cli_service_tier="$_role_profile_tier"
         if [[ -n "$_role_profile_family" ]]; then
             _agents_resolve_pair "$task" "$_role_profile_family" "$_role_profile_pair" "$_role_profile_key"
             return $?
@@ -716,51 +717,18 @@ _agents_resolve_task_from_table() {
         return 1
     fi
     if [[ -n "$family" ]]; then
-        _agents_resolve_in_family_from_table "$task" "$family"
-    else
-        _agents_resolve_from_table "$task"
-    fi
-}
-
-_agents_resolve_from_table() {
-    local task="$1" function subtask family
-
-    function="${task%%.*}"
-    subtask="${task#*.}"
-    if [[ -z "$function" || -z "$subtask" || "$task" == "$function" || "$subtask" == *.* ]]; then
+        [[ "$task" != message_review.reviewer ]] || return 1
+        printf 'ERROR: [%s] no configured %s model.\n' "$task" "$family" >&2
+    elif [[ "$task" != ?*.?* || "$task" == *.*.* ]]; then
         echo "ERROR: task '$task' must have exactly two segments: <function>.<subtask>." >&2
-        return 1
+    else
+        printf 'ERROR: [%s] no configured model.\n' "$task" >&2
     fi
-
-    if [[ "$function" == cli ]]; then
-        family="$(_models_cli_family "$subtask")" || return 1
-        _agents_resolve_in_family_from_table "$task" "$family"
-        return $?
-    fi
-    printf 'ERROR: [%s] no configured model.
-' "$task" >&2
     return 1
 }
 
-# The part of resolution that follows family selection: section, row, pair.
 _agents_resolve_in_family() {
     _agents_resolve_task "$@"
-}
-
-_agents_resolve_in_family_from_table() {
-    local task="$1" family="$2" function subtask pair
-
-    [[ "$task" != message_review.reviewer ]] || return 1
-    function="${task%%.*}"
-    subtask="${task#*.}"
-    if [[ "$function" == cli ]]; then
-        pair="$(_models_cli_value "$subtask.$family.model")" || return 1
-        _agents_resolve_pair "$task" "$family" "$pair"
-        return $?
-    fi
-    printf 'ERROR: [%s] no configured %s model.
-' "$task" "$family" >&2
-    return 1
 }
 
 _agents_resolve_pair() {
