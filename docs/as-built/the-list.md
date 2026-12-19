@@ -45,6 +45,7 @@ For Change `add` with an explicit `--request-id`, keep that ID on the repeat.
 The model sees the first line as a title once. The saved item keeps nate's words.
 The shared Console text check allows one model refusal per draft. Use the feedback to edit the draft.
 The fixed text rules and length limits apply on each call. A successful save clears the refusal.
+A model refusal also names every fixed rule, so a second refusal of the edited draft names no new rule.
 Review answers use the saved item and exchange as the draft identity.
 Image captions, change text, nightly candidates, and For You decision text also use the shared check.
 The image caption check covers the title, Look for lines, picture names, and all three review answers together.
