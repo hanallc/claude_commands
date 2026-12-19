@@ -103,6 +103,13 @@ def retain_producer_pane(row: staff.StaffRow) -> None:
 
 
 class CreateProducerTests(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        # A creation tells the List producer; these tests do not check that notice.
+        notice = patch.object(restart_support, "send_message", return_value={"kind": "sent"})
+        _ = notice.start()
+        self.addCleanup(notice.stop)
+
     def test_add_producer_writes_media_rules(self) -> None:
         with producer_first_fixture("claude") as world:
             root = world.folder.parent
