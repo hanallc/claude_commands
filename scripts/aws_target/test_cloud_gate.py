@@ -5338,9 +5338,36 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(self.book.read_snapshot().gate_reservations[0].state, ledger.GateAbsent(int(self.now)))
 
     def test_fallback_after_launch_preparation_releases_the_daily_reserve(self) -> None:
-        for final_check in (False, True):
-            with self.subTest(final_check=final_check):
-                self.assert_booking_refusal_before_upload(final_check)
+        for ledger_format, final_check in (('compact', False), ('compact', True), ('legacy', True)):
+            with self.subTest(ledger_format=ledger_format, final_check=final_check):
+                if ledger_format == 'legacy':
+                    self.assert_legacy_booking_refusal_before_upload()
+                else:
+                    self.assert_booking_refusal_before_upload(final_check)
+
+    def assert_legacy_booking_refusal_before_upload(self) -> None:
+        book = ledger.CostLedger(self.state)
+        folder = self.root / 'legacy'
+        folder.mkdir()
+        request = {**self.request, 'attempt': folder.name, 'placement_claim': folder.name}
+        cloud_gate.save(folder / 'request.json', request)
+        _ = (folder / 'source.bundle').write_bytes(b'private bundle')
+        fake = FakeGateAws()
+
+        def transport(arguments: Sequence[str], **options: object) -> subprocess.CompletedProcess[str]:
+            if 'export-credentials' in arguments:
+                numeric_settings(self.settings, {'daily_limit_usd': '0.01'})
+            return fake(arguments, **options)
+
+        worker = cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=transport),
+            book, self.settings, folder / 'reservation', clock=lambda: self.now, pause=self.advance)
+        self.assertEqual(worker.execute(folder, request, self.deployment),
+                         {'status': 'fallback', 'reason': 'daily_limit'})
+        self.assertTrue(any('export-credentials' in command for command in fake.commands))
+        self.assertFalse(any('put-object' in command for command in fake.commands))
+        self.assertFalse(fake.launches)
+        booking, = book.gate_claim_reservations(folder.name)
+        self.assertEqual(booking.state, ledger.GateAbsent(int(self.now)))
 
     def assert_booking_refusal_before_upload(self, final_check: bool) -> None:
         self.costs({'daily_limit_usd': '0.50'})
@@ -5652,7 +5679,8 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertTrue(all(ledger.GATE_LOCAL_STEPS_FIELD not in row for row in self.book.launches()))
         self.assertTrue(all(ledger.GATE_LOCAL_STEPS_FIELD not in row for _, row in ledger.gate_launches_newest_first(self.state)))
         locks = tuple(ledger.gate_cost_ledger_locks(self.state, self.now - 60, self.now))
-        self.assertEqual([sample.step for sample in locks], ['prepare_gate_booking', 'prepare_gate_launch'])
+        self.assertEqual([sample.step for sample in locks],
+                         ['prepare_gate_booking', 'prepare_gate_launch', 'check_booking_after_upload'])
 
     def test_worker_takes_one_ledger_lock_for_each_local_launch_group(self) -> None:
         self.request['placement_claim'] = self.request['attempt']
@@ -5692,8 +5720,9 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
               mock.patch.object(self.book, 'require_gate_launchable', wraps=self.book.require_gate_launchable) as launchable,
               mock.patch.object(ledger, 'write_text_atomic', wraps=atomic_file.write_text_atomic) as save):
             self.assertEqual(worker.execute(self.folder, self.request, self.deployment)['status'], 'complete')
-        self.assertEqual(at_upload, [1, 1, 1])
-        self.assertEqual(at_launch, [(2, 1, 1)])
+        # The worker checks the booking before and after upload. Each check takes one lock.
+        self.assertEqual(at_upload, [2, 2, 2])
+        self.assertEqual(at_launch, [(3, 2, 1)])
 
     def test_worker_records_elapsed_time_when_the_wall_clock_goes_back(self) -> None:
         started_at = self.now
@@ -8416,7 +8445,10 @@ print('200', end='')
                         for line in book.launch_history_path.read_text().splitlines()]
                 row, = (row for row in rows if row['attempt'] == folder.name and row['result'] in ('launched', 'refused'))
                 locks = ledger.rows(row, ledger.GATE_COST_LEDGER_LOCKS_FIELD)
-                self.assertEqual([lock['step'] for lock in locks], ['prepare_gate_booking', 'prepare_gate_launch'])
+                expected = ['prepare_gate_booking', 'prepare_gate_launch']
+                if request.get('placement_claim') is not None:
+                    expected.append('check_booking_after_upload')
+                self.assertEqual([lock['step'] for lock in locks], expected)
             if lose_launch_reply:
                 self.assertEqual(outcome['status'], 'fallback')
                 self.assertEqual(len(fake.launches), 1)
