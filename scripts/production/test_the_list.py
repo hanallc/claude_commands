@@ -352,6 +352,8 @@ class TheListTests(unittest.TestCase):
         def record(recipient: staff.StaffRow, text: str, *, urgent: bool = False, once_key: str = "",
                    accept_deferred: bool = False) -> None:
             del accept_deferred
+            self.assertTrue(text.startswith(f"URGENT: nate asked a question on List item {item.number} at "))
+            self.assertEqual(text.count(asked.question_id), 1)
             self.assertIn(f"answer {item.id} --keeper {MORTY.id} --question Q1", text)
             self.assertTrue(once_key)
             sent.append((recipient.id, urgent))

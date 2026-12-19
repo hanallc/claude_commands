@@ -849,9 +849,9 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.assertEqual(notice["address"], f"session:{producer.current_session}")
         self.assertIn(title, notice["words"])
         self.assertIn(f"{unit.name} is the assignee.", notice["words"])
-        item_id = cache.get().records[key].id.rsplit("/", 1)[-1]
+        reference = f"List item {item.number}"
         label = kind.capitalize() if kind is new_item.ItemType.ENHANCEMENT else kind.value
-        expected = f"New {kind.value} {item_id} from Review." if legacy_notice else f"New {label} {item_id}."
+        expected = f"New {kind.value} {reference} from Review." if legacy_notice else f"New {label} {reference}."
         self.assertEqual(notice["words"].splitlines()[0], expected)
         # The notice of a filed item passes the producer's review hold at once.
         self.assertTrue(notice["urgent"])

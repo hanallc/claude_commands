@@ -6111,7 +6111,7 @@ def _question_reminder_target(item: ListItem, question: question_record.Question
 def _question_reminder_text(item: ListItem, question: question_record.Question, reminder: QuestionReminder,
                             asked: datetime, owner_name: str, keeper: staff.StaffId) -> str:
     waited = "has no answer" if reminder is QuestionReminder.OWNER else f"still has no answer from {owner_name}"
-    return (f"URGENT: nate asked question {question.question_id} on List item {item.number} at "
+    return (f"URGENT: nate asked a question on List item {item.number} at "
             f"{shown_time(asked, labeled=True)}, and it {waited}. Answer it now. Run this command:\n"
             f"~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py answer L{item.number} "
             f"--keeper {keeper} --question {question.question_id} --text '<your answer>'\n"

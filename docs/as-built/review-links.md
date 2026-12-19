@@ -1242,7 +1242,7 @@ Send confirms message delivery before it reports success.
 Screenshot capture can continue after the response.
 A retry with the same request ID resumes publication and delivery of the saved item.
 If the content matches, the retry returns the saved item.
-If the content changed or the screenshot cannot be verified, the dialog shows the saved item ID and keeps the edits.
+If the content changed or the screenshot cannot be verified, the dialog shows the List number or title and keeps the edits.
 The next Send uses a new request ID.
 When Back restores an open dialog, the dialog takes a new screenshot if the box is checked.
 Changing the type keeps the same capture.
@@ -1314,6 +1314,8 @@ In a short window, the body scrolls as one area.
 The screenshot thumbnail is 104 pixels high, so the whole window fits a 1440 by 900 browser window without a scroll.
 Before you choose a producer, the route ends with **The producer assigns it**.
 The producer notice says **You assign it.**
+The producer and assignee notices show the List number or the title.
+The reply command keeps the native key so the answer reaches the correct record.
 The New item message to the producer of its List row asks for a short summary title, with the exact `the_list.py update --title` command.
 This holds for the New item window and `/new_item`.
 A Bug or Enhancement title starts with "Fix:" and a verb, and states the result wanted. Other types use plain words.
@@ -2219,7 +2221,7 @@ Each Review draft ID can file one Review item and one linked List row.
 An exact retry returns the saved item ID.
 The dialog closes after the retry unless it shows an attachment warning or the result requires acknowledgment.
 The reply includes the List number if the row exists.
-If a retry changes the saved draft, the window shows the saved item ID and preserves the new text.
+If a retry changes the saved draft, the window shows the List number or title and keeps the new text.
 A retry can use a new screenshot if the first screenshot expires before filing.
 After filing, an exact retry uses the saved screenshot identity and digest even if the preview expires.
 After Send, the List refreshes with the current filters.
@@ -2254,7 +2256,7 @@ Numeric reservations use the saved route or verified List evidence to identify t
 Only a complete absence check permits the Review-only fallback.
 A retired producer leaves a question filing pending when it still requires a List row.
 The server logs the reason it skipped the List row.
-The window keeps the dialog open and names the saved Review item if it could not file a List row.
+If the server cannot file a List row, the dialog stays open and shows the title.
 The command reports the same result.
 The command saves its draft ID, recipient ID, and assignee ID before the POST.
 The server replies before it prepares notices for List reports, proposals, and command filings.
