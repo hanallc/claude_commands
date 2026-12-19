@@ -576,9 +576,10 @@ from contextlib import redirect_stderr, redirect_stdout
 program, requests, replies = sys.argv[1], os.fdopen(int(sys.argv[2])), os.fdopen(int(sys.argv[3]), 'w')
 linux = sys.platform == 'linux'
 if linux:
-    import runpy
+    import gc, runpy, time
     host = runpy.run_path(sys.argv[4])
     home, paths_from_home = host['_load'](program)
+    from botocore.exceptions import UnknownServiceError
 else:
     source = open(program).read()
     exec(compile(source[:source.index('import awscli.clidriver')], program, 'exec'), {'__name__': 'aws_cli_setup'})
@@ -589,6 +590,10 @@ previous = None
 driver = None
 for line in requests:
     request = json.loads(line)
+    if request is None:
+        times = os.times()
+        print(json.dumps([time.process_time(), times.children_user + times.children_system]), file=replies, flush=True)
+        break
     os.environ.clear()
     os.environ.update(request['environment'])
     if os.environ.get('LC_CTYPE', '') == 'UTF-8':
@@ -598,13 +603,20 @@ for line in requests:
     sys.argv = [sys.argv[0], *request['words']]
     if linux:
         words = request['words']
-        if paths or '--debug' in words:
+        if '--debug' in words:
             driver = previous = None
         else:
             with open(os.environ['AWS_CONFIG_FILE'], 'rb') as config, open(os.environ['AWS_SHARED_CREDENTIALS_FILE'], 'rb') as credentials:
                 key = config.read(), credentials.read()
+            # prepare_call writes only the IAM extension in a custom data path.
+            if paths:
+                with open(os.path.join(paths[0], 'iam/2010-05-08/service-2.sdk-extras.json'), 'rb') as model:
+                    key += (model.read(),)
             if key != previous:
                 driver = awscli.clidriver.create_clidriver(words)
+                loader = driver.session.get_component('data_loader')
+                loader.load_data_with_path('endpoints')
+                loader.load_data('partitions')
                 previous = key
             index = 0
             while index < len(words) and words[index] in ('--endpoint-url', '--region', '--profile'):
@@ -612,7 +624,22 @@ for line in requests:
             if index < len(words):
                 service = driver.subcommand_table.get(words[index])
                 if isinstance(service, awscli.clidriver.ServiceCommand):
-                    _ = service.subcommand_table
+                    operation = service.subcommand_table.get(words[index + 1]) if index + 1 < len(words) else None
+                    if isinstance(operation, awscli.clidriver.ServiceOperation):
+                        _ = operation.arg_table, operation.subcommand_table
+                    name = service.service_model.service_name
+                elif words[index] == 's3':
+                    name = 's3'
+                else:
+                    name = None
+                if name:
+                    loader.load_service_model(name, 'service-2')
+                    try:
+                        loader.load_service_model(name, 'endpoint-rule-set-1')
+                    except UnknownServiceError:
+                        pass
+            # Keep the collector in each child from copying the parent's model pages.
+            gc.freeze()
         if len(os.listdir('/proc/self/task')) != 1:
             raise RuntimeError('Cannot fork a CLI with active threads')
         pid = os.fork()
@@ -696,11 +723,34 @@ class CliDriver:
             return CLI_TIMED_OUT
         return CliReply(cast(int, reply['returncode']), cast(str, reply['stderr']))
 
+    def cpu_seconds(self) -> tuple[float, float]:
+        if sys.platform != 'linux':
+            return 0.0, 0.0
+        _ = self.requests.write('null\n')
+        self.requests.flush()
+        parent, children = cast(list[float], json.loads(self.replies.readline()))
+        return parent, children
+
     def close(self) -> None:
         self.requests.close()
         self.process.kill()
         _ = self.process.wait()
         self.replies.close()
+
+
+def replay_batch(binary: str, root: Path, endpoint: str, items: list[tuple[int, CliCommand]]
+                 ) -> tuple[list[str], float, float]:
+    with tempfile.TemporaryDirectory(dir=root) as folder:
+        driver = CliDriver(binary, Path(folder))
+        try:
+            verdicts: list[str] = []
+            for item in items:
+                call = prepare_call(binary, root, endpoint, item)
+                reply = driver.run(call.arguments[1:], call.environment)
+                verdicts.append(cli_verdict(item[1], endpoint, reply))
+            return verdicts, *driver.cpu_seconds()
+        finally:
+            driver.close()
 
 
 def scenario_names() -> list[str]:
@@ -1007,16 +1057,20 @@ class RealAwsCliTests(unittest.TestCase):
                 return profile, command.operation
 
             commands = sorted(origins, key=replay_order)
+            parent_cpu = child_cpu = 0.0
             if CliDriver.available(binary):
-                driver = CliDriver(binary, root)
-                try:
-                    verdicts: list[str] = []
-                    for item in enumerate(commands):
-                        call = prepare_call(binary, root, endpoint, item)
-                        reply = driver.run(call.arguments[1:], call.environment)
-                        verdicts.append(cli_verdict(item[1], endpoint, reply))
-                finally:
-                    driver.close()
+                # Contiguous batches keep commands for the same service together.
+                items = list(enumerate(commands))
+                size = max(1, (len(items) + 3) // 4)
+                verdicts: list[str] = []
+                with ThreadPoolExecutor(max_workers=4) as replays:
+                    batches = [replays.submit(replay_batch, binary, root, endpoint, items[start:start + size])
+                               for start in range(0, len(items), size)]
+                    for batch in batches:
+                        results, parent, children = batch.result()
+                        verdicts.extend(results)
+                        parent_cpu += parent
+                        child_cpu += children
             else:
                 with ThreadPoolExecutor(max_workers=32) as replays:
                     runs = [replays.submit(validate, binary, root, endpoint, item) for item in enumerate(commands)]
@@ -1031,5 +1085,6 @@ class RealAwsCliTests(unittest.TestCase):
         operations = {command.operation for command in commands}
         print(f'Real AWS CLI: {len(commands)} argument lists, {len(expected)} call sites, '
               + f'{len(operations)} operation pairs, {time.monotonic() - started:.1f} s '
-              + f'({collected - started:.1f} s collection, {fixture_cpu:.1f} fixture CPU s, {replay_cpu:.1f} replay CPU s)', flush=True)
+              + f'({collected - started:.1f} s collection, {fixture_cpu:.1f} fixture CPU s, {replay_cpu:.1f} replay CPU s, '
+              + f'{parent_cpu:.1f} driver CPU s, {child_cpu:.1f} child CPU s)', flush=True)
         self.assertEqual(list(dict.fromkeys(errors)), [])
