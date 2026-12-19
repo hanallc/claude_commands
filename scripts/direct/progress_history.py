@@ -7264,7 +7264,7 @@ def resolve_checkpoint(commit: str, working_dir: Path, phase_id: str) -> (
     ResolvedCheckpointPhase | UnresolvedWaitAttribution
 ):
     """Match a full checkpoint, including finished instances, across durable runs."""
-    events, ignored = load_events()
+    events, ignored = load_events(frozenset({"phase_started", "checkpoint"}))
     directory = plan_history.resolve_plan_path(working_dir, ".")
     phases = [event for event in events if event.get("event_type") == "phase_started" and event.get("phase_id") == phase_id]
     matches = [event for event in events if event.get("event_type") == "checkpoint"
@@ -7368,9 +7368,6 @@ def _finish_external_wait(args: argparse.Namespace) -> None:
         return
     path = _external_wait_file()
     wait_id = pass_recorder.arg_string(args, "wait_id")
-    wait = _waits_by_id(_external_wait_events()).get(wait_id)
-    if wait is not None and wait.get("event_type") == "wait_started":
-        _check_external_wait_run(wait)
     with _external_wait_lock():
         wait = _waits_by_id(_external_wait_events()).get(wait_id)
         if wait is None:
