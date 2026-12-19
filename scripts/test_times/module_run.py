@@ -49,7 +49,47 @@ from scripts.lib.python_startup.sitecustomize import UnverifiedGateParent, check
 if TYPE_CHECKING:
     from scripts.lib import conf
     from scripts.lib.testing_folders import PreparedTestRunsParent
-    from scripts.test_times.gate_record import TestStatus, TestTime
+    from scripts.test_times.gate_record import TestStatus
+
+
+def program_key(argv: Sequence[str | bytes]) -> str:
+    program = os.path.basename(os.fsdecode(argv[0]))
+    python = program.startswith(("python", "pypy"))
+    if not python and program not in ("bash", "sh"):
+        return program
+    args = iter(argv)
+    _ = next(args)
+    for raw in args:
+        arg = os.fsdecode(raw)
+        if arg == "--":
+            return f"{program} {os.fsdecode(next(args, ''))}".rstrip()
+        if not arg.startswith("-") or arg == "-":
+            return f"{program} {arg}"
+        if arg.startswith("--"):
+            continue
+        if arg.endswith("c"):
+            return f"{program} -c" if python else program
+        if python and arg.endswith("m"):
+            return f"{program} -m {os.fsdecode(next(args, ''))}".rstrip()
+        if arg.endswith(("W", "X") if python else ("o", "O")):
+            _ = next(args, "")
+    return program
+
+
+module_starts: dict[str, int] = {}
+active_starts = module_starts
+
+
+def count_start(event: str, arguments: tuple[object, ...]) -> None:
+    if event not in ("subprocess.Popen", "os.fork"):
+        return
+    try:
+        key = "os.fork" if event == "os.fork" else program_key(cast(Sequence[str | bytes], arguments[1]))
+        counts = active_starts
+        counts[key] = counts.get(key, 0) + 1
+    except Exception:
+        # A hook error would prevent the process from starting.
+        return
 
 
 ExceptionInfo = tuple[type[BaseException], BaseException, TracebackType] | tuple[None, None, None]
@@ -939,14 +979,20 @@ class TimedResult(TimedResultBase):
         self.test_labels: dict[str, str] = {}
         self.cpu_times: dict[str, float] = {}
         self.test_cpu_started: float = 0.0
+        self.child_cpu_started: float = 0.0
+        self.child_times: dict[str, float] = {}
+        self.starts: dict[str, dict[str, int]] = {}
         self.shift_log: Path | None = None
         self.previous_shift_log: str = ""
 
     @override
     def startTest(self, test: unittest.TestCase) -> None:
-        self.test_cpu_started = cpu_seconds()
-        self.open_test = OpenTest(test.id())
-        self.test_labels[test.id()] = test.id().removeprefix(type(test).__module__ + ".")
+        global active_starts
+        test_id = test.id()
+        active_starts = self.starts[test_id] = {}
+        self.test_cpu_started, self.child_cpu_started = cpu_sample()
+        self.open_test = OpenTest(test_id)
+        self.test_labels[test_id] = test_id.removeprefix(type(test).__module__ + ".")
         super().startTest(test)
         select_log = TimedResult.select_shift_log
         if self.shift_directory is not None and select_log is not None:
@@ -955,7 +1001,12 @@ class TimedResult(TimedResultBase):
 
     @override
     def stopTest(self, test: unittest.TestCase) -> None:
-        self.cpu_times[test.id()] = cpu_seconds() - self.test_cpu_started
+        global active_starts
+        total, child = cpu_sample()
+        active_starts = module_starts
+        test_id = test.id()
+        self.cpu_times[test_id] = total - self.test_cpu_started
+        self.child_times[test_id] = child - self.child_cpu_started
         try:
             super().stopTest(test)
         finally:
@@ -1030,11 +1081,12 @@ def timed_outcomes(result: TimedResult) -> list[tuple[str, TestStatus, float]]:
             for test_id, status in result.outcomes.items()]
 
 
-def cpu_seconds() -> float:
+def cpu_sample() -> tuple[float, float]:
     """Read own CPU and the CPU of children already reaped by this process."""
     own = resource.getrusage(resource.RUSAGE_SELF)
     children = resource.getrusage(resource.RUSAGE_CHILDREN)
-    return own.ru_utime + own.ru_stime + children.ru_utime + children.ru_stime
+    child = children.ru_utime + children.ru_stime
+    return own.ru_utime + own.ru_stime + child, child
 
 
 class TestMeasure(TypedDict):
@@ -1043,6 +1095,8 @@ class TestMeasure(TypedDict):
     status: TestStatus
     kind: Literal["test", "fixture"]
     cpu_s: float
+    child_cpu_s: float
+    starts: dict[str, int]
 
 
 class FixtureMeasure(TypedDict):
@@ -1052,9 +1106,9 @@ class FixtureMeasure(TypedDict):
     cpu_s: float
 
 
-def test_times(result: TimedResult) -> list[TestTime]:
+def test_times(result: TimedResult) -> list[TestMeasure]:
     """Keep legacy outcome rows and add the CPU and measure kind."""
-    rows: list[TestTime] = []
+    rows: list[TestMeasure] = []
     for test_id, status, elapsed in timed_outcomes(result):
         fixture = test_id in result.fixtures
         row: TestMeasure = {
@@ -1062,6 +1116,8 @@ def test_times(result: TimedResult) -> list[TestTime]:
             "s": elapsed, "status": status,
             "kind": "fixture" if fixture else "test",
             "cpu_s": result.cpu_times.get(test_id, 0.0),
+            "child_cpu_s": result.child_times.get(test_id, 0.0),
+            "starts": result.starts.get(test_id, {}),
         }
         rows.append(row)
     return rows
@@ -1167,7 +1223,7 @@ def fixture_measures(suite: unittest.TestSuite | unittest.TestCase
             if depth:
                 return function()
             depth += 1
-            cpu = cpu_seconds()
+            cpu, _ = cpu_sample()
             started = time.perf_counter()
             try:
                 with trace_fixture_shifts(name, len(rows)):
@@ -1176,7 +1232,7 @@ def fixture_measures(suite: unittest.TestSuite | unittest.TestCase
                 depth -= 1
                 rows.append({"kind": "fixture", "test": name,
                              "s": time.perf_counter() - started,
-                             "cpu_s": cpu_seconds() - cpu})
+                             "cpu_s": cpu_sample()[0] - cpu})
         return call
 
     def install(owner: object, name: str, function: Callable[[], object], label: str,
@@ -1244,7 +1300,7 @@ def fixture_label(label: str) -> str:
     return f"{operation} ({'.'.join(parts[-count:])})"
 
 
-def write_times(path: Path, result: TimedResult, wall_s: float,
+def write_times(path: Path, result: TimedResult, wall_s: float, startup: float,
                 fixtures: list[FixtureMeasure], config_reads: Sequence[str] | NoConfigReadLog) -> None:
     """Replace the output file without changing the test result on failure."""
     temporary = ""
@@ -1254,13 +1310,15 @@ def write_times(path: Path, result: TimedResult, wall_s: float,
         tests = test_times(result)
         for row in tests:
             if row["test"] in result.fixtures:
-                cast(TestMeasure, row)["cpu_s"] = sum(
+                row["cpu_s"] = sum(
                     fixture["cpu_s"] for fixture in fixtures if fixture["test"] == row["test"])
         for measure in [*tests, *fixtures]:
             measure["test"] = fixture_label(measure["test"])
         times: dict[str, object] = {
             "wall_s": wall_s,
             "cpu_s": startup_cpu_s + own.ru_utime + own.ru_stime + children.ru_utime + children.ru_stime,
+            "startup_cpu_s": startup,
+            "starts": module_starts,
             "tests_s": sum(test["s"] for test in tests),
             "tests_run": result.testsRun,
             "failures": len(result.failures),
@@ -1298,13 +1356,14 @@ class TimedRunner(unittest.TextTestRunner):
 
     @override
     def run(self, test: unittest.TestSuite | unittest.TestCase) -> unittest.TextTestResult:
+        startup = startup_cpu_s + cpu_sample()[0]
         with fixture_measures(test) as fixtures:
             result = super().run(test)
         wall_s = time.perf_counter() - _STARTED_AT
         if isinstance(self.destination, TimesOutput):
             log = self.destination.config_log
             reads = log.read_text(encoding="utf-8").splitlines() if isinstance(log, Path) else log
-            write_times(self.destination.path, cast(TimedResult, result), wall_s, fixtures, reads)
+            write_times(self.destination.path, cast(TimedResult, result), wall_s, startup, fixtures, reads)
         return result
 
 
@@ -1395,6 +1454,7 @@ def runner_folder(owner: RunnerFolderOwner, name: str) -> Generator[Path]:
 
 
 def main(owner: RunnerFolderOwner, run_root: Path) -> None:
+    sys.addaudithook(count_start)
     # The record switch is for this runner alone: start_watch read it before the test process started.
     # A test that starts gate code or a nested runner must not inherit the gate's recording state.
     _ = os.environ.pop(RECORD_USED_READS, None)
