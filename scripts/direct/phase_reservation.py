@@ -110,6 +110,7 @@ CHECKPOINT_RELEASED = frozenset({"released_after_checkpoint"})
 # A normal release records the checkpoint before Berth confirms integration.
 CHECKPOINT_RECORDED = CHECKPOINT_RELEASED | {"outstanding"}
 RELEASED_WITHOUT_CHECKPOINT = "released_without_checkpoint"
+RELEASED_LIFECYCLES = CHECKPOINT_RELEASED | {RELEASED_WITHOUT_CHECKPOINT}
 HOLDS_RESERVATION = frozenset({ACTIVE, PENDING})
 # A checkpoint's display form.
 SHORT_COMMIT = 7
@@ -3049,6 +3050,16 @@ def release_adhoc_edit(run: Path, root: Path, checkpoint: str) -> str:
                 return ""
             state = _active_state(phase.phase, held)
             kind = ACTIVE
+        if kind in (ACTIVE, PENDING):
+            fields = _object(state.get("active_phase_reservation" if kind == ACTIVE else PENDING_FIELD))
+            reservation = _string(fields.get("reservation_id"))
+            # Berth can end the reservation first: the unit's phase release, or a reconciliation.
+            # Its session map then drops the key, so the record only needs to end.
+            if reservation and _string(_lifecycle(root, reservation).get("status")) in RELEASED_LIFECYCLES:
+                write_text_atomic(phase.directory / RELEASED_FILE, checkpoint + "\n")
+                _forget_released_work_name(phase.directory)
+                path.unlink()
+                return reservation
         if kind == ACTIVE:
             fields = _object(state.get("active_phase_reservation"))
             _validate_acquisition_fields(path, fields)

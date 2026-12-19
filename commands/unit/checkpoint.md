@@ -300,6 +300,7 @@ Loop/verbose only:
    phase_reservation.py release-adhoc-edit --session-dir "${SESSION_DIR}" --repo "<checkpoint checkout>" --commit <full checkpoint hash>
    ```
 
+   If Berth already released the reservation, the command ends the record and releases nothing.
    If ad hoc files have uncommitted changes, the command keeps the record and lists the files.
    Continue with step 9 when the command lists these files.
    If release fails, retain the record and retry this step on recovery.
