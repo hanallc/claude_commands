@@ -3370,6 +3370,8 @@ class AdmissionServer:
         self.mac_berth_pending_file: Path = state_dir / "mac-berth-pending"
         self.mac_berth_return: MacBerthReturn | None = self._read_mac_berth_return()
         self.mac_berth_install: MacBerthInstall | None = None
+        # A failed install starts again only after the Mac comes back or the service starts (L2074 MAC BLOCKED).
+        self.mac_berth_install_stopped: bool = False
         self.mac_berth_outage_at: float | None = None
         self.mac_off_reading: MacOffReading | NoMacOffReading = NoMacOffReading()
         self.mac_off_probe: MacOffProbe | None = None
@@ -7219,6 +7221,7 @@ class AdmissionServer:
             if previous is not None and previous.reason == reason:
                 return
             self.mac_berth_return = MacBerthReturn(reason)
+            self.mac_berth_install_stopped = False
             if previous is None or previous.failed:
                 self._save_mac_berth_return("pending")
 
@@ -7250,7 +7253,7 @@ class AdmissionServer:
 
         with self.mac_recovery_lock:
             pending = self.mac_berth_return
-            if pending is None or self.mac_berth_install is not None or self.closed:
+            if pending is None or self.mac_berth_install is not None or self.closed or self.mac_berth_install_stopped:
                 return
             if not target_config.target_enabled(conf.read("build_targets"), "mac"):
                 return
@@ -7289,12 +7292,23 @@ class AdmissionServer:
                 except OSError as error:
                     failure = str(error)
             if failure:
-                # Let the scheduled probe set the pace of the next install.
                 self._fail_mac_berth_install(failure)
+                # A queue refusal ends when the placement can open, so the next probe tries again.
+                # Any other failure repeats until something changes, so it alerts once and waits for a change.
+                refused = "mac cargo gate refused:" in failure or "Refused:" in failure
+                self.mac_berth_install_stopped = not refused
             else:
                 self.mac_berth_return = None
                 if (worker := self.host_targets.get(("mac", "mac"))) is not None:
                     worker.expedite_all()
+                return
+            stopped = self.mac_berth_install_stopped
+        if stopped and switch.allowed(PLACEMENT_ALERT):
+            detail = " ".join(failure.split())
+            _ = self.settlement_alert_send.send_build_queue_alert(
+                f"Build queue: the cargo-berth install failed on the Mac, so Mac work waits.\nFailure: {detail}\n"
+                + "The next install starts when the Mac comes back or the queue service reloads.",
+                once_key=f"mac-berth-install-failed:{detail}")
 
     def _request_mac_disk_recovery(self, host: str, request: MacDiskRecoveryRequest, *,
                                    floor: float | None = None) -> MacDiskRecoveryState:
