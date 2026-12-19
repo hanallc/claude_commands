@@ -16,6 +16,7 @@ import fcntl
 import math
 from unittest import mock
 
+from scripts.lib import file_lock
 from scripts.production import staff
 from scripts.agents import worker_lifecycle
 from scripts.production.staff_test_support import CHECKOUT, StaffTestCase, fixture_member, fixture_runtime_id
@@ -116,34 +117,17 @@ class StaffOperationTests(StaffTestCase):
     def test_holder_text_reads_the_lock_table_again_when_one_read_omits_the_holder(self) -> None:
         lock = self.staff_file.parent / "operation.lock"
         lock.parent.mkdir(parents=True, exist_ok=True)
-        table = Path("/proc/locks")
-        if not table.exists():
-            self.skipTest("the kernel lock table is a Linux file")
-        real_open, real_read = open, Path.read_text
-        reads: list[str] = []
-
+        lock.touch()
         # The first table read omits every line, as a read can while other locks change (L2887).
-        def opened(file: object, *args: object, **kwargs: object) -> object:
-            if str(file) == str(table):
-                reads.append("open")
-                if len(reads) == 1:
-                    return io.StringIO("")
-            return cast(Callable[..., object], real_open)(file, *args, **kwargs)
+        tables: list[dict[str, int]] = [{}, {file_lock.device_key(lock): 4242}]
 
-        def read_text(path: Path, *args: object, **kwargs: object) -> str:
-            if path == table:
-                reads.append("read_text")
-                if len(reads) == 1:
-                    return ""
-            return cast(Callable[..., str], real_read)(path, *args, **kwargs)
+        def table(_locks: str = file_lock.PROC_LOCKS) -> dict[str, int]:
+            return tables.pop(0)
 
-        with lock.open("a") as held:
-            fcntl.flock(held, fcntl.LOCK_EX)
-            with (mock.patch("builtins.open", opened),
-                  mock.patch.object(Path, "read_text", autospec=True, side_effect=read_text)):
-                text = staff._operation_lock_holder(lock)  # pyright: ignore[reportPrivateUsage]
-        self.assertEqual(text, f"pid {os.getpid()}")
-        self.assertGreaterEqual(len(reads), 2)
+        with mock.patch.object(file_lock, "held_flock_keys", side_effect=table) as read:
+            text = staff._operation_lock_holder(lock)  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual(text, "pid 4242")
+        self.assertEqual(read.call_count, 2)
 
     def test_foreign_holder_refuses_by_lock_pid_and_elapsed_wait(self) -> None:
         lock = self.staff_file.parent / "operation.lock"
