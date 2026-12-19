@@ -11144,16 +11144,24 @@ async function submitTitleEditor(form){
  error.hidden=true;
  for(const control of form.elements) control.disabled=true;
  try{
+  const beforeSort=JSON.parse(item.dataset.sortValues)[4];
   const saved=await saveListTitle(key,form.dataset,before,title);
   resetTitleEditor(form,true);
   tableView.apply();
   if(saved===title) offerListUndo({key,fixed:true,text:'Title changed.',ariaLabel:'Undo title change',
    restore:async()=>{
+    const row=rowIn(content,key);
+    if(!row || titleSaves.has(key) || row.querySelector('[data-label="Item"] strong').textContent!==title) return false;
+    const savedSort=JSON.parse(row.dataset.sortValues)[4];
+    showListTitle(key,before,beforeSort);
+    tableView.apply();
     try{
      const restored=await saveListTitle(key,form.dataset,title,before);
-     tableView.apply();
      return restored===before;
-    }catch{return false;}
+    }catch{
+     showListTitle(key,title,savedSort);
+     return false;
+    }finally{tableView.apply();}
    },failure:'Could not restore the title.'});
  }catch(reason){
   error.textContent=reason.message;error.hidden=false;

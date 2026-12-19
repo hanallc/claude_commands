@@ -654,7 +654,10 @@ function connectSettingsSlider(root){
     if(reason && remaining<=0){showActionFailure(error,reason);return;}
     showActionFailure(error);
     const current=toast=heldFetch.showSaved({hold:remaining>0 ? result.hold : '',
-     seconds:remaining>0 ? remaining : 3,reason});
+     seconds:remaining>0 ? remaining : 3,reason,onUndo(){
+      select(result.previous);
+      return ()=>select(result.seconds);
+     }});
     current.done.then(undone=>{
      if(toast!==current) return;
      if(undone) select(result.previous);

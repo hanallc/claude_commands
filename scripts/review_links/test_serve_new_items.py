@@ -2114,7 +2114,10 @@ addEventListener('DOMContentLoaded', async () => {
             evaluate(r"""
 (async()=>{
  document.querySelector('[data-send-undo] button').click();
- await settingsWhen(settingsDocument.body,()=>settingsNow.textContent==='Now 10 s');
+ settingsCheck(settingsNow.textContent==='Now 10 s','Undo restores the slider before the server replies.');
+ settingsCheck(!document.querySelector('[data-send-undo] button'),'Undo removes the button at the press.');
+ await settingsWhen(document.body,()=>!document.querySelector('[data-send-undo]'));
+ settingsCheck(settingsNow.textContent==='Now 10 s','The confirmed time stays at 10 s.');
  settingsCheck(settingsNow.hidden && settingsTick.hidden,'Undo restores the saved time and keeps the tick and caption hidden.');
  settingsCheck(!document.querySelector('[data-send-undo]'),'Undo removes the saved message.');
 })();

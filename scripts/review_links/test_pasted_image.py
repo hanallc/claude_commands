@@ -73,10 +73,10 @@ class PastedImageTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the paste behavior")
     def test_a_paste_shows_a_preview_and_keeps_the_image_line_out_of_the_words(self) -> None:
         path = "/srv/attachments/pasted/" + "a" * 20 + ".png"
-        setup = ("<script>const realFetch=window.fetch.bind(window);const posts=[];"
+        setup = ("<script>const realFetch=window.fetch.bind(window);const posts=[];let reply,started;"
                  + "window.fetch=(url,options)=>{if(url!=='" + pasted_image.PATH + "') return realFetch(url,options);"
                  + "posts.push(JSON.parse(options.body));"
-                 + "return Promise.resolve(new Response(JSON.stringify({path:'" + path + "'}),{status:200}));};</script>")
+                 + "started();return new Promise(resolve=>{reply=resolve;});};</script>")
         probe = r"""<form id="form"><textarea id="words" name="words" data-paste-image>Look at this.</textarea></form>
 <textarea id="title"></textarea><textarea id="drawn" data-paste-image>Seen
 Image: __PATH__
@@ -93,8 +93,17 @@ Image: __PATH__
  const words = document.getElementById('words'), title = document.getElementById('title');
  const png = new File([Uint8Array.from(atob('__PNG__'), c => c.charCodeAt(0))], 'shot.png', {type: 'image/png'});
  let inputs = 0; words.addEventListener('input', () => inputs++);
- paste(words, png);
- for (let i = 0; i < 50 && !words.value.includes('Image:'); i++) await new Promise(r => setTimeout(r, 20));
+ const upload = async () => {
+  const request = new Promise(resolve => { started = resolve; });
+  paste(words, png);
+  const local = words.nextElementSibling.querySelector('[data-upload="pending"] img');
+  check(local?.src.startsWith('blob:') && local.getClientRects().length, 'the local image appears at the paste');
+  await request;
+ };
+ await upload();
+ const saved = new Promise(resolve => words.addEventListener('input', resolve, {once:true}));
+ reply(Response.json({path:'__PATH__'}));
+ await saved;
  check(words.value === 'Look at this.\nImage: __PATH__\n', 'the box value gets one image line: ' + JSON.stringify(words.value));
  check(words.textLength === 'Look at this.'.length, 'the box shows only the words (List 2553)');
  check(new FormData(document.getElementById('form')).get('words') === words.value, 'a form send takes the image line');
@@ -134,6 +143,16 @@ Image: __PATH__
  deleter?.click();
  check(words.value === 'Look at this.', 'delete removes the image line: ' + JSON.stringify(words.value));
  check(inputs > before && previews.hidden && !previews.children.length, 'delete hides the preview');
+ await upload();
+ const failed = new Promise(resolve => {
+  const observer = new MutationObserver(() => { observer.disconnect(); resolve(); });
+  observer.observe(previews, {attributes:true, subtree:true, attributeFilter:['data-upload']});
+ });
+ reply(Response.json({error:'Upload refused.'}, {status:400}));
+ await failed;
+ check(previews.querySelector('[data-upload="failed"]')?.textContent.includes('Upload refused.') &&
+       words.value === 'Look at this.', 'a failed preview keeps the words and shows the reason');
+ previews.querySelector('button').click();
  words.value = 'Again\nImage: __PATH__\n';
  words.dispatchEvent(new Event('input', {bubbles: true}));
  check(!previews.hidden && words.textLength === 'Again'.length, 'a set image line shows its preview, not its path');

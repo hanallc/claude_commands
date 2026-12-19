@@ -216,27 +216,35 @@ SCRIPT = r'''
   close(true);
   saving=true;
   showActionFailure(error);
+  const previous=picker.dataset.zone,previousLabel=picker.querySelector('time span:last-child').textContent;
+  toast?.close();
+  select(button.dataset.zone,button.querySelector('time span:last-child').textContent);
   const body=new URLSearchParams({zone:button.dataset.zone,token:form.elements.token.value});
   try{
    const started=performance.now();
    const response=await fetch(form.action,{method:'POST',body});
    const result=await pageSaveReply(response);
    noteSaveSuccess('Settings');
-   toast?.close();
    select(result.zone,result.label);
    const transit=Math.max(0,(performance.now()-started)/1000-result.processing_seconds);
    const remaining=result.remaining_seconds-transit;
    const saved=toast=heldFetch.showSaved({hold:remaining>0 ? result.hold : '',
-    seconds:remaining>0 ? remaining : 3,reason:result.reason,undoLabel:'Undo time zone change'});
+    seconds:remaining>0 ? remaining : 3,reason:result.reason,undoLabel:'Undo time zone change',
+    onUndo(){
+     select(result.previous,result.previous_label);
+     return ()=>select(result.zone,result.label);
+    }});
    saved.done.then(undone=>{
     if(undone && toast===saved){
-     select(result.previous,result.previous_label);
      toast=heldFetch.showSaved({hold:'',seconds:3,reason:'Restored. The Mac gets it when it is on.'});
     }
    }).catch(failure=>{
     if(toast===saved) showActionFailure(error,failure.message);
    });
-  }catch(failure){showSaveFailure(error,'Settings',failure);}
+  }catch(failure){
+   select(previous,previousLabel);
+   showSaveFailure(error,'Settings',failure);
+  }
   finally{saving=false;}
  }
  form.addEventListener('submit',event=>event.preventDefault());

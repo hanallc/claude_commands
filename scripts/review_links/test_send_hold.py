@@ -418,13 +418,26 @@ HELD_SEND_PROBE = r"""<script>
   }
   return realFetch(url, init);
  };
- const undone = heldFetch('/send', {method: 'POST', body: 'words'});
+ const card = document.createElement('article');
+ card.textContent = 'Keep my words.';
+ document.body.append(card);
+ const held = holdCard(card);
+ let release;
+ const reply = new Promise(resolve => { release = resolve; });
+ const sendFetch = window.fetch;
+ window.fetch = (url, init) => String(url).endsWith('/undo') ? reply.then(() => sendFetch(url, init)) : sendFetch(url, init);
+ const undone = held.post('/send', {method: 'POST', body: 'words'});
  await wait(100);
  const toast = host.querySelector('[data-send-undo]');
  check(toast?.querySelector('span')?.textContent === 'Sending.' && toast.querySelector('button')?.textContent === 'Undo',
        'An unknown receiver shows Sending and Undo in the top page.');
  check(calls[0]?.[2] === '1', 'The send carries the hold header.');
+ check(card.hasAttribute('data-send-held'), 'The hold hides the card.');
  toast?.querySelector('button')?.click();
+ check(!toast.querySelector('button') && !card.hasAttribute('data-send-held') && card.textContent === 'Keep my words.',
+       'Undo returns the card and its words before the reply.');
+ release();
+ window.fetch = sendFetch;
  try {
   await undone;
   check(false, 'Undo rejects the send.');
@@ -499,13 +512,20 @@ HELD_SEND_PROBE = r"""<script>
        'A pagehide on the top window posts the send.');
  check(closingToast && !closingToast.isConnected, 'A pagehide on the top window removes the toast.');
  check((await closingSend).status === 200, 'A send that left on pagehide reads its result.');
- const brokenSend = heldFetch('/broken', {method: 'POST', body: 'words'});
+ let finishBroken;
+ const brokenResult = new Promise(resolve => { finishBroken = resolve; });
+ window.fetch = (url, init) => url === '/send-hold/' + broken ? brokenResult : sendFetch(url, init);
+ const brokenSend = held.post('/broken', {method: 'POST', body: 'words'});
  await wait(100);
  const brokenToast = newestToast();
  brokenToast?.querySelector('button')?.click();
  const failedText = 'Undo failed. The send can still leave.';
  for (let step = 0; step < 100 && brokenToast?.textContent !== failedText; step++) await wait(50);
  check(calls.filter(([, url]) => url === '/send-hold/' + broken + '/undo').length === 2, 'Undo tries two times.');
+ check(!card.hasAttribute('data-send-held') && card.querySelector('[role="alert"]')?.textContent === failedText &&
+       card.firstChild.textContent === 'Keep my words.', 'Failed Undo shows the failure on the card with its words.');
+ finishBroken(Response.json({saved:true}));
+ window.fetch = sendFetch;
  check(brokenToast?.textContent === failedText,
        'An Undo whose two posts fail says the send can still leave.');
  check((await brokenSend).status === 200, 'A failed Undo leaves the send to continue.');
@@ -623,7 +643,7 @@ class HeldSendScriptTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_the_undo_toast_fades_and_undo_stops_the_send(self) -> None:
         # The card scripts and the New item dialog can both load the script on one page.
-        script = f"<script>{page_frame.HELD_SEND_SCRIPT}</script>"
+        script = f"<script>{page_frame.CARD_SUBMIT_SCRIPT}</script>"
         page = f"<!doctype html><html><head></head><body>{script}{script}{HELD_SEND_PROBE}</body></html>"
         self.assertEqual(firefox_probe_results(page.encode()), [[]])
 

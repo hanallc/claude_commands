@@ -16,6 +16,7 @@ LINE_PREFIX = "Image: "
 STYLE = "<style>" + new_item_dialog.PASTE_IMAGE_PREVIEW_STYLE + """
 .paste-image-previews{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
 .paste-image-previews[hidden]{display:none}
+.paste-image-preview[data-upload=failed]{outline:2px solid var(--error,#ef7372)}
 .paste-image-preview a{display:block}
 .paste-image-preview a img{display:block;height:56px;max-width:120px;object-fit:cover;
  border:1px solid var(--line,#555);border-radius:6px}
@@ -58,6 +59,10 @@ Object.defineProperty(HTMLTextAreaElement.prototype, 'value', {
  },
  set(text) {
   if (!marked(this)) { nativeValue.set.call(this, text); return; }
+  if (text === '') {
+   for (const tile of parts.get(this)?.previews.querySelectorAll('[data-upload]') || [])
+    tile.querySelector('button').click();
+  }
   storeValue(this, text);
   preview(this);
  },
@@ -102,35 +107,40 @@ function preview(box) {
  const found = partsOf(box), key = names.join(',');
  if (found.names === key) return;
  found.names = key;
+ const local = [...found.previews.querySelectorAll('[data-upload]')];
  found.previews.replaceChildren(...names.map(name => {
   const url = PATH + '?name=' + encodeURIComponent(name);
-  const preview = document.createElement('span');
-  preview.className = 'paste-image-preview';
-  preview.dataset.pasteImageName = name;
-  // A click opens the shared image zoom of the page (page_frame.py).
-  const link = document.createElement('a');
-  link.href = url;
-  link.target = '_blank';
-  link.rel = 'noopener';
-  link.dataset.imageZoom = '';
-  link.title = 'Magnify';
-  const photo = document.createElement('img');
-  photo.src = url;
-  photo.alt = 'Pasted image';
-  photo.loading = 'lazy';
-  link.append(photo);
-  const remove = document.createElement('button');
-  remove.type = 'button';
-  remove.className = 'paste-image-remove';
-  remove.textContent = '×';
-  remove.setAttribute('aria-label', 'Delete image');
-  remove.title = 'Delete image';
-  remove.addEventListener('click', () => deleteImage(box, name));
-  preview.append(link, remove);
-  return preview;
- }));
- found.previews.hidden = !names.length;
+  const tile = imageTile(url, () => deleteImage(box, name));
+  tile.dataset.pasteImageName = name;
+  return tile;
+ }), ...local);
+ found.previews.hidden = !found.previews.childElementCount;
  if (names.length) shown.add(box); else shown.delete(box);
+}
+function imageTile(url, discard) {
+ const preview = document.createElement('span');
+ preview.className = 'paste-image-preview';
+ // A click opens the shared image zoom of the page (page_frame.py).
+ const link = document.createElement('a');
+ link.href = url;
+ link.target = '_blank';
+ link.rel = 'noopener';
+ link.dataset.imageZoom = '';
+ link.title = 'Magnify';
+ const photo = document.createElement('img');
+ photo.src = url;
+ photo.alt = 'Pasted image';
+ photo.loading = 'lazy';
+ link.append(photo);
+ const remove = document.createElement('button');
+ remove.type = 'button';
+ remove.className = 'paste-image-remove';
+ remove.textContent = '×';
+ remove.setAttribute('aria-label', 'Delete image');
+ remove.title = 'Delete image';
+ remove.addEventListener('click', discard);
+ preview.append(link, remove);
+ return preview;
 }
 function deleteImage(box, name) {
  images.set(box, (images.get(box) || []).filter(path => NAME.exec(path)?.[1] !== name));
@@ -167,20 +177,40 @@ document.addEventListener('paste', async event => {
   status.textContent = `Paste an image of at most ${LIMIT} bytes.`;
   return;
  }
- status.textContent = 'Saving the image…';
- try {
-  for (const file of files) {
+ const {previews} = partsOf(box);
+ status.textContent = '';
+ const uploads = files.map(file => {
+  const url = URL.createObjectURL(file);
+  const discard = () => {
+   URL.revokeObjectURL(url);
+   tile.remove();
+   previews.hidden = !previews.childElementCount;
+  };
+  const tile = imageTile(url, discard);
+  tile.dataset.upload = 'pending';
+  const note = document.createElement('span');
+  note.setAttribute('role', 'status');
+  note.textContent = 'Saving the image…';
+  tile.append(note);
+  previews.append(tile);
+  previews.hidden = false;
+  return {file, tile, note, discard};
+ });
+ for (const {file, tile, note, discard} of uploads) {
+  if (!tile.parentNode) continue;
+  try {
    const response = await fetch(PATH, {method: 'POST', headers: {'Content-Type': 'application/json'},
                                         body: JSON.stringify({media_type: file.type, base64_data: await readImage(file)})});
    const reply = await response.json().catch(() => null);
    if (!response.ok || typeof reply?.path !== 'string') throw new Error(reply?.error || 'The image was not saved.');
+   if (!tile.parentNode) continue;
+   discard();
    insert(box, reply.path);
+  } catch (error) {
+   tile.dataset.upload = 'failed';
+   note.textContent = error.message || 'The image was not saved.';
   }
-  status.textContent = '';
- } catch (error) {
-  status.textContent = error.message;
  }
- preview(box);
 });
 })();</script>"""
 
