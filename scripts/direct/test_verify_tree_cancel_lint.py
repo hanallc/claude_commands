@@ -23,12 +23,11 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib import process_start
 from scripts.lib.process_group import open_descendant_pidfd, send_process_group
 from scripts.lib.process_supervisor import ManagedProcess
-from scripts.message import send
+from scripts.message import review_hold, send
 from scripts.production import staff
 
 
 class CompletedLintRun(TypedDict):
-    delivery: str
     exit_code: int
     status: str
 
@@ -145,7 +144,7 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
         record = cast(CompletedLintRun, json.loads((self.control / "lint-run.json").read_text()))
         log = (self.control / "lint-run.log").read_text()
         self.assertEqual((record["status"], record["exit_code"]), ("finished", 143), log)
-        self.assertEqual(record["delivery"], "queued: private fixture")
+        self.assertIn("exit 143", (self.control / "lint-run.result").read_text())
         for group in self.started_groups:
             self.assertEqual(self.live_group_processes(group), [], "lint kept a verify process")
         with self.admission.loop_turn():
@@ -194,7 +193,8 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
         self.assertEqual(process.wait(timeout=TEST_HANG_GUARD_SECS), -signal.SIGKILL)
         path = self.control / "lint-run.json"
         with (patch.object(detached_runs, "_runs_dir", return_value=self.control),
-              patch.object(send, "send", return_value=send.Result("queued", "private fixture")) as delivery,
+              patch.object(send, "queue_run_result") as delivery,
+              patch.object(review_hold, "request_kept_delivery"),
               patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(()))):
             self.assertEqual(detached_runs.reap_orphans(str(self.board)), [])
             pending = cast(detached_runs.RunRecord, json.loads(path.read_text()))
@@ -209,7 +209,7 @@ class VerifyTreeCancelTests(VerifyTreeCancelFixture):
             finished = cast(detached_runs.RunRecord, json.loads(path.read_text()))
             self.assertEqual((finished["status"], finished.get("exit_code")), ("finished", 143))
             delivery.assert_called_once()
-            self.assertIn("exit 143", cast(send.Options, delivery.call_args.args[0]).text or "")
+            self.assertIn("exit 143", cast(str, delivery.call_args.args[2]))
             self.assertEqual(detached_runs.reap_orphans(str(self.board)), [])
             delivery.assert_called_once()
 

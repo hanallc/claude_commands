@@ -642,15 +642,14 @@ class TurnEndTests(unittest.TestCase):
         if case == "role-change":
             _ = write_registry(registry, {'roles': {'worker': 'claude:opus:high, codex:gpt-test:high', 'worker.review': 'claude:opus:xhigh, codex:gpt-test:high'}}, update=True)
         atomic_file.write_text_atomic(path.with_suffix(".exit"), "0\n")
-        with ExitStack() as stack, patch.object(send, "send", return_value=send.Result("sent", "fixture")) as sender:
+        with ExitStack() as stack, patch.object(review_hold, "request_kept_delivery") as sender:
             if case == "held-lock":
                 hold = stack.enter_context(worker_panes.worker_lock(self.case.fixture.parent.id, staff.WorkerName.parse(name)))
                 self.assertIsInstance(hold, worker_panes.WorkerLockHold)
             self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
-        sender.assert_called_once()
-        options = cast(send.Options, sender.call_args.args[0])
-        self.assertEqual(options.to, row.id)
-        self.assertIn("The final type check passed.", send.body_text(options))
+        sender.assert_called_once_with(row.id)
+        entry, = send.read_queue(send.queue_path(send.staff_queue_key(row.id)))
+        self.assertIn("The final type check passed.", entry["text"])
         if case in ("stage-one", "held-lock"):
             self.assertEqual(len(self.case.fixture.world.launches), launches)
             return
@@ -667,12 +666,11 @@ class TurnEndTests(unittest.TestCase):
         _ = self.stop_closed_worker(row)
         launches = len(self.case.fixture.world.launches)
         atomic_file.write_text_atomic(path.with_suffix(".exit"), "0\n")
-        with patch.object(send, "send", return_value=send.Result("sent", "fixture")) as sender:
+        with patch.object(review_hold, "request_kept_delivery") as sender:
             self.assertEqual(detached_runs.main(["finish", str(path)]), 0)
-        sender.assert_called_once()
-        options = cast(send.Options, sender.call_args.args[0])
-        self.assertEqual(options.to, row.id)
-        self.assertIn(f"Detached run: {record['run_id']}", options.text or "")
+        sender.assert_called_once_with(row.id)
+        entry, = send.read_queue(send.queue_path(send.staff_queue_key(row.id)))
+        self.assertIn(f"Detached run: {record['run_id']}", entry["text"])
         self.assertNotIn(pane, self.case.fixture.world.locations)
         self.assertEqual(len(self.case.fixture.world.launches), launches)
 

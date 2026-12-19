@@ -34,7 +34,7 @@ from scripts.lib.git_test_support import commit_repository, fixture_git_environm
 from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.message import roster, send as message_send, send_budget, sessions
+from scripts.message import review_hold, roster, send as message_send, send_budget, sessions
 from scripts.production import (
     change_review, production_admission, production_doc, producer_map, record_store, showrunners, staff,
     the_list, unit_move, worker,
@@ -652,6 +652,12 @@ class PauseWorkersTests(StaffTestCase):
         self.assertEqual(set(world.foreground), {"w1:p0"})
 
     def test_pause_reports_success_when_the_offline_notice_is_queued(self) -> None:
+        self.check_offline_pause("")
+
+    def test_pause_keeps_the_offline_notice_with_an_agent_stamp(self) -> None:
+        self.check_offline_pause("fixture-agent")
+
+    def check_offline_pause(self, thread: str) -> None:
         owner = fixture_member("showrunner", name="production")
         director = local_unit("selected", owner.id)
         queued = {"kind": "queued", "reason": "the director is offline"}
@@ -676,10 +682,14 @@ class PauseWorkersTests(StaffTestCase):
             with (patch.object(sys, "stdin", io.StringIO(input)),
                   redirect_stdout(sent), redirect_stderr(diagnostics)):
                 code = message_send.main(command[1:])
-            self.assertIn("FAILED: no live director answers to ", sent.getvalue())
+            self.assertIn(f"KEPT: Saved the message for staff:{owner.id}", sent.getvalue())
+            self.assertIn("no live director answers to ", sent.getvalue())
             return subprocess.CompletedProcess(command, code, sent.getvalue(), diagnostics.getvalue())
 
-        with (self.subTest(notice="offline refusal"),
+        with (self.subTest(notice="offline handoff"),
+              patch.dict(os.environ, {"CODEX_THREAD_ID": thread}),
+              patch.object(staff, "runtime_id", return_value=""),
+              patch.object(review_hold, "start_kept_delivery"),
               patch.object(herdr, "reboot_lock", side_effect=ExitStack),
               patch.object(stop_resume, "stop_unit_workers", return_value=()),
               patch.object(restart_support, "_send_command", return_value=["send.py", "--here"]),
@@ -697,7 +707,11 @@ class PauseWorkersTests(StaffTestCase):
         self.assertIsInstance(paused.paused, staff.Paused)
         self.assertEqual(output.getvalue(), "offline: paused\n")
         self.assertIn("no live director answers to ", errors.getvalue())
-        self.assertFalse((state / "queue").exists())
+        path, = (state / "queue").glob("*.jsonl")
+        notice, = message_send.read_queue(path)
+        self.assertEqual(notice["to"], f"staff:{owner.id}")
+        self.assertIn(mailbox.address, notice["text"])
+        self.assertIn(review_hold.PAUSE_NOTICE, notice["text"])
 
     def test_live_kept_worker_resume_restores_the_pause_after_rejection(self) -> None:
         owner = fixture_member("showrunner", name="production")

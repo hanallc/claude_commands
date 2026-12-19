@@ -1082,10 +1082,14 @@ class SendTests(SendFixture):
             self.assertEqual(self.relayed.pop().text, reason)
 
     def test_registered_send_refuses_a_wrong_peer_without_postmaster(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         self.session("recipient", "Recipient")
         row = sessions.addressed("session:recipient", sessions.live_sessions())
         assert row is not None
-        with (mock.patch.object(send, "relay", REAL_RELAY),
+        reader = self.staff_rows["id-1"]
+        with (mock.patch.object(staff, "require_duty_holder", return_value=reader),
+              mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(send, "relay", REAL_RELAY),
               mock.patch.object(send, "claude_binary", return_value="/fixture/claude"),
               mock.patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.LegacyHomeLaunch()),
               mock.patch.object(models_registry, "claude_model", return_value="fixture"),
@@ -1095,11 +1099,14 @@ class SendTests(SendFixture):
               mock.patch.object(send, "run") as launch,
               mock.patch.object(postmaster, "attempt", return_value=postmaster.Delivered(0.0, True)) as alternate):
             result = send.send(local_options(["--to", "session:recipient", "--from", "fixture", "--text", "body"]))
-        self.assertEqual(result, send.Result("failed", "the messaging socket peer is not the Claude owner"))
+        self.assertEqual(result.outcome, "kept")
+        self.assertIn("the messaging socket peer is not the Claude owner", result.detail)
         self.assertEqual(peer.call_count, 1)
         launch.assert_not_called()
         alternate.assert_not_called()
-        self.assertFalse((self.root / "queue").exists())
+        self.assertFalse(send.read_queue(send.queue_path("session-recipient")))
+        notice, = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
+        self.assertIn("body", notice["text"])
 
     def test_recovered_socket_lost_during_connect_queues_for_the_checked_conversation(self) -> None:
         _ = self.enterContext(mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("survey")))
@@ -1131,6 +1138,7 @@ class SendTests(SendFixture):
         self.assertEqual([path.name for path in (self.root / "queue").iterdir()], ["session-recipient.jsonl"])
 
     def test_raw_socket_rejects_a_conversation_change_during_connect(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         canonical, row = self.canonical_recipient()
         path = Path(row["messagingSocketPath"])
         path.unlink()
@@ -1153,15 +1161,16 @@ class SendTests(SendFixture):
             listener.listen()
             listener.settimeout(2)
             result = self.send("--to", f"uds:{path}", "--key", "race", "--text", "private body")
-            self.assertEqual(result.outcome, "failed")
+            self.assertEqual(result.outcome, "kept")
             self.assertIn("does not match the owner", result.detail)
             with listener.accept()[0] as peer:
                 self.assertEqual(peer.recv(1), b"")
             launch.assert_not_called()
         self.assertEqual(self.claims("race"), {})
-        self.assertFalse((self.root / "queue").exists())
+        self.assertFalse(send.read_queue(send.queue_path("session-recipient")))
 
     def test_proxy_rechecks_the_registry_before_sending_an_approved_request(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         canonical, row = self.canonical_recipient()
         path = Path(row["messagingSocketPath"])
         path.unlink()
@@ -1191,12 +1200,12 @@ class SendTests(SendFixture):
             listener.listen()
             listener.settimeout(3)
             result = self.send("--to", f"uds:{path}", "--key", "race", "--summary", "Private", "--text", "Private body.")
-            self.assertEqual(result.outcome, "failed")
+            self.assertEqual(result.outcome, "kept")
             self.assertIn("does not match the owner", result.detail)
             with listener.accept()[0] as peer:
                 self.assertEqual(peer.recv(1), b"")
         self.assertEqual(self.claims("race"), {})
-        self.assertFalse((self.root / "queue").exists())
+        self.assertFalse(send.read_queue(send.queue_path("session-recipient")))
 
     def test_proxy_rechecks_the_fixed_staff_kind_before_forwarding(self) -> None:
         _, row = self.canonical_recipient()
@@ -1651,19 +1660,20 @@ class SendTests(SendFixture):
                     self.assertEqual(send.pending(None), "")
                 new_file.unlink(missing_ok=True)
 
-    def test_unknown_owner_with_socket_error_text_never_starts_recovery(self) -> None:
+    def test_unknown_owner_with_socket_error_text_never_starts_a_relay(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         canonical, row = self.canonical_recipient()
         address = f"uds:{row['messagingSocketPath']}"
         with (mock.patch.object(unit_lookup, "checked_conversation",
                                 return_value=unit_lookup.UnknownUnit("cannot read pane evidence: ENOENT")) as check,
               mock.patch.object(send, "relay") as relay):
             result = self.send("--to", address, "--key", "race", "--text", "private body")
-        self.assertIsInstance(result, send.RecipientNotReached)
-        self.assertEqual(result.outcome, "failed")
+        self.assertIn("cannot read pane evidence: ENOENT", result.detail)
+        self.assertEqual(result.outcome, "kept")
         check.assert_called_once()
         relay.assert_not_called()
-        self.assertFalse((self.root / "keys.json").exists())
-        self.assertFalse((self.root / "queue").exists())
+        self.assertNotIn("race", send.read_key_states())
+        self.assertFalse(send.read_queue(send.queue_path("session-recipient")))
         self.assertTrue(canonical.exists())
 
     def test_postmaster_delivery_prints_sent_logs_elapsed_time_and_never_relays(self) -> None:
@@ -1988,6 +1998,7 @@ class SendTests(SendFixture):
             self.assertEqual(send.pending(address), "")
 
     def test_unconfirmed_repeat_keeps_the_message_for_the_recipient(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         self.session("recipient", "Recipient")
         self.outcome = send.UncertainRelayDelivery("failed", "The proxy forwarded the message.")
         _ = write_config_fixture(self.root / "config/review_links.conf", "delivery_tries=4\n")
@@ -2006,7 +2017,26 @@ class SendTests(SendFixture):
             self.assertEqual(send.pending("session:recipient"), "")
         self.assertEqual(len(self.relayed), 2)
 
+    def test_program_repeat_without_a_recipient_queue_reaches_the_reader(self) -> None:
+        self.session("recipient", "Recipient")
+        self.outcome = send.UncertainRelayDelivery("failed", "The proxy forwarded the message.")
+        reader = self.staff_rows["id-1"]
+        args = ["--here", "--to", "session:recipient", "--from", "gate", "--text", "Gate report.",
+                "--key", "notice:gate", "--recipient-key", "stable-recipient", "--repeat-minutes", "60"]
+        with (mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}),
+              mock.patch.object(send, "_can_keep_transport", return_value=False),
+              mock.patch.object(staff, "require_duty_holder", return_value=reader),
+              mock.patch.object(review_hold, "start_kept_delivery")):
+            self.assertEqual(send.send(send.parse(args)).outcome, "failed")
+            with mock.patch.object(send, "_owner_released", return_value=True):
+                result = send.send(send.parse(args))
+            self.assertEqual(result.outcome, "kept", result.detail)
+        self.assertEqual(len(self.relayed), 1)
+        notice, = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
+        self.assertIn("Gate report.", notice["text"])
+
     def test_exhausted_direct_relay_keeps_the_message_for_the_recipient(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         self.session("recipient", "Recipient")
         self.outcome = send.UncertainRelayDelivery("failed", "The proxy forwarded the message.")
         _ = write_config_fixture(self.root / "config/review_links.conf", "delivery_tries=2\n")
@@ -2018,9 +2048,9 @@ class SendTests(SendFixture):
             with mock.patch.object(send, "_owner_released", return_value=True):
                 # Reproduce a claim from before the queue handoff.
                 with mock.patch.object(send, "_can_keep_transport", return_value=False):
-                    for _ in range(limit - 1):
+                    for attempt in range(limit - 1):
                         with redirect_stdout(io.StringIO()):
-                            self.assertEqual(send.main(args), 5 if options else 3)
+                            self.assertEqual(send.main(args), 5 if options else 3 if attempt == 0 else 0)
                 with redirect_stdout(io.StringIO()) as output:
                     self.assertEqual(send.main(args), 0)
                 self.assertTrue(output.getvalue().startswith("KEPT: "), output.getvalue())
@@ -2065,6 +2095,7 @@ class SendTests(SendFixture):
         self.assertEqual(len(self.relayed), 2)
 
     def test_unconfirmed_postmaster_delivery_keeps_claim_and_never_relays_or_queues(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         clock = self.postmaster_clock()
         self.session("recipient", "Recipient")
         self.session("worker", "Postmaster")
@@ -2096,6 +2127,7 @@ class SendTests(SendFixture):
                 self.assertEqual((self.log()[-1]["via"], self.log()[-1]["postmaster"]), ("postmaster", "claimed-no-result"))
 
     def test_unconfirmed_postmaster_key_blocks_a_second_transport_without_a_repeat_window(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         clock = self.postmaster_clock()
         self.session("recipient", "Recipient")
         self.session("worker", "Postmaster")
@@ -2121,6 +2153,7 @@ class SendTests(SendFixture):
                 self.assertEqual(self.relayed, [])
 
     def test_concurrent_postmaster_key_publishes_only_one_entry(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         clock = self.postmaster_clock()
         entry = self.claude_row("recipient", "Recipient")
         self.session("worker", "Postmaster")
@@ -2208,7 +2241,7 @@ class SendTests(SendFixture):
                     self.assertIn("body", send.pending("session:recipient"))
                     self.assertEqual(send.pending("session:recipient"), "")
                 self.assertEqual(outcomes, ["kept"] if transport == "relay-owner-died"
-                                 else ["pending", "failed", "skipped"] if transport == "relay-retry-failed"
+                                 else ["pending", "kept", "skipped"] if transport == "relay-retry-failed"
                                  else ["pending", "skipped"] if transport in ("relay-completed", "relay-queue", "relay-logical", "relay-address") else ["pending"])
                 self.assertEqual(len(texts), 0 if transport == "relay-absent" else 2 if transport == "relay-retry-failed" else 1)
                 if transport == "postmaster":
@@ -2260,6 +2293,7 @@ class SendTests(SendFixture):
         self.assertEqual(self.relayed, [])
 
     def test_replaced_postmaster_reservation_prevents_the_original_senders_relay(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         clock = self.postmaster_clock()
         self.session("recipient", "Recipient")
         self.session("worker", "Postmaster")
@@ -2280,7 +2314,7 @@ class SendTests(SendFixture):
             return result
 
         with mock.patch.object(postmaster, "receipt", retry_before_fallback), redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(send.main(options), 3)
+            self.assertEqual(send.main(options), 0)
         self.assertEqual(retries, [0])
         self.assertIn("a later send took the key", output.getvalue())
         self.assertEqual(len(failed_attempts), 1)
@@ -2376,6 +2410,7 @@ class SendTests(SendFixture):
                 self.assertEqual(send.pending("session:recipient"), "")
 
     def test_late_postmaster_receipt_resolves_the_key_before_retry(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         clock = self.postmaster_clock()
         self.session("recipient", "Recipient")
         self.session("worker", "Postmaster")
@@ -2437,6 +2472,7 @@ class SendTests(SendFixture):
         self.assertFalse((self.root / "queue").exists())
 
     def test_postmaster_wait_and_grace_end_at_the_sender_deadline_without_relay(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         clock = self.postmaster_clock()
         self.session("recipient", "Recipient")
         self.session("worker", "Postmaster")
@@ -2498,6 +2534,7 @@ class SendTests(SendFixture):
         self.assertEqual((self.log()[-1]["via"], self.log()[-1]["postmaster"]), ("relay", "failed"))
 
     def test_unwritten_relay_mismatch_refuses_and_releases_the_send_key(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         self.session("recipient", "Recipient")
         events = stream(INIT, call("changed body"), answer(OK))
         result = send.read_relay(
@@ -2522,10 +2559,10 @@ class SendTests(SendFixture):
                     expected = send.RefusedRelayRequest("refused", "accounts: caller has no numbered Claude account")
                 with mock.patch.object(send, "relay", side_effect=REAL_RELAY if reason == "account" else (result, self.outcome)) as relay:
                     first = send.send(options)
-                    self.assertIsInstance(first, send.RefusedRelayRequest)
-                    self.assertEqual(first, expected)
+                    self.assertEqual(first.outcome, "kept")
+                    self.assertIn(expected.detail, first.detail)
                     self.assertEqual(self.claims(key), {})
-                    self.assertFalse((self.root / "queue").exists())
+                    self.assertFalse(send.read_queue(send.queue_path("session-recipient")))
                     if reason == "account":
                         relay.side_effect = [self.outcome]
                     self.assertEqual(send.send(options).outcome, "sent")
@@ -2607,6 +2644,7 @@ class SendTests(SendFixture):
             self.assertTrue(recover())
 
     def test_keyed_relay_retry_depends_on_the_recipient_write(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         for fault, detail in (
             ("setup", "fixture proxy setup error"),
             ("connect", "fixture recipient connect error"),
@@ -2862,6 +2900,24 @@ class SendTests(SendFixture):
         self.assertFalse(held["second"].exists())
         self.assertCountEqual([(m.to, m.text) for m in self.relayed], [(address, "first"), (address, "second")])
 
+    def test_live_relay_refusals_preserve_the_remaining_copies(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
+        address = self.relay_record(os.getpid(), "unregistered", stale=True)
+        self.outcome = send.UncertainRelayDelivery("failed", "no receipt")
+        with (mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("survey")),
+              mock.patch.object(review_hold, "start_kept_delivery")):
+            result = self.send("--to", address, "--from", "survey", "--text", "Reply text")
+            self.assertEqual(result.outcome, "kept", result.detail)
+            held, = (send.STATE / "unresolved-replies").glob("*.jsonl")
+            self.outcome = send.RefusedRelayRequest("refused", "No account.")
+            for _ in range(4):
+                _ = self.drain()
+                self.assertEqual(send.read_queue(held)[0].get("prior_copies"), 1)
+            self.outcome = send.Result("sent", "confirmed")
+            _ = self.drain()
+            self.assertFalse(held.exists())
+            self.assertEqual(len(self.relayed), 6)
+
     def test_live_relay_counts_the_initial_uncertain_submission_at_the_copy_limit(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
         address = self.relay_record(os.getpid(), "unregistered", stale=True)
@@ -3028,9 +3084,9 @@ class SendTests(SendFixture):
               mock.patch.object(review_hold, "start_kept_delivery") as start):
             result = self.send("--to", address, "--from", "unknown", "--text", "Busy reply")
             lock.assert_called()
-            self.assertEqual(result.outcome, "failed", result.detail)
+            self.assertEqual(result.outcome, "kept", result.detail)
             self.assertIn("no address for a delivery notice", result.detail)
-            start.assert_not_called()
+            start.assert_called_once()
         archive, = (send.STATE / "undelivered-replies").glob("*.jsonl")
         self.assertEqual(send.read_queue(archive)[0]["text"], "Busy reply")
 
@@ -3092,22 +3148,28 @@ class SendTests(SendFixture):
             self.assertEqual(self.send("--text", "Second send").outcome, "sent")
             start.assert_called_once_with(send.RELAY_REPLY_PREFIX + held.stem, timer=True)
 
-    def test_native_reply_without_a_notice_address_fails_on_lookup_or_transport_failure(self) -> None:
+    def test_native_reply_notifies_the_reader_of_each_archive_after_lookup_or_transport_failure(self) -> None:
         thread = self.daemon_row("restart")
         address = self.relay_record(os.getpid(), "verify")
         publish_relay_identity(os.getpid(), "verify", send.STATE / "relay_senders", sender_native_id="codex:restart")
-        with (mock.patch.object(send, "sender_stamp", return_value=send.UnavailableSender()),
+        reader = self.staff_rows["id-1"]
+        with (mock.patch.object(staff, "require_duty_holder", return_value=reader),
+              mock.patch.object(send, "sender_stamp", return_value=send.UnavailableSender()),
               mock.patch.object(roster, "roster", return_value=roster.Roster([], [])) as lookup,
               mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.QueueTimedOut(0.5)) as queue,
               mock.patch.object(review_hold, "start_kept_delivery") as start):
             for body in ("Lookup", "Transport"):
                 result = self.send("--to", address, "--from", "unknown", "--text", body)
-                self.assertEqual(result.outcome, "failed", result.detail)
+                self.assertEqual(result.outcome, "kept", result.detail)
                 self.assertIn("no address for a delivery notice", result.detail)
                 lookup.return_value = self.recipient_roster([thread], [])
             queue.assert_called_once()
-            start.assert_not_called()
-        archives = (send.STATE / "undelivered-replies").glob("*.jsonl")
+            self.assertEqual(start.call_count, 2)
+        archives = list((send.STATE / "undelivered-replies").glob("*.jsonl"))
+        notices = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
+        self.assertEqual(len(notices), 2)
+        for archive in archives:
+            self.assertEqual(sum(str(archive) in notice["text"] for notice in notices), 1)
         self.assertCountEqual([send.read_queue(path)[0]["text"] for path in archives], ["Lookup", "Transport"])
 
     def test_worker_start_ends_an_expired_reply_after_a_lost_timer(self) -> None:
@@ -3132,17 +3194,20 @@ class SendTests(SendFixture):
         self.assertIn("Lost timer", notice["text"])
 
     def check_socket_reply_without_notice(self, address: str) -> None:
-        with (mock.patch.object(send, "sender_stamp", return_value=send.UnavailableSender()),
+        reader = self.staff_rows["id-1"]
+        with (mock.patch.object(staff, "require_duty_holder", return_value=reader),
+              mock.patch.object(send, "sender_stamp", return_value=send.UnavailableSender()),
               mock.patch.object(review_hold, "start_kept_delivery") as start,
               redirect_stdout(io.StringIO()) as output):
             code = send.main(["--here", "--to", address, "--from", "unknown", "--text", "Full reply."])
-        self.assertEqual(code, 3, output.getvalue())
-        self.assertTrue(output.getvalue().startswith("FAILED:"), output.getvalue())
-        start.assert_not_called()
-        for folder in ("queue", "unresolved-replies"):
-            self.assertFalse(any((send.STATE / folder).glob("*.jsonl")))
+        self.assertEqual(code, 0, output.getvalue())
+        self.assertTrue(output.getvalue().startswith("KEPT:"), output.getvalue())
+        start.assert_called_once_with(reader.id)
+        self.assertFalse(any((send.STATE / "unresolved-replies").glob("*.jsonl")))
         archive, = (send.STATE / "undelivered-replies").glob("*.jsonl")
         self.assertEqual(send.read_queue(archive)[0]["text"], "Full reply.")
+        notice, = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
+        self.assertIn(str(archive), notice["text"])
 
     def test_confirmed_relay_miss_with_a_conversation_requires_a_notice_address(self) -> None:
         self.session("original", "verify")
@@ -3162,7 +3227,7 @@ class SendTests(SendFixture):
         plan.assert_called_once()
         self.assertFalse(self.relayed)
 
-    def test_reply_without_a_notice_address_fails_and_archives_the_body(self) -> None:
+    def test_reply_without_a_notice_address_archives_the_body_and_tells_the_reader(self) -> None:
         self.check_socket_reply_without_notice(self.relay_record(42, "verify"))
 
     def test_expired_reply_allows_a_resend_with_the_same_once_key(self) -> None:
@@ -3221,7 +3286,7 @@ class SendTests(SendFixture):
         self.assertEqual([m.text for m in self.relayed], ["reply"])
         self.assertFalse(any((send.STATE / "unresolved-replies").glob("*.jsonl")))
 
-    def test_failed_replacement_keeps_a_reply_and_limits_definite_failures(self) -> None:
+    def test_failed_replacement_keeps_a_reply_until_the_deadline_after_refusals(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
         self.session("original", "verify")
         address = f"uds:{self.root / 'original.sock'}"
@@ -3238,8 +3303,11 @@ class SendTests(SendFixture):
         self.assertTrue(row.get("socket_reply"))
         with (mock.patch.object(send, "_send_kept", return_value=send.Result("failed", "refused")) as attempt,
               mock.patch.object(review_hold, "start_kept_delivery") as start):
-            self.assertEqual([send.deliver_kept(owner) for _ in range(4)], [3, 3, 0, 0])
-            self.assertEqual(attempt.call_count, 3)
+            self.assertEqual([send.deliver_kept(owner) for _ in range(4)], [3] * 4)
+            self.assertEqual(send.delivery_copies([send.kept_attempt_key(row)], owner), 0)
+            with mock.patch.object(send, "now", return_value=send.now() + timedelta(minutes=16)):
+                self.assertEqual(send.deliver_kept(owner), 0)
+            self.assertEqual(attempt.call_count, 4)
             start.assert_called_once_with("session:survey")
         self.assertFalse(send.read_queue(send.queue_for(owner)))
         notice, = send.read_queue(send.queue_for("session:survey"))
@@ -3828,7 +3896,7 @@ class SendTests(SendFixture):
         self.assertFalse(review_hold.has_producer_batch(key))
         self.assertFalse(review_hold.uncertain_batch_log(key.state_path).exists())
 
-    def test_recipient_without_a_director_retains_the_unconfirmed_row_at_the_limit(self) -> None:
+    def test_recipient_without_a_director_passes_the_unconfirmed_row_to_the_owner_at_the_limit(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=2")
         self.session("recipient", "Recipient")
         member = self.staff_rows["recipient"]
@@ -3836,17 +3904,15 @@ class SendTests(SendFixture):
         send.enqueue(send.Message(owner, "fixture", "", "Read this.", None), "busy", send.now(),
                      recipient=send.StableRecipient(owner), kept_after_busy=True)
         self.outcome = send.UncertainRelayDelivery("failed", "The socket timed out.")
-        with redirect_stderr(io.StringIO()):
+        self.staff_member("supervisor", "Supervisor")
+        reader = self.staff_rows["supervisor"]
+        with (redirect_stderr(io.StringIO()), mock.patch.object(staff, "require_duty_holder", return_value=reader)):
             self.assertEqual(send.deliver_kept(member.id), send.EXIT["failed"])
             self.assertEqual(send.deliver_kept(member.id), 0)
-            _ = send.release_waiting_batches({})
         self.assertEqual(len(self.relayed), 2)
-        row, = self.kept_entries(member)
-        self.assertTrue(row.get("delivered_unconfirmed"))
-        self.assertTrue(row.get("kept_after_busy"))
-        self.assertEqual(send.pending(member.name), "")
-
-        self.assertEqual(sum(row.get("kept_event") == "delivered-unconfirmed" for row in self.log()), 1)
+        self.assertFalse(self.kept_entries(member))
+        notice, = self.kept_entries(reader)
+        self.assertIn("Read this.", notice["text"])
 
     def test_scan_delivers_to_a_recovered_recipient_before_the_saved_deadline(self) -> None:
         member = self.staff_rows["recipient"]
@@ -4104,18 +4170,33 @@ class SendTests(SendFixture):
 
     def test_busy_timer_fires_and_sends_one_copy(self) -> None:
         self.session("recipient", "Recipient")
+        self.session("origin", "Origin")
         member = self.staff_rows["recipient"]
         owner = send.staff_queue_key(member.id)
         at = send.now()
-        send.enqueue(send.Message(owner, "send.py", "", "Timer report.", None), "busy", at,
+        _ = write_config_fixture(self.root / "config/send.conf", "session_batch_minutes=1")
+        send.enqueue(send.Message(owner, "session:origin", "", "Timer report.", None), "busy", at,
                      recipient=send.StableRecipient(owner), kept_after_busy=True)
         folder = review_hold.release_inbox()
+
+        def advance(timeout: float) -> list[object]:
+            self.assertLessEqual(select.call_count, 3)
+            if select.call_count == 1:
+                clock.return_value = at + timedelta(seconds=timeout)
+            return []
+
+        def accept_notice(address: str, receiver: str, text: str, key: str) -> None:
+            self.assertEqual((address, receiver, text), ("session:origin", member.name, "Timer report."))
+            send.record_once(key)
+
         with ((folder / "owner").open("a") as lock, mock.patch.object(send, "now", return_value=at) as clock,
-              mock.patch.object(selectors.DefaultSelector, "select", side_effect=[[], []]), redirect_stderr(io.StringIO())):
+              mock.patch.object(send, "send_delay_notice", side_effect=accept_notice) as notice,
+              mock.patch.object(selectors.DefaultSelector, "select", side_effect=advance) as select, redirect_stderr(io.StringIO())):
             fcntl.flock(lock, fcntl.LOCK_EX)
             with mock.patch.object(send, "_send_kept", return_value=send.Result("retry", "busy")) as attempt:
                 self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
                 attempt.assert_called_once()
+                notice.assert_called_once()
             timers = [cast(list[str], json.loads(line)) for line in (self.root / "producer-timers").read_text().splitlines()
                       if "deliver-kept" in line]
             timer, = timers
@@ -4448,16 +4529,20 @@ class SendTests(SendFixture):
         publish_relay_identity(os.getpid(), "verify", send.STATE / "relay_senders", sender_native_id=target)
         key = "remote-reply"
         args = ["--to", address, "--from", "unknown", "--text", "Reply.", "--key", key, "--once-per-key"]
-        with (mock.patch.object(send, "sender_stamp", return_value=send.UnavailableSender()),
+        reader = self.staff_rows["id-1"]
+        with (mock.patch.object(staff, "require_duty_holder", return_value=reader),
+              mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(send, "sender_stamp", return_value=send.UnavailableSender()),
               mock.patch.object(roster, "peer_roster", return_value=roster.Roster([peer], [])),
               mock.patch.object(send, "run", return_value=(255, "", "connection lost")) as ssh,
               redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO())):
-            self.assertEqual(send.main(args), 3, output.getvalue())
-            self.assertTrue(output.getvalue().startswith("FAILED:"), output.getvalue())
+            self.assertEqual(send.main(args), send.EXIT["pending"], output.getvalue())
+            self.assertTrue(output.getvalue().startswith("PENDING:"), output.getvalue())
             archive, = (send.STATE / "undelivered-replies").glob("*.jsonl")
             self.assertIn(str(archive), output.getvalue())
             self.assertEqual(send.read_queue(archive)[0]["text"], "Reply.")
-            self.assertFalse(any((send.STATE / "queue").glob("*.jsonl")))
+            notice, = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
+            self.assertIn(str(archive), notice["text"])
             destination = send.read_key_states()[key].get("once_remote")
             self.assertEqual(destination, {"host": "mac", "recipient": target})
             ssh.assert_called_once()
@@ -4471,15 +4556,18 @@ class SendTests(SendFixture):
         target = "session:remote"
         options = send.parse(["--machine", "mac", "--to", target, "--from", "unknown", "--text", "Reply."])
         message = send.Message(target, "unknown", "Report", "Reply.", None, socket_reply=True)
-        with (mock.patch.object(send, "run", return_value=(255, "", "connection lost")) as ssh,
+        reader = self.staff_rows["id-1"]
+        with (mock.patch.object(staff, "require_duty_holder", return_value=reader),
+              mock.patch.object(send, "run", return_value=(255, "", "connection lost")) as ssh,
               mock.patch.object(review_hold, "start_kept_delivery") as start):
             result = send.remote(message, "mac", options)
         ssh.assert_called()
-        self.assertEqual(result.outcome, "failed", result.detail)
+        self.assertEqual(result.outcome, "pending", result.detail)
         self.assertIn("no address for a delivery notice", result.detail)
-        start.assert_not_called()
-        self.assertFalse(any((send.STATE / "queue").glob("*.jsonl")))
+        start.assert_called_once_with(reader.id)
+        notice, = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
         archive, = (send.STATE / "undelivered-replies").glob("*.jsonl")
+        self.assertIn(str(archive), notice["text"])
         self.assertEqual(send.read_queue(archive)[0]["text"], "Reply.")
 
     def peer_after_ssh_failure(self, target: str, summary: str = "Report") -> staff.StaffId:
@@ -5415,6 +5503,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         self.assertEqual(self.kept_entries(member), [])
 
     def test_next_delivery_retries_an_exhausted_direct_relay(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")
         key = "style-sync:cargo-liner-style"
@@ -5435,6 +5524,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         self.assertEqual(self.kept_entries(member), [])
 
     def test_unconfirmed_worker_completion_retries_before_the_limit(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")
         key = "worker-completion:archive:done"
@@ -5463,6 +5553,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         self.assertEqual(self.kept_entries(member), [])
 
     def test_legacy_kept_worker_notice_uses_a_separate_receipt_after_relay_failure(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         # Reproduce a claim from before the queue handoff.
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")
@@ -5494,6 +5585,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
                             send.pending_deliveries(send.read_key_states()[key]).values()))
 
     def test_pause_error_preserves_a_failed_owner_check(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         self.session("recipient", "recipient")
         failure = unit_lookup.ClaudeOwnerMismatch("the socket owner changed")
         for address in ("session:recipient", f"uds:{self.root / 'recipient.sock'}"):
@@ -5513,8 +5605,9 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
                 result = send.send(local_options(["--to", address, "--from", "fixture", "--text", "Notice."]))
                 plan.assert_called_once()
                 self.assertEqual(errors, [errno.EBADF])
-                self.assertEqual(result, send.RecipientNotReached("failed", failure.reason))
-                start.assert_not_called()
+                self.assertEqual(result.outcome, "kept")
+                self.assertIn(failure.reason, result.detail)
+                start.assert_called_once()
                 self.assertEqual(self.kept_entries(self.staff_rows["recipient"]), [])
                 self.assertEqual(self.relayed, [])
 
@@ -5839,6 +5932,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         self.assertFalse(send.queue_path("Morty").exists())
 
     def test_blind_reviewer_by_name_cannot_send_and_names_its_director(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         reviewer = roster.RosterEntry(
             "machine", "codex", "worker", "blind review", "reviewing",
             roster.CannotReceiveMessages("blind reviewer"), "/review",
@@ -5853,14 +5947,17 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
             ),
             mock.patch.object(send, "relay") as claude_send,
             mock.patch.object(codex_daemon, "queue") as daemon_send,
-            self.assertRaises(SystemExit) as raised,
+            mock.patch.object(staff, "require_duty_holder", return_value=self.staff_rows["id-1"]),
+            mock.patch.object(review_hold, "start_kept_delivery"),
+            redirect_stdout(io.StringIO()) as output,
             redirect_stderr(errors),
         ):
-            _ = send.main(["--here",
+            code = send.main(["--here",
                 "--to", "blind review", "--from", "test", "--text", "hello",
             ])
 
-        self.assertEqual(raised.exception.code, 2)
+        self.assertEqual(code, 0)
+        self.assertTrue(output.getvalue().startswith("KEPT:"))
         self.assertEqual(
             errors.getvalue(),
             "send.py: blind review cannot take messages (blind reviewer); "
@@ -5869,9 +5966,10 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         claude_send.assert_not_called()
         daemon_send.assert_not_called()
 
-    def test_nonmessageable_recipient_without_running_director_is_usage_error(
+    def test_nonmessageable_recipient_without_running_director_reaches_the_reader(
         self,
     ) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         worker = roster.RosterEntry(
             "machine", "codex", "worker", "paused worker", "waiting",
             roster.CannotReceiveMessages("worker between turns; no unit director is running"), "/work",
@@ -5887,21 +5985,25 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
             mock.patch.object(send, "relay") as claude_send,
             mock.patch.object(codex_daemon, "queue") as daemon_send,
             mock.patch.object(send, "enqueue") as enqueue,
-            self.assertRaises(SystemExit) as raised,
+            mock.patch.object(staff, "require_duty_holder", return_value=self.staff_rows["id-1"]),
+            mock.patch.object(review_hold, "start_kept_delivery"),
+            redirect_stdout(io.StringIO()) as output,
             redirect_stderr(errors),
         ):
-            _ = send.main(["--here",
+            code = send.main(["--here",
                 "--to", "paused worker", "--from", "test", "--text", "hello",
             ])
 
-        self.assertEqual(raised.exception.code, 2)
+        self.assertEqual(code, 0)
+        self.assertTrue(output.getvalue().startswith("KEPT:"))
         self.assertEqual(
             errors.getvalue(),
             "send.py: paused worker cannot take messages (worker between turns; no unit director is running)\n",
         )
         claude_send.assert_not_called()
         daemon_send.assert_not_called()
-        enqueue.assert_not_called()
+        enqueue.assert_called_once()
+        self.assertEqual(cast(send.Message, enqueue.call_args.args[0]).to, "staff:id-1")
 
     def test_same_name_for_two_different_sessions_remains_ambiguous(self) -> None:
         entries = [
@@ -5938,14 +6040,17 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
             mock.patch.object(
                 roster, "roster", return_value=roster.Roster(entries, []),
             ),
-            self.assertRaises(SystemExit) as raised,
+            mock.patch.object(staff, "require_duty_holder", return_value=self.staff_rows["id-1"]),
+            mock.patch.object(review_hold, "start_kept_delivery"),
+            redirect_stdout(io.StringIO()) as output,
             redirect_stderr(errors),
         ):
-            _ = send.main(["--here",
-                "--to", "duplicate", "--from", "test", "--text", "hello",
+            code = send.main(["--here",
+                "--to", "duplicate", "--from", "session:test", "--text", "hello",
             ])
 
-        self.assertEqual(raised.exception.code, 2)
+        self.assertEqual(code, 0)
+        self.assertTrue(output.getvalue().startswith("KEPT:"))
         self.assertIn("no staff row or live session for 'duplicate'", errors.getvalue())
         self.assertEqual(self.relayed, [])
 
@@ -6083,9 +6188,10 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
         for target in ("unknown-claude", "worker:missing/worker"):
             errors = io.StringIO()
             with (mock.patch.object(roster, "roster", return_value=unavailable),
-                  redirect_stderr(errors), self.assertRaises(SystemExit) as stopped):
-                _ = send.send(local_options(["--to", target, "--text", "hello"]))
-            self.assertEqual(stopped.exception.code, 2)
+                  mock.patch.object(staff, "require_duty_holder", return_value=self.staff_rows["id-1"]),
+                  mock.patch.object(review_hold, "start_kept_delivery"), redirect_stderr(errors)):
+                result = send.send(local_options(["--to", target, "--from", "session:test", "--text", "hello"]))
+            self.assertEqual(result.outcome, "kept", result.detail)
             self.assertNotIn("cannot read the worker root", errors.getvalue())
             self.assertIn("roster problems omitted: 1; run ~/.claude/scripts/lib/py "
                           + "~/.claude/scripts/message/roster.py", errors.getvalue())
@@ -6094,7 +6200,7 @@ os.unlink({str(pause.with_suffix(".releases") / key.value)!r})
             else:
                 self.assertIn("no staff row or live session for 'unknown-claude'", errors.getvalue())
         self.assertEqual(self.relayed, [])
-        self.assertFalse((self.root / "queue").exists())
+        self.assertEqual(len(send.read_queue(send.queue_path("staff:id-1"))), 2)
 
 
 class ReadRelayTests(ShutdownTestCase):
@@ -6390,10 +6496,12 @@ class AccountDaemonRoutingTests(unittest.TestCase):
         self.assert_daemon_payload("named reply")
         self.assert_queues_unchanged()
 
-    def test_an_unknown_thread_fails_and_names_every_account_without_writing_a_queue(self) -> None:
+    def test_an_unknown_thread_keeps_the_body_and_names_every_account(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         delivered = self.command("send.py", "--here", "--to", "codex:unknown-thread", "--from", "sdlc", "--text", "reply")
-        self.assertEqual(delivered.returncode, 3, delivered.stderr)
-        self.assertEqual(delivered.stdout, "FAILED: no live Codex daemon has thread unknown-thread loaded; checked ~/.codex, ~/.codex2\n")
+        self.assertEqual(delivered.returncode, 0, delivered.stderr)
+        self.assertTrue(delivered.stdout.startswith("KEPT:"), delivered.stdout)
+        self.assertIn("no live Codex daemon has thread unknown-thread loaded; checked ~/.codex, ~/.codex2", delivered.stdout)
         self.assertEqual(self.queued, [])
         self.assert_queues_unchanged()
 

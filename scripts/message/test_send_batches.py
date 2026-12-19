@@ -558,6 +558,7 @@ class SendTests(SendFixture):
         self.assertIn(body, hold.path.read_text(encoding="utf-8"))
 
     def test_failed_pause_notice_releases_the_lock_before_reporting_the_lookup(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         identity = staff.StaffId("sdlc")
         paused = staff.Paused("2026-11-29T21:59:00-05:00", "operator", "maintenance")
         self.staff_rows[identity] = staff.StaffRow(
@@ -569,20 +570,27 @@ class SendTests(SendFixture):
             roster.NoDirector(), roster.NotAWorker(), session=roster.ClaudeSession(identity),
         )], [])
         _ = write_send_config(self.root / "config/send.conf", "failed_lookup_owners=shutdown=showrunner-faults")
-        notices: list[tuple[str, str]] = []
+        reader = self.staff_rows["id-1"]
+        notices: list[staff.StaffId] = []
 
-        def receive_notice(owner: str, text: str) -> None:
+        def receive_notice(owner: staff.StaffId) -> None:
             with review_hold.try_pause_lock(identity) as acquired:
                 if acquired:
-                    notices.append((owner, text))
+                    notices.append(owner)
 
         with (mock.patch.object(roster, "roster", return_value=observed),
-              mock.patch.object(failed_lookup, "send_notice", side_effect=receive_notice)):
+              mock.patch.object(staff, "require_duty_holder", return_value=reader),
+              mock.patch.object(failed_lookup, "report") as report,
+              mock.patch.object(review_hold, "start_kept_delivery", side_effect=receive_notice)):
             result = send.send(local_options(["--to", f"session:{identity}", "--from", "shutdown",
                 "--summary", "agents lifecycle", "--text", review_hold.PAUSE_NOTICE]))
-        self.assertEqual(result, send.Result("failed", "no messaging socket"))
-        self.assertEqual([owner for owner, _ in notices], ["staff:sdlc"])
-        self.assertIn("Reason: FAILED: no messaging socket", notices[0][1])
+        self.assertEqual(result.outcome, "kept", result.detail)
+        self.assertIn("no messaging socket", result.detail)
+        self.assertEqual(notices, [reader.id])
+        report.assert_not_called()
+        notice, = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
+        self.assertIn("no messaging socket", notice["text"])
+        self.assertIn(review_hold.PAUSE_NOTICE, notice["text"])
 
     def test_continuation_takes_the_queue_without_a_prior_drain(self) -> None:
         result = send.send(local_options(["--to", "session:recipient", "--text", "Pending when resume starts."]))
@@ -1328,7 +1336,8 @@ class SendTests(SendFixture):
                 enqueue.assert_not_called()
         self.assertEqual(self.relayed, [])
 
-    def test_refused_staff_targets_do_not_deliver_or_queue(self) -> None:
+    def test_refused_staff_targets_keep_only_reader_notices(self) -> None:
+        _ = self.enterContext(mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "fixture-agent"}))
         parent = staff.StaffRow(staff.StaffId("runner"), "showrunner", "builds", staff.StaffRoot(),
                                 current_session=staff.StaffId("runner"))
         rows = [parent, *(staff.StaffRow(staff.StaffId(identity), "unit", "resources", staff.ReportsTo(parent.id),
@@ -1347,9 +1356,9 @@ class SendTests(SendFixture):
             for target in targets:
                 with self.subTest(target=target):
                     errors = io.StringIO()
-                    with redirect_stderr(errors), self.assertRaises(SystemExit) as stopped:
-                        _ = send.send(local_options(["--to", target, "--text", "hello"]))
-                    self.assertEqual(stopped.exception.code, 2)
+                    with redirect_stderr(errors):
+                        result = send.send(local_options(["--to", target, "--text", "hello"]))
+                    self.assertEqual(result.outcome, "kept", result.detail)
                     self.assertIn(reason.format(target=target), errors.getvalue())
         errors = io.StringIO()
         with (mock.patch.dict(os.environ, {"SSH_CONNECTION": "fixture"}), redirect_stderr(errors),
@@ -1361,7 +1370,12 @@ class SendTests(SendFixture):
         self.assertEqual(stopped.exception.code, 2)
         self.assertIn(f"session:{retired.current_session}: planner is a retired producer", errors.getvalue())
         self.assertEqual(self.relayed, [])
-        self.assertFalse((self.root / "queue").exists())
+        path, = (send.STATE / "queue").glob("*.jsonl")
+        self.assertTrue(path.name.startswith("staff_"))
+        notices = send.read_queue(path)
+        self.assertEqual(len(notices), sum(len(targets) for targets, _ in cases))
+        for notice in notices:
+            self.assertIn("hello", notice["text"])
 
     def test_missing_staff_row_delivers_a_live_registry_name_without_queue(self) -> None:
         entry = replace(self.claude_row("unregistered", "resources"), name="",
@@ -1401,9 +1415,9 @@ class SendTests(SendFixture):
                 before = list(self.relayed)
                 with mock.patch.object(roster, "roster", return_value=roster.Roster([entry, director], [])):
                     errors = io.StringIO()
-                    with redirect_stderr(errors), self.assertRaises(SystemExit) as stopped:
-                        _ = send.send(local_options(["--to", target, "--text", "hello", "--key", key]))
-                    self.assertEqual(stopped.exception.code, 2)
+                    with redirect_stderr(errors):
+                        result = send.send(local_options(["--to", target, "--from", "session:test", "--text", "hello", "--key", key]))
+                    self.assertEqual(result.outcome, "kept", result.detail)
                     self.assertIn(target, errors.getvalue())
                     self.assertEqual(self.relayed, before)
                     result = send.send(local_options(["--to", "session:free-session", "--text", "hello", "--key", key]))
@@ -2010,18 +2024,23 @@ class SendTests(SendFixture):
         _ = write_config_fixture(self.root / "config/detached_runs.conf")
         path = self.root / "run.json"
         record: detached_runs.RunRecord = {
-            "run_id": "run", "status": "finished", "session_dir": str(self.root), "worker": "",
+            "run_id": "run", "status": "running", "session_dir": str(self.root), "worker": "",
             "staff_id": "recipient", "label": "check", "command": ["check"], "log": str(self.root / "run.log"),
             "started_at": send.now().timestamp(), "pid": os.getpid(), "director_dir": str(self.root),
             "done_message_file": "", "exit_code": 0,
         }
         write_text_atomic(path, json.dumps(record))
         text = detached_runs.result_message(record, detached_runs.CompletedCommand(0))
-        with self.spent_home_relay():
-            detached_runs._send_result(path, record, text)  # pyright: ignore[reportPrivateUsage]
+        with (self.spent_home_relay(),
+              mock.patch.object(review_hold, "request_kept_delivery", side_effect=send.deliver_kept) as wake):
+            record = detached_runs._finish_record_locked(path, record, text)  # pyright: ignore[reportPrivateUsage]
+            detached_runs._send_result(path, record)  # pyright: ignore[reportPrivateUsage]
+        wake.assert_called_once_with(self.staff_rows["recipient"].id)
         delivered, = self.relayed
         self.assertEqual((delivered.sender, delivered.text), ("detached-runs", text))
-        self.assertIn('"delivery": "sent:', path.read_text())
+        result, = [row for row in self.log() if row.get("key") == "detached-run:run" and row.get("kept_event") == "delivered"]
+        self.assertEqual(result["outcome"], "sent")
+        self.assertEqual(self.kept_entries(self.staff_rows["recipient"]), [])
 
     @contextmanager
     def spent_home_relay(self) -> Generator[None]:
