@@ -12724,11 +12724,18 @@ def drain_release_requests(folder: Path, owner_unit: str = "",
     notices: set[staff.StaffId] = set()
     for request in sorted(folder.glob("*.json"), key=lambda path: path.stat().st_mtime_ns):
         try:
-            args = cast(list[str], json.loads(request.read_text(encoding="utf-8")))
-            if (len(args) < 2 or args[0] not in ("deliver-kept", "release-producer-batch")
-                    or not all(isinstance(arg, str) for arg in cast(list[object], args))):
-                raise ValueError("invalid release request")
-            key = review_hold.BatchRecipientKey(args[1])
+            try:
+                raw: object = json.loads(request.read_text(encoding="utf-8"))
+                if not isinstance(raw, list) or not all(isinstance(arg, str) for arg in cast(list[object], raw)):
+                    raise ValueError("invalid release request")
+                args = cast(list[str], raw)
+                if len(args) < 2 or args[0] not in ("deliver-kept", "release-producer-batch"):
+                    raise ValueError("invalid release request")
+                key = review_hold.BatchRecipientKey(args[1])
+            except (ValueError, RecursionError) as error:
+                saved = request.rename(request.with_suffix(f".{uuid.uuid4().hex}.invalid"))
+                print(f"invalid release request saved at {saved}: {error}", file=sys.stderr)
+                continue
             request.unlink()
             if args[0] == "deliver-kept":
                 identity = staff.StaffId(key.value)
@@ -12795,13 +12802,17 @@ def run_release_worker(folder: Path, descriptor: int, owner_unit: str = "") -> i
                 else:
                     # Use the inbox timer if the system timer service is unavailable.
                     due = min(deadline, due if due is not None else math.inf)
-            timeout = idle_seconds if due is None else max(0.0, due - now().timestamp())
-            # The worker owns each retry until a system timer accepts it.
-            remaining = math.inf if retries else until - time.monotonic()
-            if remaining > 0 and selector.select(min(timeout, remaining)):
-                _ = os.read(wake.fileno(), 65536)
-                continue
-            if due is not None and (retries or time.monotonic() < until):
+            remaining = until - time.monotonic()
+            if remaining <= 0 and not retries and due is not None:
+                # The next notice can precede every delivery timer.
+                if review_hold.arm_kept_timer(min(notices, key=notices.__getitem__), due):
+                    due = None
+            if remaining > 0 or due is not None:
+                timeout = idle_seconds if due is None else max(0.0, due - now().timestamp())
+                if selector.select(min(timeout, remaining) if remaining > 0 else timeout):
+                    _ = os.read(wake.fileno(), 65536)
+                    continue
+            if due is not None:
                 for identity, deadline in tuple(retries.items()):
                     if deadline <= now().timestamp():
                         release_kept(identity, retries)
