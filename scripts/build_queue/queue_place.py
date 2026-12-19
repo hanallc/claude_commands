@@ -352,6 +352,71 @@ class QueuePlace:
                 f"{grant.reservation}\t{os.getpid()}\t{directory}\t{socket_path}\t{cpu_pool}")
         return child
 
+    def program_command(self, argv: Sequence[str], prefix: Sequence[str], holder_pid: int,
+                        holder_start: str) -> tuple[Path, list[str]]:
+        """Give the ownership record path and the command that publishes it and then runs argv."""
+        cleanup_program_starts(self.configuration)
+        directory = program_starts()
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        record = directory / (uuid.uuid4().hex + ".json")
+        wrapper = [sys.executable, str(Path(__file__).with_name("program_start.py").resolve())]
+        reservation = (startup.ScopeReservation.HELD if isinstance(self.reservation, HeldReservation)
+                       else startup.ScopeReservation.UNRESERVED)
+        command = ([*prefix, *wrapper, "--scope-start", *reservation.arguments(), str(self.sidecar), str(holder_pid),
+                    holder_start, str(record), *argv]
+                   if prefix else [*wrapper, "--program-start", str(record), str(holder_pid), holder_start, *argv])
+        return record, command
+
+    def wait_in_shell(self, argv: Sequence[str], pass_fds: Sequence[int]) -> None:
+        """Replace this holder with queue_place_wait.sh while the scoped program runs (List 2710).
+
+        Bash starts the program, samples its scope and waits for it, so no Python process stays during the run.
+        The holder keeps its pid, start time and command line, so the queue and the Kill route still know it.
+        Bash then runs queue_place.py --shell-wait-end, which stops the scope and releases the reservation.
+        Return with nothing started when the shell wait cannot run; the caller then uses popen.
+        """
+        if (sys.platform != "linux" or self.purpose != ProgramPurpose.BATCH
+                or not isinstance(self.reservation, HeldReservation) or isinstance(self.program, StartedProgram)
+                or os.environ.get("BUILDLOG_SCOPE") == "0" or (self.arguments and tuple(argv) != self.arguments)):
+            return
+        holder_pid = os.getpid()
+        holder_start = admission_records.process_start_time(holder_pid)
+        with redirect_stdout(sys.stderr):
+            prefix = probe_scope_prefix()
+        if holder_start is None or not prefix:
+            return
+        record, command = self.program_command(argv, prefix, holder_pid, holder_start)
+        reserved = admission_client.RESERVED_STEP_ENV
+        folder = self.sidecar.parent
+        program = ["setsid", "env", f"{reserved}={self.child_environment({})[reserved]}", *command]
+        state = {"record": str(record), "sidecar": str(self.sidecar), "peak_file": str(self.path.with_suffix(".max")),
+                 "wave_file": str(self.path.with_suffix(".wave")),
+                 "sample_seconds": str(self.configuration.program_sample_seconds),
+                 "wave_seconds": str(int(self.configuration.peak_wave_seconds))}
+        lines = [f"command=({shlex.join(program)})", *(f"{key}={shlex.quote(text)}" for key, text in state.items())]
+        _ = (folder / SHELL_WAIT_STATE).write_text("\n".join(lines) + "\n")
+        _ = (folder / SHELL_WAIT_GRANT).write_text(wire.encode_reply(self.reservation.grant))
+        environment = {**os.environ, "BASH_ENV": str(SHELL_WAIT_SCRIPT), SHELL_WAIT_FOLDER: str(folder),
+                       SHELL_WAIT_PYTHON: sys.executable}
+        _ = environment.pop("SHELLOPTS", None)
+        for descriptor in pass_fds:
+            os.set_inheritable(descriptor, True)
+        # Popen gives a program default SIGPIPE and SIGXFSZ; Bash cannot reset a signal that it starts with ignored.
+        handlers = {number: signal.signal(number, signal.SIG_DFL) for number in (signal.SIGPIPE, signal.SIGXFSZ)}
+        mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, cancellation.CANCELLATION_SIGNALS)
+        try:
+            # bash -s with BASH_ENV runs the wait file and keeps the queue_place.py command line.
+            os.execvpe("bash", ["bash", "-s", "--", str(Path(__file__).resolve()), "--", *argv], environment)
+        except OSError as error:
+            print(f"queue place: Bash wait not started ({error}); the wait stays in Python", file=sys.stderr)
+            _ = signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            for number, handler in handlers.items():
+                _ = signal.signal(number, handler)
+            for descriptor in pass_fds:
+                os.set_inheritable(descriptor, False)
+            (folder / SHELL_WAIT_STATE).unlink(missing_ok=True)
+            (folder / SHELL_WAIT_GRANT).unlink(missing_ok=True)
+
     def popen(self, argv: Sequence[str], **popen_arguments: Unpack[PopenArguments]) -> subprocess.Popen[bytes]:
         if sys.platform != "linux":
             raise QueuePlaceRefused("a queued program requires Linux")
@@ -376,16 +441,7 @@ class QueuePlace:
         holder_start = admission_records.process_start_time(holder_pid)
         if holder_start is None:
             raise QueuePlaceRefused("the queue place holder has no live process identity")
-        cleanup_program_starts(self.configuration)
-        directory = program_starts()
-        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        record = directory / (uuid.uuid4().hex + ".json")
-        wrapper = [sys.executable, str(Path(__file__).with_name("program_start.py").resolve())]
-        reservation = (startup.ScopeReservation.HELD if isinstance(self.reservation, HeldReservation)
-                       else startup.ScopeReservation.UNRESERVED)
-        command = ([*prefix, *wrapper, "--scope-start", *reservation.arguments(), str(self.sidecar), str(holder_pid),
-                    holder_start, str(record), *argv]
-                   if prefix else [*wrapper, "--program-start", str(record), str(holder_pid), holder_start, *argv])
+        record, command = self.program_command(argv, prefix, holder_pid, holder_start)
         with cancellation.defer_cleanup_signals():
             process = subprocess.Popen(command, **popen_arguments)
             stopped = threading.Event()
@@ -966,6 +1022,13 @@ class ShellArguments(argparse.Namespace):
 
 
 SHELL_ACTIONS = ("admit", "launch", "release")
+# The scoped cargo route waits in Bash (List 2710): QueuePlace.wait_in_shell writes these files in the place folder.
+SHELL_WAIT_SCRIPT = Path(__file__).resolve().with_name("queue_place_wait.sh")
+SHELL_WAIT_STATE = "shell-wait.state"
+SHELL_WAIT_GRANT = "shell-wait.grant"
+SHELL_WAIT_FOLDER = "QUEUE_PLACE_WAIT"
+SHELL_WAIT_PYTHON = "QUEUE_PLACE_PYTHON"
+SHELL_WAIT_END = "--shell-wait-end"
 
 
 def shell_arguments(argv: list[str]) -> ShellArguments:
@@ -1087,6 +1150,52 @@ def withdraw(argv: list[str]) -> int:
     return 0
 
 
+def shell_wait_end(argv: Sequence[str]) -> int:
+    """End a place that queue_place_wait.sh held: stop the scope, release the reservation, remove the folder.
+
+    argv is FOLDER CHILD KIND VALUE. KIND is status (VALUE is the program status), stopped (VALUE is INT, HUP or
+    TERM) or unstarted (the program ended before it published its ownership).
+    """
+    if len(argv) != 4 or not argv[1].isdecimal():
+        print(f"usage: queue_place.py {SHELL_WAIT_END} FOLDER CHILD KIND VALUE", file=sys.stderr)
+        return 2
+    folder, child, kind, value = Path(argv[0]), int(argv[1]), argv[2], argv[3]
+    status = 1
+    if kind == "status" and value.isdecimal():
+        status = int(value)
+    elif kind == "stopped" and value in ("INT", "HUP", "TERM"):
+        status = 128 + signal.Signals[f"SIG{value}"]
+    elif kind == "unstarted":
+        print("queue place: the program exited before it published its ownership", file=sys.stderr)
+    grant: wire.Admitted | None = None
+    try:
+        reply = wire.parse_reply((folder / SHELL_WAIT_GRANT).read_text())
+        grant = reply if isinstance(reply, wire.Admitted) else None
+        config = step_estimator.memory_config()
+        state = {key: shlex.split(text)[0] for key, _, text in
+                 (line.partition("=") for line in (folder / SHELL_WAIT_STATE).read_text().splitlines())
+                 if key in ("record", "sidecar")}
+        with cancellation.defer_cleanup_signals():
+            scope = Path(state["sidecar"]).read_text().strip()
+            if scope:
+                stop_scope(Path(scope), time.monotonic() + config.program_stop_seconds, config.program_sample_seconds)
+            if child:
+                try:
+                    _ = os.waitpid(child, 0)
+                except ChildProcessError:
+                    pass  # Bash has the status of a program that it saw end.
+            Path(state["record"]).unlink(missing_ok=True)
+    except (OSError, ValueError, KeyError, IndexError, conf.Unusable) as error:
+        print(f"queue place: {error}", file=sys.stderr)
+        status = 1
+    finally:
+        with cancellation.defer_cleanup_signals():
+            if grant is not None:
+                _ = release_place(grant.reservation, status, grant.cleanup_timing)
+            _ = build_folders.remove_build_folder(folder)
+    return status
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run a program in its queue place, withdraw a waiting run, or serve a shell step's admit, launch or release."""
     argv = sys.argv[1:] if argv is None else argv
@@ -1094,6 +1203,8 @@ def main(argv: list[str] | None = None) -> int:
         return withdraw(argv[1:])
     if argv[:1] == ["place-once"]:
         return place_once_main(argv[1:])
+    if argv[:1] == [SHELL_WAIT_END]:
+        return shell_wait_end(argv[1:])
     # A run that loaded queue_place.py before this change still calls these actions.
     if argv[:1] in (["--program-start"], ["--scope-start"]):
         return startup.main(argv)
@@ -1114,6 +1225,7 @@ def main(argv: list[str] | None = None) -> int:
         for fd in pass_fds:
             os.set_inheritable(fd, False)
         with queue_place(argv, Path.cwd()) as place:
+            place.wait_in_shell(argv, pass_fds)
             return place.popen(argv, pass_fds=pass_fds).wait()
     except (QueuePlaceRefused, OSError, ValueError) as error:
         print(f"queue place: {error}", file=sys.stderr)
