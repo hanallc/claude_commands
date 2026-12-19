@@ -19,6 +19,7 @@ from scripts.lib.checkout_test_support import (STANDALONE_TEST_STARTUP, WITHOUT_
                                               without_user_test_manager, write_stdlib_tool)
 from scripts.lib.python_startup import runtime_test_proof, sitecustomize as startup
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -26,7 +27,7 @@ MODULE_RUN = REPO / "scripts/test_times/module_run.py"
 CASE_LIMIT = 2
 LIMIT_LINE = (f"stopped at the {CASE_LIMIT}-second direct test limit. "
               "Run longer tests with copies.py run and gate.py --affected --module.")
-LIMIT_REQUEST = f"scope requested: {CASE_LIMIT}"
+LIMIT_REQUEST = f"scope requested: {CASE_LIMIT} 2147483648"
 FIXTURE_SCOPE = "claude-direct-test-" + "0" * 32 + ".scope"
 CALLER_REGISTRY_PIN = "/home/worker/.claude/config/models.conf"
 DIRECT_TEST_STARTUP = STANDALONE_TEST_STARTUP + """
@@ -44,7 +45,7 @@ if sys.platform == "linux":
 """
 LIMIT_FIXTURE = DIRECT_TEST_STARTUP + """
 startup._user_test_manager_available = lambda: True
-startup._adopt_direct_test_scope = lambda seconds: print(f"scope requested: {seconds}", flush=True)
+startup._adopt_direct_test_scope = lambda seconds, memory: print(f"scope requested: {seconds} {memory}", flush=True)
 """
 CASE = """
 import os, sys, unittest
@@ -161,6 +162,7 @@ class DirectTestLimitTests(unittest.TestCase):
         _ = (self.root / "direct_case.py").write_text(CASE)
         _ = (self.root / "two_cases.py").write_text(TWO_CASES)
         self.environment = direct_test_fixture_environment(self.root, seconds=CASE_LIMIT)
+        _ = write_config_fixture(self.root / "config/test_times.conf", "direct_test.memory_limit_mib=2048\n")
         self.environment["HOME"] = str(self.root / "home")
         hooks = self.root / "startup"
         hooks.mkdir()
@@ -184,6 +186,13 @@ class DirectTestLimitTests(unittest.TestCase):
 
     def test_plain_python_requests_the_direct_limit_before_the_test(self) -> None:
         self.assert_limit_before_fixture(self.run_case("test_long"))
+
+    @unittest.skipUnless(sys.platform == "linux", "Direct test scopes use Linux cgroups")
+    def test_scope_uses_the_configured_memory_in_bytes(self) -> None:
+        _ = write_config_fixture(self.root / "config/test_times.conf", "direct_test.memory_limit_mib=512\n")
+        result = self.run_case("test_short")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"scope requested: {CASE_LIMIT} 536870912", result.stdout.splitlines())
 
     def test_unittest_clears_the_inherited_registry_pin(self) -> None:
         self.environment["MODELS_CONFIG_FILE"] = CALLER_REGISTRY_PIN
@@ -717,7 +726,8 @@ unittest.TextTestRunner().run(Example("test_long"))
 
     def test_observer_requests_scope_deadline_and_reports_timeout(self) -> None:
         output, errors = io.StringIO(), io.StringIO()
-        with (mock.patch.object(runtime_test_proof, "process_cgroup", return_value="/user.slice/fixture.slice/test.service"),
+        with (mock.patch.object(startup, "_CGROUP_ROOT", str(self.root)),
+              mock.patch.object(runtime_test_proof, "process_cgroup", return_value="/user.slice/fixture.slice/test.service"),
               mock.patch.object(startup, "_start_transient_unit") as start,
               mock.patch.object(subprocess, "run") as run,
               mock.patch("secrets.token_hex", return_value="0" * 32),
@@ -726,12 +736,13 @@ unittest.TextTestRunner().run(Example("test_long"))
               mock.patch.object(os, "dup", return_value=12),
               mock.patch.object(os, "close"),
               contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors)):
-            startup._observe_direct_test(os.getpid(), CASE_LIMIT)  # pyright: ignore[reportPrivateUsage]
+            startup._observe_direct_test(os.getpid(), CASE_LIMIT, 2**31)  # pyright: ignore[reportPrivateUsage]
         start.assert_called_once_with(FIXTURE_SCOPE, (
             ("PIDFDs", "ah", "1", "12"),
             ("Slice", "s", "fixture.slice"),
             ("RuntimeMaxUSec", "t", str(CASE_LIMIT * 1_000_000)),
             ("KillSignal", "i", str(signal.SIGKILL.value)),
+            ("MemoryMax", "t", "2147483648"),
         ), (12,))
         run.assert_called_once_with(["systemctl", "--user", "start", "--", FIXTURE_SCOPE], check=True)
         settle.assert_called_once_with(FIXTURE_SCOPE)
@@ -739,12 +750,21 @@ unittest.TextTestRunner().run(Example("test_long"))
         self.assertEqual(errors.getvalue(), LIMIT_LINE + "\n")
 
     def test_observer_keeps_the_lowest_memory_limits_below_the_slice(self) -> None:
+        for caller, inner, expected in (("max", "max", "2147483648"),
+                                        ("8589934592", "max", "2147483648"),
+                                        ("1073741824", "3000000000", "1073741824"),
+                                        ("1073741824", "805306368", "805306368")):
+            with self.subTest(caller=caller):
+                self.assert_scope_memory(caller, inner, expected)
+
+    def assert_scope_memory(self, caller: str, inner: str, expected: str) -> None:
         cgroup = "/user.slice/fixture.slice/outer.scope/inner"
         limits = {
             "user.slice/fixture.slice": {"memory.max": "1000"},
-            "user.slice/fixture.slice/outer.scope": {"memory.max": "2147483648", "memory.high": "max",
+            "user.slice/fixture.slice/outer.scope": {"memory.max": caller, "memory.high": "max",
                                                      "memory.swap.max": "0"},
-            "user.slice/fixture.slice/outer.scope/inner": {"memory.max": "3000000000", "memory.swap.max": "max"},
+            "user.slice/fixture.slice/outer.scope/inner": {"memory.max": inner, "memory.high": "536870912",
+                                                           "memory.swap.max": "max"},
         }
         with tempfile.TemporaryDirectory() as root:
             for folder, files in limits.items():
@@ -761,13 +781,13 @@ unittest.TextTestRunner().run(Example("test_long"))
                   mock.patch.object(os, "dup", return_value=12),
                   mock.patch.object(os, "close"),
                   contextlib.redirect_stdout(io.StringIO())):
-                startup._observe_direct_test(os.getpid(), CASE_LIMIT)  # pyright: ignore[reportPrivateUsage]
-        # The slice stays above the scope, so its limit is not copied; "max" sets no property.
+                startup._observe_direct_test(os.getpid(), CASE_LIMIT, 2**31)  # pyright: ignore[reportPrivateUsage]
         start.assert_called_once_with(FIXTURE_SCOPE, (
             ("PIDFDs", "ah", "1", "12"),
             ("Slice", "s", "fixture.slice"),
             ("RuntimeMaxUSec", "t", str(CASE_LIMIT * 1_000_000)),
             ("KillSignal", "i", str(signal.SIGKILL.value)),
-            ("MemoryMax", "t", "2147483648"),
+            ("MemoryMax", "t", expected),
+            ("MemoryHigh", "t", "536870912"),
             ("MemorySwapMax", "t", "0"),
         ), (12,))
