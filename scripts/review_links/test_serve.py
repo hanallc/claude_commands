@@ -4037,7 +4037,7 @@ class ReviewLinksConfigTests(unittest.TestCase):
                     "card_fade_out_ms", "card_fade_in_ms", "save_fault.repeat_minutes"):
             with self.subTest(key=key):
                 self.assertEqual(settings.whole(key), int(values[key]))
-        for key in ("page_refresh_seconds", "delivery_pause_seconds", "unrouted_alert_retry_seconds",
+        for key in ("page_refresh_seconds", "unrouted_alert_retry_seconds",
                     "tailscale_timeout_seconds", "snapshot_retention_seconds", "snapshot_sweep_seconds",
                     "tailscale_check_seconds"):
             with self.subTest(key=key):

@@ -1271,18 +1271,14 @@ def release_group(group_id: str, *, refused: bool = False) -> None:
         ended = groups[group_id].step is merge_group_record.Step.DONE
         waiting = {_target(row)[0] for row in items if _ready(row)}
     if ended:
-        # The run of this group tells its own merge unit; the other merge units hear only from this notice.
+        # The group run already tells its own merge unit.
         wake_merge_units(waiting, f"group {group_id} ended", skip=group.pinned.production)
 
 
 def wake_merge_units(destinations: Collection[str], reason: str, *, skip: str = "") -> None:
-    """Tell each merge unit that serves a destination with waiting rows to claim them.
-
-    Without this notice, a row added during another group, or rows freed at the end of another unit's group,
-    wait until someone messages the merge unit. The merge unit of skip, and a merge unit that
-    makes the change itself, get no notice.
-    """
-    for member, waiting in _merge_units_to_wake(destinations, skip=skip).items():
+    """Wake the unit that claims groups for the line once for all waiting destinations."""
+    waiting = sorted(set(destinations) - {"", skip})
+    if waiting and (member := _merge_unit_to_wake(skip=skip)):
         send_merge_wake(member, f"merge line: {reason}. Rows wait for {', '.join(waiting)}. "
                         + "If no group of yours runs, run take-bump, then claim-group.")
 
@@ -1293,42 +1289,38 @@ def wake_published(production: str, branch: str, group_id: str, tip: str) -> Non
     A group that another merge unit claimed published to cargo-liner-merges-integration, and the CI and land of
     that branch started 54 minutes late (List 2467, Dec 14). A merge unit that publishes itself gets no notice.
     """
-    for member in _merge_units_to_wake((production,)):
+    if production and (member := _merge_unit_to_wake(published=production)):
         send_merge_wake(member, f"merge line: group {group_id} published {tip[:10]} to {branch} of {production}. "
                         + "Run the CI and land of that branch.", key=f"merge-published-{member}")
 
 
-def _merge_units_to_wake(destinations: Collection[str], *, skip: str = "") -> dict[staff.StaffId, list[str]]:
-    """The merge units of the destinations, each with its destinations, less the unit of skip and the caller.
-
-    With no staff record there is no merge unit to tell. A failure prints one line and never stops the queue change.
-    """
+def _merge_unit_to_wake(*, published: str = "", skip: str = "") -> staff.StaffId | None:
+    """Route claims to the line owner and branch publication to the destination."""
     unreadable = (CheckpointRefusal, OSError, ValueError, LookupError, staff.StaffRefused)
     try:
         record = staff.snapshot()
+        identity = staff.caller_identity()
+        caller = record.by_current_session(identity) if identity else None
+        with staff.supplied_snapshot(record):
+            if published:
+                unit = merge_unit_of(published, record)
+            else:
+                # The parent of the configured land unit owns the line.
+                configured = land_runs.merge_unit(members=record)
+                owner = record.parent_of(configured) if configured else None
+                unit = staff.serving_merge_unit(owner.id, record) if owner else None
+            if unit is None or (caller and caller.id == unit.id):
+                return None
+            try:
+                skipped = merge_unit_of(skip, record) if skip else None
+            except unreadable:
+                skipped = None
+            return None if skipped and skipped.id == unit.id else unit.id
     except staff.StaffAbsent:
-        return {}
+        return None
     except unreadable as error:
         print(f"land_queue: no merge wake: {error}", file=sys.stderr)
-        return {}
-
-    served: dict[staff.StaffId, list[str]] = {}
-    identity = staff.caller_identity()
-    caller = record.by_current_session(identity) if identity else None
-    with staff.supplied_snapshot(record):
-        try:
-            skipped = merge_unit_of(skip, record) if skip else None
-        except unreadable:
-            skipped = None
-        for destination in sorted(name for name in destinations if name and name != skip):
-            try:
-                unit = merge_unit_of(destination, record)
-            except unreadable as error:
-                print(f"land_queue: no merge wake for {destination}: {error}", file=sys.stderr)
-                continue
-            if unit is not None and unit.id not in {skipped.id if skipped else None, caller.id if caller else None}:
-                served.setdefault(unit.id, []).append(destination)
-    return served
+        return None
 
 
 def merge_unit_of(destination: str, record: staff.StaffSnapshot) -> staff.StaffRow | None:
