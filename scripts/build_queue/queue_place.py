@@ -585,7 +585,7 @@ def refreshed_placement(request: wire.PlacementRequest, local: wire.LocalAdmissi
     refreshed = admission_client.step_request(list(local.argv), local.cwd, wire.Owner(request.owner.pid, request.owner.start_time),
                                               request.since, local.sidecar, request.episode, profile, run=request.run)
     return replace(request, profile=refreshed.profile,
-                   local=replace(local_context(refreshed), trace_sampling=local.trace_sampling))
+                   local=replace(local_context(refreshed), trace_sampling=local.trace_sampling, admit_only=local.admit_only))
 
 
 def wait_for_placement(request: wire.PlacementRequest, cancel_reason: str, *,
@@ -1233,9 +1233,10 @@ def local_placement_request(local: wire.AdmitRequest, repo: Path) -> wire.Placem
     if not candidates:
         raise QueuePlaceRefused("build_targets.conf names no local target")
     owner = placement.SubmittingOwner(store.host_name(), local.owner.pid, local.owner.start_time)
+    # The request is the check-once form of an admit: the queue gives it only this machine (L5641).
     return wire.PlacementRequest(local.episode, owner, local.since, local.profile,
                                  replace(constraints, candidates=candidates), identity=local.identity, run=local.run,
-                                 local=local_context(local), plan=local.plan)
+                                 local=replace(local_context(local), admit_only=True), plan=local.plan)
 
 
 def shell_route(argv: Sequence[str]) -> bool:

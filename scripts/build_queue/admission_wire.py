@@ -704,6 +704,9 @@ class LocalAdmissionContext:
     token_back_at: float = 0.0
     trace_sampling: TraceSampling = field(default=ScopeTraceSampling(), kw_only=True)
     memory_kill_retry: bool = field(default=False, kw_only=True)
+    # The check-once admit of a cargo wrapper step (List 2710 phase 5). It replaces an AdmitRequest, so the queue
+    # gives it only the local machine, as it gives an AdmitRequest (L5641).
+    admit_only: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -1048,6 +1051,9 @@ def _write_wire_record(value: object) -> object:
     # An older reader has no retry mark; a first attempt leaves it out (List 888).
     if record.get("kind") in ("AdmitRequest", "LocalAdmissionContext") and record.get("memory_kill_retry") is False:
         del record["memory_kill_retry"]
+    # An older reader has no admit mark; a placement that is not an admit leaves it out (L5641).
+    if record.get("kind") == "LocalAdmissionContext" and record.get("admit_only") is False:
+        del record["admit_only"]
     if record.get("kind") == "ConsumePermission" and record.get("guest_proof_required") is False:
         del record["guest_proof_required"]
     if record.get("kind") == "CloudPlace" and record.get("group") == codec.snapshot_value(NO_CLOUD_GROUP):

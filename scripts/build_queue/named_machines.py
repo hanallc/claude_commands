@@ -19,7 +19,7 @@ from pathlib import Path
 import re
 
 from scripts.agents import detached_run_record, worker_lifecycle
-from scripts.build_queue import admission_wire as wire
+from scripts.build_queue import admission_records, admission_wire as wire
 from scripts.build_queue import placement
 from scripts.build_targets import target_config
 from scripts.lib.session_paths import sessions_directory
@@ -123,6 +123,9 @@ def field_route(request: wire.PlacementRequest) -> target_config.StepRoute:
         # The queue kept only the Linux machines; when the local machine is the only one, the step keeps the local
         # route and its reason, so another unit's natedev hold does not stop it (L2602 part a).
         return target_config.LocalRequired(target_config.LINUX_ONLY_LOCAL_REASON)
+    if admit_only(request):
+        # An admit shows the route that an AdmitRequest shows: no new text (L5641).
+        return admission_records.DIRECT_CARGO
     if writes_tree(request):
         return target_config.WRITES_TREE
     if "macos" in request.identity.facts:
@@ -153,6 +156,16 @@ def unreadable_refusal(why: str, role: NotProducer) -> str:
 def writes_tree(request: wire.PlacementRequest) -> bool:
     """True when the step writes the tree (cargo fmt, a --fix repair): it runs on natedev, also in a pinned run."""
     return "tree-write" in request.identity.facts and target_config.command_writes_tree(request.constraints.command)
+
+
+def admit_only(request: wire.PlacementRequest) -> bool:
+    """True for the check-once admit of a cargo wrapper step: an admit is a request of a process on its own machine.
+
+    The wait of the step can run only a local grant, as for the AdmitRequest that it replaces (L5641). No caller names
+    a machine: the request kind gives the local machine.
+    """
+    return (isinstance(request.local, wire.LocalAdmissionContext) and request.local.admit_only
+            and request.identity.gate_targets is None)
 
 
 def local_machine() -> str:
