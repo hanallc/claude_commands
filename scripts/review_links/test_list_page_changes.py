@@ -957,8 +957,7 @@ class ListPageTests(ListPageFixture):
             self.assertEqual(reply['reply_pill'], '')
             self.assertEqual(reply.get('change_answer_time'), float(stamp[1]))
 
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_closed_item_with_an_open_agent_question_counts_only_in_answered(self) -> None:
+    def item_with_open_agent_question(self) -> list_records.ListItem:
         item = self.add('Check the window')
         prompt = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, f'question/{OWNER.id}/window.md',
             'initial', list_exchange.Direction.QUESTION_TO_NATE, 'Which width?', NOW, OWNER.id, list_exchange.Nate.USER,
@@ -966,6 +965,33 @@ class ListPageTests(ListPageFixture):
         with the_list.lock_exchange_source(prompt.source_key) as source:
             _ = the_list.file_exchanges(source, (prompt,), prompt.question,
                 linked=list_destination.ListDestination(MORTY.id, item.number), owner=OWNER.id, members=staff.snapshot())
+        return list_records.load(MORTY.id, item.id)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_open_agent_question_with_an_unread_reply_counts_only_in_questions(self) -> None:
+        # List 2425. Item 2900 had an unread reply and still needed an answer from nate.
+        item = self.item_with_open_agent_question()
+        _, page, status = self.linked_change_records(item)
+        with patch.object(change_review, '_commit'), self.studio_review_server() as origin:
+            self.seed_old_change_ask(page, status, 'C1', 'Does the window stay open?')
+            self.answer_linked_change(page, status, 'C1', 'The window stays open.')
+            markup = without_scripts(list_page.render(status.root, include_counts=False, status=status,
+                                                      query='show=question').decode())
+            self.open_studio_review_fixture(origin, '?show=question')
+            self.studio_review_check(r"""
+ const item=row(1),data=item.dataset;
+ check(data.agentQuestion==='true' && data.replyChip==='answered' && !data.conversationChip,'Item 2900 has both replies pending.');
+ check(!item.hidden && document.querySelector('#filter-show-question').dataset.filterCount==='1','Questions shows the item once.');
+ const answered=document.querySelector('#filter-show-answered');
+ answered.click();await paint();
+ check(item.hidden && answered.dataset.filterCount==='0','Answered excludes the item.');
+""")
+            self.assertRegex(markup, r'data-filter-value="question"[^>]*data-filter-count="1"')
+            self.assertRegex(markup, r'data-filter-value="answered"[^>]*data-filter-count="0"')
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_closed_item_with_an_open_agent_question_counts_only_in_answered(self) -> None:
+        item = self.item_with_open_agent_question()
         _, page, status = self.linked_change_records(item)
         with (patch.object(change_review, '_commit'),
               patch.object(settings_page, 'studio_shows_closed', return_value=False),
