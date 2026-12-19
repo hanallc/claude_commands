@@ -1881,9 +1881,10 @@ class ListPageTests(ListPageFixture):
         self.file_answered_studio_question()
         _ = staff.move_duty(staff.Duty.SAVE_FAULTS, MORTY.id)
         _ = write_config_fixture(conf.path('accounts'))
-        with (self.studio_review_server() as origin,
-              patch.object(change_page, "send_to_staff", return_value="sent"),
-              patch.object(review_save_bug, "_send", return_value="sent to morty") as send_alert):
+        # Keep both mocks until the server joins the request threads that finish delivery after the reply.
+        with (patch.object(change_page, "send_to_staff", return_value="sent"),
+              patch.object(review_save_bug, "_send", return_value="sent to morty") as send_alert,
+              self.studio_review_server() as origin):
             self.open_studio_review_fixture(origin)
             self.studio_review_check(r"""
  const item=row(1);
