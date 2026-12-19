@@ -15,7 +15,6 @@ from multiprocessing.context import SpawnProcess
 import os
 from pathlib import Path
 import posixpath
-import shutil
 import signal
 import subprocess
 import sqlite3
@@ -354,36 +353,22 @@ class AffectedModulesTests(unittest.TestCase):
         self.base: affected.CertifiedBase = affected.CertifiedBase("", "")
         self.modules: list[Path] = []
 
-    seed: ClassVar[Path]
-    seed_commit: ClassVar[str]
-
-    @classmethod
-    @override
-    def setUpClass(cls) -> None:
-        cls.seed = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="affected-seed-")))
-        builder = cls()
-        builder.repo = cls.seed
-        _ = builder.git("init", "-b", "main")
-        _ = builder.git("config", "maintenance.auto", "false")
-        _ = builder.git("config", "user.name", "Selection Fixture")
-        _ = builder.git("config", "user.email", "fixture@example.invalid")
-        builder.set_gate_config()
-        builder.write(".gitignore", "__pycache__/\n")
-        # Ten unrelated modules distinguish direct selection from a full selection.
-        for index in range(10):
-            builder.add_test(f"other/test_unrelated_{index}.py", "VALUE = 1\n")
-        cls.seed_commit = builder.commit()
-
     @override
     def setUp(self) -> None:
         self.repo = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="affected-test-")))
-        _ = shutil.copytree(self.seed, self.repo, dirs_exist_ok=True)
-        self.modules = sorted((self.repo / "scripts/other").glob("test_*.py"))
+        _ = self.git("init", "-b", "main")
+        _ = self.git("config", "maintenance.auto", "false")
+        _ = self.git("config", "user.name", "Selection Fixture")
+        _ = self.git("config", "user.email", "fixture@example.invalid")
+        self.set_gate_config()
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(self.repo / ".git/test-config")})))
         self.write(".git/test-config/buildlog.conf", (Path(__file__).resolve().parents[2] / "config/buildlog.conf").read_text())
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"BUILDLOG_DIR": str(self.repo / ".git/buildlog")})))
-        self.base = affected.CertifiedBase(self.seed_commit, datetime.now(UTC).isoformat())
-        self.record_configs({})
+        self.write(".gitignore", "__pycache__/\n")
+        # Ten unrelated modules distinguish direct selection from a full selection.
+        for index in range(10):
+            self.add_test(f"other/test_unrelated_{index}.py", "VALUE = 1\n")
+        self.certify()
 
     def git(self, *arguments: str) -> str:
         result = subprocess.run(["git", "-C", str(self.repo), *arguments],

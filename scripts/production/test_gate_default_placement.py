@@ -15,7 +15,7 @@ import sys
 from tempfile import TemporaryDirectory
 from textwrap import dedent
 from time import monotonic
-from typing import ClassVar, cast, override
+from typing import cast
 import unittest
 from unittest import mock
 
@@ -145,17 +145,6 @@ MEMORY_ROOT = '/dev/shm'
 
 
 class GateDefaultPlacementTests(unittest.TestCase):
-    nightly_seed: ClassVar[Path]
-    nightly_commit: ClassVar[str]
-
-    @classmethod
-    @override
-    def setUpClass(cls) -> None:
-        cls.nightly_seed = Path(cls.enterClassContext(TemporaryDirectory()))
-        environment = fixture_git_environment(cls.nightly_seed)
-        _ = subprocess.run(["git", "init", "-q", str(cls.nightly_seed)], check=True, env=environment)
-        cls.nightly_commit = commit_repository(cls.nightly_seed, "Nightly checkout", allow_empty=True, env=environment)
-
     def test_sigterm_releases_each_direct_placement_after_owner_exit(self) -> None:
         repository = Path(__file__).resolve().parents[2]
         # Allow eight minimum pass gaps. The idle pass interval is five seconds.
@@ -1121,8 +1110,9 @@ class GateDefaultPlacementTests(unittest.TestCase):
     def test_nightly_keeps_placement_status_through_cleanup(self) -> None:
         with TemporaryDirectory() as directory:
             repo = Path(directory)
-            _ = shutil.copytree(self.nightly_seed, repo, dirs_exist_ok=True)
-            commit = self.nightly_commit
+            environment = fixture_git_environment(repo)
+            _ = subprocess.run(['git', 'init', '-q', directory], check=True, env=environment)
+            commit = commit_repository(repo, 'Nightly checkout', allow_empty=True, env=environment)
             _ = gate.checked_git(repo, 'update-ref', 'refs/remotes/origin/main', commit)
             write_nightly_child_fixture(repo)
             arguments = ['--nightly', '--merge-branch', 'main', '--unit', 'fixture', '--repo', directory]
@@ -1236,9 +1226,9 @@ class GateDefaultPlacementTests(unittest.TestCase):
     def check_nightly_child_refusal(self, *, interrupt: bool) -> None:
         with TemporaryDirectory() as directory:
             repo = Path(directory).resolve()
-            _ = shutil.copytree(self.nightly_seed, repo, dirs_exist_ok=True)
             environment = fixture_git_environment(repo)
-            commit = self.nightly_commit
+            _ = subprocess.run(["git", "init", "-q", directory], check=True, env=environment)
+            commit = commit_repository(repo, "Nightly checkout", allow_empty=True, env=environment)
             _ = subprocess.run(["git", "-C", directory, "update-ref", "refs/remotes/origin/main", commit],
                                check=True, env=environment)
             write_nightly_child_fixture(repo)

@@ -14,7 +14,7 @@ from dataclasses import replace
 from functools import cached_property
 from datetime import datetime
 from pathlib import Path
-from typing import ClassVar, cast, final, override
+from typing import cast, final, override
 from unittest import mock
 from uuid import uuid4
 
@@ -34,7 +34,6 @@ from scripts.agents import pane_record, remote, shutdown, stop_resume
 
 
 class DemoteShowrunnerTests(StaffTestCase):
-    repo_seed: ClassVar[Path | None] = None
     parent_name: str = "cargo-liner"
     child_name: str = "cargo-liner-style"
     child_branch: str = "cargo-liner-style"
@@ -100,28 +99,21 @@ class DemoteShowrunnerTests(StaffTestCase):
         create_staff_launch_claude_account("claude2", "showrunner-fixture@example.invalid")
         set_fixture_test_route(home, claude="claude2", codex="codex1")
         self.checkout = self.root / "parent"
+        self.checkout.mkdir()
         self.child_tree = self.root / self.child_branch
         self.doc = self.checkout / "production.md"
         self.child_doc = self.checkout / "child.md"
         self.plan = self.checkout / self.plan_relative
-        cls = type(self)
-        if cls.repo_seed is None:
-            self.plan.parent.mkdir(parents=True, exist_ok=True)
-            for args in (("init", "-q", "-b", "main"), ("config", "user.email", "test@example.invalid"),
-                         ("config", "user.name", "test"), ("config", "commit.gpgsign", "false")):
-                _ = self.git(*args)
-            for path, text in ((self.doc, self.document()),
-                               (self.child_doc, self.document(self.child_branch) +
-                                ("- **Kind:** style\n" if self.style else "")), (self.plan, "# Unit plan\n")):
-                write_text_atomic(path, text)
-            _ = self.git("add", ".")
-            _ = self.git("commit", "-q", "-m", "fixture")
-            seed = Path(cls.enterClassContext(tempfile.TemporaryDirectory())) / "seed"
-            _ = shutil.copytree(self.checkout, seed)
-            cls.repo_seed = seed
-            cls.addClassCleanup(setattr, cls, "repo_seed", None)
-        else:
-            _ = shutil.copytree(cls.repo_seed, self.checkout)
+        self.plan.parent.mkdir(parents=True, exist_ok=True)
+        for args in (("init", "-q", "-b", "main"), ("config", "user.email", "test@example.invalid"),
+                     ("config", "user.name", "test"), ("config", "commit.gpgsign", "false")):
+            _ = self.git(*args)
+        for path, text in ((self.doc, self.document()),
+                           (self.child_doc, self.document(self.child_branch) +
+                            ("- **Kind:** style\n" if self.style else "")), (self.plan, "# Unit plan\n")):
+            write_text_atomic(path, text)
+        _ = self.git("add", ".")
+        _ = self.git("commit", "-q", "-m", "fixture")
         _ = self.git("worktree", "add", "-q", "-b", self.child_branch, str(self.child_tree))
         self.plan = self.child_tree / self.plan_relative
         self.child_doc = self.child_tree / "child.md"
