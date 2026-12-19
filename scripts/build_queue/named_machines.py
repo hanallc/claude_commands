@@ -124,7 +124,7 @@ def field_route(request: wire.PlacementRequest) -> target_config.StepRoute:
         # route and its reason, so another unit's natedev hold does not stop it (L2602 part a).
         return target_config.LocalRequired(target_config.LINUX_ONLY_LOCAL_REASON)
     if admit_only(request):
-        # An admit shows the route that an AdmitRequest shows (L5641, bob 03:13: no new text).
+        # An admit shows the route that an AdmitRequest shows: no new text (L5641).
         return admission_records.DIRECT_CARGO
     if writes_tree(request):
         return target_config.WRITES_TREE
