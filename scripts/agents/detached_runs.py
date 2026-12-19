@@ -2473,15 +2473,15 @@ def _cut_line(line: str) -> str:
 
 
 def _tail(path: Path, count: int, budget: int) -> list[str]:
-    """Keep the latest lines within the message budget. Collapse repeated memory waits."""
+    """Keep the latest lines within the message budget. Collapse repeated queue waits."""
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return []
     collapsed: list[str] = []
     for line in lines:
-        if (collapsed and line.startswith("still waiting for memory")
-                and collapsed[-1].startswith("still waiting for memory")):
+        if (collapsed and line.startswith("still waiting for ")
+                and collapsed[-1].startswith("still waiting for ")):
             collapsed[-1] = line
         else:
             collapsed.append(line)
