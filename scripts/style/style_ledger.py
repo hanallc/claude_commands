@@ -6420,7 +6420,7 @@ class Ledger:
                 except (OSError, ValueError) as error:
                     raise _HolderReleaseCheckRefused(f"ticket {ticket}: {error}") from error
                 checked.add(directory)
-            holders = phase_reservation.phase_claim_holders(checked, unit, self._reported_missing_holders)
+            holders = phase_reservation.phase_claim_holders(self.repo, checked, unit, self._reported_missing_holders)
             if self._has_berth_table("ticket_berth_claims"):
                 exact = cast(list[tuple[object, str, str | None]], self._connection.execute(
                     "SELECT c.reservation,c.worktree,t.state FROM ticket_berth_claims c LEFT JOIN tickets t ON t.id=c.ticket "
