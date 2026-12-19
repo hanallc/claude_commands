@@ -1842,6 +1842,18 @@ def words_delivery_result(outcome: change_page.DeliveryOutcome) -> dict[str, obj
     return {"words_receipt": True, "words_delivery": state, **held_delivery_result(outcome)}
 
 
+def with_saved_link(content: bytes, target: str) -> bytes:
+    """Only the top window follows a saved link. A frame keeps the original content."""
+    if not target:
+        return content
+    script = (f'<script data-saved-link="{html.escape(target, quote=True)}">'
+              + 'if(window.top === window) location.replace(document.currentScript.dataset.savedLink);'
+              + '</script>').encode()
+    if b'<head>' in content:
+        return content.replace(b'<head>', b'<head>' + script, 1)
+    return script + content
+
+
 class ReviewLinksHandler(SimpleHTTPRequestHandler):
     """Serve regular files within the snapshot root, without directory indexes."""
 
@@ -1877,7 +1889,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return None
         if route.path == f"/{change_page.CONSOLE_FOLDER}/":
             fields = parse_qs(route.query)
-            if (self.is_document_navigation() and fields.get("page") == ["studio"]
+            saved_link = ""
+            if (self.may_open_document() and fields.get("page") == ["studio"]
                     and len(fields.get("at.studio", [])) == 1):
                 place = fields["at.studio"][0]
                 if place.startswith(list_page.STUDIO_CARD_PATH + "?"):
@@ -1887,8 +1900,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         if url:
                             saved = [(key, url if key == "at.studio" else value)
                                      for key, value in parse_qsl(route.query, keep_blank_values=True)]
-                            self.redirect(f"{route.path}?{urlencode(saved)}")
-                            return None
+                            saved_link = f"{route.path}?{urlencode(saved)}"
+                            if self.is_document_navigation():
+                                self.redirect(saved_link)
+                                return None
             if fields.get("page") == ["delivered"]:
                 saved = [(key, value) for key, value in parse_qsl(route.query, keep_blank_values=True)
                          if key not in ("page", "at.delivered", "at.studio")]
@@ -1899,7 +1914,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 with server.list_store_access(), server.staff_read_scope():
                     rebuilds = (console.UnavailablePage() if server.mode is ServerMode.LIST_FIXTURE
                                 else console.read_rebuilds())
-                    content = console.render(server.console_pages(), rebuilds)
+                    content = with_saved_link(console.render(server.console_pages(), rebuilds), saved_link)
             except (OSError, ValueError, ImportError) as error:
                 print(f"review-links console: {error}", file=sys.stderr)
                 self.html_response(503, change_page.document("<p>The console is not available.</p>"))
@@ -2070,7 +2085,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             started = time.monotonic()
             key = fields.get('body', [route.path])[0]
             status = 200
-            version = location = ""
+            version = location = saved_link = ""
             content = prepared = b""
             cache_gzip = False
             media = "text/html; charset=utf-8"
@@ -2091,13 +2106,16 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     include_done_link = 'body' not in fields or fields.get('view') == ['card']
                     allow_shown_id = 'jump' not in fields and 'item' in fields and fields.get('item-kind') == ['id']
                     if item and fields.get('from') != ['studio-question']:
-                        if self.is_document_navigation():
-                            location = snapshot.saved_item_url(item)
-                        if not location:
+                        if self.may_open_document():
+                            saved_link = snapshot.saved_item_url(item)
+                            if self.is_document_navigation():
+                                location = saved_link
+                        if not saved_link:
                             location = snapshot.filed_item_url(
                                 root, item, include_done=include_done_link, allow_shown_id=allow_shown_id)
-                        if not location and 'body' not in fields and change_page.change_review.split_row_key(item) is not None:
-                            location = review_page.card_url(item)
+                            if (not location and 'body' not in fields
+                                    and change_page.change_review.split_row_key(item) is not None):
+                                location = review_page.card_url(item)
                 if filed is None and not location:
                     if 'body' in fields:
                         view = (review_page.ReviewBodyView.CARD if fields.get('view') == ['card']
@@ -2152,7 +2170,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             elif location:
                 self.redirect(location)
             else:
-                self.send_detail(key, content, started, status=status, version=version, content_type=media,
+                self.send_detail(key, with_saved_link(content, saved_link), started, status=status,
+                                 version=version, content_type=media,
                                  prepared=prepared, cache_gzip=cache_gzip)
             return None
         if route.path in LIST_ACTION_PATHS:
@@ -2436,6 +2455,18 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def is_document_navigation(self) -> bool:
         return (self.headers.get("Sec-Fetch-Dest") == "document"
                 and self.headers.get("Sec-Fetch-Mode") == "navigate")
+
+    def accepts_html_without_metadata(self) -> bool:
+        # Plain HTTP can omit both fetch headers. A frame also accepts HTML.
+        return ("Sec-Fetch-Dest" not in self.headers and "Sec-Fetch-Mode" not in self.headers
+                and any(part.partition(";")[0].strip().lower() == "text/html"
+                        for part in self.headers.get("Accept", "").split(",")))
+
+    def is_page_load(self) -> bool:
+        return self.headers.get("Sec-Fetch-Mode") == "navigate" or self.accepts_html_without_metadata()
+
+    def may_open_document(self) -> bool:
+        return self.is_document_navigation() or self.accepts_html_without_metadata()
 
     def redirect(self, location: str) -> None:
         self.send_response(303)
@@ -3672,9 +3703,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         try:
             if (route.path == review_page.ATTACHMENT_PATH and fields.keys() in ({"key"}, {"key", "id"})
                     and all(len(values) == 1 for values in fields.values())
-                    and self.is_document_navigation()
-                    and (url := server.review_cache.get().saved_item_url(fields["key"][0], attachment=True))):
-                self.redirect(url)
+                    and self.may_open_document()
+                    and (url := server.review_cache.get().saved_item_url(fields["key"][0]))):
+                if self.is_document_navigation():
+                    self.redirect(url)
+                else:
+                    # A frame displays the image. Its image request does not accept HTML.
+                    image = f'<img src="{html.escape(self.path, quote=True)}" alt="Review attachment">'
+                    self.html_response(200, with_saved_link(change_page.document(image, "Review attachment"), url))
                 return None
             if (set(fields) - {"list-copy"} != {"key", "id"}
                     or any(len(values) != 1 for values in fields.values())):
@@ -3754,12 +3790,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         version = ""
         status = 200
         media = "text/html; charset=utf-8"
+        saved_link = ""
         try:
             snapshot = server.review_cache.get()
-            if (item is None and list_copy is None and list_item is None
-                    and self.is_document_navigation() and (url := snapshot.saved_item_url(key))):
-                self.redirect(url)
-                return
+            if item is None and list_copy is None and list_item is None and self.may_open_document():
+                saved_link = snapshot.saved_item_url(key)
+                if saved_link and self.is_document_navigation():
+                    self.redirect(saved_link)
+                    return
             version = snapshot.version
             with server.list_store_access() if item is not None or (list_copy is not None and list_item) else nullcontext():
                 if item is not None:
@@ -3794,6 +3832,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             else:
                 body = json.dumps({"reason": "The card is not available."}).encode()
                 media = "application/json; charset=utf-8"
+        if media.startswith("text/html"):
+            body = with_saved_link(body, saved_link)
         self.send_detail(key, body, started, version=version, status=status, content_type=media)
 
     def list_document(self, path: str, query: str) -> None:
@@ -3916,7 +3956,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         content = self.studio_picture_deletes(page.body)
         # A page refresh reads the keys from the header, so only a navigation compresses the page again.
-        if self.headers.get("Sec-Fetch-Mode") == "navigate":
+        if self.is_page_load():
             content = self.with_delivered_seen(content, seen)
         prepared = page.gzip_body if content is page.body else b""
         self.encoded_response(200, content, "text/html; charset=utf-8", headers, prepared, apply_theme=False)
