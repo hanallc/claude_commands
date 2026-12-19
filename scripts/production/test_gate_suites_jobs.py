@@ -23,6 +23,7 @@ from scripts.lib.release_waiter import LocalReleaseEvents
 from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, mac_linux_and_natedev_request
 from scripts.build_queue.queue_fixture import write_process
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.production.nightly_test_support import nightly_gate
 from scripts.production import checkpoint_gate, gate
 from scripts.build_queue.step_estimator import read_measures
 from scripts.lint.memory_test_support import write_config_fixture
@@ -414,6 +415,7 @@ write_process(Path(os.environ["BUILDLOG_PROC"]), os.getpid(), parent=os.getppid(
         ):
             output = io.StringIO()
             with (self.subTest(arguments=arguments), mock.patch.dict(os.environ, environment, clear=True),
+                  nightly_gate() if "--types-only" in arguments else contextlib.nullcontext(),
                   mock.patch.object(caller_env, "take_prepared_gate_handoff", return_value=True),
                   mock.patch.object(gate, "nightly_owner", return_value="fixture"),
                   contextlib.redirect_stdout(output), contextlib.redirect_stderr(output)):

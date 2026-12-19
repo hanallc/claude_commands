@@ -86,6 +86,13 @@ class HandGatePlacementTests(unittest.TestCase):
         ending = 'if __name__ == "__main__":\n    raise SystemExit(main())'
         self.assertIn(ending, source)
         entry = dedent('''\
+            from scripts.production.nightly_test_support import nightly_cgroup
+            import atexit
+            from contextlib import ExitStack
+            service = ExitStack()
+            atexit.register(service.close)
+            service.enter_context(nightly_cgroup())
+
             if __name__ == "__main__":
                 from scripts.aws_target import cloud_gate_run as fixture_cloud
                 from scripts.copies.test_copies_run import fixture_box
@@ -124,6 +131,9 @@ class HandGatePlacementTests(unittest.TestCase):
             repo = self.fixture_source(fixture.root, environment)
             commit = commit_repository(repo, "Fixture gate", env=environment)
             launcher = str(REPOSITORY / copies.GATE_SCRIPT)
+            if types:
+                environment["COPIES_RUN_PID"] = str(os.getpid())
+                launcher = str(repo / copies.GATE_SCRIPT)
             if external:
                 command = [str(REPOSITORY / "scripts/copies/copies.py"), "run", "--repo", str(repo),
                            "--commit", commit, "--item", "L2676", "--owner", "fixture", "--", "./scripts/lib/py", launcher, *arguments]

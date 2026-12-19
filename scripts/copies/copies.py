@@ -2072,6 +2072,17 @@ def rebase_gate_launcher(command: Sequence[str]) -> Sequence[str]:
     return (*command[:len(command) - len(arguments) - 1], GATE_SCRIPT, *arguments)
 
 
+def is_type_gate(command: Sequence[str]) -> bool:
+    return "--types-only" in command and command_program(command[gate_program_start(command):]) in GATE_SCRIPTS
+
+
+def require_nightly_type_check() -> None:
+    from scripts.production import nightly_run
+
+    if not nightly_run.started_by_nightly(os.getpid()):
+        raise CopyError(nightly_run.TYPE_CHECK_REFUSAL)
+
+
 def is_test_gate(command: Sequence[str]) -> bool:
     """Check for a gate mode that runs tests: only these take the merge test mark (List 1670)."""
     program = parse_command_program(command)
@@ -2130,6 +2141,7 @@ def gate_command_source_check(command: Sequence[str], *,
         result = subprocess.run(
             [sys.executable, "-IB", "-c", GATE_CHECK_PROGRAM, str(GATE_CHECK_HELP), str(GATE_CHECK_REFUSED),
              str(parser_root), launcher.name, mode, *arguments],
+            env={**os.environ, "COPIES_RUN_PID": str(os.getpid())} if is_type_gate(command) else None,
             cwd=source, stdin=subprocess.DEVNULL, capture_output=True, text=True,
         )
         if result.returncode == GATE_CHECK_HELP:
@@ -4552,7 +4564,8 @@ class CopyRunWait:
         self.status.with_suffix(".error").unlink(missing_ok=True)
         child_environment = {**os.environ, **self.assignments, **self.environment}
         _ = child_environment.pop(PREPARED_GATE_FD, None)
-        _ = child_environment.pop("COPIES_RUN_PID", None)
+        if not is_type_gate(self.command):
+            _ = child_environment.pop("COPIES_RUN_PID", None)
         if NIGHTLY_REPLACES_ENV not in self.environment:
             _ = child_environment.pop(NIGHTLY_REPLACES_ENV, None)
         paths = command_write_paths(self.tree, child_environment)
@@ -4854,6 +4867,8 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
             tree = prepared.tree
             environment = {"PYTHONDONTWRITEBYTECODE": "1", "COPIES_STEP_OWNER": owner,
                            "BUILDLOG_PREPARED_COPY": str(tree)}
+            if is_type_gate(command):
+                environment["COPIES_RUN_PID"] = str(os.getpid())
             target = tree / "target"
             locks = COMMAND_LOCKS.get()
         arguments = [part.replace("{tree}", str(tree)) for part in command]
@@ -4911,6 +4926,9 @@ def run_gate_step(args: CopyArguments, command: Sequence[str]) -> int:
     command, assignments = supervised_command(list(command))
     if command_program(command) not in GATE_SCRIPTS:
         raise CopyError("gate-step requires a gate command")
+    if is_type_gate(command):
+        require_nightly_type_check()
+        assignments["COPIES_RUN_PID"] = str(os.getpid())
     if args.merge_test and not is_test_gate(command):
         raise CopyError(f"{MERGE_TEST_FLAG} requires a test gate")
     run_kind = placement.MERGE_TEST_RUN if args.merge_test else placement.STANDARD_RUN
@@ -5875,6 +5893,8 @@ def run_type_check(args: CopyArguments) -> int:
     from scripts.production import nightly_run
     from scripts.production.gate_modules import GateRefused
 
+    require_nightly_type_check()
+
     def tell(reason: str) -> None:
         nightly_run.tell_not_run(args.branch, args.production, reason)
 
@@ -6034,6 +6054,8 @@ def main(argv: list[str] | None = None) -> int:
             command, assignments = supervised_command(args.command)
             if not command:
                 raise CopyError("run requires a command after --")
+            if is_type_gate(command):
+                require_nightly_type_check()
             policy: SourcePolicy = (WorktreeSource(args.commit, args.apply_uncommitted) if args.apply_uncommitted else
                                     CommittedSource(args.commit))
             merge: MergePolicy = MergeRevision(args.merge) if args.merge else NoMerge()
