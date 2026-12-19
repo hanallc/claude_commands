@@ -2130,6 +2130,18 @@ class _OriginRename:
                 created = origin_deletion.create_branch(run, url, new_ref, self.tip)
                 if created.returncode:
                     raise OSError(failure_detail(created))
+            elif new_tip != self.tip:
+                if new_tip != self.remote_new or run("merge-base", "--is-ancestor", new_tip, self.tip).returncode:
+                    raise OSError(f"origin/{self.new} changed since the rename plan")
+                destination = f"branch-tips-origin-{uuid4().hex}"
+                pushed = run(
+                    "-c", f"remote.{destination}.url={url}", "-c", f"remote.{destination}.pushurl={url}",
+                    "-c", f"remote.{destination}.mirror=false",
+                    "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no",
+                    destination, f"{self.tip}:{new_ref}",
+                )
+                if pushed.returncode:
+                    raise OSError(failure_detail(pushed))
             if origin_deletion.exact_tip(run, new_ref, url) == self.tip:
                 if old_tip == self.remote_old == self.tip:
                     result = origin_deletion.delete_checked(path, "origin", old_ref, old_tip, expected_push_url=url)
@@ -2221,7 +2233,10 @@ def _rename_branch(path: Path, expected: str, *, check: bool) -> None:
             if name == expected:
                 details += f"; {action} {name} ({sha})"
             elif remote_old:
-                action_origin = "keep" if check else "kept"
+                if sha != tip:
+                    action_origin = "fast-forward" if check else "fast-forwarded"
+                else:
+                    action_origin = "keep" if check else "kept"
                 details += f"; {action_origin} {name} ({sha})"
         registered = worktree_branches(path)
         if any(peer != path and branch == old for peer, branch in registered.items()):
