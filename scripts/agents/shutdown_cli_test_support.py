@@ -392,9 +392,7 @@ class ShutdownStaffFixture(StaffTestCase):
 
 
 class ShutdownRepositoryFixture(unittest.TestCase):
-    repository_root: ClassVar[Path]
-    repository_snapshot: ClassVar[Path]
-    snapshot_available: ClassVar[bool] = False
+    available_roots: ClassVar[list[Path]] = []
     root: Path = Path()
     checkout: Path = Path()
     worktree: Path = Path()
@@ -404,17 +402,17 @@ class ShutdownRepositoryFixture(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         folder = cls.enterClassContext(tempfile.TemporaryDirectory(prefix="shutdown-repository-"))
-        cls.repository_root = Path(folder).resolve() / "case"
-        cls.repository_snapshot = cls.repository_root.with_name("snapshot")
-        cls.repository_root.mkdir()
-        builder = cls()
-        builder.root = cls.repository_root
-        with mock.patch.dict(os.environ, {"HOME": str(builder.root)}):
-            builder.build_repository()
-        _ = shutil.copytree(cls.repository_root, cls.repository_snapshot)
-        shutil.rmtree(cls.repository_root)
-        cls.snapshot_available = True
-        cls.addClassCleanup(setattr, cls, "snapshot_available", False)
+        cls.available_roots = []
+        cls.addClassCleanup(cls.available_roots.clear)
+        for name in ("nested", "case"):
+            root = Path(folder).resolve() / name
+            root.mkdir()
+            builder = cls()
+            builder.root = root
+            with mock.patch.dict(os.environ, {"HOME": str(root)}):
+                builder.build_repository()
+            _ = root.rename(root.with_suffix(".snapshot"))
+            cls.available_roots.append(root)
 
     def bind_repository(self) -> None:
         self.checkout = self.root / "checkout"
@@ -423,15 +421,14 @@ class ShutdownRepositoryFixture(unittest.TestCase):
 
     def restore_repository(self) -> None:
         cls = type(self)
-        if cls.snapshot_available:
-            cls.snapshot_available = False
-            self.addCleanup(setattr, cls, "snapshot_available", True)
-            self.root = cls.repository_root
+        if cls.available_roots:
+            self.root = cls.available_roots.pop()
+            self.addCleanup(cls.available_roots.append, self.root)
             self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
-            _ = shutil.copytree(cls.repository_snapshot, self.root)
+            _ = shutil.copytree(self.root.with_suffix(".snapshot"), self.root)
             self.bind_repository()
         else:
-            # Nested fixtures need separate roots to preserve the outer repository.
+            # Give each additional fixture a private repository.
             self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
             with mock.patch.dict(os.environ, {"HOME": str(self.root)}):
                 self.build_repository()
