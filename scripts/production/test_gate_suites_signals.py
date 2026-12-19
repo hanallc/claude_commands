@@ -439,9 +439,20 @@ gate.run_suites(Path.cwd(), full=True)
         self.write(helper, program)
         shim = self.bin.parent / "scripts/lib/py"
         self.write(module, "import os\n" + f"os.execv({str(shim)!r}, [{str(shim)!r}, {str(helper)!r}])\n")
-        result = self.run_gate("--tests-only", "--module-time-limit-s", "10", own_process=True)
+        # Age the running job only after the child records both allocated folders.
+        preamble = dedent(f"""\
+            record = Path({str(record)!r})
+            reap = gate.reap_gate_job
+            def reap_timed_job(job, **options):
+                reap(job, **options)
+                if (job.path.name == "test_first.py" and not job.killed_for
+                        and record.exists() and record.read_text().endswith("]")):
+                    job.started -= 10
+            gate.reap_gate_job = reap_timed_job
+            """)
+        result = self.run_gate("--tests-only", "--module-time-limit-s", "10", own_process=True, preamble=preamble)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("killed: still running after 10 s, the module time limit", result.stdout)
+        self.assertIn("killed: still running after 10 s, the module time limit", result.stdout, result.stderr)
         paths = cast(list[str], json.loads(record.read_text()))
         self.assertEqual(len(paths), 2)
         outer, nested = (Path(value).resolve() for value in paths)
@@ -720,7 +731,7 @@ gate.run_gate_suites = terminate_nightly
         cases = (
             ("term", signal.SIGTERM, -signal.SIGTERM, STOP_WAIT_SECONDS + 1),
             ("interrupt", signal.SIGINT, 128 + signal.SIGINT, 0),
-            ("cleanup", signal.SIGTERM, -signal.SIGTERM, 1),
+            ("cleanup", signal.SIGTERM, -signal.SIGTERM, 0.25),
         )
         for case, signum, status, cleanup_time in cases:
             with self.subTest(case=case, signum=signum):
