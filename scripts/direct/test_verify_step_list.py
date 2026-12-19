@@ -17,12 +17,12 @@ from scripts.build_queue import admission_client, admission_protocol as wire, ad
 from scripts.build_queue import placement
 from scripts.build_queue.admission_test_support import caller_admission, wait_reply
 from scripts.build_targets import target_config
-from scripts.direct.verify_step_routes_test_support import VerifyStepRoutesFixture
+from scripts.direct.verify_step_routes_test_support import StepSequenceFixture
 from scripts.lib.build_folders_test_support import tool_folders
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
-class VerifyStepListTests(VerifyStepRoutesFixture):
+class VerifyStepListTests(StepSequenceFixture):
     @contextmanager
     def capture_placement_requests(self) -> Generator[dict[str, wire.PlacementRequest]]:
         """Record the first placement request for each episode."""
@@ -48,6 +48,7 @@ class VerifyStepListTests(VerifyStepRoutesFixture):
         with (root / "Cargo.toml").open("a") as manifest:
             _ = manifest.write('\n[workspace]\nmembers = ["other"]\n')
         self.prepare_repository("other")
+        self.prepare_doc_checkout()
         metadata = cast(dict[str, object], json.loads(self.fixture.environment["TEST_METADATA"]))
         cast(list[str], metadata["workspace_members"]).append("other-id")
         cast(list[dict[str, object]], metadata["packages"]).append({
@@ -157,6 +158,7 @@ if arguments[:1] == ["metadata"]:''', 1))
 
     def test_each_call_records_its_admission_wait_under_the_outer_run(self) -> None:
         self.prepare_repository()
+        self.prepare_doc_checkout()
         root = self.fixture.root
         startup = root / "verify-clock.sh"
         _ = startup.write_text('''if [[ ${0##*/} == verify.sh ]]; then
@@ -455,6 +457,7 @@ fi
 
     def test_quoted_plus_is_a_routing_reason(self) -> None:
         self.prepare_repository()
+        self.prepare_doc_checkout()
         self.fixture.environment["BUILDLOG_OFF"] = "0"
         (Path(self.fixture.environment["BUILD_HOLD_DIR"]) / "other").unlink()
         # List 2602: the fixture turns --mac into the producer's run pin, and its "+" reason is not a step separator.
