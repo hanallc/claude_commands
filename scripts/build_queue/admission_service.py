@@ -3499,6 +3499,10 @@ class AdmissionServer:
         self.config_parent: Path = self.config_path.parent
         self.config_parent_identity: tuple[int, int] = (-1, -1)
         self.config_event_names: frozenset[str] = frozenset()
+        # A watch event marks the configuration for a read at the next pass, even when another reader drains the event.
+        self.configuration_stale: bool = True
+        # The last read, also when a request read it and no pass used it yet.
+        self.latest_read_configuration: gate.UsableAdmissionConfiguration | gate.UnusableAdmissionConfiguration | NoPass = NoPass()
         self.next_config_watch_retry: float = float("inf")
         self._arm_config_watch()
         self.epoll.register(self.config_events, select.EPOLLIN)
@@ -5259,6 +5263,7 @@ class AdmissionServer:
 
     def _read_configuration(self) -> gate.UsableAdmissionConfiguration | gate.UnusableAdmissionConfiguration:
         configuration = gate.read_admission_configuration()
+        self.latest_read_configuration = configuration
         if isinstance(configuration, gate.UsableAdmissionConfiguration):
             self.last_usable_configuration = configuration.config
             try:
@@ -5271,9 +5276,19 @@ class AdmissionServer:
         return configuration
 
     def _take_configuration(self) -> gate.UsableAdmissionConfiguration | gate.UnusableAdmissionConfiguration:
+        """Read the configuration only after a watch event, a watch retry, a folder change or an unusable read."""
         configuration = self.pending_configuration
         self.pending_configuration = NoPass()
-        return self._read_configuration() if self._configuration_changed() or isinstance(configuration, NoPass) else configuration
+        changed = self._configuration_changed()
+        if not isinstance(configuration, NoPass) and not changed:
+            return configuration
+        last = self.latest_read_configuration
+        # The watch covers only the folder the service started with; another folder has no watch events.
+        moved = conf.path("build_admission") != self.config_path
+        if changed or moved or self.configuration_stale or not isinstance(last, gate.UsableAdmissionConfiguration):
+            self.configuration_stale = False
+            return self._read_configuration()
+        return last
 
 
     def _check_reading_alert(self, inputs: records.QueueInputs, result: gate.PassResult, config: records.MemoryConfig) -> None:
@@ -12446,6 +12461,7 @@ done
             self._observe_mac_switch()
         if changed:
             self.pending_configuration = NoPass()
+            self.configuration_stale = True
             self._schedule_pass()
             self._arm_config_watch()
         return changed
@@ -12515,6 +12531,7 @@ done
             configuration_changed = True
         if configuration_changed:
             self.pending_configuration = self._read_configuration()
+            self.configuration_stale = False
             self._schedule_pass()
         # These events can change placement after the loop reads ready requests.
         if watches or (isinstance(self.pending_priority, PendingPriorityRoster) and self.pending_priority.result.done()):

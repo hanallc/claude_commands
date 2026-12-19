@@ -4073,6 +4073,22 @@ class LocalHoldPlacementTests(unittest.TestCase):
                     for worker in fixture.server.host_targets.values():
                         worker.thread.join(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
 
+    def test_a_pass_reads_admission_configuration_only_after_a_change(self) -> None:
+        with AdmissionFixture() as fixture:
+            _ = fixture.run_pass()
+            with mock.patch.object(gate, "read_admission_configuration", wraps=gate.read_admission_configuration) as read:
+                for _ in range(2):
+                    fixture.clock.advance(1)
+                    _ = fixture.run_pass()
+                read.assert_not_called()
+                fixture.configure(min_pass_gap_seconds=0.5)
+                fixture.clock.advance(1)
+                _ = fixture.run_pass()
+                read.assert_called_once()
+            configuration = fixture.server.last_usable_configuration
+            assert isinstance(configuration, records.MemoryConfig)
+            self.assertEqual(configuration.min_pass_gap_seconds, 0.5)
+
     def test_pass_reads_provider_configuration_once_as_the_queue_grows(self) -> None:
         from scripts.build_queue.placement_test_support import placement_request
         from scripts.build_targets import target_config
@@ -9677,9 +9693,12 @@ class CloudAdmissionTests(unittest.TestCase):
                         write_memory_config(config_path, **{key: "invalid"})
                     return configuration
 
-                with mock.patch.object(gate, "read_admission_configuration", side_effect=change_after_check):
+                # A pass reads the files only when they can have changed, so the test marks them for the checked read.
+                fixture.server.configuration_stale = True
+                with mock.patch.object(gate, "read_admission_configuration", side_effect=change_after_check) as read:
                     fixture.server.next_pass = fixture.clock.monotonic()
                     fixture.server.run_once(0)
+                    read.assert_called_once()
                 self.assertIsInstance(fixture.server.configuration, gate.UsableAdmissionConfiguration)
                 reply, = fixture.server.handle_request(wire.ViewRequest())
                 assert isinstance(reply, wire.ViewReply) and isinstance(reply.reading, wire.CloudQueueRead)
