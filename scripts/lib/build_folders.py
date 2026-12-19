@@ -4004,6 +4004,20 @@ def copy_numbers(parent: Path, *, require_layout: bool = False) -> dict[int, boo
     return numbers
 
 
+def _copy_lock_free(path: Path, directory: int, descriptor: int, timing: build_folder_lock.ProbeTiming) -> bool:
+    # Numbered owners take exclusive locks. Readers can share the probe.
+    free = build_folder_lock.take_lock(descriptor, fcntl.LOCK_SH, timing)
+    if not build_folder_lock.lock_current(path, directory, descriptor):
+        raise ValueError("lock changed during the read")
+    try:
+        entry = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return free
+    if not stat.S_ISDIR(entry.st_mode):
+        raise ValueError("copy is not a directory")
+    return free
+
+
 def _copy_leases_in_unit(unit: Path, root: Path, timing: build_folder_lock.ProbeTiming) -> Iterator[HeldFolderLease]:
     try:
         numbers = copy_numbers(unit, require_layout=True)
@@ -4016,20 +4030,15 @@ def _copy_leases_in_unit(unit: Path, root: Path, timing: build_folder_lock.Probe
             with build_folder_lock.folder_parent(path, root, create=False) as directory:
                 descriptor = build_folder_lock.open_lock(path, directory, create=False)
                 try:
-                    free = build_folder_lock.take_lock(descriptor, fcntl.LOCK_EX, timing)
-                    if not build_folder_lock.lock_current(path, directory, descriptor):
-                        raise ValueError("lock changed during the read")
-                    try:
-                        entry = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
-                    except FileNotFoundError:
-                        pass
-                    else:
-                        if not stat.S_ISDIR(entry.st_mode):
-                            raise ValueError("copy is not a directory")
-                    if free:
+                    if _copy_lock_free(path, directory, descriptor, build_folder_lock.NO_WAIT):
                         continue
                     form = BuildCopy(unit.parent.name, unit.name, number)
                     fields = _read_folder_lease(path, directory)
+                    if fields.get("released") is True:
+                        # A writer can hold the lock before it publishes the next owner or closes the descriptor.
+                        if _copy_lock_free(path, directory, descriptor, timing):
+                            continue
+                        fields = _read_folder_lease(path, directory)
                     owner = _copy_owner_record(path, form, fields)
                 finally:
                     os.close(descriptor)
@@ -4073,12 +4082,17 @@ def copy_unit_folders(root: Path, *,
                 yield unit
 
 
-def held_folder_leases() -> Iterator[HeldFolderLease]:
-    """List held copies and paths whose lease state is unknown."""
+def held_folder_leases(*, repositories: Collection[str] = ()) -> Iterator[HeldFolderLease]:
+    """List held and unknown leases. An empty selection scans all repositories."""
     settings = folder_publication.folder_settings()
     root = Path(settings.text("roots.build")).expanduser()
-    timing = folder_publication.probe_timing(wait=False, settings=settings)
-    for unit in copy_unit_folders(root):
+    timing = folder_publication.probe_timing(wait=True, settings=settings)
+    excluded = BUILD_ROOT_EXCEPTIONS.for_scan()
+
+    def skip(name: str) -> bool:
+        return (bool(repositories) and name not in repositories) or excluded(name)
+
+    for unit in copy_unit_folders(root, exclude_root_child=skip):
         if isinstance(unit, UnknownFolderLease):
             yield unit
         else:
