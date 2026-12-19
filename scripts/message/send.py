@@ -2921,6 +2921,7 @@ class RelayTriesExhausted(RepeatPending):
 
 
 REPEAT_KEPT = "The recipient queue has the message because the earlier attempt has no receipt."
+WORKER_UNCONFIRMED = "The worker prompt has no receipt."
 RELAY_FAILED = "The relay exhausted its delivery attempts without a receipt. Delivery failed."
 
 
@@ -9099,7 +9100,7 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                         review_text: str = "", skip_closed: bool = False,
                         batch_prompt: LegacyWorkerBatchPrompt | OrdinaryWorkerPrompt = OrdinaryWorkerPrompt.SEND,
                         acceptance: SendAcceptance = ORDINARY_SEND_ACCEPTANCE,
-                        announcement: bool = False,
+                        announcement: bool = False, retry_worker: bool = False,
                         ) -> Result:
     """Deliver to a proved pane or retain the message through its holder."""
     from scripts.herdr import pane_reader, herdr, worker_panes
@@ -9177,6 +9178,8 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
             if skip_closed:
                 return RecipientClosed(f"codex:{worker.current_session}").as_result()
             reason = "worker is stopped" if isinstance(state, worker_panes.StoppedWorker) else "worker pane is closed"
+    if retry_worker:
+        return Result("retry", reason)
     if isinstance(selection, FixedStaffLookup):
         return Result("failed", reason)
     return send_to_holder(reason, text)
@@ -10664,7 +10667,8 @@ def claim_kept(member: KeptMember) -> tuple[list[Path], list[QueuedMessage], str
         if len(entries) > 1:
             def group(entry: QueuedMessage) -> tuple[int, str]:
                 key = kept_attempt_key(entry)
-                if (entry.get("socket_reply") or isinstance(member, RemovedStaffMailbox) or (entry["key"] or "").startswith("missing-recipient:")
+                if (entry["reason"] == WORKER_UNCONFIRMED or entry.get("socket_reply")
+                        or isinstance(member, RemovedStaffMailbox) or (entry["key"] or "").startswith("missing-recipient:")
                         or states.get(key, {"last": {}}).get("absence_checks")
                         or states.get(key, {"last": {}}).get("socket_failures")):
                     return 0, key
@@ -10878,7 +10882,10 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                 pending = True
                 break
     result = Result("pending", "The previous delivery is unconfirmed.")
-    if entry.get("socket_reply") and now() >= datetime.fromisoformat(entry["time"]) + timedelta(minutes=15):
+    worker_expired = entry["reason"] == WORKER_UNCONFIRMED and now().timestamp() >= entry.get("kept_notice_at", 0)
+    if worker_expired:
+        result = Result("retry", "The worker prompt reached its retry deadline.")
+    elif entry.get("socket_reply") and now() >= datetime.fromisoformat(entry["time"]) + timedelta(minutes=15):
         result = Result("pending", "The reply reached the 15-minute limit.")
     elif isinstance(member, RemovedStaffMailbox):
         if member.completeness is not staff.StaffCompleteness.COMPLETE:
@@ -10976,7 +10983,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             copies = record_copy(keys, owner)
         if isinstance(result, DeliveryLimitReached):
             copies = limit
-        exhausted = copies >= limit
+        exhausted = copies >= limit or worker_expired
         if not exhausted and not isinstance(result, KeptRecipientOffline):
             return EXIT["failed"]
         if not keys[0].startswith("producer-batch:") and not handoff:
@@ -12301,8 +12308,20 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             result = deliver_worker_text(route.row, membership, agent_text(message),
                                          sender=message.sender, timeout=options.timeout, selection=options.selection,
                                          skip_closed=options.skip_closed, batch_prompt=batch_prompt,
-                                         acceptance=message.acceptance, announcement=announcement)
-            assert isinstance(result, Result)
+                                         acceptance=message.acceptance, announcement=announcement,
+                                         retry_worker=(options.kept_entry is not None
+                                                       and options.kept_entry["reason"] == WORKER_UNCONFIRMED))
+            if (isinstance(result, WorkerMessageUnconfirmed)
+                    and _can_keep_transport(options, message, pause_delivery)):
+                if (no_notice := reply_without_notice(message, started, membership)) is not None:
+                    return no_notice
+                worker_owner = staff_queue_key(route.row.id)
+                enqueue(replace(message, to=worker_owner, review_queue_recipient=stable.value), WORKER_UNCONFIRMED, started,
+                        recipient=StableRecipient(worker_owner), order=order, membership=membership,
+                        kept_after_busy=True, attempted=True)
+                _save_transport_proof(message.acceptance, "accepted")
+                review_hold.request_kept_delivery(route.row.id)
+                result = QueuedHandoff("kept", f"The queue for {route.row.name} has the unconfirmed message.")
         else:
             claude_started = time.monotonic()
             def relay_and_queue(relay_message: Message, timeout: float) -> tuple[Message, Result]:
@@ -12621,6 +12640,12 @@ def release_kept(identity: staff.StaffId, retries: dict[staff.StaffId, float] | 
             finished = transfer_parked_peer(identity)
         else:
             finished = not deliver_kept(identity) and not review_hold.kept_marker(identity).exists()
+            if not finished and not identity.startswith((SESSION_PREFIX, CODEX_PREFIX, "peer:")):
+                for entry in read_queue(queue_path(staff_queue_key(identity))):
+                    if active_kept(entry) and entry["reason"] == WORKER_UNCONFIRMED:
+                        deadline = entry.get("kept_notice_at", 0)
+                        if deadline > at:
+                            expiry = min(expiry, deadline)
             if finished and peer and any(parked_peer(item) for item in read_queue(queue_path(identity))):
                 # The delivery timer ends. Start the transfer timer at its first interval.
                 previous = 0.0

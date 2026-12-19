@@ -115,6 +115,9 @@ HOOKS: tuple[CodexHook, ...] = (
     # Codex sends a shell command as tool `Bash`, as Claude Code does.
     CodexHook("scratch-guard", PythonHookScript("../copies/copy_guard.py"), "PreToolUse", matcher="Bash"),
     CodexHook("build-hold-guard", ShellHookFront("pre-tool-use-build-hold-guard.sh"), "PreToolUse", 10, "Bash"),
+    # List 922: no agent changes a conversation file, by shell command or by patch.
+    CodexHook("transcript-guard", PythonHookScript("pre-tool-use-transcript-guard.py"), "PreToolUse", 10, "Bash"),
+    CodexHook("transcript-guard-patch", PythonHookScript("pre-tool-use-transcript-guard.py"), "PreToolUse", 10),
     CodexHook("ste", PythonHookScript("session-start-ste.py"), "SessionStart", 10, "*"),
     CodexHook("ste-subagent", PythonHookScript("session-start-ste.py"), "SubagentStart", 10, "*"),
     CodexHook("queue-start", PythonHookScript("codex-queue-drain.py"), "SessionStart", matcher="*"),
@@ -126,6 +129,8 @@ HOOKS: tuple[CodexHook, ...] = (
     CodexHook("compaction-clear-end", PythonHookScript("compaction-marker-clear.py"),
               "PostCompact", matcher="*"),
     CodexHook("turn-end", PythonHookScript("../herdr/turn_end.py"), "Stop", matcher="*"),
+    # List 2818: check the files that a worker's shell command changed; cargo-berth's deadline is ten seconds.
+    CodexHook("berth-shell", PythonHookScript("post-tool-use-berth.py"), "PostToolUse", 30, "Bash"),
 )
 
 PRIVATE_ROLE_HOOKS: tuple[CodexHook, ...] = (

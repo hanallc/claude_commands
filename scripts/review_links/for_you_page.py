@@ -388,7 +388,26 @@ padding:20px 22px;border-radius:12px;border:1px solid var(--line);background:var
 @media (max-width:680px){.for-you-card{grid-template-columns:1fr;gap:14px}}
 </style>'''
 
+# The page that stays open owns the request, even when the Studio dialog closes.
+GO_SCRIPT = r'''
+async function sendGoAnswer(path,data,hide,restore,notice){
+ hide();
+ let response,result;
+ try{
+  response=await fetch(path,{method:'POST',body:data,headers:{'X-Review-Delivery-Result':'go'}});
+  result=await response.json();
+  if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
+ }catch(error){
+  restore(error.message || String(error),response?.status<500);
+  return;
+ }
+ if(result.send_failure) notice('Not sent: '+result.send_failure);
+ return result;
+}
+'''
+
 SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
+''' + GO_SCRIPT + r'''
  const cards=document.querySelector('[data-for-you-cards]');
  const empty=cards.querySelector('[data-for-you-empty]');
  const partial=cards.querySelector('[data-for-you-partial]');
@@ -427,7 +446,7 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
  // A card leaves at the press. It comes back only when its action fails.
  function held(card){
   const id=card.dataset.clearId;
-  return pending.has(card.dataset.action) || card.dataset.refusalDelivery==='sending' ||
+  return pending.has(card.dataset.action) || cleared.has(card.dataset.action) || card.dataset.refusalDelivery==='sending' ||
    (id!==undefined && (pending.has(id) || cleared.has(id)));
  }
  function drawCards(){
@@ -604,6 +623,26 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
   }
  }
  const live=createPageRefresh(refresh,()=>cards.dataset.refreshSeconds);
+ bugFrame.addEventListener('studio-go',async event=>{
+  const {path,body}=event.detail,data=new URLSearchParams(body);
+  const key='list-go/'+[data.get('keeper'),data.get('id'),data.get('ask')].join('/');
+  if(!bugDialog.open || !cards.querySelector('[data-action="'+CSS.escape(key)+'"]')) return;
+  event.preventDefault();
+  if(pending.has(key) || cleared.has(key)) return;
+  const report=message=>{
+   notice.textContent=message+' ('+data.get('id')+')';
+   notice.hidden=false;
+  };
+  const result=await sendGoAnswer(path,data,()=>{
+   pending.add(key);
+   drawCards();
+   bugDialog.close();
+  },reason=>report('Not sent: '+reason),report);
+  pending.delete(key);
+  if(result) cleared.add(key);
+  drawCards();
+  if(result) void live.refresh(true);
+ });
  cards.addEventListener('click',event=>{
   const button=event.target.closest('[data-for-you-clear]');
   if(button) void clearCard(button);

@@ -21,7 +21,7 @@ from unittest.mock import patch
 from scripts.agents import detached_run_process, detached_run_record, detached_runs
 from scripts.agents.detached_wait_test_support import private_run_roots, private_waiter
 from scripts.direct.wait_for_test_state import wait_until
-from scripts.lib import conf, module_budget, process_group, process_start
+from scripts.lib import conf, module_budget, process_group, process_start, process_supervisor
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lint.memory_test_support import copy_config_file_fixture
 from scripts.message import darwin_test_processes
@@ -116,6 +116,24 @@ def waiter_directory(*, prefix: str) -> Generator[str]:
 
 
 class DetachedWaitTests(unittest.TestCase):
+    def test_launcher_leaves_the_loop_silently_when_the_stat_read_fails(self) -> None:
+        script = SCRIPT.with_name("detached_wait.sh").read_text()
+        loop = script[script.index("    while kill -0"):script.index("    case $locale in")]
+        # A directory passes the readability test, but read fails.
+        setup = """
+waiter=$$
+mkdir -p "$waiter/stat" || exit 1
+sleep() { exit 2; }
+"""
+        with tempfile.TemporaryDirectory(prefix="waiter-stat-") as directory:
+            result = process_supervisor.run(
+                ["/bin/sh", "-c", setup + loop.replace("/proc/", "./") + "echo finished"],
+                cwd=Path(directory), timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(result.stdout, "finished\n")
+
     def test_a_gate_module_and_its_waiter_use_private_run_roots(self) -> None:
         from scripts.production import gate
 

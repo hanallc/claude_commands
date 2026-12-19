@@ -219,6 +219,7 @@ border-radius:5px;background:none;color:var(--ink)}
 .org-queue-head b{font-size:15px;font-weight:600}
 .org-queue-head small{font-size:13px;color:var(--ink-3);font-variant-numeric:tabular-nums}
 .org-queue-error{margin:0 0 0 auto;color:light-dark(#b42323,#ff7070);font-size:13px}
+.org-row[data-org-moved] .org-end{visibility:hidden}
 .org-part{margin:0;padding:0}
 .org-part>header{display:flex;align-items:center;gap:7px;height:42px;padding:0 20px;border-bottom:1px solid var(--line);
 font-size:13px;line-height:1}
@@ -331,7 +332,7 @@ const orgView=document.querySelector('[data-org-view]');
 if(orgSwitch && orgView){{
  let orgPerson='';
  try{{orgPerson=localStorage.getItem('studio-org-person') || '';}}catch(_){{}}
- let orgRead=0,orgTimer=0,orgDrag=null,orgSaves=0,orgFailure='',orgPausing=false,pauseFailure='';
+ let orgRead=0,orgTimer=0,orgDrag=null,orgSaves=0,orgFailure='',orgPausing=0,chartFailure='',pauseTurn=Promise.resolve();
  const orgShown=()=>document.body.dataset.studioActiveView==='org-chart';
  const orgSeconds=()=>Number(content.dataset.refreshSeconds) || 30;
  function showStudioView(view){{
@@ -360,7 +361,7 @@ if(orgSwitch && orgView){{
   }}
   orgView.replaceChildren(template.content);
   orgError(orgFailure);
-  showPauseError();
+  showChartError();
   if(focus) orgView.querySelector(focus)?.focus();
  }}
  async function loadOrgChart(){{
@@ -368,12 +369,14 @@ if(orgSwitch && orgView){{
   const read=++orgRead;
   const query=new URLSearchParams({{'{CHART_QUERY}':'1'}});
   if(orgPerson) query.set('{PERSON_QUERY}',orgPerson);
+  let ok=true;
   try{{
    const response=await fetch(actionPath+'?'+query,{{cache:'no-store',signal:listRequestSignal()}});
    if(!response.ok) throw new Error('HTTP '+response.status);
    const markup=await readCompleteDetail(response);
    if(read===orgRead && !orgDrag && !orgSaves && !orgPausing && orgShown()) applyOrgChart(markup);
   }}catch(_){{
+   ok=read!==orgRead;
    if(read===orgRead && !orgView.firstElementChild)
     orgView.innerHTML='<p class="org-failure" role="status">The org chart could not be read. It tries again.</p>';
   }}finally{{
@@ -381,18 +384,34 @@ if(orgSwitch && orgView){{
     if(orgDrag || orgSaves) orgTimer=setTimeout(loadOrgChart,1000); else void loadOrgChart();
    }},orgSeconds()*1000);
   }}
+  return ok;
  }}
- function openOrgPerson(person){{
+ function markOrgPerson(person){{
   orgPerson=person;
-  orgFailure='';
   try{{localStorage.setItem('studio-org-person',person);}}catch(_){{}}
   for(const node of orgView.querySelectorAll('[data-org-person]'))
    node.setAttribute('aria-expanded',String(node.dataset.orgPerson===person));
-  if(!person) orgView.querySelector('.org-queue')?.remove();
-  void loadOrgChart();
+ }}
+ // The old queue leaves at the press. A failed read of a new queue opens the old queue again and shows the reason.
+ async function openOrgPerson(person){{
+  const previous=orgPerson,queue=orgView.querySelector('.org-queue');
+  orgFailure='';chartFailure='';showChartError();
+  markOrgPerson(person);
+  queue?.remove();
+  if(!person){{void loadOrgChart();return;}}
+  if(await loadOrgChart() || orgPerson!==person) return;
+  markOrgPerson(previous);
+  if(queue && !orgView.querySelector('.org-queue')) orgView.append(queue);
+  chartFailure='The queue could not be read. Try again.';showChartError();
  }}
  function orgPlaces(list){{
   list.querySelectorAll('.org-place').forEach((place,index)=>{{place.textContent=String(index+1);}});
+ }}
+ function orgCounts(){{
+  for(const part of orgView.querySelectorAll('[data-org-part]')){{
+   const count=part.querySelector('.org-n');
+   if(count) count.textContent=String(part.querySelectorAll('[data-org-row]').length);
+  }}
  }}
  // A failed save keeps its reason in the queue head over the next reads, until a save works or the queue closes.
  function orgError(message){{
@@ -401,49 +420,98 @@ if(orgSwitch && orgView){{
   if(!line) return;
   line.textContent=message;line.hidden=!message;
  }}
- function showPauseError(){{
+ function showChartError(){{
   const line=orgView.querySelector('[data-org-pause-error]');
-  if(line){{line.textContent=pauseFailure;line.hidden=!pauseFailure;}}
+  if(line){{line.textContent=chartFailure;line.hidden=!chartFailure;}}
  }}
- async function changePause(button){{
-  if(orgPausing || button.disabled) return;
-  orgPausing=true;pauseFailure='';showPauseError();
+ function setRunning(control,running){{
+  control.setAttribute('aria-checked',String(running));
+  control.closest('[data-staff-id]').toggleAttribute('data-paused',!running);
+ }}
+ // A switch changes at the press. The server runs one command at a time, so the page sends them in order.
+ // A failed command puts its switch back and shows the reason.
+ function changePause(button){{
+  if(button.disabled || button.hasAttribute('data-pause-pending')) return;
   const active=button.getAttribute('aria-checked')==='true';
+  setRunning(button,!active);
+  button.setAttribute('data-pause-pending','');
+  orgPausing++;chartFailure='';showChartError();
+  const job=pauseTurn.then(()=>runPause(button,active));
+  pauseTurn=job.catch(()=>{{}});
+ }}
+ async function runPause(button,active){{
   const verb=active?'pause':'resume', action=active?'Pausing':'Resuming';
   const progress=button.closest('.org-col').querySelector('[data-pause-progress]');
   const bar=progress.querySelector('progress'),status=progress.querySelector('[role=status]');
   const name=button.closest('[data-staff-id]').querySelector('.org-name').textContent;
   bar.removeAttribute('value');status.textContent=action+' '+name+"'s tree";progress.hidden=false;
-  const switches=orgView.querySelectorAll('[data-pause-member]');
-  for(const control of switches) control.disabled=true;
   try{{
    await pauseAction({{verb,target:button.dataset.pauseMember}},result=>{{
-    for(const control of switches){{
+    for(const control of orgView.querySelectorAll('[data-pause-member]')){{
      const running=result.members?.[control.dataset.pauseMember];
-     if(typeof running!=='boolean') continue;
-     control.setAttribute('aria-checked',String(running));
-     control.closest('[data-staff-id]').toggleAttribute('data-paused',!running);
+     if(typeof running!=='boolean' || (control!==button && control.hasAttribute('data-pause-pending'))) continue;
+     setRunning(control,running);
     }}
     if(!result.progress) return;
     const {{name,done,total}}=result.progress;
     bar.max=Math.max(1,total);bar.value=done;
     status.textContent=action+' '+name+"'s tree: "+done+' of '+total;
    }});
-  }}catch(error){{pauseFailure=error.message;}}
+  }}catch(error){{setRunning(button,active);chartFailure=error.message;}}
   finally{{
-   progress.hidden=true;orgPausing=false;showPauseError();void loadOrgChart();
+   button.removeAttribute('data-pause-pending');
+   progress.hidden=true;orgPausing--;showChartError();
+   if(!orgPausing) void loadOrgChart();
   }}
  }}
- async function saveQueue(row,action,words=''){{
+ // Put a row back at its place before a move.
+ function orgPlace(row){{
+  const list=row.parentElement,next=row.nextElementSibling;
+  return ()=>{{
+   if(next?.parentElement===list) next.before(row); else list.append(row);
+   orgPlaces(list);
+  }};
+ }}
+ function orgPart(state){{
+  const found=orgView.querySelector('[data-org-part="'+state+'"] ol');
+  if(found) return [found,null];
+  const part=document.createElement('section');
+  part.className='org-part';part.dataset.orgPart=state;
+  const header=document.createElement('header'),title=document.createElement('h3'),count=document.createElement('span');
+  title.textContent=state;count.className='org-n';
+  header.append(title,count);
+  if(state==='Working'){{
+   const eta=document.createElement('span');eta.className='org-eta-head';eta.textContent='ETA';header.append(eta);
+  }}
+  const list=document.createElement('ol');
+  part.append(header,list);
+  const later=[...orgView.querySelectorAll('[data-org-part]')].find(node=>
+   ORG_PARTS.indexOf(node.dataset.orgPart)>ORG_PARTS.indexOf(state));
+  if(later) later.before(part); else orgView.querySelector('.org-queue').append(part);
+  return [list,part];
+ }}
+ const ORG_PARTS=['Working','Queued','New'];
+ // A queue button moves its row at the press. A failed save puts the row back.
+ function moveByAction(row,action){{
+  const back=orgPlace(row);
+  const [list,made]=orgPart(action==='queue-start' ? 'Working' : 'Queued');
+  if(action==='queue-top') list.prepend(row); else list.append(row);
+  row.setAttribute('data-org-moved','');
+  orgPlaces(list);orgCounts();
+  return ()=>{{
+   back();row.removeAttribute('data-org-moved');
+   if(made && !made.querySelector('[data-org-row]')) made.remove();
+   orgCounts();
+  }};
+ }}
+ async function saveQueue(row,action,words,restore){{
   const {{key,request,token}}=row.dataset;
   if(!key) return;
   const [keeper,id]=key.split('/');
   const body=new URLSearchParams({{keeper,id,request:freshListRequest(request),token,action,words,until:''}});
   orgSaves++;
-  row.setAttribute('aria-busy','true');
-  for(const button of row.querySelectorAll('[data-org-action]')) button.disabled=true;
   try{{await postListEdit(body,'The queue could not be saved. Try again.');orgError('');}}
-  catch(error){{orgError(error.message);}}
+  catch(error){{restore();orgError(error.message);}}
   finally{{orgSaves--;void loadOrgChart();}}
  }}
  orgSwitch.addEventListener('click',event=>{{
@@ -452,42 +520,49 @@ if(orgSwitch && orgView){{
  }});
  orgView.addEventListener('click',event=>{{
   const pause=event.target.closest('[data-pause-member]');
-  if(pause){{void changePause(pause);return;}}
+  if(pause){{changePause(pause);return;}}
   const person=event.target.closest('[data-org-person]');
-  if(person){{openOrgPerson(person.getAttribute('aria-expanded')==='true' ? '' : person.dataset.orgPerson);return;}}
-  if(event.target.closest('[data-org-fold]')){{openOrgPerson('');return;}}
+  if(person){{void openOrgPerson(person.getAttribute('aria-expanded')==='true' ? '' : person.dataset.orgPerson);return;}}
+  if(event.target.closest('[data-org-fold]')){{void openOrgPerson('');return;}}
   const action=event.target.closest('[data-org-action]');
-  if(action){{void saveQueue(action.closest('[data-org-row]'),action.dataset.orgAction);return;}}
+  if(action){{
+   const row=action.closest('[data-org-row]');
+   if(row.hasAttribute('data-org-moved')) return;
+   void saveQueue(row,action.dataset.orgAction,'',moveByAction(row,action.dataset.orgAction));
+   return;
+  }}
   // An item number opens the item in the List view.
   if(event.target.closest('.org-num[href]')) showStudioView('list');
  }});
- function moveQueued(row){{
+ function moveQueued(row,restore){{
   const after=row.nextElementSibling;
   orgPlaces(row.parentElement);
-  void saveQueue(row,'queue-move',after?.dataset.orgRow || '');
+  void saveQueue(row,'queue-move',after?.dataset.orgRow || '',restore);
  }}
  orgView.addEventListener('keydown',event=>{{
   const grip=event.target.closest('[data-org-grip]');
-  if(!grip || !['ArrowUp','ArrowDown'].includes(event.key) || orgSaves) return;
+  if(!grip || !['ArrowUp','ArrowDown'].includes(event.key)) return;
   event.preventDefault();
   const row=grip.closest('[data-org-row]');
   const other=event.key==='ArrowUp' ? row.previousElementSibling : row.nextElementSibling;
   if(!other) return;
+  const restore=orgPlace(row);
   if(event.key==='ArrowUp') other.before(row); else other.after(row);
   grip.focus();
-  moveQueued(row);
+  moveQueued(row,restore);
  }});
  orgView.addEventListener('pointerdown',event=>{{
   const grip=event.target.closest('[data-org-grip]');
-  if(!grip || event.button!==0 || orgDrag || orgSaves) return;
+  if(!grip || event.button!==0 || orgDrag) return;
   event.preventDefault();
   const row=grip.closest('[data-org-row]'),box=row.getBoundingClientRect();
   const slot=document.createElement('li');slot.className='org-slot';slot.style.height=box.height+'px';
+  const restore=orgPlace(row);
   row.before(slot);
   row.classList.add('org-held');
   Object.assign(row.style,{{left:box.left+'px',width:box.width+'px',top:box.top+'px'}});
   grip.setPointerCapture(event.pointerId);
-  orgDrag={{row,slot,grip,next:row.nextElementSibling,offset:event.clientY-box.top}};
+  orgDrag={{row,slot,grip,next:row.nextElementSibling,restore,offset:event.clientY-box.top}};
  }});
  orgView.addEventListener('pointermove',event=>{{
   if(!orgDrag) return;
@@ -498,13 +573,13 @@ if(orgSwitch && orgView){{
   if(below) below.before(slot); else slot.parentElement.append(slot);
  }});
  function dropQueued(save){{
-  const {{row,slot,grip,next}}=orgDrag;
+  const {{row,slot,grip,next,restore}}=orgDrag;
   orgDrag=null;
   row.classList.remove('org-held');row.removeAttribute('style');
   slot.replaceWith(row);
   grip.focus();
-  if(save && row.nextElementSibling!==next) moveQueued(row);
-  else if(next) next.before(row); else row.parentElement.append(row);
+  if(save && row.nextElementSibling!==next) moveQueued(row,restore);
+  else restore();
  }}
  orgView.addEventListener('pointerup',()=>{{if(orgDrag) dropQueued(true);}});
  orgView.addEventListener('pointercancel',()=>{{if(orgDrag) dropQueued(false);}});

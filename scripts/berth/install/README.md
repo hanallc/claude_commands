@@ -27,7 +27,7 @@ It skips paths the same Codex session already checked clear.
 It calls the same check as the pre-edit hook.
 A refusal stops the turn and leaves the path unchecked for the next command.
 If the ledger is unreadable, the next command checks the path again.
-The shell hook needs separate registration.
+`scripts/hooks/codex_hooks.py install` registers and trusts it as a Codex `PostToolUse` hook on `Bash`.
 
 Each wrapper checks for `cargo-berth` on PATH.
 The pre-edit wrapper honors `CARGO_BERTH_BYPASS=1` before it checks for the binary.

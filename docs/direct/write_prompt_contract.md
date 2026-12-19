@@ -8,6 +8,7 @@ Make each prompt complete after compaction. Keep sections 9 and 10 inline.
 A follow-up may use the section 7 pointer.
 Review prompts include sections 7 and 9 and the <ReviewPromptContract/> opening.
 Codex review prompts also include section 3's command block.
+For a console page change, name `docs/console_pages.md` in the prompt.
 
 1. Role: instruct the worker to write code directly without questions.
    Name its slot and Work Order role under <PhaseTeam/>.
