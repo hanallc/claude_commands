@@ -3279,9 +3279,8 @@ def promotion_edit_conflict(repo: Path, target: str, waiting: str = "") -> str:
         conflicts = ((staged | files) & promoted) - kept
         different_index = (staged & paths(*diff, "--cached", target, "--")
                            if staged & conflicts else set[str]())
-        for relative in conflicts.intersection(SETTINGS_PATHS):
-            if replay_settings_json(repo, "HEAD", target, relative):
-                conflicts.remove(relative)
+        conflicts.difference_update({relative for relative in (conflicts - different_index).intersection(SETTINGS_PATHS)
+                                     if replay_settings_json(repo, "HEAD", target, relative)})
         conflicts.difference_update(matching_worktree_entries(repo, target, conflicts - different_index))
         if conflicts:
             return "promotion refused: tracked edits overlap promotion: " + "; ".join(
