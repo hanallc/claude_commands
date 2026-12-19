@@ -284,6 +284,80 @@ sleep() { exit 2; }
             time.sleep(0.001)
         return peak, programs, peak_sample
 
+    def test_private_temp_after_stop(self) -> None:
+        self.check_private_temp_after_signal(signal.SIGTERM)
+
+    def test_private_temp_after_child_kill(self) -> None:
+        self.check_private_temp_after_signal(signal.SIGKILL)
+
+    def check_private_temp_after_signal(self, number: signal.Signals) -> None:
+        # The default SIGTERM action skips both the context exit and the finally block.
+        script = """
+import os, signal, sys, tempfile
+from pathlib import Path
+root = Path(sys.argv[1])
+try:
+    with tempfile.TemporaryDirectory() as folder:
+        Path(folder, "data").touch()
+        (root / "folder").write_text(folder)
+        if sys.argv[2] == "kill":
+            os.kill(os.getpid(), signal.SIGKILL)
+        (root / "ready").write_bytes(b"1")
+        with (root / "control").open("rb") as control:
+            control.read(1)
+finally:
+    (root / "cleanup").touch()
+"""
+        with waiter_directory(prefix="waiter-temp-") as directory:
+            root = Path(directory)
+            environment = {**private_run_roots(root), "BUILDLOG_SCOPE": "0", "TMPDIR": directory,
+                           "TEMP": directory, "TMP": directory}
+            _ = private_waiter(root / "scripts", FAKE_SEND + "from scripts.agents import detached_runs\n"
+                               "raise SystemExit(detached_runs.main(sys.argv[1:]))")
+            ready, control = root / "ready", root / "control"
+            os.mkfifo(ready)
+            os.mkfifo(control)
+            with (isolated_staff_file(root / "staff.json", environment), patch.dict(os.environ, environment),
+                  patch.object(detached_runs, "_main_checkout", return_value=root),
+                  patch.object(detached_runs, "caller_from_environment",
+                               return_value=detached_runs.DirectorCaller("fixture", staff.StaffId("fixture"))),
+                  ready.open("r+b", buffering=0) as notice, control.open("r+b", buffering=0) as release):
+                write_text_atomic(root / "staff.json", '{"schema": 2, "rows": []}')
+                for name in ("detached_runs.conf", "shutdown.conf", "send.conf"):
+                    _ = copy_config_file_fixture(CONFIG.with_name(name), root / "conf" / name)
+                processes: list[subprocess.Popen[bytes]] = []
+                start = detached_runs._launch_supervisor  # pyright: ignore[reportPrivateUsage]
+
+                def capture(*args: object, **options: object) -> subprocess.Popen[bytes]:
+                    process = cast(Callable[..., subprocess.Popen[bytes]], start)(*args, **options)
+                    processes.append(process)
+                    return process
+
+                action = "kill" if number == signal.SIGKILL else "stop"
+                with patch.object(detached_runs, "_launch_supervisor", side_effect=capture):
+                    self.assertEqual(detached_runs.main(["start", "--session-dir", directory, "--label", action,
+                                                        "--", sys.executable, "-c", script, directory, action]), 0)
+                path, = (root / detached_runs.DETACHED_RUNS_DIR).glob("*.json")
+                process, = processes
+                with process:
+                    try:
+                        if number == signal.SIGTERM:
+                            self.assertTrue(select.select([notice], [], [], 20)[0])
+                            self.assertEqual(notice.read(1), b"1")
+                            self.assertTrue((Path((root / "folder").read_text()) / "data").exists())
+                            with patch.object(detached_runs.process_stop, "supported", return_value=False):
+                                self.assertEqual(detached_runs.main(["stop", str(path), "--reason", "fixture"]), 0)
+                        self.assertEqual(process.wait(timeout=30), 0)
+                    finally:
+                        _ = release.write(b"1")
+                self.wait_for_finishes([path], lambda: detached_run_record.read_detached_record(path)["status"] == "finished")
+                self.assertEqual(detached_run_record.read_detached_record(path).get("exit_code"), 128 + number)
+                self.assertFalse((root / "cleanup").exists())
+                child = Path((root / "folder").read_text())
+                self.assertFalse(child.exists(), child)
+                self.assertEqual(child.parent, path.with_suffix("") / "tmp")
+                self.assertFalse(child.parent.exists())
+
     def test_verify_waiter_removes_its_pin_after_stop(self) -> None:
         cases = ((signal.SIGTERM, "leader"), (signal.SIGINT, "leader"), (signal.SIGHUP, "leader"),
                  (signal.SIGTERM, "resistant leader"), (signal.SIGTERM, "resistant descendant"),

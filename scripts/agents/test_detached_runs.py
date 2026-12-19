@@ -2848,6 +2848,79 @@ sys.exit(1)
                 self.assertIn(f"{path} is not a run record", errors.getvalue())
                 self.assertEqual(path.read_bytes(), original)
 
+    def test_private_temp_at_launch_and_normal_exit(self) -> None:
+        script = """
+import os, stat, tempfile
+from pathlib import Path
+root = Path(os.environ["UNIT_DETACHED_RECORD"]).with_suffix("") / "tmp"
+for key in ("TMPDIR", "TEMP", "TMP"):
+    print(os.environ.get(key))
+print(oct(stat.S_IMODE(root.stat().st_mode)) if root.is_dir() else "missing")
+if root.is_dir():
+    Path(tempfile.mkdtemp(dir=root), "data").touch()
+"""
+        for inherited in (False, True):
+            with self.subTest(inherited=inherited):
+                path = self.record([sys.executable, "-c", script], run_id=f"normal-{inherited}")
+                folder = path.with_suffix("") / "tmp"
+                with patch.dict(os.environ):
+                    for key in ("TMPDIR", "TEMP", "TMP"):
+                        if inherited:
+                            os.environ[key] = str(self.root)
+                        else:
+                            _ = os.environ.pop(key, None)
+                    record = self.supervise(path)
+                self.assertEqual(record.get("exit_code"), 0)
+                self.assertFalse(folder.exists())
+                self.assertEqual(Path(record["log"]).read_text().splitlines(), [str(folder)] * 3 + ["0o700"])
+
+    def test_private_temp_preserves_the_child_selected_folder(self) -> None:
+        selected = self.root / "selected"
+        script = """
+import os, sys
+from pathlib import Path
+private = Path(os.environ["TMPDIR"])
+selected = Path(sys.argv[1])
+selected.mkdir()
+os.environ["TMPDIR"] = str(selected)
+(selected / "data").touch()
+(private / "link").symlink_to(selected, target_is_directory=True)
+print(private)
+"""
+        path = self.record([sys.executable, "-c", script, str(selected)])
+        with patch.dict(os.environ, {"TMPDIR": str(self.root)}):
+            record = self.supervise(path)
+        self.assertEqual(record.get("exit_code"), 0)
+        self.assertTrue((selected / "data").is_file())
+        folder = path.with_suffix("") / "tmp"
+        self.assertFalse(folder.exists())
+        self.assertEqual(Path(record["log"]).read_text().strip(), str(folder))
+
+    def test_private_temp_of_a_nested_run(self) -> None:
+        inner = self.record(["printenv", "TMPDIR"], run_id="inner")
+        script = """
+import os, sys
+from pathlib import Path
+from scripts.agents.detached_wait_test_support import run_and_finish
+from scripts.message import review_hold
+review_hold.request_kept_delivery = lambda identity: None
+folder = Path(os.environ["TMPDIR"])
+marker = folder / "outer"
+marker.touch()
+print(folder)
+assert run_and_finish(Path(sys.argv[1])) == 0
+assert marker.is_file()
+"""
+        outer = self.record([sys.executable, "-c", script, str(inner)], run_id="outer")
+        with patch.dict(os.environ, {"TMPDIR": str(self.root)}):
+            record = self.supervise(outer)
+        self.assertEqual(record.get("exit_code"), 0, Path(record["log"]).read_text())
+        for path in (inner, outer):
+            with self.subTest(run=path.stem):
+                folder = path.with_suffix("") / "tmp"
+                self.assertFalse(folder.exists())
+                self.assertEqual(path.with_suffix(".log").read_text().strip(), str(folder))
+
     def test_command_receives_the_recorded_staff_owner_without_a_session_environment(self) -> None:
         command = ["printenv", "BUILDLOG_OWNER_STAFF_ID"]
         path = self.record(command)
