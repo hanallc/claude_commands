@@ -2109,6 +2109,17 @@ class _OriginRename:
     made_at: str
     log_line: str = ""
     replaced_tip: str = ""
+    origin_old: str = ""
+
+    def old_action(self, path: Path, old_tip: str) -> Literal["delete", "keep", "-"]:
+        if not old_tip:
+            return "-"
+        if old_tip != self.remote_old or self.origin_old not in ("", "delete"):
+            return "keep"
+        if old_tip == self.tip:
+            return "delete"
+        result = git(path, "--no-replace-objects", "merge-base", "--is-ancestor", old_tip, self.tip, check=False)
+        return "delete" if result.returncode == 0 else "keep"
 
     def complete(self, path: Path, pending: Path, url: str, old_tip: str, new_tip: str) -> str:
         log = discard_log().with_name("renamed.log")
@@ -2120,16 +2131,16 @@ class _OriginRename:
                 logged = False
             if not logged:
                 _append_branch_log(log, self.log_line)
-        kept = self.publish(path, url, old_tip, new_tip) if self.remote_old else ""
+        outcome = self.publish(path, url, old_tip, new_tip) if self.remote_old else ""
         pending.unlink()
-        return kept
+        return outcome
 
     def publish(self, path: Path, url: str, old_tip: str, new_tip: str) -> str:
         from scripts.lib import origin_deletion
 
         run = partial(git, path, "--no-replace-objects", check=False)
         old_ref, new_ref = f"refs/heads/{self.old}", f"refs/heads/{self.new}"
-        kept = f"; kept origin/{self.old} ({old_tip})" if old_tip else ""
+        outcome = f"; kept origin/{self.old} ({old_tip})" if old_tip else ""
         try:
             if not new_tip:
                 created = origin_deletion.create_branch(run, url, new_ref, self.tip)
@@ -2147,19 +2158,20 @@ class _OriginRename:
                 )
                 if pushed.returncode:
                     raise OSError(failure_detail(pushed))
+            action = self.old_action(path, old_tip)
             if origin_deletion.exact_tip(run, new_ref, url) == self.tip:
-                if old_tip == self.remote_old == self.tip:
+                if action == "delete":
                     result = origin_deletion.delete_checked(path, "origin", old_ref, old_tip, expected_push_url=url)
                     if isinstance(result, (origin_deletion.Kept, origin_deletion.StaleLease)):
                         raise OSError(result.reason)
-                    kept = ""
+                    outcome = f"; deleted origin/{self.old} ({old_tip})" if isinstance(result, origin_deletion.Deleted) else ""
                 _ = git(path, "update-ref", "--no-deref", f"refs/remotes/origin/{self.new}", self.tip)
                 _ = git(path, "branch", "--set-upstream-to", f"origin/{self.new}", "--", self.new)
             else:
-                kept += f"; origin/{self.new} does not hold {self.tip}"
-            return kept
+                outcome += f"; origin/{self.new} does not hold {self.tip}"
+            return outcome
         except (OSError, Refused, ValueError, subprocess.SubprocessError) as error:
-            raise ValueError(f"{path}: local rename is done, origin step is pending{kept}: {error}") from error
+            raise ValueError(f"{path}: local rename is done, origin step is pending{outcome}: {error}") from error
 
 
 def _rename_branch(path: Path, expected: str, *, check: bool) -> None:
@@ -2188,10 +2200,6 @@ def _rename_branch(path: Path, expected: str, *, check: bool) -> None:
                     or saved.made_at != record.made_at):
                 raise ValueError(f"{path}: another origin rename is pending")
             old = saved.old
-            if check and current == expected:
-                kind = "origin" if saved.remote_old else "local"
-                print(f"pending {kind} rename {path}: {old} -> {expected}")
-                return
         elif current == expected:
             print(f"unchanged {path}: {current}")
             return
@@ -2220,12 +2228,18 @@ def _rename_branch(path: Path, expected: str, *, check: bool) -> None:
         if os.path.lexists(queue) and not queue.is_file():
             raise ValueError(f"unreadable land queue: {queue}")
         if current == expected:
+            if check:
+                kind = "origin" if plan.remote_old else "local"
+                action = plan.old_action(path, remote_old)
+                detail = f"; {action} origin/{old} ({remote_old})" if remote_old else ""
+                print(f"pending {kind} rename {path}: {old} -> {expected}{detail}")
+                return
             with land_queue.edited(skip_unchanged=True) as items:
                 _check_land_queue(path, tip, heads.get("refs/heads/main", "refs/heads/main"), items)
                 _refresh_branch(record, entry, expected)
-                kept = plan.complete(path, pending, url, remote_old, remote_new)
+                outcome = plan.complete(path, pending, url, remote_old, remote_new)
             kind = "origin" if plan.remote_old else "local"
-            print(f"completed {kind} rename {path}: {old} -> {expected}{kept}")
+            print(f"completed {kind} rename {path}: {old} -> {expected}{outcome}")
             return
         replaced = merged_branch.local_tip(run, new_ref)
         action = "replace" if check else "replaced"
@@ -2251,7 +2265,10 @@ def _rename_branch(path: Path, expected: str, *, check: bool) -> None:
         reject_branch_in_use(entry.common_dir, expected)
         with land_queue.edited(skip_unchanged=True) as items:
             _check_land_queue(path, tip, heads.get("refs/heads/main", "refs/heads/main"), items)
+            origin_old = plan.old_action(path, remote_old)
             if check:
+                if remote_old:
+                    details += f"; {origin_old} origin/{old} ({remote_old})"
                 print(f"rename {path}: {old} -> {expected}{details}")
                 return
             if (_required_branch(entry) != old or merged_branch.local_tip(run, old_ref) != tip
@@ -2261,8 +2278,8 @@ def _rename_branch(path: Path, expected: str, *, check: bool) -> None:
                 stamp = datetime.now(timezone.utc).isoformat(timespec="microseconds")
                 line = (f"{stamp} old={old} new={expected} local={tip} origin={remote_old or '-'}"
                         + f" replaced={expected if replaced else '-'} tip={replaced or '-'}"
-                        + f" origin_target={remote_new or '-'}\n")
-                plan = replace(plan, log_line=line, replaced_tip=replaced or "")
+                        + f" origin_target={remote_new or '-'} origin_old={origin_old}\n")
+                plan = replace(plan, log_line=line, replaced_tip=replaced or "", origin_old=origin_old)
                 write_text_atomic(pending, json.dumps(asdict(plan)))
             if replaced:
                 _ = git(path, "update-ref", "--no-deref", "-d", new_ref, replaced)

@@ -127,14 +127,58 @@ class RenameBranchTests(WorktreeLayoutFixture):
         self.assertEqual(self.git(self.origin, "rev-parse", "demo-round"), tip)
         self.assertEqual(self.git(self.origin, "rev-parse", "demo-fix"), moved)
 
-    def test_keep_old_origin_when_the_new_tip_differs(self) -> None:
+    def test_delete_an_old_origin_tip_that_is_a_strict_ancestor(self) -> None:
         self.publish(self.tree, "demo-round")
-        old = self.git(self.tree, "rev-parse", "HEAD").strip()
+        old = self.git(self.tree, "rev-parse", "HEAD")
         new = self.commit(self.tree, "fix.txt", "local\n")
+        self.assertIn(f"; delete origin/demo-round ({old})", self.rename(str(self.tree), "--check").stdout)
+        self.assertEqual(self.git(self.origin, "rev-parse", "demo-round"), old)
         result = self.rename(str(self.tree))
-        self.assertIn("kept origin/demo-round", result.stdout)
-        self.assertEqual(self.git(self.origin, "rev-parse", "demo-round").strip(), old)
-        self.assertEqual(self.git(self.origin, "rev-parse", "demo-fix").strip(), new)
+        self.assertIn(f"; deleted origin/demo-round ({old})", result.stdout)
+        self.assertEqual(self.git(self.origin, "branch", "--list", "demo-round"), "")
+        self.assertEqual(self.git(self.origin, "rev-parse", "demo-fix"), new)
+        self.assertIn(" origin_old=delete", (self.state / "renamed.log").read_text())
+
+    def test_keep_an_old_origin_tip_on_another_branch_of_history(self) -> None:
+        old = self.commit(self.merge_tree, "other.txt", "other\n")
+        _ = self.git(self.merge_tree, "push", "origin", "HEAD:refs/heads/demo-round")
+        new = self.commit(self.tree, "fix.txt", "local\n")
+        self.assertIn(f"; keep origin/demo-round ({old})", self.rename(str(self.tree), "--check").stdout)
+        result = self.rename(str(self.tree))
+        self.assertIn(f"; kept origin/demo-round ({old})", result.stdout)
+        self.assertEqual(self.git(self.origin, "rev-parse", "demo-round"), old)
+        self.assertEqual(self.git(self.origin, "rev-parse", "demo-fix"), new)
+        self.assertIn(" origin_old=keep", (self.state / "renamed.log").read_text())
+
+    def test_keep_an_old_origin_tip_when_the_local_object_is_missing(self) -> None:
+        self.publish(self.tree, "demo-round")
+        old = self.git(self.origin, "commit-tree", "demo-round^{tree}", "-m", "origin only")
+        _ = self.git(self.origin, "update-ref", "refs/heads/demo-round", old)
+        self.assertIn(f"; keep origin/demo-round ({old})", self.rename(str(self.tree), "--check").stdout)
+        self.assertIn(f"; kept origin/demo-round ({old})", self.rename(str(self.tree)).stdout)
+        self.assertEqual(self.git(self.origin, "rev-parse", "demo-round"), old)
+
+    def test_lease_keeps_an_old_origin_tip_that_moves_after_the_plan(self) -> None:
+        self.publish(self.tree, "demo-round")
+        old = self.git(self.tree, "rev-parse", "HEAD")
+        moved = self.commit(self.tree, "first.txt", "first\n")
+        new = self.commit(self.tree, "second.txt", "second\n")
+        exact = origin_deletion.exact_tip
+
+        def advance(run: git_merge_tree.GitRunner, ref: str, origin: str = "origin") -> str:
+            _ = self.git(self.tree, "push", "origin", f"{moved}:refs/heads/demo-round")
+            return exact(run, ref, origin)
+
+        with patch.object(origin_deletion, "exact_tip", advance):
+            result = self.rename(str(self.tree), code=1)
+        self.assertIn(f"; kept origin/demo-round ({old})", result.stderr)
+        self.assertIn("origin_old=delete", (self.state / "renamed.log").read_text())
+        pending = self.record_path(self.tree).with_suffix(".rename")
+        self.assertIn('"origin_old": "delete"', pending.read_text())
+        self.assertIn(f"; keep origin/demo-round ({moved})", self.rename(str(self.tree), "--check").stdout)
+        self.assertIn(f"; kept origin/demo-round ({moved})", self.rename(str(self.tree)).stdout)
+        self.assertEqual(self.git(self.origin, "rev-parse", "demo-round"), moved)
+        self.assertEqual(self.git(self.origin, "rev-parse", "demo-fix"), new)
 
     def test_refuse_local_and_origin_targets_with_own_work(self) -> None:
         tip = self.commit(self.merge_tree, "other.txt", "other\n")
