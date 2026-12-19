@@ -74,12 +74,17 @@ from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.folder_publication import LockedPublicationHold, PublicationKey, publication_hold
+
+
+# The hook dispatcher imports this module to share staff before it freezes the parent heap.
+if TYPE_CHECKING or __name__ != "__main__":
+    from scripts.production.staff import CopyOwner, StaffRow
+
 if TYPE_CHECKING:
     from scripts.build_queue.admission_records import (
         ACTIVE_GATES as ACTIVE_GATES, CopyAdmissionRefused as CopyAdmissionRefused,
         precheck_copy_owner as precheck_copy_owner, recorded_owner as recorded_owner,
     )
-    from scripts.production.staff import CopyOwner, StaffRow
     from scripts.build_queue import admission_wire, first_step, placement
     from scripts.lib import removal_guard
     from scripts.lint import tmp_sweep

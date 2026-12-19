@@ -10,7 +10,6 @@ from collections import deque
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import cache
-from importlib import import_module
 import io
 import json
 import os
@@ -25,11 +24,6 @@ from typing import Protocol, cast, override
 
 from scripts.copies import shell_syntax as syntax
 from scripts.lib.file_module import load_file_module
-
-
-# The hook dispatcher shares staff with its children before it freezes the parent heap.
-if __name__ != "__main__":
-    _ = import_module("scripts.production.staff")
 
 
 class ShellCommands(Protocol):
