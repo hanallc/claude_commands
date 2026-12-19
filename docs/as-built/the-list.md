@@ -33,8 +33,12 @@ The CLI checks that the encoded Studio form can hold the saved Description and a
 The update logs the producer's name or Morty's `--source`.
 Only nate can change a Description that he saved in Studio.
 Before the first save, Description shows the report words or the words that filed the item.
-The model can refuse each CLI List field once. The next save of that field can use revised text.
-The List keeps its character limits and fixed text checks.
+The model can refuse a List CLI `add` or `update` draft once.
+That call reports feedback for all fields that the model refuses.
+The next call for the same draft skips model review, even if you change other fields.
+An `add` draft is the caller's next `add`, so after a refused `add` that you leave, your next `add` skips model review once.
+The List checks character limits and fixed text rules on every call.
+A successful save clears the refusals for the draft.
 After model feedback, repeat `/new_item`, List `add`, or Change `add` with the same or revised words.
 For Change `add` with an explicit `--request-id`, keep that ID on the repeat.
 The model sees the first line as a title once. The saved item keeps nate's words.
