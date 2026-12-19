@@ -3958,6 +3958,36 @@ class SendTests(SendFixture):
             self.assertEqual(queue.call_count, 2)
             self.assertEqual(send.read_queue(send.queue_path(address)), [])
 
+    def test_repeated_requests_do_not_extend_the_release_worker_lifetime(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf",
+                                 "# whole: 1..\nrelease_worker_max_seconds=7\nsession_batch_minutes=15")
+        folder = review_hold.release_inbox()
+        identity = self.staff_rows["recipient"].id
+        request, payload = review_hold.release_request(review_hold.kept_command(identity))
+        elapsed = 0.0
+
+        def wake_worker(timeout: float) -> list[bool]:
+            nonlocal elapsed
+            self.assertLess(elapsed, 7.0)
+            self.assertEqual(timeout, 7.0 - elapsed)
+            elapsed += min(3.0, timeout)
+            write_text_atomic(request, payload)
+            with (folder / "wake").open("wb", buffering=0) as pipe:
+                _ = pipe.write(b"x")
+            return [True]
+
+        with ((folder / "owner").open("a") as lock,
+              mock.patch.object(send.time, "monotonic", side_effect=lambda: elapsed),
+              mock.patch.object(selectors.DefaultSelector, "select", side_effect=wake_worker),
+              mock.patch.object(send, "deliver_kept", return_value=0) as deliver):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
+            with (folder / "owner").open("a") as fresh:
+                fcntl.flock(fresh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertEqual(elapsed, 7.0)
+        self.assertEqual(deliver.call_args_list, [mock.call(identity)] * 3)
+        self.assertFalse(request.exists())
+
     def test_release_worker_finishes_the_drain_before_it_exits_at_the_limit(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf",
                                  "# whole: 1..\nrelease_worker_max_seconds=7\nsession_batch_minutes=15")
