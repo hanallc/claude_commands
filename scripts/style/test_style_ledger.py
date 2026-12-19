@@ -3091,6 +3091,51 @@ else:
             self.assertEqual(ledger.retry_merged_berth_releases(), ())
             self.assertEqual(self.released(calls), ["director"])
 
+    def merge_with_removed_phase_checkout(self, *, released: bool,
+                                          missing_staff_checkout: bool = False) -> tuple[Path, Path, Path, str]:
+        self.sync()
+        source = self.sources[0]
+        rule = self.assign_ticket("2020", source)
+        self.checkpoint_ticket("2020", source, rule)
+        owner = self.style_director()
+        run = self.root / "runs" / "own"
+        directory = phase_reservation.phase_directory(run, "berth-2783f")
+        _ = phase_reservation.enroll(directory, directory.name, "board_ready")
+        _ = (run / unit_runs.STATE_FILE).write_text(json.dumps({unit_runs.OWNER_FIELD: owner.id}))
+        _ = staff.set_run(owner.id, staff.OpenRun(run))
+        if missing_staff_checkout:
+            missing = staff.PresentWorktree(staff.worktree_machine(owner), self.root / "missing-staff-checkout")
+            _ = staff.set_worktree(owner.id, missing, expected=owner.worktree)
+        checkout = self.root / "removed-checkout"
+        _ = (directory / phase_reservation.WORKTREE_FILE).write_text(str(checkout))
+        self.assertTrue(phase_reservation.record_active(
+            directory, phase_reservation.Acquisition(BERTH_CLAIMS["unlinked-phase"], "own-run", self.tip)))
+        calls = self.fake_berth_release(settled="unlinked-phase" if released else "", directors=("director",))
+        errors = io.StringIO()
+        with (mock.patch.object(unit_runs, "run_roots", return_value=(run.parent,)),
+              mock.patch.object(berth_board, "read_board", side_effect=read_berth_board), redirect_stderr(errors)):
+            self.merge_ticket("2020")
+        with self.ledger() as ledger:
+            self.assertEqual(ledger.ticket_get("2020")["state"], "merged")
+        return directory / phase_reservation.STATE_FILE, checkout, calls, errors.getvalue()
+
+    def test_merge_skips_a_removed_own_checkout_after_berth_release(self) -> None:
+        record, checkout, calls, errors = self.merge_with_removed_phase_checkout(released=True)
+        skipped = f"style_ledger: skipped missing holder checkout {str(checkout)!r} from record {str(record)!r}"
+        self.assertEqual(errors.splitlines().count(skipped), 1, errors)
+        self.assertEqual(self.released(calls), ["director"])
+
+    def test_merge_checks_a_released_claim_when_the_staff_checkout_is_missing(self) -> None:
+        _, _, calls, errors = self.merge_with_removed_phase_checkout(released=True, missing_staff_checkout=True)
+        self.assertEqual(self.released(calls), ["director"], errors)
+
+    def test_merge_defers_holder_release_for_a_removed_own_checkout_with_an_active_claim(self) -> None:
+        record, checkout, calls, errors = self.merge_with_removed_phase_checkout(released=False)
+        self.assertIn("holder releases stay pending", errors)
+        self.assertIn(str(record), errors)
+        self.assertIn(str(checkout), errors)
+        self.assertEqual(self.released(calls), [])
+
     def test_stale_holder_in_another_run_does_not_stop_merge_or_refill(self) -> None:
         self.sync()
         first, second = self.sources[:2]
