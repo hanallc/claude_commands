@@ -893,8 +893,6 @@ const realFetch=fetch,posts=[];
 let confirmUndo,finishVerdict;
 window.setInterval=()=>0;
 window.fetch=async(url,options)=>{
- if(String(url).startsWith('/send-hold/') && options?.method!=='POST')
-  return new Promise(resolve=>{finishVerdict=resolve;});
  if(options?.method!=='POST') return realFetch(url,options);
  if(String(url).endsWith('/undo')) return new Promise(resolve=>{confirmUndo=resolve;});
  posts.push(new URLSearchParams(options.body));
@@ -905,6 +903,9 @@ window.fetch=async(url,options)=>{
         probe = r"""<script>
 (async()=>{
  const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const fetchPage=window.fetch;
+ window.fetch=(url,options)=>String(url).startsWith('/send-hold/') && options?.method!=='POST'
+  ? new Promise(resolve=>{finishVerdict=resolve;}) : fetchPage(url,options);
  const host=window.top.document,words='Keep these words.';
  let sentTo='';
  const until=async(test,label)=>{
@@ -966,15 +967,14 @@ window.fetch=async(url,options)=>{
   check(!row()?.getClientRects().length,'A late Undo must hide the row again before the verdict.');
   check(host.querySelector('[data-send-undo]')?.textContent==='Too late to undo. Checking the result…',
    'A late Undo must show the reason.');
-  check(window.reviewPending.has(key),'The save must stay pending until the verdict.');
+  check(form.dataset.sending,'The save must stay pending until the verdict.');
   finishVerdict(Response.json({answer:'works',words_saved:true,state:'Done',later:0}));
-  await until(()=>!window.reviewPending.has(key),'The verdict stayed pending after a late Undo.');
+  await until(()=>!form.dataset.sending,'The verdict stayed pending after a late Undo.');
  }catch(error){failures.push(String(error));}
  failures.push(JSON.stringify([sentTo,posts.at(-1)?.toString() || '']));
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>"""
         markup = browser_markup(self.root).replace('<head>', '<head>'+setup, 1).replace('</body>', probe+'</body>')
-        markup = markup.replace('const pendingSaves=new Map()', 'const pendingSaves=window.reviewPending=new Map()', 1)
         results, = self.firefox_probe_results(markup.encode())
         self.assertEqual(results[:-1], [])
         toast, body = cast(tuple[str, str], json.loads(results[-1]))
