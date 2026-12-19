@@ -612,7 +612,9 @@ def codex_start(fields: dict[str, object]) -> DispatchResult:
     if fields["source"] in ("compact", "resume"):
         modules.extend(("scripts.message.sessions", "scripts.lib.unit_runs"))
     payload = json.dumps({**fields, "native_family": "codex"})
-    return _preloaded_dispatch("session_start", CODEX_START, payload, modules)
+    # Keep the dispatcher as the parent for the pane hook's ancestry check.
+    _preload_shared_dependencies(modules)
+    return _run_hooks("session_start", CODEX_START, payload)
 
 
 def codex_role_prompt(fields: dict[str, object]) -> None:
