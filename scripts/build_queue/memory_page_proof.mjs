@@ -1977,57 +1977,29 @@ try {
           console.log(JSON.stringify({shots,output:folder}));
           break browserProof;
         }
-        const focusChecks = [];
-        if (newItemProof) {
-          await checkNewItem(navigate, evaluate, call);
-          focusChecks.push('New item focus');
-          if (!focusProof) {
-            console.log(JSON.stringify({pass:true,proof:'New item focus'}));
-            break browserProof;
-          }
-        }
-        if (swapFocusProof) {
-          await navigate('memory_live.html', false);
-          const focus = await evaluate(`(() => {
-            document.querySelector('#pill').click();
-            const dialog = document.querySelector('#builds-swap-dialog');
-            const selector = '.pool-toggle[data-owner-key="pool:outside"]';
-            const button = dialog.querySelector(selector);
-            button.focus();
-            const before = dialog.matches(':modal') && document.activeElement === button;
-            render({...latest, read_at:latest.read_at + 1});
-            return {before, replaced:!button.isConnected, restored:document.activeElement === dialog.querySelector(selector)};
-          })()`);
-          assert.deepEqual(focus, {before:true, replaced:true, restored:true});
-          focusChecks.push('Swap focus');
-          if (!focusProof) {
-            console.log(JSON.stringify({pass:true,proof:'Swap focus'}));
-            break browserProof;
-          }
-        }
-        if (parentSpaceProof) {
-          await navigate('memory_live.html');
-          const states = await evaluate(`(async () => {
-            const checked = [];
-            for (const tag of ['select', 'button']) {
-              const control = document.createElement(tag);
-              document.body.append(control);
-              await new Promise(resolve => {
-                window.addEventListener('message', () => {
-                  checked.push({focused:document.hasFocus() && document.activeElement === control, paused});
-                  resolve();
-                }, {once:true});
-                parent.postMessage('console-space', location.origin);
-                control.focus();
-              });
-              control.remove();
-              if (paused) setPaused(false);
+        if (newItemProof || swapFocusProof || parentSpaceProof) {
+          const checks = [
+            [newItemProof, 'New item focus', () => checkNewItem(navigate, evaluate, call)],
+            [swapFocusProof, 'Swap focus', () => checkSwapFocus(navigate, evaluate)],
+            [parentSpaceProof, 'Parent Space', () => checkParentSpace(navigate, evaluate)],
+          ];
+          const proofs = {};
+          for (const [enabled, name, check] of checks) {
+            if (!enabled) continue;
+            if (!focusProof) {
+              await check();
+              console.log(JSON.stringify({pass:true, proof:name}));
+              break browserProof;
             }
-            return checked;
-          })()`);
-          assert.deepEqual(states, [{focused:true, paused:false}, {focused:true, paused:false}]);
-          focusChecks.push('Parent Space');
-          console.log(JSON.stringify(focusProof ? {pass:true,proofs:focusChecks} : {pass:true,proof:'Parent Space'}));
+            try {
+              await check();
+              proofs[name] = 'pass';
+            } catch (error) {
+              proofs[name] = String(error?.stack ?? error);
+            }
+          }
+          assert.deepEqual(Object.keys(proofs), ['New item focus', 'Swap focus', 'Parent Space']);
+          console.log(JSON.stringify({pass:true, proofs}));
           break browserProof;
         }
         if (runningTipProof) {
@@ -3942,6 +3914,44 @@ try {
           }
           await exited;
         }
+      }
+
+      async function checkSwapFocus(navigate, evaluate) {
+        await navigate('memory_live.html', false);
+        const focus = await evaluate(`(() => {
+          document.querySelector('#pill').click();
+          const dialog = document.querySelector('#builds-swap-dialog');
+          const selector = '.pool-toggle[data-owner-key="pool:outside"]';
+          const button = dialog.querySelector(selector);
+          button.focus();
+          const before = dialog.matches(':modal') && document.activeElement === button;
+          render({...latest, read_at:latest.read_at + 1});
+          return {before, replaced:!button.isConnected, restored:document.activeElement === dialog.querySelector(selector)};
+        })()`);
+        assert.deepEqual(focus, {before:true, replaced:true, restored:true});
+      }
+
+      async function checkParentSpace(navigate, evaluate) {
+        await navigate('memory_live.html');
+        const states = await evaluate(`(async () => {
+          const checked = [];
+          for (const tag of ['select', 'button']) {
+            const control = document.createElement(tag);
+            document.body.append(control);
+            await new Promise(resolve => {
+              window.addEventListener('message', () => {
+                checked.push({focused:document.hasFocus() && document.activeElement === control, paused});
+                resolve();
+              }, {once:true});
+              parent.postMessage('console-space', location.origin);
+              control.focus();
+            });
+            control.remove();
+            if (paused) setPaused(false);
+          }
+          return checked;
+        })()`);
+        assert.deepEqual(states, [{focused:true, paused:false}, {focused:true, paused:false}]);
       }
 
       async function checkNewItem(navigate, evaluate, call) {
