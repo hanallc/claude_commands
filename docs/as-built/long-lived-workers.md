@@ -156,6 +156,8 @@ The unit pane selector returns exit 3 without an address when the owner is unkno
 The Claude SessionStart hook checks the nearest Claude ancestor against the foreground PID before either write.
 A worker roster needs a proved open pane before it uses a Claude registry entry for status and routing.
 A proved Codex PID can supply its account while its conversation address stays unknown.
+A Codex process with no thread proof blocks the stop proof of a conversation.
+The exception is a pane whose launch record names another staff row, because that pane runs the other row's thread.
 `process_placement` distinguishes a verified pane, a confirmed non-pane process, and unknown placement.
 The staff thread reader uses resume arguments only for a confirmed non-pane process.
 `pane_activity` checks whether the pane runs a program or sits at its shell.
