@@ -2517,6 +2517,44 @@ else:
         labels = {claim: label for label, claim in BERTH_CLAIMS.items()}
         return [labels.get(claim, claim) for claim in calls.read_text().splitlines()] if calls.exists() else []
 
+    def test_ticket_drop_closes_the_phase_and_retries_only_its_claim(self) -> None:
+        self.check_ticket_drop()
+
+    def test_ticket_drop_recovers_a_claim_missing_from_the_ledger(self) -> None:
+        with mock.patch.object(style_ledger, "record_phase_berth_claim"):
+            self.check_ticket_drop()
+
+    def check_ticket_drop(self) -> None:
+        self.sync()
+        owner = self.style_director()
+        path = self.sources[0]
+        _ = self.assign_ticket("1583", path)
+        directory = self.phase_edit(owner, "1583", "phase-1583", path)
+        run = directory.parent.parent
+        record = staff.record_path()
+        document = cast(dict[str, object], json.loads(record.read_text()))
+        rows = cast(list[dict[str, object]], document["rows"])
+        next(row for row in rows if row["id"] == owner.id)["run"] = str(run)
+        _ = record.write_text(json.dumps(document))
+        history = self.root / "history"
+        events = history / "runs" / (run.name + ".jsonl")
+        events.parent.mkdir(parents=True)
+        _ = (run / recorder_state.STATE_FILENAME).write_text(json.dumps({
+            "owner_staff_id": owner.id, "run_id": run.name, "history_file": str(events),
+            "open_phases": [{"id": "7", "title": "1583", "instance_id": "instance", "status": "active"}]}))
+        calls = self.fake_berth_release(retry="phase-1583", directors=("director", "phase-1583"))
+        with mock.patch.dict(os.environ, UNIT_HISTORY_DIR=str(history), STALL_WATCH_STATE_DIR=str(self.root / "watch")), self.ledger() as ledger:
+            with self.assertRaisesRegex(style_ledger.LedgerError, "waiting for integration"):
+                ledger.ticket_drop("1583")
+            self.assertEqual(ledger.ticket_get("1583")["state"], "dropped")
+            self.assertEqual(recorder_state.read_open_phases(run), [])
+            self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
+            ledger.ticket_drop("1583")
+            ledger.ticket_drop("1583")
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+        self.assertEqual(self.released(calls), ["phase-1583", "phase-1583"])
+        self.assertEqual(events.read_text().count('"phase_dropped"'), 1)
+
     def test_ticket_merge_releases_phase_and_director_claims(self) -> None:
         self.sync()
         owner = self.style_director()
@@ -2922,7 +2960,12 @@ else:
             self.assertEqual(saved, [(BERTH_CLAIMS["phase-1583"],)])
             checkpoint = ledger.ticket_get("1583")["checkpoint"]
             ledger.ticket_checkpoint("1583", checkpoint, str(directory.parent.parent), directory.name)
-            self.assertEqual(ledger.release_merged_reservations(), ())
+            output = io.StringIO()
+            with (mock.patch.object(sys, "argv", ["style_ledger.py", "ticket", "merge", "--repo", str(self.repo), "--id", "1589"]),
+                  redirect_stdout(output)):
+                style_ledger.main()
+                style_ledger.main()
+            self.assertEqual(output.getvalue().count(f"only a phase can release reservation {BERTH_CLAIMS['phase-1583']}"), 1)
         self.assertEqual(self.released(calls), [])
 
     def test_holder_retry_preserves_a_merged_tickets_phase_after_phase_release_refuses(self) -> None:

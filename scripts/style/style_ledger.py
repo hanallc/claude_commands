@@ -5906,7 +5906,64 @@ class Ledger:
                 return MergedWithPendingHolderRelease(tuple(not_built), holder_release_pending)
             return tuple(not_built)
 
-        return retry_on_change(attempt)
+        result = retry_on_change(attempt)
+        if target == "dropped" and required_state != "queued":
+            ticket = self._ticket(id)
+            if ticket["branch"]:
+                self._drop_ticket_phases(ticket)
+        return result
+
+    def _drop_ticket_phases(self, ticket: TicketRecord) -> None:
+        """Close the ticket phases after the ledger commits. A repeat retries unconfirmed releases."""
+        from scripts.direct import phase_reservation, recorder_state
+
+        id = ticket["id"]
+        claims: list[tuple[str, str, str, str]] = []
+        if self._has_berth_table("ticket_berth_claim_work"):
+            claims = cast(list[tuple[str, str, str, str]], self._connection.execute(
+                "SELECT c.reservation,c.worktree,w.directory,w.work_name FROM ticket_berth_claims c "
+                + "JOIN ticket_berth_claim_work w USING(reservation) WHERE c.ticket=? AND c.released=0", (id,)).fetchall())
+        runs = {Path(directory).parent.parent for _, _, directory, _ in claims}
+        owner = self.staff_resolver().record.by_id(staff.StaffId(ticket["unit"]))
+        if owner is not None and isinstance(owner.run, staff.OpenRun):
+            runs.add(owner.run.path)
+        for run in runs:
+            state = recorder_state.read_state(run / recorder_state.STATE_FILENAME)
+            if state.get("owner_staff_id") != ticket["unit"]:
+                raise LedgerError(f"ticket {id}: cannot confirm the phase owner in {run}")
+            for phase in recorder_state.open_phases(state):
+                if phase.get("title") != id:
+                    continue
+                phase_id = phase.get("id")
+                if not isinstance(phase_id, str) or not phase_id:
+                    raise LedgerError(f"ticket {id}: missing phase ID in {run}")
+                folder = phase_reservation.phase_directory(run, phase_id)
+                # The edit hook can save the phase record even if the ledger write fails.
+                claim = phase_reservation.saved_ticket_claim(folder, id, publishing=True)
+                if claim and not any(row[0] == claim for row in claims):
+                    root = phase_reservation.phase_worktree(folder).root
+                    self._save_phase_claim(id, claim, root, folder, "dropped")
+                    name = phase_reservation.read_phase_work_name(folder, staff.caller_identity(), root=root)
+                    claims.append((claim, str(root), str(folder), name))
+                scripts = Path(__file__).resolve().parents[1]
+                result = subprocess.run([str(scripts / "lib/py"), str(scripts / "direct/progress_history.py"),
+                                         "drop-phase", "--session-dir", str(run), "--phase-id", phase_id,
+                                         "--reason", f"Style ticket {id} dropped."],
+                                        capture_output=True, text=True, check=False)
+                if result.returncode:
+                    raise LedgerError(f"ticket {id}: cannot drop phase {phase_id}: {result.stderr.strip()}")
+        for reservation, worktree, directory, name in claims:
+            folder = Path(directory)
+            if any(phase_reservation.phase_directory_name(phase_id) == folder.name
+                   for phase_id in recorder_state.read_open_phase_ids(folder.parent.parent)):
+                raise LedgerError(f"ticket {id}: phase {folder} is still open")
+            release = self._release_berth_claim(f"ticket {id}", reservation, Path(worktree), name)
+            if release.still_held:
+                raise LedgerError(f"{release.line}. Retry ticket drop.")
+            _ = phase_reservation.clear(folder, repo=Path(worktree), dropped_claim=(id, reservation))
+            with self._connection:
+                _ = self._connection.execute("UPDATE ticket_berth_claims SET released=1 WHERE reservation=? AND ticket=?",
+                                             (reservation, id))
 
     @_ticket_operation("assign")
     def ticket_assign(self, id: str, branch: str) -> None:
@@ -6298,6 +6355,10 @@ class Ledger:
     def record_berth_claim(self, id: str, reservation: str, worktree: Path, *,
                            phase_directory: Path | None = None) -> None:
         """Save the exact claim that the phase acquired."""
+        self._save_phase_claim(id, reservation, worktree, phase_directory, "assigned")
+
+    def _save_phase_claim(self, id: str, reservation: str, worktree: Path, phase_directory: Path | None,
+                          expected: TicketState) -> None:
         from scripts.direct import phase_reservation
 
         _ = phase_reservation.berth_claim_id(reservation, f"ticket {id}")
@@ -6321,7 +6382,7 @@ class Ledger:
             if previous is not None and previous != (id, str(root)):
                 raise LedgerError(f"reservation {reservation} already belongs to ticket {previous[0]} in {previous[1]}")
             if previous is None:
-                if ticket["state"] != "assigned":
+                if ticket["state"] != expected:
                     raise LedgerError(f"ticket {id}: cannot record a berth claim in state {ticket['state']}")
                 _ = self._connection.execute(
                     "INSERT INTO ticket_berth_claims(reservation,ticket,worktree) VALUES (?,?,?)",
@@ -6594,8 +6655,8 @@ class Ledger:
                         claim_rows = cast(list[tuple[object]], self._connection.execute(
                             "SELECT reservation FROM ticket_berth_releases WHERE worktree=?", (worktree,)).fetchall())
                         candidates = {phase_reservation.berth_claim_id(value, "saved holder claim") for (value,) in claim_rows}
-                        needed = (self._holder_has_live_ticket(ticket, unit, holder)
-                                  or reservation in self._holder_release_exclusions(unit, holder, candidates))
+                        live = self._holder_has_live_ticket(ticket, unit, holder)
+                        needed = live or reservation in self._holder_release_exclusions(unit, holder, candidates)
                     except _HolderReleaseCheckRefused as error:
                         pending = HeldReservationRelease(f"ticket {ticket}: holder releases stay pending: {error}",
                                                          True, holder_claim=True)
@@ -6608,6 +6669,9 @@ class Ledger:
                         continue
                     if needed:
                         _ = self._connection.execute("DELETE FROM ticket_berth_releases WHERE reservation=?", (reservation,))
+                        if not live:
+                            releases.append(HeldReservationRelease(
+                                f"ticket {ticket}: only a phase can release reservation {reservation}", False, holder_claim=True))
                         continue
                     release = self._release_berth_claim(f"ticket {ticket}, holder {worktree}", reservation, Path(worktree))
                     if not release.still_held:
@@ -7816,6 +7880,9 @@ class Ledger:
                         _ = self._connection.execute(
                             "INSERT INTO rule_body_withdrawals VALUES (?,?) ON CONFLICT(finding_id) DO UPDATE SET rule_blob=excluded.rule_blob",
                             (item.finding.finding_id, item.verdict.rule_blob))
+            for ticket in cancelled:
+                if ticket["branch"]:
+                    self._drop_ticket_phases(ticket)
             return plan
 
         return retry_on_change(attempt)
