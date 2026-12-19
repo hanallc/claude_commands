@@ -9,13 +9,14 @@ A row is listed for removal review when all of these hold:
 1. No process of this user uses a path in it. A process that the scan cannot read does not count.
 2. No process holds its lock file (<name>.lock beside it).
 3. No entry in it changed within folders.unused_days.
-4. Each Git repository in it has no work that is not on a remote. A bare repository keeps the row.
+4. Each repository passes tmp_sweep.repo_git_work. A bare repository keeps the row.
 An entry that cannot be read keeps its row. Each other row prints why it stays.
 The outside kind removes nothing: it has no remove step until nate approves it (removal_approval).
 """
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import closing
 from dataclasses import dataclass
 import fnmatch
 import glob
@@ -40,9 +41,12 @@ class Area:
     name: str
     root: Path
     known: tuple[str, ...]
+    protected: Callable[[str], bool] | None = None
 
     def knows(self, name: str) -> bool:
         base = next((name.removesuffix(end) for end in SIDECARS if name.endswith(end)), name)
+        if self.protected and self.protected(base):
+            return True
         return any(fnmatch.fnmatchcase(base, pattern) for pattern in self.known)
 
 
@@ -53,7 +57,7 @@ def model_names(home: Path, build: Path) -> tuple[tuple[str, ...], tuple[str, ..
     roots.extend(build_folders.verified_main_checkouts().values())
     home_names = tuple(path.relative_to(home).parts[0] for path in roots if path.is_relative_to(home) and path != home)
     guard = removal_guard.read(build_top=build)
-    build_names = (*sorted(guard.names.repositories), *sorted(removal_guard.PROTECTED_TOP),
+    build_names = (*sorted(guard.names.repositories),
                    "copies-source", "copies-source-[0-9]*", "p-*")
     return home_names, build_names
 
@@ -69,8 +73,9 @@ def areas() -> tuple[Area, ...]:
     found = [("home", home, known["home"], home_model),
              ("root", Path("/"), known["root"], ()),
              ("build", build, known["build"], build_model)]
-    return tuple(Area(name, root, (*known, *model)) for name, root, known, model in found
-                 if known != NOT_READ and root.is_dir())
+    protected = removal_guard.PROTECTED_TOP.for_scan()
+    return tuple(Area(name, root, (*words, *model), protected if name == "build" else None)
+                 for name, root, words, model in found if words != NOT_READ and root.is_dir())
 
 
 def outside_entries(area: Area) -> list[Path]:
@@ -96,21 +101,36 @@ def dead_paths() -> Iterator[Path]:
         yield from (Path(path) for path in sorted(glob.glob(os.path.expanduser(pattern))))
 
 
-def entry_age(path: Path, cutoff: float) -> str | None:
-    """Why the entry stays by its age, or None when nothing in it changed since the cutoff. Links are not followed."""
-    frontier = [path]
+def folder_verdict(folder: Path, cutoff: float) -> str | int:
+    """Count each file once. Outside the session sweep, loose files contribute to the size."""
+    seen: set[tuple[int, int]] = set()
+    repositories: list[Path] = []
+    total = 0
     try:
-        while frontier:
-            current = frontier.pop()
-            info = current.lstat()
-            if info.st_mtime >= cutoff:
-                return session_sweep.RECENT
-            if stat.S_ISDIR(info.st_mode):
-                with os.scandir(current) as entries:
-                    frontier.extend(Path(entry.path) for entry in entries)
-    except OSError:
+        with closing(session_sweep.session_directories(folder)) as directories:
+            for directory in directories:
+                here = directory.path
+                if ".git" not in here.relative_to(folder).parts:
+                    names = {name.casefold() for name in directory.entries}
+                    if ".git" in names:
+                        if ".git" not in directory.entries:
+                            return f"{session_sweep.SessionKeepReason.GIT_WORK.value} ({here})"
+                        repositories.append(here)
+                    elif {"head", "objects", "refs"} <= names:
+                        return f"{session_sweep.SessionKeepReason.GIT_WORK.value} (a bare repository at {here})"
+                for info in directory.entries.values():
+                    if info.st_mtime >= cutoff:
+                        return session_sweep.RECENT
+                    identity = info.st_dev, info.st_ino
+                    if not stat.S_ISDIR(info.st_mode) and identity not in seen:
+                        seen.add(identity)
+                        total += info.st_blocks * 512
+    except (OSError, RecursionError):
         return tmp_sweep.UNREADABLE
-    return None
+    for repo in repositories:
+        if tmp_sweep.git_work(repo, depth=0) is not tmp_sweep.GitWork.SAVED:
+            return f"{session_sweep.SessionKeepReason.GIT_WORK.value} ({repo})"
+    return total
 
 
 def lock_held(path: Path) -> bool:
@@ -130,13 +150,13 @@ def entry_verdict(path: Path, uses: tmp_sweep.ProcessUsesKnown, cutoff: float) -
         return f"{session_sweep.SessionKeepReason.IN_USE.value} ({use})"
     if lock_held(path):
         return "a process holds its lock"
-    if reason := entry_age(path, cutoff):
-        return reason
     try:
         info = path.lstat()
     except OSError:
         return tmp_sweep.UNREADABLE
-    return session_sweep.folder_git_work(path) if stat.S_ISDIR(info.st_mode) else info.st_blocks * 512
+    if info.st_mtime >= cutoff:
+        return session_sweep.RECENT
+    return folder_verdict(path, cutoff) if stat.S_ISDIR(info.st_mode) else info.st_blocks * 512
 
 
 def seen_record() -> Path:

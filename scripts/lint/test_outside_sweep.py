@@ -71,7 +71,14 @@ class VerdictTests(unittest.TestCase):
         folder.mkdir()
         _ = (folder / "data").write_bytes(b"x" * 8192)
         make_old(folder)
-        self.assertIsInstance(outside_sweep.entry_verdict(folder, NO_USES, self.cutoff), int)
+        self.assertEqual(outside_sweep.entry_verdict(folder, NO_USES, self.cutoff), (folder / "data").stat().st_blocks * 512)
+
+    def test_a_nested_bare_repository_stays(self) -> None:
+        repo = self.root / "nested" / "bare"
+        _ = subprocess.run(["git", "init", "-q", "--bare", str(repo)], env=fixture_git_environment(self.root),
+                           check=True, capture_output=True, timeout=10)
+        make_old(self.root)
+        self.assertIn("a bare repository", str(outside_sweep.entry_verdict(self.root, NO_USES, self.cutoff)))
 
     def test_a_recent_entry_stays(self) -> None:
         folder = self.root / "stray"
@@ -120,6 +127,8 @@ class OutsideProofTests(unittest.TestCase):
         sandbox.set_areas(build="sccache")
         set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), mode)
         build = sandbox.host_path(Path("/build"))
+        for name in ("archive", "ARCHIVE.lock", "slot"):
+            (build / name).touch()
         for name in ("stray-old", "stray-new", ".removing-1-abc"):
             (build / name).mkdir()
             _ = (build / name / "data").write_text("canary\n")
@@ -134,6 +143,8 @@ class OutsideProofTests(unittest.TestCase):
                           printed)
         self.assertIn(f"kept /build/stray-new: {outside_sweep.OUTSIDE_REASON}, NEW; {session_sweep.RECENT}", printed)
         self.assertNotIn(".lease.json", printed)
+        for name in ("archive", "ARCHIVE.lock", "slot"):
+            self.assertNotIn(f"/build/{name}", printed)
         for name in ("stray-old", "stray-new", ".removing-1-abc"):
             self.assertEqual((build / name / "data").read_text(), "canary\n", name)
         return sandbox, printed

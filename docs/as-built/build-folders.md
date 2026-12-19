@@ -687,7 +687,7 @@ The worktree, session and Mac sweeps print `... sweep: report only. <that text>.
 Inside a user namespace root cannot be checked. There the record is `~/.local/state/removal-approvals/<kind>.json`, owned by the user.
 The bubblewrap proofs write these records (`removal_bwrap_test_support`). The live sweep runs in the first user namespace and reads only the root record.
 `sweep.py first-run <kind>` prints the rows of one kind from the newest sweep removal list: path, size and reason, the total, and `first_run_sha256`.
-The digest is the SHA-256 of the list lines of those rows. It removes nothing. `outside` has no report yet.
+The digest is the SHA-256 of the list lines of those rows. It removes nothing. `outside` reads the newest full sweep report.
 `scratch` and `dataclass-code` read the newest tmp sweep list (`tmp_sweep-<hex>.jsonl`). No removal and no proof record exist for them yet, so `approve` refuses them.
 nate writes a record with `sudo ~/.claude/scripts/lib/py ~/.claude/scripts/lint/sweep.py approve <kind>` at a natedev terminal.
 It refuses without root, without `SUDO_USER`, or without a terminal. It reads the removal lists and proof records of `SUDO_USER`.
@@ -709,7 +709,7 @@ On natedev the full sweep (`scripts/lint/outside_sweep.py`) checks each entry ou
 1. No process of this user uses a path in it.
 2. No process holds its lock file.
 3. Nothing in it changed within `folders.unused_days`.
-4. Each Git repository in it has no work that is not on a remote.
+4. Each Git repository passes `tmp_sweep.repo_git_work`. The sweep keeps bare repositories.
 An entry that passes is a manual list row: `kept for a manual removal list: <path> (sweep, outside the folder model)`. Each other entry prints `kept <path>: outside the folder model; <reason>`.
 `, NEW` marks an entry that the last sweep did not report (`outside-seen.txt` in the sweep state folder).
 The rows are of kind `outside`. The kind has no removal step, so `sweep.py approve outside` refuses. `OutsideProofTests` proves both modes in bubblewrap.
