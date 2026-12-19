@@ -17,6 +17,7 @@ import argparse
 from collections.abc import Callable, Generator
 import errno
 import fcntl
+import hashlib
 import json
 import re
 import shlex
@@ -2046,26 +2047,67 @@ def _expected_branch(path: Path, snapshot: staff.StaffSnapshot) -> str:
     return extra_unit_branch(layout.unit, layout.short_name)
 
 
-def _check_land_queue(path: Path, tip: str, main: str) -> None:
+def _check_land_queue(path: Path, tip: str, main: str, items: object) -> None:
     from scripts.production import land_queue
 
-    items = land_queue.read_items()
-    if isinstance(items, land_queue.NoLine) or not items:
+    if not isinstance(items, list):
+        raise ValueError("invalid land queue")
+    if not items:
         return
     pending = git(path, "rev-list", tip, "--not", main).stdout.splitlines()
-    for row in items:
-        batch = land_queue.batch_commits(row.get("batch", ""))
-        commits = (*row["commits"], *(entry.commit for entry in batch))
-        for commit in commits:
+    for item in cast(list[object], items):
+        if not isinstance(item, dict):
+            raise ValueError("invalid land queue row")
+        row = cast(dict[str, object], item)
+        label, commits, batch = row.get("label"), row.get("commits"), row.get("batch", "")
+        if (not isinstance(label, str) or not label or not isinstance(commits, list)
+                or not isinstance(batch, str) or not (commits or batch)):
+            raise ValueError("invalid land queue row")
+        if batch and not Path(batch).is_file():
+            raise ValueError(f"land queue row {label}: unreadable or invalid batch {batch}")
+        entries = land_queue.batch_commits(batch, require_all=True)
+        if batch and not entries:
+            raise ValueError(f"land queue row {label}: unreadable or invalid batch {batch}")
+        for commit in (*cast(list[object], commits), *(entry.commit for entry in entries)):
+            if not isinstance(commit, str) or not land_queue.HASH.fullmatch(commit):
+                raise ValueError(f"land queue row {label}: invalid commit")
             if any(sha.startswith(commit) for sha in pending):
-                raise ValueError(f"{path}: land queue row {row['label']} holds {commit}")
+                raise ValueError(f"{path}: land queue row {label} holds {commit}")
+
+
+@dataclass(frozen=True)
+class _OriginRename:
+    old: str
+    new: str
+    tip: str
+    remote_old: str
+    remote_new: str
+    destination: str
+    made_at: str
+
+    def push(self, path: Path, pending: Path) -> None:
+        old_ref, new_ref = f"refs/heads/{self.old}", f"refs/heads/{self.new}"
+        leases = [f"--force-with-lease={new_ref}:{self.remote_new}"]
+        refs = [f"{self.tip}:{new_ref}"]
+        if self.remote_old == self.tip:
+            leases.append(f"--force-with-lease={old_ref}:{self.remote_old}")
+            refs.append(f":{old_ref}")
+        try:
+            _ = git(path, "push", "--atomic", "--no-follow-tags", *leases, "origin", *refs)
+            _ = git(path, "branch", "--set-upstream-to", f"origin/{self.new}", "--", self.new)
+            pending.unlink()
+        except (OSError, Refused, subprocess.SubprocessError) as error:
+            raise ValueError(f"{path}: local rename is done, origin step is pending: {error}") from error
 
 
 def _rename_branch(path: Path, expected: str, *, check: bool) -> None:
-    from scripts.lib import origin_deletion
+    from scripts.production import land_queue
 
     names = checkout_publication_names(path, UnassignedOutput())
-    with build_folders.hold_publication_names(names, check_only=check), move_lock(create=not check):
+    busy = BlockingIOError(f"{path}: checkout lock is held")
+    lock = build_folder_lock.hold_named_lock(path, path.parent, mode=fcntl.LOCK_EX, create=not check,
+                                              busy=busy, changed=busy)
+    with build_folders.hold_publication_names(names, check_only=check), move_lock(create=not check), lock:
         record = checkout_record(path)
         if record is None:
             raise ValueError(f"{path}: no worktree record for this checkout")
@@ -2073,7 +2115,16 @@ def _rename_branch(path: Path, expected: str, *, check: bool) -> None:
         old = _required_branch(entry)
         if not registered_checkout(path, Path(record.repo), old):
             raise ValueError(f"{path}: checkout does not belong to the recorded repository {record.repo}")
-        if old == expected:
+        if os.path.lexists(entry.git_dir / CHECKPOINT_GATE_OWNER):
+            raise ValueError(f"{path}: the checkpoint gate owns this checkout")
+        pending = record_file(path).with_suffix(".rename")
+        saved = None
+        if os.path.lexists(pending):
+            saved = _OriginRename(**cast(dict[str, str], json.loads(pending.read_text())))
+            if old != expected or saved.new != expected or saved.old == expected or saved.made_at != record.made_at:
+                raise ValueError(f"{path}: another origin rename is pending")
+            old = saved.old
+        elif old == expected:
             print(f"unchanged {path}: {old}")
             return
         if isinstance(dirty := dirty_check(path, all_untracked=True), Kept):
@@ -2085,14 +2136,26 @@ def _rename_branch(path: Path, expected: str, *, check: bool) -> None:
             if reason := origin_retention(ref):
                 raise ValueError(f"{ref}: {reason}")
         _ = git(path, "check-ref-format", "--branch", expected)
-        tip = git(path, "rev-parse", "--verify", old_ref).stdout.strip()
+        tip = git(path, "rev-parse", "--verify", "HEAD").stdout.strip()
         urls = origin_push_urls(path)
         url = single_push_url(urls) if urls else ""
         heads = push_destination_heads(path, url, old_ref, new_ref, "refs/heads/main") if url else {}
-        _check_land_queue(path, tip, heads.get("refs/heads/main", "refs/heads/main"))
+        destination = hashlib.sha256(url.encode()).hexdigest()
+        remote_old, remote_new = heads.get(old_ref, ""), heads.get(new_ref, "")
+        if saved is not None:
+            if saved.tip != tip or saved.destination != destination:
+                raise ValueError(f"{path}: local tip or origin changed during the pending rename")
+            if remote_new not in (saved.remote_new, tip) or remote_old not in (saved.remote_old, ""):
+                raise ValueError(f"{path}: origin branches changed during the pending rename")
+            if check:
+                print(f"pending origin rename {path}: {old} -> {expected}")
+                return
+            replace(saved, remote_old=remote_old, remote_new=remote_new).push(path, pending)
+            kept = f"; kept origin/{old} ({remote_old})" if remote_old and remote_old != tip else ""
+            print(f"completed origin rename {path}: {old} -> {expected}{kept}")
+            return
         local = local_branch_tip(path, expected)
         replaced = local.sha if isinstance(local, CheckedLocalTip) else ""
-        remote_old, remote_new = heads.get(old_ref, ""), heads.get(new_ref, "")
         action = "replace" if check else "replaced"
         details = ""
         for name, sha in ((expected, replaced), (f"origin/{expected}", remote_new)):
@@ -2104,28 +2167,32 @@ def _rename_branch(path: Path, expected: str, *, check: bool) -> None:
                 details += f"; {action} {name} ({sha})"
         if expected in worktree_branches(path).values():
             raise ValueError(f"{expected} is in use by another worktree")
-        if check:
-            print(f"rename {path}: {old} -> {expected}{details}")
-            return
-
-        if (_required_branch(entry) != old or git(path, "rev-parse", "HEAD").stdout.strip() != tip
-                or local_branch_tip(path, expected) != local):
-            raise ValueError(f"{path}: branch changed during the check")
-        _ = git(path, "branch", "-M" if replaced else "-m", "--", old, expected)
-        _refresh_branch(record, entry, expected)
+        plan = _OriginRename(old, expected, tip, remote_old, remote_new, destination, record.made_at)
+        queue = land_queue.line_path()
+        if os.path.lexists(queue) and not queue.is_file():
+            raise ValueError(f"unreadable land queue: {queue}")
+        with land_queue.edited(skip_unchanged=True) as items:
+            _check_land_queue(path, tip, heads.get("refs/heads/main", "refs/heads/main"), items)
+            if check:
+                print(f"rename {path}: {old} -> {expected}{details}")
+                return
+            if (_required_branch(entry) != old or git(path, "rev-parse", "HEAD").stdout.strip() != tip
+                    or local_branch_tip(path, expected) != local):
+                raise ValueError(f"{path}: branch changed during the check")
+            if replaced:
+                _ = git(path, "update-ref", "--no-deref", "-d", new_ref, replaced)
+            _ = git(path, "branch", "-m", "--", old, expected)
+            _refresh_branch(record, entry, expected)
+            if remote_old:
+                write_text_atomic(pending, json.dumps(asdict(plan)))
         stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
         line = (f"{stamp} old={old} new={expected} local={tip} origin={remote_old or '-'}"
                 + f" replaced={expected if replaced else '-'} tip={replaced or '-'}"
                 + f" origin_target={remote_new or '-'}\n")
         _append_branch_log(discard_log().with_name("renamed.log"), line)
         if remote_old:
-            _ = git(path, "push", "--no-follow-tags", "--set-upstream", f"--force-with-lease={new_ref}:{remote_new}",
-                    "origin", f"{new_ref}:{new_ref}")
-            if push_destination_heads(path, url, new_ref).get(new_ref) == remote_old:
-                result = origin_deletion.delete(path, "origin", old_ref, remote_old, expected_push_url=url)
-                if isinstance(result, origin_deletion.Kept):
-                    raise ValueError(f"kept origin/{old}: {result.reason}")
-            else:
+            plan.push(path, pending)
+            if remote_old != tip:
                 details += f"; kept origin/{old} ({remote_old})"
         print(f"renamed {path}: {old} -> {expected}{details}")
 

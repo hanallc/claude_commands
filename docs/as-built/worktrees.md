@@ -42,13 +42,25 @@ Use `worktrees.py rename-branch <path> --check` to review one checkout.
 Omit `--check` only when you want to rename that branch.
 
 The command requires a matching repository record and a clean checkout on a branch.
-It refuses a held publication name or move lock.
-It also refuses a pending land queue commit on the branch outside main.
+The command refuses a rename if another process holds the publication name, move lock or checkout lock.
+A checkpoint gate owner marker also prevents a rename.
+The command holds the land queue lock from the row check through the local rename and record update.
+It refuses an unreadable or invalid queue or batch.
+It also refuses a pending commit on the branch outside main.
+
 Each existing target tip must be an ancestor of the current tip.
+Git deletes a local target only if its tip still matches the checked commit.
 The command keeps local-only branches local.
-For a published branch, it pushes with a lease and sets the upstream.
-It deletes the old origin name only if the new origin tip equals the previous origin tip.
+For a published branch, one atomic push updates the new origin name.
+The same push deletes the old name only when its tip matches the local commit.
+A lease protects each change.
+The command then sets the upstream.
 `renamed.log` beside `discarded.log` records the time, names and tips.
+
+If the push fails, the local rename stays in effect.
+A `.rename` file beside the worktree record stores the pending origin step.
+Run the same command again to complete that step.
+The retry checks the checkout, destination and branch tips before it pushes.
 
 ## Finish
 
