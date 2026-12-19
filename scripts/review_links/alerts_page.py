@@ -13,7 +13,7 @@ from scripts.alerts import active, registry, switch
 from scripts.lib import conf
 from scripts.lib.user_zone import shown_time, user_zone, zone_label
 from scripts.production import duty_alert, staff
-from scripts.review_links import change_page, console_theme, console_tune, page_frame, page_version, setting_controls
+from scripts.review_links import change_page, console_theme, console_tune, latest_save, page_frame, page_version, setting_controls
 
 PAGE_PATH = f"/{change_page.CONSOLE_FOLDER}/alerts.html"
 # These alerts keep the on/off setting that nate set before the page: (file, key). Every other switch is in alerts.conf.
@@ -458,7 +458,8 @@ col.c-rep{width:9%}col.c-clear{width:11%}col.c-prog{width:18%}col.c-on{width:7%}
                             "--receiver-tip-bg:#e4eaf4;--receiver-tip-ink:#10151e",
                             "--receiver-tip-bg:#fff;--receiver-tip-ink:#000") + setting_controls.SWITCH_STYLE + '</style>'
 
-SCRIPT = page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.PAGE_SAVE_SCRIPT + r'''(() => {
+SCRIPT = (page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.PAGE_SAVE_SCRIPT
+          + latest_save.SCRIPT) + r'''(() => {
 const ICONS=''' + "{none:" + repr(UPDOWN) + ",ascending:" + repr(ARROW_UP) + ",descending:" + repr(ARROW_DOWN) + "}" + r''';
 const FOLD={expand:''' + repr(EXPAND_ALL + "Expand all") + ",collapse:" + repr(COLLAPSE_ALL + "Collapse all") + r'''};
 let content=document.querySelector('[data-alerts]'),active=false,generation=0,saving=0;
@@ -521,7 +522,7 @@ function filterReceivers(){
 function toggleReceiver(button){
  const alreadyOpen=receiverButton===button;
  closeReceiver();
- if(alreadyOpen || saving) return;
+ if(alreadyOpen) return;
  pageRefresh.abandon();
  receiverButton=button;button.setAttribute('aria-expanded','true');
  const menu=receiverMenu(),search=menu.querySelector('[data-receiver-search]');
@@ -544,15 +545,30 @@ function updateReceivers(duty,recipient,name){
  }
  hideReceiverTip();apply();
 }
-async function saveAlert(values,update,status=document.getElementById('alert-action-failure')){
- saving++;generation++;active=false;pageRefresh.abandon();showActionFailure(status);
+// The control shows the choice at the press (pageLatestSave). A failed save shows the saved state again.
+async function saveAlert(values){
+ saving++;generation++;active=false;pageRefresh.abandon();
  let saved=false;
  try{
   const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),body:new URLSearchParams(values)});
   const reply=await pageSaveReply(response);
-  update(reply);saved=true;noteSaveSuccess('Alerts');
- }catch(error){showSaveFailure(status,'Alerts',error);}
- finally{saving--;pageRefresh.changed();if(saved) void pageRefresh.refresh(true);}
+  saved=true;noteSaveSuccess('Alerts');
+  return reply;
+ }finally{saving--;pageRefresh.changed();if(saved && !saving) void pageRefresh.refresh(true);}
+}
+// The receiver cells of a duty as they are now, to show again after a failed save.
+function receiverCells(duty){
+ const cells=[...content.querySelectorAll('[data-receiver]')].filter(button=>button.dataset.duty===duty).map(button=>{
+  const label=button.querySelector('[data-receiver-name]'),row=button.closest('tr');
+  const empty=button.parentElement.querySelector('[data-no-holder]');
+  const {holder,current,receiverTip}=button.dataset,text=label.textContent,style=label.className,sortTo=row.dataset.sortTo;
+  return ()=>{
+   Object.assign(button.dataset,{holder,current,receiverTip});
+   label.textContent=text;label.className=style;row.dataset.sortTo=sortTo;
+   if(empty && !empty.isConnected) button.after(empty);
+  };
+ });
+ return ()=>{cells.forEach(restore=>restore());hideReceiverTip();apply();};
 }
 // What the user chose stays across each refresh: the filter, the sort, the open sections and the open rows.
 let filter='',sort={key:'num',order:'ascending'},opened=null;const rows=new Set();
@@ -611,14 +627,20 @@ function bind(){
   event.preventDefault();const section=document.getElementById(link.getAttribute('href').slice(1));
   if(!section) return;if(!opened) remember();opened.add(section.id);section.open=true;apply();
   scrollTo({top:section.getBoundingClientRect().top+scrollY-12,behavior:'instant'});}));
- content.querySelectorAll('[data-alert-switch]').forEach(button=>button.addEventListener('click',async()=>{
-  const next=button.getAttribute('aria-checked')!=='true';
-  button.disabled=true;
-  try{
-   await saveAlert({alert:button.dataset.alertSwitch,switch:next ? 'on' : 'off'},
-    ()=>button.setAttribute('aria-checked',String(next)));
-  }finally{button.disabled=false;}
- }));
+ const status=document.getElementById('alert-action-failure');
+ content.querySelectorAll('[data-alert-switch]').forEach(button=>{
+  const turn=pageLatestSave({
+   saved:button.getAttribute('aria-checked')==='true',
+   show:on=>button.setAttribute('aria-checked',String(on)),
+   send:async on=>{await saveAlert({alert:button.dataset.alertSwitch,switch:on ? 'on' : 'off'});return on;},
+   failed:failure=>showSaveFailure(status,'Alerts',failure),
+  });
+  button.addEventListener('click',()=>{
+   showActionFailure(status);
+   turn(button.getAttribute('aria-checked')!=='true');
+  });
+ });
+ const receivers=new Map();
  content.querySelectorAll('[data-receiver]').forEach(button=>{
   const reveal=()=>{if(!receiverButton) showReceiverTip(button);};
   const dismiss=()=>{if(!receiverButton && tipButton===button) hideReceiverTip();};
@@ -637,8 +659,24 @@ function bind(){
   const {receiver:alert,duty,holder}=receiverButton.dataset;
   const recipient=choice.dataset.recipient;
   closeReceiver(true);
-  if(recipient!==holder) void saveAlert({alert,duty,recipient},reply=>updateReceivers(duty,recipient,reply.receiver),
-   document.getElementById('alert-receiver-failure-'+alert));
+  if(recipient===holder) return;
+  const failure=document.getElementById('alert-receiver-failure-'+alert);
+  if(!receivers.has(duty)){
+   const entry={failure};
+   entry.choose=pageLatestSave({
+    saved:receiverCells(duty),
+    // A function is the saved state from before the first save; an object is a receiver.
+    show:value=>typeof value==='function' ? value() : updateReceivers(duty,value.recipient,value.name),
+    send:async value=>({recipient:value.recipient,
+     name:(await saveAlert({alert:value.alert,duty,recipient:value.recipient})).receiver}),
+    failed:error=>showSaveFailure(entry.failure,'Alerts',error),
+   });
+   receivers.set(duty,entry);
+  }
+  const entry=receivers.get(duty);
+  entry.failure=failure;
+  showActionFailure(failure);
+  entry.choose({alert,recipient,name:choice.textContent.trim()});
  });
 }
 async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}){

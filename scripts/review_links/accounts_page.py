@@ -25,7 +25,7 @@ from scripts.accounts.accounts import InvalidQuotaThresholds as InvalidQuotaThre
 from scripts.hooks import context_usage
 from scripts.lib import atomic_file, autocompact, conf, file_lock, models_registry, registry_rows
 from scripts.production import development_roles, staff
-from scripts.review_links import console_theme, page_frame, page_version, review_link, setting_controls
+from scripts.review_links import console_theme, latest_save, page_frame, page_version, review_link, setting_controls
 from scripts.review_links.console_paths import CONSOLE_FOLDER
 from scripts.review_links.quota_badge import QuotaLevel as QuotaLevel, quota_icon as quota_icon
 from scripts.whoami import agent_accounts, github_unlock, mac_fallback_token, quota_alert, run_out, token_expiry
@@ -3019,13 +3019,12 @@ QUOTA_PANEL = ('<div class="quota-panel" id="quota-panel" role="dialog" aria-lab
 
 SCRIPT = (
     page_frame.DETAIL_END_SCRIPT + page_frame.REFRESH_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.PAGE_SAVE_SCRIPT
-    + page_frame.COPY_SCRIPT + "(() => {\n"
+    + latest_save.SCRIPT + page_frame.COPY_SCRIPT + "(() => {\n"
     + f"const contextMin={CONTEXT_MIN}, contextMax={CONTEXT_MAX}, contextStep={CONTEXT_STEP}, contextReserve={CONTEXT_RESERVE};\n"
     + f"const contextDefaultTrigger={CONTEXT_DEFAULT_TRIGGER};\n"
     + f"const contextAuto={json.dumps(autocompact.AUTO)}, contextDefaultTip={json.dumps(CONTEXT_DEFAULT_TIP)};\n"
 ) + r"""
 let view = document.querySelector('[data-accounts]');
-let contextSaving=false;
 const contextTokens=new Intl.NumberFormat('en-US');
 const contextShown=value=>Math.round(value/1000);
 function contextSaveTip(value){
@@ -3051,34 +3050,51 @@ function restoreContextDraft(editor){
  const window=saved.dataset.contextValue;
  setContextDraft(editor,window==='' ? contextAuto : Number(window)-contextReserve);
 }
-async function saveContext(editor,button,tokens){
- const fallback='Max context could not be saved.';
+// Max context of each role shows the pressed window at once. A failed save shows the saved window again.
+// The window is a token count as text, or '' for the automatic window.
+const contextSaves=new Map();
+function showContextWindow(role,window){
+ const editor=[...view.querySelectorAll('[data-context-editor]')].find(node=>node.dataset.contextEditor===role);
+ if(!editor) return;
  const saved=editor.closest('td').querySelector('[data-context-value]');
- contextSaving=true;button.disabled=true;
- updates.abandon();showActionFailure(message);
- try{
-  const body=new URLSearchParams({context_role:editor.dataset.contextEditor,context_tokens:tokens});
-  const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
-   headers:{'Content-Type':'application/x-www-form-urlencoded'},body});
-  const result=await pageSaveReply(response);
-  if(result.state!=='saved' || !Number.isInteger(result.window)) throw new Error(result.reason || fallback);
-  noteSaveSuccess('Accounts');
-  const automatic=result.window===0;
-  const value=automatic ? contextDefaultTrigger : result.window-contextReserve;
-  saved.dataset.contextValue=automatic ? '' : String(result.window);
-  saved.textContent=`${contextShown(value)}k`;
-  saved.nextElementSibling.textContent=automatic ? contextDefaultTip : contextSaveTip(value);
-  if(result.notice) showActionFailure(message,result.notice);
- }catch(error){
-  showSaveFailure(message,'Accounts',error);
- }finally{
-  contextSaving=false;restoreContextDraft(editor);updates.changed();
+ const automatic=window==='';
+ const value=automatic ? contextDefaultTrigger : Number(window)-contextReserve;
+ saved.dataset.contextValue=window;
+ saved.textContent=`${contextShown(value)}k`;
+ saved.nextElementSibling.textContent=automatic ? contextDefaultTip : contextSaveTip(value);
+ restoreContextDraft(editor);
+}
+function saveContext(editor,tokens){
+ const role=editor.dataset.contextEditor;
+ if(!contextSaves.has(role)){
+  const saved=editor.closest('td').querySelector('[data-context-value]').dataset.contextValue;
+  contextSaves.set(role,pageLatestSave({saved,show:window=>showContextWindow(role,window),
+   send:async window=>{
+    updates.abandon();showActionFailure(message);
+    try{
+     const body=new URLSearchParams({context_role:role,
+      context_tokens:window==='' ? contextAuto : String(Number(window)-contextReserve)});
+     const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
+      headers:{'Content-Type':'application/x-www-form-urlencoded'},body});
+     const result=await pageSaveReply(response);
+     if(result.state!=='saved' || !Number.isInteger(result.window)){
+      throw new Error(result.reason || 'Max context could not be saved.');
+     }
+     noteSaveSuccess('Accounts');
+     if(result.notice) showActionFailure(message,result.notice);
+     return result.window===0 ? '' : String(result.window);
+    }finally{
+     updates.changed();
+    }
+   },
+   failed:error=>showSaveFailure(message,'Accounts',error)}));
  }
+ contextSaves.get(role)(tokens===contextAuto ? '' : String(Number(tokens)+contextReserve));
 }
 document.addEventListener('click',event=>{
  const button=event.target instanceof Element
   ? event.target.closest('[data-context-edit],[data-context-save],[data-context-step],[data-context-default]') : null;
- if(!button || button.disabled || contextSaving) return;
+ if(!button || button.disabled) return;
  if(button.hasAttribute('data-context-edit')){
   const table=button.closest('table');
   const editing=table.toggleAttribute('data-context-editing');
@@ -3094,7 +3110,7 @@ document.addEventListener('click',event=>{
  const draft=editor.querySelector('[data-context-draft]');
  const tokens=draft.dataset.contextDraft;
  if(button.hasAttribute('data-context-save')){
-  void saveContext(editor,button,tokens===contextAuto ? contextAuto : String(contextShown(Number(tokens))*1000));
+  saveContext(editor,tokens===contextAuto ? contextAuto : String(contextShown(Number(tokens))*1000));
   return;
  }
  if(button.hasAttribute('data-context-default')){
@@ -3354,6 +3370,18 @@ let moveButton=null, moveAccountButton=null, moveSaving=false, moveTargets=[];
 let moveSaved={target:'',reset:'',resetText:'',percent:''};
 let moveRefusals={};
 const pendingMoves=new Set();
+// Request ids of the scheduled moves that are being canceled.
+const cancelingMoves=new Set();
+// A pressed action leaves at the press, and the save runs after it. A failed save brings the action back.
+function leaveAtPress(button,node=button){
+ const focused=node.contains(document.activeElement);
+ node.hidden=true;
+ return ()=>{
+  if(!node.isConnected) return;
+  node.hidden=false;
+  if(focused && document.activeElement===document.body) button.focus({preventScroll:true});
+ };
+}
 const pendingCreditChanges=new Set();
 let loginReading=false, loginReadError='';
 const quotaPanel=document.querySelector('#quota-panel'), quotaClear=quotaPanel.querySelector('[data-quota-clear]');
@@ -3492,12 +3520,13 @@ document.addEventListener('click',event=>{
  dialog.close();
 });
 // The Moves and Active faults dialogs lie outside the refreshed view, so a refresh replaces their bodies apart.
-// A clear acts at once: the rows leave the dialog before the server answers.
+// A clear acts at once: the rows leave the dialog before the server answers. A failed clear puts them back.
 document.addEventListener('click',async event=>{
  const button=event.target instanceof Element ? event.target.closest('[data-clear-move]') : null;
  if(!button) return;
  const batch=button.dataset.clearMove, history=document.querySelector('[data-moves-history]');
  const failure=document.getElementById('moves-clear-failure');
+ const before=history.cloneNode(true);
  failure.hidden=true;failure.textContent='';
  const rows=[...history.querySelectorAll('[data-move-row]')];
  const gone=batch==='all' ? rows : rows.filter(row=>row.dataset.moveRow===batch);
@@ -3517,6 +3546,7 @@ document.addEventListener('click',async event=>{
   await pageSaveReply(response);
   noteSaveSuccess('Accounts');
  }catch(error){
+  if(history.isConnected) history.replaceWith(before);
   showSaveFailure(failure,'Accounts',error);
  }finally{
   if(!hold()) void updates.refresh(true);
@@ -3524,13 +3554,13 @@ document.addEventListener('click',async event=>{
 });
 document.addEventListener('click',async event=>{
  const button=event.target instanceof Element ? event.target.closest('[data-stop-move],[data-move-back]') : null;
- if(!button || button.disabled) return;
+ if(!button || button.disabled || button.hidden) return;
  const {stopMove,moveBack}=button.dataset;
  const form={clear_moves:stopMove ? 'stop/'+stopMove : 'back/'+moveBack};
  const failure=button.closest('dialog') ? document.getElementById('moves-clear-failure') : message;
  const fallback=stopMove ? 'The move could not be stopped.' : 'The move back could not start.';
- const save={form};
- button.disabled=true;pendingMoves.add(save);updates.abandon();
+ const save={form}, back=leaveAtPress(button);
+ pendingMoves.add(save);updates.abandon();
  showActionFailure(failure);
  try{
   const signal=stopMove
@@ -3541,9 +3571,9 @@ document.addEventListener('click',async event=>{
   await pageSaveReply(response);
   noteSaveSuccess('Accounts');
  }catch(error){
-  showSaveFailure(failure,'Accounts',error);
+  back();showSaveFailure(failure,'Accounts',error);
  }finally{
-  button.disabled=false;pendingMoves.delete(save);updates.changed();
+  pendingMoves.delete(save);updates.changed();
   if(!hold()) void updates.refresh(true);
  }
 });
@@ -4437,6 +4467,7 @@ function renderQueuedProfiles(){
    }else{
     cancel.type='button';cancel.textContent='Cancel move';cancel.dataset.cancelProfileNext=entry.cancel_id ?? entry.id;
     row.append(cancel);
+    row.hidden=cancelingMoves.has(cancel.dataset.cancelProfileNext);
    }
   }
   return row;
@@ -4445,16 +4476,18 @@ function renderQueuedProfiles(){
 }
 document.addEventListener('click',async event=>{
  const button=event.target instanceof Element ? event.target.closest('[data-cancel-profile-next]') : null;
- if(!button || button.disabled) return;
- const error=view.querySelector('[data-queued-profile-error]');
- button.disabled=true;error.hidden=true;
+ if(!button || button.disabled || button.closest('[hidden]')) return;
+ const error=view.querySelector('[data-queued-profile-error]'), id=button.dataset.cancelProfileNext;
+ const back=leaveAtPress(button,button.closest('li'));
+ cancelingMoves.add(id);error.hidden=true;
  try{
-  await requestMove('cancel-profile-next',{request_id:button.dataset.cancelProfileNext});
+  await requestMove('cancel-profile-next',{request_id:id});
   await readMoveReceipts();
  }catch(failure){
-  showSaveFailure(error,'Accounts',failure);
+  cancelingMoves.delete(id);back();renderQueuedProfiles();
+  showSaveFailure(view.querySelector('[data-queued-profile-error]'),'Accounts',failure);
  }finally{
-  button.disabled=false;
+  cancelingMoves.delete(id);
  }
 });
 async function refreshMoveReceipts(version){
@@ -4647,8 +4680,10 @@ async function saveMove(form,button=null){
  const failure=button?.closest('dialog') ? document.getElementById('moves-clear-failure') : message;
  const {retryFailure,retryRefusals}=document.querySelector('main').dataset;
  const fallback=button ? retryFailure : 'The move could not be saved.';
- if(button){button.disabled=true;updates.abandon();}
+ const back=button ? leaveAtPress(button) : null;
+ if(button) updates.abandon();
  pendingMoves.add(save);showActionFailure(failure);
+ let saved=false;
  try{
   const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
    headers:{'Content-Type':'application/x-www-form-urlencoded'},
@@ -4663,11 +4698,11 @@ async function saveMove(form,button=null){
    if(fault) showSaveFailure(failure,'Accounts',new Error(reason),fallback);
    else showActionFailure(failure,refused ? result.reason : fallback);
   }
-  else noteSaveSuccess('Accounts');
+  else{saved=true;noteSaveSuccess('Accounts');}
  }catch(error){
   showSaveFailure(failure,'Accounts',error,button ? fallback : form.group+': '+pageSaveLine(error));
  }finally{
-  if(button) button.disabled=false;
+  if(!saved) back?.();
   pendingMoves.delete(save);updates.changed();
   if(!hold()) void updates.refresh(true);
  }
@@ -4713,7 +4748,7 @@ document.addEventListener('click',async event=>{
  const focused=button===document.activeElement;
  const deadline=AbortSignal.timeout(Number(button.dataset.loginReadTimeoutMs));
  loginReading=true;
- button.disabled=true;
+ const back=leaveAtPress(button);
  loginReadError='';
  showLoginReadError();
  updates.abandon();
@@ -4726,10 +4761,9 @@ document.addEventListener('click',async event=>{
  }catch(error){
   loginReadError=deadline.aborted ? 'The read timed out. Try again.'
    : error.message || 'The login dates could not be read.';
-  showLoginReadError();
+  back();showLoginReadError();
  }finally{
   loginReading=false;
-  button.disabled=false;
   if(focused && document.activeElement===document.body) button.focus({preventScroll:true});
   updates.changed();
   if(!loginReadError && !hold()) void updates.refresh(true);
@@ -4737,7 +4771,7 @@ document.addEventListener('click',async event=>{
 });
 document.addEventListener('click',event=>{
  const button=event.target instanceof Element ? event.target.closest('[data-retry-move]') : null;
- if(!button || button.disabled) return;
+ if(!button || button.disabled || button.hidden) return;
  void saveMove({retry_move:button.dataset.retryMove,member:button.dataset.moveMember},button);
 });
 document.addEventListener('click',async event=>{
@@ -4843,6 +4877,11 @@ moveDialog.addEventListener('keydown',event=>{
   event.preventDefault();stops[event.shiftKey ? stops.length-1 : 0].focus();
  }
 });
+// A dialog save closes the dialog at the press and keeps its draft. A failed save opens the dialog again.
+function hideMoveDialog(){moveDialog.close();}
+function showMoveDialogAgain(){
+ if(moveButton && !moveDialog.open){moveDialog.showModal();positionMoveDialog();}
+}
 function showMoveFailure(now,busy,focus,reason){
  moveError.textContent=busy ? 'Another move is in progress. Try again when it ends.'
   : reason || (now ? 'The move did not start. Try again.' : 'The settings were not saved. Try again.');
@@ -4857,6 +4896,7 @@ async function submitSharedMove(){
  moveError.hidden=true;moveSaving=true;moveForm.setAttribute('aria-busy','true');
  const controls=draft.unknownControls ?? [...moveForm.querySelectorAll('fieldset:not(:disabled),button:not(:disabled)')];
  for(const control of controls) control.disabled=true;
+ hideMoveDialog();
  let accepted=false, reason='';
  let refused=false;
  let fault=null;
@@ -4914,6 +4954,7 @@ async function submitSharedMove(){
    void updates.refresh(true);
   }
   else{
+   showMoveDialogAgain();
    moveError.textContent=reason;moveError.hidden=!reason;
    if(fault) showSaveFailure(moveError,'Accounts',fault,reason);
    positionMoveDialog();moveSubmit.focus({preventScroll:true});
@@ -4953,6 +4994,7 @@ async function submitMoveDialog(){
  const focused=document.activeElement;
  const controls=[...moveForm.querySelectorAll('fieldset,button:not(:disabled)')];
  for(const control of controls) control.disabled=true;
+ hideMoveDialog();
  let accepted=false;
  let busy=false;
  let capacityRefused=false;
@@ -4980,8 +5022,9 @@ async function submitMoveDialog(){
   updateMoveWhen();
   moveSaving=false;moveForm.removeAttribute('aria-busy');
   if(accepted){closeMoveDialog();void updates.refresh(true);}
-  else if(capacityRefused){positionMoveDialog();moveWhenChoice('now').focus({preventScroll:true});}
+  else if(capacityRefused){showMoveDialogAgain();moveWhenChoice('now').focus({preventScroll:true});}
   else{
+   showMoveDialogAgain();
    showMoveFailure(now,busy,focused,reason);
    if(fault) showSaveFailure(moveError,'Accounts',fault,moveError.textContent);
   }
@@ -5020,27 +5063,29 @@ document.addEventListener('pointerdown',event=>{
 document.addEventListener('keydown',event=>{
  if(event.key==='Escape' && quotaButton){event.preventDefault();closeQuota(true);}
 });
+// The warning of the account leaves at the press. A failed clear brings it back.
 quotaClear.addEventListener('click',async()=>{
  if(!quotaButton || quotaSaving) return;
  const button=quotaButton, {quotaAccount,quotaLevel,quotaReset}=button.dataset;
- quotaSaving=true;quotaClear.disabled=true;showActionFailure(message);updates.abandon();
+ const cell=button.closest('td'), hadFocus=quotaPanel.contains(document.activeElement);
+ const icons=[...view.querySelectorAll('[data-quota-account]')].filter(icon=>icon.dataset.quotaAccount===quotaAccount);
+ quotaSaving=true;showActionFailure(message);updates.abandon();
+ closeQuota(false);
+ for(const icon of icons) icon.hidden=true;
+ if(hadFocus){cell.tabIndex=-1;cell.focus({preventScroll:true});}
  try{
   const response=await fetch(location.pathname,{method:'POST',signal:pageRequestSignal(),
    headers:{'Content-Type':'application/x-www-form-urlencoded'},
    body:new URLSearchParams({quota_account:quotaAccount,quota_level:quotaLevel,quota_reset:quotaReset})});
   await pageSaveReply(response);
   noteSaveSuccess('Accounts');
-  const cell=button.closest('td'), hadFocus=quotaPanel.contains(document.activeElement);
-  closeQuota(false);
-  for(const icon of view.querySelectorAll('[data-quota-account]')){
-   if(icon.dataset.quotaAccount===quotaAccount) icon.remove();
-  }
-  if(hadFocus){cell.tabIndex=-1;cell.focus({preventScroll:true});}
+  for(const icon of icons) icon.remove();
   window.parent.postMessage('accounts-quota-cleared',location.origin);
  }catch(error){
+  for(const icon of icons) icon.hidden=false;
   showSaveFailure(message,'Accounts',error);
  }finally{
-  quotaSaving=false;quotaClear.disabled=false;updates.changed();
+  quotaSaving=false;updates.changed();
   if(!hold()) void updates.refresh(true);
  }
 });
