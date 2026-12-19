@@ -893,15 +893,16 @@ window.fetch=async(url,options)=>{
         self.assertNotEqual(linked.producer, keeper.id)
         setup = r"""<script>
 const realFetch=fetch,posts=[];
-let confirmUndo;
+let confirmUndo,finishVerdict;
 window.setInterval=()=>0;
 window.fetch=async(url,options)=>{
+ if(String(url).startsWith('/send-hold/') && options?.method!=='POST')
+  return new Promise(resolve=>{finishVerdict=resolve;});
  if(options?.method!=='POST') return realFetch(url,options);
  if(String(url).endsWith('/undo')) return new Promise(resolve=>{confirmUndo=resolve;});
  posts.push(new URLSearchParams(options.body));
- if(posts.length===1)
-  return Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
- return Response.json({answer:'works',words_saved:true,state:'Done',later:0});
+ return Response.json({hold:(posts.length===1?'a':'b').repeat(24),seconds:30},
+  {status:202,headers:{'X-Send-Hold':'held'}});
 };
 </script>"""
         probe = r"""<script>
@@ -960,6 +961,15 @@ window.fetch=async(url,options)=>{
   },'The second Send did not post.');
   check(posts.every(post=>post.get('outcome')==='works' && post.get('feedback')===words),
    'The second Send posts the same words again.');
+  await until(()=>host.querySelector('[data-send-undo] button'),'The second Undo did not show.');
+  host.querySelector('[data-send-undo] button').click();
+  check(row()?.getClientRects().length,'The second Undo must show the row at the press.');
+  confirmUndo(Response.json({outcome:'already sent'},{status:409}));
+  await until(()=>finishVerdict,'The page did not request the verdict.');
+  check(!row()?.getClientRects().length,'A late Undo must hide the row again before the verdict.');
+  check(host.querySelector('[data-send-undo]')?.textContent==='Too late to undo. Checking the result…',
+   'A late Undo must show the reason.');
+  finishVerdict(Response.json({answer:'works',words_saved:true,state:'Done',later:0}));
  }catch(error){failures.push(String(error));}
  failures.push(JSON.stringify([sentTo,posts.at(-1)?.toString() || '']));
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});

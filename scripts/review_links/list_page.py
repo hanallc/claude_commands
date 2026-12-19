@@ -7909,7 +7909,9 @@ function bindLinkedChange(card,view){
   if(card.dataset.changeSaving || cardSubmitBlocked(form) || !active()) return;
   const key=card.dataset.studioChange;
   const thumbDown=control?.dataset.changeVerdict==='not works';
-  const itemWords=thumbDown ? recordDetails(item).querySelector('[data-feedback-form]')?.captureWords?.() : null;
+  const feedback=thumbDown && recordDetails(item).querySelector('[data-feedback-form]');
+  if(feedback && window.deferPasteSend?.(feedback,()=>send(form,data,button,control))) return;
+  const itemWords=feedback ? feedback.captureWords?.() : null;
   if(thumbDown) data.set('feedback',itemWords?.words ?? '');
   const draft=thumbDown ? undefined : form===quickForm ? reviewDrafts.get(key)?.edit : rememberReviewDraft(form,true);
   const hold=holdCard(card,undefined,{hideDuringUndo:false});
@@ -9501,7 +9503,19 @@ function bindFeedbackForm(form,view=tableView){
      stateBeforeRepair=item.dataset.state;showListState(item,'Working');
     }
     if(hidden || rejectsRepair) view.applyAction();
-   },{releaseAtUndoEnd:rejectsRepair});
+   },{releaseAtUndoEnd:rejectsRepair,undoPressed(){
+    if(!heldSave || !latestRequest()) return;
+    delete item.dataset.undoPending;
+    syncConfirmed();
+    if(action==='unpark') showListState(item,confirmed.state,confirmed.marks);
+    restoreLink?.();
+    view.applyAction();
+    return ()=>{
+     if(!latestRequest()) return;
+     item.dataset.undoPending='true';
+     if(releasesLink) restoreLink=view.releaseLink(key);
+    };
+   }});
    const hidUnread=clearsUnread && wasVisible && item.hidden;
    const showUnparkResult=result=>{
     // The fading Undo message alone confirms a held, cleared Unpark.

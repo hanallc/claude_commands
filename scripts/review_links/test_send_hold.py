@@ -434,6 +434,7 @@ HELD_SEND_PROBE = r"""<script>
  check(calls[0]?.[2] === '1', 'The send carries the hold header.');
  check(card.hasAttribute('data-send-held'), 'The hold hides the card.');
  toast?.querySelector('button')?.click();
+ check(toast.textContent==='Sending.', 'Undo keeps the original text until the reply.');
  check(!toast.querySelector('button') && !card.hasAttribute('data-send-held') && card.textContent === 'Keep my words.',
        'Undo returns the card and its words before the reply.');
  release();
@@ -522,8 +523,8 @@ HELD_SEND_PROBE = r"""<script>
  const failedText = 'Undo failed. The send can still leave.';
  for (let step = 0; step < 100 && brokenToast?.textContent !== failedText; step++) await wait(50);
  check(calls.filter(([, url]) => url === '/send-hold/' + broken + '/undo').length === 2, 'Undo tries two times.');
- check(!card.hasAttribute('data-send-held') && card.querySelector('[role="alert"]')?.textContent === failedText &&
-       card.firstChild.textContent === 'Keep my words.', 'Failed Undo shows the failure on the card with its words.');
+ check(card.hasAttribute('data-send-held') && card.textContent === 'Keep my words.',
+       'Failed Undo hides the card again and keeps its words.');
  finishBroken(Response.json({saved:true}));
  window.fetch = sendFetch;
  check(brokenToast?.textContent === failedText,

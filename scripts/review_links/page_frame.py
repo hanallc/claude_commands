@@ -1898,7 +1898,6 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
    if(done || !button.parentNode) return;
    countdown.cancel();shrink.cancel();
    button.remove();bar.remove();
-   text.textContent='Undo requested.';
    const rollback=onUndo?.();
    const signal=saved || resumable ? undoRequestSignal() : undefined;
    let answer=null;
@@ -2120,24 +2119,19 @@ function holdCard(card,changed,{hideDuringUndo=true,releaseAtUndoEnd=false,undoP
  }
  return {
   async post(url,init,receiver,id){
-   let warning;
    function onUndo(){
     if(!setHeld(false)) return;
-    undoPressed?.();
-    return message=>{
-     warning=document.createElement('span');
-     warning.setAttribute('role','alert');
-     warning.textContent=message;
-     card.append(warning);
+    const rollback=undoPressed?.();
+    return ()=>{
      if(releaseAtUndoEnd) changed?.(false,true);
+     else{
+      rollback?.();
+      setHeld(true);
+     }
     };
    }
-   try{
-    return await heldFetch(url,{...init,onUndo},receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id,
-     releaseAtUndoEnd ? ()=>setHeld(false,true) : undefined);
-   }finally{
-    warning?.remove();
-   }
+   return heldFetch(url,{...init,onUndo},receiver,hideDuringUndo ? ()=>setHeld(true) : undefined,id,
+    releaseAtUndoEnd ? ()=>setHeld(false,true) : undefined);
   },
   hide:()=>setHeld(true),
   restore:()=>setHeld(false),

@@ -217,7 +217,16 @@ class ListPageFirefoxTests(ListPageFixture):
     check(toast().getAnimations().some(animation=>animation.effect.getKeyframes().at(-1).opacity==='0'),
      'The Remove toast fades.');
    }
-   await undo();
+   if(action.startsWith('park') || action==='remove'){
+    const toast=()=>window.top.document.querySelector('[data-send-undo] button');
+    await until(toast,'The action did not offer Undo.');
+    toast().click();
+    const shown=row.classList.contains('record-motion-source')
+     ? document.querySelector('[data-record-motion-key="'+CSS.escape(row.dataset.key)+'"] .list-row')
+     : row;
+    check(!row.hidden && shown?.getClientRects().length && state()===original,
+     action+' must restore the row and state before the reply.');
+   }else await undo();
    await until(()=>!row.hidden && recordIsOpen(row) &&
     form.querySelector('[value="read"]:enabled'),action+' did not restore the open row.');
    check(order()===before,action+' restores the row order.');
@@ -227,6 +236,22 @@ class ListPageFirefoxTests(ListPageFixture):
   }
   check(posts.map(post=>post.get('action')).join(',')==='park,park,read,remove','Each action creates one hold.');
   check(posts[1]?.get('until')==='delivered','Until delivered keeps its parking value.');
+  const held=window.fetch;
+  let finish;
+  window.fetch=(url,options)=>{
+   if(String(url).endsWith('/undo')) return Promise.resolve(Response.json({}, {status:409}));
+   if(String(url).startsWith('/send-hold/')) return new Promise(resolve=>{finish=resolve;});
+   return held(url,options);
+  };
+  form.querySelector('[value="remove"]').click();
+  const toast=()=>window.top.document.querySelector('[data-send-undo]');
+  await until(()=>toast()?.querySelector('button'),'Remove did not offer Undo.');
+  toast().querySelector('button').click();
+  check(!row.hidden,'Undo must restore the row before a refusal.');
+  await until(()=>finish,'The page did not read the held result.');
+  check(row.hidden && toast()?.textContent==='Too late to undo. Checking the result…',
+   'A failed Undo must hide the row again and show the reason.');
+  finish(Response.json({reason:'Remove refused.'},{status:400}));
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
