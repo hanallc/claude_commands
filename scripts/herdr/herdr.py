@@ -1889,6 +1889,22 @@ class Herdr(pane_reader.HerdrReader):
         """Keep the pane label independent of its agent lifecycle."""
         _ = self.run("pane", "rename", pane, text)
 
+    def _clear_shell_input(self, pane: str, deadline: float) -> None:
+        # Ctrl-G clears unfinished input even before zsh shows a continuation prompt.
+        try:
+            self._send_keys(pane, "ctrl+g")
+            while time.monotonic() < deadline:
+                screen = self.read(pane, 1, joined=True, ansi=False, deadline=deadline)
+                if not _continuation_prompt(screen):
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(PANE_POLL_SECONDS, remaining))
+        except HerdrFailure as error:
+            raise HerdrFailure(f"{self.session}:{pane}: cannot clear the unfinished command: {error}") from error
+        raise HerdrFailure(f"{self.session}:{pane}: no clean shell prompt after Ctrl-G")
+
     @_target_check_retries()
     def run_in_pane(self, pane: str, command: list[str], *, terminal: str = "", exit_marker: str = "") -> None:
         """Run a command only when the selected pane contains its empty shell.
@@ -1911,27 +1927,7 @@ class Herdr(pane_reader.HerdrReader):
             if remaining <= 0:
                 raise failure
             time.sleep(min(PANE_POLL_SECONDS, remaining))
-        try:
-            screen = self.read(pane, 1, joined=True, ansi=False)
-        except HerdrFailure as error:
-            print(f"herdr {self.session}:{pane}: cannot read the shell prompt: {error}", file=sys.stderr)
-        else:
-            if _continuation_prompt(screen):
-                # Zsh accepts send-break even when the terminal disables signals.
-                try:
-                    self._send_keys(pane, "ctrl+g")
-                    while time.monotonic() < deadline:
-                        screen = self.read(pane, 1, joined=True, ansi=False, deadline=deadline)
-                        if not _continuation_prompt(screen):
-                            break
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            break
-                        time.sleep(min(PANE_POLL_SECONDS, remaining))
-                except HerdrFailure as error:
-                    raise HerdrFailure(f"{self.session}:{pane}: cannot clear the unfinished command: {error}") from error
-                if _continuation_prompt(screen):
-                    raise HerdrFailure(f"{self.session}:{pane}: no clean shell prompt after Ctrl-G")
+        self._clear_shell_input(pane, deadline)
         line = shlex.join(command)
         if exit_marker:
             # Split the marker so the echo of the command cannot match it.

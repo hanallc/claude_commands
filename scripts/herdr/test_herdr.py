@@ -4166,6 +4166,8 @@ class LaunchDestinationTests(StaffTestCase):
                 applied: list[str] = []
 
                 def run(*args: str) -> str:
+                    if args == ("pane", "send-keys", "target", "ctrl+g"):
+                        return ""
                     self.assertEqual(args[:3], ("pane", "run", "target"))
                     run_scope_preamble(args[3])
                     applied.append("target")
@@ -4702,22 +4704,26 @@ with open({str(published)!r}, 'w') as output:
         self.assertIn(str(target), lines[0])
         self.assertIn("JSON", lines[0])
 
-    def test_launch_clears_only_a_current_continuation_prompt(self) -> None:
+    def test_launch_clears_cut_text_at_the_main_prompt(self) -> None:
         client = herdr.Herdr("agents")
-        read = call("pane", "read", "worker", "--source", "recent-unwrapped", "--lines", "1", deadline=math.inf)
-        clear = call("pane", "send-keys", "worker", "ctrl+g")
-        launch = call("pane", "run", "worker", "claude --resume thread")
-        retry = call("pane", "read", "worker", "--source", "recent-unwrapped", "--lines", "1",
-                     deadline=pane_reader.PROGRAM_TIMEOUT_SECONDS)
-        for screen, expected in (("fixture% echo 'open\n> \n", [read, clear, retry, launch]),
-                                 ("cmdsubst dquote> \n\n", [read, clear, retry, launch]),
-                                 ("> \nfixture% ", [read, launch])):
-            with (self.subTest(screen=screen), patch.object(herdr, "check_target", return_value=True),
-                  patch.object(time, "monotonic", return_value=0.0),
-                  patch.object(client, "pane_row", return_value=pane_reader.NoPane("worker")),
-                  patch.object(client, "run", side_effect=[screen, "", "nate@natedev ~ ", ""]) as run):
-                client.run_in_pane("worker", ["claude", "--resume", "thread"])
-                self.assertEqual(run.call_args_list, expected)
+        screen = 'fixture% cmd "open text'
+
+        def run(*args: str, **_options: object) -> str:
+            nonlocal screen
+            if args == ("pane", "send-keys", "worker", "ctrl+g"):
+                screen = "fixture% "
+            elif args[:2] == ("pane", "read"):
+                return screen
+            elif args[:2] == ("pane", "run"):
+                screen += args[3]
+            return ""
+
+        with (patch.object(herdr, "check_target", return_value=True),
+              patch.object(client, "pane_row", return_value=pane_reader.NoPane("worker")),
+              patch.object(client, "run", side_effect=run) as transport):
+            client.run_in_pane("worker", ["claude", "--resume", "thread"])
+        self.assertEqual(screen, "fixture% claude --resume thread")
+        self.assertEqual([entry.args[1] for entry in transport.call_args_list], ["send-keys", "read", "run"])
 
     def test_launch_waits_for_zsh_to_redraw_after_ctrl_g(self) -> None:
         client = herdr.Herdr("agents")
@@ -4726,10 +4732,10 @@ with open({str(published)!r}, 'w') as output:
               patch.object(time, "monotonic", lambda: clock.elapsed),
               patch.object(time, "sleep", side_effect=clock.advance),
               patch.object(client, "pane_row", return_value=pane_reader.NoPane("worker")),
-              patch.object(client, "run", side_effect=["quote> ", "", "quote> ", "nate@natedev ~ ", ""]) as run):
+              patch.object(client, "run", side_effect=["", "quote> ", "cmdsubst dquote> ", "nate@natedev ~ ", ""]) as run):
             client.run_in_pane("worker", ["claude", "--resume", "thread"])
-        self.assertEqual(clock.elapsed, herdr.PANE_POLL_SECONDS)
-        self.assertEqual([entry.args[1] for entry in run.call_args_list], ["read", "send-keys", "read", "read", "run"])
+        self.assertEqual(clock.elapsed, 2 * herdr.PANE_POLL_SECONDS)
+        self.assertEqual([entry.args[1] for entry in run.call_args_list], ["send-keys", "read", "read", "read", "run"])
 
     def test_launch_requires_a_clean_prompt_after_ctrl_g(self) -> None:
         client = herdr.Herdr("agents")
@@ -4740,11 +4746,11 @@ with open({str(published)!r}, 'w') as output:
               patch.object(time, "sleep", side_effect=clock.advance),
               patch.object(pane_reader, "PROGRAM_TIMEOUT_SECONDS", limit),
               patch.object(client, "pane_row", return_value=pane_reader.NoPane("worker")),
-              patch.object(client, "run", side_effect=["> ", "", "bquote>", "for> "]) as run):
+              patch.object(client, "run", side_effect=["", "> ", "for> "]) as run):
             with self.assertRaisesRegex(herdr_types.HerdrFailure, "agents:worker.*clean shell prompt"):
                 client.run_in_pane("worker", herdr.AgentLaunchCommand([".", "/fixture/launch"]))
         self.assertEqual(clock.elapsed, limit)
-        self.assertEqual([entry.args[1] for entry in run.call_args_list], ["read", "send-keys", "read", "read"])
+        self.assertEqual([entry.args[1] for entry in run.call_args_list], ["send-keys", "read", "read"])
 
     def test_an_agent_start_closes_its_worker_pane_in_the_background_after_the_agent_ends(self) -> None:
         client = herdr.Herdr("agents")
@@ -4803,6 +4809,7 @@ with open({str(published)!r}, 'w') as output:
             client.run_in_pane("worker", ["claude", "--resume", "thread"])
         self.assertGreaterEqual(check.call_count, 5)
         self.assertGreaterEqual(clock.elapsed, 0.4)
+        self.assertEqual([entry.args[1] for entry in run.call_args_list], ["send-keys", "read", "run"])
         run.assert_called_with("pane", "run", "worker", "claude --resume thread")
 
     def test_all_destinations_start_and_label_before_start(self) -> None:
@@ -7758,7 +7765,7 @@ class HerdrTests(unittest.TestCase):
                 self.assertEqual([command for command in self.commands() if command[2:4] == ["workspace", "close"]],
                                  [["--session", "fixture", "workspace", "close", "w1"]])
 
-    def test_promptless_start_never_sends_input(self) -> None:
+    def test_promptless_start_only_clears_the_shell_before_launch(self) -> None:
         pane = "pane-1"
         for terminal in ({"terminal_id": "terminal-one"}, {}):
             with self.subTest(agent_terminal=terminal):
@@ -7772,8 +7779,13 @@ class HerdrTests(unittest.TestCase):
                 self.assertEqual(invocation, [str(Path(herdr.nix_env.__file__).resolve()), "exec-claude",
                                             "--prepared", "--", "claude", "-n", "solo"])
                 self.assertIn(["--session", "fixture", "agent", "rename", pane, "worker"], self.commands())
-                self.assertFalse(any(command[2:4] in (["agent", "prompt"], ["pane", "send-keys"])
-                                     for command in self.commands()))
+                commands = self.commands()
+                inputs = [command[2:] for command in commands
+                          if command[2:4] in (["agent", "prompt"], ["pane", "send-keys"], ["pane", "send-text"])]
+                self.assertEqual(inputs, [["pane", "send-keys", pane, "ctrl+g"]])
+                clear = commands.index(["--session", "fixture", *inputs[0]])
+                launch = next(i for i, command in enumerate(commands) if command[2:5] == ["pane", "run", pane])
+                self.assertLess(clear, launch)
 
     def test_valid_name_starts_and_stops_its_exact_unit(self) -> None:
         self.configure(["--session", "a-b", "status", "server"], "status: stopped")
