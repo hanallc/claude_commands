@@ -421,9 +421,8 @@ Menu options with waiting changes precede empty options in alphabetical order.
 Each showrunner view follows `/next change` for that production, with its pin and moved rows.
 All lists each root's `/next change --all-below` order in turn, with each root's pin and moved rows.
 The page reads `changes_first_root` from `config/review_links.conf` at each render.
-The named root goes first, and other roots follow by name.
-The default is `natedev`.
-A name outside the live roots leaves the root order unchanged.
+The value is the staff ID of a top-level showrunner. That root goes first, and other roots follow by name.
+A value that is not the staff ID of a live root leaves the root order unchanged.
 Rows outside these queues go last.
 The first card and Skip for now follow the selected view's order.
 Keyboard focus keeps its visible outline.

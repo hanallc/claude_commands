@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
 
+from scripts.agents.remote import local_machine
 from scripts.production import list_records
 from scripts.production import staff
 from scripts.review_links import change_page, list_page, studio_page
@@ -195,13 +196,19 @@ return visible ? 'visible' : 'clipped';
             with self.subTest(name=name), self.assertRaises(FileNotFoundError):
                 _ = studio_page.avatar(name)
 
-    def test_the_avatar_root_is_absolute_or_starts_at_the_home_folder(self) -> None:
+    def test_the_avatar_root_is_absolute_or_in_the_list_producer_folder(self) -> None:
         home = self.avatars.parent / "home"
         _ = self.settings.write_text("studio_avatar_root=~/pictures\npage_typing_quiet_seconds=2\n")
         with patch.dict(os.environ, {"HOME": str(home)}):
             self.assertEqual(studio_page.avatar_root(), home / "pictures")
-        _ = self.settings.write_text("studio_avatar_root=pictures\npage_typing_quiet_seconds=2\n")
-        with self.assertRaises(ValueError):
+        _ = self.settings.write_text("studio_avatar_root=mockups/avatars\npage_typing_quiet_seconds=2\n")
+        folder = self.avatars.parent / "keeper"
+        keeper = replace(MORTY, doc=staff.LiveDoc(local_machine(), folder))
+        with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,))),
+              patch.object(staff, "list_keeper_id", return_value=keeper.id)):
+            self.assertEqual(studio_page.avatar_root(), folder / "mockups/avatars")
+        with patch.object(staff, "list_keeper_id", side_effect=staff.ListKeeperUnset("the value is empty")), \
+                self.assertRaises(ValueError):
             _ = studio_page.avatar_root()
 
 
