@@ -115,11 +115,12 @@ class ListPageTests(ListPageFixture):
   button.click();
   checkVisible('before the server answers');
   release();
-  await until(()=>window.top.document.querySelector('[data-send-undo] button'),'Missing Undo.');
+  const toast=()=>window.top.document.querySelector('[data-send-undo]');
+  const undoButton=()=>toast()?.querySelector('button');
+  await until(undoButton,'Missing Undo.');
   if(posts.length!==1) failures.push('Unpark must create one hold.');
   checkVisible('during Undo');
-  const undoButton=()=>window.top.document.querySelector('[data-send-undo] button');
-  if(undoButton().textContent!=='Undo' || document.querySelector('[data-send-undo] span').textContent!=='Saved.')
+  if(undoButton().textContent!=='Undo' || toast().querySelector('span').textContent!=='Saved.')
    failures.push('The confirmation must say Saved. and offer Undo.');
   undoButton().click();
   if(!row.getClientRects().length || button.hidden || pill()!==parked)
