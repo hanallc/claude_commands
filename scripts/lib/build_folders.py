@@ -614,6 +614,13 @@ def _private_test_folders(root: Path) -> list[Path]:
     return [folder for folder in folders if folder is not None and folder != root and folder.is_relative_to(root)]
 
 
+def inherited_test_run_folder(folder: Path) -> bool:
+    """Require a live ancestor to own the test folder lease."""
+    starts = process_start.running_ancestor_starts()
+    _ = starts.pop(os.getpid(), None)
+    return _owns_test_run_folder(folder, folder.parent, lambda: starts)
+
+
 def _owns_test_run_folder(folder: Path, root: Path, running_starts: Callable[[], dict[int, str]]) -> bool:
     try:
         with build_folder_lock.open_folder_parent(folder, root, create=False) as directory:

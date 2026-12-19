@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 from typing import cast, override
 from unittest import mock
 
@@ -64,6 +65,8 @@ class TestRunFolderTests(unittest.TestCase):
 
     def start(self, *options: str, shim: Path = SHIM) -> tuple[subprocess.Popen[str], Path, Path, int]:
         environment = without_user_test_manager(self.root, self.environment())
+        # Each concurrent fixture represents a separate caller.
+        environment["CODEX_THREAD_ID"] = str(uuid.uuid4())
         process = subprocess.Popen([str(shim), *options, "-B", "-c", DISCOVER_STANDALONE, "discover", "-s", str(self.root),
                                     "-p", "test_fixture.py"],
                                    cwd=self.root, env=environment, text=True,
