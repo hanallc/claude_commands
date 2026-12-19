@@ -153,7 +153,7 @@ START_MODULES: Final = (_ENTRY_MODULES - {"scripts.direct.progress_history"}) | 
     "scripts.build_targets.target_config", "scripts.copies", "scripts.copies.copies",
     "scripts.direct.runner_result", "scripts.lib.command_locks", "scripts.lib.process_lineage",
     "scripts.lib.process_stat", "scripts.lib.session_call", "scripts.lib.suite_runners", "scripts.lib.test_phase",
-    "scripts.mac_test", "scripts.mac_test.claim_state", "scripts.mac_test.mirror_root",
+    "scripts.mac_test", "scripts.mac_test.claim_scope", "scripts.mac_test.claim_state", "scripts.mac_test.mirror_root",
 })
 FINISH_MODULES: Final = _ENTRY_MODULES | {
     "scripts.build_hold.override_guard", "scripts.build_hold.shared_state_defaults",
