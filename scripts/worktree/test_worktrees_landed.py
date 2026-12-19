@@ -585,6 +585,62 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
                 self.assertEqual(self.repository_state(), before)
                 self.assertEqual(self.record_path(tree).stat().st_mtime_ns, revision)
 
+    def test_finish_discard_requires_a_direct_switch_from_the_recorded_branch(self) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                 f"roots.workspace={self.trees}\n")
+        tree = self.trees / "renamed"
+        self.make(tree, "renamed")
+        self.publish(tree, "renamed")
+        _ = self.git(self.repository, "branch", "renamed-x", "main")
+        _ = self.git(tree, "switch", "-c", "other")
+        _ = self.git(tree, "switch", "renamed-x")
+        _ = self.commit(tree, "other.txt", "other\n")
+        self.publish(tree, "renamed-x")
+        before = self.repository_state()
+
+        result = self.finish_worktree(tree, discard=True)
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("HEAD is refs/heads/renamed-x; expected refs/heads/renamed", result.stdout)
+        self.assertEqual(self.repository_state(), before)
+
+    def test_finish_discard_keeps_a_round_branch_ahead_on_origin(self) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                 f"roots.workspace={self.trees}\n")
+        tree = self.trees / "renamed"
+        self.make(tree, "renamed")
+        _ = self.git(tree, "switch", "-c", "renamed-r1")
+        self.publish(tree, "renamed-r1")
+        writer = self.root / "writer"
+        _ = self.git(self.root, "clone", "--branch", "renamed-r1", str(self.origin), str(writer))
+        tip = self.commit(writer, "remote.txt", "remote\n")
+        self.publish(writer, "renamed-r1")
+
+        result = self.finish_worktree(tree, discard=True)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Kept origin/renamed-r1 because the local branch did not contain the origin tip", result.stdout)
+        self.assertFalse(tree.exists())
+        self.assertFalse(self.record_path(tree).exists())
+        self.assertNotIn("refs/heads/renamed-r1 ", self.repository_state().branches)
+        self.assertEqual(self.git(self.origin, "rev-parse", "refs/heads/renamed-r1"), tip)
+
+    def test_finish_discard_restores_the_record_when_git_locks_the_checkout(self) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                 f"roots.workspace={self.trees}\n")
+        tree = self.trees / "renamed"
+        self.make(tree, "renamed")
+        _ = self.git(tree, "switch", "-c", "renamed-r1")
+        _ = self.git(self.repository, "worktree", "lock", str(tree))
+        before = self.repository_state()
+
+        result = self.finish_worktree(tree, discard=True)
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("git worktree remove:", result.stdout)
+        self.assertNotIn("the record now names", result.stdout)
+        self.assertEqual(self.repository_state(), before)
+
     def test_finish_discard_ends_a_changed_branch_off_main_and_keeps_the_recorded_branch(self) -> None:
         _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
                                  f"roots.workspace={self.trees}\n")

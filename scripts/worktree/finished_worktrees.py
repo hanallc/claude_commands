@@ -317,11 +317,15 @@ def finish(path: Path, *, discard: bool = False,
             return refusal
         if adopted != record:
             worktrees.write_record(adopted)
+            revision = worktrees.worktree_record_revision(record_path)
+        if (kept := remove_checkout(path, adopted, discard=discard)) is not None:
+            if adopted != record and worktrees.worktree_record_revision(record_path) == revision:
+                worktrees.write_record(record)
+            return kept
+        if adopted != record:
             print(f"{path}: HEAD is on branch {adopted.branch}, not the recorded branch {record.branch}; "
                   + f"the record now names {adopted.branch}, and branch {record.branch} stays")
-            record, revision = adopted, worktrees.worktree_record_revision(record_path)
-        if (kept := remove_checkout(path, record, discard=discard)) is not None:
-            return kept
+            record = adopted
     if (output := worktrees.output_folder(record)) is not None and (reason := remove_output(output)):
         return worktrees.Kept(output, f"the checkout is removed; its build output stays: {reason}")
     return worktrees.finish_absent_record(worktrees.PendingWorktreeEnd(record, record_path, revision),
@@ -354,6 +358,10 @@ def finish_command(path: Path, *, discard: bool = False) -> int:
     match result:
         case RemovedOutput(path=output):
             print(f"finished {output}: removed the build output")
+            return FinishExit.FINISHED.value
+        case worktrees.Ended(path=ended, branch=branch, origin_kept=True):
+            print(f"finished {ended}: removed the checkout, its build output and local branch {branch}. "
+                  + f"Kept origin/{branch} because the local branch did not contain the origin tip.")
             return FinishExit.FINISHED.value
         case worktrees.Ended(path=ended, branch=branch):
             print(f"finished {ended}: removed the checkout, its build output and branch {branch} here and on origin")
