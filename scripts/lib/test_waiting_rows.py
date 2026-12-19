@@ -237,6 +237,26 @@ class WaitingRowsTests(unittest.TestCase):
         with waiting_rows.locked_journal(journal) as pending:
             self.assertEqual(pending.accepted["accounts"], {"move.next_percent": waiting_rows.AcceptedOrder(82)})
 
+    def test_restart_delay_rename_keeps_the_pending_value_and_host_order(self) -> None:
+        journal = waiting_rows.journal_path()
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        old = "rate.restart_report_delay_minutes"
+        current = "rate.restart_usage_report_delay_minutes"
+        _ = journal.write_text(json.dumps({
+            "last_order": 83,
+            "register": {"accounts": {old + ".mac": {"order": 82}, old: {"order": 83, "value": "12"}}},
+            "changes": [{"stem": "accounts", "key": old, "value": "12",
+                         "message": "Set the restart delay", "save_order": 83}],
+        }))
+        with waiting_rows.locked_journal(journal) as pending:
+            self.assertEqual(pending.accepted["accounts"], {
+                current + ".mac": waiting_rows.AcceptedOrder(82),
+                current: waiting_rows.AcceptedSave(83, "12"),
+            })
+            self.assertEqual(pending.changes, [waiting_rows.WaitingChange(
+                "accounts", current, "12", "Set the restart delay", save_order=83)])
+        self.assertNotIn(old, journal.read_text())
+
     def test_journal_read_renames_the_aws_refresh_keys(self) -> None:
         journal = waiting_rows.journal_path()
         journal.parent.mkdir(parents=True, exist_ok=True)
