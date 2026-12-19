@@ -386,7 +386,26 @@ padding:20px 22px;border-radius:12px;border:1px solid var(--line);background:var
 @media (max-width:680px){.for-you-card{grid-template-columns:1fr;gap:14px}}
 </style>'''
 
+# The page that stays open owns the request, even when the Studio dialog closes.
+GO_SCRIPT = r'''
+async function sendGoAnswer(path,data,hide,restore,notice){
+ hide();
+ let response,result;
+ try{
+  response=await fetch(path,{method:'POST',body:data,headers:{'X-Review-Delivery-Result':'go'}});
+  result=await response.json();
+  if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
+ }catch(error){
+  restore(error.message || String(error),response?.status<500);
+  return;
+ }
+ if(result.send_failure) notice('Not sent: '+result.send_failure);
+ return result;
+}
+'''
+
 SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
+''' + GO_SCRIPT + r'''
  const cards=document.querySelector('[data-for-you-cards]');
  const empty=cards.querySelector('[data-for-you-empty]');
  const partial=cards.querySelector('[data-for-you-partial]');
@@ -420,8 +439,10 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
  }
  function drawCards(){
   let hidden=0;
-  for(const card of cards.querySelectorAll('[data-clear-id]')){
-   card.hidden=pending.has(card.dataset.clearId) || cleared.has(card.dataset.clearId);
+  for(const card of cards.querySelectorAll('[data-clear-id],[data-action^="list-go/"]')){
+   const id=card.dataset.clearId;
+   card.hidden=pending.has(id) || cleared.has(id) || (card.dataset.action.startsWith('list-go/') &&
+    (pending.has(card.dataset.action) || cleared.has(card.dataset.action)));
    if(card.hidden) hidden++;
   }
   cards.dataset.hiddenCount=String(hidden);
@@ -589,6 +610,26 @@ SCRIPT = page_frame.DETAIL_END_SCRIPT + r'''(() => {
   }
  }
  const live=createPageRefresh(refresh,()=>cards.dataset.refreshSeconds);
+ bugFrame.addEventListener('studio-go',async event=>{
+  const {path,body}=event.detail,data=new URLSearchParams(body);
+  const key='list-go/'+[data.get('keeper'),data.get('id'),data.get('ask')].join('/');
+  if(!bugDialog.open || !cards.querySelector('[data-action="'+CSS.escape(key)+'"]')) return;
+  event.preventDefault();
+  if(pending.has(key) || cleared.has(key)) return;
+  const report=message=>{
+   notice.textContent=message+' ('+data.get('id')+')';
+   notice.hidden=false;
+  };
+  const result=await sendGoAnswer(path,data,()=>{
+   pending.add(key);
+   drawCards();
+   bugDialog.close();
+  },reason=>report('Not sent: '+reason),report);
+  pending.delete(key);
+  if(result) cleared.add(key);
+  drawCards();
+  if(result) void live.refresh(true);
+ });
  cards.addEventListener('click',event=>{
   const button=event.target.closest('[data-for-you-clear]');
   if(button) void clearCard(button);

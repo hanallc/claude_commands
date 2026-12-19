@@ -1917,7 +1917,16 @@ class Herdr(pane_reader.HerdrReader):
         if isinstance(command, AgentLaunchCommand) and pane_reader.platform() == "linux":
             apply = shlex.join(_agent_scope_helper("apply-current"))
             line = f"{apply} || :; {line}"
-        _ = self.run("pane", "run", pane, line)
+        if isinstance(command, AgentLaunchCommand) and command[0] != ".":
+            # Keep the quoted resume environment out of the terminal input.
+            script_file = _launch_script_file(line)
+            try:
+                _ = self.run("pane", "run", pane, shlex.join([".", str(script_file)]))
+            except BaseException:
+                script_file.unlink(missing_ok=True)
+                raise
+        else:
+            _ = self.run("pane", "run", pane, line)
 
 
     def pane_session_report(self, pane: str, *, deadline: float) -> ReportedAgentSession | NoReportedAgentSession:

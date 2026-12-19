@@ -2413,6 +2413,8 @@ class StopResumeTests(unittest.TestCase):
                                      "resume of session 019b3a40-4250-7000-8000-000000000102: never started")
         self.assertEqual(self.start.call_count, 1)
         self.assertEqual(self.clock.elapsed, 20.0)
+        _, script = shlex.split(cast(str, self.start.call_args.args[3]))
+        Path(script).unlink()
         self.assertEqual({invocation.args[2] for invocation in self.start.call_args_list}, {"w1:p2"})
 
 
@@ -3625,6 +3627,12 @@ class StopResumeTests(unittest.TestCase):
                 elif arguments[:2] == ("tab", "rename") and arguments[2] == tab:
                     self.tab_titles[tab] = arguments[3]
             return "{}"
+        if arguments[3].startswith(". "):
+            # Simulate the shell reading and removing the private launch script.
+            _, name = shlex.split(arguments[3])
+            script = Path(name)
+            arguments = (*arguments[:3], script.read_text().split("\n", 1)[1].rstrip("\n"))
+            script.unlink()
         result = cast(str, self.start(*arguments))
         command = self._typed(arguments)
         identity = command[command.index("--resume") + 1]

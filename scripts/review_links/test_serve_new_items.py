@@ -2175,6 +2175,10 @@ addEventListener('DOMContentLoaded', async () => {
             if proof := os.environ.get("THEME_PROOF"):
                 picture = cast(dict[str, str], browser.command("Page.captureScreenshot", {"format": "png"}, session))
                 _ = Path(proof).write_bytes(base64.b64decode(picture["data"]))
+            # The page changes at the press and the save runs after it (List 3134), so wait for the saved file.
+            deadline = time.monotonic() + 5
+            while settings_page.theme(self.root) is not settings_page.Theme.CONTRAST and time.monotonic() < deadline:
+                time.sleep(0.05)
             self.assertEqual(settings_page.theme(self.root), settings_page.Theme.CONTRAST)
 
     def test_a_held_new_item_waits_for_undo_time_then_files_once(self) -> None:
