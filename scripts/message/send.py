@@ -8810,7 +8810,7 @@ def codex_batch_queue_received(target: CodexBatchQueueTarget, *, timeout: float)
             return codex_batch_pane_received(CodexBatchPaneTarget(thread=target["thread"], text=target["text"]), final=True)
         socket_path, = sockets
     receipt = codex_daemon.batch_received(socket_path, target["thread"], target["message_id"], target["text"],
-                                          timeout=timeout)
+                                          timeout=operation_deadline.remaining(timeout))
     if receipt is codex_daemon.BatchReceipt.STOPPED:
         # The daemon queue stopped with its daemon. Only a started turn remains, in the thread transcript.
         return codex_batch_pane_received(CodexBatchPaneTarget(thread=target["thread"], text=target["text"]), final=True)
@@ -8838,6 +8838,7 @@ def codex_batch_pane_received(target: CodexBatchPaneTarget, *, final: bool = Fal
         return codex_daemon.BatchReceipt.ABSENT
     unreadable = False
     for home in codex_transcript_homes():
+        operation_deadline.check()
         try:
             source = worker_admission.codex_transcript_source(thread, home)
         except ValueError:
@@ -8873,7 +8874,7 @@ def codex_batch_received(state: KeyState, *, timeout: float) -> codex_daemon.Bat
         receipts.append(codex_batch_pane_received(pane))
     queue = state.get("codex_batch_queue")
     if queue is not None and codex_daemon.BatchReceipt.RECEIVED not in receipts:
-        receipts.append(codex_batch_queue_received(queue, timeout=timeout))
+        receipts.append(codex_batch_queue_received(queue, timeout=operation_deadline.remaining(timeout)))
     if codex_daemon.BatchReceipt.RECEIVED in receipts:
         return codex_daemon.BatchReceipt.RECEIVED
     if codex_daemon.BatchReceipt.UNKNOWN in receipts:
@@ -8927,10 +8928,16 @@ def send_once(options: Options, key: str) -> Result:
         if not other_submission:
             # The Codex daemon does not drop a second copy with the same ID, so a copy goes only after complete misses.
             prepare_codex_batch_copy(key)
-    if (pane is not None and (batch is None or batch["stage"] == "submitting")
-            and legacy_worker_prompt_received(key, pane)):
-        record_once(key)
-        return _send_once_attempt(options, key) if _once_uses_staff_receipt(options) else Result("skipped", ONCE_ACCEPTED)
+    if pane is not None and (batch is None or batch["stage"] == "submitting"):
+        try:
+            with operation_deadline.within(options.receipt_deadline):
+                operation_deadline.check()
+                received = legacy_worker_prompt_received(key, pane)
+        except TimeoutError:
+            return ProducerRelayPending("pending", BATCH_SUBMISSION_UNCONFIRMED)
+        if received:
+            record_once(key)
+            return _send_once_attempt(options, key) if _once_uses_staff_receipt(options) else Result("skipped", ONCE_ACCEPTED)
     destination = state.get("once_remote")
     if destination is not None and remote_once_receipt(destination, key):
         record_once(key)
@@ -9067,6 +9074,7 @@ class WorkerResultProbe:
         source = worker_admission.transcript_source(worker, backend)
         incomplete = False
         for entry in worker_admission.transcript_entries(source, set()):
+            operation_deadline.check()
             if isinstance(entry, worker_admission.TornTranscriptRecord):
                 incomplete = True
                 continue
@@ -9109,6 +9117,8 @@ def legacy_worker_prompt_received(key: str, target: LegacyWorkerPaneTarget) -> b
         if worker is not None:
             original = replace(worker, current_session=staff.StaffId(target["session"]))
             return WorkerResultProbe(LegacyWorkerBatchPrompt(key).marker).received(original, membership)
+    except TimeoutError:
+        raise
     except (OSError, ValueError, staff.StaffRefused):
         pass
     return False
@@ -9545,7 +9555,7 @@ def release_producer_batch(key: review_hold.BatchRecipientKey, *,
             result = try_producer_batch(key, timer_unit=timer_unit, previous_session=previous_session, worker=worker)
         except review_hold.DirectorReleaseLockBusy as error:
             result = DirectorBatchLockBusy("kept", str(error))
-        if isinstance(result, DirectorBatchLockBusy):
+        if not timer_unit and isinstance(result, DirectorBatchLockBusy):
             log_busy_reservations(key, result.detail)
         return result
     deadline = time.monotonic() + min(1.0, delivery_timeout())
@@ -12802,12 +12812,7 @@ def drain_release_requests(folder: Path, owner_unit: str = "",
                     raise ValueError("invalid release request")
                 key = review_hold.BatchRecipientKey(args[1])
             except (OSError, ValueError, RecursionError) as error:
-                try:
-                    saved = request.rename(request.with_suffix(f".{uuid.uuid4().hex}.invalid"))
-                except OSError:
-                    if failed is not None:
-                        failed[request] = info
-                    raise
+                saved = request.rename(request.with_suffix(f".{uuid.uuid4().hex}.invalid"))
                 print(f"invalid release request saved at {saved}: {error}", file=sys.stderr)
                 continue
             request.unlink()
@@ -12818,20 +12823,27 @@ def drain_release_requests(folder: Path, owner_unit: str = "",
                 release_kept(identity, retries, ready=len(args) == 2)
                 continue
             unit = args[2] if len(args) == 3 else ""
+            busy = ""
             try:
                 if not review_hold.wait_for_release_turn(key):
                     review_hold.renew_release_timer(key)
-                    log_busy_reservations(key, "The conversation lock is busy.")
+                    busy = "The conversation lock is busy."
                     report_overdue_messages(key)
                 elif unit:
-                    _ = release_batch_from_timer(key, unit)
+                    result = release_batch_from_timer(key, unit)
+                    if isinstance(result, DirectorBatchLockBusy):
+                        busy = result.detail
                 else:
                     _ = release_producer_batch(key, worker=True, previous_session=args[3] if len(args) == 4 else "")
             finally:
                 # The winning service stays active. Its replacement can fire independently.
                 if unit and (unit == owner_unit or "-worker-" not in unit):
                     review_hold.renew_release_timer(key, unit)
+                if busy:
+                    log_busy_reservations(key, busy)
         except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused, SystemExit) as error:
+            if failed is not None and isinstance(error, OSError):
+                failed[request] = info
             print(f"release request: {request}: {error}", file=sys.stderr)
     return notices
 
@@ -13006,6 +13018,8 @@ def main(argv: list[str]) -> int:
                 previous = argv[3] if len(argv) == 4 else ""
                 result = (release_batch_from_timer(key, argv[2]) if len(argv) == 3
                           else release_producer_batch(key, previous_session=previous))
+                if len(argv) == 3 and isinstance(result, DirectorBatchLockBusy):
+                    log_busy_reservations(key, result.detail)
             except review_hold.DirectorReleaseLockBusy as error:
                 result = DirectorBatchLockBusy("kept", str(error))
             except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused) as error:

@@ -4174,6 +4174,33 @@ class SendTests(SendFixture):
         self.assertEqual(saved.read_text(), '{"unfinished":')
         self.assertEqual(errors.getvalue().count(str(saved)), 1)
 
+    def test_expired_worker_does_not_repeat_a_denied_unlink(self) -> None:
+        folder = review_hold.release_inbox()
+        request = folder / "valid.json"
+        payload = json.dumps(["deliver-kept", "recipient"])
+        write_text_atomic(request, payload)
+        elapsed = 0.0
+        unlink = Path.unlink
+
+        def deny_request(path: Path, missing_ok: bool = False) -> None:
+            nonlocal elapsed
+            if path == request:
+                self.assertEqual(elapsed, 0.0)
+                elapsed = 2 * review_hold.batch_retry_seconds()
+                raise PermissionError("unlink denied")
+            unlink(path, missing_ok=missing_ok)
+
+        with ((folder / "owner").open("a") as lock, redirect_stderr(io.StringIO()) as errors,
+              mock.patch.object(send.time, "monotonic", side_effect=lambda: elapsed),
+              mock.patch.object(Path, "unlink", new=deny_request),
+              mock.patch.object(send, "deliver_kept") as deliver,
+              mock.patch.object(selectors.DefaultSelector, "select", side_effect=AssertionError("worker expired"))):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
+        deliver.assert_not_called()
+        self.assertEqual(request.read_text(), payload)
+        self.assertEqual(errors.getvalue().count("unlink denied"), 1)
+
     def test_failed_request_rename_does_not_repeat_the_drain(self) -> None:
         folder = review_hold.release_inbox()
         request = folder / "broken.json"
