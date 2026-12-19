@@ -3411,6 +3411,24 @@ The Top priority band follows these filters and scrolls with the page.
 The band has 20 px of space above it and 20 px below it.
 A render failure gives a 503 page with **The Studio page is not available.** and logs `review-links studio:`.
 
+Saved Review links open the matching List item in Studio, even when the List hides closed items.
+Review asks the server for the item when a link uses `#jump=` or `#item=`.
+The server also checks these links.
+
+- `/console/review.html?body=`
+- `/console/review/attachment?key=`
+- `/console/studio/card?body=`
+- Console links with a Studio card in `at.studio`
+
+The server uses the List rows and native records from the Review snapshot.
+A key in `reviews` takes priority over a report destination, question source or submission key.
+The highest List number wins a tie.
+Text alone cannot link a record to an item.
+If a closed question has no matching item, Studio opens the stored question in the read-only item view.
+The question keeps its original record and gets no List number.
+Other records without a matching item keep their original link targets.
+Inline cards and embedded images still use their original content.
+
 Studio reads and saves linked cards at `/console/studio/card`.
 An inline Question read also supplies the key of its List item.
 The shared card save checks the token and revision before it writes the native record.
@@ -3422,7 +3440,7 @@ The Studio dialog and the New item command use `/console/studio/new-item`.
 The Studio also uses this route when its page is unavailable.
 When the receipt verifies a List item, its link opens the item in Studio and keeps the other console frames.
 New filings save the Studio card URL as evidence.
-The URL opens the card inside the console.
+The URL opens the matching item or the original card inside the console.
 Details uses the same URL form for saved Review links in Notes and other fields.
 A failed Studio card save names the Studio page and card in the save alert.
 The shared attachment handler serves saved images at `/console/attachment` and accepts the original attachment URLs.
