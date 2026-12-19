@@ -11,9 +11,10 @@ import unittest
 
 from scripts.lib import waits
 
-# The longest time a test waits for the shell. A stop test uses a 3 second interval: a stop that does not end
-# the pause takes two intervals, which is more than this limit.
 SETTLE_LIMIT_S = 5.0
+# A stop must finish before two pause intervals pass.
+STOP_INTERVAL = "0.6"
+STOP_LIMIT_S = 1.0
 
 
 def memory_kb(pid: int) -> int:
@@ -82,7 +83,7 @@ class WaitShellTests(unittest.TestCase):
         while not paused(pid):
             if time.monotonic() > deadline:
                 self.fail("The wait shell did not reach its pause")
-            time.sleep(0.05)
+            time.sleep(0.005)
 
     def test_a_wait_stays_within_the_memory_limit_and_starts_no_python(self) -> None:
         folder = self.make_folder()
@@ -153,11 +154,11 @@ os.execvp("bash", ["bash", sys.argv[1], "--pid", str(child), "--interval", "0.05
 
     def test_a_stop_runs_the_stop_command_and_waits_for_the_end(self) -> None:
         target = self.sleeper()
-        wait = self.start("--interval", "3", "--pid", str(target), "--on-stop", f"kill {target}",
+        wait = self.start("--interval", STOP_INTERVAL, "--pid", str(target), "--on-stop", f"kill {target}",
                           "--finish", "echo \"$WAIT_END\"")
         self.settle(wait.pid)
         wait.terminate()
-        out, _ = wait.communicate(timeout=SETTLE_LIMIT_S)
+        out, _ = wait.communicate(timeout=STOP_LIMIT_S)
         self.assertEqual((wait.returncode, out), (0, "stopped TERM\n"))
         self.assertFalse(Path(f"/proc/{target}").exists() and "sleep" in Path(f"/proc/{target}/comm").read_text())
 
@@ -165,10 +166,10 @@ os.execvp("bash", ["bash", sys.argv[1], "--pid", str(child), "--interval", "0.05
         for number, status in zip(STOP_SIGNALS, (129, 130, 143), strict=True):
             with self.subTest(signal=number.name):
                 target = self.sleeper()
-                wait = self.start("--interval", "3", "--pid", str(target), "--on-stop", f"kill {target}")
+                wait = self.start("--interval", STOP_INTERVAL, "--pid", str(target), "--on-stop", f"kill {target}")
                 self.settle(wait.pid)
                 wait.send_signal(number)
-                _ = wait.communicate(timeout=SETTLE_LIMIT_S)
+                _ = wait.communicate(timeout=STOP_LIMIT_S)
                 self.assertEqual(wait.returncode, status)
 
     def test_a_stop_during_argument_parsing_runs_the_stop_command(self) -> None:
@@ -193,7 +194,7 @@ os.execvp("bash", ["bash", sys.argv[1], "--pid", str(child), "--interval", "0.05
         marker = self.make_folder() / "done"
         step = f"test ! -e {marker}"
         wait = self.start("--interval", "0.1", "--step", step, "--finish", "echo \"$WAIT_END\"")
-        time.sleep(0.3)
+        self.settle(wait.pid)
         self.assertIsNone(wait.poll())
         marker.touch()
         out, _ = wait.communicate(timeout=SETTLE_LIMIT_S)
@@ -205,10 +206,10 @@ os.execvp("bash", ["bash", sys.argv[1], "--pid", str(child), "--interval", "0.05
                 marker = self.make_folder() / "stopped"
                 step = f"test ! -e {marker} || (exit 17)"
                 on_stop = f"echo \"on-stop $WAIT_END\"; touch {marker}"
-                wait = self.start("--interval", "3", "--step", step, "--on-stop", on_stop)
+                wait = self.start("--interval", STOP_INTERVAL, "--step", step, "--on-stop", on_stop)
                 self.settle(wait.pid)
                 wait.send_signal(number)
-                out, _ = wait.communicate(timeout=SETTLE_LIMIT_S)
+                out, _ = wait.communicate(timeout=STOP_LIMIT_S)
                 name = number.name.removeprefix("SIG")
                 self.assertEqual((wait.returncode, out), (status, f"on-stop stopped {name}\n"))
 
