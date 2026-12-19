@@ -3761,6 +3761,37 @@ class LedgerTests(CostFixture):
             self.assertEqual(reader.availability_booking_refusal(self.settings, request), 'daily_limit')
             self.assertEqual(reads.call_count, 2)
 
+    def test_compact_availability_keeps_totals_over_an_open_gate_heartbeat(self) -> None:
+        self.inventory(self.start)
+        self.observe(self.start, 'stopped')
+        self.costs({'daily_limit_usd': '2.50', 'monthly_limit_usd': '100'})
+        running = ledger.GateReservation('running', self.start, self.start + 3600, Decimal(1), Decimal(0),
+                                         ledger.GateRunning('i-running'), 'm7a.4xlarge', region='us-east-2')
+        with self.book.transaction() as state:
+            state.gate_reservations.append(running)
+        proposal = replace(running, attempt='proposal', state=ledger.GateLaunchPending())
+        folder = self.root / 'heartbeat'
+        self.book.stage_gate_start(folder, self.settings, self.start)
+        book = ledger.CostLedger(folder)
+        reader = ledger.GateSpendingReader(folder)
+
+        def heartbeat(last_seen: int) -> None:
+            book.record_gate_runtime(running.attempt, 'i-running', ledger.GateGuestRuntime(self.start, last_seen))
+
+        heartbeat(self.start + 1)
+        with mock.patch.object(reader, 'read_snapshot', wraps=reader.read_snapshot) as reads:
+            self.assertEqual(reader.availability_booking_refusal(self.settings, proposal), '')
+            self.assertEqual(reads.call_count, 1)
+            ledger_file = book.path.read_bytes()
+            heartbeat(self.start + 2)
+            self.assertNotEqual(book.path.read_bytes(), ledger_file)
+            self.assertEqual(reader.availability_booking_refusal(self.settings, proposal), '')
+            self.assertEqual(reads.call_count, 1)
+
+            self.assertIsInstance(book.reserve_gate(self.settings, replace(proposal, attempt='other')), ledger.GateReserved)
+            self.assertEqual(reader.availability_booking_refusal(self.settings, proposal), 'daily_limit')
+            self.assertEqual(reads.call_count, 2)
+
     def test_compact_snapshot_releases_legacy_decoded_rows(self) -> None:
         compact, _, ended, _ = self.compact_availability_fixture()
         reader = ledger.GateSpendingReader(self.book.directory)
