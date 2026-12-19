@@ -5323,23 +5323,16 @@ def rename_apply_unit(request: RenamePlan) -> RenamePlan:
                 unit_move.require_move_destination(record, row, destination)
                 checkout = unit_move.move_checkout(record, row)
                 branch = unit_move.checked_out_branch(checkout) if checkout.exists() else ""
-                if isinstance(request.move, UnitBranchMove):
-                    renamed_branch = request.move.branch
-                elif branch == worktrees.main_unit_branch(row.name):
-                    renamed_branch = worktrees.main_unit_branch(request.name)
-                elif layout_destination is not None:
-                    renamed_branch = (worktrees.extra_unit_branch(request.name, folder.name)
-                                      if branch == worktrees.extra_unit_branch(row.name, folder.name) else branch)
-                else:
-                    renamed_branch = _unit_rename_target(branch, row.name, request.name)
+                # The staff row's folder is the unit's home; nate's --to-branch wins over the rule branch.
+                renamed_branch: str | unit_move.KeepBranch = (
+                    request.move.branch if isinstance(request.move, UnitBranchMove)
+                    else worktrees.unit_rule_branch(request.name, folder.name, home=True) if branch
+                    else unit_move.KeepBranch.CURRENT)
                 if changed and target is None and layout_destination is None:
                     print(f"anomaly: folder {folder} does not end with -{row.name}", file=sys.stderr)
-                if changed and renamed_branch is None:
-                    print(f"anomaly: branch {branch} does not end with -{row.name}", file=sys.stderr)
-                target_branch = renamed_branch if renamed_branch is not None else unit_move.KeepBranch.CURRENT
-                if (destination != folder or renamed_branch is not None and renamed_branch != branch
+                if (destination != folder or isinstance(renamed_branch, str) and renamed_branch != branch
                         or checkout.exists() and unit_move.move_locked(row.id, checkout)):
-                    pending = unit_move.prepare_rename(row, destination, target_branch, request.name)
+                    pending = unit_move.prepare_rename(row, destination, renamed_branch, request.name)
         if changed:
             _ = repair_unit_name_references(row, record)
         worker_names_changed = rename_qualified_workers(row) if not changed else False

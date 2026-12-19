@@ -66,12 +66,13 @@ It repeats the same explanation for an unresolved row and prints `unchanged` whe
 
 A new-name rename changes the staff name and sets the displays.
 It reads the folder from staff and the branch from Git.
-The bare branch `<old name>` becomes `<new name>`.
+The staff row's folder is the unit's home, whatever its short name.
+The home branch becomes `<new name>`, the branch that a new unit gets.
+`--to-branch NAME` sets that branch instead.
+A rename to the same name keeps the branch; `rename U U --to-branch U` repairs a home branch off the rule.
 In the managed layout, the checkout keeps its short name under the new unit folder.
-The matching branch `<old name>-<short name>` becomes `<new name>-<short name>`.
-In the legacy layout, the command checks the folder and branch names separately.
-It replaces a trailing `-<old name>` with `-<new name>` and keeps the parent folder.
-An unmatched legacy name stays unchanged and prints one `anomaly:` line.
+In the legacy layout, the command replaces a trailing `-<old name>` in the folder name with `-<new name>` and keeps the parent folder.
+An unmatched legacy folder name stays unchanged and prints one `anomaly:` line.
 
 A rename never stops or restarts the director, its workers, or their commands.
 It sends the director and each worker one message with the new director name.

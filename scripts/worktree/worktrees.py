@@ -311,6 +311,11 @@ def extra_unit_branch(unit: str, short_name: str) -> str:
     return f"{unit}-{short_name}"
 
 
+def unit_rule_branch(unit: str, short_name: str, *, home: bool) -> str:
+    """Name the rule branch of a unit folder; the staff row's home folder takes the unit name."""
+    return main_unit_branch(unit) if home else extra_unit_branch(unit, short_name)
+
+
 def unit_checkout_output(path: Path, repo: str, unit: str) -> RecordedWorktreeOutput:
     """Use the checkout's short name or the default for a legacy path."""
     default = build_folders.worktree_path(repo, unit, UNIT_WORKTREE_NAME)
@@ -3368,13 +3373,11 @@ def _live_migration_repos(units: list[staff.StaffRow], repos: dict[Path, Reposit
     return confirmed
 
 
-def _branch_worktree_names(tree: RegisteredTree, repo: RepositoryNames,
-                           short_names: MigrationShortNames) -> WorktreePathNames | UnrecognizedUnitName:
+def _branch_worktree_names(tree: RegisteredTree, repo: RepositoryNames, short_names: MigrationShortNames,
+                           homes: frozenset[Path]) -> WorktreePathNames | UnrecognizedUnitName:
     model = _worktree_path_names(tree.path, copy_record.worktree_root())
     if isinstance(model, WorktreePathNames) and model.repo == repo.word:
-        if tree.branch == extra_unit_branch(model.unit, model.short_name):
-            return model
-        if model.short_name == UNIT_WORKTREE_NAME and tree.branch == main_unit_branch(model.unit):
+        if tree.branch == unit_rule_branch(model.unit, model.short_name, home=tree.path in homes):
             return model
     short_name = short_names.for_tree(tree, repo, "")
     suffix = f"-{short_name}"
@@ -3585,6 +3588,8 @@ def plan_worktree_migration(selection: MigrationSelection, snapshot: staff.Staff
                        for path in (journal.move.old, journal.move.new, journal.source_key)}
     live_repos = _live_migration_repos(units, repos, machine, relocated_repos)
     live_names = {row.name for row in units if isinstance(row.worktree, staff.PresentWorktree)}
+    homes = frozenset(row.worktree.path for row in units
+                      if isinstance(row.worktree, staff.PresentWorktree) and row.worktree.machine == machine)
     live = {(live_repos[row.id], row.name) for row in units if row.id in live_repos}
     retired = {row.name for row in units if isinstance(row.worktree, staff.RemovedWorktree)}
     known_by_repo: dict[str, dict[str, str]] = {repo.word: {} for repo in repos.values()}
@@ -3644,7 +3649,7 @@ def plan_worktree_migration(selection: MigrationSelection, snapshot: staff.Staff
                 ):
                     resolved = UnrecognizedUnitName(resolved.name)
             if isinstance(resolved, UnrecognizedUnitName):
-                inferred = _branch_worktree_names(tree, repo, short_names)
+                inferred = _branch_worktree_names(tree, repo, short_names, homes)
                 if isinstance(inferred, UnrecognizedUnitName):
                     skipped[path] = "unit unknown"
                     continue
