@@ -777,8 +777,14 @@ fi
 
     def use_fixture_checkout(self) -> None:
         """Supply the local guest identity. The guest still checks it when it accepts the work."""
-        identity = mac_linux.GuestCheckoutIdentity(Path('/etc/machine-id').read_text(encoding='ascii').strip(),
-                                                   str(self.guest_home.resolve() / '.claude'))
+        machine = 'a' * 32
+        machine_file = self.root / 'guest-machine-id'
+        _ = machine_file.write_text(machine + '\n', encoding='ascii')
+        # The shell uses the fixture variable. The Python arm command reads the same ID from a file.
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {'FIXTURE_GUEST_MACHINE': machine})))
+        records = mac_linux.GUEST_ARM_RECORDS.replace("'/etc/machine-id'", repr(str(machine_file)))
+        _ = self.enterContext(patch.object(mac_linux, 'GUEST_ARM_RECORDS', records))
+        identity = mac_linux.GuestCheckoutIdentity(machine, str(self.guest_home.resolve() / '.claude'))
         _ = self.enterContext(patch.object(mac_linux, 'read_guest_checkout', return_value=identity))
 
     def route(self, scenario: str = 'pass', selected: AllModules | TreeSelection = ALL_MODULES,

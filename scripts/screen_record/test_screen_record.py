@@ -133,11 +133,12 @@ class ScreenRecordTests(unittest.TestCase):
             "PATH": str(self.stubs),
         }
 
-    def run_script(self, *arguments: str, deadline: float = 20) -> subprocess.CompletedProcess[str]:
+    def run_script(self, *arguments: str, deadline: float = 20,
+                   no_tools: bool = False) -> subprocess.CompletedProcess[str]:
         _ = (self.root / "settings.json").write_text(json.dumps(self.settings))
         command = [sys.executable, str(SCRIPT), *arguments]
-        # Keep the guardian for tests that can leave a tool running after a timeout.
-        if not (self.settings.get("hang") or self.settings.get("xprop_hang_on") or self.settings.get("ffmpeg_exit") == 137):
+        # Only refusals that precede all tools can run without a guardian.
+        if no_tools:
             return subprocess.run(command, env=self.environment, capture_output=True, text=True, timeout=deadline, check=False)
         with launch_process(
             command,
@@ -185,7 +186,7 @@ class ScreenRecordTests(unittest.TestCase):
         )
         for seconds, first, second in cases:
             with self.subTest(seconds=seconds):
-                result = self.run_script("--window", "debug 15731", *seconds)
+                result = self.run_script("--window", "debug 15731", *seconds, no_tools=True)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(first, result.stderr)
                 self.assertIn(second, result.stderr)
@@ -196,17 +197,17 @@ class ScreenRecordTests(unittest.TestCase):
             (("--window", "debug 15731", "--name", "../x"), "--name must match"),
         ):
             with self.subTest(extra=extra):
-                result = self.run_script("--seconds", "2", *extra)
+                result = self.run_script("--seconds", "2", *extra, no_tools=True)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(message, result.stderr)
                 self.assertEqual(len(result.stderr.splitlines()), 1)
                 self.assert_no_effects()
         (self.stubs / "xprop").unlink()
-        result = self.run_script("--window", "debug", "--seconds", "61")
+        result = self.run_script("--window", "debug", "--seconds", "61", no_tools=True)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("60 s ceiling", result.stderr)
         self.assert_no_effects()
-        result = self.run_script("--window", "debug", "--seconds", "2", "--force")
+        result = self.run_script("--window", "debug", "--seconds", "2", "--force", no_tools=True)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assert_no_effects()
 
@@ -434,21 +435,21 @@ xwininfo: Window id: 0x50d (the root window) (has no name)
             ("--window", "debug", "--seconds", "2", "--name", "a\nb"),
         ):
             with self.subTest(arguments=arguments):
-                result = self.run_script(*arguments)
+                result = self.run_script(*arguments, no_tools=True)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
                 self.assert_no_effects()
 
     def test_missing_tool_and_display_are_reported(self) -> None:
         (self.stubs / "xprop").unlink()
-        result = self.run_script("--window", "debug", "--seconds", "2")
+        result = self.run_script("--window", "debug", "--seconds", "2", no_tools=True)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("missing on PATH: xprop", result.stderr)
         self.assertEqual(self.calls_for("ffmpeg"), [])
         _ = (self.stubs / "xprop").write_text("#!" + sys.executable + "\n" + STUB_BODY)
         (self.stubs / "xprop").chmod(0o755)
         del self.environment["DISPLAY"]
-        result = self.run_script("--window", "debug", "--seconds", "2")
+        result = self.run_script("--window", "debug", "--seconds", "2", no_tools=True)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("DISPLAY is not set", result.stderr)
         self.assertEqual(self.calls_for("ffmpeg"), [])
@@ -479,7 +480,7 @@ xwininfo: Window id: 0x50d (the root window) (has no name)
         for key in ("recording.max_bytes", "retention.max_directory_bytes"):
             with self.subTest(key=key):
                 _ = write_config_fixture(self.config, f"{key}=0\n")
-                result = self.run_script("--window", "debug", "--seconds", "2")
+                result = self.run_script("--window", "debug", "--seconds", "2", no_tools=True)
                 _ = write_config_fixture(self.config, "recording.max_bytes=500000000\n"
                                          + "retention.max_directory_bytes=2147483648\n")
                 self.assertEqual(result.returncode, 1, result.stderr)

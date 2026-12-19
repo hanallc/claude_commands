@@ -11,7 +11,6 @@ import os
 import shutil
 import subprocess
 import sys
-from time import monotonic as wall_monotonic
 import unittest
 from threading import current_thread, main_thread
 from types import ModuleType
@@ -223,14 +222,14 @@ def setUpModule() -> None:
 
 class StallWatchFixture(unittest.TestCase):
     listener_root: ClassVar[Path]
-    listeners: ClassVar[list[ManagedProcess[bytes]]]
+    listeners: ClassVar[dict[Path, ManagedProcess[bytes]]]
 
     @classmethod
     @override
     def setUpClass(cls) -> None:
         super().setUpClass()
         cls.listener_root = Path(cls.enterClassContext(short_socket_directory("sw-peer-")))
-        cls.listeners = []
+        cls.listeners = {}
 
     def __init__(self, methodName: str = "runTest") -> None:
         super().__init__(methodName)
@@ -420,18 +419,21 @@ always=quota-notices
 
     def unit_listener(self, peer_path: Path) -> ManagedProcess[bytes]:
         # Each unit needs a distinct PID. The listener closes each connection and keeps no session state.
-        if self.unit_count < len(self.listeners):
-            return self.listeners[self.unit_count]
-        source = """import os, select, socket, sys, time
+        child = self.listeners.get(peer_path)
+        if child is not None:
+            if child.poll() is None and peer_path.is_socket():
+                return child
+            peer_path.unlink(missing_ok=True)
+        # The class owns the stdin pipe. EOF stops the listener even if the test process exits.
+        source = """import os, select, socket, sys
 path = sys.argv[1]
-deadline = float(sys.argv[2])
 with socket.socket(socket.AF_UNIX) as sock:
     sock.bind(path)
     try:
         sock.listen(128)
         print('listening', flush=True)
-        while (remaining := deadline - time.monotonic()) > 0:
-            readable, _, _ = select.select([sock, sys.stdin], [], [], remaining)
+        while True:
+            readable, _, _ = select.select([sock, sys.stdin], [], [])
             if sock not in readable or sys.stdin in readable:
                 break
             connection, _ = sock.accept()
@@ -439,14 +441,13 @@ with socket.socket(socket.AF_UNIX) as sock:
     finally:
         os.unlink(path)
 """
-        deadline = wall_monotonic() + TEST_HANG_GUARD_SECS
-        child = self.enterClassContext(launch([sys.executable, "-c", source, str(peer_path), str(deadline)],
+        child = self.enterClassContext(launch([sys.executable, "-c", source, str(peer_path)],
                                         env=self.environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.DEVNULL))
         assert child.stdout is not None
         with child.stdout:
             self.assertEqual(child.stdout.readline(), b"listening\n")
-        self.listeners.append(child)
+        self.listeners[peer_path] = child
         return child
 
     def unit(self, name: str) -> tuple[int, Path]:
