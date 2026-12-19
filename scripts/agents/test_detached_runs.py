@@ -454,8 +454,8 @@ class DetachedRunsTests(unittest.TestCase):
         pin.mkdir()
         self.stamp_pin(pin, original)
 
-        def refuse_cleanup(lock: IO[str], operation: int) -> None:
-            if Path(lock.name).name == ".sweep-lock":
+        def refuse_cleanup(lock: IO[str] | int, operation: int) -> None:
+            if not isinstance(lock, int) and Path(lock.name).name == ".sweep-lock":
                 raise OSError("lock refused")
             real_flock(lock, operation)
 
@@ -471,8 +471,8 @@ class DetachedRunsTests(unittest.TestCase):
         self.assertEqual(errors.getvalue(),
                          f"kept for a manual removal list: {pin} (verify, cleanup lock or removal failed: lock refused)\n")
 
-        def interrupt_cleanup(lock: IO[str], operation: int) -> None:
-            if Path(lock.name).name == ".sweep-lock":
+        def interrupt_cleanup(lock: IO[str] | int, operation: int) -> None:
+            if not isinstance(lock, int) and Path(lock.name).name == ".sweep-lock":
                 signal.raise_signal(signal.SIGTERM)
             real_flock(lock, operation)
 
@@ -1762,7 +1762,7 @@ sys.exit(1)
                     _ = descriptors.callback(os.close, write)
                     return read
 
-                def send(_descriptor: int, number: int) -> None:
+                def send_signal(_descriptor: int, number: int) -> None:
                     nonlocal interrupted
                     if number == signal.SIGKILL:
                         self.assertIn(outcome, ("Builds KILL", "gate joins after the KILL check"))
@@ -1852,7 +1852,7 @@ sys.exit(1)
                       patch.object(time, "monotonic", side_effect=lambda: now),
                       patch.object(process_stop, "_wait_slice_event", side_effect=advance),
                       patch.object(os, "pidfd_open", side_effect=open_pidfd),
-                      patch.object(signal, "pidfd_send_signal", side_effect=send) as send_term,
+                      patch.object(signal, "pidfd_send_signal", side_effect=send_signal) as send_term,
                       patch.object(os, "write", side_effect=write_kill),
                       contextlib.redirect_stdout(io.StringIO()),
                       contextlib.redirect_stderr(io.StringIO()) as stderr):

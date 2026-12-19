@@ -1166,6 +1166,10 @@ class DirectorFallbackUnconfirmed(Exception):
     """The group contains a fallback copy with no confirmed outcome."""
 
 
+class UnconfirmedPush(Result):
+    """A remote push can arrive after the sender loses the SSH response."""
+
+
 class UncertainRelayDelivery(Result):
     """Keep the relay claim and report an unconfirmed review delivery."""
 
@@ -2340,7 +2344,7 @@ def log(message: Message, result: Result, at: datetime, route: Route = NO_CLAUDE
     entry: LogEntry = {"time": at.isoformat(), "machine": machine(), "from": message.sender, "to": result.receiver or message.to,
                        "key": message.key, "summary": message.text.strip().splitlines()[0] if message.text.strip()
                        else "", "text": message.text, "outcome": result.outcome, "detail": result.detail}
-    if result.outcome == "failed" and isinstance(result, UncertainRelayDelivery):
+    if result.outcome == "failed" and isinstance(result, (UncertainRelayDelivery, UnconfirmedPush)):
         entry["outcome"] = "unconfirmed"
     entry["sender_native_id"] = sender_native_id(message.stamp)
     entry["human"] = message.human
@@ -7746,6 +7750,8 @@ def remote(message: Message, host: str, options: Options) -> Result:
             return QueuedHandoff("kept", f"the message for {target} waits for {host}")
         if isinstance(failure, FailedPush) and failure.held:
             return Result("held", f"ssh {host}: {why}", failure)
+        if message.to == USER:
+            return UnconfirmedPush("failed", f"ssh {host}: {why}", failure)
         return UncertainRelayDelivery("failed", f"ssh {host}: {why}", failure)
     parsed = outcome.header
     if parsed.outcome == "absent" and not options.skip_closed:
@@ -7800,11 +7806,11 @@ def user_failure(message: Message, action: MessageUserAction, result: Result, ne
     failed = result.failure
     if isinstance(failed, NoFailedPush):
         failed = FailedPush(message.summary, action, message.text, need=need, text_id=text_id, sender=message.sender)
-    result = Result("held" if failed.held else "failed", failure_detail(result.detail, failed), failed)
+    result = result._replace(outcome="held" if failed.held else "failed", detail=failure_detail(result.detail, failed), failure=failed)
     try:
         pid = os.environ.get("CLAUDE_PID", "")
         if not pid:
-            return Result(result.outcome, result.detail, failed)
+            return result
         record = as_dict(loads((SESSIONS / f"{pid}.json").read_text(encoding="utf-8")))
         session_id = as_str(record.get("sessionId"))
         if session_id and Path(session_id).name == session_id and session_id not in (".", ".."):
@@ -7824,7 +7830,7 @@ def user_failure(message: Message, action: MessageUserAction, result: Result, ne
                 write_atomic(directory / f"{session_id}.json", json.dumps(entry))
     except OSError as error:
         print(f"send.py: could not write fallback marker: {error}", file=sys.stderr)
-    return Result(result.outcome, result.detail, failed)
+    return result
 
 
 def own_session_name() -> str:
@@ -9310,7 +9316,7 @@ def program_sender(options: Options, membership: staff.StaffSnapshot) -> bool:
     # The account move caller saves the prompt after it checks the transport evidence.
     if isinstance(options.acceptance, MovePromptAcceptance):
         return False
-    if options.sender == "shutdown" and options.summary == "agents lifecycle":
+    if options.once_per_key and options.sender == "shutdown" and options.summary == "agents lifecycle":
         return False
     if (options.to == USER or options.human or options.retains_body or options.review_delivery
             or not isinstance(options.selection, RosterLookup) or options.no_accounting):
@@ -11119,7 +11125,8 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         if copies < limit and failures < limit and now().timestamp() < entry.get("kept_notice_at", 0):
             return EXIT["failed"]
         notice_key = entry["key"] or ""
-        if notice_key.startswith("missing-recipient:alternate:") and copies < limit:
+        if copies < limit and (notice_key.startswith("missing-recipient:alternate:")
+                               or notice_key.startswith("missing-recipient:owner:") and (copies or result.outcome == "pending")):
             return EXIT["failed"]
         if notice_key.startswith("missing-recipient:director:"):
             _ = keep_for_reader(entry["to"], entry["from"], entry["text"], result.detail,

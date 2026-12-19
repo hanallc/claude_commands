@@ -2961,6 +2961,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                           mock.patch.object(send, "run", return_value=(code, "", "delivery unavailable")),
                           redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
                         self.assertEqual(registered_main(self.user_arguments(*extra)), 3)
+                    if remote and code is None:
+                        self.assertEqual(self.log()[-1]["outcome"], "unconfirmed")
                     marker = send.as_dict(send.loads(self.failure_marker().read_text()))
                     self.assertIs(marker["reviewed"], False)
                     self.assertEqual(marker["need"], need)

@@ -151,6 +151,7 @@ class SenderState:
     notices: list[Notice] = field(default_factory=list)
     holds: list[float] = field(default_factory=list)
     identity_version: int = 2
+    applied_refunds: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -305,6 +306,10 @@ def decode(text: str) -> SenderState:
             int(number(item["count"], integer=True)), number(item["last"]))
     for key, value in object_map(raw["floods"]).items():
         state.floods[key] = flood(value)
+    refunds = raw.get("applied_refunds", [])
+    if not isinstance(refunds, list):
+        raise ValueError("expected refund names")
+    state.applied_refunds = [string(name) for name in cast(list[object], refunds)]
     notices = raw["notices"]
     holds = raw["holds"]
     if not isinstance(notices, list) or not isinstance(holds, list):
@@ -391,11 +396,13 @@ def _stored_check(root: Path, attempt: Attempt, *, event: bool = False, cancel: 
             else:
                 state = SenderState(attempt.sender, attempt.host, attempt.at)
             refunds = path.with_suffix(".refunds")
-            if refunds.exists():
-                for refund in refunds.glob("*.refund"):
+            # Save the refund names with the counters. A restart before removal must not apply a refund twice.
+            pending = list(refunds.glob("*.refund")) if refunds.exists() else []
+            for refund in pending:
+                if refund.name not in state.applied_refunds:
                     address, identity, timestamp = refund.read_text().rsplit("\n", 2)
                     cancel_copy(state, address, identity, float(timestamp))
-                    refund.unlink()
+            state.applied_refunds = [refund.name for refund in pending]
             if cancel:
                 if new_sender:
                     return Decision()
@@ -415,6 +422,11 @@ def _stored_check(root: Path, attempt: Attempt, *, event: bool = False, cancel: 
                     os.close(capacity)
             else:
                 write_locked_atomic(path, encoded)
+            for refund in pending:
+                try:
+                    refund.unlink(missing_ok=True)
+                except OSError as error:
+                    warn(str(error))
             if event and decision.held:
                 record_event(root.parent, attempt, "held")
             return decision

@@ -3030,6 +3030,23 @@ class PaneWorkerMessageTests(unittest.TestCase):
                 self.assertEqual(send.deliver_kept(alternate.id), 0)
             self.assertFalse(send.read_queue(send.queue_path(send.staff_queue_key(alternate.id))))
 
+    def test_owner_notice_retries_after_one_uncertain_copy_and_two_refusals(self) -> None:
+        reader = self.row
+        address = send.staff_queue_key(reader.id)
+        refused = send.Result("refused", "Offline.")
+        outcomes = [send.UncertainRelayDelivery("failed", "No receipt."), refused, refused, send.Result("sent", "OK")]
+        with (mock.patch.object(staff, "require_duty_holder", return_value=reader),
+              mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(send, "_send_kept", side_effect=outcomes)):
+            _ = send.keep_for_reader("gone", "job", "Read this.", "Absent.", "receipt", staff.snapshot())
+            for _ in range(3):
+                self.assertEqual(send.deliver_kept(reader.id), send.EXIT["failed"])
+            notice, = send.read_queue(send.queue_path(address))
+            self.assertTrue(send.active_kept(notice))
+            self.assertEqual(send.delivery_copies([send.kept_attempt_key(notice)], address), 1)
+            self.assertEqual(send.deliver_kept(reader.id), 0)
+            self.assertFalse(send.read_queue(send.queue_path(address)))
+
     def test_unconfirmed_owner_notice_stops_at_the_copy_limit(self) -> None:
         self.check_owner_limit(send.UncertainRelayDelivery("failed", "No receipt."))
 
