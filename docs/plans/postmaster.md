@@ -477,3 +477,13 @@ A parked worker is restored at run end and gets the result as one ordinary messa
 
 ## Phase l3057 — one waiting copy per message key (List 3057)  · status: in progress
 A keyed send gives "pending: one copy waits" when the same key has an undelivered copy for the same recipient.
+
+## Phase keptlog — kept sends reach their recipient (List 3100)  · status: done (on main defe1e602b)
+nate: no send ends failed; a second copy is acceptable; no sender sends again by hand. morty: a live recipient gets the message with no restart, at most 3 copies, no spin.
+
+1. Cut 1 (postmaster-keptlog-r1 6525ade715, merge c6a6ee11ed): a kept message stays in the recipient queue and the kept line keeps its full body.
+2. Cut 2 (postmaster-relayreply-r4 5b32cfebce, merge e1c9ad5b07): a kept socket reply is delivered by a timer check with a retry deadline and a 15-minute limit. A reply from a sender with no notice address is never kept: send.py archives it and the send fails at once (send.py shared check reply_without_notice).
+3. Cut 3 (postmaster-keptlog-r5 320088eb67, merge defe1e602b): the kept-delivery worker and its copy limit.
+4. heldfds (postmaster-heldfds-r1 a570eba8b5, merge 4639448a85): gate runs pass a private environment copy without WAIT_HELD_FDS.
+
+Open minor points go to one later List item through morty.
