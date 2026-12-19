@@ -782,7 +782,10 @@ fi
         _ = machine_file.write_text(machine + '\n', encoding='ascii')
         # The shell uses the fixture variable. The Python arm command reads the same ID from a file.
         _ = cast(object, self.enterContext(patch.dict(os.environ, {'FIXTURE_GUEST_MACHINE': machine})))
-        records = mac_linux.GUEST_ARM_RECORDS.replace("'/etc/machine-id'", repr(str(machine_file)))
+        live = "'/etc/machine-id'"
+        # A changed product string must fail here, not read the live machine ID.
+        self.assertEqual(mac_linux.GUEST_ARM_RECORDS.count(live), 1)
+        records = mac_linux.GUEST_ARM_RECORDS.replace(live, repr(str(machine_file)))
         _ = self.enterContext(patch.object(mac_linux, 'GUEST_ARM_RECORDS', records))
         identity = mac_linux.GuestCheckoutIdentity(machine, str(self.guest_home.resolve() / '.claude'))
         _ = self.enterContext(patch.object(mac_linux, 'read_guest_checkout', return_value=identity))
