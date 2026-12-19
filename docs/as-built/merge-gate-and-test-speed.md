@@ -1007,7 +1007,7 @@ At 1.0, the gate uses no aggregate memory limit.
 Above 1.0, the gate reads `MemAvailable` before each additional job.
 It subtracts the part of each reservation that the latest memory sample does not cover.
 A job that started after the sample keeps its full reservation.
-It uses recorded module peaks when available and reserves 640 MiB per test without history.
+It adds 20% to the recorded peak or to the 640 MiB estimate when no module has history.
 If the next job cannot fit, it waits until enough memory is available or it can run alone.
 AWS records the job limit separately from the CPU count. Mac Linux records only the job limit.
 All three modes use the same launch loop, commands, test environments, module timeouts, tripwires, and process cleanup.

@@ -2559,9 +2559,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                 imports: tuple[str, ...],
                 time_limit: gate_record.GateTimeLimit | gate_record.NoGateTimeLimit | gate_record.ReadGateTimeLimit) -> GateRun:
     from scripts.build_queue.queue_place import HeldReservation, suite_scope_prefix
-    from scripts.build_queue.step_estimator import TYPE_PEAKS_FILE
-    from scripts.build_queue.step_estimator import read_measures
-    from scripts.build_queue.step_estimator import type_check_reservation_mib
+    from scripts.build_queue.step_estimator import MEMORY_PEAK_MARGIN, TYPE_PEAKS_FILE, read_measures, type_check_reservation_mib
     shared = not isinstance(machine, WholeMachine)
     rerun_failed_modules = shared or isinstance(selected, (SelectedModules, NamedModules)) or machine.rerun_failed_modules
     named = isinstance(selected, NamedModules)
@@ -2994,6 +2992,8 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
                             break
                         request = pending[index]
                         reservation_mib = recorded_peaks.reservation_mib(request)
+                        if factor > 1 and not recorded_peaks.modules_mib and request.kind is not GateJobKind.TYPE_CHECK:
+                            reservation_mib *= MEMORY_PEAK_MARGIN
                         if admission is not None:
                             if not shared and running:
                                 # MemAvailable already excludes the memory in use. The governor subtracts it again.

@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from collections.abc import Callable
 import unittest
 import io
+from itertools import chain, repeat
 import json
 import os
 from pathlib import Path
@@ -807,18 +808,20 @@ class MergeGateRecordedPeakTests(ServiceGateFixture):
         self.assertEqual(max(map(len, observed.concurrent_starts)), 1)
         self.assertEqual(len(observed.gate.jobs), self.module_count)
 
-        with self.subTest(factor=2.0, history=False):
-            self.restore_fixture(("lib",))
-            _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "gate.conf", "whole_machine_jobs_per_cpu=2.0")
-            initial = iter((32768,))
-            with (mock.patch.object(gate, "whole_machine_memory_mib", side_effect=lambda: next(initial, 1100)),
-                  mock.patch.object(os, "cpu_count", return_value=1)):
-                observed = self.observe_gate({}, machine=gate.WholeMachine())
-            self.assertTrue(observed.gate.passed, observed.report)
-            self.assertIn("at most 2 modules at once", observed.report)
-            self.assertEqual(observed.reservations_mib, {"lib/test_first.py": 640.0, "lib/test_second.py": 640.0})
-            self.assertEqual(max(map(len, observed.concurrent_starts)), 1)
-            self.assertEqual(len(observed.gate.jobs), self.module_count)
+        # The first job reserves 768 MiB. The second case leaves 700 MiB for the next job.
+        for available in (1100, 768 + 700):
+            with self.subTest(factor=2.0, history=False, available=available):
+                self.restore_fixture(("lib",))
+                _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "gate.conf", "whole_machine_jobs_per_cpu=2.0")
+                readings = chain((32768,), repeat(available))
+                with (mock.patch.object(gate, "whole_machine_memory_mib", side_effect=readings),
+                      mock.patch.object(os, "cpu_count", return_value=1)):
+                    observed = self.observe_gate({}, machine=gate.WholeMachine())
+                self.assertTrue(observed.gate.passed, observed.report)
+                self.assertIn("at most 2 modules at once", observed.report)
+                self.assertEqual(observed.reservations_mib, {"lib/test_first.py": 768.0, "lib/test_second.py": 768.0})
+                self.assertEqual(max(map(len, observed.concurrent_starts)), 1)
+                self.assertEqual(len(observed.gate.jobs), self.module_count)
 
     @gate_suites("types")
     def test_a_types_suite_module_keeps_its_own_reservation_and_peak_record(self) -> None:
