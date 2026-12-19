@@ -338,6 +338,8 @@ def config_environment(root: Path, *, values: FixtureConfigValues = FixtureConfi
                 _ = shutil.copyfile(_template(name), destination)
             else:
                 _ = copy_config_file_fixture(_template(name), destination)
+            if name == "folder_model.conf":
+                _ = destination.write_text(private_folder_model(destination.read_text(encoding="utf-8")), encoding="utf-8")
         if name == "build_folders.conf" and not _has_private_build_roots(Path(path), owner):
             default_root = folder / "build"
             resolved = default_root.resolve()
@@ -346,6 +348,12 @@ def config_environment(root: Path, *, values: FixtureConfigValues = FixtureConfi
             write_private_build_roots(Path(path), default_root)
     # An empty pin clears the caller's pin when this overlay updates an environment.
     return {"CONF_DIR": str(folder), "MODELS_CONFIG_FILE": ""}
+
+
+def private_folder_model(text: str) -> str:
+    """Set each area of the folder model to none, so that a fixture never reads the live disk."""
+    kept = "".join(line for line in text.splitlines(keepends=True) if not line.startswith("areas."))
+    return kept + "".join(f"areas.{area}=none\n" for area in ("home", "root", "build"))
 
 
 def memory_gate_shell_environment() -> dict[str, str]:
