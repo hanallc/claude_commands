@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import io
+import json
 import os
 import shlex
 import shutil
@@ -33,11 +34,11 @@ from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.message import send
-from scripts.message.relay_identity import publish_relay_identity
-from scripts.production import log_backup, record_store, staff, tidy_wrapped
+from scripts.message.session_records import process_start
+from scripts.production import log_backup, record_store, session_staff, staff, tidy_wrapped, unit_lookup
 from scripts.production.production_doc import Production, production_backup_checkout, production_backup_root, read_production
 from scripts.production.production_names import BACKUP_DOCUMENT_DIRECTORY, LEGACY_COPIES
-from scripts.production.staff_test_support import duty_holder_fixture, fixture_member, isolated_staff_file
+from scripts.production.staff_test_support import duty_holder_fixture, fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.production.update_registration import QuestionStaff
 
 
@@ -566,9 +567,19 @@ class MirrorSetupTests(unittest.TestCase):
             recipient = f"uds:{socket_path}"
             state = root / "state"
             message_state = state / "message"
-            publish_relay_identity(os.getpid(), "backup-fixture", message_state / "relay_senders")
             sessions = root / "sessions"
             sessions.mkdir()
+            conversation = fixture_runtime_id("backup-fixture")
+            started = process_start(os.getpid())
+            assert started
+            owner = unit_lookup.ProvedLiveUnit(
+                unit_lookup.LiveClaude("backup-fixture", conversation, str(socket_path), os.getpid()),
+                session_staff.ProvedProcessGeneration(os.getpid(), started))
+            _ = (sessions / f"{os.getpid()}.json").write_text(json.dumps({
+                "pid": os.getpid(), "sessionId": conversation, "name": "backup-fixture",
+                "messagingSocketPath": str(socket_path), "procStart": started,
+                "updatedAt": 1, "formerNames": [],
+            }))
             staff_file = root / "staff.json"
             _ = staff_file.write_text('{"schema": 2, "rows": []}\n', encoding="utf-8")
             environment = {"HOME": str(root), "XDG_STATE_HOME": str(state), "CONF_DIR": str(root / "conf"),
@@ -592,6 +603,7 @@ class MirrorSetupTests(unittest.TestCase):
 
             start = datetime(2026, 1, 1, tzinfo=UTC)
             with (patch.dict(os.environ, environment), isolated_staff_file(staff_file, environment),
+                  patch.object(unit_lookup, "checked_conversation", return_value=owner),
                   patch.object(send, "STATE", message_state), patch.object(send, "SESSIONS", sessions),
                   patch.object(send, "relay", return_value=send.Result("sent", "fixture recipient")) as delivered,
                   patch.object(log_backup, "production_backup_root", side_effect=OSError("fixture backup failure")),

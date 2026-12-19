@@ -1381,6 +1381,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                          ("session:bogus", "k", "first", "queued"))
 
     def test_what_did_not_arrive_is_kept_by_session_id_so_a_rename_loses_nothing(self) -> None:
+        _ = self.enterContext(mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("survey")))
         self.session("id-1", "old")
         self.outcome = send.Result("queued", "relay timed out after 40 s")
         result = send.send(local_options(["--to", "old", "--from", "test", "--text", "by name"]))

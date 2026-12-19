@@ -566,7 +566,8 @@ class NightlyPushTests(unittest.TestCase):
                                 side_effect=run if isinstance(run, Exception) else None),
               mock.patch.object(showrunners, "tell", return_value="told sdlc"),
               mock.patch.object(showrunners, "registered_showrunners", return_value=showrunners.ShowrunnerDiscovery([
-                  showrunners.Showrunner(name="sdlc", session="sdlc", socket="/fixture.sock", zone="", doc="")])),
+                  showrunners.Showrunner(name="sdlc", session="sdlc", socket="/fixture.sock",
+                                         address="session:sdlc", zone="", doc="")])),
               mock.patch.object(showrunners, "send_to_address", return_value=showrunners.NoticeDelivery(("told sdlc",))),
               mock.patch.object(nightly_run, "log_place", return_value="journalctl --user -u claude-nightly.service"),
               mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
@@ -885,7 +886,7 @@ class NightlyPushTests(unittest.TestCase):
                 self.assertEqual(alerts.call_count, expected, f"minute {minutes}")
                 self.assertEqual(sent.call_count, min(1, expected), f"minute {minutes}")
             address, key, text = cast(tuple[str, str, str], alerts.call_args.args)
-            self.assertEqual(address, "uds:/fixture.sock")
+            self.assertEqual(address, "session:sdlc")
             self.assertEqual(alerts.call_args.kwargs["recipient"], "sdlc")
             self.assertEqual(key, f"gate-nightly-unassigned:{record_path.stem}")
             self.assertIn(f"nightly-assigned --result {record_path.stem} --unit UNIT", text)
@@ -1567,7 +1568,8 @@ class MainRedTests(unittest.TestCase):
         with (mock.patch.object(gate, "datetime", NightlyClock), mock.patch.object(nightly_run, "send_push") as push,
               mock.patch.object(showrunners, "tell", return_value="told sdlc") as notice,
               mock.patch.object(showrunners, "registered_showrunners", return_value=showrunners.ShowrunnerDiscovery([
-                  showrunners.Showrunner(name="sdlc", session="sdlc", socket="/fixture.sock", zone="", doc="")])),
+                  showrunners.Showrunner(name="sdlc", session="sdlc", socket="/fixture.sock",
+                                         address="session:sdlc", zone="", doc="")])),
               mock.patch.object(showrunners, "send_to_address",
                                 return_value=showrunners.NoticeDelivery(("told sdlc",))) as alerts,
               redirect_stdout(io.StringIO())):
@@ -1581,7 +1583,7 @@ class MainRedTests(unittest.TestCase):
                 NightlyClock.current = finished + timedelta(minutes=minutes)
                 self.assertEqual(gate.main(["nightly-check"]), 0)
                 self.assertEqual(alerts.call_count, expected, f"minute {minutes}")
-            self.assertEqual(alerts.call_args.args[0:2], ("uds:/fixture.sock", f"main-red-unassigned:{identity}"))
+            self.assertEqual(alerts.call_args.args[0:2], ("session:sdlc", f"main-red-unassigned:{identity}"))
             self.assertEqual(alerts.call_args.kwargs["recipient"], "sdlc")
             self.assertEqual(gate.main(["nightly-assigned", "--result", identity, "--unit", str(self.fixer.id)]), 0)
             assignment = gate.read_main_red(self.saved()).assignment

@@ -383,17 +383,29 @@ The hook works only after its `PreToolUse` entry is in `settings.json`.
 
 ### Replies to relay sockets
 
-The headless Claude relay uses the session name `relay/<sender>`. Before Claude starts, the launcher records the sender and process start in `message/relay_senders/<pid>.identity`.
-On Linux, it also records the boot ID. The launcher saves the sender name in `message/relay_senders/<pid>`.
-Claude runs with the same PID and owns `cc-socks/<pid>.sock`.
+The headless Claude relay uses the session name `relay/<sender>`.
+Before Claude starts, the launcher saves the sender name in `message/relay_senders/<pid>`.
+The companion `.identity` file records the native sender address, publication time, process start and Linux boot ID.
+Claude keeps the launcher PID and owns `cc-socks/<pid>.sock`.
+The sender removes the identity file when the relay exits and retains the name.
 
-A native session or registered socket selects one conversation from the routing registry read.
+A native session or registered socket selects one conversation from the routing registry.
+A staff name or `staff:<id>` selects a staff member.
 The sender uses the same owner check as the unit report.
-A staff name or `staff:<id>` selects a staff recipient.
-Only a staff recipient can select a successor when the sender prepares another attempt.
-A reply to an active relay selects its process generation.
-After confirmed absence, the relay's saved sender can supply a fallback conversation.
-A retry to a native conversation can use a new process generation for that conversation.
+A reply goes first to the verified live relay.
+If the relay socket is unavailable, the sender checks the current staff session for the saved name.
+Only then can a verified native sender address supply a destination.
+For a group, use the native address in the selected item.
+
+An unreadable registry delays the reply. The sender retains a known conversation address.
+The release timer retries each unresolved reply separately. Recovery checks the verified live relay first.
+At the first check after 15 minutes, the worker archives the unresolved reply in `message/undelivered-replies`.
+It sends the replier one notice with the reply text and instructions to send it again.
+An interruption during timer setup uses the same notice and archive.
+The release worker checks replies without a timer at startup.
+A failed replacement check keeps the reply. Each definite delivery failure counts toward the copy limit.
+At the limit, the worker archives the reply and sends the replier one notice with its text.
+The legacy socket drain uses the same limit and counts attempts across runs.
 
 The sender checks the owner before connecting.
 The private proxy checks the peer PID, process start, registry conversation, and socket immediately before forwarding on the same connection.

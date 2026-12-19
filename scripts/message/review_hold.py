@@ -1052,8 +1052,11 @@ def kept_command(identity: StaffId) -> list[str]:
     return [sys.executable, str(Path(__file__).resolve().with_name("send.py")), "deliver-kept", identity]
 
 
-def start_kept_delivery(identity: StaffId) -> None:
-    _start_release(kept_command(identity))
+def start_kept_delivery(identity: StaffId, *, timer: bool = False) -> None:
+    command = kept_command(identity)
+    if timer:
+        command.append("timer")
+    _start_release(command)
 
 
 def wake_kept_at_turn_end(address: str) -> None:
@@ -1594,11 +1597,23 @@ def timer_gate(command: list[str]) -> list[str]:
     return [perl, "-e", _TIMER_GATE, str(path.parent), str(path), payload, *command]
 
 
+def _kept_timer_unit(identity: StaffId, deadline: float) -> str:
+    return "message-kept-" + hashlib.sha256(f"{release_inbox()}:{identity}:{deadline}".encode()).hexdigest()[:32]
+
+
+def kept_timer_active(identity: StaffId, deadline: float) -> bool:
+    return _timer_active(_kept_timer_unit(identity, deadline))
+
+
+def start_reply_timer_check() -> None:
+    _start_release([sys.executable, str(Path(__file__).resolve().with_name("send.py")), "check-reply-timers"])
+
+
 def arm_kept_timer(identity: StaffId, deadline: float) -> bool:
     """Wake the release inbox once. The next result determines the next deadline."""
     command = [*kept_command(identity), "timer"]
     invocation, environment = _timer_invocation(timer_gate(command))
-    unit = "message-kept-" + hashlib.sha256(f"{release_inbox()}:{identity}:{deadline}".encode()).hexdigest()[:32]
+    unit = _kept_timer_unit(identity, deadline)
     return _run_timer(["systemd-run", "--user", "--collect", f"--unit={unit}",
                        f"--on-active={max(0.001, deadline - time()):.6f}s",
                        "--timer-property=AccuracySec=1ms", *environment, *invocation],
@@ -1805,7 +1820,9 @@ def _start_release(command: list[str]) -> None:
                 with suppress(OSError):
                     with os.fdopen(os.open(path.parent / "wake", os.O_WRONLY | os.O_NONBLOCK), "wb") as wake:
                         _ = wake.write(b"x")
-                owner = resources.enter_context((path.parent / "owner").open("a"))
+            if command[2:3] in (["deliver-kept"], ["release-producer-batch"], ["check-reply-timers"]):
+                lock_name = "reply-timer-check" if command[2] == "check-reply-timers" else "owner"
+                owner = resources.enter_context((release_inbox() / lock_name).open("a"))
                 try:
                     fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
