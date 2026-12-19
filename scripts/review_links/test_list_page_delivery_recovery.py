@@ -172,13 +172,8 @@ class ListPageDeliveryTests(ListPageFixture):
  const form=await STUDIO_FORM(row);
  const button=form.querySelector('[value="not works"]'),words=form.elements.words;
  const actualFetch=window.fetch,postedHolds=[];
- let result,released=false;
+ let result;
  window.fetch=async(path,options={})=>{
-  // Release the real hold when the browser resumes the lost request.
-  if(!released && postedHolds.length===2 && String(path)==='/send-hold/'+postedHolds[0]){
-   released=true;
-   await actualFetch(path+'/send',{method:'POST'});
-  }
   const response=await actualFetch(path,options);
   if(options.method==='POST' && new URLSearchParams(options.body).get('action')==='not works'){
    if(response.status!==202) throw new Error('The server did not hold the Not fixed POST.');
