@@ -147,11 +147,11 @@ class ReportSpeedTests(unittest.TestCase):
                 day_end = datetime.combine(report_day + timedelta(days=1), datetime.min.time()).astimezone(UTC)
                 start = min(now, day_end) - span
                 path = root / "natedev" / "timing.jsonl"
-                quarter_path = Path(temporary) / "quarter.jsonl"
+                remainder_path = path.with_name("remainder.jsonl")
                 path.parent.mkdir(parents=True)
                 timestamps: list[tuple[str, str]] = []
-                # Write both fixtures in one pass. Keep the quarter log outside the index root.
-                with path.open("wb") as full_log, quarter_path.open("wb") as quarter_log:
+                # Import all rows together. Remove the second file to keep only the quarter sample.
+                with path.open("wb") as quarter_log, remainder_path.open("wb") as remainder_log:
                     for number in range(call_count):
                         at = start + timedelta(seconds=number * 2)
                         started_at = at.isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -165,9 +165,7 @@ class ReportSpeedTests(unittest.TestCase):
                         if number % 100 == 0:
                             record.update(mac="passed", mac_reason="", mac_s=1)
                         row = encode(record)
-                        _ = full_log.write(row)
-                        if number % stride == 0:
-                            _ = quarter_log.write(row)
+                        _ = (quarter_log if number % stride == 0 else remainder_log).write(row)
                     for number in range(step_count):
                         call_number = number % call_count
                         started_at, ended_at = timestamps[call_number]
@@ -179,20 +177,24 @@ class ReportSpeedTests(unittest.TestCase):
                             crates_compiled=1, mem_wait_s=0, tests_flaky=0,
                             mem_stall_some_s=0.2 if number % 100 == 0 else 0,
                         ))
-                        _ = full_log.write(row)
-                        if number % stride == 0:
-                            _ = quarter_log.write(row)
+                        _ = (quarter_log if number % stride == 0 else remainder_log).write(row)
                     hold_rows = timed_hold_events(start, now)
                     for hold_row in hold_rows:
                         row = encode(hold_row)
-                        _ = full_log.write(row)
                         _ = quarter_log.write(row)
-                quarter_size = len(range(0, call_count, stride)) + len(range(0, step_count, stride)) + len(hold_rows)
+                quarter_calls = len(range(0, call_count, stride))
+                quarter_steps = len(range(0, step_count, stride))
+                quarter_size = quarter_calls + quarter_steps + len(hold_rows)
                 full_size = call_count + step_count + len(hold_rows)
                 self.assertEqual(index.update(), full_size)
                 full_runs = [measure_cli_work("report", environment, full_size, report_day.isoformat()) for _ in range(3)]
-                _ = quarter_path.replace(path)
-                _ = index.reindex()
+                remainder_path.unlink()
+                self.assertEqual(index.update(), 0)
+                with closing(index.read_only()) as connection:
+                    counts = cast(tuple[int, int], connection.execute(
+                        "SELECT (SELECT count(*) FROM calls), (SELECT count(*) FROM steps)"
+                    ).fetchone())
+                self.assertEqual(counts, (quarter_calls, quarter_steps))
                 quarter_runs = [measure_cli_work("report", environment, quarter_size, report_day.isoformat()) for _ in range(3)]
                 for size, measurements in ((quarter_size, quarter_runs), (full_size, full_runs)):
                     for measured in measurements:
