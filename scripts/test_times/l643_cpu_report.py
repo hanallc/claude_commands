@@ -42,6 +42,7 @@ def group(key: str) -> str:
 def report(modules: list[ModuleRun]) -> None:
     audit: Counter[str] = Counter()
     samples: defaultdict[tuple[str, str], list[float]] = defaultdict(list)
+    waits: defaultdict[str, list[float]] = defaultdict(list)
     tests: list[tuple[float, str, str]] = []
     total = sum(module["cpu_s"] for module in modules)
     for module in modules:
@@ -58,10 +59,7 @@ def report(modules: list[ModuleRun]) -> None:
             name = group(child["program"])
             cpu = child["cpu_s"]
             programs[child["test"]][name] += cpu
-            if name in {"python", "process_supervisor"} and child["pid"] in exits:
-                continue
-            method = "leaf*" if name in {"git", "ssh", "busctl", "systemctl"} else "inclusive"
-            samples[name, method].append(cpu)
+            waits[name].append(cpu)
         for test in module["tests"]:
             if test.get("kind") == "fixture":
                 continue
@@ -82,11 +80,23 @@ def report(modules: list[ModuleRun]) -> None:
         if values:
             print(name, audit[name], len(values), f"{len(values)/max(1, audit[name]):.2%}",
                   statistics.median(values), statistics.mean(values), sum(values), f"{sum(values)/total:.3%}")
-    top = sorted(samples.items(), key=lambda item: sum(item[1]), reverse=True)
-    print_table(["program", "method", "starts", "samples", "total", "median", "mean"], [
-        [name, method, str(audit[name]), str(len(values)), f"{sum(values):.3f}",
-         f"{statistics.median(values):.6f}", f"{statistics.mean(values):.6f}"]
-        for (name, method), values in top[:25] if values])
+    unknown = waits.pop("untracked", [])
+    print("Untracked waits", len(unknown), "CPU s", sum(unknown))
+    top = sorted(waits, key=lambda name: -sum(samples.get((name, "own")) or waits[name]))
+    names = top[:25]
+    if "busctl" in waits and "busctl" not in names:
+        names.append("busctl")
+    table: list[list[str]] = []
+    for name in names:
+        method = "leaf*" if name in {"git", "ssh", "busctl", "systemctl"} else "inclusive"
+        values = waits[name]
+        if own := samples.get((name, "own")):
+            print(name, "inclusive", len(values), sum(values), statistics.median(values), statistics.mean(values))
+            method, values = "own", own
+        table.append([name, method, str(audit[name]), str(len(values)), f"{sum(values):.3f}",
+                      f"{statistics.median(values):.6f}", f"{statistics.mean(values):.6f}"])
+    print_table(["program", "method", "starts", "samples", "total", "median", "mean"],
+                sorted(table, key=lambda row: -float(row[4])))
     for cpu, label, main in sorted(tests, reverse=True)[:20]:
         print(f"{cpu:.3f}", label, main)
 
