@@ -872,10 +872,44 @@ def _director_move_processes(row: staff.StaffRow) -> DirectorMoveProcesses:
     return DirectorMoveProcesses(roots, frozenset())
 
 
+def _has_children(pid: int) -> bool:
+    if sys.platform == "darwin":
+        return any(process.parent == pid for process in pane_reader.darwin_processes())
+    tasks = pane_reader.proc_root() / str(pid) / "task"
+    return any((task / "children").read_text().split() for task in tasks.iterdir())
+
+
+def _retained_worker_panes(row: staff.StaffRow) -> frozenset[str]:
+    """Read the panes that keep a stopped worker of this unit."""
+    from scripts.herdr import worker_panes
+
+    states = worker_panes.observe_parents([row], staff.snapshot())
+    return frozenset(state.pane for state in states.get(row.id, []) if isinstance(state, worker_panes.StoppedWorker))
+
+
+def _idle_worker_pane_shell(pid: int, panes: Callable[[], frozenset[str]]) -> bool:
+    """Tell if the process is the idle shell of a retained worker pane."""
+    try:
+        place = pane_reader.herdr_place_of(pid)
+        return (isinstance(place, herdr.HerdrPlace) and pane_record.pane_shell_pid(place) == pid
+                and not _has_children(pid) and place.pane in panes())
+    except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError):
+        return False
+
+
+def _process_name(pid: int) -> str:
+    """Name a process and, when it is known, its pane."""
+    try:
+        place = pane_reader.herdr_place_of(pid)
+    except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError):
+        return f"process {pid}"
+    return f"process {pid} in pane {place.pane}" if isinstance(place, herdr.HerdrPlace) else f"process {pid}"
+
+
 def move_processes_inside(row: staff.StaffRow, folder: Path, *,
                           preserved_workers: Iterable[staff.StaffRow] = (),
                           director: DirectorMoveProcesses | DirectorMoveRead = DirectorMoveRead.CURRENT) -> list[int]:
-    """Keep worker trees blocking while excluding the caller and the proved director pane chain."""
+    """Keep worker trees blocking while excluding the caller, the proved director pane chain and idle worker pane shells."""
     processes = processes_inside(folder)
     if not processes:
         return []
@@ -911,6 +945,13 @@ def move_processes_inside(row: staff.StaffRow, folder: Path, *,
                 except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError):
                     pass
                 workers.add(pid)
+    retained: list[frozenset[str]] = []
+
+    def retained_panes() -> frozenset[str]:
+        if not retained:
+            retained.append(_retained_worker_panes(row))
+        return retained[0]
+
     blocking: list[int] = []
     for pid in processes:
         lineage = ancestors(pid)
@@ -919,7 +960,8 @@ def move_processes_inside(row: staff.StaffRow, folder: Path, *,
             continue
         if pid in caller or pid in director.pane_ancestors:
             continue
-        if not director.roots.intersection(lineage):
+        # A stopped worker keeps its pane; the pane shell that runs nothing moves with the folder.
+        if not director.roots.intersection(lineage) and not _idle_worker_pane_shell(pid, retained_panes):
             blocking.append(pid)
     return blocking
 
@@ -970,7 +1012,7 @@ def running_work(row: staff.StaffRow, record: staff.StaffSnapshot, folder: Path,
                 continue
             label = str(fields.get("label") or path.stem)
             names.append(" ".join(label.splitlines()))
-    names.extend(f"process {pid}" for pid in processes if pid not in released_launchers)
+    names.extend(_process_name(pid) for pid in processes if pid not in released_launchers)
     return tuple(names)
 
 
