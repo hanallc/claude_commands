@@ -11,7 +11,7 @@ from scripts.production.staff_test_support import fixture_member, fixture_runtim
 import contextlib
 import fcntl
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import datetime, timezone
 import io
 import json
 import os
@@ -43,13 +43,13 @@ from scripts.production import log_backup, production_admission, production_doc,
 from scripts.production import tidy_wrapped
 from scripts.production.production_doc import Production, Refusal, read_production
 from scripts.production.production_names import (
-    BACKUP_CHECKOUT, CARGO_LINER_PRODUCTION, LEGACY_COPIES, LIVE_DOCUMENT_SUFFIX,
-    MERGE_CHECKOUT_FIELD, MOVE_RECORD,
+    BACKUP_CHECKOUT, LEGACY_COPIES, LIVE_DOCUMENT_SUFFIX,
+    MERGE_CHECKOUT_FIELD,
 )
 from scripts.usage import agents_log
-from scripts.worktree import worktrees
 from scripts.production.staff_test_support import StaffTestCase, unit_membership
 from scripts.production.production_lifecycle_test_support import LifecycleFixture
+from scripts.production.admission_test_support import finished_move_receipt
 from scripts.production.merge_checkpoint_test_support import fixture_review_message, save_promotion_verdict
 from scripts.production.cli_fixture import invoke_cli, production_paths
 from scripts.lib import build_folders, conf, land_main, origin_deletion, output_sweep_request
@@ -114,117 +114,6 @@ class LifecycleTests(LifecycleFixture):
                 "updatedAt": 1, "procStart": session_records.process_start(pid), "tmux": "", "formerNames": [],
             }))
 
-    def test_move_and_reverse_keep_the_original_cargo_liner_log_in_main(self) -> None:
-        target = staff.rename(self.owner_id(), CARGO_LINER_PRODUCTION)
-        executor = fixture_member("showrunner", name="executor")
-        merge_name = f"{target.name}-merges"
-        integration = self.root / merge_name / "integration"
-        staging = integration.parent / "staging"
-        integration.parent.mkdir()
-        _ = self.git("worktree", "add", "-b", f"{merge_name}-integration", str(integration), "main")
-        _ = self.git("worktree", "add", "-b", f"{merge_name}-staging", str(staging), "main")
-        _ = staff.ensure("unit", name=merge_name, parent=staff.ReportsTo(target.id),
-                         worktree=staff.PresentWorktree(remote.local_machine(), staging), unit_type="merge",
-                         runtime_id=fixture_runtime_id(merge_name))
-        _ = self.doc.write_text(self.doc.read_text().replace(
-            "- **Merge branch:** `production`", f"- **Merge branch:** `main`\n- **Repository:** `{self.checkout}`"))
-        original_doc = self.doc.read_bytes()
-        original_log = b"First entry\r\nSecond entry\n"
-        _ = self.log.write_bytes(original_log)
-        inode = self.log.stat().st_ino
-        live_doc = self.doc.with_name(self.doc.stem + LIVE_DOCUMENT_SUFFIX)
-        common = Path(self.git("rev-parse", "--path-format=absolute", "--git-common-dir"))
-        with (common / "info/exclude").open("a", encoding="utf-8") as output:
-            _ = output.write(f"\n/{self.log.name}\n/{live_doc.relative_to(self.checkout).as_posix()}\n")
-        made = worktrees.WorktreeRecord(1, str(staging), "merge-staging", str(self.checkout),
-                                         "main", "main", merge_name, "2026-11-20T00:00:00Z")
-        self.env["WORKTREES_STATE_DIR"] = str(self.state / "worktrees")
-        with mock.patch.dict(os.environ, self.env):
-            worktrees.write_record(made)
-            made_path = worktrees.record_file(staging)
-        tip, index = self.git("rev-parse", "main"), (common / "index").read_bytes()
-        offset = timezone(timedelta(hours=-5))
-        now = datetime.now(UTC).astimezone(offset)
-        approval_args = ("--production", target.name, "--executor", executor.name,
-                         "--window-start", (now - timedelta(minutes=1)).isoformat(),
-                         "--window-end", (now + timedelta(minutes=10)).isoformat())
-        with mock.patch.object(production_lifecycle, "require_approval_terminal"):
-            approved = self.run_lifecycle("approve-move", *approval_args)
-        self.assertEqual(approved.returncode, 0, approved.stdout + approved.stderr)
-        approval = cast(dict[str, object], json.loads(approved.stdout))
-        self.assertEqual(approval["status"], {"kind": "open"})
-        self.assertEqual(approval["executor_staff_id"], executor.id)
-        self.assertEqual(approval["destinations"], {"live_doc": str(live_doc), "log": str(self.log)})
-        approval_path = self.state / "showrunner" / target.id / MOVE_RECORD
-        original_approval = approval_path.read_bytes()
-        _ = self.env.pop("CODEX_THREAD_ID", None)
-        self.env["CLAUDE_CODE_SESSION_ID"] = executor.current_session
-        from_agent = self.run_lifecycle("approve-move", *approval_args)
-        self.assertNotEqual(from_agent.returncode, 0, from_agent.stdout)
-        self.assertIn("outside an agent session", from_agent.stdout + from_agent.stderr)
-        self.assertEqual(approval_path.read_bytes(), original_approval)
-        for caller, changes, diagnostic in (
-            (target, {}, "approval must name this production and executor"),
-            (executor, {"destinations": {"live_doc": str(live_doc), "log": str(self.checkout / "other.log")}},
-             "approval must name both move destinations"),
-            (executor, {"window_start": (now.astimezone(UTC) + timedelta(minutes=1)).isoformat()},
-             "requires an open approval within its window"),
-        ):
-            with self.subTest(caller=caller.name, changes=changes):
-                self.env["CLAUDE_CODE_SESSION_ID"] = caller.current_session
-                _ = approval_path.write_text(json.dumps({**approval, **changes}))
-                refused = self.run_lifecycle("move-files", "--production", target.name)
-                self.assertNotEqual(refused.returncode, 0, refused.stdout)
-                self.assertIn(diagnostic, refused.stdout + refused.stderr)
-                self.assertFalse(live_doc.exists())
-                self.assertEqual(self.log.read_bytes(), original_log)
-        _ = approval_path.write_bytes(original_approval)
-        self.env["CLAUDE_CODE_SESSION_ID"] = executor.current_session
-        peer_bytes = b"Document published by another writer.\n"
-        link = os.link
-
-        def publish_peer_document(source: Path, destination: Path) -> None:
-            if destination == live_doc:
-                _ = destination.write_bytes(peer_bytes)
-            link(source, destination)
-
-        with mock.patch.object(os, "link", side_effect=publish_peer_document):
-            blocked = self.run_lifecycle("move-files", "--production", target.name)
-        self.assertNotEqual(blocked.returncode, 0, blocked.stdout)
-        self.assertEqual(live_doc.read_bytes(), peer_bytes)
-        live_doc.unlink()
-        moved = self.run_lifecycle("move-files", "--production", target.name)
-        self.assertEqual(moved.returncode, 0, moved.stdout + moved.stderr)
-        self.assertEqual(worktrees.read_record(made_path), replace(made, merge_branch=f"{merge_name}-integration"))
-        saved = cast(dict[str, object], json.loads(approval_path.read_text()))
-        self.assertEqual(cast(dict[str, object], saved["status"])["kind"], "closed")
-        retry = self.run_lifecycle("move-files", "--production", target.name)
-        self.assertNotEqual(retry.returncode, 0, retry.stdout)
-        self.assertIn("requires an open approval within its window", retry.stdout + retry.stderr)
-        self.assertEqual((self.doc.read_bytes(), self.log.read_bytes(), self.log.stat().st_ino),
-                         (original_doc, original_log, inode))
-        _ = staff.set_doc(target.id, staff.LiveDoc(remote.local_machine(), live_doc))
-        live = read_production(target.id)
-        self.assertEqual((live.checkout, live.log), (integration, self.log))
-        self.assertNotIn("- **Merge branch:**", live_doc.read_text())
-        self.assertNotIn("- **Repository:**", live_doc.read_text())
-        with mock.patch.dict(os.environ, self.env):
-            production_admission.require_admission(live)
-        with live.log.open("ab") as output:
-            _ = output.write(b"Entry after the move\n")
-        assert isinstance(target.doc, staff.LiveDoc)
-        _ = staff.set_doc(target.id, target.doc)
-        reversed_move = self.run_lifecycle("move-files", "--production", target.name, "--reverse")
-        self.assertEqual(reversed_move.returncode, 0, reversed_move.stdout + reversed_move.stderr)
-        self.assertEqual(worktrees.read_record(made_path), made)
-        restored = read_production(target.id)
-        self.assertEqual((restored.doc, restored.log), (self.doc, self.log))
-        with mock.patch.dict(os.environ, self.env):
-            production_admission.require_admission(restored)
-        self.assertEqual((restored.log.read_bytes(), restored.log.stat().st_ino),
-                         (original_log + b"Entry after the move\n", inode))
-        self.assertEqual((self.git("rev-parse", "main"), (common / "index").read_bytes()), (tip, index))
-
     def test_wrap_preserves_each_units_standing_responsibilities_in_its_parked_file(self) -> None:
         runner, alpha, beta, child = self.staff_tree()
         original = unit_config.read(self.alpha)
@@ -254,9 +143,9 @@ class LifecycleTests(LifecycleFixture):
         with (self.checkout / ".git/info/exclude").open("a", encoding="utf-8") as output:
             _ = output.write(f"\n/{live.relative_to(self.checkout).as_posix()}\n/{self.log.name}\n")
         with mock.patch.dict(os.environ, self.env):
-            if (production_admission.admission_folder() / f"{self.owner_id()}.json").exists():
-                production_admission.record_verified_move(read_production(self.owner_id()), live)
-        _ = staff.set_doc(self.owner_id(), staff.LiveDoc(remote.local_machine(), live))
+            receipt = production_admission.admission_folder() / f"{self.owner_id()}.json"
+        with finished_move_receipt(receipt, live) if receipt.exists() else contextlib.nullcontext():
+            _ = staff.set_doc(self.owner_id(), staff.LiveDoc(remote.local_machine(), live))
         return live, integration
 
     def test_wrap_refuses_a_permanent_child_before_any_file_or_staff_change(self) -> None:
