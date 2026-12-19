@@ -213,6 +213,8 @@ Other sibling files remain separate.
   Rule cancellation reports each failed drop and continues with the other tickets.
   If the ledger lacks a claim, the checkpoint supplies its ID and worktree even after the phase closes.
   The ledger releases each claim by ID and uses the saved work name when available.
+  A drop uses `cargo-berth release --keep-work --why` so shared commits stay on the branch.
+  A merge still checks integration.
   If Berth refuses release, the phase keeps its claim. Repeat `ticket drop` to retry.
   `ticket merge` reports each saved holder release that it removes because only a phase can release the claim.
 - `ticket_add(id, unit, kind, family, crate, files, rules, ...)` accepts a positive decimal ticket id and a fixed staff id.

@@ -5991,7 +5991,7 @@ class Ledger:
                     phase_reservation.phase_directory_name(phase_id) == folder.name
                     for phase_id in recorder_state.read_open_phase_ids(folder.parent.parent)):
                 raise LedgerError(f"ticket {id}: phase {folder} is still open")
-            release = self._release_berth_claim(f"ticket {id}", reservation, Path(worktree), name)
+            release = self._release_berth_claim(f"ticket {id}", reservation, Path(worktree), name, keep_work=True)
             if release.still_held:
                 raise LedgerError(f"{release.line}. Retry ticket drop.")
             if folder is not None:
@@ -6745,8 +6745,7 @@ class Ledger:
         return tuple(release.line for release in self.release_merged_reservations() if release.still_held)
 
     def _release_berth_claim(self, holder: str, value: object, worktree: Path,
-                             name: str = "") -> HeldReservationRelease:
-        from scripts.berth import work_name
+                             name: str = "", *, keep_work: bool = False) -> HeldReservationRelease:
         from scripts.direct import phase_reservation
 
         try:
@@ -6757,17 +6756,8 @@ class Ledger:
         try:
             if not worktree.is_absolute() or self.git_common_directory(worktree) != self.git_common_directory(self.repo):
                 return HeldReservationRelease(f"{prefix} stays held: invalid holder worktree {worktree}", True)
-            environment = {**os.environ, work_name.SESSION_ENVIRONMENT: name} if name else None
-            result = subprocess.run(["cargo-berth", "release", "--json", "--", reservation], cwd=worktree,
-                                    env=environment, capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL,
-                                    timeout=phase_reservation.CHECK_TIMEOUT_SECONDS)
-            value = cast(object, json.loads(result.stdout)) if result.stdout else None
-            reply = cast(dict[str, object], value) if isinstance(value, dict) else {}
-            status = reply.get("status")
-            if (result.returncode == 0 and reply.get("reservations") == [reservation]
-                    and status in ("integrated", "released")):
-                return HeldReservationRelease(f"{prefix}: {status}", False)
-            reason = str(reply.get("message") or result.stderr.strip() or "berth did not confirm release")
+            status = phase_reservation.release_claim(worktree, reservation, name, keep_work=keep_work)
+            return HeldReservationRelease(f"{prefix}: {status}", False)
         except (OSError, subprocess.TimeoutExpired, ValueError, GitReadFailed) as error:
             reason = str(error)
         if phase_reservation.lifecycle(self.repo, reservation) in (

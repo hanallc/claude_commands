@@ -2443,7 +2443,7 @@ print({json.dumps(answer)!r})
             ledger.set_tip(self.tip, "style/main")
 
     def fake_berth_release(self, settled: str = "", retry: str = "", *, directors: tuple[str, ...] = (),
-                           retry_attempts: int = 1, foreign_root: Path | None = None) -> Path:
+                           retry_attempts: int = 1, foreign_root: Path | None = None, shared: bool = False) -> Path:
         settled, retry = (BERTH_CLAIMS[label] if label else "" for label in (settled, retry))
         directors = tuple(BERTH_CLAIMS[label] for label in directors)
         calls = self.root / "berth-release-calls"
@@ -2489,7 +2489,14 @@ elif sys.argv[1] == 'board':
     print(json.dumps({{'payload': {{'data': {{'lifecycle': {{'status': status, 'protected_tip': tip}}}}}}}}))
 else:
     assert Path.cwd() == Path({str(self.unit)!r})
-    if len(sys.argv) == 4:
+    if '--keep-work' in sys.argv:
+        verb, output, keep, why, reason, separator, reservation = sys.argv[1:]
+        assert (verb, output, keep, why, separator) == ('release', '--json', '--keep-work', '--why', '--')
+        assert reason.strip()
+    elif {shared!r}:
+        print(json.dumps({{'message': 'Cannot prove a separate checkpoint. Shared unlanded commit.'}}))
+        sys.exit(5)
+    elif len(sys.argv) == 4:
         verb, reservation, output = sys.argv[1:]
         assert (verb, output) == ('release', '--json')
     else:
@@ -2505,7 +2512,7 @@ else:
     if reservation == {settled!r}:
         print(json.dumps({{'status': 'already_released'}}))
         sys.exit(2)
-    print(json.dumps({{'status': 'integrated', 'reservations': [reservation]}}))
+    print(json.dumps({{'status': 'released' if '--keep-work' in sys.argv else 'integrated', 'reservations': [reservation]}}))
 """)
         executable.chmod(0o755)
         return calls
@@ -2548,6 +2555,42 @@ else:
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, UNIT_HISTORY_DIR=str(history),
                                                             STALL_WATCH_STATE_DIR=str(self.root / "watch"))))
         return directory, events, calls
+
+    def test_ticket_drop_keeps_shared_work_on_the_branch(self) -> None:
+        directory, _, _ = self.prepare_drop()
+        calls = self.fake_berth_release(shared=True)
+        with self.ledger() as ledger:
+            ledger.ticket_drop("1583")
+        self.assertEqual(self.released(calls), ["phase-1583"])
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+
+    def finish_stopped(self, directory: Path) -> None:
+        _ = subprocess.run(["scripts/lib/py", "scripts/direct/progress_history.py", "finish-phase",
+                               "--session-dir", str(directory.parent.parent), "--phase-id", "7",
+                               "--status", "stopped"], capture_output=True, text=True, check=True)
+
+    def test_stopped_phase_keeps_shared_work_on_the_branch(self) -> None:
+        directory, _, _ = self.prepare_drop()
+        name = work_name.read_work_name(directory)
+        calls = self.fake_berth_release(shared=True)
+        self.finish_stopped(directory)
+        phase_reservation.release_stopped(directory)
+        self.assertEqual(self.released(calls), ["phase-1583"])
+        self.assertEqual(calls.with_suffix(".names").read_text().splitlines(),
+                         [json.dumps([BERTH_CLAIMS["phase-1583"], name])])
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+
+    def test_stopped_phase_reports_a_refused_release(self) -> None:
+        directory, _, calls = self.prepare_drop()
+        self.finish_stopped(directory)
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            phase_reservation.release_stopped(directory)
+        self.assertEqual(len(errors.getvalue().splitlines()), 1, errors.getvalue())
+        self.assertIn(BERTH_CLAIMS["phase-1583"], errors.getvalue())
+        self.assertIn("waiting for integration", errors.getvalue())
+        self.assertEqual(self.released(calls), ["phase-1583"])
+        self.assertTrue((directory / phase_reservation.STATE_FILE).exists())
 
     def test_drop_recovers_a_closed_checkpoint_without_a_claim_row(self) -> None:
         with mock.patch.object(style_ledger, "record_phase_berth_claim"):
