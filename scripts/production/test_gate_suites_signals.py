@@ -23,7 +23,7 @@ from scripts.copies import copies
 from scripts.lib import build_folders, cancellation
 from scripts.lib.process_start import Gone, Started, Unreadable, Zombie
 from scripts.lib.python_startup.sitecustomize import GATE_PARENT_SOURCE_FD
-from scripts.lib.process_group import fixture_process_lifeline, send_process_group
+from scripts.lib.process_group import STOP_WAIT_SECONDS, fixture_process_lifeline, send_process_group
 from scripts.production import gate, gate_suites_test_support
 from scripts.production.gate_modules import GateRefused
 from scripts.direct.wait_for_test_state import wait_until
@@ -729,7 +729,7 @@ gate.run_gate_suites = terminate_nightly
 
     def test_nightly_stops_and_reaps_its_child_before_releasing_the_copy(self) -> None:
         cases = (
-            ("term", signal.SIGTERM, -signal.SIGTERM, 0.25),
+            ("term", signal.SIGTERM, -signal.SIGTERM, STOP_WAIT_SECONDS + 1),
             ("interrupt", signal.SIGINT, 128 + signal.SIGINT, 0),
             ("cleanup", signal.SIGTERM, -signal.SIGTERM, 0.25),
         )
@@ -809,9 +809,6 @@ gate.run_gate_suites = terminate_nightly
                     gate.process_group.send_process_group = record_forwarded_stop
                     gate._sweep_nightly_build_folders = lambda: None
                     """)
-                if case == "term":
-                    # Scale the normal stop interval with the simulated cleanup time.
-                    preamble += "gate.process_group.STOP_WAIT_SECONDS = 0.1\n"
                 if case == "cleanup":
                     preamble += dedent("""\
                         import subprocess

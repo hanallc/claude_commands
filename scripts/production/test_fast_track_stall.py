@@ -18,6 +18,7 @@ class FastTrackTests(FastTrackFixture):
         _ = self.env.setdefault("CLAUDE_SESSION_NAME", "fast-track-fixture")
         expire_gate_wait_when_ready(self.control, "gate-group.pid", "module-group.pid")
         self.assert_stalled_gate_recovers(self.env["GATE_STATE_DIR"])
+        self.assertLessEqual(float((self.control / "gate-timeout").read_text()), 20)
 
 
 if __name__ == "__main__":

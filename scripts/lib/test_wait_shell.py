@@ -194,7 +194,7 @@ os.execvp("bash", ["bash", sys.argv[1], "--pid", str(child), "--interval", "0.05
         marker = self.make_folder() / "done"
         step = f"test ! -e {marker}"
         wait = self.start("--interval", "0.1", "--step", step, "--finish", "echo \"$WAIT_END\"")
-        self.settle(wait.pid)
+        time.sleep(0.3)
         self.assertIsNone(wait.poll())
         marker.touch()
         out, _ = wait.communicate(timeout=SETTLE_LIMIT_S)

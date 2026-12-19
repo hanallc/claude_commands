@@ -33,6 +33,7 @@ if Path(sys.argv[0]).name == "fast_track.py" and sys.argv[1:2] == ["check-gate"]
     def wait_for_start(process, timeout=None):
         if timeout and "--tests-only" in process.args:
             ManagedProcess.wait = wait
+            (control / "gate-timeout").write_text(str(timeout))
             files = [control / name for name in {pid_files!r}]
             def ready():
                 return process.poll() is not None or all(p.exists() and p.read_text() for p in files)
@@ -52,6 +53,7 @@ class FastTrackTests(FastTrackFixture):
         _ = self.env.setdefault("CLAUDE_SESSION_NAME", "fast-track-fixture")
         expire_gate_wait_when_ready(self.control, "gate-group.pid", "module-group.pid")
         self.assert_stalled_gate_recovers("gate-state")
+        self.assertLessEqual(float((self.control / "gate-timeout").read_text()), 20)
 
     @unittest.skipUnless(sys.platform == "linux", "The exit check requires Linux")
     @process_boundary
@@ -76,6 +78,7 @@ signal.pause()
         self.assertEqual(run["modules"], [])
         self.assertEqual(run["imports"], [path])
         self.assert_check_process_exited(pid_file)
+        self.assertLessEqual(float((self.control / "gate-timeout").read_text()), 20)
         self.assertEqual(self.build_folder_state(Path(str(run["cwd"]))), "free")
 
 
