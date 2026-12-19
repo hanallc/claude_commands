@@ -58,8 +58,9 @@ The command keeps local-only branches local.
 
 Before each local rename, the command saves a `.rename` file beside the worktree record.
 This file includes the exact log line for the rename.
-The command uses `origin_deletion` for both origin operations.
-It creates the new name at the checked push URL only if that name is absent.
+The command uses `origin_deletion` to create and delete origin branches at the checked push URL.
+If the new name points to an older ancestor, the command uses a plain fast-forward push to that URL.
+If Git rejects the push, the command reports the reason and keeps both origin names.
 It checks the exact new tip immediately before it requests deletion of the old name.
 The command requests deletion only if both origin tips match the local commit.
 A lease protects the old tip.

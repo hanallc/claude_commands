@@ -81,7 +81,7 @@ class RenameBranchTests(WorktreeLayoutFixture):
         self.assertEqual(self.repository_state(), after)
         self.assertEqual(len((self.state / "renamed.log").read_text().splitlines()), 1)
 
-    def test_replace_local_ancestor_and_keep_both_origin_names_when_the_target_differs(self) -> None:
+    def test_replace_local_ancestor_and_fast_forward_the_origin_target(self) -> None:
         _ = self.git(self.tree, "branch", "demo-fix")
         self.publish(self.tree, "demo-fix")
         previous = self.git(self.tree, "rev-parse", "HEAD").strip()
@@ -92,17 +92,40 @@ class RenameBranchTests(WorktreeLayoutFixture):
             plan = self.rename(*args).stdout
             self.assertIn("demo-round -> demo-fix", plan)
             self.assertIn(f"demo-fix ({previous})", plan)
-            self.assertIn(f"origin/demo-fix ({previous})", plan)
+            self.assertIn(f"fast-forward origin/demo-fix ({previous})", plan)
             self.assertEqual(self.repository_state(), before)
             self.assertFalse((self.state / "renamed.log").exists())
         result = self.rename(str(self.tree))
         self.assertIn(f"; replaced demo-fix ({previous})", result.stdout)
-        self.assertIn("kept origin/demo-round", result.stdout)
+        self.assertIn(f"fast-forwarded origin/demo-fix ({previous})", result.stdout)
         self.assertEqual(self.git(self.repository, "rev-parse", "refs/heads/demo-fix"), tip)
         self.assertEqual(self.git(self.repository, "branch", "--list", "demo-round"), "")
-        self.assertEqual(self.repository_state().origin_branches, before.origin_branches)
+        self.assertEqual(self.git(self.origin, "rev-parse", "demo-fix"), tip)
+        self.assertEqual(self.git(self.origin, "branch", "--list", "demo-round"), "")
+        self.assertEqual(self.git(self.tree, "rev-parse", "--abbrev-ref", "@{upstream}"), "origin/demo-fix")
         self.assertIn(f"old=demo-round new=demo-fix local={tip} origin={tip} replaced=demo-fix tip={previous}",
                       (self.state / "renamed.log").read_text())
+
+    def test_origin_target_that_moves_before_the_fast_forward_keeps_both_names(self) -> None:
+        _ = self.git(self.tree, "push", "origin", "HEAD:refs/heads/demo-fix")
+        tip = self.commit(self.tree, "fix.txt", "work\n")
+        self.publish(self.tree, "demo-round")
+        moved = self.commit(self.merge_tree, "other.txt", "other\n")
+        original = worktrees.git
+
+        def advance(repo: Path, *args: str, check: bool = True,
+                    input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+            if "push" in args and f"{tip}:refs/heads/demo-fix" in args:
+                self.assertFalse(any(arg.startswith("--force") for arg in args))
+                _ = self.git(self.merge_tree, "push", "origin", "HEAD:refs/heads/demo-fix")
+            return original(repo, *args, check=check, input_text=input_text)
+
+        with patch.object(worktrees, "git", advance):
+            result = self.rename(str(self.tree), code=1)
+        self.assertIn("origin step is pending", result.stderr)
+        self.assertIn("rejected", result.stderr)
+        self.assertEqual(self.git(self.origin, "rev-parse", "demo-round"), tip)
+        self.assertEqual(self.git(self.origin, "rev-parse", "demo-fix"), moved)
 
     def test_keep_old_origin_when_the_new_tip_differs(self) -> None:
         self.publish(self.tree, "demo-round")
