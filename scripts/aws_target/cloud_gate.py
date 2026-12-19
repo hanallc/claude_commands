@@ -1481,6 +1481,8 @@ class GateWorker:
 
     def reconcile(self) -> None:
         """Clean expired or dead attempts while preserving live workers."""
+        if isinstance(key_refusal.read(self.book.directory), key_refusal.KeyRefused):
+            raise AwsUnavailable(key_refusal.REFUSED_REASON)
         attempts: list[GateCleanupAttempt] = []
         for reservation in self.book.read_open_gate_evidence().gate_reservations:
             if not self.cleanup_due(reservation):
@@ -2924,11 +2926,12 @@ def main() -> int:
                           launch_cleanup=SERVICE_CLEANUP, start_launch_watch=launch_watch.start)
 
     if reconcile:
-        if isinstance(key_refusal.read(directory), key_refusal.KeyRefused):
-            print(key_refusal.REFUSED_REASON, file=sys.stderr)
+        try:
+            with ledger_writer(directory):
+                gate_worker().reconcile()
+        except AwsUnavailable as error:
+            print(error, file=sys.stderr)
             return 1
-        with ledger_writer(directory):
-            gate_worker().reconcile()
         return 0
     cleanup = cast(Path | None, args.cleanup)
     cleanup_submission = cast(bool, args.cleanup_submission)
