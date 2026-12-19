@@ -251,8 +251,9 @@ def whole_machine_jobs(factor: float, cpus: int) -> int:
 def whole_machine_memory_mib() -> float:
     """Read live available memory. Without a reading, run one job at a time."""
     try:
-        with Path("/proc/meminfo").open(encoding="ascii") as source:
+        with cancellation.deferred_stops(), Path("/proc/meminfo").open(encoding="ascii") as source:
             for line in source:
+                cancellation.check()
                 fields = line.split()
                 if len(fields) == 3 and fields[0] == "MemAvailable:" and fields[2] == "kB":
                     return int(fields[1]) / 1024
@@ -2682,7 +2683,7 @@ def _run_suites(repo: Path, type_dirs: Sequence[str], module_time_limit_s: float
     types_peaks_path = types_state / TYPE_PEAKS_FILE
     types_peaks = read_measures(types_peaks_path) if type_dirs else {}
     types_key = " ".join(type_dirs)
-    module_peaks_path = (gate_state_dir() if factor > 1 else state_directory) / "module_peak_mib.json"
+    module_peaks_path = state_directory / "module_peak_mib.json"
     module_peaks = read_measures(module_peaks_path) if shared or factor > 1 else {}
     type_reservation_mib = type_check_reservation_mib(type_heap_mib, types_peaks.get(types_key, 0.0)) if type_dirs else 0.0
     type_reservations = TypeCheckReservations(type_reservation_mib, {

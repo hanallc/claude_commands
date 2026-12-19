@@ -778,7 +778,9 @@ class MergeGateRecordedPeakTests(ServiceGateFixture):
         for machine in (gate.WholeMachine(), gate.WholeMachine(module_memory_stop=gate.BoxModuleMemoryStop(8))):
             with self.subTest(machine=machine):
                 self.restore_fixture(("lib",))
-                self.record_module_peaks({"lib/test_first.py": 400.0, "lib/test_second.py": 100.0})
+                with mock.patch.dict(os.environ, self.environment):
+                    parent = gate.gate_suite_parent(self.checkout, gate.CHECKOUT_TEST_RUNS)
+                gate.save_measures(parent / "module_peak_mib.json", {"lib/test_first.py": 400.0, "lib/test_second.py": 100.0})
                 _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "gate.conf", "whole_machine_jobs_per_cpu=2.0")
                 with (mock.patch.object(gate, "whole_machine_memory_mib", return_value=490),
                       mock.patch.object(os, "cpu_count", return_value=1)):
