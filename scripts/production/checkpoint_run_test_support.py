@@ -1524,7 +1524,29 @@ class Killed(BaseException):
     """Leave disk state intact, as a process killed without exception cleanup would."""
 
 
+class ReviewBaseline(NamedTuple):
+    snapshot: Path
+    checkpoint: str
+    review: Path
+    expected: bytes
+    merge: str
+    tests: list[list[str]]
+
+
+class HandoffBaseline(NamedTuple):
+    snapshot: Path
+    checkpoint: str
+    environment: dict[str, str]
+    merge: str
+    tests: list[list[str]]
+    notice: list[list[str]]
+    log: str
+
+
 class CheckpointRerunFixture(MergeCheckpointFixture):
+    review_baseline: ClassVar[ReviewBaseline | None] = None
+    handoff_baseline: ClassVar[HandoffBaseline | None] = None
+
     def review_checkpoint(self, *changes: str, unit: str = "alpha") -> tuple[Path, str]:
         review = Path(self.env["HOME"]) / "rust/hanadocs/change-review/change-review - example.md"
         self.promotions: str = str(self.promote)
@@ -1536,10 +1558,13 @@ class CheckpointRerunFixture(MergeCheckpointFixture):
         snapshot = self.root.with_name("rerun-seed")
         _ = shutil.copytree(self.root, snapshot)
         self.addCleanup(shutil.rmtree, snapshot)
-        # Merge commits must be identical in the uninterrupted and resumed cases.
+        self.freeze_merge_date()
+        return snapshot
+
+    def freeze_merge_date(self) -> None:
+        # Both executions must produce the same merge commit.
         self.env["GIT_COMMITTER_DATE"] = "2026-11-06T12:00:00-05:00"
         self.env["GIT_AUTHOR_DATE"] = self.env["GIT_COMMITTER_DATE"]
-        return snapshot
 
     def review_publisher(self, fixture: str) -> AbstractContextManager[object]:
         root = self.root.parent / "review-publisher"
@@ -1573,8 +1598,16 @@ from scripts.production import change_review, merge_checkpoint, staff
         _ = shutil.copytree(snapshot, self.root)
 
     def assert_review_recovered(self, stop: str) -> None:
-        review, checkpoint = self.review_checkpoint("First change | Open first | First result", "Second change | Open second | Second result")
-        snapshot = self.save_case()
+        cls = type(self)
+        self.promotions = str(self.promote)
+        baseline = cls.review_baseline
+        if baseline is None:
+            review, checkpoint = self.review_checkpoint("First change | Open first | First result",
+                                                        "Second change | Open second | Second result")
+            snapshot = self.save_fixture("review")
+        else:
+            snapshot, checkpoint, review = baseline.snapshot, baseline.checkpoint, baseline.review
+        self.freeze_merge_date()
         # One clock for every row time: the rows added before the push (this process) and the
         # publisher (its own process) both read GIT_COMMITTER_DATE, so a minute boundary changes no row.
         _ = self.enterContext(patch.object(change_review, "now",
@@ -1583,11 +1616,14 @@ from scripts.production import change_review, merge_checkpoint, staff
 with patch.object(change_review, "now", return_value=datetime.fromisoformat(os.environ["GIT_COMMITTER_DATE"])):
     raise SystemExit(merge_checkpoint._publish_review_command(sys.argv[2:]))
 """))
-        uninterrupted = self.run_checkpoint(checkpoint).process
-        self.assertEqual(uninterrupted.returncode, 0, uninterrupted.stdout + uninterrupted.stderr)
-        expected = review.read_bytes()
-        merge = self.git("rev-parse", "HEAD")
-        expected_tests = self.events("checkpoint-test")
+        if baseline is None:
+            uninterrupted = self.run_checkpoint(checkpoint).process
+            self.assertEqual(uninterrupted.returncode, 0, uninterrupted.stdout + uninterrupted.stderr)
+            baseline = ReviewBaseline(snapshot, checkpoint, review, review.read_bytes(),
+                                      self.git("rev-parse", "HEAD"), self.events("checkpoint-test"))
+            cls.review_baseline = baseline
+            cls.addClassCleanup(setattr, cls, "review_baseline", None)
+        expected, merge, expected_tests = baseline.expected, baseline.merge, baseline.tests
         self.restore_case(snapshot)
         showrunner = self.showrunner_state()
         with patch.object(merge_checkpoint, stop, side_effect=Killed), self.assertRaises(Killed):
@@ -1627,17 +1663,24 @@ with patch.object(change_review, "now", return_value=datetime.fromisoformat(os.e
 
     def assert_handoff_promotion_recovered(self, failed_promotion: bool) -> None:
         self.promotions = str(self.promote)
-        self.production_doc()
-        _ = self.child_production()
-        checkpoint = self.checkpoint()
-        snapshot = self.save_case()
-        uninterrupted = self.run_handoff(checkpoint)
-        self.assertEqual(uninterrupted.returncode, 0, uninterrupted.stdout + uninterrupted.stderr)
-        merge = self.git("rev-parse", "HEAD")
-        expected_tests = self.events("checkpoint-test")
-        expected_notice = self.events("send.py")
-        expected_log = self.log.read_text().split(": ", 1)[1]
+        cls = type(self)
+        baseline = cls.handoff_baseline
+        if baseline is None:
+            self.production_doc()
+            _ = self.child_production()
+            checkpoint = self.checkpoint()
+            self.freeze_merge_date()
+            snapshot = self.save_fixture("handoff")
+            uninterrupted = self.run_handoff(checkpoint)
+            self.assertEqual(uninterrupted.returncode, 0, uninterrupted.stdout + uninterrupted.stderr)
+            baseline = HandoffBaseline(snapshot, checkpoint, self.env.copy(), self.git("rev-parse", "HEAD"),
+                                       self.events("checkpoint-test"), self.events("send.py"),
+                                       self.log.read_text().split(": ", 1)[1])
+            cls.handoff_baseline = baseline
+            cls.addClassCleanup(setattr, cls, "handoff_baseline", None)
+        snapshot, checkpoint, environment, merge, expected_tests, expected_notice, expected_log = baseline
         self.restore_case(snapshot)
+        self.env.update(environment)
         if failed_promotion:
             with patch.object(merge_checkpoint, "promote", side_effect=checkpoint_gate.Stop(
                     "promote", "failed", "injected failure", "retry promotion")):

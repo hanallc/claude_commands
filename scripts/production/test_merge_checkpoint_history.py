@@ -6,7 +6,6 @@ from scripts.agents import remote
 
 import json
 import os
-import shutil
 import unittest
 from pathlib import Path
 from typing import cast, final
@@ -141,20 +140,23 @@ class MergeCheckpointTests(MergeCheckpointFixture):
         self.assertEqual(ledger.read_bytes(), both_rows)
 
     def test_shrink_merges_only_plan_and_next_items_after_code_checkpoint(self) -> None:
+        published: dict[str, Path] = {}
         for configured_plan, closing_kind in (("docs/plans/alpha.md", "shrink"),
                                                ("docs/plans/new-alpha.md", "shrink"),
                                                ("standby", "shrink"),
                                                ("docs/plans/new-alpha.md", "as-built"),
                                                ("docs/as-built/beta.md", "as-built")):
             with self.subTest(configured_plan=configured_plan, closing_kind=closing_kind):
-                shutil.rmtree(self.root)
-                _ = shutil.copytree(self.fixture_snapshot, self.root)
-                self.bind_fixture(self.root)
-                if closing_kind == "as-built":
-                    _ = self.checkpoint("docs/plans/alpha.md", "plan before closing\n")
-                code = self.checkpoint()
-                first = self.run_checkpoint(code)
-                self.assertEqual(first.process.returncode, 0, first.process.stderr + first.process.stdout)
+                if closing_kind in published:
+                    self.restore_fixture(published[closing_kind])
+                else:
+                    self.restore_fixture(self.fixture_snapshot)
+                    if closing_kind == "as-built":
+                        _ = self.checkpoint("docs/plans/alpha.md", "plan before closing\n")
+                    code = self.checkpoint()
+                    first = self.run_checkpoint(code)
+                    self.assertEqual(first.process.returncode, 0, first.process.stderr + first.process.stdout)
+                    published[closing_kind] = self.save_fixture(closing_kind)
                 self.write(self.unit, "docs/plans/alpha.md", "short as built\n")
                 self.write(self.unit, "docs/plans/alpha-next.md", "next items\n")
                 _ = self.git("add", "docs/plans/alpha.md", "docs/plans/alpha-next.md", cwd=self.unit)
@@ -177,14 +179,13 @@ class MergeCheckpointTests(MergeCheckpointFixture):
                 self.assertIn("docs/plans/alpha-next.md", self.git("ls-tree", "-r", "--name-only", "HEAD"))
 
     def test_as_built_of_a_crate_plan_scopes_the_plan_in_its_crate_folder(self) -> None:
+        _ = self.checkpoint("docs/cargo-tile/alpha.md", "plan before closing\n")
+        first = self.run_checkpoint(self.checkpoint())
+        self.assertEqual(first.process.returncode, 0, first.process.stderr + first.process.stdout)
+        published = self.save_fixture("crate")
         for configured_plan in ("docs/cargo-tile/other.md", "docs/cargo-tile/as-built/other.md"):
             with self.subTest(configured_plan=configured_plan):
-                shutil.rmtree(self.root)
-                _ = shutil.copytree(self.fixture_snapshot, self.root)
-                self.bind_fixture(self.root)
-                _ = self.checkpoint("docs/cargo-tile/alpha.md", "plan before closing\n")
-                first = self.run_checkpoint(self.checkpoint())
-                self.assertEqual(first.process.returncode, 0, first.process.stderr + first.process.stdout)
+                self.restore_fixture(published)
                 _ = self.git("rm", "-q", "docs/cargo-tile/alpha.md", cwd=self.unit)
                 self.write(self.unit, "docs/cargo-tile/as-built/alpha.md", "as built\n")
                 _ = self.git("add", "docs/cargo-tile/as-built/alpha.md", cwd=self.unit)

@@ -234,6 +234,14 @@ class GateDefaultPlacementTests(unittest.TestCase):
                             _ = child.communicate(timeout=TEST_HANG_GUARD_SECS)
 
     def test_incomplete_gate_releases_each_direct_placement(self) -> None:
+        root = Path(self.enterContext(TemporaryDirectory()))
+        checkout = root / "nightly"
+        environment = fixture_git_environment(root)
+        _ = subprocess.run(["git", "init", "-q", "-b", "main", str(checkout)], env=environment, check=True,
+                           timeout=TEST_HANG_GUARD_SECS)
+        commit = commit_repository(checkout, "Nightly checkout", allow_empty=True, env=environment)
+        # The nightly alert counts changes on origin/main.
+        _ = gate.checked_git(checkout, "update-ref", "refs/remotes/origin/main", commit)
         for arguments in DIRECT_GATE_ARGUMENTS[1:]:
             with self.subTest(arguments=arguments):
                 events: list[str] = []
@@ -264,7 +272,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                       mock.patch.object(gate, 'run_tests_only', side_effect=interrupt),
                       mock.patch.object(gate, 'gate_production', return_value=Path.cwd()),
                       mock.patch.object(gate, 'merge_checkpoint', side_effect=interrupt_placed),
-                      nightly_child_checkout(Path.cwd()),
+                      nightly_child_checkout(checkout),
                       mock.patch.object(gate, 'run_gate_suites', side_effect=interrupt),
                       mock.patch.object(gate, 'nightly_owner', return_value='fixture'),
                       mock.patch.object(nightly_run, 'tell_not_run'),
@@ -276,7 +284,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                       redirect_stderr(io.StringIO())):
                     command = arguments
                     if '--nightly' in arguments:
-                        command = (*arguments, '--nightly-copy-commit', gate.checked_git(Path.cwd(), 'rev-parse', 'HEAD'))
+                        command = (*arguments, '--nightly-copy-commit', commit)
                     self.assertEqual(gate.main(command), GATE_UNSETTLED_LAUNCH_STATUS)
                     self.assertEqual(events, ['admit', 'interrupt', 'release'])
 

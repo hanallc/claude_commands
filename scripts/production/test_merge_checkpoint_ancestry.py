@@ -29,25 +29,25 @@ def setUpModule() -> None:
 @final
 class MergeCheckpointTests(CheckpointMergeFixture):
     def test_as_built_merges_after_code_checkpoint_reaches_branch_through_second_parent(self) -> None:
+        first = self.run_checkpoint(self.checkpoint())
+        self.assertEqual(first.process.returncode, 0, first.process.stderr + first.process.stdout)
+        code_merge = self.git("rev-parse", "HEAD")
+        _ = self.git("checkout", "-b", "integration", "HEAD^1")
+        _ = self.git("commit", "--allow-empty", "-m", "Independent integration")
+        _ = self.git("merge", "--no-ff", "-m", "Integrate production", "production")
+        _ = self.git("branch", "-f", "production", "HEAD")
+        _ = self.git("checkout", "production")
+        self.assertNotIn(code_merge, self.git("rev-list", "--first-parent", "HEAD").splitlines())
+        self.assertEqual(self.git("merge-base", "--is-ancestor", code_merge, "production"), "")
+        as_built = self.as_built_commit()
+        snapshot = self.save_fixture("integration")
         for merge_production, unmerged_code, side_docs, missing_main in (
                 (False, False, False, False), (True, False, False, False), (True, True, False, False),
                 (False, False, True, False), (False, False, False, True)):
             with self.subTest(merge_production=merge_production, unmerged_code=unmerged_code,
                               side_docs=side_docs, missing_main=missing_main):
-                shutil.rmtree(self.root)
-                _ = shutil.copytree(self.fixture_snapshot, self.root)
-                self.bind_fixture(self.root)
-                first = self.run_checkpoint(self.checkpoint())
-                self.assertEqual(first.process.returncode, 0, first.process.stderr + first.process.stdout)
-                code_merge = self.git("rev-parse", "HEAD")
-                _ = self.git("checkout", "-b", "integration", "HEAD^1")
-                _ = self.git("commit", "--allow-empty", "-m", "Independent integration")
-                _ = self.git("merge", "--no-ff", "-m", "Integrate production", "production")
-                _ = self.git("branch", "-f", "production", "HEAD")
-                _ = self.git("checkout", "production")
-                self.assertNotIn(code_merge, self.git("rev-list", "--first-parent", "HEAD").splitlines())
-                self.assertEqual(self.git("merge-base", "--is-ancestor", code_merge, "production"), "")
-                closing = self.as_built_commit()
+                self.restore_fixture(snapshot)
+                closing = as_built
                 held_commit = closing
                 if unmerged_code:
                     closing = self.checkpoint(content="code after the as-built commit\n")
@@ -185,18 +185,23 @@ class MergeCheckpointTests(CheckpointMergeFixture):
         with tempfile.TemporaryDirectory(dir=os.environ["ZONE_STATE"]) as temporary:
             snapshot = Path(temporary) / "snapshot"
             _ = shutil.copytree(self.root, snapshot)
+            histories: dict[bool, tuple[Path, str, str, str, str]] = {}
             for outcome in ("green", "red", "conflict", "resume", "moving-green", "moving-red"):
                 with self.subTest(main=outcome):
-                    shutil.rmtree(self.root)
-                    _ = shutil.copytree(snapshot, self.root)
-                    self.bind_fixture(self.root)
-                    (self.state / "events.jsonl").unlink()
-                    relative = "src/alpha.txt" if outcome == "conflict" else "crates/main-proof/Cargo.toml"
-                    content = "main side\n" if outcome == "conflict" else '[package]\nname = "main-proof"\nversion = "0.1.0"\n'
-                    main = self.push_main_change(relative, content)
-                    checkpoint = self.checkpoint(content="later unit change\n")
-                    before = self.git("rev-parse", "HEAD")
-                    origin_tip = self.git("rev-parse", "production", cwd=self.origin)
+                    conflict = outcome == "conflict"
+                    if conflict in histories:
+                        prepared, main, checkpoint, before, origin_tip = histories[conflict]
+                        self.restore_fixture(prepared)
+                    else:
+                        self.restore_fixture(snapshot)
+                        (self.state / "events.jsonl").unlink()
+                        relative = "src/alpha.txt" if outcome == "conflict" else "crates/main-proof/Cargo.toml"
+                        content = "main side\n" if outcome == "conflict" else '[package]\nname = "main-proof"\nversion = "0.1.0"\n'
+                        main = self.push_main_change(relative, content)
+                        checkpoint = self.checkpoint(content="later unit change\n")
+                        before = self.git("rev-parse", "HEAD")
+                        origin_tip = self.git("rev-parse", "production", cwd=self.origin)
+                        histories[conflict] = self.save_fixture("main"), main, checkpoint, before, origin_tip
                     observer = STUB + '''
 import fcntl
 import subprocess
@@ -288,28 +293,27 @@ raise SystemExit(1 if (state / "red").exists() else 0)
                         self.assertEqual(self.git("status", "--porcelain"), "")
 
     def test_staff_parent_authorizes_a_checkpoint_in_the_units_repository(self) -> None:
+        parent = self.root / "cargo-liner"
+        parent_origin = self.root / "cargo-liner.git"
+        parent_doc = parent / "cargo-liner-production.md"
+        parent.mkdir()
+        _ = self.git("init", "--bare", str(parent_origin), cwd=self.root)
+        _ = self.git("init", "-b", "production", cwd=parent)
+        with (parent / ".git/info/exclude").open("a", encoding="utf-8") as stream:
+            _ = stream.write(f"\n/{parent_doc.name}\n")
+        _ = self.git("commit", "--allow-empty", "-m", "Parent repository", cwd=parent)
+        _ = self.git("remote", "add", "origin", str(parent_origin), cwd=parent)
+        _ = self.git("push", "origin", "production", "production:main", cwd=parent)
+        foreign_commit = self.git("rev-parse", "HEAD", cwd=parent)
+        destination = self.root / "sdlc-checkout"
+        repo_branch = "sdlc-merge"
+        _ = self.git("worktree", "add", "-b", repo_branch, str(destination), "production")
+        _ = self.git("push", "-u", "origin", repo_branch, cwd=destination)
+        destination_before = self.git("rev-parse", "HEAD", cwd=destination)
+        snapshot = self.save_fixture("parent")
         for outcome in ("parent commit", "detached checkout", "test policy", "push", "promotion", "overlap", "batch"):
             with self.subTest(outcome=outcome):
-                shutil.rmtree(self.root)
-                _ = shutil.copytree(self.fixture_snapshot, self.root)
-                self.bind_fixture(self.root)
-                parent = self.root / "cargo-liner"
-                parent_origin = self.root / "cargo-liner.git"
-                parent_doc = parent / "cargo-liner-production.md"
-                parent.mkdir()
-                _ = self.git("init", "--bare", str(parent_origin), cwd=self.root)
-                _ = self.git("init", "-b", "production", cwd=parent)
-                with (parent / ".git/info/exclude").open("a", encoding="utf-8") as stream:
-                    _ = stream.write(f"\n/{parent_doc.name}\n")
-                _ = self.git("commit", "--allow-empty", "-m", "Parent repository", cwd=parent)
-                _ = self.git("remote", "add", "origin", str(parent_origin), cwd=parent)
-                _ = self.git("push", "origin", "production", "production:main", cwd=parent)
-                foreign_commit = self.git("rev-parse", "HEAD", cwd=parent)
-                destination = self.root / "sdlc-checkout"
-                repo_branch = "sdlc-merge"
-                _ = self.git("worktree", "add", "-b", repo_branch, str(destination), "production")
-                _ = self.git("push", "-u", "origin", repo_branch, cwd=destination)
-                destination_before = self.git("rev-parse", "HEAD", cwd=destination)
+                self.restore_fixture(snapshot)
                 repo_text = self.doc.read_text()
                 parent_text = repo_text.replace(str(self.checkout), str(parent))
                 if outcome == "detached checkout":
@@ -447,24 +451,29 @@ if "-E" not in args:
             "git fatal": ("direct push to production", "fatal: the remote end hung up unexpectedly"),
             "branch moved": ("direct push to production", "merge branch moved during validation"),
         }
+        histories: dict[bool, tuple[Path, str, str, str]] = {}
         for failure in ("push", "final-fetch", "gate-base-fetch", "gate-base-ref", *validation_failures):
             with self.subTest(failure=failure):
-                shutil.rmtree(self.root)
-                _ = shutil.copytree(self.fixture_snapshot, self.root)
-                self.bind_fixture(self.root)
-                if failure == "rustfmt missing module":
-                    self.write(self.checkout, rust_file, "fn work() {}\n")
-                    _ = self.git("add", rust_file)
-                    _ = self.git("commit", "-m", "Add alpha module",
-                                 "-m", "Change-Review: none — Rust module fixture")
-                    _ = self.git("merge", "--ff-only", self.git("rev-parse", "HEAD"), cwd=self.unit)
-                self.write(self.checkout, "local-only.txt", "local commit must survive\n")
-                _ = self.git("add", "local-only.txt")
-                _ = self.git("commit", "-m", "local merge branch work not on origin")
-                before = self.git("rev-parse", "HEAD")
-                remote = self.git("rev-parse", "origin/production")
-                self.assertNotEqual(before, remote)
-                main = self.push_main_change("main-only.txt", "independent main work\n")
+                missing_module = failure == "rustfmt missing module"
+                if missing_module in histories:
+                    snapshot, before, remote, main = histories[missing_module]
+                    self.restore_fixture(snapshot)
+                else:
+                    self.restore_fixture(self.fixture_snapshot)
+                    if failure == "rustfmt missing module":
+                        self.write(self.checkout, rust_file, "fn work() {}\n")
+                        _ = self.git("add", rust_file)
+                        _ = self.git("commit", "-m", "Add alpha module",
+                                     "-m", "Change-Review: none — Rust module fixture")
+                        _ = self.git("merge", "--ff-only", self.git("rev-parse", "HEAD"), cwd=self.unit)
+                    self.write(self.checkout, "local-only.txt", "local commit must survive\n")
+                    _ = self.git("add", "local-only.txt")
+                    _ = self.git("commit", "-m", "local merge branch work not on origin")
+                    before = self.git("rev-parse", "HEAD")
+                    remote = self.git("rev-parse", "origin/production")
+                    self.assertNotEqual(before, remote)
+                    main = self.push_main_change("main-only.txt", "independent main work\n")
+                    histories[missing_module] = self.save_fixture("unpublished"), before, remote, main
                 step, diagnostic = validation_failures.get(failure, ("", ""))
                 validation = f"!!! VALIDATION FAILED at step: {step} !!!" if step and not step.startswith("direct push") else ""
                 progress = "still waiting for memory (47 min): place 8 in line"
