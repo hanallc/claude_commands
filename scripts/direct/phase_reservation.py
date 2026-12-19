@@ -2076,7 +2076,7 @@ def release_checkout(owner: staff.StaffRow, checkout: Path, repository: Path) ->
                 continue
             checkpoint = _recorded_checkpoint(directory, include_finished=True)
             if not checkpoint or not checkout.is_dir():
-                _ = clear(directory, checkpoint, repository, checkout_claim=reservation)
+                _ = clear(directory, checkpoint, repository, checkout_claim=reservation, require_finished=True)
                 continue
         if root == checkout and checkpoint:
             _ = release_bound_checkpoint(owner, phase, checkpoint, checkpoint, work=CheckpointWork(run, phase),

@@ -1020,6 +1020,17 @@ class WorktreeAttributionTests(unittest.TestCase):
             phase_reservation.release_checkout(owner, self.first, self.main)
         self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
 
+    def test_checkout_removal_keeps_an_open_phase_when_its_own_checkout_goes(self) -> None:
+        directory, checkout = self.gone_checkout_phase()
+        checkout.mkdir()
+        owner = next(row for row in staff.snapshot().rows if row.kind == "unit")
+        owner = replace(owner, run=staff.OpenRun(self.session))
+        board = {"reservation_id": "stale", "lifecycle": {"status": "released_after_checkpoint"}}
+        with mock.patch.object(phase_reservation, "_reservation_board_data", return_value=board):
+            phase_reservation.release_checkout(owner, checkout, self.main)
+        checkout.rmdir()
+        self.assertEqual(phase_reservation.read_state(directory).get("kind"), phase_reservation.ACTIVE)
+
     def test_checkout_removal_keeps_an_open_phase_with_a_missing_checkout(self) -> None:
         directory, missing = self.gone_checkout_phase()
         self.assertFalse(missing.exists())
