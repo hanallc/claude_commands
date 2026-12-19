@@ -444,7 +444,8 @@ def run_test_command(command: list[str], folder: Path, *, merge_head: str = "",
         if not use_copy and is_gate_command(command) and checkpoint_gate_targets(command, folder):
             submitted = gate_step_command(command, folder, locks)
             return run_gate_step_command(submitted, folder, locks)
-        merge_test = merge_test_environment()
+        # A copy run with --merge-test marks its own steps.
+        merge_test = {} if use_copy and merge_test_options(command) else merge_test_environment()
         if use_copy and (config := os.environ.get("CONF_DIR")) and not Path(config).expanduser().is_absolute():
             return subprocess.run(submitted, cwd=folder, capture_output=True, text=True, check=False, pass_fds=locks,
                                   env={**supervisor_environment(os.environ), **merge_test})

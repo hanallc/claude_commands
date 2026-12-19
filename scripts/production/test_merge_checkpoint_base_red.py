@@ -490,6 +490,18 @@ class GroupBaseRedTests(group_tests.GroupBatchFixture):
         self.assertIs(self.group().evidence[1].purpose, merge_bisect.Purpose.MAIN)
         self.outcomes(alpha=merge_bisect.Outcome.MERGED, beta=merge_bisect.Outcome.SENT_BACK)
 
+    def test_two_bad_rows_in_different_halves_go_back_and_the_good_rows_merge_together(self) -> None:
+        # Both red halves split at once, so neither bad row waits for the other search (List 2714).
+        alpha, beta, gamma, delta = (self.row(name, index) for index, name in enumerate(("alpha", "beta", "gamma", "delta"), 1))
+        with self.gate(lambda call: self.red(group_tests.GROUP_X) if call.present & {"alpha", "delta"} else self.red()):
+            _ = self.batch(alpha, beta, gamma, delta)
+        self.outcomes(alpha=merge_bisect.Outcome.SENT_BACK, beta=merge_bisect.Outcome.MERGED,
+                      gamma=merge_bisect.Outcome.MERGED, delta=merge_bisect.Outcome.SENT_BACK)
+        presents = [sorted(call.present) for call in self.gates]
+        self.assertIn(["beta", "gamma"], presents)
+        self.assertEqual(presents.count(["alpha"]), 2)
+        self.assertEqual(presents.count(["delta"]), 2)
+
     def test_main_red_files_before_any_part_and_holds_each_row(self) -> None:
         alpha = self.row("alpha", 1)
         beta = self.row("beta", 2)

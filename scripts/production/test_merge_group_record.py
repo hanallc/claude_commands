@@ -535,6 +535,9 @@ class MergeGroupRecordTests(unittest.TestCase):
                             bisect.GateResult(_MAIN, "6" * 40, (_X,), {_X: bisect.PASSED}))
         record = self._gate(record, bisect.Run(bisect.Purpose.BISECT, _MAIN, (_A.commit,)),
                             bisect.GateResult(_A.commit, "7" * 40, (_X,), {_X: bisect.PASSED}))
+        # Both parts are green alone but red together, so they publish one at a time (List 2714).
+        record = self._gate(record, bisect.Run(bisect.Purpose.BISECT, _MAIN, (_B.commit,)),
+                            bisect.GateResult(_B.commit, "5" * 40, (_X,), {_X: bisect.PASSED}))
         first = self._action(record)
         plan = record.plan
         assert isinstance(first, bisect.Publish) and plan is not None

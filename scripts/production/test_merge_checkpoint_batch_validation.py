@@ -338,14 +338,12 @@ if not changed.exists():
         returned, = group.returns
         self.assertEqual((returned.row.commit, returned.item, returned.failures), (beta.commit, beta.item, (GROUP_X,)))
         self.assertTrue(returned.log and returned.time)
-        # delta is green on main in the first level, so it merges before alpha.
-        first_tip = group.members[-1].published_tip
-        second_tip = group.members[0].published_tip
-        self.assertNotEqual(first_tip, second_tip)
-        first_gate = next(call for call in self.gates if call.commit == first_tip)
-        self.assertEqual((first_gate.main, first_gate.promoted), (self.start, self.start))
-        second_gate = next(call for call in self.gates if call.commit == second_tip)
-        self.assertEqual((second_gate.main, second_gate.promoted), (first_tip, first_tip))
+        # alpha and delta are green on main, so they run once together and merge in one tip (List 2714).
+        tip = group.members[0].published_tip
+        self.assertEqual(group.members[-1].published_tip, tip)
+        final_gate = next(call for call in self.gates if call.commit == tip)
+        self.assertEqual((final_gate.main, final_gate.promoted, final_gate.present),
+                         (self.start, self.start, frozenset({"alpha", "delta"})))
 
     def test_a_requested_return_takes_one_claimed_row_out_and_the_rest_merge(self) -> None:
         # Group 8 (Dec 12): the line asks the running group to return beta. The group returns it after its step.

@@ -813,6 +813,9 @@ def _advance_search(plan: Plan, history: _History) -> Plan:
         return replace(plan, stage=_Stage.RECHECK, parts=())
     if runs := _search_starts(plan, history):
         return replace(plan, action=runs[0])
+    if any(not _green_on_base(plan, history, part) for part in plan.parts):
+        # A row waits for an ancestor that is not decided: the parts publish one at a time, as before.
+        return replace(plan, sequential=True)
     run = _run(plan, Purpose.BISECT, pending)
     gate = _gate(plan, history, run)
     if isinstance(gate, Run):
@@ -821,6 +824,12 @@ def _advance_search(plan: Plan, history: _History) -> Plan:
         return _offer(plan, run, gate)
     # The good rows fail together: publish the green parts one at a time, each on the tip before it.
     return replace(plan, sequential=True)
+
+
+def _green_on_base(plan: Plan, history: _History, part: tuple[str, ...]) -> bool:
+    rows = tuple(row for row in part if row in _pending(plan))
+    gate = _gate(plan, history, _run(plan, Purpose.BISECT, rows))
+    return isinstance(gate, _Observation) and gate.gate.green and history.executed(gate)
 
 
 def _settle(plan: Plan, history: _History, *, decide: bool) -> Plan:
@@ -843,10 +852,11 @@ def _settle(plan: Plan, history: _History, *, decide: bool) -> Plan:
         if len(rows) != 1:
             work[:0] = _split(rows)
             continue
-        if not decide:
+        row, = rows
+        if not decide or run.rows != rows and not isinstance(gate, MergeConflict):
+            # The row waits for main, or for the decision of a pending ancestor in its run.
             kept.append(rows)
             continue
-        row, = rows
         decision = _row_decision(plan, history, row, run, gate)
         if decision is None:
             return replace(plan, parts=(*kept, rows, *work), hold=Hold.UNSETTLED)

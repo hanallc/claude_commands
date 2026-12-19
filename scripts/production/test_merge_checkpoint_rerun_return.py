@@ -179,13 +179,15 @@ subprocess.run(["git", "commit", "-m", "Format the part"], check=True, timeout=T
             with land_queue.edited() as items:
                 items[-1].update(destination="example", branch="production")
         save_outcome = merge_group_record.GroupRecord.set_outcome
+        returned: list[str] = []
 
         def stop_after_the_first_return(group: merge_group_record.GroupRecord, row: land_queue.BatchCommit,
                                         outcome: merge_bisect.Outcome,
                                         **changes: Unpack[merge_group_record._MemberUpdate],  # pyright: ignore[reportPrivateUsage]
                                         ) -> merge_group_record.GroupRecord:
             updated = save_outcome(group, row, outcome, **changes)
-            if row.commit == alpha.commit and outcome is merge_bisect.Outcome.SENT_BACK:
+            if outcome is merge_bisect.Outcome.SENT_BACK:
+                returned.append(row.commit)
                 raise Killed()
             return updated
 
@@ -198,26 +200,30 @@ subprocess.run(["git", "commit", "-m", "Format the part"], check=True, timeout=T
                 with self.assertRaises(Killed):
                     _ = self.batch(alpha, beta)
             interrupted = self.group()
-            self.assertIs(interrupted.members[0].outcome, merge_bisect.Outcome.SENT_BACK)
-            self.assertIs(interrupted.members[1].outcome, merge_bisect.Outcome.PENDING)
+            # Each row is decided by its own runs, so either row can go back first (List 2714).
+            first, = returned
+            second, second_name = (beta, "beta") if first == alpha.commit else (alpha, "alpha")
+            self.assertEqual({member.row.commit: member.outcome for member in interrupted.members},
+                             {first: merge_bisect.Outcome.SENT_BACK, second.commit: merge_bisect.Outcome.PENDING})
             self.assertIsNone(interrupted.hold)
             with patch.dict("os.environ", {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
                 rows = land_queue.read_items()
             assert not isinstance(rows, land_queue.NoLine)
             row, approved = rows
             self.assertEqual(row["label"], "queued batch")
-            self.assertEqual(approved["commits"], [beta.commit])
+            self.assertEqual(approved["commits"], [second.commit])
             self.assertEqual(approved.get("claimed_by"), interrupted.group_id)
             self.assertEqual(Path(row["batch"]).read_text(encoding="utf-8"), contents)
             previous_calls = len(self.gates)
-            result = self._resume_batch(beta)
+            result = self._resume_batch(second)
 
         self.assertEqual(result.returncode, 1, self.last_batch_output)
         recovered = self.group()
         self.assertEqual(recovered.group_id, interrupted.group_id)
-        # The resume keeps the ledger and does not test alpha again. Plain halving tests beta alone after alpha.
+        # The resume keeps the ledger and does not test the returned row again.
         self.assertEqual(recovered.ledger[:len(interrupted.ledger)], interrupted.ledger)
-        self.assertTrue(all(call.present == frozenset({"beta"}) for call in self.gates[previous_calls:]), self.gates[previous_calls:])
+        self.assertTrue(all(call.present == frozenset({second_name}) for call in self.gates[previous_calls:]),
+                        self.gates[previous_calls:])
         self.outcomes(alpha=merge_bisect.Outcome.SENT_BACK, beta=merge_bisect.Outcome.SENT_BACK)
         with patch.dict("os.environ", {"GATE_STATE_DIR": self.env["GATE_STATE_DIR"]}):
             self.assertEqual(land_queue.read_items(), [row])
@@ -226,26 +232,32 @@ subprocess.run(["git", "commit", "-m", "Format the part"], check=True, timeout=T
         rows = self._three_rows()
         first_tip: list[str] = []
 
+        def verdict(call: group_tests.GroupGateCall) -> tuple[int, str]:
+            # alpha and delta are green alone but red together on the first main, so they publish one at a time.
+            if call.main == self.start and {"alpha", "delta"} <= call.present and "beta" not in call.present:
+                return self.red(group_tests.GROUP_Y)
+            return self._verdict(call)
+
         def stop_between_parts(call: group_tests.GroupGateCall) -> tuple[int, str]:
             if call.main != self.start and "delta" in call.present:
                 first_tip.append(call.main)
                 self.assertEqual(call.promoted, call.main)
                 raise Killed()
-            return self._verdict(call)
+            return verdict(call)
 
         with self.gate(stop_between_parts), self.assertRaises(Killed):
             _ = self.batch(*rows)
-        # delta is green on main in the first level and merges first. Both later runs of the level stop.
+        # alpha merges first. The run of delta on the new tip stops.
         (published,) = set(first_tip)
         one_entry, = self.entries()
-        self.assertEqual(one_entry[0], rows[2].item)
+        self.assertEqual(one_entry[0], rows[0].item)
         interrupted = self.group()
-        with self.gate(self._verdict):
+        with self.gate(verdict):
             result = self._resume_batch()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         group = self.group()
         self.assertEqual(group.group_id, interrupted.group_id)
-        self.assertEqual(group.members[-1].published_tip, published)
+        self.assertEqual(group.members[0].published_tip, published)
         self._check_completed(rows)
 
     def test_group_completes_after_the_push_succeeds_and_promotion_fails(self) -> None:

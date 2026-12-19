@@ -349,18 +349,15 @@ class MergeBisectTests(unittest.TestCase):
         fixture = _GateTable(("A", "B"), table={
             (_MAIN, ("A", "B")): (_Gate(both),),
             (_MAIN, ("B",)): (_Gate(both),),
-            ("published-A", ("B",)): (_Gate(both),),
         })
         plan = fixture.start()
         self.assertEqual(plan.scope, _SCOPE)
         plan = fixture.observe(plan, self._run(plan, bisect.Purpose.MAIN, _MAIN, ()))
         plan = fixture.observe(plan, self._run(plan, bisect.Purpose.BISECT, _MAIN, ("A",)))
         self.assertEqual({entry.command for entry in plan.ledger if entry.rows == ("A",)}, {_TEST})
-        action = self._publication(plan, "M+A", ("A",))
-        plan = fixture.publish(plan, action, tip="published-A")
-        _ = self._run(plan, bisect.Purpose.BISECT, "published-A", ("B",))
         plan = fixture.finish(plan)
         self._outcomes(plan, A=bisect.Outcome.MERGED, B=bisect.Outcome.SENT_BACK)
+        self.assertEqual([action.rows for action in fixture.publications], [("A",)])
 
     def test_main_holds_before_a_part_runs(self) -> None:
         fixture = _GateTable(("A", "B"), table={
@@ -374,7 +371,8 @@ class MergeBisectTests(unittest.TestCase):
         self.assertIn("X", self._file_names(plan))
         self.assertEqual({entry.command for entry in plan.ledger if not entry.rows}, {_SECOND})
 
-    def test_first_half_publishes_before_the_second_half_stops(self) -> None:
+    def test_halves_green_alone_publish_in_order_and_a_stop_holds_the_rest(self) -> None:
+        # Both halves are green alone but the two rows were red together: they publish one at a time (List 2714).
         fixture = _GateTable(("A", "B"), table={
             (_MAIN, ("A", "B")): (_red("X"),),
             ("M+A", ("B",)): (_STOP,),
@@ -383,6 +381,7 @@ class MergeBisectTests(unittest.TestCase):
         self.assertEqual(fixture.actions, [
             bisect.Run(bisect.Purpose.MAIN, _MAIN, ()),
             bisect.Run(bisect.Purpose.BISECT, _MAIN, ("A",)),
+            bisect.Run(bisect.Purpose.BISECT, _MAIN, ("B",)),
             fixture.publications[0],
             bisect.Run(bisect.Purpose.BISECT, "M+A", ("B",)),
         ])
@@ -463,7 +462,8 @@ class MergeBisectTests(unittest.TestCase):
                     self.assertIsNone(bisect.next_action(plan))
                     self._outcomes(plan, A=bisect.Outcome.PENDING, B=bisect.Outcome.PENDING)
                 else:
-                    _ = self._publication(plan, "M+A", ("A",))
+                    # A green part waits for the other part; the good rows publish together (List 2714).
+                    _ = self._run(plan, bisect.Purpose.BISECT, _MAIN, ("B",))
 
     def test_group_failure_rechecks_a_returned_row_with_an_independent_merged_row(self) -> None:
         fixture = _GateTable(("A", "B"), bad={"A": "X"}, table={
@@ -484,10 +484,10 @@ class MergeBisectTests(unittest.TestCase):
 
     def test_recheck_of_a_red_part_keeps_its_original_base(self) -> None:
         fixture = _GateTable(("A", "D", "B", "C"), bad={"D": "X"}, table={
-            ("M+A", ("B", "C")): (_red("X"), _GREEN),
+            (_MAIN, ("B", "C")): (_red("X"), _GREEN),
         })
         plan = fixture.finish(fixture.start())
-        self.assertIn(bisect.Run(bisect.Purpose.RECHECK, "M+A", ("B", "C")),
+        self.assertIn(bisect.Run(bisect.Purpose.RECHECK, _MAIN, ("B", "C")),
                       fixture.runs_for(bisect.Purpose.RECHECK))
         self.assertEqual(self._states(plan, "X", rows=("B", "C")), {"INTERMITTENT"})
         self._outcomes(plan, D=bisect.Outcome.SENT_BACK, A=bisect.Outcome.MERGED,
@@ -499,7 +499,7 @@ class MergeBisectTests(unittest.TestCase):
         plan = fixture.observe(plan, self._run(plan, bisect.Purpose.MAIN, _MAIN, ()))
         _ = self._run(plan, bisect.Purpose.BISECT, _MAIN, ("A", "D"))
         plan = fixture.finish(plan)
-        self.assertEqual([action.rows for action in fixture.publications], [("A",), ("B",)])
+        self.assertEqual([action.rows for action in fixture.publications], [("A", "B")])
         self._outcomes(plan, A=bisect.Outcome.MERGED, D=bisect.Outcome.SENT_BACK, B=bisect.Outcome.MERGED)
 
     def test_sort_places_an_ancestor_before_its_descendant(self) -> None:
@@ -687,7 +687,8 @@ class MergeBisectTests(unittest.TestCase):
         plan = fixture.finish(moved)
         self.assertEqual([(record.run.purpose, record.run.rows) for record in fixture.runs[boundary:]],
                          [(bisect.Purpose.MAIN, ()), (bisect.Purpose.BISECT, ("A",)),
-                          (bisect.Purpose.BISECT, ("A",)), (bisect.Purpose.BISECT, ("B", "C", "D"))])
+                          (bisect.Purpose.BISECT, ("A",)), (bisect.Purpose.BISECT, ("B",)),
+                          (bisect.Purpose.BISECT, ("C", "D")), (bisect.Purpose.BISECT, ("B", "C", "D"))])
         self._outcomes(plan, A=bisect.Outcome.SENT_BACK, B=bisect.Outcome.MERGED, C=bisect.Outcome.MERGED,
                        D=bisect.Outcome.MERGED)
 
@@ -767,6 +768,7 @@ class MergeBisectTests(unittest.TestCase):
         plan = fixture.start()
         plan = fixture.observe(plan, self._run(plan, bisect.Purpose.MAIN, _MAIN, ()))
         plan = fixture.observe(plan, self._run(plan, bisect.Purpose.BISECT, _MAIN, ("A",)))
+        plan = fixture.observe(plan, self._run(plan, bisect.Purpose.BISECT, _MAIN, ("B",)))
         _ = self._publication(plan, "M+A", ("A",))
         old_ledger = plan.ledger
         boundary = len(fixture.actions)
@@ -980,9 +982,10 @@ class MergeBisectTests(unittest.TestCase):
                 self.assertEqual(fixture.actions[0], bisect.Run(bisect.Purpose.MAIN, _MAIN, ()))
                 expected = {row: bisect.Outcome.SENT_BACK if row in bad else bisect.Outcome.MERGED for row in rows}
                 self._outcomes(plan, **expected)
-                # Each bad row costs one halving per level, one second run alone and one run of the rows after it.
+                # Both halves of each red part run at once: two runs per level for each bad row, its second run
+                # alone, and one run of all good rows (List 2714).
                 self.assertLessEqual(len(fixture.runs_for(bisect.Purpose.BISECT)),
-                                     count * (math.ceil(math.log2(size)) + 2))
+                                     count * (2 * math.ceil(math.log2(size)) + 1) + 1)
                 self._no_extra_attempts(fixture)
                 self.assertFalse(any(run.purpose is bisect.Purpose.BISECT and run.rows == rows
                                      and run.base_commit == _MAIN for run in (record.run for record in fixture.runs)))

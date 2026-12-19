@@ -4936,45 +4936,48 @@ def _run_group_search(batch: _GroupBatch, group: merge_group_record.GroupRecord,
             future = executor.submit(copy_context().run, _run_search_tree, checkout, plan, run, scope, commands, log)
             live[future] = _SearchRun(run, slot, log, attempt)
 
-        while True:
-            plan = group.plan
-            assert plan is not None
-            if not moved:
-                running = {entry.run for entry in live.values()}
-                for run in merge_bisect.search_runs(plan):
-                    if len(live) < limit and run not in running:
-                        start(run, 1)
-            if not live:
-                break
-            done, _ = wait(live, return_when=FIRST_COMPLETED)
-            for future in done:
-                entry = live.pop(future)
+        with cancellation.deferred_stops():
+            while True:
+                cancellation.check()
                 plan = group.plan
                 assert plan is not None
-                try:
-                    result = future.result()
-                except (checkpoint_gate.Stop, OSError, ValueError) as error:
-                    print(f"A search run of {len(entry.run.rows)} rows stopped: {error}", file=sys.stderr)
-                    result = _group_no_verdict(str(error))
-                wanted = not moved and entry.run in merge_bisect.search_runs(plan)
-                if wanted and isinstance(result, merge_bisect.GateResult) and not result.complete and entry.attempt == 1:
-                    # A run with no verdict runs once more before the planner holds on it.
-                    start(entry.run, 2)
-                    continue
-                if not wanted:
-                    with suppress(FileNotFoundError):
-                        entry.log.unlink()
-                    continue
-                group = _record_search_result(batch, group, entry, result)
-                plan = group.plan
-                assert plan is not None
-                if _search_returns_due(group, plan):
+                if not moved:
+                    running = {entry.run for entry in live.values()}
+                    for run in merge_bisect.search_runs(plan):
+                        cancellation.check()
+                        if len(live) < limit and run not in running:
+                            start(run, 1)
+                if not live:
+                    break
+                done, _ = cancellation.interruptible(lambda: wait(live, return_when=FIRST_COMPLETED))
+                for future in done:
+                    cancellation.check()
+                    entry = live.pop(future)
+                    plan = group.plan
+                    assert plan is not None
                     try:
-                        with main_push_lock.main_push_lock(batch.production.checkout, "merge_checkpoint.return"):
-                            group = _return_group_decisions(batch, group)
-                    except _GroupBaseMoved:
-                        moved = True
-            cancellation.check()
+                        result = future.result()
+                    except (checkpoint_gate.Stop, OSError, ValueError) as error:
+                        print(f"A search run of {len(entry.run.rows)} rows stopped: {error}", file=sys.stderr)
+                        result = _group_no_verdict(str(error))
+                    wanted = not moved and entry.run in merge_bisect.search_runs(plan)
+                    if wanted and isinstance(result, merge_bisect.GateResult) and not result.complete and entry.attempt == 1:
+                        # A run with no verdict runs once more before the planner holds on it.
+                        start(entry.run, 2)
+                        continue
+                    if not wanted:
+                        with suppress(FileNotFoundError):
+                            entry.log.unlink()
+                        continue
+                    group = _record_search_result(batch, group, entry, result)
+                    plan = group.plan
+                    assert plan is not None
+                    if _search_returns_due(group, plan):
+                        try:
+                            with main_push_lock.main_push_lock(batch.production.checkout, "merge_checkpoint.return"):
+                                group = _return_group_decisions(batch, group)
+                        except _GroupBaseMoved:
+                            moved = True
     if moved:
         group = merge_group_record.load(group.group_id)
         upstream = fetch_gate_base(batch.production, "return")
