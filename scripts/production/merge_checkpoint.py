@@ -32,7 +32,7 @@ import tempfile
 import time
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout, suppress
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -4849,12 +4849,8 @@ def _group_gate_ref(run_id: str) -> str:
     return f"refs/checkpoint-groups/{run_id}"
 
 
-type _LevelResult = tuple[merge_bisect.Run, merge_bisect.GateResult | merge_bisect.MergeConflict, Path]
-type _LevelRun = tuple[merge_bisect.Run, Future[merge_bisect.GateResult | merge_bisect.MergeConflict], Path]
-
-
-def _level_checkout(batch: _GroupBatch, slot: int, base: str) -> Path:
-    """Give the retained private checkout of one other run of a level, beside the gate checkout."""
+def _search_checkout(batch: _GroupBatch, slot: int, base: str) -> Path:
+    """Give the retained private checkout of one search slot, beside the gate checkout."""
     gate_checkout = batch.production.checkout
     path = gate_checkout.with_name(f"{gate_checkout.name}-level{slot}")
     if not path.exists():
@@ -4862,15 +4858,15 @@ def _level_checkout(batch: _GroupBatch, slot: int, base: str) -> Path:
             path, batch.production.showrunner.checkout,
             build_folders.DetachedWorktreeCommit(base, f"checkpoint-gate-level:{os.urandom(16).hex()}"),
             allow_empty=True))
-    # A level run that stopped can leave a merge or changed files. The checkout holds nothing else.
+    # A search run that stopped can leave a merge or changed files. The checkout holds nothing else.
     _ = git(path, "merge", "--abort")
-    _ = good(git(path, "reset", "-q", "--hard"), "level checkout")
+    _ = good(git(path, "reset", "-q", "--hard"), "search checkout")
     return path
 
 
-def _run_level_tree(checkout: Path, plan: merge_bisect.Plan, run: merge_bisect.Run, scope: frozenset[str],
+def _run_search_tree(checkout: Path, plan: merge_bisect.Plan, run: merge_bisect.Run, scope: frozenset[str],
                     commands: tuple[tuple[str, ...], ...], log: Path) -> merge_bisect.GateResult | merge_bisect.MergeConflict:
-    """Build and test one other run of the level in its own private checkout."""
+    """Build and test one search run in its own private checkout."""
     def authorize(_tip: str, tree: str, selected: tuple[merge_bisect.CommandId, ...]) -> bool:
         return all(merge_bisect.command_attempts(plan, tree, command) < 2 for command in selected)
 
@@ -4878,39 +4874,112 @@ def _run_level_tree(checkout: Path, plan: merge_bisect.Plan, run: merge_bisect.R
                     authorize=authorize)
 
 
-def _start_level(batch: _GroupBatch, group: merge_group_record.GroupRecord, plan: merge_bisect.Plan,
-                 scope: frozenset[str], commands: tuple[tuple[str, ...], ...], executor: ThreadPoolExecutor
-                 ) -> list[_LevelRun]:
-    """Start the other runs of the level, so each level runs at the same time (List 3025)."""
-    others = merge_bisect.level_runs(plan)[1:]
-    if not others:
-        return []
-    first = int(merge_bisect.next_run_id(plan).rsplit("/s", 1)[1])
-    started: list[_LevelRun] = []
-    for offset, run in enumerate(others, 1):
-        log = _group_log(group, group.evidence_id(f"{plan.group_id}/s{first + offset}"))
-        try:
-            checkout = _level_checkout(batch, offset, run.base_commit)
-        except (checkpoint_gate.Stop, OSError, ValueError) as error:
-            print(f"The level checkout {offset} did not open: {error}", file=sys.stderr)
-            continue
-        future = executor.submit(copy_context().run, _run_level_tree, checkout, plan, run, scope, commands, log)
-        started.append((run, future, log))
-    return started
+def _search_live_run_limit() -> int:
+    return conf.read_or_repository("merge_checkpoint", missing_keys_from_repository=True).whole("search_live_run_limit")
 
 
-def _level_results(started: list[_LevelRun]) -> list[_LevelResult]:
-    """Keep each other run that has a verdict. A run without one gives no evidence and runs again when needed."""
-    kept: list[_LevelResult] = []
-    for run, future, log in started:
-        try:
-            result = future.result()
-        except (checkpoint_gate.Stop, OSError, ValueError) as error:
-            print(f"A level run of {len(run.rows)} rows stopped: {error}", file=sys.stderr)
-            continue
-        if isinstance(result, merge_bisect.MergeConflict) or result.complete:
-            kept.append((run, result, log))
-    return kept
+@dataclass(frozen=True, slots=True)
+class _SearchRun:
+    run: merge_bisect.Run
+    slot: int
+    log: Path
+    attempt: int
+
+
+def _search_returns_due(group: merge_group_record.GroupRecord, plan: merge_bisect.Plan) -> bool:
+    return any(decision.outcome in (merge_bisect.Outcome.SENT_BACK, merge_bisect.Outcome.NEEDS_REBASE,
+                                    merge_bisect.Outcome.HELD_WITH_ANCESTOR)
+               and any(member.outcome is merge_bisect.Outcome.PENDING
+                       for member in group.members_for_run_rows((decision.row,))) for decision in plan.decided)
+
+
+def _record_search_result(batch: _GroupBatch, group: merge_group_record.GroupRecord, live: _SearchRun,
+                          result: merge_bisect.GateResult | merge_bisect.MergeConflict) -> merge_group_record.GroupRecord:
+    """Save one search result with its log and commit ref, then let the planner act on it at once."""
+    plan = group.plan
+    assert plan is not None
+    run_id = group.evidence_id(merge_bisect.next_run_id(plan))
+    if live.log != (final_log := _group_log(group, run_id)) and live.log.is_file():
+        _ = live.log.replace(final_log)
+    evidence = group.evidence
+    required = group.required_failure_items
+    if isinstance(result, merge_bisect.GateResult):
+        if result.commit:
+            _ = good(git(batch.production.checkout, "update-ref", _group_gate_ref(run_id), result.commit), "batch")
+        evidence = (*evidence, merge_group_record.Evidence(run_id, live.run.base_commit, live.run.purpose, result))
+        if live.run.purpose is merge_bisect.Purpose.MAIN:
+            required = (*required, *(merge_group_record.FailureKey(run_id, result.tree, command, name)
+                                     for command, verdict in result.results.items()
+                                     if isinstance(verdict, merge_bisect.Failed) for name in sorted(verdict.names)))
+    return group.update(plan=merge_bisect.observe_search(plan, live.run, result), evidence=evidence,
+                        required_failure_items=required)
+
+
+def _run_group_search(batch: _GroupBatch, group: merge_group_record.GroupRecord, scope: frozenset[str],
+                      commands: tuple[tuple[str, ...], ...]) -> merge_group_record.GroupRecord:
+    """Run every search run that can start, and act on each result when it arrives (List 2714).
+
+    No run waits for other runs: a red part splits at once and its halves start when a slot is free. A change that
+    the planner decides goes back to its owner before the next result. A run that the search no longer needs
+    runs to its end, and its result is dropped.
+    """
+    limit = _search_live_run_limit()
+    live: dict[Future[merge_bisect.GateResult | merge_bisect.MergeConflict], _SearchRun] = {}
+    moved = False
+    with ThreadPoolExecutor(max_workers=limit, thread_name_prefix="search") as executor:
+        def start(run: merge_bisect.Run, attempt: int) -> None:
+            plan = group.plan
+            assert plan is not None
+            slot = min(set(range(1, limit + 1)).difference(entry.slot for entry in live.values()))
+            log = _group_log(group, f"{group.evidence_id(merge_bisect.next_run_id(plan))}-live{slot}")
+            checkout = _search_checkout(batch, slot, run.base_commit)
+            future = executor.submit(copy_context().run, _run_search_tree, checkout, plan, run, scope, commands, log)
+            live[future] = _SearchRun(run, slot, log, attempt)
+
+        while True:
+            plan = group.plan
+            assert plan is not None
+            if not moved:
+                running = {entry.run for entry in live.values()}
+                for run in merge_bisect.search_runs(plan):
+                    if len(live) < limit and run not in running:
+                        start(run, 1)
+            if not live:
+                break
+            done, _ = wait(live, return_when=FIRST_COMPLETED)
+            for future in done:
+                entry = live.pop(future)
+                plan = group.plan
+                assert plan is not None
+                try:
+                    result = future.result()
+                except (checkpoint_gate.Stop, OSError, ValueError) as error:
+                    print(f"A search run of {len(entry.run.rows)} rows stopped: {error}", file=sys.stderr)
+                    result = _group_no_verdict(str(error))
+                wanted = not moved and entry.run in merge_bisect.search_runs(plan)
+                if wanted and isinstance(result, merge_bisect.GateResult) and not result.complete and entry.attempt == 1:
+                    # A run with no verdict runs once more before the planner holds on it.
+                    start(entry.run, 2)
+                    continue
+                if not wanted:
+                    with suppress(FileNotFoundError):
+                        entry.log.unlink()
+                    continue
+                group = _record_search_result(batch, group, entry, result)
+                plan = group.plan
+                assert plan is not None
+                if _search_returns_due(group, plan):
+                    try:
+                        with main_push_lock.main_push_lock(batch.production.checkout, "merge_checkpoint.return"):
+                            group = _return_group_decisions(batch, group)
+                    except _GroupBaseMoved:
+                        moved = True
+            cancellation.check()
+    if moved:
+        group = merge_group_record.load(group.group_id)
+        upstream = fetch_gate_base(batch.production, "return")
+        return _resume_group_base(batch, group, upstream, _group_main(batch.production))
+    return group.begin(merge_group_record.Step.PLANNING)
 
 
 def _run_group_gate(batch: _GroupBatch, group: merge_group_record.GroupRecord) -> merge_group_record.GroupRecord:
@@ -4926,7 +4995,6 @@ def _run_group_gate(batch: _GroupBatch, group: merge_group_record.GroupRecord) -
     formatted = _group_validation_tip(checkout, group, run_id, run)
     authorization: list[merge_bisect.GateToRun | merge_bisect.Plan] = []
     refusal = None
-    level: list[_LevelResult] = []
     if saved is not None and group.resume_action() is merge_group_record.ResumeAction.USE_GATE_RESULT:
         if plan is not None and group.evidence_id(merge_bisect.next_run_id(plan)) != run_id:
             return group.begin(merge_group_record.Step.PLANNING)
@@ -4984,9 +5052,16 @@ def _run_group_gate(batch: _GroupBatch, group: merge_group_record.GroupRecord) -
                 items[request.commit] = _checkpoint_item(request)
             return items[request.commit]
 
+        if plan is not None and not formatted and merge_bisect.searching(plan) and not _initial_gate_needs_verdict(plan, run):
+            with ExitStack() as waits:
+                with cancellation.deferred_stops():
+                    for request in batch.pending(group):
+                        cancellation.check()
+                        if request in gate_rows:
+                            _ = waits.enter_context(gate_wait(request.unit.worktree, request.phase,
+                                                             request.unit.name, request.commit))
+                return _run_group_search(batch, group, paths, commands)
         with ExitStack() as waits:
-            executor = waits.enter_context(ThreadPoolExecutor(max_workers=2, thread_name_prefix="level"))
-            started = _start_level(batch, group, plan, paths, commands, executor) if plan is not None and not formatted else []
             with cancellation.deferred_stops():
                 for request in by_commit.values():
                     cancellation.check()
@@ -5008,7 +5083,6 @@ def _run_group_gate(batch: _GroupBatch, group: merge_group_record.GroupRecord) -
                         _ = output.write(f"{detail}\n")
                     refusal = merge_group_record.InputRefusal(error.row, detail, run_id)
                     result = _group_no_verdict(detail)
-            level = _level_results(started)
 
     checked = authorization[0] if authorization else run
     if isinstance(checked, merge_bisect.Plan):
@@ -5025,29 +5099,11 @@ def _run_group_gate(batch: _GroupBatch, group: merge_group_record.GroupRecord) -
                                      for command, verdict in result.results.items()
                                      if isinstance(verdict, merge_bisect.Failed) for name in sorted(verdict.names)))
 
-    if plan is not None and level and refusal is None and not (
-            _initial_gate_needs_verdict(plan, run) and isinstance(result, merge_bisect.GateResult) and result.green):
-        first = int(merge_bisect.next_run_id(plan).rsplit("/s", 1)[1])
-        for offset, (other, other_result, other_log) in enumerate(level, 1):
-            other_id = group.evidence_id(f"{plan.group_id}/s{first + offset}")
-            if other_log != (final_log := _group_log(group, other_id)) and other_log.is_file():
-                _ = other_log.replace(final_log)
-            if isinstance(other_result, merge_bisect.GateResult):
-                if other_result.commit:
-                    _ = good(git(checkout, "update-ref", _group_gate_ref(other_id), other_result.commit), "batch")
-                evidence = (*evidence, merge_group_record.Evidence(other_id, other.base_commit, other.purpose, other_result))
-    else:
-        level = []
-
     if plan is None:
         next_plan = group.start_plan(result, subset_run_limit=_subset_run_limit())
     elif (formatted or _initial_gate_needs_verdict(plan, run)) and isinstance(result, merge_bisect.GateResult) and result.green:
         next_plan = merge_bisect._record_gate(plan, run, result)  # pyright: ignore[reportPrivateUsage]
         next_plan = replace(next_plan, action=merge_bisect.Publish(run.rows, result.commit))
-    elif level:
-        # The planner records the first run and the other runs of the level in order, then plans once.
-        next_plan = merge_bisect.observe_level(plan, [(checked, result),
-                                                      *((other, other_result) for other, other_result, _ in level)])
     else:
         next_plan = merge_bisect.observe(plan, checked, result)
     if refusal is not None:

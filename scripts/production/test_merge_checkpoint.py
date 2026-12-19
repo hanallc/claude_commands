@@ -71,6 +71,22 @@ class ParentProductionTests(unittest.TestCase):
             self.assertEqual(submitted[1], list(verify))
             self.assertEqual(cast(dict[str, str], run.call_args_list[1].kwargs["env"])[placement.MERGE_TEST_RUN_ENV], "1")
 
+    def test_every_command_of_a_merge_test_marks_its_queued_steps(self) -> None:
+        # A plain cargo or unittest command is a merge test too: its queued steps go first (List 2714).
+        with tempfile.TemporaryDirectory(dir=os.environ["ZONE_STATE"]) as temporary:
+            folder = Path(temporary).resolve()
+            production = production_doc.ProductionDocument(folder / "production.md", "fixture", "merge", folder,
+                folder / "production.log", ZoneInfo("UTC"))
+            commands = (("cargo", "nextest", "run"), ("scripts/lib/py", "-m", "unittest", "scripts.fixture"))
+            result = subprocess.CompletedProcess(commands[0], 0, "", "")
+            with mock.patch.object(subprocess, "run", return_value=result) as run:
+                _ = merge_checkpoint.run_checkpoint_tests(production, (), commands, frozenset(), frozenset(),
+                    folder / "test.log", "fixture-tip", "fixture-base", checkpoint="fixture-tip",
+                    base_tip="")
+            self.assertEqual([cast(list[str], call.args[0]) for call in run.call_args_list], [list(command) for command in commands])
+            for call in run.call_args_list:
+                self.assertEqual(cast(dict[str, str], call.kwargs["env"])[placement.MERGE_TEST_RUN_ENV], "1")
+
     def test_rust_merge_test_ranks_ahead_of_an_older_step(self) -> None:
         with AdmissionFixture() as fixture:
             folder = fixture.root

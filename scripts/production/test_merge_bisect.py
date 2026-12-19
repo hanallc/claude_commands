@@ -150,25 +150,31 @@ class _GateTable:
                     return plan
         raise AssertionError("The planner did not stop.")
 
-    def finish_levels(self, plan: bisect.Plan) -> tuple[bisect.Plan, list[tuple[bisect.Run, ...]]]:
-        """Run each level at once, and return the final plan and the runs of each level."""
-        levels: list[tuple[bisect.Run, ...]] = []
-        for _ in range(256):
+    def finish_search(self, plan: bisect.Plan) -> tuple[bisect.Plan, list[tuple[bisect.Run, ...]], int]:
+        """Start each run the search allows at once and record the oldest live run first.
+
+        Give the final plan, the runs that started together after each result, and the most runs live at once.
+        """
+        live: list[bisect.Run] = []
+        starts: list[tuple[bisect.Run, ...]] = []
+        most = 0
+        for _ in range(512):
             match bisect.next_action(plan):
                 case bisect.Run():
-                    level = bisect.level_runs(plan)
-                    observed: list[tuple[bisect.Run, bisect.GateResult | bisect.MergeConflict]] = []
-                    for run in level:
-                        gate = self.result_for(run)
-                        self._record_execution(run, gate)
-                        self.runs.append(_RunRecord(run, gate))
-                        observed.append((run, gate))
-                    levels.append(level)
-                    plan = bisect.observe_level(plan, observed)
+                    new = tuple(run for run in bisect.search_runs(plan) if run not in live)
+                    if new:
+                        starts.append(new)
+                        live.extend(new)
+                    most = max(most, len(live))
+                    run = live.pop(0)
+                    gate = self.result_for(run)
+                    self._record_execution(run, gate)
+                    self.runs.append(_RunRecord(run, gate))
+                    plan = bisect.observe_search(plan, run, gate)
                 case bisect.Publish() as action:
                     plan = self.publish(plan, action)
                 case None:
-                    return plan, levels
+                    return plan, starts, most
         raise AssertionError("The planner did not stop.")
 
     def runs_for(self, purpose: bisect.Purpose) -> list[bisect.Run]:
@@ -261,36 +267,57 @@ class MergeBisectTests(unittest.TestCase):
         # List 3025: nate asked that main, the first half and the second half run at the same time.
         fixture = _GateTable(("A", "B", "C", "D"), bad={"A": "X"})
         plan = fixture.start()
-        self.assertEqual(bisect.level_runs(plan), (bisect.Run(bisect.Purpose.MAIN, _MAIN, ()),
-                                                   bisect.Run(bisect.Purpose.BISECT, _MAIN, ("A", "B")),
-                                                   bisect.Run(bisect.Purpose.BISECT, _MAIN, ("C", "D"))))
+        self.assertEqual(bisect.search_runs(plan), (bisect.Run(bisect.Purpose.MAIN, _MAIN, ()),
+                                                    bisect.Run(bisect.Purpose.BISECT, _MAIN, ("A", "B")),
+                                                    bisect.Run(bisect.Purpose.BISECT, _MAIN, ("C", "D"))))
 
-    def test_each_level_runs_both_halves_at_once_and_a_green_half_publishes_first(self) -> None:
+    def test_a_red_part_splits_at_once_and_the_good_rows_publish_together(self) -> None:
+        # List 2714: no run waits for another; a red part splits when its result comes; all good rows merge in one run.
         rows = tuple(f"R{index:02d}" for index in range(16))
         fixture = _GateTable(rows, bad={"R00": "X"})
-        plan, levels = fixture.finish_levels(fixture.start())
-        self.assertEqual([tuple(len(run.rows) for run in level) for level in levels],
-                         [(0, 8, 8), (4, 4), (2, 2), (1, 1), (1,)])
-        self.assertEqual([action.rows for action in fixture.publications],
-                         [rows[8:], rows[4:8], rows[2:4], rows[1:2]])
+        plan, starts, _ = fixture.finish_search(fixture.start())
+        self.assertEqual([tuple(len(run.rows) for run in start) for start in starts],
+                         [(0, 8, 8), (4, 4), (2, 2), (1, 1), (1,), (15,)])
+        self.assertEqual([action.rows for action in fixture.publications], [rows[1:]])
         self._outcomes(plan, R00=bisect.Outcome.SENT_BACK, **dict.fromkeys(rows[1:], bisect.Outcome.MERGED))
         self._no_extra_attempts(fixture)
 
-    def test_a_red_half_splits_at_once_when_the_other_half_publishes(self) -> None:
+    def test_two_bad_rows_are_searched_at_the_same_time(self) -> None:
         rows = tuple(f"R{index:02d}" for index in range(8))
-        fixture = _GateTable(rows, bad={"R07": "X"})
-        plan, levels = fixture.finish_levels(fixture.start())
-        self.assertEqual([tuple(run.rows for run in level if run.rows) for level in levels],
-                         [(rows[:4], rows[4:]), (rows[4:6], rows[6:]), (rows[6:7], rows[7:]), (rows[7:],)])
-        self._outcomes(plan, R07=bisect.Outcome.SENT_BACK, **dict.fromkeys(rows[:7], bisect.Outcome.MERGED))
+        fixture = _GateTable(rows, bad={"R01": "X", "R06": "Y"})
+        plan, starts, most = fixture.finish_search(fixture.start())
+        self.assertEqual([tuple(len(run.rows) for run in start) for start in starts],
+                         [(0, 4, 4), (2, 2), (2, 2), (1, 1), (1, 1), (1,), (1,), (6,)])
+        self.assertEqual(most, 5)
+        self.assertEqual([action.rows for action in fixture.publications],
+                         [tuple(row for row in rows if row not in ("R01", "R06"))])
+        self._outcomes(plan, R01=bisect.Outcome.SENT_BACK, R06=bisect.Outcome.SENT_BACK,
+                       **{row: bisect.Outcome.MERGED for row in rows if row not in ("R01", "R06")})
         self._no_extra_attempts(fixture)
 
-    def test_level_results_must_match_the_level(self) -> None:
+    def test_a_red_row_waits_for_green_main_before_it_goes_back(self) -> None:
+        fixture = _GateTable(("A", "B"), bad={"A": "X"})
+        plan = fixture.start()
+        main, first, _ = bisect.search_runs(plan)
+        for _ in range(2):
+            plan = bisect.observe_search(plan, first, fixture.result_for(first))
+            fixture.tries[_MAIN, first.rows] += 1
+            self._outcomes(plan, A=bisect.Outcome.PENDING, B=bisect.Outcome.PENDING)
+        plan = bisect.observe_search(plan, main, fixture.result_for(main))
+        self._outcomes(plan, A=bisect.Outcome.SENT_BACK, B=bisect.Outcome.PENDING)
+
+    def test_a_result_the_search_no_longer_needs_is_dropped(self) -> None:
         fixture = _GateTable(("A", "B", "C", "D"), bad={"A": "X"})
         plan = fixture.start()
         other = bisect.Run(bisect.Purpose.BISECT, _MAIN, ("B", "C"))
-        with self.assertRaises(ValueError):
-            _ = bisect.observe_level(plan, [(other, fixture.result_for(other))])
+        self.assertEqual(bisect.observe_search(plan, other, fixture.result_for(other)), plan)
+
+    def test_good_parts_that_fail_together_publish_one_at_a_time(self) -> None:
+        fixture = _GateTable(("A", "B"), table={(_MAIN, ("A", "B")): (_red("X"),), ("M+A", ("B",)): (_red("X"),)})
+        plan, _, _ = fixture.finish_search(fixture.start())
+        self.assertEqual([action.rows for action in fixture.publications], [("A",)])
+        self._outcomes(plan, A=bisect.Outcome.MERGED, B=bisect.Outcome.SENT_BACK)
+        self._no_extra_attempts(fixture)
 
     def test_an_input_refusal_returns_its_row_and_tests_the_rest_together(self) -> None:
         fixture = _GateTable(("A", "B", "C"), bad={"A": "X"})

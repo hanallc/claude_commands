@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from types import MappingProxyType
@@ -244,6 +244,8 @@ class Plan:
     subset_candidates_checked: int = 0
     # Rows whose red result is known without a run: the red part they were split from had a green first half.
     implied: tuple[str, ...] = ()
+    # The final run of the good rows was red: the green parts publish one at a time on the moving tip.
+    sequential: bool = False
 
     @property
     def stop(self) -> Hold:
@@ -322,19 +324,34 @@ def next_action(plan: Plan) -> Run | Publish | None:
     return plan.action
 
 
-def level_runs(plan: Plan) -> tuple[Run, ...]:
-    """Give the next run and each run of the same bisect level that can run at the same time.
+def searching(plan: Plan) -> bool:
+    """Tell whether the plan runs its search runs at the same time (List 2714)."""
+    return not plan.sequential and plan.stage in (_Stage.MAIN, _Stage.BISECT)
 
-    After the first red run, pinned main and both halves run at once. Each next level runs both halves of the red
-    part at once (List 3025). A green half on the current tip publishes first.
+
+def search_runs(plan: Plan) -> tuple[Run, ...]:
+    """Give each run of the search that can start now (List 2714).
+
+    The main check and each part with no result run at the same time. No run waits for another: a red part
+    splits when its result is recorded, and both halves can start at once. When every part is green, the one
+    run of all good rows is the only run.
     """
     action = next_action(plan)
-    if not isinstance(action, Run) or plan.stage not in (_Stage.MAIN, _Stage.BISECT):
-        return (action,) if isinstance(action, Run) else ()
-    history = _History(plan)
+    if not isinstance(action, Run):
+        return ()
+    if not searching(plan):
+        return (action,)
+    return _search_starts(plan, _History(plan)) or (action,)
+
+
+def _search_starts(plan: Plan, history: _History) -> tuple[Run, ...]:
+    runs: list[Run] = []
+    if plan.stage is _Stage.MAIN:
+        main = Run(Purpose.MAIN, plan.main_commit, ())
+        if _gate(plan, history, main, confirm=True) == main:
+            runs.append(main)
     pending = _pending(plan)
-    runs = [action]
-    for part in plan.parts[:2]:
+    for part in plan.parts:
         rows = tuple(row for row in part if row in pending)
         if not rows:
             continue
@@ -344,20 +361,17 @@ def level_runs(plan: Plan) -> tuple[Run, ...]:
     return tuple(runs)
 
 
-def observe_level(plan: Plan, observed: Sequence[tuple[Run | GateToRun, GateResult | MergeConflict]]) -> Plan:
-    """Record the results of the runs of one level, in level order, then plan the next action."""
-    level = level_runs(plan)
-    runs = [action.run if isinstance(action, GateToRun) else action for action, _ in observed]
-    if not runs or runs != [run for run in level if run in runs] or len(set(runs)) != len(runs):
-        raise ValueError("The results must match runs of the current level.")
-    for action, result in observed:
-        run = action.run if isinstance(action, GateToRun) else action
-        gate = result if isinstance(result, GateResult) else None
-        if isinstance(action, GateToRun) and (
-                gate is None or (gate.commit, gate.tree, gate.selected) != (action.commit, action.tree, action.selected)):
-            raise ValueError("The result must match the authorized gate.")
-        plan = _record(plan, run, result)
-    return _finish_run(plan)
+def observe_search(plan: Plan, run: Run, result: GateResult | MergeConflict) -> Plan:
+    """Record the result of one run of the search, then plan again at once (List 2714).
+
+    A result for a run the search no longer needs is dropped: its rows were decided while it ran.
+    """
+    if run not in search_runs(plan):
+        return plan
+    if isinstance(result, GateResult) and result.commit and result.tree and any(
+            command_attempts(plan, result.tree, command) >= 2 for command in result.selected):
+        raise ValueError("The run used a third attempt of a command on one tree.")
+    return _finish_run(_record(replace(plan, action=run), run, result))
 
 
 def next_run_id(plan: Plan) -> str:
@@ -408,7 +422,7 @@ def _record(plan: Plan, run: Run, result: GateResult | MergeConflict, *, reused:
         # The row goes back to its owner at once. The other pending rows run again as one whole run.
         plan = _record_decision(plan, RowResult(result.row, Outcome.NEEDS_REBASE, conflict=result))
         return replace(plan, stage=_Stage.WHOLE, parts=(), candidates=(), remaining=(), implied=(),
-                       search=Search(runs_used=plan.search.runs_used))
+                       search=Search(runs_used=plan.search.runs_used), sequential=False)
     recorded = _record_gate(plan, run, result, reused=reused)
     if not result.complete and run.purpose is not Purpose.RECHECK:
         return replace(recorded, hold=Hold.HELD)
@@ -458,7 +472,7 @@ def _rejoin(plan: Plan) -> Plan:
     pending = _pending(plan)
     rows = tuple(row for row in plan.rows if row in pending)
     return replace(plan, stage=_Stage.BISECT, parts=(rows,) if rows else (), candidates=(), remaining=(),
-                   implied=(), search=Search(runs_used=plan.search.runs_used))
+                   implied=(), search=Search(runs_used=plan.search.runs_used), sequential=False)
 
 
 def published(plan: Plan, publish: Publish, tip: str) -> Plan:
@@ -521,7 +535,7 @@ def main_moved(plan: Plan, main_commit: str, scope: frozenset[str], *, base_comm
     return _advance(replace(plan, main_commit=main_commit, base_commit=base, scope=scope, hold=None,
                             pinned_rows=pinned_rows, stage=_Stage.MAIN, parts=parts, candidates=(), implied=implied,
                             remaining=(), search=Search(runs_used=plan.search.runs_used),
-                            action=None, recheck_tree=None))
+                            action=None, recheck_tree=None, sequential=False))
 
 
 
@@ -534,7 +548,7 @@ def resume_search(plan: Plan, base_commit: str, main_commit: str) -> Plan:
     if main_commit != plan.main_commit:
         pinned = frozenset(decision.row for decision in plan.decided if decision.outcome is Outcome.MERGED)
         return _advance(replace(updated, main_commit=main_commit, base_commit=base_commit, pinned_rows=pinned,
-                                hold=None, stage=_Stage.MAIN, parts=()))
+                                hold=None, stage=_Stage.MAIN, parts=(), sequential=False))
     if base_commit != plan.base_commit:
         return _advance(_rejoin(replace(updated, base_commit=base_commit, hold=None)))
     return _advance(replace(updated, hold=None))
@@ -687,7 +701,7 @@ def _continue_with_pending(plan: Plan, scope: frozenset[str]) -> Plan:
     pending = tuple(row for row in plan.rows if row in waiting)
     plan = replace(plan, scope=scope, hold=None, stage=_Stage.BISECT, parts=(pending,) if pending else (),
                    candidates=(), remaining=(), search=Search(runs_used=plan.search.runs_used),
-                   action=None, recheck_tree=None)
+                   action=None, recheck_tree=None, sequential=False)
     return replace(plan, action=_run(plan, Purpose.BISECT, pending)) if pending else _advance(plan)
 
 
@@ -710,6 +724,10 @@ def _advance(plan: Plan) -> Plan:
                     return _offer(plan, run, gate)
                 plan = replace(plan, stage=_Stage.MAIN, parts=_split(rows) if len(rows) > 1 else (rows,),
                                implied=_split(rows)[1] if len(rows) > 1 else ())
+            case _Stage.MAIN | _Stage.BISECT if not plan.sequential:
+                plan = _advance_search(plan, history)
+                if plan.action is not None or plan.hold is not None:
+                    return plan
             case _Stage.MAIN:
                 run = Run(Purpose.MAIN, plan.main_commit, ())
                 gate = _gate(plan, history, run, confirm=True)
@@ -766,10 +784,80 @@ def _advance(plan: Plan) -> Plan:
                 return _recheck(plan, history)
 
 
+def _advance_search(plan: Plan, history: _History) -> Plan:
+    """Plan the search on one base: no part waits for another, and no part publishes alone (List 2714).
+
+    The main check runs beside the parts. A row is decided only after main is green, so its failure is compared
+    with main. When every part is green on the base, all good rows run once together and publish together.
+    """
+    main_open = False
+    if plan.stage is _Stage.MAIN:
+        main = Run(Purpose.MAIN, plan.main_commit, ())
+        gate = _gate(plan, history, main, confirm=True)
+        if isinstance(gate, Run):
+            main_open = True
+        elif not isinstance(gate, _Observation):
+            return replace(plan, hold=Hold.HELD)
+        elif not gate.gate.green:
+            return replace(plan, hold=Hold.MAIN_RED)
+        else:
+            plan = replace(plan, stage=_Stage.BISECT)
+    pending = tuple(row for row in plan.rows if row in _pending(plan))
+    if not plan.parts and pending:
+        plan = replace(plan, parts=(pending,))
+    plan = _settle(plan, history, decide=not main_open)
+    if plan.hold is not None:
+        return plan
+    pending = tuple(row for row in plan.rows if row in _pending(plan))
+    if not pending:
+        return replace(plan, stage=_Stage.RECHECK, parts=())
+    if runs := _search_starts(plan, history):
+        return replace(plan, action=runs[0])
+    run = _run(plan, Purpose.BISECT, pending)
+    gate = _gate(plan, history, run)
+    if isinstance(gate, Run):
+        return replace(plan, action=gate)
+    if isinstance(gate, _Observation) and gate.gate.green and history.executed(gate):
+        return _offer(plan, run, gate)
+    # The good rows fail together: publish the green parts one at a time, each on the tip before it.
+    return replace(plan, sequential=True)
+
+
+def _settle(plan: Plan, history: _History, *, decide: bool) -> Plan:
+    """Split each red part and decide each red row alone, as soon as its result is known (List 2714).
+
+    A part with no result, or a row alone that must run a second time, stays in the parts and can start.
+    """
+    work = list(plan.parts)
+    kept: list[tuple[str, ...]] = []
+    while work:
+        rows = tuple(row for row in work.pop(0) if row in _pending(plan))
+        if not rows:
+            continue
+        run = _run(plan, Purpose.BISECT, rows)
+        # A row alone runs a second time on the same tree before it goes back.
+        gate = _gate(plan, history, run, confirm=len(rows) == 1)
+        if isinstance(gate, Run) or isinstance(gate, _Observation) and gate.gate.green and history.executed(gate):
+            kept.append(rows)
+            continue
+        if len(rows) != 1:
+            work[:0] = _split(rows)
+            continue
+        if not decide:
+            kept.append(rows)
+            continue
+        row, = rows
+        decision = _row_decision(plan, history, row, run, gate)
+        if decision is None:
+            return replace(plan, parts=(*kept, rows, *work), hold=Hold.UNSETTLED)
+        plan = _record_decision(plan, decision)
+    return replace(plan, parts=tuple(kept))
+
+
 def _red_row(plan: Plan, history: _History, pending: frozenset[str]) -> Plan | None:
     """Decide a later part of one row that was red on the current tip, before a publication moves the tip.
 
-    Only a level run gives a later part a gate on the current tip. The row runs its second time on the same tree.
+    Only a search run gives a later part a gate on the current tip. The row runs its second time on the same tree.
     """
     for part in plan.parts[1:]:
         rows = tuple(row for row in part if row in pending)
@@ -792,7 +880,7 @@ def _red_row(plan: Plan, history: _History, pending: frozenset[str]) -> Plan | N
 def _green_part(plan: Plan, history: _History, pending: frozenset[str]) -> Plan | None:
     """Offer the first part with an executed green gate on the current tip.
 
-    Only a level run gives a part other than the next one a gate on the current tip. The publication moves the tip,
+    Only a search run gives a part other than the next one a gate on the current tip. The publication moves the tip,
     so each other part that was red on this tip splits at once, and its halves run on the new tip without a second
     run of the whole part. A later publication also ends the implied red of the first part's second half.
     A red row alone is decided first.
@@ -992,6 +1080,7 @@ class PlanJSON(TypedDict):
     recheck_tree: str | None
     subset_candidates_checked: NotRequired[int]
     implied: NotRequired[list[str]]
+    sequential: NotRequired[bool]
 
 
 def _command_json(command: CommandId) -> _CommandJSON:
@@ -1112,6 +1201,7 @@ def to_json(plan: Plan) -> PlanJSON:
         "publish": {"rows": list(action.rows), "commit": action.commit} if isinstance(action, Publish) else None,
         "recheck_tree": plan.recheck_tree,
         "subset_candidates_checked": plan.subset_candidates_checked, "implied": list(plan.implied),
+        "sequential": plan.sequential,
     }
 
 
@@ -1131,7 +1221,7 @@ def from_json(value: Mapping[str, object]) -> Plan:
         tuple(tuple(rows) for rows in data["parts"]), tuple(data["candidates"]), tuple(data["remaining"]),
         tuple(_row(row) for row in data["decided"]), tuple(_observation(gate) for gate in data["gates"]),
         frozenset(data["pinned_rows"]), data["search_stop"], action, data["recheck_tree"],
-        data.get("subset_candidates_checked", 0), tuple(data.get("implied", [])),
+        data.get("subset_candidates_checked", 0), tuple(data.get("implied", [])), data.get("sequential", False),
     )
     if isinstance(action, Publish):
         history = _History(plan)

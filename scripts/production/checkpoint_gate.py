@@ -29,7 +29,7 @@ from scripts.direct.verify_metadata import CargoMetadata
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.build_steps import (
     GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_SCRIPTS, GATE_UNSETTLED_LAUNCH_STATUS, OtherCommand,
-    VerifyCommand, command_program, parse_command_program, verify_command,
+    command_program, parse_command_program, verify_command,
 )
 from scripts.lib.cargo_target_config import cargo_home_folder, cargo_workspace_manifest
 from scripts.lib.process_failure import failure_detail
@@ -326,10 +326,13 @@ def merge_test_options(command: Sequence[str]) -> tuple[str, ...]:
     return ()
 
 
-def merge_test_environment(command: Sequence[str]) -> dict[str, str]:
-    """Mark a verify command that runs tests in a merge checkpoint (List 1670)."""
-    if (isinstance(_TEST_RUN_KIND.get(), placement.MergeTestRun)
-            and isinstance(verify_command(gate_command_words(command)), VerifyCommand)):
+def merge_test_environment() -> dict[str, str]:
+    """Mark every queued step of a command that runs in a merge test (List 1670, List 2714).
+
+    A verify command, a cargo command and a gate with no gate route all get the mark. Each step that they queue
+    is a merge test step, so every step of a merge search run is first in the queue.
+    """
+    if isinstance(_TEST_RUN_KIND.get(), placement.MergeTestRun):
         return {placement.MERGE_TEST_RUN_ENV: "1"}
     return {}
 
@@ -441,7 +444,7 @@ def run_test_command(command: list[str], folder: Path, *, merge_head: str = "",
         if not use_copy and is_gate_command(command) and checkpoint_gate_targets(command, folder):
             submitted = gate_step_command(command, folder, locks)
             return run_gate_step_command(submitted, folder, locks)
-        merge_test = merge_test_environment(command)
+        merge_test = merge_test_environment()
         if use_copy and (config := os.environ.get("CONF_DIR")) and not Path(config).expanduser().is_absolute():
             return subprocess.run(submitted, cwd=folder, capture_output=True, text=True, check=False, pass_fds=locks,
                                   env={**supervisor_environment(os.environ), **merge_test})
