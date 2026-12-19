@@ -860,7 +860,7 @@ The hold uses the rate shown on the Accounts page. The rate includes usage from 
 The key `rate.lookback_minutes` in `config/accounts.conf` sets the window to 60 minutes by default.
 The window ends at the current time.
 The rate includes valid spans before and after a weekly reset. It excludes the refill span.
-The destination account’s rate excludes restart costs until `rate.restart_report_delay_minutes` (5 minutes by default) after the last moved session restarts.
+The destination account’s rate excludes restart costs until `rate.restart_usage_report_delay_minutes` (5 minutes by default) after the last moved session restarts.
 For a role that moved recently, the rate can use the last known rate from its prior account.
 The Accounts page can combine these two rates.
 The Claude expiry push uses the same rule for valid spans in the whole lookback.

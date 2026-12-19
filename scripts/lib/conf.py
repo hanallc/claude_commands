@@ -35,7 +35,10 @@ _LIMIT_PREFIXES = ("# whole:", "# range:", "# one of:", "# agent:")
 _CONF_WHITESPACE = " \t\n\v\f\r"
 RECOVERY_COMMITS_ENV = "CLAUDE_CONFIG_RECOVERY_COMMITS"
 _SETTING_KEY_RENAMES = {
-    "accounts": {"next_move_percent": "move.next_percent"},
+    "accounts": {
+        "next_move_percent": "move.next_percent",
+        "rate.restart_report_delay_minutes": "rate.restart_usage_report_delay_minutes",
+    },
     "aws_target": {
         "refresh_interval_s": "account_refresh_interval_seconds",
         "refresh_timeout_s": "account_refresh_timeout_seconds",
@@ -595,8 +598,10 @@ def current_setting_key(stem: str, key: str) -> str:
     renames = _SETTING_KEY_RENAMES.get(stem)
     if renames is None:
         return key
-    name, dot, host = key.partition(".")
-    return renames.get(name, name) + dot + host
+    for old, current in renames.items():
+        if key == old or key.startswith(old + "."):
+            return current + key[len(old):]
+    return key
 
 
 def may_have_host_override(source: str) -> bool:

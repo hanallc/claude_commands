@@ -7565,7 +7565,7 @@ def read_role_arrivals(history: Sequence[moves.MoveProgress], now: datetime, *,
         selections = read_role_selections()
     except (OSError, UnicodeError):
         return ()
-    report_delay = timedelta(minutes=account_config.whole("rate.restart_report_delay_minutes"))
+    report_delay = timedelta(minutes=account_config.whole("rate.restart_usage_report_delay_minutes"))
     return _role_arrivals(history, [selection for selection in selections if not selection.stopped], now, report_delay)
 
 
