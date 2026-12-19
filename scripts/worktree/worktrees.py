@@ -956,7 +956,7 @@ def recorded_worktree_change(path: Path, repo: Path, branch: str, *, discard: bo
 def adopt_head_branch(path: Path, record: WorktreeRecord, *, discard: bool = False) -> WorktreeRecord | Kept:
     """Record the new HEAD branch of a clean checkout. Keep the previous branch.
 
-    Only an explicit discard can adopt a branch with work outside main.
+    An explicit discard can adopt a round branch with work outside main.
     """
     head = git(path, "symbolic-ref", "-q", "HEAD", check=False)
     ref = head.stdout.strip()
@@ -964,7 +964,13 @@ def adopt_head_branch(path: Path, record: WorktreeRecord, *, discard: bool = Fal
         return record
     if isinstance(dirty_check(path, all_untracked=True), Kept) or isinstance(ignored_files_check(path), Kept):
         return record
-    adopted = replace(record, branch=ref.removeprefix("refs/heads/"))
+    branch = ref.removeprefix("refs/heads/")
+    prefix = f"{record.branch}-"
+    if discard and (not branch.startswith(prefix) or branch == prefix):
+        return record
+    if git_files.at(path).common_dir != git_files.at(Path(record.repo)).common_dir:
+        return record
+    adopted = replace(record, branch=branch)
     if not discard:
         found = main_cleanup_tips(adopted, merged_branch.AdvertisedHeads())
         if isinstance(found, (NotOnMain, Kept)):

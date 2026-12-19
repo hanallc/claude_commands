@@ -504,6 +504,44 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.assertEqual(self.repository_state(), before)
         self.assertTrue(tree.is_dir())
 
+    def test_finish_discard_refuses_an_unrelated_branch_off_main(self) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                 f"roots.workspace={self.trees}\n")
+        tree = self.trees / "renamed"
+        self.make(tree, "renamed")
+        self.publish(tree, "renamed")
+        _ = self.git(tree, "switch", "-c", "unrelated")
+        _ = self.commit(tree, "work.txt", "work\n")
+        self.publish(tree, "unrelated")
+        before = self.repository_state()
+
+        result = self.finish_worktree(tree, discard=True)
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("HEAD is refs/heads/unrelated; expected refs/heads/renamed", result.stdout)
+        self.assertEqual(self.repository_state(), before)
+        self.assertFalse((self.state / worktrees.DISCARD_LOG).exists())
+
+    def test_finish_refuses_a_round_branch_in_another_repository_before_adoption(self) -> None:
+        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
+                                 f"roots.workspace={self.trees}\n")
+        tree = self.trees / "renamed"
+        self.make(tree, "renamed")
+        _ = self.git(self.repository, "worktree", "move", str(tree), str(self.trees / "original"))
+        _ = self.git(self.root, "clone", "-b", "main", str(self.origin), str(tree))
+        _ = self.git(tree, "switch", "-c", "renamed-r1")
+        before = self.repository_state()
+        revision = self.record_path(tree).stat().st_mtime_ns
+
+        for discard in (False, True):
+            with self.subTest(discard=discard):
+                result = self.finish_worktree(tree, discard=discard)
+
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("the worktree belongs to a different repository", result.stdout)
+                self.assertEqual(self.repository_state(), before)
+                self.assertEqual(self.record_path(tree).stat().st_mtime_ns, revision)
+
     def test_finish_discard_ends_a_changed_branch_off_main_and_keeps_the_recorded_branch(self) -> None:
         _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
                                  f"roots.workspace={self.trees}\n")
