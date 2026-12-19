@@ -816,8 +816,9 @@ def asked_words(item: list_records.ListItem) -> frozenset[str]:
 
 
 def log_entry_html(change: list_records.ItemChange, index: int, today: datetime, names: staff_names.StaffNames,
-                   fields: Mapping[str, object], evidence_id: str, keeper: staff.StaffId,
+                   fields: Mapping[str, object], evidence_id: str, record: ListRecord,
                    asked: frozenset[str] = NO_ASKED_WORDS) -> str:
+    keeper = record.keeper
     content = change.what
     by = log_source_html(the_list.source_without_clock(change.source), names)
     question: Literal["Question", "Answer"] | None = None
@@ -878,7 +879,8 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
     elif isinstance(content, list_records.Unparked):
         body = "Unparked" + by
     elif isinstance(content, list_records.ReviewLinksChanged):
-        body = content.action + ": " + html.escape(", ".join(content.keys)) + by
+        target = f"List {record.item.number}" if the_list.closed_import(record.item) else ", ".join(content.keys)
+        body = content.action + ": " + html.escape(target) + by
     elif isinstance(content, list_records.EvidenceCopyRemoved):
         body = f"Removed the migration copy of {content.copy} from {FIELD_LABELS['evidence']}" + by
     elif isinstance(content, list_records.AskWithdrawn):
@@ -937,7 +939,7 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
                 for field in ("owner", "requested_by"):
                     if fields.get(field) == item.owner:
                         fields[field] = imported_owner_name(names.members, item.reviews)
-            markup = log_entry_html(change, index, today, names, fields, f"list-evidence-{row_id}-{index}", record.keeper, asked)
+            markup = log_entry_html(change, index, today, names, fields, f"list-evidence-{row_id}-{index}", record, asked)
             rows.append((change.time, markup))
             if (has_item_link_text(markup) or isinstance(content, list_records.FieldChange) and "evidence" in content.fields
                     or isinstance(content, (list_records.AskOpened, list_records.GoGiven, list_records.GoNotDelivered))
@@ -3562,7 +3564,7 @@ def history_text(value: str) -> str:
     return re.sub(r"<!--.*?-->", "", value, flags=re.DOTALL).strip()
 
 
-def import_details(keys: Sequence[str]) -> str:
+def import_details(number: int, keys: Sequence[str]) -> str:
     """Show historical text without offering review actions."""
     sections: list[str] = []
     for key in keys:
@@ -3573,7 +3575,6 @@ def import_details(keys: Sequence[str]) -> str:
                 report = investigation.list_evidence_record(key)
             except list_destination.InvestigationError:
                 continue
-            title = report.id
             fields = (("Question", report.question), ("Answer", report.answer))
         elif key.startswith("proposal/"):
             text = imported_proposal(key)
@@ -3581,22 +3582,22 @@ def import_details(keys: Sequence[str]) -> str:
                 continue
             header = issues.issue_text_header(text)
             issue = issues.Issue(Path(key.removeprefix("proposal/")), header.decoded_fields())
-            title = issue.value("proposal_id") or issue.path.stem
             body = text[len(header.opening) + sum(map(len, header.lines)) + len(header.closing):].strip()
             fields = (("Proposal", body), ("Decision", issue.value("reason")), ("Date", issue.value("date_closed")))
         else:
             row = imported_change(key)
             if not row:
                 continue
-            title = key
             fields = tuple((label, row.get(column, "")) for label, column in (
                 ("Description", "Change"), ("How to try", "How to check"), ("Verdict", "Verdict"), ("Decision date", "Date")))
         words = "".join(f"<h4>{label}</h4>" + item_text_html(value, paragraphs=True)
                         for label, raw in fields
                         if (value := history_text(raw)))
         if words:
-            sections.append(f'<section class="list-field-history"><h3>{html.escape(history_text(title))}</h3>{words}</section>')
-    return "".join(sections)
+            sections.append(words)
+    if not sections:
+        return ""
+    return f'<section class="list-field-history"><h3>List {number}</h3>{"".join(sections)}</section>'
 
 
 def import_verdict(keys: Sequence[str]) -> str:
@@ -3622,7 +3623,7 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
                   links: ListLinks | None = None) -> str:
     item = entry.item
     links = ListLinks.loaded(entry.keeper) if links is None else links
-    history = import_details(item.reviews) if the_list.closed_import(item) else ""
+    history = import_details(item.number, item.reviews) if the_list.closed_import(item) else ""
     if history:
         changes_html = history
     sections = _report_review_details(item, reviews) + closed_note(item, names, today.tzinfo)
