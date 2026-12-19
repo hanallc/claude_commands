@@ -253,6 +253,49 @@ class TimeZoneMenuTests(TestCase):
 })();
 </script>""", current="Asia/Dubai")
 
+    def test_theme_and_city_change_at_the_press_and_a_refused_save_puts_them_back(self) -> None:
+        self.check_menu(br"""<script>
+(async()=>{
+ const failures=[], picker=document.getElementById('time-zone-picker');
+ try{
+  const realFetch=window.fetch;
+  let answer;
+  window.fetch=(url,options)=>{
+   if(!url.endsWith('/console/settings.html')) return realFetch(url,options);
+   return new Promise(resolve=>{answer=resolve;});
+  };
+  const refuse=()=>answer({ok:false,status:400,json:async()=>({reason:'Refused by the fixture.'})});
+  const pressed=()=>document.querySelector('#theme button[aria-pressed=true]').value;
+  const before=pressed(), wanted=before==='dark' ? 'light' : 'dark';
+  document.querySelector('#theme button[value='+wanted+']').click();
+  if(pressed()!==wanted || document.documentElement.dataset.theme!==wanted){
+   failures.push('The theme did not change at the press.');
+  }
+  refuse();
+  for(let frame=0;frame<5;frame++) await new Promise(requestAnimationFrame);
+  if(pressed()!==before) failures.push('A refused theme save did not put the theme back.');
+  if(document.getElementById('theme-error').textContent!=='Not saved: Refused by the fixture.'){
+   failures.push('A refused theme save did not show itself.');
+  }
+  const zone=picker.dataset.zone;
+  picker.click();
+  document.querySelector('#time-zone-cities button[data-zone="America/Los_Angeles"]').click();
+  if(picker.dataset.zone!=='America/Los_Angeles' || picker.querySelector('time span:last-child').textContent!=='PST'){
+   failures.push('The city did not change at the press.');
+  }
+  refuse();
+  for(let frame=0;frame<5;frame++) await new Promise(requestAnimationFrame);
+  if(picker.dataset.zone!==zone || picker.querySelector('time span:last-child').textContent!=='EST'){
+   failures.push('A refused zone save did not put the city back.');
+  }
+  if(document.getElementById('time-zone-error').textContent!=='Not saved: Refused by the fixture.'){
+   failures.push('A refused zone save did not show itself.');
+  }
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>""")
+
     def test_city_matches_rank_by_prefix_and_span(self) -> None:
         self.check_menu(b"""<script>
 (async()=>{
@@ -290,15 +333,15 @@ class TimeZoneMenuTests(TestCase):
 (async()=>{
  const failures=[], picker=document.getElementById('time-zone-picker');
  try{
-  let selected;
+  let selected, server=picker.dataset.zone;
   const realFetch=window.fetch;
   const hold='9'.repeat(24);
   const label=zone=>zone==='America/Los_Angeles' ? 'PST' : 'EST';
   window.fetch=async(url,options)=>{
    if(url==='/send-hold/'+hold+'/undo') return {ok:true,json:async()=>({outcome:'undone'})};
    if(!url.endsWith('/console/settings.html')) return realFetch(url,options);
-   const previous=picker.dataset.zone;
-   selected=new URLSearchParams(options.body).get('zone');
+   const previous=server;
+   selected=server=new URLSearchParams(options.body).get('zone');
    return {ok:true,json:async()=>({zone:selected,label:label(selected),previous,previous_label:label(previous),
     hold,remaining_seconds:5,processing_seconds:0})};
   };

@@ -139,7 +139,7 @@ SCRIPT = r'''
   return {button,city,words,initials,joined:withoutSpaces(city)};
  });
  const formatters=new Map();
- let visible=[], active, toast, saving=false;
+ let visible=[], active, toast;
  function clock(button,now){
   const name=button.dataset.zone;
   if(!formatters.has(name)){
@@ -211,37 +211,40 @@ SCRIPT = r'''
   picker.querySelector('time span:last-child').textContent=label;
   clocks();
  }
- async function choose(button){
-  if(!button || saving) return;
-  close(true);
-  saving=true;
-  showActionFailure(error);
-  const body=new URLSearchParams({zone:button.dataset.zone,token:form.elements.token.value});
-  try{
+ // The city and clocks change at the press; a failed save shows the saved zone again.
+ const save=pageLatestSave({
+  saved:{zone:picker.dataset.zone,label:picker.querySelector('time span:last-child').textContent},
+  show:zone=>select(zone.zone,zone.label),
+  send:async zone=>{
+   const body=new URLSearchParams({zone:zone.zone,token:form.elements.token.value});
    const started=performance.now();
-   const response=await fetch(form.action,{method:'POST',body});
-   const result=await pageSaveReply(response);
+   const result=await pageSaveReply(await fetch(form.action,{method:'POST',body}));
    noteSaveSuccess('Settings');
    toast?.close();
-   select(result.zone,result.label);
    const transit=Math.max(0,(performance.now()-started)/1000-result.processing_seconds);
    const remaining=result.remaining_seconds-transit;
    const saved=toast=heldFetch.showSaved({hold:remaining>0 ? result.hold : '',
     seconds:remaining>0 ? remaining : 3,reason:result.reason,undoLabel:'Undo time zone change'});
    saved.done.then(undone=>{
     if(undone && toast===saved){
-     select(result.previous,result.previous_label);
+     save.saved({zone:result.previous,label:result.previous_label});
      toast=heldFetch.showSaved({hold:'',seconds:3,reason:'Restored. The Mac gets it when it is on.'});
     }
    }).catch(failure=>{
     if(toast===saved) showActionFailure(error,failure.message);
    });
-  }catch(failure){showSaveFailure(error,'Settings',failure);}
-  finally{saving=false;}
+   return {zone:result.zone,label:result.label};
+  },
+  failed:failure=>showSaveFailure(error,'Settings',failure),
+ });
+ function choose(button){
+  if(!button) return;
+  close(true);
+  showActionFailure(error);
+  save({zone:button.dataset.zone,label:button.querySelector('time span:last-child').textContent});
  }
  form.addEventListener('submit',event=>event.preventDefault());
  picker.addEventListener('click',()=>{
-  if(saving) return;
   if(!menu.hidden){close(true);return;}
   menu.hidden=false;
   picker.setAttribute('aria-expanded','true');
