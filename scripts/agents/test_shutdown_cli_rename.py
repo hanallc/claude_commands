@@ -38,7 +38,7 @@ from scripts.production.change_review_test_support import pictured_changes
 from scripts.production.production_doc import Refusal, read_production
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.production.staff_test_support import (
-    fixture_list_producer,
+    use_direct_git_locks, fixture_list_producer,
     stop_at_staff_write, fixture_member, fixture_unit_saved_name, fixture_worker, StaffTestCase,
     fixture_runtime_id, CHECKOUT,
 )
@@ -54,7 +54,12 @@ from scripts.production.rename_unit_test_support import (
     FolderRenameFixture, FolderSessionFixture, UnitRenameFixture,
 )
 from scripts.usage import agents_log
-from scripts.agents.shutdown_cli_test_support import session, setUpModule as setUpModule, write_shutdown_fixture_setting
+from scripts.agents.shutdown_cli_test_support import session, setUpModule as setup_shutdown, write_shutdown_fixture_setting
+
+
+def setUpModule() -> None:
+    setup_shutdown()
+    use_direct_git_locks()
 
 
 @final

@@ -23,6 +23,7 @@ from scripts.build_targets.test_mac_linux import MacLinuxRouteFixture
 
 class MacLinuxRouteTests(MacLinuxRouteFixture):
     def test_rows_23_27_guest_refuses_an_incoming_cargo_config_hidden_by_the_sandbox(self) -> None:
+        self.use_fixture_checkout()
         self.assertIsInstance(self.route(), GateRun)
         main = self.guest_home / '.claude'
         old_bootstrap = main / mac_linux.BOOTSTRAP_DIR / 'old-data'
@@ -47,6 +48,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assertFalse(old_bootstrap.parent.exists())
 
     def test_rows_23_27_guest_uses_default_cargo_home_for_empty_and_unset_values(self) -> None:
+        self.use_fixture_checkout()
         self.assertIsInstance(self.route(), GateRun)
         main = self.guest_home / '.claude'
         old_bootstrap = main / mac_linux.BOOTSTRAP_DIR / 'old-data'
@@ -74,6 +76,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
                 self.assertEqual((main / '.cargo/config.toml').read_text(), cargo.read_text())
 
     def test_rows_23_27_guest_checks_live_links_and_relative_cargo_home_after_reset(self) -> None:
+        self.use_fixture_checkout()
         main = self.guest_home / '.claude'
         settings = self.repo / 'cargo-settings.toml'
         safe = '[build]\njobs = 2\n'
@@ -140,6 +143,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
                     self.assertEqual(output.readlink(), Path('../build'))
 
     def test_run_guest_keeps_output_in_a_folder_without_a_worktree(self) -> None:
+        self.use_fixture_checkout()
         checkout = self.guest_home / 'build/claude/mac-linux'
         output = checkout / 'target/fixture-output'
         output.parent.mkdir(parents=True)
@@ -156,6 +160,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
     def test_guest_gate_replaces_offload_source_and_keeps_its_cargo_output(self) -> None:
+        self.use_fixture_checkout()
         checkout = self.guest_home / 'build/claude/mac-linux'
         output = checkout / 'target/fixture-output'
         output.parent.mkdir(parents=True)
@@ -177,6 +182,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
     def test_copy_uses_the_job_unit(self) -> None:
+        self.use_fixture_checkout()
         with patch.dict(os.environ, {'FIXTURE_EXPECTED_UNIT': 'checkpoint-owner'}):
             result = self.route(gate_job=StepJob('integrate', unit='checkpoint-owner'))
         assert isinstance(result, GateRun), result
@@ -184,6 +190,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup')
 
     def test_nightly_owner_without_a_unit_gets_a_numbered_copy(self) -> None:
+        self.use_fixture_checkout()
         owner_variables = dict.fromkeys(admission_records.OWNER_VARIABLES, '')
         with patch.dict(os.environ, {**owner_variables, 'CLAUDE_SESSION_NAME': 'nightly',
                                      'BUILDLOG_UNIT': '',
@@ -205,6 +212,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assertEqual(self.consumed, ())
 
     def test_unknown_caller_with_a_session_gets_a_numbered_copy(self) -> None:
+        self.use_fixture_checkout()
         owner = admission_records.QueueCaller('detached-nightly-session', UNKNOWN_CALLER, '')
         with (patch.object(admission_records, 'request_owner', return_value=owner),
               patch.dict(os.environ, {'FIXTURE_EXPECTED_UNIT': '269f6b52-0174-51c0-a5fc-a785808a5512'})):
@@ -222,6 +230,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assertEqual(self.consumed, ())
 
     def test_full_and_delta_bundles_run_the_committed_runner_with_its_modules(self) -> None:
+        self.use_fixture_checkout()
         main = self.guest_home / '.claude'
         candidate_main = self.git('rev-parse', 'origin/main')
         selected = TreeSelection(('scripts/fixture/test_first.py',), self.git('rev-parse', 'HEAD^{tree}'))
@@ -312,6 +321,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assert_guest_clean()
 
     def test_delta_updates_main_and_reuses_the_fixed_folder(self) -> None:
+        self.use_fixture_checkout()
         main = self.guest_home / '.claude'
         checkout = self.guest_home / 'build/claude/mac-linux'
         first = self.route()
@@ -342,6 +352,7 @@ class MacLinuxRouteTests(MacLinuxRouteFixture):
         self.assert_guest_clean('probe', 'arm', 'run', 'cleanup', 'probe', 'arm', 'run', 'cleanup')
 
     def test_empty_guest_repository_takes_first_bundle_and_then_empty_delta(self) -> None:
+        self.use_fixture_checkout()
         main = self.guest_home / '.claude'
         _ = self.git_at(self.guest_home, 'init', '-q', '--initial-branch=main', str(main))
         first = self.route()
