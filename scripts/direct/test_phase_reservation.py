@@ -981,18 +981,133 @@ class WorktreeAttributionTests(unittest.TestCase):
         self.assertFalse(state_file.exists())
         self.assertEqual(marker.read_text().strip(), checkpoint)
 
-    def closed_phase_history(self, phase: str, checkpoint: str) -> Path:
+    def closed_phase_history(self, phase: str, checkpoint: str | None) -> Path:
         history = self.session / "history"
         _ = self.enterContext(cast(contextlib.AbstractContextManager[object],
                                    mock.patch.dict(os.environ, {"UNIT_HISTORY_DIR": str(history)})))
         events_path = plan_history.run_events_path(self.session)
         events_path.parent.mkdir(parents=True)
         fields = {"phase_id": phase, "phase_instance_id": "work-1"}
-        events = [{"event_type": "run_started"}, {"event_type": "phase_started", **fields},
-                  {"event_type": "checkpoint", "checkpoint_commit": checkpoint, **fields},
-                  {"event_type": "phase_finished", "status": "completed", **fields}]
+        events = [{"event_type": "run_started"}, {"event_type": "phase_started", **fields}]
+        if checkpoint is not None:
+            events.append({"event_type": "checkpoint", "checkpoint_commit": checkpoint, **fields})
+        events.append({"event_type": "phase_finished", "status": "completed", **fields})
         _ = events_path.write_text("".join(json.dumps(event) + "\n" for event in events))
         return history
+
+    def finished_phase_without_checkpoint(self) -> tuple[staff.StaffRow, Path, Path]:
+        directory, checkout = self.gone_checkout_phase()
+        owner = next(row for row in staff.snapshot().rows if row.kind == "unit")
+        owner = replace(owner, run=staff.OpenRun(self.session))
+        _ = (self.session / plan_history.STATE_FILENAME).write_text(json.dumps({"open_phases": []}))
+        _ = self.closed_phase_history("2", None)
+        return owner, directory, checkout
+
+    def test_checkout_removal_accepts_berth_release_after_an_unrecorded_checkpoint(self) -> None:
+        owner, directory, checkout = self.finished_phase_without_checkpoint()
+        checkout.mkdir()
+        board = {"reservation_id": "stale", "lifecycle": {"status": "released_after_checkpoint"}}
+        with mock.patch.object(phase_reservation, "_reservation_board_data", return_value=board):
+            phase_reservation.release_checkout(owner, checkout, self.main)
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+        self.assertFalse((directory / phase_reservation.RELEASED_FILE).exists())
+
+    def test_checkout_removal_clears_another_missing_checkout(self) -> None:
+        owner, directory, missing = self.finished_phase_without_checkpoint()
+        self.assertFalse(missing.exists())
+        board = {"reservation_id": "stale", "lifecycle": {"status": "released_after_checkpoint"}}
+        with mock.patch.object(phase_reservation, "_reservation_board_data", return_value=board):
+            phase_reservation.release_checkout(owner, self.first, self.main)
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+
+    def test_checkout_removal_keeps_an_open_phase_when_its_own_checkout_goes(self) -> None:
+        directory, checkout = self.gone_checkout_phase()
+        checkout.mkdir()
+        owner = next(row for row in staff.snapshot().rows if row.kind == "unit")
+        owner = replace(owner, run=staff.OpenRun(self.session))
+        board = {"reservation_id": "stale", "lifecycle": {"status": "released_after_checkpoint"}}
+        with mock.patch.object(phase_reservation, "_reservation_board_data", return_value=board):
+            phase_reservation.release_checkout(owner, checkout, self.main)
+        checkout.rmdir()
+        self.assertEqual(phase_reservation.read_state(directory).get("kind"), phase_reservation.ACTIVE)
+
+    def test_checkout_removal_keeps_an_open_phase_with_a_missing_checkout(self) -> None:
+        directory, missing = self.gone_checkout_phase()
+        self.assertFalse(missing.exists())
+        owner = next(row for row in staff.snapshot().rows if row.kind == "unit")
+        owner = replace(owner, run=staff.OpenRun(self.session))
+        _ = self.closed_phase_history("2", None)
+        board = {"reservation_id": "stale", "lifecycle": {"status": "released_after_checkpoint"}}
+        with mock.patch.object(phase_reservation, "_reservation_board_data", return_value=board):
+            phase_reservation.release_checkout(owner, self.first, self.main)
+        self.assertEqual(phase_reservation.read_state(directory).get("kind"), phase_reservation.ACTIVE)
+
+    def test_checkout_removal_checks_the_receipt_for_another_missing_checkout(self) -> None:
+        directory, missing = self.gone_checkout_phase()
+        self.assertFalse(missing.exists())
+        owner = next(row for row in staff.snapshot().rows if row.kind == "unit")
+        owner = replace(owner, run=staff.OpenRun(self.session))
+        _ = (self.session / plan_history.STATE_FILENAME).write_text(json.dumps({"open_phases": []}))
+        head = phase_reservation.commit_id(self.first, "HEAD")
+        history = self.closed_phase_history("2", head)
+        target = phase_reservation.phase_directory(self.session, "3")
+        target.mkdir()
+        _ = (target / phase_reservation.WORKTREE_FILE).write_text(str(self.first) + "\n")
+        _ = phase_reservation.enroll(target, "3", "board_ready")
+        self.assertTrue(phase_reservation.record_active(target, phase_reservation.Acquisition("target", "run", head)))
+        fields = {"phase_id": "3", "phase_instance_id": "work-2"}
+        with plan_history.run_events_path(self.session).open("a") as events:
+            _ = events.write(json.dumps({"event_type": "phase_started", **fields}) + "\n")
+            _ = events.write(json.dumps({"event_type": "phase_finished", "status": "completed", **fields}) + "\n")
+
+        def board(root: Path, reservation_id: str) -> dict[str, object]:
+            self.assertEqual(root, self.main)
+            return {"reservation_id": reservation_id,
+                    "lifecycle": {"status": "released_after_checkpoint", "protected_tip": head}}
+
+        original = phase_reservation.read_state(directory)
+        with mock.patch.object(phase_reservation, "_reservation_board_data", side_effect=board):
+            phase_reservation.release_checkout(owner, self.first, self.main)
+            self.assertEqual(phase_reservation.read_state(directory), original)
+            self.assertFalse((target / phase_reservation.STATE_FILE).exists())
+            receipt = {"event_type": "merge_receipt", "phase_id": "2", "source_checkpoint": head, "merge_commit": head}
+            _ = (history / "merge_receipts.jsonl").write_text(json.dumps(receipt) + "\n")
+            phase_reservation.release_checkout(owner, self.first, self.main)
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+        self.assertEqual((directory / phase_reservation.RELEASED_FILE).read_text().strip(), head)
+
+    def test_checkout_removal_keeps_a_new_enrollment(self) -> None:
+        owner, directory, checkout = self.finished_phase_without_checkpoint()
+        checkout.mkdir()
+        lock = phase_reservation.phase_lock
+
+        def restart(path: Path) -> contextlib.AbstractContextManager[None]:
+            with mock.patch.object(phase_reservation, "phase_lock", lock):
+                self.assertTrue(phase_reservation.clear(path, repo=self.main))
+                _ = phase_reservation.enroll(path, "2", "board_ready")
+            return lock(path)
+
+        board = {"reservation_id": "stale", "lifecycle": {"status": "released_without_checkpoint"}}
+        with (mock.patch.object(phase_reservation, "_reservation_board_data", return_value=board),
+              mock.patch.object(phase_reservation, "phase_lock", side_effect=restart) as acquire):
+            phase_reservation.release_checkout(owner, checkout, self.main)
+        acquire.assert_called_once_with(directory)
+        self.assertEqual(phase_reservation.read_state(directory).get("kind"), phase_reservation.AWAITING_FIRST_TOUCH)
+
+    def test_checkout_removal_clears_a_release_without_a_checkpoint(self) -> None:
+        owner, directory, checkout = self.finished_phase_without_checkpoint()
+        checkout.mkdir()
+        for status in ("active", "outstanding", ""):
+            held = {"reservation_id": "stale", "lifecycle": {"status": status}}
+            with self.subTest(status=status), mock.patch.object(phase_reservation, "_reservation_board_data", return_value=held):
+                phase_reservation.release_checkout(owner, checkout, self.main)
+                self.assertEqual(phase_reservation.read_state(directory)["kind"], phase_reservation.ACTIVE)
+        board = {"reservation_id": "stale", "lifecycle": {"status": "released_without_checkpoint"}}
+        with mock.patch.object(phase_reservation, "_reservation_board_data", return_value=board):
+            phase_reservation.release_checkout(owner, checkout, self.main)
+        checkout.rmdir()
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+        self.assertFalse((directory / phase_reservation.RELEASED_FILE).exists())
 
     def check_closed_phase_release(self, checkout: Path) -> None:
         phase = "berth-2562"
