@@ -815,18 +815,28 @@ class TestSource:
         for group in self.classes.values():
             self.method_names.update(functions(group.body))
         self.calls: dict[ast.AST, tuple[ast.Call, ...]] = {}
+        self.targets: dict[ast.AST, str] = {}
 
     def target(self, node: ast.AST) -> str:
+        if node in self.targets:
+            return self.targets[node]
         first, _, rest = dotted(node).partition(".")
         qualified = self.imports.get(first, first)
-        return f"{qualified}.{rest}" if rest else qualified
+        result = f"{qualified}.{rest}" if rest else qualified
+        self.targets[node] = result
+        return result
 
     def calls_in(self, node: ast.AST) -> tuple[ast.Call, ...]:
+        if isinstance(node, (ast.Name, ast.Constant)) or not node._fields:
+            return ()
         if node in self.calls:
             return self.calls[node]
         if isinstance(node, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             return ()
-        calls = tuple(call for child in ast.iter_child_nodes(node) for call in self.calls_in(child))
+        if isinstance(node, ast.Attribute):
+            calls = self.calls_in(node.value)
+        else:
+            calls = tuple(call for child in ast.iter_child_nodes(node) for call in self.calls_in(child))
         if isinstance(node, ast.Call):
             target = self.target(node.func)
             last = target.rpartition(".")[2]
