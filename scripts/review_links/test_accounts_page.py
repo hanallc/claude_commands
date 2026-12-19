@@ -294,14 +294,14 @@ class MovesBoardTests(unittest.TestCase):
             self.assertIn(f"<small>{words.rsplit(' ', 1)[0]} ·", card)
             self.assertIn('class="left">producer</th>', card)
 
-    def test_units_countdown_keeps_one_deadline_as_the_queue_drains(self) -> None:
+    def test_units_countdown_uses_the_current_move_speed(self) -> None:
         start = datetime.fromisoformat("2026-12-19T08:52:55+07:00")
         move = replace(move_progress_fixture(), started=start, target="claude4")
         duration = timedelta(seconds=393.14768)
         past = replace(move, batch_id="a" * 32, started=start - duration, members=(
             replace(move.members[0], state=moves.MemberMoved(start, duration, target="claude1")),))
-        for seconds, queued, starting, expected in ((17, 40, 3, "6 min 17 s"), (33, 34, 3, "6 min 1 s"),
-                                                   (133, 13, 2, "4 min 21 s"), (230, 0, 1, "2 min 44 s"),
+        for seconds, queued, starting, expected in ((17, 40, 3, "3 min 3 s"), (33, 34, 3, "2 min 3 s"),
+                                                   (133, 13, 0, "51 s"), (230, 0, 1, "5 s"),
                                                    (245, 0, 0, "")):
             now = start + timedelta(seconds=seconds)
             running = moves.MemberMoved(now, timedelta(seconds=5), target="claude4")
@@ -312,6 +312,9 @@ class MovesBoardTests(unittest.TestCase):
             card = accounts_page.moves_board((replace(move, members=rows), past), now, timezone.utc)
             if expected:
                 self.assertIn(f"about {expected} left", card)
+                if seconds == 133:
+                    later = accounts_page.moves_board((replace(move, members=rows), past), now + timedelta(seconds=5), timezone.utc)
+                    self.assertIn("about 46 s left", later)
             else:
                 self.assertIn("Ended", card)
                 self.assertNotIn(" left</small>", card)

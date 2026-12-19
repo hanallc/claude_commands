@@ -2159,14 +2159,26 @@ def _move_start_seconds(move: moves.MoveProgress, history: Sequence[moves.MovePr
 
 
 def _move_time_left(move: moves.MoveProgress, usual: float, now: datetime) -> str:
-    # A batch has one start time. Each new member uses the same time budget.
+    running = pending = 0
+    latest = move.started
     started = move.started
     for row in move.members:
         state = row.state
         if isinstance(state, moves.MemberWaiting):
             return ""
-        if isinstance(state, moves.MemberMoving) and (len(move.members) == 1 or row.retry_batch or row.waited_for):
-            started = max(started, state.started)
+        if row.kind is moves.MoveMemberKind.REQUEST:
+            continue
+        if isinstance(state, moves.MemberMoved):
+            running += 1
+            latest = max(latest, state.ended)
+        elif isinstance(state, (moves.MoveQueued, moves.MemberMoving)):
+            pending += 1
+            if isinstance(state, moves.MemberMoving) and (len(move.members) == 1 or row.retry_batch or row.waited_for):
+                started = max(started, state.started)
+    if running:
+        # Measure speed at the last successful start. Count down between starts.
+        usual = pending * (latest - move.started).total_seconds() / running
+        started = latest
     remaining = ceil(usual - max(0.0, (now - started).total_seconds()))
     if remaining <= 0:
         return ""
