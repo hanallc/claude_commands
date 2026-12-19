@@ -23,7 +23,7 @@ import time
 from threading import Event, Timer, current_thread
 from types import SimpleNamespace
 from concurrent.futures import Future, ThreadPoolExecutor
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterable
 from dataclasses import asdict, replace
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from typing import Literal, TextIO, cast, final, override
@@ -1112,13 +1112,24 @@ class WorkerCommandTests(unittest.TestCase):
                 self.assertEqual(received, [started_panes[row.id]])
                 saved = worker_lifecycle.read_json_object(path)
                 self.assertEqual(saved["delivery"], "sent: private worker")
-                receipt = worker.transcript_receipt(
-                    worker_admission.transcript_entries(transcript, set()), line, worker.DoneReply(active.instance_id))
-                self.assertIsInstance(receipt.receipt, worker.DispatchSubmitted)
-                self.assertEqual(receipt.received_runs, {name})
+                read = worker.transcript_receipt
+                receipts: list[worker.TranscriptReceipt] = []
+
+                def read_receipt(entries: Iterable[str | worker_admission.TornTranscriptRecord],
+                                 prompt: worker.DispatchPrompt, done: worker.DoneReply) -> worker.TranscriptReceipt:
+                    receipt = read(entries, prompt, done)
+                    if done.dispatch_id == active.instance_id:
+                        receipts.append(receipt)
+                    return receipt
+
                 report = worker.RestoreReport()
-                outcome = worker.restore(self.fixture.parent.id, account="codex2", only=frozenset({row.id}),
-                                         report=report)
+                with patch.object(worker, "transcript_receipt", new=read_receipt):
+                    outcome = worker.restore(self.fixture.parent.id, account="codex2", only=frozenset({row.id}),
+                                             report=report)
+                self.assertTrue(receipts, "The second restore skipped the dispatch receipt.")
+                self.assertIsInstance(receipts[-1].receipt, worker.DispatchSubmitted)
+                self.assertEqual(receipts[-1].received_runs, {name})
+                self.assertEqual(progress_history.active_dispatch(row.id, self.run_dir), active)
                 deliver_result.assert_called_once()
                 self.assertEqual(worker_lifecycle.read_json_object(path)["delivery"], saved["delivery"])
                 self.assertEqual(len(self.fixture.world.launches), launches + 1)

@@ -3681,7 +3681,7 @@ class StoppedPanePass:
 
 class PaneRunDeliveryTests(unittest.TestCase):
     fixture: pane_support.WorkerPaneTests = pane_support.WorkerPaneTests()
-    holder_sender: contextlib.ExitStack  # pyright: ignore[reportUninitializedInstanceVariable]
+    result_sender: contextlib.ExitStack  # pyright: ignore[reportUninitializedInstanceVariable]
     inputs: list[tuple[str, str]] = []
     notices: list[tuple[str, str]] = []
     interrupt_after_input: bool = False
@@ -3745,8 +3745,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
         _ = self.enterContext(patch.object(self.fixture.world, "run", input_line))
         _ = self.enterContext(patch.object(send, "STATE", self.fixture.root / "messages"))
-        self.holder_sender = self.enterContext(contextlib.ExitStack())
-        _ = self.holder_sender.enter_context(patch.object(send, "_send", self.holder_notice))
+        _ = self.enterContext(patch.object(send, "_send", self.holder_notice))
 
         ordinary = send.send
         def send_fixture(options: send.Options) -> send.Result:
@@ -3754,7 +3753,8 @@ class PaneRunDeliveryTests(unittest.TestCase):
                 self.inputs.append((options.to, options.text or ""))
                 return send.Result("sent", "fixture")
             return ordinary(options)
-        _ = self.enterContext(patch.object(send, "send", side_effect=send_fixture))
+        self.result_sender = self.enterContext(contextlib.ExitStack())
+        _ = self.result_sender.enter_context(patch.object(send, "send", side_effect=send_fixture))
 
     def holder_notice(self, options: send.Options, *,
                       membership: staff.StaffSnapshot | None = None) -> send.Result:
@@ -3829,6 +3829,8 @@ class PaneRunDeliveryTests(unittest.TestCase):
         self.check_one_send("open")
 
     def test_a_result_that_ended_before_done_reaches_the_worker_once(self) -> None:
+        # Use the real sender and its key store. Simulate only the transport.
+        self.result_sender.close()
         agent = test_worker.DispatchAgent(self.fixture)
         row = self.fixture.worker("impl", family="codex")
         pane = "w1:p1"
@@ -3864,6 +3866,10 @@ class PaneRunDeliveryTests(unittest.TestCase):
         options, = [item for item in calls if item.sender == "detached-runs"]
         self.assertEqual(options.to, row.id)
         self.assertEqual(options.key, "detached-run:before-done")
+        self.assertTrue(options.once_per_key)
+        self.assertTrue(send.once_accepted("detached-run:before-done"))
+        self.assertEqual(detached_run_record.read_detached_record(path).get("delivery"),
+                         "sent: holder received the result")
         self.assertIn("Detached run: before-done\n", options.text or "")
         self.assertIn("Result: FAIL (exit 23)", options.text or "")
 
