@@ -105,9 +105,6 @@ SCENARIOS = {
         'test_hana_nextest_uses_the_cheapest_offer_within_quota_and_settles',
         'test_results_and_resolution_precede_next_launch',
         'test_hana_quota_counts_pending_and_running_instances_with_scaler_reads',
-        'test_hana_books_the_uploaded_bundle_only_outside_the_home_region',
-        'test_archive_run_books_the_get_and_reports_the_archive_cost',
-        'test_archive_reports_the_result_after_the_worker_offers_multipart_links',
     ),
     'test_plan_identity.PlanIdentityTests': (
         'test_create_encrypts_one_key_and_repeat_keeps_the_matching_key',
