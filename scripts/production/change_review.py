@@ -3384,10 +3384,16 @@ def backfill(path: Path, tree: Tree, write: bool) -> tuple[dict[str, str], dict[
 
     `tree` holds the productions the list belongs to (`list_tree`); a row traces only to one of them.
     """
+    return _backfill_production(path, tree, write, pending(path))
+
+
+def _backfill_production(path: Path, tree: Tree, write: bool,
+                         rows: Sequence[dict[str, str]]) -> tuple[dict[str, str], dict[str, str]]:
+    """Use the same rows for the report and the Production cells."""
     filled: dict[str, str] = {}
     untraced: dict[str, str] = {}
     owners: dict[str, Path] = {}
-    for row in pending(path):
+    for row in rows:
         if row.get(PRODUCTION, "").strip():
             continue
         found = trace(row, tree)
@@ -3965,8 +3971,8 @@ def backfill_items(paths: Sequence[Path], repo: Path) -> list[str]:
             choice = links.propose(path, row, repos)
             title = _change_item_title(row)
             verdict = " ".join(row.get("Verdict", "").split()) or "no verdict"
-            target = f"{choice.identity} ({choice.source})" if choice.identity else f"new item: {title}"
-            report.append(f"{_owner(path)}/{row['#']} | {title} | {verdict} | {target}")
+            target = f"List {choice.identity[1:]} ({choice.source})" if choice.identity else "new item"
+            report.append(f"{_owner(path)} | {title} | {verdict} | {target}")
     return report
 
 
@@ -4779,8 +4785,27 @@ def _image_reference_lock() -> Generator[None]:
             _held_review_locks.reset(token)
 
 
+def change_heading(row: Mapping[str, str]) -> str:
+    """Use the List number and title, or only the title for a change without a List item."""
+    item = row.get(ITEM, "").strip()
+    title = row.get("Change", "").strip() or "Untitled change"
+    return f"List {item[1:]} — {title}" if re.fullmatch(r"L[1-9][0-9]*", item) else title
+
+
+def _target_heading(target: ReviewRowTarget) -> str:
+    for row in review_rows(target.path):
+        if row["#"] == target.row:
+            return change_heading(row)
+    raise RowNotListed("The change is not on a review list.")
+
+
+def with_reply_row(description: str, row: str) -> str:
+    """Keep the agent's reply argument separate from the change description."""
+    return f"{description}\n  --row {row}"
+
+
 def describe(row: dict[str, str], *, record: staff.StaffSnapshot | None = None) -> str:
-    """One row in plain lines: its id and change, how to check it, then each other column that has a value."""
+    """Describe the change and the check without the reply key."""
     record = staff.initial_snapshot() if record is None else record
     shown = dict(row)
     member = record.by_id(staff.StaffId(row.get(PRODUCTION, "")))
@@ -4790,9 +4815,12 @@ def describe(row: dict[str, str], *, record: staff.StaffSnapshot | None = None) 
     producer = record.by_id(staff.StaffId(row.get(PRODUCER, "")))
     if producer is not None:
         shown[PRODUCER] = producer.name
+    if URGENCY in shown:
+        shown[URGENCY] = ", ".join(part.strip() for part in shown[URGENCY].split(",")
+                                   if not part.strip().startswith("after "))
     rest = [f"  {column}: {value}" for column, value in shown.items()
-            if column not in ("#", "Change", CHECK, SAVED_BLANKS) and value]
-    return "\n".join([f"{row.get('#', '')} {row.get('Change', '')}", f"  {CHECK}: {row.get(CHECK, '')}", *rest])
+            if column not in ("#", "Change", CHECK, ITEM, SAVED_BLANKS) and value]
+    return "\n".join([change_heading(row), f"  {CHECK}: {row.get(CHECK, '')}", *rest])
 
 
 def lands(verdict: str) -> bool:
@@ -7331,7 +7359,7 @@ def resolve_row(value: str, *, production: str = "", review_list: Path | None = 
         raise ChangeReviewError(f"--row {value} differs from --list {path}; no matching row belongs to that showrunner")
     if moved := _joined_target(list_file(name), row):
         return moved
-    raise RowNotListed(f"{value} is not on a review list")
+    raise RowNotListed("The change is not on a review list.")
 
 
 def _joined_target(path: Path, row: str) -> ReviewRowTarget | None:
@@ -7711,7 +7739,7 @@ def _run(options: CommandLine) -> int:
             separate = _work_item(options.from_name, "--from")
             work = _work_item(options.item, "--item")
             _move_item(target, separate, work)
-            print(f"{_owner(target.path)}/{target.row} -> {work.identity}")
+            print(f"Moved change from List {separate.identity[1:]} to List {work.identity[1:]}")
         case "producer-move":
             try:
                 previous = staff.native_id(_words("from", options.from_name))
@@ -7742,8 +7770,8 @@ def _run(options: CommandLine) -> int:
                 target = _row_option(options)
                 selected = next((row for row in review_rows(target.path) if row["#"] == target.row), None)
                 if selected is None:
-                    raise RowNotListed(f"{options.row} is not on the list to review")
-                print(describe(selected | {"#": row_display_id(target.path, target.row)}))
+                    raise RowNotListed("The change is not on a review list.")
+                print(with_reply_row(describe(selected), row_display_id(target.path, target.row)))
                 return 0
             # One row only: the user asks for the next one when they want it (user, 2026-10-20).
             if options.list and not options.production:
@@ -7753,8 +7781,12 @@ def _run(options: CommandLine) -> int:
                 path = Path(options.list).expanduser() if options.list else scope_list(doc)
                 waiting = change_queue(path, doc)
             shown = urgency.top(waiting.entries, waiting.name)
-            print(describe(shown.item) + (f"\n\n{len(waiting.entries) - 1} more to review" if len(waiting.entries) > 1 else "")
-                  if shown is not None else "nothing to review")
+            if shown is None:
+                print("nothing to review")
+            else:
+                print(with_reply_row(describe(shown.item), shown.item["#"]))
+                if len(waiting.entries) > 1:
+                    print(f"\n{len(waiting.entries) - 1} more to review")
         case "mark-important":
             target = _row_option(options)
             marked_at = datetime.now(user_zone()).replace(tzinfo=None)
@@ -7782,7 +7814,7 @@ def _run(options: CommandLine) -> int:
                 return 1
         case "withdraw":
             target = _row_option(options)
-            shown = row_display_id(target.path, target.row)
+            shown = _target_heading(target)
             written = withdraw_row(target.path, target.row, options.reason, now(), production_doc(options.production),
                                    off_item=options.off_item)
             print(f"{shown} withdrawn" if written else f"{shown} already withdrawn")
@@ -7791,11 +7823,11 @@ def _run(options: CommandLine) -> int:
         case "reopen":
             target = _row_option(options)
             reopen_row(target.path, target.row, options.reason, now(), production_doc(options.production))
-            print(f"{row_display_id(target.path, target.row)} reopened")
+            print(f"{_target_heading(target)} reopened")
         case "correct-withdraw-who":
             target = _row_option(options)
             correct_withdraw_who(target.path, target.row, options.at, options.who, production_doc(options.production))
-            print(f"{row_display_id(target.path, target.row)} withdrawal author set to {options.who.strip()}")
+            print(f"{_target_heading(target)} withdrawal author set to {options.who.strip()}")
         case "list-path":
             print(production_list(options.production))
         case "showrunner":
@@ -7803,13 +7835,15 @@ def _run(options: CommandLine) -> int:
         case "backfill-production":
             docs, lists = _backfill_targets(options)
             for path in lists:
-                filled, untraced = backfill(path, list_tree(path, docs), options.write)
+                candidates = pending(path)
+                filled, untraced = _backfill_production(path, list_tree(path, docs), options.write, candidates)
                 print(f"{path.name}: {len(filled)} {'filled' if options.write else 'to fill'}, "
                       + f"{len(untraced)} untraced")
+                headings = {row["#"]: change_heading(row) for row in candidates}
                 for row, name in filled.items():
-                    print(f"  {row}: {name}")
+                    print(f"  {headings[row]}: {name}")
                 for row, why in untraced.items():
-                    print(f"  {row}: untraced, {why}")
+                    print(f"  {headings[row]}: untraced, {why}")
         case "backfill-items":
             _run_backfill_items(options)
 

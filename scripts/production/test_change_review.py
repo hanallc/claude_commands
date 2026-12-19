@@ -1639,7 +1639,8 @@ class AttachedListTest(unittest.TestCase):
                 mock.patch.object(change_review, "production_list", return_value=self.current):
             code, output, error = run("show")
         self.assertEqual((code, error), (0, ""))
-        self.assertEqual(output.splitlines()[0], "child/C9 Earlier child")
+        self.assertEqual(output.splitlines()[0], "Earlier child")
+        self.assertIn("  --row child/C9", output.splitlines())
         self.assertEqual(output.splitlines()[-1], "2 more to review")
         self.assertNotIn("Parent-only", output)
         self.assertEqual({path: path.read_bytes() for path in before}, before)
@@ -4338,7 +4339,8 @@ class ChangeIdentityTests(unittest.TestCase):
         with mock.patch.object(change_review, "production_doc", return_value=self.doc):
             code, output, error = run("show", "--production", "sdlc", "--list", str(self.path))
         self.assertEqual((code, error), (0, ""))
-        self.assertEqual(output.splitlines()[0], "sdlc/C1 Unit change")
+        self.assertEqual(output.splitlines()[0], "Unit change")
+        self.assertIn("  --row sdlc/C1", output.splitlines())
         self.assertEqual(self.path.read_bytes(), before)
 
     def test_verdict_accepts_both_forms_and_keeps_the_stored_row_identity(self) -> None:
@@ -4756,7 +4758,7 @@ class ActionTest(unittest.TestCase):
         item = the_list.add(KEEPER_ID, "Existing work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
         repo, _, head = origin_commits(self.path.parent)
         sha = self.reference_commit(repo, "Own change", f"List {item.number}", head)
-        self.assert_add_and_backfill_create_a_new_item(repo, sha, "Own change", proposal=f"{item.id} (commit text)")
+        self.assert_add_and_backfill_create_a_new_item(repo, sha, "Own change", proposal=f"List {item.number} (commit text)")
 
     def assert_add_and_backfill_create_a_new_item(self, repo: Path, sha: str, title: str, *, image: str = "",
                                                   proposal: str = "") -> None:
@@ -4772,7 +4774,7 @@ class ActionTest(unittest.TestCase):
         _ = the_list.unlink(KEEPER_ID, item.id, ("change-review/C81",), source="test")
         code, output, error = run("backfill-items", "--list", str(self.path), "--repo", str(repo))
         self.assertEqual((code, error), (0, ""))
-        self.assertIn(f"change-review/C81 | {title} | no verdict | {proposal or 'new item: ' + title}", output)
+        self.assertIn(f"change-review | {title} | no verdict | {proposal or 'new item'}", output.splitlines())
 
     def test_add_keeps_the_row_when_the_item_edit_fails(self) -> None:
         args = ("add", "--production", DOC, "--list", str(self.path), "--change", "Change",
@@ -5047,11 +5049,11 @@ class ActionTest(unittest.TestCase):
                             saved_row = next(entry for entry in change_review.review_rows(self.path) if entry["#"] == row)
                             self.assertEqual(saved_row[change_review.ITEM], work.id)
                             self.assertEqual(list_records.load(KEEPER_ID, work.id).reviews, (key,))
-                        self.assertEqual(run(*args), (0, f"{key} -> {work.id}\n", ""))
+                        self.assertEqual(run(*args), (0, f"Moved change from List {separate[1:]} to List {work.number}\n", ""))
                     else:
                         result = run(*args)
                     if scenario in ("open", "closed", "read"):
-                        expected = (0, f"change-review/{row} -> {work.id}\n", "")
+                        expected = (0, f"Moved change from List {separate[1:]} to List {work.number}\n", "")
                         self.assertEqual(result, expected)
                         saved = [path.read_bytes() for path in paths[:2]]
                         self.assertEqual(run(*args), expected)
@@ -5147,7 +5149,7 @@ class ActionTest(unittest.TestCase):
                 native = {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": producer.current_session}
                 with mock.patch.dict(os.environ, native):
                     self.assertEqual(run("move-item", "--row", key, "--list", str(path), "--from", separate, "--item", work.id),
-                                     (0, f"{key} -> {work.id}\n", ""))
+                                     (0, f"Moved change from List {separate[1:]} to List {work.number}\n", ""))
                 destination = list_page.ListRecord(KEEPER_ID, list_records.load(KEEPER_ID, work.id))
                 detail = list_page.render_item_detail(root, destination, status=status, review_records={}).decode()
                 self.assertIn(f'data-studio-change="{key}"', detail)
@@ -5570,7 +5572,7 @@ class ActionTest(unittest.TestCase):
         _ = backup.write_text(content)
         status, output, error = run("backfill-items", "--list", str(latest))
         self.assertEqual((status, error), (0, ""))
-        self.assertIn("linus/C76 | Panels keep shields | no verdict | new item: Panels keep shields", output)
+        self.assertIn("linus | Panels keep shields | no verdict | new item", output.splitlines())
         self.assertEqual(list_records.load(KEEPER_ID, item.id).reviews, ("natedev/C76",))
 
     def test_backfill_rejects_a_direct_reverse_link_to_a_reused_number(self) -> None:
@@ -5582,8 +5584,8 @@ class ActionTest(unittest.TestCase):
         _ = latest.write_text('---\njoined_rows:\n  - "linus/C76 C31"\n---\n' + reused)
         status, output, error = run("backfill-items", "--list", str(latest))
         self.assertEqual((status, error), (0, ""))
-        self.assertIn("linus/C76 | Fonts redraw | no verdict | new item: Fonts redraw", output)
-        self.assertIn("linus/C31 | Panels keep shields | no verdict | new item: Panels keep shields", output)
+        self.assertIn("linus | Fonts redraw | no verdict | new item", output.splitlines())
+        self.assertIn("linus | Panels keep shields | no verdict | new item", output.splitlines())
 
     def test_backfill_uses_a_matching_commit_when_a_join_reused_the_key(self) -> None:
         stale = the_list.add(KEEPER_ID, "Old work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
@@ -5595,7 +5597,7 @@ class ActionTest(unittest.TestCase):
         _ = self.path.write_text('---\njoined_rows:\n  - "change-review/C76 C77"\n---\n' + rows)
         status, output, error = run("backfill-items", "--list", str(self.path), "--repo", str(repo))
         self.assertEqual((status, error), (0, ""))
-        self.assertIn(f"change-review/C76 | Panels keep shields | no verdict | {item.id} (commit text)", output)
+        self.assertIn(f"change-review | Panels keep shields | no verdict | List {item.number} (commit text)", output.splitlines())
 
     def test_backfill_rejects_a_reused_key_even_when_the_titles_match(self) -> None:
         item = the_list.add(KEEPER_ID, "Old work", owner=staff.StaffId(DEMO_ID), source="test", changes={})
@@ -5604,7 +5606,7 @@ class ActionTest(unittest.TestCase):
         _ = self.path.write_text('---\njoined_rows:\n  - "change-review/C76 C70"\n---\n' + rows)
         status, output, error = run("backfill-items", "--list", str(self.path))
         self.assertEqual((status, error), (0, ""))
-        self.assertIn("change-review/C76 | Panels keep shields | no verdict | new item: Panels keep shields", output)
+        self.assertIn("change-review | Panels keep shields | no verdict | new item", output.splitlines())
 
     def test_backfill_trusts_a_direct_reverse_link_without_a_join_backup(self) -> None:
         item = the_list.add(KEEPER_ID, "Existing review", owner=staff.StaffId(DEMO_ID), source="test", changes={})
@@ -5613,7 +5615,7 @@ class ActionTest(unittest.TestCase):
         _ = latest.write_text(LIST)
         status, output, error = run("backfill-items", "--list", str(latest))
         self.assertEqual((status, error), (0, ""))
-        self.assertIn(f"linus/C76 | Panels keep shields | no verdict | {item.id} (reviews key)", output)
+        self.assertIn(f"linus | Panels keep shields | no verdict | List {item.number} (reviews key)", output.splitlines())
 
     def test_backfill_follows_join_records_through_renumber_and_rename(self) -> None:
         source = self.path.parent / "change-review - before.md"
@@ -5631,13 +5633,13 @@ class ActionTest(unittest.TestCase):
         self.assertEqual((status, error), (0, ""))
         moved, = [row["#"] for row in change_review.pending(latest) if row["Change"] == "Other change"]
         self.assertNotEqual(moved, "C75")
-        self.assertIn(f"linus/{moved} | Other change | no verdict | {item.id} (reviews key)", output)
-        self.assertIn("linus/C76 | Panels keep shields | no verdict | new item: Panels keep shields", output)
+        self.assertIn(f"linus | Other change | no verdict | List {item.number} (reviews key)", output.splitlines())
+        self.assertIn("linus | Panels keep shields | no verdict | new item", output.splitlines())
         _ = latest.write_text(latest.read_text().replace('joined_rows:\n', 'joined_rows:\n  - "before/C75 C76"\n', 1))
         status, output, error = run("backfill-items", "--list", str(latest))
         self.assertEqual((status, error), (0, ""))
-        self.assertIn(f"linus/{moved} | Other change | no verdict | new item: Other change", output)
-        self.assertIn("linus/C76 | Panels keep shields | no verdict | new item: Panels keep shields", output)
+        self.assertIn("linus | Other change | no verdict | new item", output.splitlines())
+        self.assertIn("linus | Panels keep shields | no verdict | new item", output.splitlines())
 
     @staticmethod
     def reference_commit(repo: Path, subject: str, body: str, *parents: str) -> str:
@@ -5655,7 +5657,7 @@ class ActionTest(unittest.TestCase):
         _ = self.path.write_text(LIST.replace("Panels keep shields | 2026-10-14", f"Panels keep shields | {merge}"))
         status, output, error = run("backfill-items", "--list", str(self.path), "--repo", str(repo))
         self.assertEqual((status, error), (0, ""))
-        self.assertIn("change-review/C76 | Panels keep shields | no verdict | new item: Panels keep shields", output)
+        self.assertIn("change-review | Panels keep shields | no verdict | new item", output.splitlines())
 
     def test_backfill_reads_list_reference_forms_in_commit_bodies(self) -> None:
         item = the_list.add(KEEPER_ID, "Existing item", owner=staff.StaffId(DEMO_ID), source="test", changes={})
@@ -5669,7 +5671,7 @@ class ActionTest(unittest.TestCase):
                 _ = self.path.write_text(original.format(sha=sha))
                 status, output, error = run("backfill-items", "--list", str(self.path), "--repo", str(repo))
                 self.assertEqual((status, error), (0, ""))
-                self.assertIn(f"change-review/C77 | Fonts redraw | no verdict | {item.id} (commit text)", output)
+                self.assertIn(f"change-review | Fonts redraw | no verdict | List {item.number} (commit text)", output.splitlines())
 
     def test_backfill_rejects_numbers_without_an_explicit_list_reference(self) -> None:
         item = the_list.add(KEEPER_ID, "Existing item", owner=staff.StaffId(DEMO_ID), source="test", changes={})
@@ -5687,7 +5689,7 @@ class ActionTest(unittest.TestCase):
                 _ = self.path.write_text(LIST.replace("Fonts redraw | 2026-10-14", f"Fonts redraw | {sha}"))
                 status, output, error = run("backfill-items", "--list", str(self.path), "--repo", str(repo))
                 self.assertEqual((status, error), (0, ""))
-                self.assertIn("change-review/C77 | Fonts redraw | no verdict | new item: Fonts redraw", output)
+                self.assertIn("change-review | Fonts redraw | no verdict | new item", output.splitlines())
 
     def test_backfill_refuses_conflicting_list_numbers_in_a_matching_commit(self) -> None:
         item = the_list.add(KEEPER_ID, "Existing item", owner=staff.StaffId(DEMO_ID), source="test", changes={})
@@ -5699,7 +5701,7 @@ class ActionTest(unittest.TestCase):
                 _ = self.path.write_text(LIST.replace("Fonts redraw | 2026-10-14", f"Fonts redraw | {sha}"))
                 status, output, error = run("backfill-items", "--list", str(self.path), "--repo", str(repo))
                 self.assertEqual((status, error), (0, ""))
-                self.assertIn("change-review/C77 | Fonts redraw | no verdict | new item: Fonts redraw", output)
+                self.assertIn("change-review | Fonts redraw | no verdict | new item", output.splitlines())
 
     def test_backfill_refuses_multiple_numbers_after_one_list_label(self) -> None:
         first, second = [the_list.add(KEEPER_ID, title, owner=staff.StaffId(DEMO_ID), source="test", changes={})
@@ -5714,7 +5716,7 @@ class ActionTest(unittest.TestCase):
                 _ = self.path.write_text(LIST.replace("Fonts redraw | 2026-10-14", f"Fonts redraw | {sha}"))
                 status, output, error = run("backfill-items", "--list", str(self.path), "--repo", str(repo))
                 self.assertEqual((status, error), (0, ""))
-                self.assertIn("change-review/C77 | Fonts redraw | no verdict | new item: Fonts redraw", output)
+                self.assertIn("change-review | Fonts redraw | no verdict | new item", output.splitlines())
 
     def test_backfill_refuses_conflicting_list_numbers_across_matching_nested_commits(self) -> None:
         leaf_item, nested_item, merge_item = [
@@ -5732,8 +5734,8 @@ class ActionTest(unittest.TestCase):
         args = ("backfill-items", "--list", str(self.path), "--repo", str(repo))
         status, output, error = run(*args)
         self.assertEqual((status, error), (0, ""))
-        self.assertIn("change-review/C76 | Panels keep shields | no verdict | new item: Panels keep shields", output)
-        self.assertIn("change-review/C77 | Fonts redraw | no verdict | new item: Fonts redraw", output)
+        self.assertIn("change-review | Panels keep shields | no verdict | new item", output.splitlines())
+        self.assertIn("change-review | Fonts redraw | no verdict | new item", output.splitlines())
 
     def test_backfill_uses_a_matching_trailer_to_skip_an_unrelated_merge_reference(self) -> None:
         item = the_list.add(KEEPER_ID, "Existing item", owner=staff.StaffId(DEMO_ID), source="test", changes={})
@@ -5755,8 +5757,8 @@ class ActionTest(unittest.TestCase):
         _ = self.path.write_text(original)
         status, output, error = run("backfill-items", "--list", str(self.path), "--repo", str(repo))
         self.assertEqual((status, error), (0, ""))
-        self.assertIn("change-review/C76 | Font redraw | no verdict | new item: Font redraw", output)
-        self.assertIn(f"change-review/C77 | Font redraw | no verdict | {item.id} (commit text)", output)
+        self.assertIn("change-review | Font redraw | no verdict | new item", output.splitlines())
+        self.assertIn(f"change-review | Font redraw | no verdict | List {item.number} (commit text)", output.splitlines())
 
     def _backfill_preview(self, *inputs: str) -> tuple[Path, str]:
         status, output, error = run("backfill-items", "--list", str(self.path), "--dry-run", *inputs)
@@ -6351,12 +6353,12 @@ class ActionTest(unittest.TestCase):
                      "| C72 | Other verdict | fine | 2026-10-13 |\n")
         _ = self.path.write_text(original)
         args = ("backfill-items", "--list", str(self.path), "--repo", str(self.path.parent))
-        expected = ("change-review/C76 | Panels keep shields | no verdict | L1 (reviews key)\n"
-                    "change-review/C77 | Fonts redraw | no verdict | L2 (commit text)\n"
-                    "change-review/C78 | New change | no verdict | new item: New change\n"
-                    "change-review/C70 | Older | works | new item: Older\n"
-                    "change-review/C71 | Failed check | Does not work | new item: Failed check\n"
-                    "change-review/C72 | Other verdict | fine | new item: Other verdict\n")
+        expected = ("change-review | Panels keep shields | no verdict | List 1 (reviews key)\n"
+                    "change-review | Fonts redraw | no verdict | List 2 (commit text)\n"
+                    "change-review | New change | no verdict | new item\n"
+                    "change-review | Older | works | new item\n"
+                    "change-review | Failed check | Does not work | new item\n"
+                    "change-review | Other verdict | fine | new item\n")
         with mock.patch.object(change_review, "lists_directory", side_effect=ValueError("no configured directory")):
             self.assertEqual(run(*args), (0, expected, ""))
             status, preview, error = run(*args, "--dry-run", "--owner", "change-review=demo")
@@ -6581,20 +6583,21 @@ class ActionTest(unittest.TestCase):
 
     def test_show_prints_only_the_first_row_to_review_and_leaves_the_list_as_it_is(self) -> None:
         self.assertEqual(run("show", "--list", str(self.path)), (0, (
-            "change-review/C76 Panels keep shields\n  How to check: Launch Hana\n  Merged: 2026-10-14\n  On the Mac build: not yet\n\n"
+            "Panels keep shields\n  How to check: Launch Hana\n  Merged: 2026-10-14\n  On the Mac build: not yet\n  --row change-review/C76\n\n"
             + "1 more to review\n"), ""))
         self.assertEqual(self.path.read_text(encoding="utf-8"), LIST)
         self.assertEqual(run("show", "--list", str(self.fresh)), (0, "nothing to review\n", ""))
         self.assertFalse(self.fresh.parent.exists())
         for row, expected_code, expected_text in (
-            ("C77", 0, "change-review/C77 Fonts redraw"),
-            ("C999", 1, "C999 is not on the list to review"),
+            ("C77", 0, "Fonts redraw"),
+            ("C999", 1, "The change is not on a review list."),
         ):
             with self.subTest(row=row):
                 code, output, error = run("show", "--production", DOC, "--list", str(self.path), "--row", row)
                 self.assertEqual(code, expected_code)
                 self.assertIn(expected_text, output if code == 0 else error)
                 if code == 0:
+                    self.assertIn(f"  --row change-review/{row}", output.splitlines())
                     self.assertNotIn("C76", output)
                     self.assertEqual(error, "")
                 else:
@@ -6609,7 +6612,8 @@ class ActionTest(unittest.TestCase):
             return out.strip()
 
         def shown() -> str:
-            identity = run("show", "--list", str(self.fresh))[1].split(" ", 1)[0]
+            output = run("show", "--list", str(self.fresh))[1]
+            identity, = [line.removeprefix("  --row ") for line in output.splitlines() if line.startswith("  --row ")]
             self.assertTrue(identity.startswith("demo/"))
             return identity.rpartition("/")[2]
 
@@ -6721,9 +6725,9 @@ class ActionTest(unittest.TestCase):
         with (mock.patch.object(change_review, "now", return_value=ADD_TIME),
               mock.patch.object(staff, "runtime_id", return_value=DEMO_ID)):
             self.assertEqual(run("withdraw", *target, "--reason", "Check the new result"),
-                             (0, "demo/C76 withdrawn\n", ""))
+                             (0, "Panels keep shields withdrawn\n", ""))
             withdrawn = next(row for row in change_review.review_snapshot(self.path).reviewed if row["#"] == "C76")
-            self.assertEqual(run("reopen", *target, "--reason", reason), (0, "demo/C76 reopened\n", ""))
+            self.assertEqual(run("reopen", *target, "--reason", reason), (0, "Panels keep shields reopened\n", ""))
         snapshot = change_review.review_snapshot(self.path)
         rows = [dict(row) for row in snapshot.pending]
         log = rows[-1].pop("Review log")
@@ -6806,7 +6810,7 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(run(*arguments, "--at", events[0].time.isoformat())[0], 1)
         self.assertEqual(self.path.read_bytes(), text)
         self.assertEqual(run(*arguments, "--at", ADD_TIME.isoformat()),
-                         (0, "change-review/C70 withdrawal author set to natedev\n", ""))
+                         (0, "Older withdrawal author set to natedev\n", ""))
         after, = change_review.review_snapshot(self.path).reviewed
         self.assertEqual(review_events.decode(after.pop("Review log")),
                          (events[0], replace(events[1], who="natedev")))
@@ -7050,7 +7054,7 @@ class ActionTest(unittest.TestCase):
         with mock.patch.object(worktrees, "remove_git_checkout") as remove:
             code, output, _ = run("withdraw", "--production", DOC, "--list", str(self.path), "--row", "C76",
                                   "--reason", "reverted")
-        self.assertEqual((code, output), (0, "fixture/C76 withdrawn\n"))
+        self.assertEqual((code, output), (0, "Panels keep shields withdrawn\n"))
         remove.assert_called_once_with(tree, repo)
 
     def test_a_verdict_for_a_row_not_to_review_is_refused(self) -> None:
@@ -7388,14 +7392,14 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
                 code, output, warning = run(*command)
             finally:
                 lock.unlink()
-            self.assertEqual((code, output), (0, f"hana/C1 -> {work.id}\n"))
+            self.assertEqual((code, output), (0, f"Moved change from List {separate[1:]} to List {work.number}\n"))
             self.assertIn("written but not committed", warning)
             self.assertEqual(self.git("rev-parse", "HEAD"), commit_before)
             self.assertEqual(change_review.pending(self.path)[0][change_review.ITEM], work.id)
             self.assertEqual(list_records.load(KEEPER_ID, work.id).reviews, ("hana/C1",))
             self.assertNotIn(separate, the_list.change_item_records())
             state = self.path.read_bytes()
-            self.assertEqual(run(*command), (0, f"hana/C1 -> {work.id}\n", ""))
+            self.assertEqual(run(*command), (0, f"Moved change from List {separate[1:]} to List {work.number}\n", ""))
 
         self.assertEqual(self.git("rev-list", "--count", f"{commit_before}..HEAD"), "1")
         self.assertEqual(self.git("status", "--porcelain"), "")
@@ -7409,7 +7413,7 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
         self.assertNotEqual(other_edit, before_edit)
         _ = self.path.write_text(other_edit)
         with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": producer.current_session}):
-            self.assertEqual(run(*command), (0, f"hana/C1 -> {work.id}\n", ""))
+            self.assertEqual(run(*command), (0, f"Moved change from List {separate[1:]} to List {work.number}\n", ""))
         with self.subTest(retry="unrelated edit after the move commit"):
             self.assertEqual(self.git("rev-parse", "HEAD"), commit_after)
         self.assertEqual(self.path.read_text(), other_edit)
@@ -7436,7 +7440,7 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
                 both_edits = move_only.replace("| C2 | Keep the new words |", "| C2 | Another edit |")
                 self.assertNotEqual(both_edits, move_only)
                 _ = self.path.write_text(both_edits)
-                self.assertEqual(run(*command), (0, f"hana/C3 -> {work.id}\n", ""))
+                self.assertEqual(run(*command), (0, f"Moved change from List {row[change_review.ITEM][1:]} to List {work.number}\n", ""))
             self.assertEqual(self.git("rev-list", "--count", f"{before_move}..HEAD"), "1")
             path = self.path.relative_to(self.repo)
             self.assertEqual(self.git("show", f"HEAD:{path}"), move_only.strip())
@@ -7469,7 +7473,7 @@ os.execv(""" + repr(binary) + """, [""" + repr(binary) + """, *sys.argv[1:]])
                 edited = move_only.replace(b"| C2 | Another edit |", b"| C2 | Later toolbar edit |")
                 self.assertNotEqual(edited, move_only)
                 _ = self.path.write_bytes(edited)
-                self.assertEqual(run(*command), (0, f"hana/C4 -> {work.id}\n", ""))
+                self.assertEqual(run(*command), (0, f"Moved change from List {separate[1:]} to List {work.number}\n", ""))
             self.assertEqual(self.git("rev-list", "--count", f"{before_move}..HEAD"), "1")
             committed = subprocess.run(["git", "-C", str(self.repo), "show", f"HEAD:{path}"],
                                        check=True, capture_output=True).stdout

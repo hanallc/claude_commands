@@ -939,7 +939,7 @@ def change_item(path: Path, row: dict[str, str], assignment: change_routing.Chan
         ChangeSource(path, row, assignment, slots, handed_at, validators, answered_by, answered_at),
         entry.urgency, after, queue,
         row['#'] if local else prefix+'/'+row['#'], change_review.prerequisite_key(entry.after, path, current),
-        entry.value, change_review.describe(row | {'#':shown},record=members),
+        entry.value, change_review.describe(row, record=members),
         review_events.waiting_why(slots.waiting_why), answer_time=status_time,
         body_answer_events=frozenset(body_answer_events))
 
@@ -2770,8 +2770,9 @@ def next_queue(kind: str, scope: Path | staff.StaffRow, below: bool, members: st
     else:
         owner = scope if isinstance(scope,staff.StaffRow) else unit_lookup.doc_owner(scope,members)
         queue = urgency.scope_queue('investigation-'+owner.id,below)
-    return queue,[urgency.Entry(item.queue_key,item.text,item.urgency,item.times.filed.replace(tzinfo=None),
-        item.value,item.queue_after) for item in selected]
+    return queue, [urgency.Entry(item.queue_key,
+        change_review.with_reply_row(item.text, item.id) if item.type == ReviewType.CHANGE else item.text,
+        item.urgency, item.times.filed.replace(tzinfo=None), item.value, item.queue_after) for item in selected]
 
 
 def count_items(items: list[ReviewItem], now: datetime, source: str = '') -> int:
