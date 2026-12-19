@@ -803,11 +803,14 @@ class ReviewPageTests(ReviewPageFixture):
                 markup, newer=newer, place=place, holds=False, start=f"type({words},'typed words');" + toggle + closed),
                 [[]])
         with self.subTest(hold='an Ask save that never answers'):
-            # The item closes while the save runs, so only the save holds the reload.
+            # Open and close another row so only the pending save blocks the reload.
             short = markup.replace('data-request-timeout-seconds="15"', 'data-request-timeout-seconds="5"', 1)
             self.assertNotEqual(short, markup)
             save = (f"type({words},'Which check passed?');const form={words}.form;"
-                    + "form.requestSubmit(form.querySelector('[value=\"question\"]'));" + toggle + closed)
+                    + "form.requestSubmit(form.querySelector('[value=\"question\"]'));"
+                    + "check(!row.isConnected,'Ask removes the row.');"
+                    + "const other=document.querySelector('[data-review] [data-list-item] .list-toggle');"
+                    + "other.click();other.click();check(!("+opened+"),'The other item closes.');")
             self.assertEqual(newer_script_reload_results(
                 short, newer=newer, place=place, start=CONTROL_SAVE_TIMEOUT+save,
                 saves=True, end=EXPIRE_SAVE), [[]])
@@ -830,9 +833,9 @@ class ReviewPageTests(ReviewPageFixture):
         self.use_legacy_change_index()
         change = next(item for item in review_items.read(self.root) if item.type == review_items.ReviewType.CHANGE)
         validating = replace(change, state=review_items.ReviewState.VALIDATING, actions=('question',))
-        with patch_snapshot_records([validating]):
-            markup = browser_markup(self.root, show='all')
         rows = [replace(change, key=f'page-owner/C{number}', id=f'C{number}') for number in range(1, 61)]
+        with patch_snapshot_records([replace(validating, key=row.key, id=row.id) for row in rows]):
+            markup = browser_markup(self.root, show='all')
         with patch_snapshot_records(rows):
             open_markup = browser_markup(self.root)
         probe = r'''<script>
@@ -859,35 +862,34 @@ class ReviewPageTests(ReviewPageFixture):
   }
  };
  const settled=form=>until(()=>!form.dataset.sending,'The save did not settle.');
+ const returnPending=async()=>{
+  check(!row(),'Ask removes the card before the reply.');
+  scrollTo({top:document.documentElement.scrollHeight,behavior:'instant'});
+  await until(()=>scrollY>=innerHeight,'The page did not scroll one viewport.');
+  await until(()=>!content.querySelector('[data-record-motion]'),'The row did not finish leaving.');
+  scrollTo({top:0,behavior:'instant'});
+  await until(row,'The pending row did not return.');
+ };
  try{
   if(VALIDATING) content.querySelector('#filter-show-all').click();
   toggle().click();const first=await readyReviewCard(row()),words=first.elements.feedback;
   edit(words,'Which check passed?');
   if(VALIDATING){
-   ask(first);
+   ask(first);await returnPending();
    edit(words,'Which check ran?');edit(words,'Which check passed?');
    words.focus();words.setSelectionRange(3,7);
    finishPost(Response.json({answer:'question saved',words_saved:true}));await settled(first);
    check(words.value==='Which check passed?' && document.activeElement===words &&
     words.selectionStart===3 && words.selectionEnd===7,
     'A saved Ask preserves words edited during the save and keeps their selection.');
-   ask(first);close();toggle().click();
+   ask(first);await returnPending();close();toggle().click();
    const reopened=await readyReviewCard(row());
    finishPost(Response.json({reason:'An earlier refusal.'},{status:400}));await settled(first);
    check(recordIsOpen(row()) && !reopened.querySelector('[data-send-status]').textContent.includes('Not saved:'),
     'A refusal from before Close stays out of the reopened item.');
   }
   const sent=await readyReviewCard(row());
-  ask(sent);close();
-  if(!VALIDATING){
-   scrollTo({top:document.documentElement.scrollHeight,behavior:'instant'});
-   const departure=content.querySelector('[data-record-motion-key="page-owner/C1"]');
-   await nextFrame();
-   check(scrollY>=innerHeight,'The page scrolls one viewport during the save.');
-   await until(()=>!departure?.isConnected,'The row did not finish leaving.');
-   scrollTo({top:0,behavior:'instant'});
-   await until(row,'The pending row did not return.');
-  }
+  ask(sent);await returnPending();close();
   toggle().click();
   const reopened=await readyReviewCard(row());
   edit(reopened.elements.feedback,'Keep these later words.');
@@ -901,6 +903,7 @@ class ReviewPageTests(ReviewPageFixture):
    check(reopened.querySelector('[data-send-status]').textContent.includes('The save outcome is not known yet.') &&
     reopened.elements.feedback.value==='Keep the words after Ask.',
     'An unreadable response reports an unconfirmed save and keeps the draft.');
+   await until(()=>!content.querySelector('[data-record-motion]'),'The card did not finish returning.');
    ask(reopened);finishPost(Response.json({reason:'The save failed.'},{status:400}));await settled(reopened);
    check(reopened.querySelector('[data-send-status]').textContent==='Not saved: The save failed.' &&
     reopened.elements.feedback.value==='Keep the words after Ask.',
@@ -1054,7 +1057,7 @@ class ReviewPageTests(ReviewPageFixture):
   form.elements.feedback.value='Which check passed?';
   form.elements.feedback.dispatchEvent(new Event('input'));
   form.requestSubmit(form.querySelector('[value="'+action+'"]'));
-  await until(()=>detail().textContent.includes('The saved words.'),'The saved body did not appear.');
+  await until(()=>detail()?.textContent.includes('The saved words.'),'The saved body did not appear.');
   check(action!=='question' || bodyReads>0,'Ask requests the saved body.');
   const refresh=version=>{
    pageVersion=version;
@@ -1644,6 +1647,39 @@ frame.src=PLACE;
                     {review_page.PAGE_PATH: card[:end], '/probe': script}, '/probe', 'firefox'), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
+    def test_standalone_card_leaves_before_the_reply_and_returns_with_the_draft(self) -> None:
+        from scripts.review_links.test_page_frame import window_probe_results
+
+        key = self.change_with_unread_answer()
+        card = review_page.build_snapshot(self.root).body(key, view=review_page.ReviewBodyView.CARD)
+        probe = r"""<iframe></iframe><script>
+const frame=document.querySelector('iframe');
+frame.addEventListener('load',async()=>{
+ const failures=[];
+ WAIT_FOR_BROWSER_STATE
+ try{
+  const win=frame.contentWindow,doc=frame.contentDocument;
+  const form=doc.querySelector('[data-review-form]'),row=form.closest('[data-list-item]');
+  let reply;
+  win.fetch=()=>new Promise(resolve=>{reply=resolve;});
+  form.elements.feedback.value='Keep the draft.';
+  form.requestSubmit(form.querySelector('[value="works"]'));
+  if(!reply || row.getClientRects().length) failures.push('The card must leave before the reply.');
+  reply(win.Response.json({reason:'Try again.'},{status:400}));
+  await until(()=>!form.dataset.sending,'the failed save',doc.body);
+  if(!row.getClientRects().length || form.elements.feedback.value!=='Keep the draft.' ||
+     doc.querySelector('[data-review-card-notice]').textContent!=='Not saved: Try again.')
+   failures.push('The card must return with its draft and the reason.');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+},{once:true});
+frame.src=PLACE;
+</script>"""
+        probe = probe.replace('WAIT_FOR_BROWSER_STATE', WAIT_FOR_BROWSER_STATE).replace('PLACE', json.dumps(review_page.card_url(key)))
+        self.assertEqual(window_probe_results(
+            {review_page.PAGE_PATH: card, '/probe': probe.encode()}, '/probe', 'firefox'), [[]])
+
+    @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_studio_refresh_keeps_the_pending_show_updates_action(self) -> None:
         self.studio_card_refresh_probe(r"""
  const url=win.location.href;
@@ -2071,9 +2107,7 @@ frame.src=PLACE;
     'The new body enables Ask with the Validating state before the index arrives.');
   form.requestSubmit(button);
   await until(()=>reply,'the submitted action');
-  if(validating)
-   check(!document.querySelector('[data-record-motion-key="change-1"]') && recordIsOpen(row(1)),
-    'Ask leaves the Validating card open while the send waits.');
+  check(!row(1),'The card leaves before the save reply.');
   reply();
   await until(()=>recordDetails(row(1))?.querySelector('[data-saved-fixture]'),'the saved detail');
   check(reads.join()==='1' && content.dataset.version===snapshots.initial.version && recordIsOpen(row(1)),
