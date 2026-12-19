@@ -1986,6 +1986,23 @@ class SendTests(SendFixture):
         self.assertIn("Timer report.", self.batch_text(delivered))
         self.assertEqual(FakeProducerTimers(self.root).active_callbacks(), [])
 
+    def test_kept_codex_worker_completion_uses_showrunners_when_home_has_no_credit(self) -> None:
+        self.session("recipient", "Recipient")
+        member = self.staff_rows["recipient"]
+        worker = staff.StaffId("codex-worker")
+        self.staff_rows[worker] = staff.StaffRow(worker, "worker", "impl", staff.ReportsTo(member.id),
+                                                 current_session=worker)
+        owner = send.staff_queue_key(member.id)
+        message = send.Message(owner, "impl", "", "Work complete.", "worker-completion:pass:done",
+                               stamp=send.CodexSender(worker))
+        send.enqueue(message, "busy", send.now(), recipient=send.StableRecipient(owner), kept_after_busy=True)
+        with self.spent_home_relay():
+            self.assertEqual(send.deliver_kept(member.id), 0)
+        delivered, = self.relayed
+        self.assertEqual(delivered.stamp, message.stamp)
+        self.assertEqual(delivered.text, message.text)
+        self.assertEqual(self.kept_entries(member), [])
+
     def test_detached_result_uses_the_showrunner_account_when_the_home_has_no_credit(self) -> None:
         from scripts.agents import detached_runs
 

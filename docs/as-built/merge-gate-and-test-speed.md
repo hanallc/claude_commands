@@ -591,8 +591,12 @@ During an account move, Claude's shell cleanup sends SIGTERM to the background p
 A detached gate runs in a separate process session and continues after the move.
 The supervisor uses the caller's staff ID to send the result message to the current session.
 The log is beside the run record in `<run folder>/detached_runs/`.
-Pass close and the next start in that folder delete each delivered run's record and log.
-The gate result stays in buildlog `gate_runs`: the commit, tree, status, selection and module count.
+Cleanup runs at pass close and at the next start in that folder.
+Before cleanup deletes a finished record, it moves the log to `~/.local/state/buildlog/detached_runs/<run-id>.log`.
+`BUILDLOG_DIR` overrides the buildlog root.
+If the move fails, cleanup reports the error and keeps the run files for the next attempt.
+Buildlog keeps the log and the gate result indefinitely.
+The `gate_runs` index gives the commit, tree, status, selection and module count.
 
 A Claude session uses this form: a unit director, a showrunner or a worker.
 Set `RUN_FOLDER` to the unit director's `SESSION_DIR` or the showrunner's `STATE_DIR`.
@@ -925,9 +929,6 @@ It runs `gate.py --types-only --nightly-report --merge-branch B --production <sh
 The copy's gate script requests placement under the default placement rule.
 The copy owner is the configured `owner.nightly`.
 `gate.py --types-only` checks `NIGHTLY_TYPE_DIRS` in folder groups and starts no test module.
-For a worker check, commit locally and run
-`~/.claude/scripts/lib/py ~/.claude/scripts/copies/copies.py run --repo <worktree> --commit <sha> -- ./scripts/lib/py scripts/production/gate.py --types-only`.
-The queue reads the local commit. No push is needed.
 Only `--nightly-report` enables nightly reporting for a types-only run.
 The job name is the test nightly job.
 The Mac Linux guest runs the type check itself when it has `basedpyright` and `uv`.
@@ -1794,7 +1795,7 @@ The status line reads assignments from staff rows instead of these environment n
 
 - **Selection requires certification.** Unaffected modules may be omitted only by the dependency selector against a full certified ancestor. Full runs still cover every module; no test is disabled, no assertion weakened and no tier removed from the full gate. A red under load is fixed at its source: an event-driven wait, a drained pipe, an injected `TimeoutExpired`, a hang guard.
 
-- **The gate finds test modules recursively.** Every `scripts/**/test_*.py` file outside `__pycache__` is part of discovery. Checks that require an installed system use a different file name. After an install, run the installed-hook check with `cd ~/.claude/scripts && ~/.claude/scripts/lib/py -m unittest berth.tests.check_installed_hooks`.
+- **The gate finds test modules recursively.** Every `scripts/**/test_*.py` file outside `__pycache__` is part of discovery. Checks that require an installed system use a different file name. `scripts/berth/install/install.sh` runs the installed-hook check, `berth.tests.check_installed_hooks`, as its last step; a failed check fails the install.
 
 - **Override defaults stay as they are.** Each default is pinned by a test that runs the real script or module with the override unset and observes the default through behavior: the sleep argument, the attempt count, the clock source, the fsync/PRAGMA call, the computed module value. No test reads a literal from source. A new override needs the same pin.
 

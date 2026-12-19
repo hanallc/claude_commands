@@ -557,6 +557,54 @@ document.querySelector('[data-refusal-answer="Keep it"]').click();
             finally:
                 release.set()
 
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the answer test.")
+    def test_answer_hides_the_card_at_the_press_and_a_failure_shows_it_again(self) -> None:
+        unit, draft = self.refusal_draft()
+        _ = update_registration.file_refusal_question(unit, NOW, draft)
+        _ = write_config_fixture(conf.path("review_links"), "page_refresh_seconds=60\n")
+        with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
+                                      "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
+              patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False, needs=())),
+              patch.object(review_submissions, "move_reply_proofs"), self.studio_review_server() as origin):
+            browser = self.firefox()
+            url = origin + for_you_page.PAGE_PATH
+            with browser.single_origin_page(url, 1440, 900, dark=True, reduced_motion=True):
+                browser.wait_for_load(url)
+                probe = r"""
+const done=arguments[0], cards=document.querySelector('[data-for-you-cards]');
+const card=cards.querySelector('.for-you-refusal'), fetchPage=window.fetch.bind(window);
+let release;
+const answer=new Promise(resolve=>release=resolve);
+window.fetch=async(url,options)=>{
+ if(typeof url==='string' && url.includes('view=studio-inline')){
+  await answer;
+  return new Response('',{status:404});
+ }
+ return fetchPage(url,options);
+};
+const choice=card.querySelector('[data-refusal-answer="Keep it"]');
+choice.focus();
+choice.click();
+const press={hidden:card.hidden,hiddenCount:cards.dataset.hiddenCount};
+const timer=setTimeout(finish,5000);
+const observer=new MutationObserver(()=>{if(!card.hidden) finish();});
+observer.observe(card,{attributeFilter:['hidden']});
+release();
+function finish(){
+ clearTimeout(timer);observer.disconnect();
+ const status=card.querySelector('[data-refusal-status]');
+ done({press,hidden:card.hidden,status:status.hidden ? null : status.textContent,
+  enabled:!choice.disabled,title:card.querySelector('h2').textContent,hiddenCount:cards.dataset.hiddenCount});
+}
+"""
+                result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
+                                                                {"args": [], "script": probe}))
+                self.assertEqual(result["value"], {
+                    "press": {"hidden": True, "hiddenCount": "1"}, "hidden": False,
+                    "status": "This question is no longer available.", "enabled": True,
+                    "title": "Move the file?", "hiddenCount": "0",
+                })
+
     def watch_answer_delivery(self) -> threading.Event:
         delivered = threading.Event()
         deliver = change_page.deliver_with_outcome

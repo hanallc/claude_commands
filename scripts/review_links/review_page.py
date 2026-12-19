@@ -4869,9 +4869,15 @@ function bindCard(row,zone,settings){
   }
   report('');
   let saved=false;
-  const hideForSend=()=>boxFrame?.dispatchEvent(new Event('review-card-sending'));
-  const responseFollowup=row.dataset.type==='response' && outcome==='question';
-  const hold=holdCard(row,responseFollowup ? held=>{if(held) hideForSend();} : undefined);
+  const hold=holdCard(row,undefined,{undoPressed(){
+   if(!boxFrame) return;
+   boxFrame.dispatchEvent(new Event('review-card-undo'));
+   return hideForSend;
+  }});
+  const hideForSend=()=>{
+   if(boxFrame) boxFrame.dispatchEvent(new Event('review-card-sending'));
+   else hold.hide();
+  };
   const finishSave=(message='')=>{
    if(reviewDraftWords(key)){
     hold.restore();
@@ -4892,7 +4898,7 @@ function bindCard(row,zone,settings){
    form,hold,url:card.dataset.actionPath || location.pathname,
    saveOnly:new URLSearchParams(location.search).get('view')==='studio-question',
    receiver:sendActionReceiver(form,data,button),button,
-   sending:responseFollowup || data.has('feedback_retry') ? undefined : hideForSend,
+   sending:hideForSend,
    confirmedSave:result=>confirmReviewDraft(key,submitted,confirmedReviewWords(data,result),form),
    saved:result=>finishSave(result.detail_unavailable ? 'Saved; the item could not refresh.' : ''),
    failed:reason=>report('Not saved: '+reason),
@@ -4900,7 +4906,7 @@ function bindCard(row,zone,settings){
    deliveryFailed:report,
    undone:message=>{
     report(message);
-    if(boxFrame) boxFrame.dataset.focusReviewDraft='';
+    if(boxFrame?.hidden) boxFrame.dataset.focusReviewDraft='';
     else form.elements.feedback.focus();
    },
    displayFailed:()=>finishSave('Saved; the item could not refresh.'),
@@ -5215,10 +5221,7 @@ const view=createRecordTable({...reviewPlaceOptions,...reviewRecordLinks,content
   }
  },
  focusKey:()=>focusAfterLoad?.key,
- pinOpenRow:key=>{
-  const pending=pendingSaves.get(key);
-  return (!pending || !pending.toast && pending.keepOpen) && !awaitsHandoff(key);
- },
+ pinOpenRow:key=>!pendingSaves.has(key) && !awaitsHandoff(key),
  unmount:rememberItem,
  rememberItem,
  place:params=>{
@@ -5483,10 +5486,9 @@ function bindForm(row){
  if(!form.elements.feedback) return;
  const send=async(outcome,data,label,button)=>{
    const retrying=data.has('feedback_retry');
-   if(retrying) await view.rowSettled(recordFromDetail(form));
    const current=recordFromDetail(form);
    if(!view.canSubmit(form,data.get('row')) || view.openItem!==current || current.dataset.bodyLoaded!=='true' ||
-    !index.has(key) || cardSubmitBlocked(form,view.rowFading(key)) ||
+    !index.has(key) || cardSubmitBlocked(form,!retrying && view.rowFading(key)) ||
     pendingSaves.has(key) || recoveringForm(key,form) || form.hasAttribute('data-review-saved-draft')) return;
    const row=current;
    recovering.delete(key);
@@ -5500,22 +5502,24 @@ function bindForm(row){
    showActionFailure(notice);
    const validationQuestion=row.dataset.state==='Validating' && outcome==='question';
    const handed=row.dataset.type==='change' && ['validate','question','feedback'].includes(outcome);
-   // A question or feedback on a change or a proposal shows its own result, so its row stays open through the save.
-   const keepOpen=['question','feedback'].includes(outcome) && row.dataset.type==='change';
-   const undoEnabled=content.dataset.undoEnabled==='true';
-   const responseFollowup=outcome==='question' && row.dataset.type==='response';
-   const held=!retrying && undoEnabled && ['later','validate'].includes(outcome);
-   const departing=!retrying && !validationQuestion && !(undoEnabled && responseFollowup);
-   const pending={saved:false,departing,held,keepOpen,toast:false,top:scrollY};
+   const showDetail=['question','feedback'].includes(outcome) && row.dataset.type==='change';
+   const held=!retrying && content.dataset.undoEnabled==='true' && ['later','validate'].includes(outcome);
+   const pending={saved:false,departing:true,held,toast:false,top:scrollY};
    pendingSaves.set(key,pending);pageRefresh.abandon();drawSaveState(key);
    reviewDraftsChanged();
    const request=view.startItemRequest(key),session=view.openSession;
    const closes=outcome==='later' || !['question','feedback','validate'].includes(outcome);
+   const logPosition=view.holdLog();
    const submission=view.preserveRecordRowTop(()=>view.startAction(row));
    const hold=holdCard(row,hidden=>{
     pending.toast=hidden;
     if(hidden){pending.held=true;view.applyAction();}
-   });
+   },{undoPressed(){
+    const departing=pending.departing;
+    pending.departing=false;
+    view.applyAction();
+    return ()=>{pending.departing=departing;};
+   }});
    const reopened=()=>view.openItem?.dataset.key===key && view.opened.has(key) &&
     !view.currentItemRequest(request);
    const showResult=result=>{
@@ -5525,6 +5529,10 @@ function bindForm(row){
    const settle=async()=>{
     pendingSaves.delete(key);setCardSubmitting(form,false);drawSaveState(key);pageRefresh.changed();
     reviewDraftsChanged();
+    if(logPosition && pending.departing && view.currentItemRequest(request)){
+     if(!row.getClientRects().length) await view.rowSettled(row);
+     if(view.currentItemRequest(request)) view.restoreLog(logPosition);
+    }
     if(isDeferredLink(key)){
      const link=deferredLink;
      await afterRowAnimations(()=>{
@@ -5558,7 +5566,7 @@ function bindForm(row){
     confirmReviewDraft(key,draftAtSubmit,confirmedReviewWords(data,result),currentForm);
    },
    saved:async result=>{
-    const showOwnDetail=view.currentItemRequest(request) && keepOpen && !result.detail_closed;
+    const showOwnDetail=view.currentItemRequest(request) && showDetail && !result.detail_closed;
     const savedMessage=result.detail_unavailable && !showOwnDetail
      ? {kind:'failure',message:'Saved; the item could not refresh.'}
      : {kind:'success',message:''};
@@ -5579,6 +5587,7 @@ function bindForm(row){
     }
     if(validationQuestion){
      hold.restore();
+     pendingSaves.delete(key);
      view.preserveRecordRowTop(()=>{
       if(result.detail_closed && !reopened()) view.closeCard(key);
       showResult(savedMessage);
@@ -5627,14 +5636,15 @@ function bindForm(row){
     if(view.currentItemRequest(request))
      recordDetails(view.openItem).querySelector('textarea[name="feedback"]')?.focus();
    },
-   displayFailed:wasHeld=>{
+   displayFailed:()=>{
     if(!view.currentItemRequest(request)) return;
+    pendingSaves.delete(key);
     view.preserveRecordRowTop(()=>{
      if(closes){
       view.closeCard(key);
       showResult({kind:'failure',message:'Saved; the item could not refresh.'});
      }else{
-      if(wasHeld) view.applyAction();
+      view.applyAction();
       view.savedItemError(request);
      }
     });
@@ -5697,7 +5707,18 @@ function bindForm(row){
 }
 function bind(){view.replace(false);}
 content.addEventListener('click',event=>{
- if(event.target.matches('[data-retry-review-read]')) void pageRefresh.refresh(true);
+ if(event.target.matches('[data-retry-review-read]')){
+  const button=event.target,notices=content.querySelector('[data-review-source-notices]');
+  notices.hidden=true;
+  button.disabled=true;
+  button.setAttribute('aria-busy','true');
+  void pageRefresh.refresh(true).finally(()=>{
+   notices.hidden=!notices.children.length;
+   button.disabled=false;
+   button.removeAttribute('aria-busy');
+  });
+  return;
+ }
  const chip=event.target.closest('[data-filter-row="type"] [data-filter-value][aria-pressed="false"]');
  const show=content.dataset.show,kind=chip && filterControl.value(chip);
  if(chip && typeChipShow(show,kind==='all' ? '' : kind)!==show)
@@ -5891,7 +5912,11 @@ function renderReviewDrafts(){
   const choice=record.message==='Not saved: '+reviewDraftChoiceChanged ? record.message : '';
   if(entry.choice.textContent!==choice) entry.choice.textContent=choice;
   entry.choice.hidden=!choice;
-  const failure=record.saveFault || saveFailureMessage;
+  const delivering=openingDraftKey===key && Boolean(record.deliveryRetry);
+  entry.message.hidden=delivering;
+  if(delivering) entry.row.setAttribute('aria-busy','true');
+  else entry.row.removeAttribute('aria-busy');
+  const failure=record.saveFault || (record.deliveryRetry && record.message) || saveFailureMessage;
   if(entry.message.textContent!==failure) entry.message.textContent=failure;
   const words=record.edit.draft.feedback;
   if(entry.words.value!==words) entry.words.value=words;
