@@ -19,7 +19,7 @@ from scripts.build_queue import admission_client as client, admission_protocol a
 from scripts.build_queue import queue_place as queue, step_estimator
 from scripts.lib import build_folders
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lib.waiter_memory_test_support import assert_waiter_memory, sampled
+from scripts.lib.waiter_memory_test_support import assert_waiter_memory, child_named, sampled
 from scripts.lint.memory_test_support import admission_configuration_fixture
 
 GRANT = wire.Admitted("reservation-1", 1 << 30, "fallback", "/nonexistent/max", "/nonexistent/wave", {})
@@ -79,16 +79,15 @@ class ShellWaitTests(unittest.TestCase):
 
     def test_a_stop_signal_ends_the_wait_with_the_signal_name(self) -> None:
         with TemporaryDirectory() as folder:
-            place = ShellPlace(Path(folder), "touch RECORD; exec sleep 60")
+            # The program ends by itself soon after the stop; --shell-wait-end stops a real scope.
+            place = ShellPlace(Path(folder), "touch RECORD; exec sleep 1")
             with place.start() as holder:
                 deadline = time.monotonic() + TEST_HANG_GUARD_SECS
                 while not place.record.exists() and time.monotonic() < deadline:
                     time.sleep(0.02)
                 holder.send_signal(signal.SIGTERM)
                 _ = holder.wait(timeout=TEST_HANG_GUARD_SECS)
-            child, kind, value = place.end.read_text().split()[1:]
-            os.kill(int(child), signal.SIGKILL)
-            self.assertEqual((kind, value), ("stopped", "TERM"))
+            self.assertEqual(place.ending(), ["stopped", "TERM"])
 
     def test_the_holder_and_its_sampler_keep_to_the_wait_memory_limit(self) -> None:
         with TemporaryDirectory() as folder:
@@ -98,9 +97,7 @@ class ShellWaitTests(unittest.TestCase):
                 while not place.record.exists() and time.monotonic() < deadline:
                     time.sleep(0.02)
                 time.sleep(0.2)
-                children = Path(f"/proc/{holder.pid}/task/{holder.pid}/children").read_text().split()
-                sampler = next(int(pid) for pid in children
-                               if Path(f"/proc/{pid}/comm").read_text().strip() == "bash")
+                sampler = child_named(holder.pid, "bash")
                 with sampled(holder.pid) as holder_peak, sampled(sampler) as sampler_peak:
                     time.sleep(0.5)
                 _ = holder.wait(timeout=TEST_HANG_GUARD_SECS)

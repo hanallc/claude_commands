@@ -373,9 +373,10 @@ class QueuePlace:
         Bash starts the program, samples its scope and waits for it, so no Python process stays during the run.
         The holder keeps its pid, start time and command line, so the queue and the Kill route still know it.
         Bash then runs queue_place.py --shell-wait-end, which stops the scope and releases the reservation.
-        Return with nothing started when the shell wait cannot run; the caller then uses popen.
+        Only the cargo wrapper route uses it. Return with nothing started when the shell wait cannot run;
+        the caller then uses popen.
         """
-        if (sys.platform != "linux" or self.purpose != ProgramPurpose.BATCH
+        if (sys.platform != "linux" or self.purpose != ProgramPurpose.BATCH or not argv or Path(argv[0]).name != "cargo"
                 or not isinstance(self.reservation, HeldReservation) or isinstance(self.program, StartedProgram)
                 or os.environ.get("BUILDLOG_SCOPE") == "0" or (self.arguments and tuple(argv) != self.arguments)):
             return
