@@ -1417,6 +1417,36 @@ def run_limit_text(wait: RunLimitWait) -> str:
     return f"{wait.used} of {wait.limit} {wait.repository} runs on {wait.machine}{held}"
 
 
+def wait_subject(snapshot: AdmissionWaitSnapshot) -> str:
+    """Name what a waiting step waits for. The first words of its wait line use it.
+
+    A lane, GPU slot, disk, folder, hold, start time or estimate wait names that wait. The memory queue order and a memory need say memory.
+    """
+    decision = snapshot.decision
+    cause = snapshot.head_reason.cause if isinstance(snapshot.head_reason, HeadAdmissionStatus) else snapshot.head_reason
+    if isinstance(decision.run_limit, RunLimitWait):
+        cause = decision.run_limit
+    elif isinstance(decision.gpu, GpuSlotWait):
+        cause = decision.gpu
+    if isinstance(cause, RunLimitWait):
+        if cause.limit == 0:
+            return f"the {cause.repository} lane on {cause.machine} (0)"
+        return f"a {cause.repository} lane on {cause.machine}"
+    if isinstance(cause, GpuSlotWait):
+        return "the GPU test slot"
+    if isinstance(cause, (BuildSpaceLow, BuildSpaceUnreadable)):
+        return "/build space"
+    if isinstance(cause, placement.CargoFolderWait):
+        return "the cargo folder"
+    if isinstance(cause, HomeHeld):
+        return "the natedev hold"
+    if isinstance(cause, StartSpacingWait):
+        return "the next start time"
+    if isinstance(cause, EstimateExpired):
+        return "a new estimate"
+    return "memory"
+
+
 def head_wait_text(reason: HeadAdmissionStatus, zone: ZoneInfo) -> str:
     cause = reason.cause
     if isinstance(cause, (PressureUnavailable, ReadingUnavailable)):
