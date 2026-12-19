@@ -81,6 +81,25 @@ class CodexHardStopTests(unittest.TestCase):
                 claim.assert_not_called()
                 recover.assert_not_called()
 
+    def test_daemon_threads_reads_only_a_live_managed_daemon(self) -> None:
+        from scripts.message import codex_daemon
+
+        home = Path("/fixture/.codex1")
+        threads = [codex_daemon.DaemonSession("thread-1", "/work", "idle"), codex_daemon.DaemonSession("thread-2", "/work", "active")]
+        with isolated_hard_stop() as root:
+            _ = write_process(root, 41, 1, b"/opt/codex\0app-server\0--managed-daemon", b"CODEX_HOME=" + os.fsencode(home))
+            _ = write_process(root, 42, 1, b"/opt/codex\0resume", b"CODEX_HOME=" + os.fsencode(home))
+            with mock.patch.object(codex_daemon, "loaded_sessions", return_value=threads) as loaded:
+                self.assertEqual(codex_hard_stop.daemon_threads(home, ProcessLifetime(41, "41")),
+                                 codex_hard_stop.DaemonThreads(frozenset({"thread-1", "thread-2"})))
+                loaded.assert_called_once_with(home / "app-server-control/app-server-control.sock")
+                for leader in (ProcessLifetime(42, "42"), ProcessLifetime(41, "40"), ProcessLifetime(43, "43")):
+                    with self.subTest(leader=leader):
+                        self.assertIs(codex_hard_stop.daemon_threads(home, leader), codex_hard_stop.CodexSessionUnreadable.CURRENT)
+                self.assertEqual(loaded.call_count, 1)
+            with mock.patch.object(codex_daemon, "loaded_sessions", return_value=codex_daemon.DaemonUnreadable("fixture")):
+                self.assertIs(codex_hard_stop.daemon_threads(home, ProcessLifetime(41, "41")), codex_hard_stop.CodexSessionUnreadable.CURRENT)
+
     def test_stop_reads_one_unowned_claim_per_leader(self) -> None:
         open_leader = ProcessLifetime(41, "fixture-start")
         claimed_leader = ProcessLifetime(42, "fixture-start")

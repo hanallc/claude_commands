@@ -28,7 +28,7 @@ from uuid import UUID
 from scripts.accounts import refusals
 from scripts.herdr.herdr_types import HerdrFailure
 from scripts.herdr.pane_reader import proc_root
-from scripts.herdr.herdr import is_claude_process, is_codex_process
+from scripts.herdr.herdr import codex_managed_daemon, is_claude_process, is_codex_process
 from scripts.lib import agent_program, conf, operation_deadline, process_start
 from scripts.lib.mac_process_executable import MacProcessExecutable
 from scripts.lib.process_stop import ProcessLifetime, pin_process, supported
@@ -256,6 +256,28 @@ class RecordedCodexSession:
 
 class CodexSessionUnreadable(Enum):
     CURRENT = "the leader has no proved current session"
+
+
+@dataclass(frozen=True)
+class DaemonThreads:
+    sessions: frozenset[str]
+
+
+def daemon_threads(home: Path, leader: ProcessLifetime) -> DaemonThreads | CodexSessionUnreadable:
+    """Read the threads of the account's shared app-server daemon while it runs."""
+    from scripts.message import codex_daemon
+
+    root = proc_root()
+    try:
+        arguments = list(_process_arguments(root / str(leader.pid)))
+    except OSError:
+        return CodexSessionUnreadable.CURRENT
+    if not codex_managed_daemon(arguments) or _remaining_processes({leader}, root) != (leader,):
+        return CodexSessionUnreadable.CURRENT
+    read = codex_daemon.loaded_sessions(home / "app-server-control/app-server-control.sock")
+    if isinstance(read, codex_daemon.DaemonUnreadable):
+        return CodexSessionUnreadable.CURRENT
+    return DaemonThreads(frozenset(item.thread_id for item in read))
 
 
 def leader_session(home: Path, leader: ProcessLifetime) -> RecordedCodexSession | CodexSessionUnreadable:
