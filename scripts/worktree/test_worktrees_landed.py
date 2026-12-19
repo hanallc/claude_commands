@@ -13,7 +13,7 @@ from contextlib import ExitStack
 from unittest.mock import patch
 from uuid import uuid4
 from scripts.agents import remote
-from scripts.lib import build_folders, finished_output, removal_guard, scratch
+from scripts.lib import build_folder_lock, build_folders, finished_output, removal_guard, scratch
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
 from scripts.worktree import finished_worktrees, worktree_records, worktrees
@@ -306,6 +306,38 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         _ = self.enterContext(patch.object(removal_guard, "read", fixture_guard))
         _ = self.enterContext(patch.object(finished_output, "form_folder_use", no_build_use))
         return tree, branch, layout.output
+
+    def test_finish_distinguishes_a_held_lock_from_a_fixed_folder(self) -> None:
+        tree, _, output = self.landed_with_output()
+        run = output / "test-runs/rfixture1"
+        fixed = run / "verify-mac-example/case-build/case/mac"
+        fixed.mkdir(parents=True)
+        proof = fixed / "proof"
+        _ = proof.write_text("fixed output")
+        _ = build_folders.lease_path(run).write_text(json.dumps({
+            "test_run": True, "released": False, "pid": 2147483647, "process_start": "123",
+        }))
+        with fixed.with_suffix(".lock").open("w+b") as lock:
+            build_folder_lock.mark_lock(lock.fileno())
+        _ = build_folders.lease_path(fixed).write_text(json.dumps({
+            "machine": "mac", "repository": "case", "unit": "verify", "pid": 2147483647,
+        }))
+
+        def assert_kept(reason: str) -> None:
+            with finished_output.form_folder_locks(output) as result:
+                self.assertEqual(result, reason)
+            finished = self.finish_worktree(tree)
+            self.assertEqual(finished.returncode, 1, finished.stdout + finished.stderr)
+            self.assertEqual(finished.stdout, f"{tree} kept: the build output {output} is in use: {reason}\n")
+            self.assertEqual((output / "artifact").read_text(), "build output")
+            self.assertEqual(proof.read_text(), "fixed output")
+            self.assertTrue(tree.is_dir())
+
+        with run.with_suffix(".lock").open("w+b") as lock:
+            build_folder_lock.mark_lock(lock.fileno())
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            assert_kept("the folder or a child holds a lease")
+        assert_kept(f"{fixed}: cannot remove a fixed build folder: lease {fixed}.lease.json holds machine mac, repository case")
 
     def test_finish_removes_the_assigned_build_output(self) -> None:
         tree, branch, output = self.landed_with_output()

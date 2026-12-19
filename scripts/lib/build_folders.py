@@ -3039,8 +3039,14 @@ def is_fixed_build_folder(path: Path, *, parent: AuthorizedRemovalParent | None 
 class FixedBuildFolderRemovalRefused(PermissionError):
     """The removal tree contains a fixed repository build folder."""
 
-    def __init__(self, folder: Path) -> None:
-        super().__init__(f"{folder}: cannot remove a fixed build folder")
+    def __init__(self, folder: Path, *, lease: Path | None = None) -> None:
+        if lease is None:
+            reason = "the build folder rules configure it"
+        else:
+            # _has_fixed_build_lease checks both names against the original folder.
+            reason = f"lease {lease} holds machine {folder.name}, repository {folder.parent.name}"
+        message = f"{folder}: cannot remove a fixed build folder: {reason}"
+        super().__init__(" ".join(message.splitlines()))
 
 
 def _open_directory_path(descriptor: int, requested: Path) -> Path:
@@ -3149,12 +3155,12 @@ class FixedFolderRemovalLayout:
                 source = folder / name.removesuffix(".lease.json")
                 layout = original / source.name
                 if _has_fixed_build_lease(source, parent, layout=layout, configured=self.rules.configured(layout)):
-                    raise FixedBuildFolderRemovalRefused(layout)
+                    raise FixedBuildFolderRemovalRefused(layout, lease=lease_path(source))
 
     def check_root(self, tree: Path, parent: int, *, legacy_stage: bool) -> None:
-        if self.rules.configured(self.source) or _has_fixed_build_lease(
+        if (configured := self.rules.configured(self.source)) or _has_fixed_build_lease(
                 self.source, parent, layout=self.source, configured=False):
-            raise FixedBuildFolderRemovalRefused(self.source)
+            raise FixedBuildFolderRemovalRefused(self.source, lease=None if configured else lease_path(self.source))
         if legacy_stage and _HIDDEN_REMOVAL.fullmatch(tree.name) is not None:
             self.check_leases(tree.parent, parent, os.listdir(parent), original=self.source.parent)
 
@@ -3210,7 +3216,7 @@ def _require_no_fixed_build_folders_at(tree: Path, parent: int, layout: FixedFol
         if not stat.S_ISDIR(info.st_mode):
             return
         if check_form and layout.rules.configured(original):
-            raise FixedBuildFolderRemovalRefused(original)
+            raise FixedBuildFolderRemovalRefused(original, lease=None)
         with ExitStack() as opened:
             directory = _open_removal_directory(folder, parent, info, opened, repair_access=repair_access, mounts=mounts)
             with os.scandir(directory) as entries:
@@ -5686,6 +5692,11 @@ class RefusedRemovalLease:
 
 
 @dataclass(frozen=True)
+class FixedFolderRemovalLeaseRefused(RefusedRemovalLease):
+    reason: str
+
+
+@dataclass(frozen=True)
 class KeptCopyRemovalLease(RefusedRemovalLease):
     """A keep file prevents removal of the numbered copy."""
 
@@ -6039,7 +6050,7 @@ def hold_child_leases_at(path: Path, parent: int, stack: ExitStack, layout: Fixe
         if not stat.S_ISDIR(expected.st_mode):
             return None
         if check_form and layout.rules.configured(original):
-            raise FixedBuildFolderRemovalRefused(original)
+            raise FixedBuildFolderRemovalRefused(original, lease=None)
         with ExitStack() as opened:
             try:
                 directory = _open_removal_directory(
@@ -6212,6 +6223,8 @@ def folder_removal_lease(path: Path, *, children: bool = False, wait: bool = Tru
                         lease = refusal if refusal is not None else replace(lease, child_locks=tuple(child_locks))
                     if probe_fds is not None:
                         probe_fds.extend(child_locks)
+        except FixedBuildFolderRemovalRefused as error:
+            lease = FixedFolderRemovalLeaseRefused(str(error))
         except BuildFolderParentChanged:
             lease = RefusedRemovalLease()
         except FileNotFoundError:
