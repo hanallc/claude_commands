@@ -963,6 +963,7 @@ class _GateStart:
     owner: ledger.GateWorkerOwner | ledger.GateOwnerUnknown | None = None
     client_token: str = ''
     inputs: _LaunchInputs | Literal['serial'] = 'serial'
+    uploads_pending: bool = False
 
 
 class GatePollExit(IntEnum):
@@ -1835,6 +1836,10 @@ class GateWorker:
         launch.update(variants=[asdict(row) for row in variants], spot_price_reads=self.price_read_evidence)
         saved_order = {key: launch[key] for key in ('variants', 'spot_price_reads', 'unauthorized_types') if key in launch}
 
+        # A saved ranking can precede the first upload. Keep that fact across a restart.
+        if start.uploads_pending or launch.get('uploads_pending') is True:
+            saved_order['uploads_pending'] = True
+
         def launch_order(offset: int) -> dict[str, object]:
             return {**saved_order, 'variant': offset, 'dropped_offers': list(self.dropped_offer_evidence.values())}
 
@@ -2112,6 +2117,15 @@ class GateWorker:
                                 if retry == 0:
                                     if self.clock() > latest_launch:
                                         break
+                                    if saved_order.get('uploads_pending'):
+                                        try:
+                                            self.upload_all(ledger.text(deployment, 'bucket'), self._uploads(folder, request))
+                                        except (AwsUnavailable, subprocess.SubprocessError) as error:
+                                            return CloudDeclined(str(error))
+                                        del saved_order['uploads_pending']
+                                        del launch['uploads_pending']
+                                        if self.clock() > latest_launch:
+                                            break
                                     # Save the send before calling AWS. The reply can be lost.
                                     save(path, launch)
                                 sent_at = self.clock()
@@ -2239,6 +2253,21 @@ class GateWorker:
     def _credentials(self) -> dict[str, object]:
         return self.api.call('export-credentials', '--format', 'process', service='configure')
 
+    @staticmethod
+    def _uploads(folder: Path, request: dict[str, object]) -> list[tuple[str, Path]]:
+        attempt = ledger.text(request, 'attempt')
+        uploads: list[tuple[str, Path]] = []
+        if request.get('source_form') == gate_source.SOURCE_FORM:
+            uploads.append((gate_source.object_key(request), gate_source.archive_path(folder, request)))
+        elif request['source_key']:
+            uploads.append((ledger.text(request, 'source_key'), folder / 'source.bundle'))
+        uploads += [('requests/' + attempt + '.json', folder / 'request.json'),
+                    ('requests/' + attempt + '.guest.py', folder / 'guest.py')]
+        timings = folder / 'module_seconds.json'
+        if timings.is_file():
+            uploads.append(('requests/' + attempt + '.module_seconds.json', timings))
+        return uploads
+
     def _prepare_inputs(self, folder: Path, request: dict[str, object], deployment: dict[str, object], *,
                         new_launch: bool, parallel: bool) -> _LaunchInputs | CloudDeclined | Literal['serial']:
         with ExitStack() as stack:
@@ -2246,7 +2275,6 @@ class GateWorker:
                 _ = stack.enter_context(self._launch_access(request, deployment))
             if new_launch:
                 bucket = ledger.text(deployment, 'bucket')
-                attempt = ledger.text(request, 'attempt')
                 guest = folder / 'guest.py'
                 _ = guest.write_text(gate_box.GUEST)
                 if request.get('source_form') == gate_source.SOURCE_FORM:
@@ -2254,28 +2282,20 @@ class GateWorker:
                         permission = self.launch_switch(request)
                     if isinstance(permission, CloudDeclined):
                         return permission
-                    uploads = [(gate_source.object_key(request), gate_source.archive_path(folder, request))]
-                elif request['source_key']:
-                    uploads = [(ledger.text(request, 'source_key'), folder / 'source.bundle')]
-                else:
-                    uploads = []
-                uploads += [('requests/' + attempt + '.json', folder / 'request.json'),
-                            ('requests/' + attempt + '.guest.py', guest)]
                 with self._cli_timing.step('module_seconds'):
                     seconds = recorded_module_seconds(cast(list[str], request['modules']))
                 if seconds:
                     timings = folder / 'module_seconds.json'
                     _ = timings.write_text(json.dumps(seconds, sort_keys=True))
-                    uploads.append(('requests/' + attempt + '.module_seconds.json', timings))
                 if parallel:
                     policy = gate_spot_policy(settings())
                     candidates = tuple(run_cost.deployed_gate_variants(deployment, policy.types).variants)
                     with ThreadPoolExecutor(max_workers=2) as pool:
                         prices = pool.submit(self.live_spot_prices, candidates)
                         credentials = pool.submit(self._credentials)
-                        self.upload_all(bucket, uploads)
                     return _LaunchInputs(candidates, prices.result(), credentials.result())
-                self.upload_all(bucket, uploads)
+                if request.get('placement_claim') is None or not self.book.requires_gate_history():
+                    self.upload_all(bucket, self._uploads(folder, request))
         return 'serial'
 
     def _start(self, folder: Path, request: dict[str, object], deployment: dict[str, object], *,
@@ -2414,8 +2434,9 @@ class GateWorker:
                         with step('charges'):
                             booking.saved_charges(self.settings_path)
                     # The compact ledger releases its reservation lock before this check.
+                    start.uploads_pending = self.book.requires_gate_history()
                     parallel = (not paired and not self.cpu_trial_type and 'retry_launch' not in request
-                                and not saved_pin(request).pinned and self.book.requires_gate_history())
+                                and not saved_pin(request).pinned and start.uploads_pending)
                     with ExitStack() as work:
                         preparation = None
                         if parallel:
