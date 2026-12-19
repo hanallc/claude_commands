@@ -844,7 +844,7 @@ class ShellCodexLaunchTests(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             _ = target.write_bytes((source / relative).read_bytes())
         _ = (self.scripts / "agents/models_config.sh").write_text("""
-models_launch_configuration() { return 0; }
+_agents_resolve_task_from_table() { agents_resolve "$2"; }
 models_agent_environment() { return 0; }
 agents_resolve() { AGENT_FAMILY=codex; AGENT_MODEL=fixture; }
 agents_workers_home() { printf '%s\\n' "$HOME/workers"; }
