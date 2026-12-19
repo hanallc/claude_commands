@@ -2848,6 +2848,55 @@ sys.exit(1)
                 self.assertIn(f"{path} is not a run record", errors.getvalue())
                 self.assertEqual(path.read_bytes(), original)
 
+    def reserve_temp(self, path: Path) -> Path:
+        with detached_runs.record_lock(path):
+            record = cast(detached_runs.RunRecord, json.loads(path.read_text()))
+            detached_runs.prepare_command_temp(path, record)
+        return path.with_suffix("") / "tmp"
+
+    def test_private_temp_recovery_requires_an_empty_group(self) -> None:
+        path = self.record(["fixture"])
+        self.update_record(path, pid=DEAD_PID, shell_waiter=True, command_group=DEAD_PID)
+        folder = self.reserve_temp(path)
+        (folder / "data").touch()
+        with (patch.object(detached_runs, "_supervisor_alive", return_value=False),
+              patch.object(detached_runs, "_group_is_live", return_value=True) as live):
+            self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
+            self.assertTrue((folder / "data").is_file())
+            live.return_value = False
+            self.assertEqual(detached_runs.reap_orphans(str(self.session)), [path.stem])
+            self.assertFalse(folder.parent.exists())
+            self.assertEqual(detached_runs.reap_orphans(str(self.session)), [])
+
+    def test_private_temp_prune_refuses_a_replacement(self) -> None:
+        path = self.finished_run("old", pid=DEAD_PID)
+        folder = self.reserve_temp(path)
+        original = folder.rename(self.root / "original")
+        folder.mkdir()
+        (folder / "data").touch()
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(detached_runs.prune_finished(path.parent), [])
+        self.assertIn("identity changed", errors.getvalue())
+        self.assertTrue((folder / "data").exists())
+        self.assertTrue(path.exists())
+        _ = folder.rename(self.root / "replacement")
+        _ = original.rename(folder)
+        self.assertEqual(detached_runs.prune_finished(path.parent), [path.stem])
+        self.assertFalse(folder.parent.exists())
+
+    def test_private_temp_reservation_failure(self) -> None:
+        path = self.record(["fixture"])
+        with (patch.object(atomic_file, "write_text_atomic", side_effect=OSError("fixture")),
+              self.assertRaisesRegex(OSError, "fixture")):
+            _ = self.reserve_temp(path)
+        parent = path.with_suffix("")
+        self.assertFalse(parent.exists())
+        parent.mkdir()
+        (parent / "data").touch()
+        with self.assertRaises(FileExistsError):
+            _ = self.reserve_temp(path)
+        self.assertTrue((parent / "data").is_file())
+
     def test_private_temp_at_launch_and_normal_exit(self) -> None:
         script = """
 import os, stat, tempfile

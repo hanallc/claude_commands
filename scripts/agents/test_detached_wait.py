@@ -310,8 +310,10 @@ finally:
 """
         with waiter_directory(prefix="waiter-temp-") as directory:
             root = Path(directory)
-            environment = {**private_run_roots(root), "BUILDLOG_SCOPE": "0", "TMPDIR": directory,
-                           "TEMP": directory, "TMP": directory}
+            shared = root / "shared"
+            shared.mkdir()
+            environment = {**private_run_roots(root), "BUILDLOG_SCOPE": "0", "TMPDIR": str(shared),
+                           "TEMP": str(shared), "TMP": str(shared)}
             _ = private_waiter(root / "scripts", FAKE_SEND + "from scripts.agents import detached_runs\n"
                                + "raise SystemExit(detached_runs.main(sys.argv[1:]))")
             ready, control = root / "ready", root / "control"
@@ -357,6 +359,8 @@ finally:
                 self.assertFalse(child.exists(), child)
                 self.assertEqual(child.parent, path.with_suffix("") / "tmp")
                 self.assertFalse(child.parent.exists())
+                self.assertFalse(path.with_suffix("").exists())
+                self.assertEqual(list(shared.iterdir()), [])
 
     def test_verify_waiter_removes_its_pin_after_stop(self) -> None:
         cases = ((signal.SIGTERM, "leader"), (signal.SIGINT, "leader"), (signal.SIGHUP, "leader"),
