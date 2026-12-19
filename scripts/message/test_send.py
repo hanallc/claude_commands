@@ -4320,50 +4320,64 @@ class SendTests(SendFixture):
         self.assertEqual(append.call_count, 2)
         self.assertEqual(append.call_args_list[0], append.call_args_list[1])
 
-    def test_release_worker_saves_an_unreadable_request_once(self) -> None:
+    def test_worker_keeps_an_unreadable_request_until_the_retry(self) -> None:
         folder = review_hold.release_inbox()
         request = folder / "unreadable.json"
-        write_text_atomic(request, '["deliver-kept", "recipient"]')
-        read = Path.read_text
-
-        def read_request(path: Path, *, encoding: str = "utf-8") -> str:
-            if path == request:
-                raise PermissionError("cannot read the request")
-            return read(path, encoding=encoding)
-
-        with (mock.patch.object(Path, "read_text", new=read_request), redirect_stderr(io.StringIO()) as errors):
+        payload = '["deliver-kept", "recipient"]'
+        write_text_atomic(request, payload)
+        retries: dict[Path, float] = {}
+        with (mock.patch.object(Path, "read_text", side_effect=PermissionError("cannot read")) as read,
+              mock.patch.object(review_hold, "batch_retry_seconds", return_value=30),
+              mock.patch.object(send, "release_waiting_batches", return_value={}) as scan,
+              redirect_stderr(io.StringIO())):
             for _ in range(2):
-                self.assertEqual(send.drain_release_requests(folder), set())
-        saved, = folder.glob("unreadable.*.invalid")
-        self.assertEqual(saved.read_text(), '["deliver-kept", "recipient"]')
-        self.assertFalse(request.exists())
-        self.assertEqual(errors.getvalue().count(str(saved)), 1)
+                self.assertEqual(send.drain_release_requests(folder, read_retries=retries), set())
+        read.assert_called_once()
+        scan.assert_called_once()
+        self.assertIn(request, retries)
+        self.assertEqual(request.read_text(), payload)
 
-    def test_worker_recovers_a_result_when_the_request_is_unreadable_after_the_scan(self) -> None:
+    def test_worker_retries_after_both_the_request_and_the_queue_fail_to_load(self) -> None:
         self.session("recipient", "Recipient")
         member = self.staff_rows["recipient"]
         folder = review_hold.release_inbox()
         request, _ = review_hold.release_request(review_hold.kept_command(member.id))
+        queue = send.queue_path(send.staff_queue_key(member.id))
         read = Path.read_text
+        blocked: set[Path] = set()
+        failures: set[Path] = set()
+        at = send.now()
+        delay = review_hold.batch_retry_seconds()
 
-        def read_request(path: Path, *, encoding: str = "utf-8") -> str:
-            if path == request:
-                raise PermissionError("cannot read the request")
-            return read(path, encoding=encoding)
+        def read_request(path: Path, *, encoding: str = "utf-8", newline: str | None = None) -> str:
+            if path in blocked:
+                failures.add(path)
+                raise PermissionError("cannot read")
+            return read(path, encoding=encoding, newline=newline)
 
         def wake(timeout: float) -> list[object]:
             if select.call_count == 1:
                 send.queue_run_result(member.id, "late-result", "Run finished.")
                 review_hold.request_kept_delivery(member.id)
+                blocked.update((request, queue))
+                timer.return_value = 10000.0
                 return [object()]
             self.assertEqual(select.call_count, 2)
+            self.assertEqual(timeout, delay)
+            self.assertTrue(request.exists())
+            self.assertEqual(failures, {request, queue})
+            blocked.clear()
+            clock.return_value = at + timedelta(seconds=delay)
             return []
 
         with ((folder / "owner").open("a") as lock, mock.patch.object(Path, "read_text", new=read_request),
+              mock.patch.object(send, "now", return_value=at) as clock,
+              mock.patch.object(send.time, "monotonic", return_value=0.0) as timer,
               mock.patch.object(selectors.DefaultSelector, "select", side_effect=wake) as select,
               redirect_stderr(io.StringIO())):
             fcntl.flock(lock, fcntl.LOCK_EX)
             self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
+        self.assertFalse(request.exists())
         self.assertEqual([item.text for item in self.relayed], ["Run finished."])
         self.assertEqual(self.kept_entries(member), [])
 

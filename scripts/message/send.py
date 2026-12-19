@@ -13092,17 +13092,21 @@ def release_kept(identity: staff.StaffId, retries: dict[staff.StaffId, float] | 
 
 
 def release_waiting_batches(retries: dict[staff.StaffId, float] | None = None, *,
-                            respect_deadlines: bool = False) -> dict[staff.StaffId, float]:
+                            respect_deadlines: bool = False, pending: set[Path] | None = None) -> dict[staff.StaffId, float]:
     mailboxes: set[staff.StaffId] = set()
     for path in (STATE / "unresolved-replies").glob("*.jsonl"):
         identity = staff.StaffId(RELAY_REPLY_PREFIX + path.stem)
         request, _ = review_hold.release_request(review_hold.kept_command(identity))
+        if pending and request in pending:
+            continue
         request.unlink(missing_ok=True)
         release_kept(identity, retries)
     socket_mailboxes: set[staff.StaffId] = set()
     notices = restore_kept_notices(mailboxes, socket_mailboxes=socket_mailboxes)
     for identity in sorted(mailboxes):
         request, _ = review_hold.release_request(review_hold.kept_command(identity))
+        if pending and request in pending:
+            continue
         try:
             request.unlink()
         except FileNotFoundError:
@@ -13142,10 +13146,15 @@ def release_requests(folder: Path, failed: dict[Path, tuple[int, int]] | None
 
 def drain_release_requests(folder: Path, owner_unit: str = "",
                            retries: dict[staff.StaffId, float] | None = None, *,
-                           failed: dict[Path, tuple[int, int]] | None = None) -> set[staff.StaffId]:
+                           failed: dict[Path, tuple[int, int]] | None = None,
+                           read_retries: dict[Path, float] | None = None) -> set[staff.StaffId]:
     notices: set[staff.StaffId] = set()
+    if read_retries is None:
+        read_retries = {}
     rescan = False
     for request, info in sorted(release_requests(folder, failed), key=lambda pair: pair[1]):
+        if request in read_retries:
+            continue
         try:
             try:
                 raw: object = json.loads(request.read_text(encoding="utf-8"))
@@ -13155,7 +13164,14 @@ def drain_release_requests(folder: Path, owner_unit: str = "",
                 if len(args) < 2 or args[0] not in ("deliver-kept", "release-producer-batch"):
                     raise ValueError("invalid release request")
                 key = review_hold.BatchRecipientKey(args[1])
-            except (OSError, ValueError, RecursionError) as error:
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                read_retries[request] = now().timestamp() + review_hold.batch_retry_seconds()
+                print(f"release request: {request}: {error}", file=sys.stderr)
+                rescan = True
+                continue
+            except (ValueError, RecursionError) as error:
                 rescan = True
                 saved = request.rename(request.with_suffix(f".{uuid.uuid4().hex}.invalid"))
                 print(f"invalid release request saved at {saved}: {error}", file=sys.stderr)
@@ -13192,7 +13208,7 @@ def drain_release_requests(folder: Path, owner_unit: str = "",
             print(f"release request: {request}: {error}", file=sys.stderr)
     if rescan:
         # A request can arrive after the first scan. Recover its work from the queues.
-        notices.update(release_waiting_batches(retries, respect_deadlines=True))
+        notices.update(release_waiting_batches(retries, respect_deadlines=True, pending=set(read_retries)))
     return notices
 
 
@@ -13227,8 +13243,11 @@ def run_release_worker(folder: Path, descriptor: int, owner_unit: str = "") -> i
         retries: dict[staff.StaffId, float] = {}
         notices = release_waiting_batches(retries, respect_deadlines=True)
         failed: dict[Path, tuple[int, int]] = {}
+        read_retries: dict[Path, float] = {}
         while True:
-            for identity in drain_release_requests(folder, owner_unit, retries, failed=failed):
+            at = now().timestamp()
+            read_retries = {path: due for path, due in read_retries.items() if due > at}
+            for identity in drain_release_requests(folder, owner_unit, retries, failed=failed, read_retries=read_retries):
                 notices[identity] = 0.0
             due = next_kept_notice(notices)
             for identity, deadline in tuple(retries.items()):
@@ -13242,8 +13261,13 @@ def run_release_worker(folder: Path, descriptor: int, owner_unit: str = "") -> i
                 # The next notice can precede every delivery timer.
                 if review_hold.arm_kept_timer(min(notices, key=notices.__getitem__), due):
                     due = None
+            reason = "The delivery retry timer failed." if retries else "The delay notice timer failed."
+            if read_retries:
+                retry = min(read_retries.values())
+                if due is None or retry <= due:
+                    due = retry
+                    reason = "The worker could not read a release request."
             if remaining <= 0 and due is not None:
-                reason = "The delivery retry timer failed." if retries else "The delay notice timer failed."
                 log_release_wait("release worker", None, reason, due)
             if remaining > 0 or due is not None:
                 timeout = idle_seconds if due is None else max(0.0, due - now().timestamp())
