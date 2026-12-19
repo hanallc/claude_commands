@@ -271,6 +271,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
                 }))
                 environment.update(CODEX_HOME=str(codex), HERDR_SESSION="agents", HERDR_PANE_ID=pane)
                 arguments.extend(["codex", "--model", "gpt-test", "-c", 'model_reasoning_effort="medium"', "-C", folder])
+                write_process(self.env, pid, 1, arguments, environment, started="123")
                 with (patch.object(herdr.Herdr, "pane_row", return_value={"terminal_id": "fixture-terminal"}),
                       patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
                       patch.object(herdr.Herdr, "run", command)):

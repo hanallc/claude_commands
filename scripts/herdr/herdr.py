@@ -1155,6 +1155,13 @@ class AgentProcessIdentity:
 
 
 @dataclass(frozen=True)
+class StartingCodexTarget:
+    """Identify the claimed terminal before Codex reports a conversation."""
+    terminal: str
+    process: AgentProcessIdentity
+
+
+@dataclass(frozen=True)
 class AgentProcessPresent:
     """An identified agent process is still alive, including after exec."""
 
@@ -3885,14 +3892,19 @@ class Herdr(pane_reader.HerdrReader):
             arguments.extend(["--format", "ansi"])
         return self.run(*arguments, deadline=deadline)
 
-    def send_keys(self, pane: str, *keys: str, target: str, expected_text: str = "",
+    def send_keys(self, pane: str, *keys: str, target: str | StartingCodexTarget, expected_text: str = "",
                   confirm: Callable[[], bool] | None = None) -> None:
-        if not target:
-            raise HerdrFailure(f"{pane}: would send keys without a named target session")
-        row = self.pane_row(pane)
-        if not check_target(target, action="keys", place=HerdrPlace(self.session, pane),
-                            pane_info=row, client=self, text=expected_text):
-            raise HerdrFailure(f"{pane}: would send keys to an unproved target instead of session {target}")
+        if isinstance(target, StartingCodexTarget):
+            if (keys != ("Escape",) or not check_target(target.process, action="keys", place=HerdrPlace(self.session, pane))
+                    or self.pane_agent_process(pane, target.terminal) != target.process):
+                raise HerdrFailure(f"{pane}: the Codex process changed", "wrong_target")
+        else:
+            if not target:
+                raise HerdrFailure(f"{pane}: would send keys without a named target session")
+            row = self.pane_row(pane)
+            if not check_target(target, action="keys", place=HerdrPlace(self.session, pane),
+                                pane_info=row, client=self, text=expected_text):
+                raise HerdrFailure(f"{pane}: would send keys to an unproved target instead of session {target}")
         if confirm is not None and not confirm():
             raise HerdrFailure(f"{pane}: the permission prompt changed before the key press")
         characters = tuple(_printable_key(key) for key in keys)

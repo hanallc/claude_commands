@@ -2189,11 +2189,9 @@ def complete_codex_first_turn(client: herdr.Herdr, fields: dict[str, str], home:
         try:
             if legacy:
                 # The old showrunner command omitted the first prompt.
-                screen = herdr.plain_screen(client.run("pane", "read", pane_id, "--source", "visible"))
+                screen = client.read(pane_id, herdr.VISIBLE_SCREEN_LINES, joined=False, ansi=False)
                 if "Codex Recap" in screen:
-                    if client.pane_agent_process(pane_id, terminal) != process:
-                        raise inspect_codex_pane(client, pane_id, "the Codex process changed")
-                    _ = client.run("pane", "send-keys", pane_id, "Escape")
+                    client.send_keys(pane_id, "Escape", target=herdr.StartingCodexTarget(terminal, process))
                 if client.pane_agent_process(pane_id, terminal) != process:
                     raise inspect_codex_pane(client, pane_id, "the Codex process changed")
                 native = worker_panes.first_turn_session(client, pane_id, terminal)

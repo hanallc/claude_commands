@@ -5603,6 +5603,22 @@ class HerdrTests(unittest.TestCase):
             client.send_keys(pane, *keys, target=session)
         transport.assert_called_once()
 
+    def test_recap_escape_requires_the_claimed_process_on_the_same_terminal(self) -> None:
+        client = self.herdr
+        process = herdr.AgentProcessIdentity(4242, 123)
+        target = herdr.StartingCodexTarget("terminal", process)
+        with (patch.object(herdr, "check_target", side_effect=[False, True]) as check,
+              patch.object(client, "pane_agent_process", return_value=herdr.AgentProcessIdentity(4242, 124)) as foreground,
+              patch.object(client, "run") as transport):
+            with self.assertRaises(herdr_types.HerdrFailure):
+                client.send_keys("w1:p1", "Escape", target=target)
+            check.assert_called_once_with(process, action="keys", place=herdr.HerdrPlace(client.session, "w1:p1"))
+            foreground.assert_not_called()
+            with self.assertRaises(herdr_types.HerdrFailure):
+                client.send_keys("w1:p1", "Escape", target=target)
+            foreground.assert_called_once_with("w1:p1", target.terminal)
+            transport.assert_not_called()
+
     def test_send_keys_leaves_no_mark_for_control_keys(self) -> None:
         from scripts.lib import script_prompts
 
