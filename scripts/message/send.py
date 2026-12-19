@@ -9099,7 +9099,7 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
                         review_text: str = "", skip_closed: bool = False,
                         batch_prompt: LegacyWorkerBatchPrompt | OrdinaryWorkerPrompt = OrdinaryWorkerPrompt.SEND,
                         acceptance: SendAcceptance = ORDINARY_SEND_ACCEPTANCE,
-                        announcement: bool = False,
+                        announcement: bool = False, kept: bool = False,
                         ) -> Result:
     """Deliver to a proved pane or retain the message through its holder."""
     from scripts.herdr import pane_reader, herdr, worker_panes
@@ -9177,6 +9177,8 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
             if skip_closed:
                 return RecipientClosed(f"codex:{worker.current_session}").as_result()
             reason = "worker is stopped" if isinstance(state, worker_panes.StoppedWorker) else "worker pane is closed"
+    if kept:
+        return Result("retry", reason)
     if isinstance(selection, FixedStaffLookup):
         return Result("failed", reason)
     return send_to_holder(reason, text)
@@ -12301,8 +12303,19 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             result = deliver_worker_text(route.row, membership, agent_text(message),
                                          sender=message.sender, timeout=options.timeout, selection=options.selection,
                                          skip_closed=options.skip_closed, batch_prompt=batch_prompt,
-                                         acceptance=message.acceptance, announcement=announcement)
-            assert isinstance(result, Result)
+                                         acceptance=message.acceptance, announcement=announcement,
+                                         kept=options.kept_entry is not None)
+            if (isinstance(result, WorkerMessageUnconfirmed)
+                    and _can_keep_transport(options, message, pause_delivery)):
+                if (no_notice := reply_without_notice(message, started, membership)) is not None:
+                    return no_notice
+                worker_owner = staff_queue_key(route.row.id)
+                enqueue(replace(message, to=worker_owner, review_queue_recipient=stable.value), result.detail, started,
+                        recipient=StableRecipient(worker_owner), order=order, membership=membership,
+                        kept_after_busy=True, attempted=True)
+                _save_transport_proof(message.acceptance, "accepted")
+                review_hold.request_kept_delivery(route.row.id)
+                result = QueuedHandoff("kept", f"The queue for {route.row.name} has the unconfirmed message.")
         else:
             claude_started = time.monotonic()
             def relay_and_queue(relay_message: Message, timeout: float) -> tuple[Message, Result]:
