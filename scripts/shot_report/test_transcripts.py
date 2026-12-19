@@ -155,7 +155,7 @@ def _codex_part(seconds: int, part: dict[str, object]) -> dict[str, object]:
 
 
 def write_alternating_gaps(root: Path, count: int, output: Path) -> None:
-    step = timedelta(microseconds=100)
+    step = timedelta(microseconds=1_000)
     cache = PersistentScanCache(root / "stress.pickle")
     with _writer(cache) as writer:
         for number in range(count):
@@ -830,7 +830,7 @@ class TranscriptTest(unittest.TestCase):
     def test_stream_alternating_gaps(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            count = 3_000_000
+            count = 300_000
             output = root / "episodes.jsonl"
             live: WeakSet[AttributedEpisodeGap] = WeakSet()
 

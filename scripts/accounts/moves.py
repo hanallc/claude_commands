@@ -76,6 +76,13 @@ def use_move_launch_account(member: staff.StaffId, group: role_map.Role, target:
         _move_launch_account.reset(token)
 
 
+def worker_stop_seconds() -> int:
+    """Allow both shutdown grace periods and the extra time for a move."""
+    shutdown = conf.read("shutdown")
+    return (shutdown.whole("stop_grace_seconds") + shutdown.whole("kill_grace_seconds")
+            + conf.read("accounts").whole("move.stop_margin_seconds"))
+
+
 def development_move_member(reference: str) -> bool:
     """Use the retained staff row to select the test move path."""
     try:
@@ -634,7 +641,7 @@ def keep_member_move_claim_fresh(member: staff.StaffId, claim: MemberMoveClaim) 
     """Refresh this claim until the move exits or loses the claim."""
     path = _member_move_claim_path(member)
     try:
-        interval = conf.read("shutdown").number("moves.admitted_claim_lease_seconds") / 3
+        interval = conf.read("accounts").number("move.admitted_claim_lease_seconds") / 3
     except conf.Unusable:
         yield
         return
@@ -2358,7 +2365,7 @@ class AdmittedMoveClaimLease:
 
 
 def _read_admitted_claim_lease(path: Path) -> AdmittedMoveClaimLease:
-    seconds = conf.read("shutdown").number("moves.admitted_claim_lease_seconds")
+    seconds = conf.read("accounts").number("move.admitted_claim_lease_seconds")
     return AdmittedMoveClaimLease(path.stat().st_mtime + seconds)
 
 

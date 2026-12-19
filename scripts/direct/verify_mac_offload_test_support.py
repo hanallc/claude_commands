@@ -1404,6 +1404,8 @@ class VerifyMacOffloadFixture(unittest.TestCase):
             "CLAUDE_CODE_SESSION_ID": "", "BUILD_TARGETS_NOW": "",
             "BUILD_TARGETS_POLL_S": "0.25",
             "LINT_CONFIG_READER": str(reader),
+            # A lint step would start the real floor sweep over host folders such as /tmp; no test here checks it.
+            "LINT_SKIP_SWEEP": "1",
             "CONF_DIR": str(reader.parent),
             "UNIT_RUN_DIR": str(self.board),
             "UNIT_TEAM_ROLE": "test",

@@ -2990,13 +2990,41 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertEqual(code, 1)
             self.assertIn("omit-file-path: /tmp/proof.txt", errors)
             self.assertEqual(list_records.load(MORTY.id, item.id), item)
-            status = "It opens on the left."
-            self.assertEqual(self.command(*command, status), (0, "", ""))
-            self.assertEqual(reader.call_count, 2)
-            self.assertEqual(list_records.load(MORTY.id, item.id).latest_status, status)
-            code, _, errors = self.command(*command, "It opens on the right.")
+            # The call omits done_when, so its own field gets its one review.
+            code, _, errors = self.command(*command, "It opens on the left.")
             self.assertEqual(code, 1)
             self.assertIn("latest_status: Revise the list field draft.", errors)
+            self.assertEqual(reader.call_count, 3)
+            status = "It opens on the right."
+            self.assertEqual(self.command(*command, status), (0, "", ""))
+            self.assertEqual(reader.call_count, 3)
+            self.assertEqual(list_records.load(MORTY.id, item.id).latest_status, status)
+
+    def test_a_save_of_another_field_keeps_the_one_refusal_of_a_field(self) -> None:
+        """List 2474: an edited field is refused one time, also after a save of another field."""
+        item = self.add()
+        arguments = ("update", "--source", "nate", "--id", item.id)
+        status = "The page opens."
+
+        def answer(_key: review.QuestionKey, words: str, **_options: object) -> review.QuestionOutcome:
+            if words == status:
+                return review.QuestionAccepted(words)
+            return review.QuestionReviewFailed(words, ("Name the check.",))
+
+        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
+              patch.object(review, "review_question", side_effect=answer) as reader):
+            code, _, errors = self.command(*arguments, "--next-step", "Check it.")
+            self.assertEqual(code, 1)
+            self.assertIn("next_step: Revise the list field draft. Name the check.", errors)
+            self.assertEqual(self.command(*arguments, "--latest-status", status), (0, "", ""))
+            step = "Check the page."
+            self.assertEqual(self.command(*arguments, "--next-step", step), (0, "", ""))
+            self.assertEqual(reader.call_count, 2)
+            code, _, errors = self.command(*arguments, "--next-step", "Check the page again.")
+            self.assertEqual(code, 1)
+            self.assertIn("next_step: Revise the list field draft.", errors)
+        saved = list_records.load(MORTY.id, item.id)
+        self.assertEqual((saved.latest_status, saved.next_step), (status, step))
 
     def test_list_fields_accept_edits_after_one_model_refusal(self) -> None:
         item = self.add()
@@ -4560,6 +4588,32 @@ the_list.fire_scheduled(timedelta(minutes=2))
                                     source=list_records.PAGE_SOURCE, changes={"evidence": evidence + "\nMore evidence."})
                 self.assertEqual(the_list.original_question_link(list_records.load(MORTY.id, item.id)), key)
 
+    def test_link_keeps_a_closed_item_read_and_in_place(self) -> None:
+        review = investigation.write_record(OWNER.id, "Old review", "Read the result.",
+                                            waiting_why="The owner must complete the investigation.")
+        key = f"investigation/{OWNER.id}/{review.id}"
+        closed = the_list.close(MORTY.id, self.add().id, "The work is complete.", source="nate")
+        root = self.root / "reviews"
+
+        def sort_values() -> str:
+            rows = list_page.render_closed_rows(root).decode()
+            match, = re.finditer(r'data-sort-values="([^"]+)"', rows)
+            return match[1]
+
+        before = sort_values()
+        later = START + timedelta(days=1)
+        with patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(root)}), patch.object(the_list, "now", return_value=later):
+            self.assertEqual(self.command("link", closed.id, "--review-key", key, "--source", "morty"), (0, "", ""))
+        linked = list_records.load(MORTY.id, closed.id)
+        self.assertEqual(linked.reviews, (key,))
+        self.assertIs(linked.state, list_records.ItemState.CLOSED)
+        self.assertIs(linked.unread_at, list_records.NoTimestamp.UNSET)
+        self.assertFalse(linked.marks)
+        self.assertEqual(the_list.order(linked), the_list.order(closed))
+        self.assertEqual(sort_values(), before)
+        event = list_records.ItemChange(later, list_records.ReviewLinksChanged("Linked reviews", (key,)), "morty")
+        self.assertEqual(linked, replace(closed, reviews=(key,), log=(*closed.log, event)))
+
     def test_review_links_keep_order_history_and_repeat_without_writes(self) -> None:
         first = investigation.write_record(OWNER.id, "First review", "Read the first result.", waiting_why='The owner must complete the investigation.')
         second = investigation.write_record(OWNER.id, "Second review", "Read the second result.", waiting_why='The owner must complete the investigation.')
@@ -4600,11 +4654,20 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
         _ = the_list.close(MORTY.id, item.id, "Stop tracking", source="nate")
         before = path.read_bytes(), path.stat().st_mtime_ns
-        for command, hint in (("link", ""), ("unlink", ". Use --review-key to remove a review link.")):
-            with self.subTest(command=command):
-                self.assertEqual(self.command(command, item.id, "--review", identities[0], "--source", "morty"),
-                    (1, "", f"the_list: {item.id}: reopen the Closed item before changing it{hint}\n"))
-                self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+        self.assertEqual(self.command("link", item.id, "--review", identities[0], "--source", "morty"), (0, "", ""))
+        self.assertEqual(self.command("unlink", item.id, "--review", identities[0], "--source", "morty"),
+                         (1, "", f"the_list: {item.id}: reopen the Closed item before changing it. "
+                          + "Use --review-key to remove a review link.\n"))
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+
+    def test_closed_item_cannot_take_a_review_from_another_item(self) -> None:
+        key = "runner/C11"
+        owner = the_list.link(MORTY.id, self.add().id, (key,), source="morty")
+        closed = the_list.close(MORTY.id, self.add().id, "The work is complete.", source="nate")
+        with self.assertRaisesRegex(list_records.ListError, "another List item already holds runner/C11"):
+            _ = the_list.link(MORTY.id, closed.id, (key,), source="morty")
+        self.assertEqual(list_records.load(MORTY.id, closed.id), closed)
+        self.assertEqual(list_records.load(MORTY.id, owner.id), owner)
 
     def register_list_picture(self, title: str) -> image_store.ImageRecord:
         from scripts.review_links.test_images import PNG

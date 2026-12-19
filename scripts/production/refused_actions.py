@@ -30,7 +30,11 @@ _RECORD_MARKERS = (b'"tool_use"', b'"tool_result"')
 _HOUR_SECONDS = 3600
 _MISSING_TRANSCRIPT_GRACE = 86400
 _COMMAND = "env -C ~/.claude ~/.claude/scripts/lib/py -m scripts.production.refused_actions"
-_RESUMED_EFFECT = 'The card gets a "work resumed" entry and closes. Review keeps the closed card.'
+_RESUMED_EFFECT = (
+    'The "resumed" command records that your work continued without the refused action.\n'
+    "It closes your own card. Review keeps the closed card.\n"
+    "If the permission check refuses this command, leave the card open for review. Do nothing more."
+)
 _DECODE_STALL_SECONDS = 120
 _LABEL_FIELDS = ("command", "code", "file_path", "notebook_path", "url", "pattern", "query", "prompt")
 _RUN_FOR_NATE = re.compile(
@@ -49,9 +53,13 @@ class ToolCommand(TypedDict):
     omitted: int
 
 
-class PendingRefusal(ToolCommand):
+class Denial(ToolCommand):
     at: float
     reason: str
+
+
+class PendingRefusal(Denial):
+    denials: NotRequired[dict[str, Denial]]
     notified: NotRequired[list[staff.StaffId]]
     notified_at: NotRequired[float]
     reminded: NotRequired[list[staff.StaffId]]
@@ -113,6 +121,12 @@ def _read_pending(saved: PendingRefusal | LegacyPendingRefusal, limits: RefusalC
     else:
         command = limits.trim("", saved["label"])
     pending = PendingRefusal(**command, at=saved["at"], reason=saved["reason"])
+    if "denials" in saved:
+        pending["denials"] = {
+            key: Denial(**limits.trim(event["tool"], event["text"], event["omitted"]),
+                        at=event["at"], reason=event["reason"])
+            for key, event in saved["denials"].items()
+        }
     if "notified" in saved:
         pending["notified"] = saved["notified"]
     if "notified_at" in saved:
@@ -191,6 +205,45 @@ def _classifier_reason(entry: transcripts.TranscriptEntry, block: transcripts.Co
     return rca.one_line(reason.partition(" If you")[0]) or "The permission check refused the action."
 
 
+def _response_target(call: ToolCommand) -> str:
+    """Match only a complete refusal response. Other commands need their own review."""
+    text = call["text"].strip()
+    if call["omitted"] or "refused_actions" not in text:
+        return ""
+    if call["tool"] == "REPL":
+        wrapper = re.fullmatch(r"\(await \$`([^`]+)`\.nothrow\(\)\)\.output(?:\.slice\(-\d+\))?", text)
+        if not wrapper:
+            return ""
+        text = wrapper[1]
+    elif call["tool"] != "Bash":
+        return ""
+    for prefix in (_COMMAND, "scripts/lib/py -m scripts.production.refused_actions",
+                   "./scripts/lib/py -m scripts.production.refused_actions", "refused_actions"):
+        if text.startswith(prefix + " "):
+            text = text.removeprefix(prefix).strip()
+            break
+    else:
+        return ""
+    if any(mark in text for mark in ("\n", "$(", "`")):
+        return ""
+    try:
+        lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        words = list(lexer)
+    except ValueError:
+        return ""
+    if len(words) < 2 or any(word and not word.strip(lexer.punctuation_chars) for word in words):
+        return ""
+    action, target, *args = words
+    if action == "resumed" and not args:
+        return target
+    if action == "file" and len(args) % 2 == 0 and all(
+            flag in ("--question", "--action", "--stopped", "--why", "--cause", "--answer") for flag in args[::2]):
+        return target
+    return ""
+
+
 def _observe(state: UnitRefusals, position: TranscriptPosition, entry: transcripts.TranscriptEntry,
              member: staff.StaffId, session: str, limits: RefusalCommandLimits) -> None:
     for block in transcripts.blocks_of(entry):
@@ -219,6 +272,11 @@ def _observe(state: UnitRefusals, position: TranscriptPosition, entry: transcrip
             call = limits.trim("", call)
         elif call is not None:
             call = limits.trim(call["tool"], call["text"], call.get("omitted", 0))
+        if call is not None:
+            target = _response_target(call)
+            if target.startswith(f"{member}/") and (original := state["refusals"].get(target)) is not None:
+                original.setdefault("denials", {})[identity] = Denial(**call, at=at, reason=reason)
+                continue
         if (pending := state["refusals"].get(identity)) is not None:
             pending["at"] = min(pending["at"], at)
             pending["reason"] = reason
@@ -443,6 +501,8 @@ def _collect_notices(state: UnitRefusals, member: staff.StaffRow, members: staff
         if owner.id != member.id:
             recipients.append(owner.id)
     for identity, refusal in state["refusals"].items():
+        if refusal.get("denials"):
+            continue
         notified = refusal.get("notified", [])
         # Older records have no notice time. Start their hour on the first scan.
         due = bool(notified) and not refusal.get("filed") and now >= refusal.setdefault("notified_at", now) + _HOUR_SECONDS
@@ -481,7 +541,7 @@ def _send_notice(job: RefusalScan, notice: RefusalNotice, deadline: float) -> No
             return
         with _locked_state(job, member.id) as state:
             refusal = state["refusals"].get(notice.identity)
-            if refusal is None:
+            if refusal is None or refusal.get("denials"):
                 return
             if notice.reminder:
                 if refusal.get("filed") or _received(member.id, notice.recipient, refusal.get("reminded", [])):
@@ -927,6 +987,10 @@ def main(argv: list[str] | None = None) -> int:
                 closed = update_registration.close_refusal_questions(
                     member, datetime.fromtimestamp(job.now, user_zone()), identity)
                 if closed is update_registration.RefusalQuestionClose.CLOSED or identity in state["refusals"]:
+                    # A later transcript replay must not create a refusal for an attached denial.
+                    if original := state["refusals"].get(identity):
+                        for key in original.get("denials", {}):
+                            state["resumed"][key] = job.now
                     state["resumed"][identity] = job.now
                     _discard(state, frozenset((identity,)))
                 elif closed is update_registration.RefusalQuestionClose.ALREADY_CLOSED or identity in state["resumed"]:

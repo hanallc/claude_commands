@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -1375,6 +1376,55 @@ window.fetch=(path,options)=>{
         hub_sequence = sequence_section(hub_markup)
         self.assertEqual(sequence_numbers(hub_sequence), [[hub.number]])
         self.assertNotIn("data-linked-items", hub_sequence.attrib)
+
+    def test_detail_reads_only_the_linked_investigation(self) -> None:
+        review = investigation.write_record(OWNER.id, "Find the cause", "Read the failed check.", waiting_why="Work continues.")
+        _ = investigation.write_record(OWNER.id, "Other work", "Read another check.", waiting_why="Work continues.")
+        item = self.add("Check the investigation")
+        key = review_items.investigation_record_key(review)
+        _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
+        entry = list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, item.id))
+        root = self.root / "reviews"
+        status = change_page.DeliveryStatus(root)
+        reviews = list_page.linked_reviews(root, staff.snapshot(), {}, entry.item)
+        self.assertIn(key, reviews)
+        with patch.object(secrets, "token_hex", return_value="a" * 32):
+            expected = list_page.render_item_detail(root, entry, status=status, review_records=reviews)
+            with patch.object(investigation, "read_review_record", wraps=investigation.read_review_record) as read:
+                actual = list_page.render_item_detail(root, entry, status=status, review_records={})
+        self.assertEqual(actual, expected)
+        self.assertEqual([call.args[0] for call in read.call_args_list], [investigation.review_record_path(OWNER.id, review.id)])
+
+    def test_missing_detail_review_skips_unrelated_list_handoffs(self) -> None:
+        _ = investigation.write_record(OWNER.id, "Other work", "Read another check.", waiting_why="Work continues.")
+        item = self.add("Missing investigation")
+        _ = the_list.link(MORTY.id, item.id, (f"investigation/{OWNER.id}/I999",), source="morty")
+        the_list.handoff_index_path().unlink(missing_ok=True)
+        saved = list_records.load(MORTY.id, item.id)
+        with patch.object(the_list, "display_list_records", side_effect=AssertionError("detail read every List item")):
+            self.assertIn("data-list-card-detail", self.render_sequence_detail(saved))
+
+    def test_detail_reuses_published_links_until_an_edit(self) -> None:
+        base = self.add("First step", number=71)
+        later = self.add("Next step", number=72)
+        other = self.add("Unrelated", number=73)
+        self.add_after(later, base.number)
+        tag = list_records.Tag("gpuhana")
+        _ = the_list.add_tag(MORTY.id, other.id, tag, source="morty")
+        base = the_list.update(MORTY.id, base.id, {"description": "Read #gpuhana."}, source="morty")
+        _ = list_page.render(self.root / "reviews", include_counts=False, rows_from=list_page.StudioRows.PUBLISHED)
+        with patch.object(the_list, "_read_list_projection", side_effect=AssertionError("detail scanned the folder")):
+            markup = self.render_sequence_detail(base)
+        self.assertEqual(sequence_numbers(sequence_section(markup)), [[71], [72]])
+        self.assertIn(list_page.list_tag_fragment(tag.text), markup)
+
+        _ = the_list.remove_tag(MORTY.id, other.id, tag, source="morty")
+        self.add_after(later, other.number)
+        changed = self.render_sequence_detail(base)
+        self.assertNotIn(list_page.list_tag_fragment(tag.text), changed)
+        self.assertEqual(sequence_numbers(sequence_section(changed)), [[71]])
+        with patch.object(the_list, "_read_list_projection", side_effect=AssertionError("detail rescanned the folder")):
+            self.assertEqual(sequence_numbers(sequence_section(self.render_sequence_detail(other))), [[73], [72]])
 
     def test_sequence_snapshot_reuses_the_group_layout_and_version(self) -> None:
         base = self.add("Check the first item")
@@ -3617,6 +3667,45 @@ window.fetch=()=>new Promise(resolve=>{
  check(recordIsOpen(row(1)),'A click on a pill label keeps the item open.');
 """)
         self.assertEqual([value.text for value in list_records.load(MORTY.id, "L2").tags], ["efficiency"])
+
+    def test_close_records_works_only_for_linked_changes_without_a_verdict(self) -> None:
+        item, page, status = self.linked_change_records()
+        with status.locked():
+            slots = status.slots(page, "C1")
+            check = change_page.ValidationRequested("check-window", "Check the window.")
+            status.write_slots(page, "C1", replace(slots, validation=check))
+        path, doc = page.review_list, page.production
+        _ = change_review.record_verdict(path, "C2", "works: checked", NOW.date(), doc)
+        change_review.record_review_log(path, "C3", "not works: missing filter", doc,
+                                        feedback_request_id=change_review.LIST_VERDICT_MARK + "failed")
+        _ = change_review.withdraw_row(path, "C4", "Removed the change.", NOW, doc)
+        before = {row["#"]: row for row in change_review.review_rows(path)}
+        with patch.object(change_review, "end_row_scratch", return_value=[]) as cleanup:
+            _ = the_list.close(MORTY.id, item.id, "Done.", source="nate")
+        after = {row["#"]: row for row in change_review.review_rows(path)}
+        for key in ("C1", "C5"):
+            self.assertEqual(change_review.current_verdict(after[key]).kind, change_review.ChangeVerdictKind.WORKS)
+        for key in ("C2", "C3", "C4"):
+            self.assertEqual(after[key], before[key])
+        self.assertFalse(status.slots(page, "C1").validation_requested)
+        self.assertCountEqual([call.args[1] for call in cleanup.call_args_list], ["C1", "C5"])
+
+    def test_close_ignores_a_change_that_now_names_another_item(self) -> None:
+        item, page, _ = self.linked_change_records()
+        other = self.add("Check the filters")
+        change_review.save_item_link(page.review_list, "C1", other.id, page.production)
+        with patch.object(change_review, "end_row_scratch", return_value=[]):
+            _ = the_list.close(MORTY.id, item.id, "Done.", source="nate")
+        pending = change_review.review_snapshot(page.review_list).pending
+        self.assertEqual([(row["#"], row[change_review.ITEM]) for row in pending], [("C1", other.id)])
+
+    def test_question_withdrawal_leaves_linked_changes_without_verdicts(self) -> None:
+        item, page, _ = self.linked_change_records(self.studio_team_question())
+        before = page.review_list.read_bytes()
+        closed = the_list.close(MORTY.id, item.id, "Withdraw the question.", source=DWIGHT.name,
+                                assigned_to=the_list.ListCloseCaller(DWIGHT, True))
+        self.assertEqual(closed.state, list_records.ItemState.CLOSED)
+        self.assertEqual(page.review_list.read_bytes(), before)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_change_works_ends_showrunner_check(self) -> None:

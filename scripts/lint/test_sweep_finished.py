@@ -843,6 +843,12 @@ FINISHED = ("landed",)
 KEPT = ("home", "fresh", "synced", "changed", "ahead")
 
 
+def write_worktree_proof(record: Path) -> None:
+    record.parent.mkdir(parents=True, exist_ok=True)
+    names = [f"sweep-{index:032x}.jsonl" for index in range(3)]
+    _ = record.write_text(json.dumps({"removal_lists": names}))
+
+
 class FinishedWorktreeTests(unittest.TestCase):
     source: Path = Path()
     workspace: Path = Path()
@@ -868,8 +874,10 @@ class FinishedWorktreeTests(unittest.TestCase):
         ]}))
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             **environment, **GIT_ENVIRONMENT, "HOME": str(self.base), "STAFF_FILE": str(staff),
+            "LINT_SWEEP_STATE_DIR": str(self.base / "sweep"),
             "BUILDLOG_DIR": str(self.base / "buildlog"),
         })))
+        write_worktree_proof(sweep.FINISHED_WORKTREE_RULE.path())
         origin = self.base / "proof.git"
         self.git(self.base, "init", "-q", "--bare", "--initial-branch=main", str(origin))
         self.git(self.base, "clone", "-q", str(origin), str(self.source))
@@ -943,6 +951,47 @@ class FinishedWorktreeTests(unittest.TestCase):
             self.assertNotIn(f"{units / name} ", printed)
         for name in (*FINISHED, *KEPT):
             self.assertTrue((units / name / ".git").exists(), name)
+
+    def test_remove_mode_keeps_finished_worktrees_without_proof(self) -> None:
+        record = sweep.FINISHED_WORKTREE_RULE.path()
+        record.unlink()
+        for state in ("missing", "invalid"):
+            if state == "invalid":
+                _ = record.write_text("{}")
+            with self.subTest(state=state), mock.patch.object(worktrees, "git", wraps=worktrees.git) as git:
+                printed = self.sweep("remove")
+                self.assertIn("wait for the finished-worktree proof record", printed)
+                self.assertFalse(any(call.args[1:3] == ("worktree", "remove") for call in git.call_args_list))
+                for name in FINISHED:
+                    self.assertTrue((self.workspace / "proof/unit" / name / ".git").exists())
+
+    def test_finished_worktree_proof_requires_three_lists_with_finished_worktrees(self) -> None:
+        rule = sweep.FINISHED_WORKTREE_RULE
+        record = self.base / "sweep/finished-worktree-removal-proof.json"
+        record.unlink()
+        kind = removal_approval.RemovalKind.FINISHED_WORKTREE
+        self.assertEqual(sweep.proof_state(kind), (str(record), False))
+        lists: list[str] = []
+        for _index in range(3):
+            _ = self.sweep("report")
+            report = sweep.newest_report()
+            assert report is not None
+            lists.append(str(report))
+        other = removal_guard.RemovalList(removal_guard.Tool.BUILD)
+        _ = other.add_manual(removal_guard.Tool.BUILD, self.base / "other", self.base, 1, sweep.IDLE_REASON)
+        with redirect_stderr(errors := io.StringIO()):
+            self.assertEqual(sweep.prove_main(["finished-worktree", *lists[:2], str(other.publish())]), 1)
+        self.assertIn("it holds no finished-worktree row", errors.getvalue())
+        self.assertFalse(record.exists())
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(sweep.prove_main(["finished-worktree", *lists]), 0)
+        self.assertTrue(rule.proved())
+        if sys.platform == "linux":
+            with redirect_stdout(printed := io.StringIO()):
+                self.assertEqual(sweep.first_run_main([kind.value]), 0)
+            self.assertIn(f"proof record: {record} (proved)", printed.getvalue())
+        self.assertEqual(sweep.proof_state(kind), (str(record), True))
+        self.assertEqual(json.loads(record.read_text()), {"removal_lists": sorted(Path(name).name for name in lists)})
 
     def test_remove_mode_removes_only_the_finished_worktree_and_records_it(self) -> None:
         printed = self.sweep("remove")
@@ -2392,11 +2441,19 @@ raise SystemExit(result.returncode)
 
 @unittest.skipUnless(sys.platform == "linux", "requires bubblewrap")
 class FinishedWorktreeProofTests(unittest.TestCase):
+    def test_remove_mode_keeps_the_finished_worktree_without_proof(self) -> None:
+        self.check_removal(proved=False)
+
     def test_remove_mode_removes_only_the_finished_worktree_and_keeps_gate_checkouts(self) -> None:
+        self.check_removal(proved=True)
+
+    def check_removal(self, *, proved: bool) -> None:
         parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="sweep-worktree-proof-"))).resolve()
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
         set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), "remove")
+        if proved:
+            write_worktree_proof(sandbox.host_path(sandbox.home / "sweep" / sweep.FINISHED_WORKTREE_RULE.record))
         keep = sandbox.host_path(sandbox.home / "keep.txt")
         _ = keep.write_text(CANARY)
         outside = sandbox.outside.read_bytes()
@@ -2406,9 +2463,14 @@ class FinishedWorktreeProofTests(unittest.TestCase):
         printed = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, printed)
         units = sandbox.home / "worktrees/proof/unit"
-        self.assertIn(f"removed worktree {str(units / 'landed')!r}", printed)
         local = sandbox.host_path(units)
-        self.assertFalse((local / "landed").exists())
+        if proved:
+            self.assertIn(f"removed worktree {str(units / 'landed')!r}", printed)
+            self.assertFalse((local / "landed").exists())
+        else:
+            self.assertIn("wait for the finished-worktree proof record", printed)
+            self.assertTrue((local / "landed/.git").exists())
+            self.assertNotIn("removed worktree ", printed)
         self.assertTrue((local / "fresh" / ".git").exists())
         for name in ("gate", "held", "integration"):
             self.assertTrue((local / name / ".git").exists(), printed)
@@ -2491,6 +2553,7 @@ class MergeCheckoutProofTests(unittest.TestCase):
         sandbox = RemovalSandbox(parent / "fixture")
         sandbox.configure()
         set_removal_mode(sandbox.host_path(sandbox.home / "config/build_folders.conf"), mode)
+        write_worktree_proof(sandbox.host_path(sandbox.home / "sweep" / sweep.FINISHED_WORKTREE_RULE.record))
         git = shutil.which("git")
         assert git is not None
         result = sandbox.python("-c", MERGE_CHECKOUT_PROOF, str(LINUX_CHECKOUT), str(Path(git).parent))

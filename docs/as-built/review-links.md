@@ -1409,6 +1409,7 @@ The reason stays visible if the refresh removes the card.
 After a save, the server reads and publishes the saved record if it can.
 If publication fails, the server retains the current snapshot and requests a full rebuild.
 The store write determines success, so the server returns HTTP 200 and runs delivery after either publication result.
+Closing a List item records Works for each active linked change without a verdict. Withdrawing a question leaves change verdicts unchanged.
 A Change verdict uses the current staff assignment to select the production and the recipients.
 The server writes the cleanup intent and prepares the verdict file before feature-log closeout.
 The server cleans the Change scratch folders after the Review response and before delivery.
@@ -1997,7 +1998,7 @@ Otherwise the reset choice shows the target's next weekly reset from the status 
 A target with no future reset turns off the reset choice and shows **<target> has no known reset time.** below it.
 A typed percent, or a click on the percent or its measure, checks the percent choice.
 **No next move** turns off the When choices.
-The percent choice uses `next_move_percent` from `config/accounts.conf` if the group has no next move or has a saved reset move.
+The percent choice uses `move.next_percent` from `config/accounts.conf` if the group has no next move or has a saved reset move.
 The editor selects **Fable** if the group launches Fable. Other groups start with **all models**.
 An unreadable queue shows **The next moves cannot be read now.**
 The dialog disables **Save** and the choices in that case.

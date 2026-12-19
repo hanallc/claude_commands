@@ -401,6 +401,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/hooks/showrunner-compaction.py` | read | showrunners.production_of selects the current production. Private hooks read the director hold through conversation_pause.director_turn. |
 | `scripts/hooks/showrunner_footer.py` | read | snapshot |
 | `scripts/hooks/staff_session_identity.py` | write | initial_snapshot, native_id, runtime_id, update_current_session |
+| `scripts/hooks/transcript_guard.py` | read | local_by_current_session, StaffUnreadable. memory_refusal reads the row kind only when a call names a memory folder (List 3192). |
 | `scripts/hooks/staff_start.py` | write | local_snapshot, runtime_id, native_id, record_start |
 | `scripts/hooks/stop-direct-continue.py` | read | local_by_current_session, unit_command, local_snapshot; active_dispatch reads the worker's fixed staff ID |
 | `scripts/hooks/user-prompt-submit-conversation-pause.py` | read | StaffSnapshot (type); conversation_pause.session_staff reads the row |
@@ -561,8 +562,8 @@ The shared pane launch builder uses `set_home`.
 | `scripts/review_links/console.py` | read | local_snapshot gives the staff rows for the page owner controls in the unavailable view; StaffRow (type) checks the shown owner |
 | `scripts/review_links/decision_items.py` | read | snapshot routes each moved record to its List owner and names the new owner in an Approve record |
 | `scripts/review_links/for_you.py` | read | snapshot names each For you action owner and finds the open run of a waiting worker's unit |
-| `scripts/review_links/for_you_rows.py` | types | StaffId and Kind describe the requester shown on a For you card |
-| `scripts/review_links/for_you_page.py` | read | StaffSnapshot and StaffRow identify the requester and the List producer for the action card. |
+| `scripts/review_links/for_you_rows.py` | read | Requesters resolves each sender through the staff snapshot and producer map. |
+| `scripts/review_links/for_you_page.py` | read | The page uses the staff snapshot to show the sender and item on each card. |
 | `scripts/review_links/go_check.py` | read | snapshot, by_current_session and caller_identity find the caller's staff id, which the Go check sends to the server |
 | `scripts/review_links/go_ledger.py` | read | StaffId (type) names the List producer and each Go recipient in the ledger record |
 | `scripts/review_links/images.py` | read | snapshot().by_id checks each image owner at register and names the owner on the Mockups page; `review_submissions.page_owner` gives the last route for an answer |

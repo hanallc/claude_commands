@@ -182,7 +182,9 @@ def main() -> None:
         return
     if "-p" in arguments or "--print" in arguments:
         return
-    launch = pane_record.launch(pane_id, session_id, payload.get("cwd") or os.getcwd(), environment, arguments)
+    # The payload folder follows a cd in the shell tool; the proved process keeps its launch folder.
+    folder = owner.cwd if isinstance(owner.cwd, str) and owner.cwd else payload.get("cwd") or os.getcwd()
+    launch = pane_record.launch(pane_id, session_id, folder, environment, arguments)
     if staff.runtime_id(owner.pid) == session_id:
         from scripts.message import sessions
         started = sessions.process_start(owner.pid)

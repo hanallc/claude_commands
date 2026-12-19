@@ -545,11 +545,12 @@ def _reviewed_merge_refs_by_doc(repo: Path, productions: Callable[[], Iterable[P
                                 record: staff.StaffSnapshot | None = None) -> dict[Path, str]:
     """Keep each production document with its origin merge ref."""
     try:
-        common = common_git_directory(repo)
         available = set(_git(repo, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/").splitlines())
         docs = tuple(productions())
     except (OSError, UnicodeError, ValueError, Refusal, ChangeReviewError):
         return {}
+    # Only compare repositories for branches that the fresh ref list contains.
+    directory = cache(common_git_directory)
     refs: dict[Path, str] = {}
     for doc in docs:
         try:
@@ -557,10 +558,8 @@ def _reviewed_merge_refs_by_doc(repo: Path, productions: Callable[[], Iterable[P
                 continue
             lines = doc.read_text(encoding="utf-8").splitlines()
             location = session_staff.production_merge_git(doc, lines)
-            if common_git_directory(location.repository) != common:
-                continue
             branch = location.branch
-            if f"refs/remotes/origin/{branch}" in available:
+            if f"refs/remotes/origin/{branch}" in available and directory(repo) == directory(location.repository):
                 refs[doc] = f"origin/{branch}"
         except (OSError, UnicodeError, ValueError, Refusal, ChangeReviewError):
             continue
@@ -576,18 +575,25 @@ def unit_commits(repo: Path, checkpoint: str, previous: str, merge_branch: str,
                  productions: Callable[[], Iterable[Path]] = registered_productions) -> list[Commit]:
     """The unit's commits, excluding origin merge branches that already write review rows."""
     excluded = list(dict.fromkeys([f"origin/{merge_branch}", *reviewed_merge_refs(repo, productions)]))
-    records = _git(repo, "log", "--topo-order", "-z", "--format=%H %ct %P%n%B", checkpoint, f"^{previous}",
-                   *(f"^{ref}" for ref in excluded), "--").split("\0")
+    # A leading NUL and the previous record's final NUL separate commits. Git prefixes the first path with LF.
+    records = _git(repo, "log", "--topo-order", "-z", "--format=%x00%H %ct %P%n%B",
+                   "--name-only", "--no-renames", "--no-diff-merges", checkpoint, f"^{previous}",
+                   *(f"^{ref}" for ref in excluded), "--")
     commits: list[Commit] = []
     ancestry: dict[str, tuple[str, ...]] = {}
-    for record in filter(str.strip, records):
-        header, message = record.split("\n", 1)
+    for record in records.removeprefix("\0").removesuffix("\0").split("\0\0"):
+        if not record:
+            continue
+        body, _, paths = record.partition("\0")
+        header, message = body.split("\n", 1)
         sha, stamp, *parents = header.split()
         ancestry[sha] = tuple(parents)
         if int(stamp) < checked_from:
             continue
         if len(parents) < 2:
-            commits.append(Commit(sha, message.partition("\n")[0], message, _files(repo, sha), int(stamp), ancestry))
+            # As with diff-tree without --root, a root commit has no paths.
+            files = tuple(paths.removeprefix("\n").split("\0")) if parents and paths else ()
+            commits.append(Commit(sha, message.partition("\n")[0], message, files, int(stamp), ancestry))
         elif reason := merge_review_problem(message, is_merge=True):
             raise MergeLinesRefused(f"{sha[:SHORT]}: {reason}. Make the merge again without the lines")
     return commits
@@ -6370,6 +6376,52 @@ def save_verdict(path: Path, row: str, verdict: str, production: Path, *, valida
     return _verdict_output(path, local_row, shown, verdict, result, warnings, cleanup=cleanup)
 
 
+def record_close_verdicts(keeper: staff.StaffId, identity: str, reviews: Sequence[str]) -> None:
+    """Record Works for active changes without a verdict after the List saves a close."""
+    for key in reviews:
+        parts = split_row_key(key)
+        if parts is None:
+            continue
+        try:
+            owner, number = parts
+            path = list_file(owner)
+            if not path.parent.is_dir():
+                continue
+            root = change_routing.review_root()
+            root.mkdir(parents=True, exist_ok=True)
+            with review_delivery_lock(root), _list_lock(path):
+                target = resolve_row(number, review_list=path)
+                path, number = target.path, target.row
+                snapshot = review_snapshot(path, include_reviewed=False)
+                row = next((entry for entry in snapshot.pending if entry["#"] == number), None)
+                if (row is None or row.get(ITEM) != identity or _withdrawn(row)
+                        or current_verdict(row).kind is not ChangeVerdictKind.NONE):
+                    continue
+                routing = _routing_from_snapshots({path: snapshot})
+                production = routing.owner_and_production(path, row).production
+                if isinstance(production, change_routing.UnavailableProduction):
+                    raise ChangeReviewError(production.reason)
+                delivery = change_routing.delivery_path(root, path, number)
+                slots = change_routing.delivery_slots(delivery, strict=True)
+                validation = slots.validation
+                attempt = "" if isinstance(validation, delivery_state.NoDelivery) else validation.attempt
+                verdict = ChangeVerdictKind.WORKS.value
+                cleanup = replace(PendingVerdictCleanup.for_row(root, path, number), verdict=verdict,
+                                  list_target=LinkedVerdictTarget(keeper, identity, uuid4().hex, attempt))
+                cleanup.save()
+                result = save_verdict(path, number, verdict, production, cleanup=cleanup)
+                if isinstance(result, VerdictRefused):
+                    cleanup.intent.unlink(missing_ok=True)
+                    raise ChangeReviewError(result.reason)
+                if slots.validation_requested:
+                    with clear_change_later(path, number):
+                        write_text_atomic(delivery, _cleared_validation(delivery, slots, linked=True))
+            for warning in (*result.warnings, *cleanup.finish(lambda _: None)):
+                _print_warning(warning)
+        except (ChangeReviewError, OSError, ValueError, VerdictDurabilityUnconfirmed) as error:
+            _print_warning(f"{identity} closed. Could not confirm Works for {key}: {error}")
+
+
 def _verdict_output(path: Path, local_row: str, shown: str, verdict: str,
                     result: VerdictRecorded | VerdictAlreadyRecorded | VerdictConflict,
                     warnings: list[str], *,
@@ -7110,11 +7162,6 @@ def _changes(text: str) -> list[dict[str, str]]:
         elif _NUMBER.match(line):
             found.append(dict(zip(columns, map(_plain, _table_cells(line, columns)))))
     return found
-
-
-def _files(repo: Path, sha: str) -> tuple[str, ...]:
-    paths = _git(repo, "diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", sha)
-    return tuple(filter(None, paths.split("\0")))
 
 
 class CommandLine(argparse.Namespace):

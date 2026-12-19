@@ -498,8 +498,8 @@ class CloneCommandTests(StaffTestCase):
             self.assertEqual(broadcast.main(["--here", "--from", "nate", "--producers", "Review update."]), 0)
         message = "Review update.\n\nSent directly to producers on this machine; do not pass it on."
         self.assertCountEqual(deliver.call_args_list, [
-            call(f"session:{producer.current_session}", "nate", message, SessionMessageKind.ORDINARY, "--here"),
-            call(f"session:{clone.current_session}", "nate", message, SessionMessageKind.ORDINARY, "--here"),
+            call(f"session:{producer.current_session}", "nate", message, SessionMessageKind.ORDINARY, "--here", "--broadcast-notice", ANY),
+            call(f"session:{clone.current_session}", "nate", message, SessionMessageKind.ORDINARY, "--here", "--broadcast-notice", ANY),
         ])
 
     def test_new_item_offers_a_producer_clone(self) -> None:

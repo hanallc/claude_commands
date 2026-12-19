@@ -3039,8 +3039,14 @@ def is_fixed_build_folder(path: Path, *, parent: AuthorizedRemovalParent | None 
 class FixedBuildFolderRemovalRefused(PermissionError):
     """The removal tree contains a fixed repository build folder."""
 
-    def __init__(self, folder: Path) -> None:
-        super().__init__(f"{folder}: cannot remove a fixed build folder")
+    def __init__(self, folder: Path, *, lease: Path | None = None) -> None:
+        if lease is None:
+            reason = "the build folder rules configure it"
+        else:
+            # _has_fixed_build_lease checks both names against the original folder.
+            reason = f"lease {lease} holds machine {folder.name}, repository {folder.parent.name}"
+        message = f"{folder}: cannot remove a fixed build folder: {reason}"
+        super().__init__(" ".join(message.splitlines()))
 
 
 def _open_directory_path(descriptor: int, requested: Path) -> Path:
@@ -3149,12 +3155,12 @@ class FixedFolderRemovalLayout:
                 source = folder / name.removesuffix(".lease.json")
                 layout = original / source.name
                 if _has_fixed_build_lease(source, parent, layout=layout, configured=self.rules.configured(layout)):
-                    raise FixedBuildFolderRemovalRefused(layout)
+                    raise FixedBuildFolderRemovalRefused(layout, lease=lease_path(source))
 
     def check_root(self, tree: Path, parent: int, *, legacy_stage: bool) -> None:
-        if self.rules.configured(self.source) or _has_fixed_build_lease(
+        if (configured := self.rules.configured(self.source)) or _has_fixed_build_lease(
                 self.source, parent, layout=self.source, configured=False):
-            raise FixedBuildFolderRemovalRefused(self.source)
+            raise FixedBuildFolderRemovalRefused(self.source, lease=None if configured else lease_path(self.source))
         if legacy_stage and _HIDDEN_REMOVAL.fullmatch(tree.name) is not None:
             self.check_leases(tree.parent, parent, os.listdir(parent), original=self.source.parent)
 
@@ -3210,7 +3216,7 @@ def _require_no_fixed_build_folders_at(tree: Path, parent: int, layout: FixedFol
         if not stat.S_ISDIR(info.st_mode):
             return
         if check_form and layout.rules.configured(original):
-            raise FixedBuildFolderRemovalRefused(original)
+            raise FixedBuildFolderRemovalRefused(original, lease=None)
         with ExitStack() as opened:
             directory = _open_removal_directory(folder, parent, info, opened, repair_access=repair_access, mounts=mounts)
             with os.scandir(directory) as entries:
@@ -3998,6 +4004,20 @@ def copy_numbers(parent: Path, *, require_layout: bool = False) -> dict[int, boo
     return numbers
 
 
+def _copy_lock_free(path: Path, directory: int, descriptor: int, timing: build_folder_lock.ProbeTiming) -> bool:
+    # Numbered owners take exclusive locks. Readers can share the probe.
+    free = build_folder_lock.take_lock(descriptor, fcntl.LOCK_SH, timing)
+    if not build_folder_lock.lock_current(path, directory, descriptor):
+        raise ValueError("lock changed during the read")
+    try:
+        entry = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return free
+    if not stat.S_ISDIR(entry.st_mode):
+        raise ValueError("copy is not a directory")
+    return free
+
+
 def _copy_leases_in_unit(unit: Path, root: Path, timing: build_folder_lock.ProbeTiming) -> Iterator[HeldFolderLease]:
     try:
         numbers = copy_numbers(unit, require_layout=True)
@@ -4010,20 +4030,15 @@ def _copy_leases_in_unit(unit: Path, root: Path, timing: build_folder_lock.Probe
             with build_folder_lock.folder_parent(path, root, create=False) as directory:
                 descriptor = build_folder_lock.open_lock(path, directory, create=False)
                 try:
-                    free = build_folder_lock.take_lock(descriptor, fcntl.LOCK_EX, timing)
-                    if not build_folder_lock.lock_current(path, directory, descriptor):
-                        raise ValueError("lock changed during the read")
-                    try:
-                        entry = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
-                    except FileNotFoundError:
-                        pass
-                    else:
-                        if not stat.S_ISDIR(entry.st_mode):
-                            raise ValueError("copy is not a directory")
-                    if free:
+                    if _copy_lock_free(path, directory, descriptor, build_folder_lock.NO_WAIT):
                         continue
                     form = BuildCopy(unit.parent.name, unit.name, number)
                     fields = _read_folder_lease(path, directory)
+                    if fields.get("released") is True:
+                        # A writer can hold the lock before it publishes the next owner or closes the descriptor.
+                        if _copy_lock_free(path, directory, descriptor, timing):
+                            continue
+                        fields = _read_folder_lease(path, directory)
                     owner = _copy_owner_record(path, form, fields)
                 finally:
                     os.close(descriptor)
@@ -4067,12 +4082,17 @@ def copy_unit_folders(root: Path, *,
                 yield unit
 
 
-def held_folder_leases() -> Iterator[HeldFolderLease]:
-    """List held copies and paths whose lease state is unknown."""
+def held_folder_leases(*, repositories: Collection[str] = ()) -> Iterator[HeldFolderLease]:
+    """List held and unknown leases. An empty selection scans all repositories."""
     settings = folder_publication.folder_settings()
     root = Path(settings.text("roots.build")).expanduser()
-    timing = folder_publication.probe_timing(wait=False, settings=settings)
-    for unit in copy_unit_folders(root):
+    timing = folder_publication.probe_timing(wait=True, settings=settings)
+    excluded = BUILD_ROOT_EXCEPTIONS.for_scan()
+
+    def skip(name: str) -> bool:
+        return (bool(repositories) and name not in repositories) or excluded(name)
+
+    for unit in copy_unit_folders(root, exclude_root_child=skip):
         if isinstance(unit, UnknownFolderLease):
             yield unit
         else:
@@ -5686,6 +5706,11 @@ class RefusedRemovalLease:
 
 
 @dataclass(frozen=True)
+class FixedFolderRemovalLeaseRefused(RefusedRemovalLease):
+    reason: str
+
+
+@dataclass(frozen=True)
 class KeptCopyRemovalLease(RefusedRemovalLease):
     """A keep file prevents removal of the numbered copy."""
 
@@ -6039,7 +6064,7 @@ def hold_child_leases_at(path: Path, parent: int, stack: ExitStack, layout: Fixe
         if not stat.S_ISDIR(expected.st_mode):
             return None
         if check_form and layout.rules.configured(original):
-            raise FixedBuildFolderRemovalRefused(original)
+            raise FixedBuildFolderRemovalRefused(original, lease=None)
         with ExitStack() as opened:
             try:
                 directory = _open_removal_directory(
@@ -6212,6 +6237,8 @@ def folder_removal_lease(path: Path, *, children: bool = False, wait: bool = Tru
                         lease = refusal if refusal is not None else replace(lease, child_locks=tuple(child_locks))
                     if probe_fds is not None:
                         probe_fds.extend(child_locks)
+        except FixedBuildFolderRemovalRefused as error:
+            lease = FixedFolderRemovalLeaseRefused(str(error))
         except BuildFolderParentChanged:
             lease = RefusedRemovalLease()
         except FileNotFoundError:

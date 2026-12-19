@@ -31,16 +31,17 @@ from scripts.production.codex_hard_stop_test_support import isolated_hard_stop, 
 from scripts.whoami import agent_accounts, usage_store
 
 
-def _mac_codex_shutdown_settings(root: Path, claim_check_seconds: float = 0.25) -> conf.ConfigRead:
-    path = root / "shutdown.conf"
-    _ = path.write_text(f"""# whole: 1..
-kill_grace_seconds=2
+def _codex_stop_settings(root: Path, claim_check_seconds: float = 0.25) -> dict[str, conf.ConfigRead]:
+    shutdown = root / "shutdown.conf"
+    _ = shutdown.write_text("# whole: 1..\nkill_grace_seconds=2\n")
+    accounts = root / "accounts.conf"
+    _ = accounts.write_text(f"""\
 # range: 0.01..5
-mac.codex_claim_check_seconds={claim_check_seconds}
+move.mac_codex_claim_check_seconds={claim_check_seconds}
 # range: 1..
-moves.admitted_claim_lease_seconds=30
+move.admitted_claim_lease_seconds=30
 """)
-    return conf.read(path)
+    return {"shutdown": conf.read(shutdown), "accounts": conf.read(accounts)}
 
 
 class CodexHardStopTests(unittest.TestCase):
@@ -153,7 +154,7 @@ class CodexHardStopTests(unittest.TestCase):
 
     def test_linux_codex_stop_sends_the_signal_when_a_claim_expires(self) -> None:
         root = self.enterContext(isolated_hard_stop())
-        shutdown = _mac_codex_shutdown_settings(root)
+        settings = _codex_stop_settings(root)
         leader = ProcessLifetime(41, "fixture-start")
         process = codex_hard_stop.AccountStopProcess(
             codex_hard_stop.AccountProcess(leader, "/opt/codex", ("codex",)), leader)
@@ -168,7 +169,7 @@ class CodexHardStopTests(unittest.TestCase):
             for age, expected in ((30, ()), (31, (41,))):
                 with (self.subTest(retained=retained, age=age),
                       mock.patch.object(time, "time", return_value=stamp + age),
-                      mock.patch.object(conf, "read", return_value=shutdown),
+                      mock.patch.object(conf, "read", side_effect=settings.__getitem__),
                       mock.patch.object(staff, "require_current_owner"),
                       mock.patch.object(staff, "worktree_host", return_value="natedev"),
                       mock.patch.object(remote, "local_machine", return_value="natedev"),
@@ -551,7 +552,7 @@ class CodexHardStopTests(unittest.TestCase):
 
     def test_mac_codex_stop_selects_each_tree_whose_nearest_codex_uses_the_account(self) -> None:
         root = self.enterContext(isolated_hard_stop())
-        shutdown = _mac_codex_shutdown_settings(root)
+        settings = _codex_stop_settings(root)
         home, other = root / ".codex1", root / ".codex2"
         home.mkdir()
         other.mkdir()
@@ -604,7 +605,7 @@ class CodexHardStopTests(unittest.TestCase):
 
         with (mock.patch.object(codex_hard_stop, "sys", SimpleNamespace(platform="darwin")),
               mock.patch.object(codex_hard_stop, "MacProcesses", return_value=reader),
-              mock.patch.object(conf, "read", return_value=shutdown)):
+              mock.patch.object(conf, "read", side_effect=settings.__getitem__)):
             report = codex_hard_stop.stop_live(home, before_signal=before_signal)
         self.assertEqual(report.killed, (13001, 13002, 13003))
         self.assertEqual(report.failures, (codex_hard_stop.ProcessStopFailure(
@@ -616,7 +617,7 @@ class CodexHardStopTests(unittest.TestCase):
         root = self.enterContext(isolated_hard_stop())
         home = root / ".codex1"
         home.mkdir()
-        shutdown = _mac_codex_shutdown_settings(root)
+        settings = _codex_stop_settings(root)
         environment = b"CODEX_HOME=" + os.fsencode(home) + b"\0"
         pids = (31001, 31002, 31003)
         targets = {pid: codex_hard_stop.MacSignalTarget(ProcessLifetime(pid, "fixture"), pid, parent)
@@ -649,7 +650,7 @@ class CodexHardStopTests(unittest.TestCase):
                                    exits=mock.Mock(return_value=set(pids)), kill=kill)
                 with (mock.patch.object(codex_hard_stop, "sys", SimpleNamespace(platform="darwin")),
                       mock.patch.object(codex_hard_stop, "MacProcesses", return_value=reader),
-                      mock.patch.object(conf, "read", return_value=shutdown),
+                      mock.patch.object(conf, "read", side_effect=settings.__getitem__),
                       mock.patch.object(usage_store, "store_file", return_value=root / "usage.json"),
                       mock.patch.object(agent_accounts, "codex_homes", return_value=[home]),
                       mock.patch.object(agent_accounts, "observe_workers_home", return_value=home),
@@ -675,7 +676,7 @@ class CodexHardStopTests(unittest.TestCase):
         root = self.enterContext(isolated_hard_stop())
         home = root / ".codex1"
         home.mkdir()
-        shutdown = _mac_codex_shutdown_settings(root, claim_check_seconds)
+        settings = _codex_stop_settings(root, claim_check_seconds)
         pids = (31001, 31002, 31003)
         targets = {pid: codex_hard_stop.MacSignalTarget(ProcessLifetime(pid, "fixture"), pid, parent)
                    for pid, parent in zip(pids, (1, 1, 31001), strict=True)}
@@ -700,7 +701,7 @@ class CodexHardStopTests(unittest.TestCase):
             codex_hard_stop.WeeklyZero("Codex", login, datetime(2026, 11, 29, tzinfo=timezone.utc)))
         with (mock.patch.object(codex_hard_stop, "sys", SimpleNamespace(platform="darwin")),
               mock.patch.object(codex_hard_stop, "MacProcesses", return_value=reader),
-              mock.patch.object(conf, "read", return_value=shutdown),
+              mock.patch.object(conf, "read", side_effect=settings.__getitem__),
               mock.patch.object(usage_store, "store_file", return_value=root / "usage.json"),
               mock.patch.object(agent_accounts, "codex_homes", return_value=[home]),
               mock.patch.object(agent_accounts, "observe_workers_home", return_value=home),
@@ -747,7 +748,7 @@ class CodexHardStopTests(unittest.TestCase):
         member = staff.StaffId("01a145de-ed00-7000-8000-000000000002")
         missing = root / "missing-lease.conf"
         _ = missing.write_text("# whole: 1..\nkill_grace_seconds=2\n")
-        for settings, held in ((_mac_codex_shutdown_settings(root), True), (conf.read(missing), False)):
+        for settings, held in ((_codex_stop_settings(root)["accounts"], True), (conf.read(missing), False)):
             with self.subTest(held=held), mock.patch.object(conf, "read", return_value=settings):
                 claim = moves.member_move_claim(member, identity)
                 self.assertEqual(isinstance(claim, moves.MemberMoveClaim), held)

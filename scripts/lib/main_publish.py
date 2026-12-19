@@ -252,7 +252,8 @@ def retry_live_readers(checkout: Path) -> None:
         print(f"Could not finish the config reader journal: {error}", file=sys.stderr)
 
 
-def apply_live_move(checkout: Path, move: waiting_rows.CheckoutMove, pending: waiting_rows.LockedJournal) -> None:
+def apply_live_move(checkout: Path, move: waiting_rows.CheckoutMove,
+                    pending: waiting_rows.LockedJournal) -> tuple[str, ...]:
     """Record changed stems before moving HEAD under the settings journal lock."""
     rows = waiting_rows.check_move(checkout, move, pending)
     if (checkout / "config").resolve() == conf.directory().resolve():
@@ -265,6 +266,7 @@ def apply_live_move(checkout: Path, move: waiting_rows.CheckoutMove, pending: wa
             write_text_atomic(path, json.dumps(readers) + "\n", new_file_mode=0o600)
     waiting_rows.apply_move(checkout, rows, pending)
     retry_live_readers(checkout)
+    return tuple(rows.plan.get("kept_settings", []))
 
 
 def install_live_checkout(checkout: Path, target: str, *, fast_forward: bool, expected_head: str) -> None:
@@ -272,7 +274,7 @@ def install_live_checkout(checkout: Path, target: str, *, fast_forward: bool, ex
     with waiting_rows.locked_journal(waiting_rows.journal_path()) as pending:
         move = waiting_rows.move_target(checkout, target, pending, fast_forward=fast_forward, expected_head=expected_head)
         if move.head != move.tip:
-            apply_live_move(checkout, move, pending)
+            _ = apply_live_move(checkout, move, pending)
         else:
             retry_live_readers(checkout)
 

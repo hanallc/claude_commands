@@ -256,13 +256,22 @@ for module in sys.argv[3:]:
             # Share compiled imports. Each child still executes its module in isolation.
             sys.pycache_prefix = sys.argv[2]
             sys.dont_write_bytecode = False
+            # The parent removes the temporary logs after all children exit.
+            tempfile.tempdir = sys.argv[2]
+            status = 1
             try:
                 importlib.import_module(module)
-                print(store.root(), flush=True)
+                print(store.root())
+                status = 0
             except BaseException:
                 traceback.print_exc()
-                raise SystemExit(1)
-            raise SystemExit(0)
+            finally:
+                try:
+                    sys.stdout.flush()
+                    sys.stderr.flush()
+                except BaseException:
+                    os._exit(1)
+                os._exit(status)
         _, status = os.waitpid(pid, 0)
         output.seek(0)
         errors.seek(0)
@@ -280,7 +289,7 @@ print(json.dumps(results))
         with tempfile.TemporaryDirectory(prefix="buildlog-isolation-bytecode-") as bytecode:
             parent = subprocess.run(
                 [str(CLI.parents[1] / "lib/py"), "-c", bootstrap,
-                 json.dumps([*production_modules, *shared_support_modules(modules)]), bytecode,
+                 json.dumps([*production_modules, *shared_support_modules(modules, set(production_modules))]), bytecode,
                  *("scripts.buildlog." + module.stem for module in modules)],
                 cwd=Path(__file__).resolve().parents[2], env=environment,
                 capture_output=True, text=True, check=True,
@@ -293,7 +302,7 @@ print(json.dumps(results))
                 self.assertNotEqual(Path(result.stdout.strip()), real_root, module.name)
 
 
-def shared_support_modules(modules: list[Path]) -> list[str]:
+def shared_support_modules(modules: list[Path], preloaded: set[str]) -> list[str]:
     """Return top-level imports that load no buildlog test module.
 
     The isolation test imports them once before its forks, so each fork imports only its own module.
@@ -308,9 +317,11 @@ def shared_support_modules(modules: list[Path]) -> list[str]:
                 names.update(f"{node.module}.{alias.name}" for alias in node.names)
     checkout = Path(__file__).resolve().parents[2]
     shared: list[str] = []
-    for name in sorted(names):
+    for name in sorted(names - preloaded):
+        if not name.startswith("scripts.") or name.rsplit(".", 1)[-1].startswith("test_"):
+            continue
         path = checkout / (name.replace(".", "/") + ".py")
-        if not name.startswith("scripts.") or path.name.startswith("test_") or not path.is_file():
+        if not path.is_file():
             continue
         source = path.read_text()
         if "scripts.buildlog.test_" not in source and "from scripts.buildlog import test_" not in source:

@@ -341,7 +341,7 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
       A line inside a shell here-document can cause a false advisory report.
 
    Send the notice only when both runs are green. Name the join hash and both
-   results in it. Omit log paths from the notice. Buildlog keeps each log at `~/.local/state/buildlog/detached_runs/<run-id>.log`.
+   results in it. Name no log path: pass close deletes a worker's run logs.
    The showrunner reads each gate result from buildlog by the hash:
    `~/.claude/scripts/lib/py ~/.claude/scripts/buildlog/cli.py query "SELECT id, selection, status, modules_run FROM gate_runs WHERE sha = '<hash>'"`.
 
@@ -466,8 +466,8 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
    - **A fix that fails twice** (2026-10-01, measured: one bar-fit finding
      failed four times before the fifth attempt held). When the same finding
      is still open after two fixes, send no third worker pass with the same
-     approach. First find why the fixes did not hold, write it in the
-     attempts log, then dispatch once with an approach that addresses that
+     approach. First find why the fixes did not hold, write it in the List
+     item, then dispatch once with an approach that addresses that
      cause. Apply the Astra step above before that next approach (the user, 2026-10-28).
 
    Before the hard landing, everything else is fixed before the checkpoint. This is packaging under

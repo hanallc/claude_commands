@@ -1546,11 +1546,25 @@ class InvalidListRevision(Enum):
     REJECTED = "the full List reader rejected this revision"
 
 
+ListLinkVersion = tuple[record_store.FileStamp, record_store.FileStamp, record_store.FileStamp, str]
+
+
+def _projection_folder(folder: Path) -> Path:
+    return folder.with_name(f".{folder.name}-projection")
+
+
+def list_link_version(folder: Path) -> ListLinkVersion:
+    """Atomic item and projection replacements change their respective directory stamps."""
+    return (record_store.file_stamp(folder), record_store.file_stamp(_projection_folder(folder)),
+            _projection_allowance_stamp(), user_zone().key)
+
+
 @dataclass(frozen=True)
 class ListProjectionScan:
     rows: tuple[ListProjection, ...]
     unindexed: bool
     unreadable: bool
+    link_versions: tuple[tuple[Path, ListLinkVersion], ...] = ()
 
 
 class _SavedListProjection(TypedDict):
@@ -1573,7 +1587,7 @@ _projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.Fi
 
 
 def _projection_path(folder: Path, identity: str) -> Path:
-    return folder.with_name(f".{folder.name}-projection") / f"{identity}.json.z"
+    return _projection_folder(folder) / f"{identity}.json.z"
 
 
 def _read_list_projection(store: record_store.NumberedRecords, path: Path, allowance_stamp: record_store.FileStamp,
@@ -1865,8 +1879,8 @@ def _projected_list_folder(keeper: staff.StaffId, limit: int, *, repair: bool = 
     folder = record_store.folder_identity(store.folder())
     rows: list[ListProjection] = []
     unindexed = unreadable = False
-    allowance = _projection_allowance_stamp()
-    zone = user_zone().key
+    version = list_link_version(folder)
+    _, _, allowance, zone = version
     for path in issues.source_paths(folder, "L*.md", sources=[]):
         if stopping():
             return ListProjectionScan(tuple(rows), True, unreadable)
@@ -1896,7 +1910,8 @@ def _projected_list_folder(keeper: staff.StaffId, limit: int, *, repair: bool = 
                 unreadable = True
                 if sources is not None:
                     sources.unavailable.add(path)
-    return ListProjectionScan(tuple(rows), unindexed, unreadable)
+    stable = bool(rows) and not (unindexed or unreadable) and version == list_link_version(folder)
+    return ListProjectionScan(tuple(rows), unindexed, unreadable, ((folder, version),) if stable else ())
 
 
 def refresh_list_projections(*, stopping: Callable[[], bool] = lambda: False) -> ListProjectionScan:
@@ -1926,7 +1941,8 @@ def _scan_projections(*, repair: bool = False, sources: record_store.RecordReadF
                 _ = _projection_rejections.pop(path, None)
     return ListProjectionScan(tuple(row for folder in folders for row in folder.rows),
                               any(folder.unindexed for folder in folders),
-                              bool(failures.unavailable) or any(folder.unreadable for folder in folders))
+                              bool(failures.unavailable) or any(folder.unreadable for folder in folders),
+                              tuple(pair for folder in folders for pair in folder.link_versions))
 
 
 def list_projections(*, require_root: bool = False, sources: record_store.RecordReadFailures | None = None,
@@ -3328,7 +3344,13 @@ def _with_filed_exchanges(item: ListItem, exchanges: tuple[list_exchange.FiledEx
                     and any(reply.words == answer.text and reply.time == answer.time
                             for reply in item.conversation.replies().values())):
                 continue
-            if answer.read is list_exchange.AnswerRead.UNREAD and isinstance(answer.time, datetime):
+            # The Works verdict at close cannot acknowledge a later reply to a linked change.
+            if not isinstance(answer.time, datetime):
+                continue
+            late_reply = (filing is QuestionFiling.LIVE and current.source is list_exchange.Source.SCOPED_REPLY
+                          and current.source_key in item.reviews and change_keys.split_row_key(current.source_key) is not None
+                          and isinstance(item.closed, datetime) and answer.time > item.closed)
+            if answer.read is list_exchange.AnswerRead.UNREAD or late_reply:
                 author = current.answerer
                 source = author.name if isinstance(author, list_exchange.RecordedAnswerer) else author
                 returns.append(ItemChange(answer.time, ReturnedAnswer(ReturnedAnswerId(*key), answer.text), source))
@@ -4628,6 +4650,10 @@ def _change(keeper: staff.StaffId, identity: str, edit: Callable[[ListItem, date
                             assigned_to=assigned_to, question_move=question_move, action_words=action_words,
                             follow=follow, review_keys=review_keys, reply_cutoff=reply_cutoff,
                             read_recipient=read_recipient, refusal=refusal)
+    if (isinstance(result, SavedEdit) and result.before.state is not ItemState.CLOSED
+            and result.item.state is ItemState.CLOSED and result.item.reviews):
+        from scripts.production import change_review
+        change_review.record_close_verdicts(keeper, result.item.id, result.item.reviews)
     if isinstance(result, SavedEdit) and before_done(result.item) and not before_done(result.before):
         _start_followers(keeper, result.item)
     return result
@@ -4713,6 +4739,15 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
             return UnchangedEdit(item)
         moment = now()
         changed = edit(item, moment)
+        if item.state is ItemState.CLOSED and review_keys and isinstance(what, ReviewLinksChanged):
+            # List 2304. Only the link and its log entry change. Keep the time of the last work.
+            _require_available_reviews(keeper, identity, review_keys)
+            if changed == item:
+                return UnchangedEdit(item)
+            changed = replace(changed, log=(*item.log, ItemChange(moment, what, source)))
+            validate_item(changed)
+            _save(store, changed, previous_producer=item.producer)
+            return SavedEdit(item, changed)
         conversation = changed.conversation
         if (changed.state is ItemState.CLOSED
                 or (question_move is QuestionMove.READ and changed != item and conversation is not None
@@ -7352,11 +7387,17 @@ def link(keeper: staff.StaffId, identity: str, reviews: Sequence[str], *, source
     chosen = tuple(dict.fromkeys(reviews))
     validate_review_keys(chosen)
     def edit(item: ListItem, _: datetime) -> ListItem:
-        _open(item)
         return replace(item, reviews=tuple(dict.fromkeys((*item.reviews, *chosen))))
     with record_store.list_destination_lock():
         return _change(keeper, identity, edit, ReviewLinksChanged("Linked reviews", chosen), source,
                        review_keys=chosen).item
+
+
+def _require_available_reviews(keeper: staff.StaffId, identity: str, keys: tuple[str, ...]) -> None:
+    for row in _scan_change_links(keys):
+        for key in keys:
+            if key in row.item.reviews and not _same_list_item(row.keeper, row.item.id, keeper, identity):
+                raise ListError(f"{identity}: another List item already holds {key}")
 
 
 def link_published_change(destination: list_destination.ListDestination, key: str) -> None:
@@ -7369,9 +7410,7 @@ def link_published_change(destination: list_destination.ListDestination, key: st
 
     with record_store.list_destination_lock():
         identity = f"L{destination.number}"
-        if any(key in row.item.reviews and not _same_list_item(row.keeper, row.item.id, destination.keeper, identity)
-               for row in _scan_change_links(keys)):
-            raise ListError(f"{identity}: another List item already holds {key}")
+        _require_available_reviews(destination.keeper, identity, keys)
         _ = _change(destination.keeper, identity, edit, ReviewLinksChanged("Linked reviews", keys), "change review")
 
 
@@ -10530,8 +10569,13 @@ def _cli_changes(args: argparse.Namespace, members: staff.StaffSnapshot, add_evi
 
 
 def _review_cli_fields(draft: review.QuestionKey, changes: ItemChanges,
-                       add_evidence: str = "") -> list[review.QuestionKey]:
-    """Check every field before the first model refusal. Return the keys to clear after a save."""
+                       add_evidence: str = "", *, new_item: bool = False) -> list[review.QuestionKey]:
+    """Check every field before the first model refusal. Return the keys to clear after a save.
+
+    A call that sends a field with an earlier model refusal passes as a whole. A save clears the
+    refusals of the fields it sends, so a refused field that a later call omits passes when it comes back.
+    A new item clears every refusal, because the next new item of the caller uses the same draft.
+    """
     fields = [
         ("title", changes.get("title", "")), ("next_step", changes.get("next_step", "")),
         ("latest_status", changes.get("latest_status", "")), ("evidence", changes.get("evidence", "")),
@@ -10545,16 +10589,15 @@ def _review_cli_fields(draft: review.QuestionKey, changes: ItemChanges,
         fields.append(("next_check", next_check.text))
     fields.extend((f"blocked_by/{dependency.number}", dependency.condition) for dependency in changes.get("blocked_by", ()))
     console_text.require(tuple(words for _, words in fields), "list field", refusal=ListError)
+    sent = [(name, words, console_text.draft_field_key(draft, name)) for name, words in fields if words.strip()]
+    prior = console_text.draft_field_refusals(draft)
+    refused = {key.text for key in prior}
+    keys = [key for _, _, key in sent] + (prior if new_item else [])
     # Check once so a refusal in this call does not hide feedback for later fields.
-    if prior := console_text.draft_field_refusals(draft):
-        return prior
-    keys: list[review.QuestionKey] = []
+    if any(key.text in refused for _, _, key in sent):
+        return keys
     reasons: list[str] = []
-    for name, words in fields:
-        if not words.strip():
-            continue
-        key = console_text.draft_field_key(draft, name)
-        keys.append(key)
+    for name, words, key in sent:
         outcome = console_text.check(words, "list field", key=key)
         if reason := console_text.refusal_reason(outcome, "list field"):
             reasons.append(f"{name}: {reason}")
@@ -11173,7 +11216,7 @@ def _cli_add(args: argparse.Namespace, record: staff.StaffSnapshot, session: str
     if owner is None:
         raise ListError(OWNER_REFUSAL)
     draft = console_text.draft_key("list-field", keeper, "new", caller_id)
-    review_keys = _review_cli_fields(draft, changes, add_evidence or "")
+    review_keys = _review_cli_fields(draft, changes, add_evidence or "", new_item=True)
     if add_evidence is not None:
         changes["evidence"] = _append_evidence(changes.get("evidence", ""), add_evidence)
     schedule_edits = _cli_schedule_edits(args)
@@ -11462,9 +11505,7 @@ def main(argv: list[str] | None = None) -> int:
             selections = cast(list[ReviewByShownId | ReviewByKey], args.reviews)
             current = list_records.load(keeper, identity)
             uses_shown_id = any(isinstance(selection, ReviewByShownId) for selection in selections)
-            if name == "link":
-                _open(current)
-            elif uses_shown_id:
+            if name == "unlink" and uses_shown_id:
                 _require_open_for_shown_unlink(current)
             from scripts.production import change_routing
             from scripts.review_links import review_items, review_link

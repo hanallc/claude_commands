@@ -580,9 +580,9 @@ class RosterTests(unittest.TestCase):
             deliver.assert_called_once()
             message = cast(send.Message, deliver.call_args.args[0])
             self.assertEqual((message.to, message.text), (f"staff:{owner.id}", "fixture text"))
-            with self.assertRaises(SystemExit) as refused:
-                _ = send.send(send.parse(["--to", "bad", "--from", "fixture-reviewer", "--text", "fixture text"]))
-            self.assertEqual(refused.exception.code, 2)
+            with mock.patch.object(staff, "require_duty_holder", return_value=owner):
+                result = send.send(send.parse(["--to", "bad", "--from", "fixture-reviewer", "--text", "fixture text"]))
+            self.assertEqual(result.outcome, "kept", result.detail)
             self.assertIn("bad: the production document is not recorded", errors.getvalue())
             peer.assert_called_once()
             deliver.assert_called_once()
@@ -612,9 +612,9 @@ class RosterTests(unittest.TestCase):
                 self.assertTrue(any("requires a showrunner parent" in problem for problem in observed.problems))
                 self.assertEqual(observed.warnings, [])
                 with (mock.patch.object(roster, "peer_roster") as peer,
-                      redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as refused):
-                    _ = send.send(send.parse(["--to", "peer-only", "--from", "fixture-reviewer", "--text", "fixture text"]))
-                self.assertEqual(refused.exception.code, 2)
+                      redirect_stderr(io.StringIO()), mock.patch.object(send, "STATE", self.root / "send-state")):
+                    result = send.send(send.parse(["--to", "peer-only", "--from", "session:fixture-reviewer", "--text", "fixture text"]))
+                self.assertEqual(result.outcome, "kept", result.detail)
                 peer.assert_not_called()
 
     def test_unit_worker_uses_its_staff_parent_messaging_address(self) -> None:

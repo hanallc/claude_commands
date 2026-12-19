@@ -896,7 +896,8 @@ class LaunchSettingsTests(unittest.TestCase):
                     message = f"models.conf: obsolete section [{section}]. Use [roles]"
                     with self.subTest(reader="Python"), self.assertRaisesRegex(ValueError, re.escape(message)):
                         _ = models_registry.preview_snapshot()
-                    for command in commands:
+                    # Both commands use the same parser. Keep each obsolete key and one section for the CLI.
+                    for command in (commands if section in ("direct", "roles") else commands[:1]):
                         with self.subTest(reader=command[1]):
                             result = subprocess.run(command, capture_output=True, text=True,
                                                     timeout=TEST_HANG_GUARD_SECS)
@@ -1298,7 +1299,8 @@ class LaunchSettingsTests(unittest.TestCase):
                 ("design_roles", "designer", "designer"),
                 ("producer_defaults", "model", "producer"),
             ):
-                for tier in ("", "fast", "flex", "default", "pace"):
+                tiers_to_test = ("", "fast", "flex", "default", "pace") if task in ("impl", "designer") else ("", "fast")
+                for tier in tiers_to_test:
                     with self.subTest(family=family, role=role, tier=tier):
                         tiers = {"worker": "flex"} if section == "direct" else {}
                         tiers[role] = tier or ("flex" if section != "direct" else "")

@@ -7565,7 +7565,7 @@ def read_role_arrivals(history: Sequence[moves.MoveProgress], now: datetime, *,
         selections = read_role_selections()
     except (OSError, UnicodeError):
         return ()
-    report_delay = timedelta(minutes=account_config.whole("rate.restart_report_delay_minutes"))
+    report_delay = timedelta(minutes=account_config.whole("rate.restart_usage_report_delay_minutes"))
     return _role_arrivals(history, [selection for selection in selections if not selection.stopped], now, report_delay)
 
 
@@ -9249,7 +9249,7 @@ class DiagnosticStream(io.StringIO):
 
 
 _QUERY_LIMIT_SECONDS = r"[0-9]+(?:\.[0-9]+)?(?:e[+-][0-9]+)?"
-_PANE_QUERY_LIMIT = re.compile(rf"herdr pane (list|process-info): no answer after ({_QUERY_LIMIT_SECONDS}) s")
+_PANE_QUERY_LIMIT = re.compile(rf"herdr pane (list|process-info)(?: --pane \S+)?: no answer after ({_QUERY_LIMIT_SECONDS}) s")
 _PANE_SCAN_TIMEOUT_REASON = re.compile(
     r"(?:The Herdr pane scan|The Herdr pane list query|A Herdr pane process query) reached its time limit of"
     + r" [0-9]+\.[0-9]{3} s\. Elapsed scan time was [0-9]+\.[0-9]{3} s\."
@@ -11090,7 +11090,7 @@ def _workers_status_lines(now: datetime, selected: CodexWorkersAccount, continua
 def _move_status_lines(entries: list[moves.MoveEntry], zone: tzinfo, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> list[str]:
     account_config = read_account_settings(account_config)
     lines: list[str] = []
-    for entry in entries[-account_config.whole("move_status_count"):]:
+    for entry in entries[-account_config.whole("move.status_count"):]:
         at = datetime.fromisoformat(entry["at"]).astimezone(zone).strftime("%Y-%m-%d %H:%M:%S %Z")
         detail: str = entry["kind"]
         if entry["kind"] == "requested":

@@ -6059,6 +6059,39 @@ with mock.patch.object(subprocess, "run", side_effect=private_transport), \
                 release.set()
                 worker.close()
 
+    def test_an_unchanged_allowed_host_waits_for_the_next_due_pass(self) -> None:
+        # L2074: each local AllowedHost reading woke the loop, so 20 waiting steps held passes at the minimum gap.
+        with PlacementFixture() as fixture:
+            request = placement_request(fixture)
+            request = replace(request, constraints=replace(request.constraints, candidates=(local_candidate(fixture),)))
+            key = fixture.server.host_evidence_key(request, local_candidate(fixture).destination)
+            answers = [ALLOWED_HOST, ALLOWED_HOST, placement.TemporaryExclusion("fixture hold")]
+
+            def probe(asked: placement.HostEvidenceKey) -> placement.HostEvidence:
+                fixture.clock.advance(1)
+                return placement.FreshHostEvidence(asked, fixture.clock.now(), "", answers.pop(0))
+
+            wake = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)
+
+            def woke() -> bool:
+                try:
+                    _ = os.eventfd_read(wake)
+                except BlockingIOError:
+                    return False
+                return True
+
+            worker = ManualEvidenceWorker(key, probe, fixture.clock, wake, 1, timeout=0)
+            try:
+                worker.probe_key(key)
+                self.assertTrue(woke())
+                worker.probe_key(key)
+                self.assertFalse(woke())
+                worker.probe_key(key)
+                self.assertTrue(woke())
+            finally:
+                worker.close()
+                os.close(wake)
+
     def probe_mac_steps(self, mirror_root: str, packages: tuple[str, ...] = ("hana",)
                         ) -> tuple[list[placement.FreshHostEvidence], str]:
         with PlacementFixture() as fixture:

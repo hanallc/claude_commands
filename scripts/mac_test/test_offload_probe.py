@@ -197,6 +197,7 @@ class OffloadCommandTests(MacCommandFixture):
         self.assertNotIn("pmset", offload.probe_script(eligibility.KnownRepository("hana")))
         self.fixture["probe_lines"] = ["power=battery", "free_gib=120", "host=Mac", "rc=0"]
         self.sync_fixture()
+        self.use_fixture_probe()
         result = self.command()
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assert_wire("passed", "")

@@ -394,6 +394,41 @@ class StaffSourcesTests(StaffTestCase):
                                   staff_sources.UnprovedCodexPaneThread)
         resume.assert_not_called()
 
+    def test_worker_removal_checks_only_matching_fresh_codex_launches(self) -> None:
+        from scripts.message import process_table
+
+        owner = unit_membership("show", "unit")
+        worker = fixture_worker("impl", owner.id, backend=staff.CodexBackend(self.root / "codex"))
+        record = staff.snapshot()
+        place = herdr.HerdrPlace("agents", "test:pane")
+        arguments = ["codex", "--model", "gpt-6.3-astra"]
+        proc = self.root / "proc"
+        foreground_test_support.write_argv(proc, 42401, arguments)
+        table = {42401: process_table.Process(42401, 1, "codex", " ".join(arguments))}
+        environment = {"HERDR_PANE_ID": place.pane}
+        launch = pane_record.launch(place.pane, worker.current_session, str(self.root), {}, [], kind="codex")
+        with (mock.patch.dict(os.environ, {"HERDR_PROC": str(proc), "HERDR_PLATFORM": "linux"}),
+              mock.patch.object(process_table, "snapshot", return_value=table),
+              mock.patch.object(pane_reader, "process_environment", return_value=environment),
+              mock.patch.object(sessions, "process_start", return_value="1"),
+              mock.patch.object(pane_reader, "process_placement", return_value=place),
+              mock.patch.object(pane_reader.HerdrReader, "result", return_value={
+                  "pane": {}, "process_info": {"foreground_processes": [{"pid": 42401, "argv": arguments}]}}),
+              mock.patch.object(session_staff, "member_sources", return_value=MemberSources(())) as sources,
+              redirect_stderr(io.StringIO()) as errors):
+            staff_sources.require_worker_stopped(record, worker.id)
+            self.assertIn("pane is starting", errors.getvalue())
+            other = pane_record.launch(place.pane, owner.current_session, str(self.root), {}, [], kind="codex")
+            sources.return_value = MemberSources((other,))
+            staff_sources.require_worker_stopped(record, worker.id)
+            sources.return_value = MemberSources((launch,))
+            with self.assertRaisesRegex(staff.StaffRefused, "uncertain"):
+                staff_sources.require_worker_stopped(record, worker.id)
+            sources.return_value = MemberSources(())
+            environment["CODEX_THREAD_ID"] = worker.current_session
+            with self.assertRaisesRegex(staff.StaffRefused, "uncertain"):
+                staff_sources.require_worker_stopped(record, worker.id)
+
     def test_worker_removal_refuses_an_unreadable_codex_placement(self) -> None:
         from scripts.message import process_table
 

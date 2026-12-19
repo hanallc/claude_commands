@@ -1102,10 +1102,13 @@ class MixedRestartTests(ShutdownTestCase):
             location = next(row for row in client.panes() if row["pane_id"] == pane)
             foreground = client.result("pane", "process-info", "--pane", pane)
             signal_process(pid, number)
-            # Complete a stop-phase read after its reported process has exited.
-            herdr.forget_pane_evidence(client.session, pane)
-            with patch.object(client, "result", return_value=foreground):
-                scan = client.scan_row_panes(staff.initial_snapshot(), [dict(location)])
+            # Keep the sibling worker from caching the empty shell before the late read.
+            record = staff.initial_snapshot()
+            evidence = pane_reader.current_pane_evidence.get()
+            assert isinstance(evidence, pane_reader.PaneEvidenceRun)
+            with evidence.lock, patch.object(client, "result", return_value=foreground):
+                herdr.forget_pane_evidence(client.session, pane)
+                scan = client.scan_row_panes(record, [dict(location)])
             self.assertEqual([(item.pane, item.reason) for item in scan.unknown], [
                 (pane, "agent argv is unavailable: /proc read ENOENT. Foreground programs are codex")])
             late_reads.append((location, foreground))
@@ -5350,7 +5353,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         notice = unit_watchdog.RestartFailureNotice(account="claude2", generation="first",
                                                     session=row.name, reference=row.name)
         changes: list[str] = []
-        window = str(conf.read("shutdown").whole("move_alert_repeat_minutes"))
+        window = str(conf.read("accounts").whole("move.alert_repeat_minutes"))
         stay = timedelta(seconds=conf.read("shutdown").number("stay_seconds"))
         now = datetime.now(timezone.utc)
 
@@ -5384,7 +5387,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         notice = unit_watchdog.RestartFailureNotice(account="claude2", generation="first",
                                                     session=row.name, reference=row.name)
         outcomes: list[str] = []
-        window = str(conf.read("shutdown").whole("move_alert_repeat_minutes"))
+        window = str(conf.read("accounts").whole("move.alert_repeat_minutes"))
         stay = timedelta(seconds=conf.read("shutdown").number("stay_seconds"))
         now = datetime.now(timezone.utc)
         elapsed = 0.0

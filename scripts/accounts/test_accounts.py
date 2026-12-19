@@ -5,7 +5,7 @@ from __future__ import annotations
 from scripts.accounts import account_colors
 from scripts.direct import pass_record as pass_recorder
 from scripts.lib.groups_file_test_support import checked_groups_file
-from scripts.lib.conf_fixture import write_session_retries_fixture
+from scripts.lib.conf_fixture import config_lines, write_session_retries_fixture
 from scripts.lib.fixture_test_support import FixtureConfiguration, set_up_fixture
 from scripts.lint.memory_test_support import copy_config_file_fixture, config_environment, write_config_fixture
 
@@ -181,6 +181,8 @@ def accounts_reader_calls(source: str) -> dict[str, set[str]]:
             continue
         receiver = node.func.value
         configured = isinstance(receiver, ast.Name) and receiver.id in configured_names
+        if isinstance(receiver, ast.Attribute) and receiver.attr == "account_config":
+            configured = True
         if isinstance(receiver, ast.Call):
             configured = (isinstance(receiver.func, ast.Name) and receiver.func.id == "read_account_settings"
                 or isinstance(receiver.func, ast.Attribute) and receiver.func.attr == "read_account_settings"
@@ -237,10 +239,14 @@ class AccountsConfigurationTests(unittest.TestCase):
                 typed_parsers = {agent_accounts.CLAUDE_CREDIT_USE_KEY: agent_accounts.parse_claude_credit_accounts}
                 readers: dict[str, set[str]] = {key: {"value"} for key in typed_parsers}
                 sources = [*(root / "scripts/accounts").glob("*.py"), *(root / "scripts/whoami").glob("*.py")]
+                sources.extend(root / "scripts" / name for name in (
+                    "agents/stop_resume.py", "production/codex_hard_stop.py", "review_links/accounts_page.py"))
                 for source in sources:
                     if source.name.startswith("test_"):
                         continue
                     for key, kinds in accounts_reader_calls(source.read_text()).items():
+                        if source.parent.name not in ("accounts", "whoami") and not key.startswith("move."):
+                            continue
                         readers.setdefault(key, set()).update(kinds)
                 self.assertEqual(KEPT_UNREAD_KEYS & set(readers), set())
                 self.assertLessEqual(KEPT_UNREAD_KEYS, set(configured))
@@ -10597,6 +10603,11 @@ class PaneWorkerMoveTests(unittest.TestCase):
         self.world.add(self.owner, "w1:p0")
         config = self.root / "conf"
         self.configuration.copy_to(config)
+        account_file = config / "accounts.conf"
+        lines = config_lines(account_file.name, account_file.read_text(),
+                             overrides="# whole: 1..300\nmove.stop_margin_seconds=10\n",
+                             settings=conf.settings, decimal=conf.decimal, explicit=True)
+        _ = account_file.write_text("\n".join(lines) + "\n")
         system_root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="move-", dir="/tmp")))
         _ = write_pane_move_staff_settings(config, system_root=system_root)
         _ = (config / "detached_runs.conf").write_text(
@@ -10617,7 +10628,6 @@ class PaneWorkerMoveTests(unittest.TestCase):
         _ = (config / "shutdown.conf").write_text(
             "# whole: 1..300\nstop_grace_seconds=2\n"
             + "# whole: 1..300\nkill_grace_seconds=5\n"
-            + "# whole: 1..300\nmove_stop_margin_seconds=10\n"
             + "# range: 0..300\nstart_seconds=20\n"
             + "# range: 0..300\nstay_seconds=10\n", encoding="utf-8")
         _ = write_registry(config / "models.conf")
@@ -11088,7 +11098,10 @@ class PaneWorkerMoveTests(unittest.TestCase):
         from scripts.direct import progress_history
         from scripts.lib.test_models_registry import write_registry
         from scripts.production import worker
-        from scripts.message import send
+        from scripts.message import review_hold, send
+
+        _ = write_config_fixture(self.root / "conf/send.conf")
+        _ = self.enterContext(patch.object(send, "STATE", self.root / "message"))
 
         cases: tuple[tuple[str, Literal["claude", "codex"]], ...] = (
             ("live-claude", "claude"), ("live-codex", "codex"), ("parked", "claude"),
@@ -11164,23 +11177,21 @@ class PaneWorkerMoveTests(unittest.TestCase):
                 record.update(session_dir=str(self.run_dir), label="fixture gate", done_message_file="")
                 atomic_file.write_text_atomic(Path(record["log"]), "The detached check passed.\n")
 
-                def deliver(options: send.Options) -> send.Result:
-                    self.assertEqual(options.to, row.id)
+                def deliver(identity: staff.StaffId) -> None:
+                    self.assertEqual(identity, row.id)
                     member = staff.by_id(row.id)
                     assert member is not None
-                    text = send.body_text(options)
+                    entry, = send.read_queue(send.queue_path(send.staff_queue_key(identity)))
                     pane = next(pane for pane, process in self.world.foreground.items()
                                 if self.world.processes[process[0]].current_identity == member.current_session)
                     self.assertEqual(self.process_home(self.world.foreground[pane][0],
                         "CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR", "." + family + "1"),
                         self.account_home(family + "2"))
-                    self.world.prompt(pane, text, target=str(member.current_session))
-                    return send.Result("sent", "moved worker received the result")
+                    self.world.prompt(pane, entry["text"], target=str(member.current_session))
 
                 atomic_file.write_text_atomic(run_record, json.dumps(record))
                 atomic_file.write_text_atomic(run_record.with_suffix(".exit"), "0\n")
-                with (patch.object(send, "delivery_timeout", return_value=1.0),
-                      patch.object(send, "send", side_effect=deliver) as delivery):
+                with patch.object(review_hold, "request_kept_delivery", side_effect=deliver) as delivery:
                     self.assertEqual(detached_runs.main(["finish", str(run_record)]), 0)
                 delivery.assert_called_once()
                 result_prompt = next(command[-1] for command in reversed(self.world.commands)

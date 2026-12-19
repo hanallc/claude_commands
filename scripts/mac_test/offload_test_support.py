@@ -767,6 +767,12 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
             if not line.startswith("linux_only.") or line.partition("=")[0] in self.config) + "\n")
         _ = ready.replace(self.config_path)
 
+    def use_fixture_probe(self) -> None:
+        """Supply a successful Mac probe for tests of the later copy or run."""
+        result = offload.parse_probe("\n".join(self.fixture["probe_lines"]))
+        self.assertIsInstance(result, offload.ProbeSnapshot)
+        _ = self.enterContext(patch.object(offload, "probe_mac", return_value=result))
+
     def sync_fixture(self) -> None:
         assignments = [f"TEST_HANG_GUARD_SECS={test_hang_guard.TEST_HANG_GUARD_SECS}"]
         for name, value in self.fixture.items():
@@ -1376,7 +1382,7 @@ raise SystemExit(offload.main())
         assert isinstance(key, str)
         return key
 
-    def run_with_copy_change(self, change: Callable[[], None], *, source_changed: bool = False) -> None:
+    def run_with_copy_change(self, change: Callable[[], None], *, source_changed: bool = False) -> str:
         self.fixture["hold_copy"] = True
         self.sync_fixture()
         process = self.start_command()
@@ -1391,6 +1397,7 @@ raise SystemExit(offload.main())
                 self.assertFalse(any("mirror-use" in event["args"][-1] for event in self.events_for("ssh")))
         finally:
             self.stop_command(process, self.stub_directory / "continue-copy")
+        return output
 
     def sent_command_words(self) -> list[str]:
         self.assertEqual(len(self.events_for("rsync")), 1)
