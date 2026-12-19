@@ -1873,7 +1873,7 @@ class GateWorker:
 
             skipped_for_time = False
             offsets = without_headroom if not with_headroom and without_headroom else range(next_variant, launch_end)
-            for offset in offsets:
+            for position, offset in enumerate(offsets):
                 earlier_call_may_have_launched = False
                 variant = variants[offset]
                 pool = ledger.SpotQuotaPool(variant.region, ledger.spot_quota_class(variant.instance_type))
@@ -2133,7 +2133,10 @@ class GateWorker:
                         # The stack policy names its types, so another type can still launch.
                         unauthorized.append(size)
                         saved_order['unauthorized_types'] = unauthorized
-                        if any(row.instance_type not in unauthorized for row in remaining):
+                        pending = list(offsets[position + 1:])
+                        if with_headroom:
+                            pending.extend(without_headroom)
+                        if any(variants[index].instance_type not in unauthorized for index in pending):
                             save(path, launch_order(offset + 1))
                             continue
                     if not definite_refusal(reason):

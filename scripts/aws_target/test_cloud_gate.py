@@ -3454,23 +3454,28 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual(self.execute()['status'], gate_dispatch.AWS_CLOSED)
         self.assertEqual([launch['InstanceType'] for launch in self.fake.launches], ['m7a.8xlarge', 'm7a.4xlarge'])
 
-    def test_unauthorized_variant_leaves_the_next_variant_available_without_headroom(self) -> None:
-        self.fake.spot_history['fixture-region'] = [
-            dict(InstanceType=size, AvailabilityZone='a', SpotPrice=price,
-                 Timestamp=datetime.fromtimestamp(self.now, UTC).isoformat())
-            for size, price in (('m7a.8xlarge', '0.30'), ('m7a.4xlarge', '0.20'))]
-        module, = cast(list[str], self.request['modules'])
-        self.fake.refusals = ['An error occurred (UnauthorizedOperation) when calling the RunInstances operation']
+    def test_unauthorized_variant_leaves_the_deferred_variant_available_without_headroom(self) -> None:
+        for price_32, price_16, seconds_16 in (('0.20', '0.30', 100), ('0.30', '0.20', 950)):
+            with self.subTest(price_32=price_32):
+                fixture = CloudGateTests()
+                self.addCleanup(fixture.doCleanups)
+                fixture.setUp()
+                fixture.fake.spot_history['fixture-region'] = [
+                    dict(InstanceType=size, AvailabilityZone='a', SpotPrice=price,
+                         Timestamp=datetime.fromtimestamp(fixture.now, UTC).isoformat())
+                    for size, price in (('m7a.8xlarge', price_32), ('m7a.4xlarge', price_16))]
+                module, = cast(list[str], fixture.request['modules'])
+                fixture.fake.refusals = ['An error occurred (UnauthorizedOperation) when calling the RunInstances operation']
 
-        def slow_times(_modules: Sequence[str], vcpus: int) -> dict[str, float]:
-            return {module: 1000 if vcpus == 32 else 950}
+                def slow_times(_modules: Sequence[str], vcpus: int) -> dict[str, float]:
+                    return {module: 1000 if vcpus == 32 else seconds_16}
 
-        with (mock.patch.object(cloud_gate, 'slow_module_seconds', side_effect=slow_times),
-              mock.patch.object(gate_record, 'read_time_limit', return_value=gate_record.GateTimeLimit(200, 2.0)),
-              redirect_stdout(StringIO()) as output):
-            self.assertEqual(self.execute()['status'], 'complete')
-        self.assertEqual([launch['InstanceType'] for launch in self.fake.launches], ['m7a.4xlarge', 'm7a.8xlarge'])
-        self.assertNotIn('Use the previous admission check.', output.getvalue())
+                with (mock.patch.object(cloud_gate, 'slow_module_seconds', side_effect=slow_times),
+                      mock.patch.object(gate_record, 'read_time_limit', return_value=gate_record.GateTimeLimit(200, 2.0)),
+                      redirect_stdout(StringIO()) as output):
+                    self.assertEqual(fixture.execute()['status'], 'complete')
+                self.assertEqual([launch['InstanceType'] for launch in fixture.fake.launches], ['m7a.4xlarge', 'm7a.8xlarge'])
+                self.assertNotIn('Use the previous admission check.', output.getvalue())
 
     def test_stack_without_a_configured_type_falls_back_before_launch(self) -> None:
         self.deployment['instance_types'] = ['c7a.4xlarge']
