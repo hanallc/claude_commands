@@ -2876,6 +2876,24 @@ class SendTests(SendFixture):
         self.assertFalse(held["second"].exists())
         self.assertCountEqual([(m.to, m.text) for m in self.relayed], [(address, "first"), (address, "second")])
 
+    def test_live_relay_refusals_preserve_the_remaining_copies(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
+        address = self.relay_record(os.getpid(), "unregistered", stale=True)
+        self.outcome = send.UncertainRelayDelivery("failed", "no receipt")
+        with (mock.patch.object(send, "sender_stamp", return_value=send.ClaudeSender("survey")),
+              mock.patch.object(review_hold, "start_kept_delivery")):
+            result = self.send("--to", address, "--from", "survey", "--text", "Reply text")
+            self.assertEqual(result.outcome, "kept", result.detail)
+            held, = (send.STATE / "unresolved-replies").glob("*.jsonl")
+            self.outcome = send.RefusedRelayRequest("refused", "No account.")
+            for _ in range(4):
+                _ = self.drain()
+                self.assertEqual(send.read_queue(held)[0].get("prior_copies"), 1)
+            self.outcome = send.Result("sent", "confirmed")
+            _ = self.drain()
+            self.assertFalse(held.exists())
+            self.assertEqual(len(self.relayed), 6)
+
     def test_live_relay_counts_the_initial_uncertain_submission_at_the_copy_limit(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf", "delivery_copy_limit=3")
         address = self.relay_record(os.getpid(), "unregistered", stale=True)

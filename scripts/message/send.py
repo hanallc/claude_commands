@@ -4664,12 +4664,16 @@ def _recover_claimed_reply(path: Path, at: datetime, registry: sessions.Registry
             entry["prior_copies"] = copies + 1
             _write_queue(path, [_new_queue_row(entry)])
             result = relay(live.message, delivery_timeout())
+            # Reserve before submission. Restore the budget only when the relay proves it sent no bytes.
+            if isinstance(result, RecipientNotReached) or result.outcome == "refused":
+                entry["prior_copies"] = copies
+                _write_queue(path, [_new_queue_row(entry)])
             if result.outcome == "sent":
                 log(message, result, at)
                 path.unlink(missing_ok=True)
                 return
             log(message, QueuedHandoff("kept", result.detail), at)
-            if copies + 1 >= limit:
+            if entry["prior_copies"] >= limit:
                 _end_relay_reply(path, entry, "reached the reply delivery limit")
                 return
             if not isinstance(result, ConfirmedSocketMiss):
@@ -7581,6 +7585,10 @@ def transfer_parked_peer(identity: staff.StaffId) -> bool:
     return True
 
 
+class ArchivedRemoteReply(UncertainRelayDelivery):
+    """The peer can still confirm this archived reply."""
+
+
 class ArchivedReply(Result):
     """The socket sender needs the archive path and the original failure status."""
 
@@ -7730,15 +7738,15 @@ def remote(message: Message, host: str, options: Options) -> Result:
                 and not isinstance(message.acceptance, MovePromptAcceptance)):
             queued_at = now()
             if (no_notice := reply_without_notice(message, queued_at)) is not None:
-                return UncertainRelayDelivery("failed", no_notice.detail)
+                return ArchivedRemoteReply("failed", no_notice.detail)
             owner = "peer:" + peer_receipt
             enqueue(replace(message, to=target), f"ssh {host}: {why}", queued_at, recipient=StableRecipient(owner),
                     order=new_queue_order(), kept_after_busy=True, peer_host=host)
             review_hold.request_kept_delivery(staff.StaffId(owner))
             return QueuedHandoff("kept", f"the message for {target} waits for {host}")
-        if options.once_per_key:
-            return UncertainRelayDelivery("failed", f"ssh {host}: {why}")
-        return Result("held" if isinstance(failure, FailedPush) and failure.held else "failed", f"ssh {host}: {why}", failure)
+        if isinstance(failure, FailedPush) and failure.held:
+            return Result("held", f"ssh {host}: {why}", failure)
+        return UncertainRelayDelivery("failed", f"ssh {host}: {why}", failure)
     parsed = outcome.header
     if parsed.outcome == "absent" and not options.skip_closed:
         return Result("failed", f"ssh {host}: unexpected ABSENT result")
@@ -9029,8 +9037,9 @@ def send_with_membership(options: Options) -> Result:
         reason = f"staff lookup for {options.to!r}: {error}"
         membership = staff.StaffSnapshot((), completeness=staff.StaffCompleteness.INCOMPLETE)
         if not _roster_announcement(options) and program_sender(options, membership):
-            return archive_program_message(options.to, options.sender or default_sender(), body_text(options),
-                                           reason, program_receipt(options, options.sender or default_sender()))
+            sender = options.sender or default_sender()
+            body = body_text(options)
+            return archive_program_message(options.to, sender, body, reason, program_receipt(options, sender, body))
         print(f"send.py: {reason}", file=sys.stderr)
         if not _roster_announcement(options):
             raise RecipientStaffLookupFailed(reason) from error
@@ -9311,8 +9320,8 @@ def program_sender(options: Options, membership: staff.StaffSnapshot) -> bool:
     return isinstance(origin_stamp(options.sender_origin), UnavailableSender)
 
 
-def program_receipt(options: Options, sender: str) -> str:
-    return text_hash(repr((options.to, sender, options.key))) if options.key else uuid.uuid4().hex
+def program_receipt(options: Options, sender: str, body: str) -> str:
+    return text_hash(repr((options.to, sender, options.key, body))) if options.key else uuid.uuid4().hex
 
 
 PENDING_READER = staff.StaffId("pending-message-reader")
@@ -9386,7 +9395,7 @@ def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
         result = Result("failed", error.reason)
     if result.outcome not in ("failed", "refused"):
         return result
-    if isinstance(result, (StaleContinuation, ArchivedReply, UnconfirmedPostmasterDelivery)):
+    if isinstance(result, (StaleContinuation, ArchivedReply, ArchivedRemoteReply, UnconfirmedPostmasterDelivery)):
         if failures:
             message, started, route = failures[-1]
             log(message, result, started, route)
@@ -9402,11 +9411,8 @@ def _send(options: Options, *, membership: staff.StaffSnapshot) -> Result:
         director = membership.by_id(target.parent.id)
         if director == target:
             director = None
-    receipt = program_receipt(options, message.sender)
-    saved = keep_for_reader(options.to, message.sender, text, result.detail, receipt, membership, director)
-    # An archive has no reader. Preserve the original transport evidence and exit code.
-    if saved.outcome == "kept":
-        result = saved
+    receipt = program_receipt(options, message.sender, text)
+    result = keep_for_reader(options.to, message.sender, text, result.detail, receipt, membership, director)
     log(message, result, started, route)
     return result
 
@@ -11113,6 +11119,8 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         if copies < limit and failures < limit and now().timestamp() < entry.get("kept_notice_at", 0):
             return EXIT["failed"]
         notice_key = entry["key"] or ""
+        if notice_key.startswith("missing-recipient:alternate:") and copies < limit:
+            return EXIT["failed"]
         if notice_key.startswith("missing-recipient:director:"):
             _ = keep_for_reader(entry["to"], entry["from"], entry["text"], result.detail,
                                 notice_key.removeprefix("missing-recipient:director:"), staff.authority_snapshot())
@@ -11690,6 +11698,8 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
             return BatchHandoff("kept", handoff.detail + " unless nate types again")
         return handoff
     except review_hold.DirectorReleaseLockBusy as error:
+        if not stored and held and held.copies and not held.held:
+            repeat_guard.cancel(STATE / "repeats", reservation_attempt)
         if urgent or defer:
             raise UrgentStateBusy(str(error)) from error
         raise
@@ -11874,7 +11884,8 @@ def _review_route(options: Options, membership: staff.StaffSnapshot,
     else:
         member = resolve_staff_recipient(target, membership, observed=observed.entries)
     if isinstance(member, RecipientLookupFailed):
-        usage_error(member.reason)
+        print(f"send.py: {member.reason}", file=sys.stderr)
+        raise RecipientResolutionFailed(member.reason)
     mailbox: ClaudeMailbox | NoRelayReplyMailbox = NO_RELAY_REPLY_MAILBOX
     if native:
         host = options.scope.host if isinstance(options.scope, NamedMachine) else machine()

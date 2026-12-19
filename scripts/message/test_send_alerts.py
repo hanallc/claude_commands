@@ -2023,6 +2023,15 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             self.assertEqual(budgets[1][0] - budgets[0][0], 60)
             self.assertEqual(budgets[1][1] - budgets[0][1], 60)
 
+    def test_unconfirmed_ssh_without_a_key_logs_unconfirmed(self) -> None:
+        message = send.Message("codex:remote", "session:origin", "Report", "Report.", None)
+        options = send.parse(["--machine", "mac", "--to", message.to, "--from", message.sender,
+                              "--skip-closed", "--text", message.text])
+        with mock.patch.object(send, "run", return_value=(255, "", "lost receipt")):
+            result = send.remote(message, "mac", options)
+        send.log(message, result, send.now())
+        self.assertEqual(self.log()[-1]["outcome"], "unconfirmed")
+
     def test_remote_reports_its_outcome_and_keeps_the_message_on_ssh_failure(self) -> None:
         commands: list[list[str]] = []
 

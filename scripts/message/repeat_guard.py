@@ -24,6 +24,7 @@ import json
 import math
 import os
 import contextvars
+import secrets
 import subprocess
 import time
 from collections.abc import Callable, Generator, Iterator
@@ -343,29 +344,28 @@ def sender_record(root: Path, sender: str) -> Generator[Path]:
         os.close(descriptor)
 
 
-def cancel_copy(state: SenderState, attempt: Attempt) -> None:
+def cancel_copy(state: SenderState, address: str, identity: str, at: float) -> None:
     """Release one reservation after a definite refusal. Preserve later concurrent copies."""
-    identity = digest("literal-v2\0" + normalize(attempt.text))
-    key = digest(attempt.receiver + "\0" + identity)
+    key = digest(address + "\0" + identity)
     receiver = state.receivers.get(key)
-    if receiver is None or receiver.first > attempt.at:
+    if receiver is None or receiver.first > at:
         return
     receiver.count -= 1
     if receiver.count == 0:
         del state.receivers[key]
     flood = state.floods.get(identity)
-    if flood and flood.first <= attempt.at:
+    if flood and flood.first <= at:
         flood.count -= 1
-        if not receiver.count and attempt.receiver in flood.receivers:
-            flood.receivers.remove(attempt.receiver)
+        if not receiver.count and address in flood.receivers:
+            flood.receivers.remove(address)
         if not flood.count:
             del state.floods[identity]
-    rate = state.rates.get(attempt.receiver)
-    if rate and rate.first <= attempt.at:
+    rate = state.rates.get(address)
+    if rate and rate.first <= at:
         rate.count -= 1
         rate.episode.count -= 1
         if not rate.episode.count:
-            del state.rates[attempt.receiver]
+            del state.rates[address]
 
 
 def _stored_check(root: Path, attempt: Attempt, *, event: bool = False, cancel: bool = False) -> Decision:
@@ -390,10 +390,16 @@ def _stored_check(root: Path, attempt: Attempt, *, event: bool = False, cancel: 
                     raise
             else:
                 state = SenderState(attempt.sender, attempt.host, attempt.at)
+            refunds = path.with_suffix(".refunds")
+            if refunds.exists():
+                for refund in refunds.glob("*.refund"):
+                    address, identity, timestamp = refund.read_text().rsplit("\n", 2)
+                    cancel_copy(state, address, identity, float(timestamp))
+                    refund.unlink()
             if cancel:
                 if new_sender:
                     return Decision()
-                cancel_copy(state, attempt)
+                cancel_copy(state, attempt.receiver, digest("literal-v2\0" + normalize(attempt.text)), attempt.at)
                 decision = Decision()
             else:
                 decision = transition(state, attempt, limits)
@@ -412,6 +418,20 @@ def _stored_check(root: Path, attempt: Attempt, *, event: bool = False, cancel: 
             if event and decision.held:
                 record_event(root.parent, attempt, "held")
             return decision
+    except BlockingIOError as error:
+        if not cancel:
+            warn(str(error))
+            return Decision()
+        # The next reservation for this sender must apply the refund first.
+        refunds = root / (digest(attempt.sender) + ".refunds")
+        try:
+            refunds.mkdir(exist_ok=True)
+            identity = digest("literal-v2\0" + normalize(attempt.text))
+            write_locked_atomic(refunds / (secrets.token_hex(12) + ".refund"),
+                                f"{attempt.receiver}\n{identity}\n{attempt.at}", mode=0o600)
+        except OSError as failure:
+            warn(str(failure))
+        return Decision()
     except Exception as error:
         warn(str(error))
         return Decision()

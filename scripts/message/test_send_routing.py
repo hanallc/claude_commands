@@ -610,6 +610,18 @@ class SendTests(SendFixture):
             self.assertFalse(send.once_accepted(key))
             keep.assert_not_called()
 
+    def test_urgent_batch_refunds_the_reservation_after_a_busy_release_lock(self) -> None:
+        at = self.producer_batch()
+        row = self.staff_rows["recipient"]
+        address = send.StableRecipient(send.staff_queue_key(row.id))
+        message = send.Message(address.value, "fixture", "Report", "Urgent report.", None, urgent=True)
+        saved = review_hold.ReviewMessage(message.sender, at.timestamp(), message.text)
+        with (mock.patch.object(review_hold, "keep_producer_message", side_effect=review_hold.DirectorReleaseLockBusy()),
+              mock.patch.object(repeat_guard, "cancel", wraps=repeat_guard.cancel) as cancel,
+              self.assertRaises(send.UrgentStateBusy)):
+            _ = send.keep_producer_send(message, row, address, address, at, None, urgent=True, saved=saved)
+        cancel.assert_called_once()
+
     def test_unsaved_producer_batch_refunds_the_reservation_in_process(self) -> None:
         _ = self.producer_batch()
         _ = write_config_fixture(self.root / "config/send_repeat_guard.conf", "repeat_count=3\n")
@@ -2868,6 +2880,27 @@ class PaneWorkerMessageTests(unittest.TestCase):
         self.assertIn("Run complete.", notice["text"])
         self.assertIn("director did not accept", notice["text"])
 
+    def test_ambiguous_program_target_saves_the_body_for_a_reader(self) -> None:
+        options = send.parse(["--here", "--to", "ambiguous", "--from", "job", "--text", "Read this."])
+        with (mock.patch.dict(os.environ, {"CODEX_THREAD_ID": ""}),
+              mock.patch.object(send, "resolve_staff_recipient", return_value=send.RecipientLookupFailed("ambiguous")),
+              mock.patch.object(staff, "require_duty_holder", return_value=self.fixture.parent),
+              mock.patch.object(review_hold, "start_kept_delivery"), redirect_stderr(io.StringIO())):
+            self.assertEqual(send.send(options).outcome, "kept")
+        self.assertIn("Read this.", send.pending(send.staff_queue_key(self.fixture.parent.id)))
+
+    def test_changed_program_body_with_the_same_regular_key_gets_another_notice(self) -> None:
+        options = send.parse(["--here", "--to", "session:gone", "--from", "job",
+                              "--key", "status", "--repeat-minutes", "5", "--text", "First report."])
+        with (mock.patch.dict(os.environ, {"CODEX_THREAD_ID": ""}),
+              mock.patch.object(send, "_attempt_send", return_value=send.Result("failed", "offline")),
+              mock.patch.object(staff, "require_duty_holder", return_value=self.fixture.parent),
+              mock.patch.object(review_hold, "start_kept_delivery")):
+            for text in ("First report.", "Second report.", "Second report."):
+                self.assertEqual(send.send(options._replace(text=text)).outcome, "kept")
+        notices = send.read_queue(send.queue_path(send.staff_queue_key(self.fixture.parent.id)))
+        self.assertEqual([notice["text"].splitlines()[-1] for notice in notices], ["First report.", "Second report."])
+
     def test_program_routing_exit_keeps_one_notice_for_the_same_regular_key(self) -> None:
         options = send.parse(["--here", "--to", "session:gone", "--from", "job",
                               "--key", "status", "--repeat-minutes", "5", "--text", "Read this."])
@@ -2991,6 +3024,11 @@ class PaneWorkerMessageTests(unittest.TestCase):
             for _ in range(send.delivery_copy_limit() + 1):
                 _ = send.deliver_kept(alternate.id)
             self.assertEqual(duty.call_count, 2)
+            remaining, = send.read_queue(send.queue_path(send.staff_queue_key(alternate.id)))
+            self.assertTrue(send.active_kept(remaining))
+            with mock.patch.object(send, "_send_kept", return_value=send.Result("sent", "confirmed")):
+                self.assertEqual(send.deliver_kept(alternate.id), 0)
+            self.assertFalse(send.read_queue(send.queue_path(send.staff_queue_key(alternate.id))))
 
     def test_unconfirmed_owner_notice_stops_at_the_copy_limit(self) -> None:
         self.check_owner_limit(send.UncertainRelayDelivery("failed", "No receipt."))
