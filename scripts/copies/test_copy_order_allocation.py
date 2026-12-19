@@ -32,7 +32,7 @@ from scripts.production.cli_fixture import locked_environment
 
 class CopyOrderTests(CopyOrderFixture):
     def test_working_changes_leave_no_source_objects_while_waiting_or_after_leaving(self) -> None:
-        tools = self.verify_source()
+        tools = self.private_verify_source()
         environment = self.verify_run_environment(tools)
         _ = (tools.root / "src/lib.rs").write_text("pub fn staged() {}\n")
         _ = copies.git(tools.root, "add", "src/lib.rs")
@@ -45,7 +45,7 @@ class CopyOrderTests(CopyOrderFixture):
         _ = write_config_fixture(self.queue.root / "build_admission.conf", "running_pass_seconds=0.05\n")
         self.queue.hold_starts()
         with mock.patch.dict(os.environ, {**environment, "LINT_QUEUE_LEAVE_HOOK": "test -e " + shlex.quote(str(leave))}):
-            process = self.start(("bash", str(CHECKOUT / "scripts/direct/verify.sh"), "check", "sample"),
+            process = self.start(("bash", str(tools.verify_script), "check", "sample"),
                 "--apply-uncommitted", str(tools.root))
         self.assertTrue(self.waiting.wait(TEST_HANG_GUARD_SECS))
         self.assertEqual(copies.git(tools.root, "count-objects", "-v"), before)
@@ -65,11 +65,11 @@ class CopyOrderTests(CopyOrderFixture):
         self.assertNotIn("GIT_OBJECT_DIRECTORY", os.environ)
 
     def test_next_allocation_removes_a_stopped_verify_waiters_source_copy(self) -> None:
-        tools = self.verify_source()
+        tools = self.private_verify_source()
         environment = self.verify_run_environment(tools)
         self.queue.hold_starts()
         with mock.patch.dict(os.environ, environment):
-            process = self.start(("bash", str(CHECKOUT / "scripts/direct/verify.sh"), "check", "sample"))
+            process = self.start(("bash", str(tools.verify_script), "check", "sample"))
         self.assertTrue(self.waiting.wait(TEST_HANG_GUARD_SECS))
         request = next(request for request in self.requests if isinstance(request, wire.PlacementRequest))
         snapshot = Path(request.constraints.repository)
@@ -87,12 +87,12 @@ class CopyOrderTests(CopyOrderFixture):
         self.assertEqual(copy_folders(self.copy_root), [])
 
     def test_verify_waiter_leaves_without_a_copy_lease_or_folder(self) -> None:
-        tools = self.verify_source()
+        tools = self.private_verify_source()
         environment = self.verify_run_environment(tools)
         _ = write_config_fixture(self.queue.root / "build_admission.conf", "running_pass_seconds=0.05\n")
         self.queue.hold_starts()
         with mock.patch.dict(os.environ, {**environment, "LINT_QUEUE_LEAVE_HOOK": "exit 0"}):
-            process = self.start(("bash", str(CHECKOUT / "scripts/direct/verify.sh"), "check", "sample"))
+            process = self.start(("bash", str(tools.verify_script), "check", "sample"))
         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(process.returncode, 75, output + errors)
         self.assertEqual(copy_folders(self.copy_root), [])
@@ -105,7 +105,7 @@ class CopyOrderTests(CopyOrderFixture):
 
     def test_waiting_steps_take_numbered_copies_after_admission(self) -> None:
         _ = self.enterContext(fsync_skipped())
-        tools = self.verify_source()
+        tools = self.private_verify_source()
         environment = self.verify_run_environment(tools)
         caller_count = 7
         self.queue.configure(recovery_start_seconds=1, waiting_pass_seconds=0.2, running_pass_seconds=1)
@@ -165,7 +165,7 @@ class CopyOrderTests(CopyOrderFixture):
             if not ready:
                 self.fail(f"Only {len(callers)} of {count} callers entered the wait. " + caller_diagnostics())
 
-        verify = str(CHECKOUT / "scripts/direct/verify.sh")
+        verify = str(tools.verify_script)
         capacity_caller = self.root / "capacity-caller.py"
         _ = capacity_caller.write_text(CAPACITY_CALLER)
         source_key = treekey.committed_tree_key(copies.git(tools.root, "rev-parse", "HEAD^{tree}").strip())

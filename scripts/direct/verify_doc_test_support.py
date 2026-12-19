@@ -293,3 +293,18 @@ Path(words[words.index("--result") + 1]).write_text("mac=" + result + "\\nsecond
         fixture_cleanup_confirmed = True
     raise SystemExit(int(os.environ.get("TEST_DOC_STATUS", "0")))'''))
         self.environment["VERIFY_MAC_RUNNER"] = str(runner)
+
+
+class PrivateVerifyDocFixture(VerifyDocFixture):
+    """Run Verify from the private home that each case restores from the class seed."""
+
+    @override
+    def build_fixture(self) -> None:
+        super().build_fixture()
+        self.environment["IN_NIX_SHELL"] = "pure"
+        install_verify_answers(self.root / "home")
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.verify_script: Path = self.root / "home/.claude/scripts/direct/verify.sh"
