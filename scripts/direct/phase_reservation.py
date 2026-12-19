@@ -65,7 +65,7 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Callable, Generator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -2072,7 +2072,9 @@ def release_checkout(owner: staff.StaffRow, checkout: Path, repository: Path) ->
         checkpoint = _string(_object(state.get(PENDING_FIELD)).get("checkpoint_commit"))
         if reservation := _recorded(state):
             if root != checkout:
-                _ = clear(directory, repo=repository, checkout_claim=reservation, require_finished=True)
+                # A missing checkout must not block removal of another checkout.
+                with suppress(StateRefused):
+                    _ = clear(directory, repo=repository, checkout_claim=reservation, require_finished=True)
                 continue
             checkpoint = _recorded_checkpoint(directory, include_finished=True)
             if not checkpoint or not checkout.is_dir():

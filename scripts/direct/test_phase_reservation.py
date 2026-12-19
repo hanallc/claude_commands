@@ -1050,11 +1050,26 @@ class WorktreeAttributionTests(unittest.TestCase):
         _ = (self.session / plan_history.STATE_FILENAME).write_text(json.dumps({"open_phases": []}))
         head = phase_reservation.commit_id(self.first, "HEAD")
         history = self.closed_phase_history("2", head)
-        board = {"reservation_id": "stale", "lifecycle": {"status": "released_after_checkpoint", "protected_tip": head}}
-        with mock.patch.object(phase_reservation, "_reservation_board_data", return_value=board):
-            with self.assertRaisesRegex(phase_reservation.StateRefused, "No merge receipt"):
-                phase_reservation.release_checkout(owner, self.first, self.main)
-            self.assertTrue((directory / phase_reservation.STATE_FILE).exists())
+        target = phase_reservation.phase_directory(self.session, "3")
+        target.mkdir()
+        _ = (target / phase_reservation.WORKTREE_FILE).write_text(str(self.first) + "\n")
+        _ = phase_reservation.enroll(target, "3", "board_ready")
+        self.assertTrue(phase_reservation.record_active(target, phase_reservation.Acquisition("target", "run", head)))
+        fields = {"phase_id": "3", "phase_instance_id": "work-2"}
+        with plan_history.run_events_path(self.session).open("a") as events:
+            _ = events.write(json.dumps({"event_type": "phase_started", **fields}) + "\n")
+            _ = events.write(json.dumps({"event_type": "phase_finished", "status": "completed", **fields}) + "\n")
+
+        def board(root: Path, reservation_id: str) -> dict[str, object]:
+            self.assertEqual(root, self.main)
+            return {"reservation_id": reservation_id,
+                    "lifecycle": {"status": "released_after_checkpoint", "protected_tip": head}}
+
+        original = phase_reservation.read_state(directory)
+        with mock.patch.object(phase_reservation, "_reservation_board_data", side_effect=board):
+            phase_reservation.release_checkout(owner, self.first, self.main)
+            self.assertEqual(phase_reservation.read_state(directory), original)
+            self.assertFalse((target / phase_reservation.STATE_FILE).exists())
             receipt = {"event_type": "merge_receipt", "phase_id": "2", "source_checkpoint": head, "merge_commit": head}
             _ = (history / "merge_receipts.jsonl").write_text(json.dumps(receipt) + "\n")
             phase_reservation.release_checkout(owner, self.first, self.main)
