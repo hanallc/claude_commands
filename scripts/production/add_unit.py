@@ -1630,7 +1630,11 @@ def launch_codex_director(space: str, name: str, agent: str, folder: Path, promp
     at = datetime.now(UTC)
     _ = herdr.start_server(host, timeout_ms)
     fields = {"resume": resume}
-    options = codex_director_arguments(settings, folder, resume, fields)
+    if resume:
+        options = member_launch.codex_command(settings=settings, trust_folder=folder).arguments
+        options.extend(("resume", resume))
+    else:
+        options = codex_director_arguments(settings, folder, resume, fields)
     with herdr.codex_showrunner_start():
         launched = herdr.launch_agent(host, space, name, str(folder), environment, kind="codex", agent=agent,
             agent_arguments=options, opening=herdr.NoOpeningPrompt(),
@@ -1643,10 +1647,13 @@ def launch_codex_director(space: str, name: str, agent: str, folder: Path, promp
     if isinstance(launched.outcome, herdr.PromptNotSubmitted):
         return launched.outcome
     terminal = herdr.Herdr(place.session).command_terminal(place.pane)
-    fields.update(pane=place.pane, terminal=terminal)
-    pane, _ = complete_codex_first_turn(herdr.Herdr(host), fields, home, folder, settings, timeout_ms / 1000, name)
-    if resume and pane.transcript.session_id != resume:
-        raise Refusal(f"{resume}: the Codex pane resumed another session")
+    if resume:
+        pane = verify_codex_director(place, home, folder, settings)
+        if pane.transcript.session_id != resume:
+            raise Refusal(f"{resume}: the Codex pane resumed another session")
+    else:
+        fields.update(pane=place.pane, terminal=terminal)
+        pane, _ = complete_codex_first_turn(herdr.Herdr(host), fields, home, folder, settings, timeout_ms / 1000, name)
     recipient = codex_opening_recipient(pane, terminal)
     if bind_recipient is not None:
         bind_recipient(recipient)

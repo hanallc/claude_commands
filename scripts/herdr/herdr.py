@@ -2558,6 +2558,10 @@ class Herdr(pane_reader.HerdrReader):
             except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
                 if isinstance(error, HerdrFailure) and error.code == "pane_not_found":
                     sessions = pane_reader.PaneProcessNotFound(str(error))
+                elif isinstance(error, HerdrFailure) and isinstance(error.__cause__, subprocess.TimeoutExpired):
+                    # The scan names the pane. Accounts matches the exact query timeout.
+                    sessions = pane_reader.PaneSessionsUnknown(str(error).replace(
+                        f"herdr pane process-info --pane {key[1]}:", "herdr pane process-info:", 1))
                 elif isinstance(error.__cause__, pane_reader.NativeRegistryChanging):
                     sessions = pane_reader.PaneSessionsChanging()
                 else:
