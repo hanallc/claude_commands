@@ -10046,6 +10046,8 @@ def log_release_wait(recipient: str, receipt: str | None, reason: str, deadline:
     if inbox_ns is not None:
         entry["summary"] = "Release inbox wait"
         entry["wait_seconds"] = max(0, time.time_ns() - inbox_ns) / 1_000_000_000
+    if entry["summary"] in ("Release inbox wait", "Release worker past lifetime"):
+        entry["outcome"] = "measured"
     try:
         try:
             repeat_guard.append_jsonl(STATE / "log.jsonl", entry)

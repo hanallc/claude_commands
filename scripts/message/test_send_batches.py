@@ -3349,6 +3349,7 @@ class SendTests(SendFixture):
             _ = send.release_waiting_batches({})
         row, = [row for row in self.log() if row["summary"] == "Release inbox wait"]
         self.assertEqual((row["to"], row["wait_seconds"]), (identity, 3))
+        self.assertEqual(row["outcome"], "measured")
         self.assertIn(request.name, str(row["detail"]))
         self.assertFalse(request.exists())
 
