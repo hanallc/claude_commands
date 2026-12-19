@@ -5896,6 +5896,8 @@ class Ledger:
                     (target, branch if target == "assigned" else ticket["branch"],
                      commit if target == "checkpointed" else ticket["checkpoint"], _now(), id),
                 )
+                if target == "dropped":
+                    self._queue_ticket_drop(ticket)
                 if target == "checkpointed":
                     self._refresh_reservation(self._ticket(id), self.open_ticket_reservation(ticket), actual=actual)
                 self._check_ticket_pipelines(ticket["unit"])
@@ -5913,20 +5915,46 @@ class Ledger:
                 self._drop_ticket_phases(ticket)
         return result
 
+    def _queue_ticket_drop(self, ticket: TicketRecord) -> None:
+        """Save the owner's run in the transaction that drops the ticket."""
+        if not ticket["branch"]:
+            return
+        owner = self.staff_resolver().record.by_id(staff.StaffId(ticket["unit"]))
+        run = str(owner.run.path) if owner is not None and isinstance(owner.run, staff.OpenRun) else ""
+        _ = self._connection.execute(
+            "CREATE TABLE IF NOT EXISTS pending_ticket_drops (ticket TEXT PRIMARY KEY REFERENCES tickets(id), "
+            + "run TEXT NOT NULL, phase_run TEXT NOT NULL DEFAULT '', phase TEXT NOT NULL DEFAULT '')")
+        _ = self._connection.execute("INSERT OR IGNORE INTO pending_ticket_drops(ticket,run) VALUES (?,?)",
+                                     (ticket["id"], run))
+
     def _drop_ticket_phases(self, ticket: TicketRecord) -> None:
-        """Close the ticket phases after the ledger commits. A repeat retries unconfirmed releases."""
+        """Only one retry can change the pending phase at a time."""
+        with exclusive(self.database.with_suffix(".drop.lock")):
+            self._finish_ticket_drop(ticket)
+
+    def _finish_ticket_drop(self, ticket: TicketRecord) -> None:
+        """Retry the recorder command before releasing any claim."""
         from scripts.direct import phase_reservation, recorder_state
 
         id = ticket["id"]
+        with self._write_transaction(immediate=True):
+            self._queue_ticket_drop(ticket)
+            saved, pending_run, pending_phase = cast(tuple[str, str, str], self._connection.execute(
+                "SELECT run,phase_run,phase FROM pending_ticket_drops WHERE ticket=?", (id,)).fetchone())
         claims: list[tuple[str, str, str, str]] = []
-        if self._has_berth_table("ticket_berth_claim_work"):
+        if self._has_berth_table("ticket_berth_claims"):
+            has_work = self._has_berth_table("ticket_berth_claim_work")
             claims = cast(list[tuple[str, str, str, str]], self._connection.execute(
-                "SELECT c.reservation,c.worktree,w.directory,w.work_name FROM ticket_berth_claims c "
-                + "JOIN ticket_berth_claim_work w USING(reservation) WHERE c.ticket=? AND c.released=0", (id,)).fetchall())
-        runs = {Path(directory).parent.parent for _, _, directory, _ in claims}
-        owner = self.staff_resolver().record.by_id(staff.StaffId(ticket["unit"]))
-        if owner is not None and isinstance(owner.run, staff.OpenRun):
-            runs.add(owner.run.path)
+                "SELECT c.reservation,c.worktree,"
+                + ("COALESCE(w.directory,''),COALESCE(w.work_name,'') " if has_work else "'','' ")
+                + "FROM ticket_berth_claims c "
+                + ("LEFT JOIN ticket_berth_claim_work w USING(reservation) " if has_work else "")
+                + "WHERE c.ticket=? AND c.released=0", (id,)).fetchall())
+        runs = {Path(directory).parent.parent for _, _, directory, _ in claims if directory}
+        if saved:
+            runs.add(Path(saved))
+        if pending_phase:
+            self._record_phase_drop(ticket, Path(pending_run), pending_phase)
         for run in runs:
             state = recorder_state.read_state(run / recorder_state.STATE_FILENAME)
             if state.get("owner_staff_id") != ticket["unit"]:
@@ -5940,30 +5968,57 @@ class Ledger:
                 folder = phase_reservation.phase_directory(run, phase_id)
                 # The edit hook can save the phase record even if the ledger write fails.
                 claim = phase_reservation.saved_ticket_claim(folder, id, publishing=True)
-                if claim and not any(row[0] == claim for row in claims):
+                if claim and not any(row[0] == claim and row[2] for row in claims):
                     root = phase_reservation.phase_worktree(folder).root
                     self._save_phase_claim(id, claim, root, folder, "dropped")
                     name = phase_reservation.read_phase_work_name(folder, staff.caller_identity(), root=root)
+                    claims = [row for row in claims if row[0] != claim]
                     claims.append((claim, str(root), str(folder), name))
-                scripts = Path(__file__).resolve().parents[1]
-                result = subprocess.run([str(scripts / "lib/py"), str(scripts / "direct/progress_history.py"),
-                                         "drop-phase", "--session-dir", str(run), "--phase-id", phase_id,
-                                         "--reason", f"Style ticket {id} dropped."],
-                                        capture_output=True, text=True, check=False)
-                if result.returncode:
-                    raise LedgerError(f"ticket {id}: cannot drop phase {phase_id}: {result.stderr.strip()}")
+                with self._connection:
+                    _ = self._connection.execute(
+                        "UPDATE pending_ticket_drops SET phase_run=?,phase=? WHERE ticket=?", (str(run), phase_id, id))
+                self._record_phase_drop(ticket, run, phase_id)
+        session, checkpoint = self._ticket_reservation(id)
         for reservation, worktree, directory, name in claims:
-            folder = Path(directory)
-            if any(phase_reservation.phase_directory_name(phase_id) == folder.name
-                   for phase_id in recorder_state.read_open_phase_ids(folder.parent.parent)):
+            folder = Path(directory) if directory else None
+            if folder is None and session and checkpoint:
+                candidate = phase_reservation.phase_directory(Path(session), checkpoint)
+                if phase_reservation.holds_ticket_claim(candidate, id, reservation):
+                    folder = candidate
+                    name = phase_reservation.read_phase_work_name(folder, staff.caller_identity(), root=Path(worktree))
+            if folder is not None and any(
+                    phase_reservation.phase_directory_name(phase_id) == folder.name
+                    for phase_id in recorder_state.read_open_phase_ids(folder.parent.parent)):
                 raise LedgerError(f"ticket {id}: phase {folder} is still open")
             release = self._release_berth_claim(f"ticket {id}", reservation, Path(worktree), name)
             if release.still_held:
                 raise LedgerError(f"{release.line}. Retry ticket drop.")
-            _ = phase_reservation.clear(folder, repo=Path(worktree), dropped_claim=(id, reservation))
+            if folder is not None:
+                _ = phase_reservation.clear(folder, repo=Path(worktree), dropped_claim=(id, reservation))
             with self._connection:
                 _ = self._connection.execute("UPDATE ticket_berth_claims SET released=1 WHERE reservation=? AND ticket=?",
                                              (reservation, id))
+
+        with self._connection:
+            _ = self._connection.execute("DELETE FROM pending_ticket_drops WHERE ticket=?", (id,))
+
+    def _record_phase_drop(self, ticket: TicketRecord, run: Path, phase_id: str) -> None:
+        from scripts.direct import recorder_state
+
+        id = ticket["id"]
+        state = recorder_state.read_state(run / recorder_state.STATE_FILENAME)
+        if state.get("owner_staff_id") != ticket["unit"] or any(
+                phase.get("id") == phase_id and phase.get("title") != id for phase in recorder_state.open_phases(state)):
+            raise LedgerError(f"ticket {id}: cannot confirm the owner of phase {phase_id} in {run}")
+        scripts = Path(__file__).resolve().parents[1]
+        result = subprocess.run([str(scripts / "lib/py"), str(scripts / "direct/progress_history.py"),
+                                 "drop-phase", "--session-dir", str(run), "--phase-id", phase_id,
+                                 "--reason", f"Style ticket {id} dropped."],
+                                capture_output=True, text=True, check=False)
+        if result.returncode:
+            raise LedgerError(f"ticket {id}: cannot drop phase {phase_id}: {result.stderr.strip()}")
+        with self._connection:
+            _ = self._connection.execute("UPDATE pending_ticket_drops SET phase_run='',phase='' WHERE ticket=?", (id,))
 
     @_ticket_operation("assign")
     def ticket_assign(self, id: str, branch: str) -> None:
@@ -6795,7 +6850,7 @@ class Ledger:
         actual = self.ticket_batch_owner(id)
         if actual != owner:
             raise TicketBatchMismatch(id, actual)
-        if self._ticket(id)["state"] in FINAL_TICKET_STATES:
+        if self._ticket(id)["state"] == "merged":
             return
         _ = self._ticket_transition(id, "dropped", required_owner=owner)
 
@@ -7859,6 +7914,7 @@ class Ledger:
                 now = _now()
                 for ticket in cancelled:
                     self._check_publication_mutation(ticket["id"])
+                    self._queue_ticket_drop(ticket)
                 # Drop obsolete tickets before withdrawing their findings in the same transaction.
                 _ = self._connection.executemany("UPDATE tickets SET state='dropped',updated_at=? WHERE id=?",
                                                  [(now, ticket["id"]) for ticket in cancelled])
@@ -7880,12 +7936,15 @@ class Ledger:
                         _ = self._connection.execute(
                             "INSERT INTO rule_body_withdrawals VALUES (?,?) ON CONFLICT(finding_id) DO UPDATE SET rule_blob=excluded.rule_blob",
                             (item.finding.finding_id, item.verdict.rule_blob))
-            for ticket in cancelled:
-                if ticket["branch"]:
-                    self._drop_ticket_phases(ticket)
             return plan
 
-        return retry_on_change(attempt)
+        plan = retry_on_change(attempt)
+        if self._has_berth_table("pending_ticket_drops"):
+            pending = cast(list[tuple[str]], self._connection.execute(
+                "SELECT ticket FROM pending_ticket_drops ORDER BY ticket").fetchall())
+            for (id,) in pending:
+                self._drop_ticket_phases(self._ticket(id))
+        return plan
 
     def _changed_since(self, commit: str, tip: str) -> frozenset[str]:
         if self._maintaining_findings:

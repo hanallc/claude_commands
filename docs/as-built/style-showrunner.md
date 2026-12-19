@@ -206,8 +206,11 @@ Other sibling files remain separate.
 
 - **Ticket kinds:** `read`, `listed`, `structure`, `proposal`. **States:** `queued` → `assigned` → `checkpointed` → `merged`; any non-final → `dropped`. `merged` and `dropped` are final.
 - `ticket drop` closes the owner's open phases whose title matches the ticket ID.
-  The ledger saves the drop before it calls `progress_history.py drop-phase`.
-  The ledger releases each phase claim with its saved work name.
+  The ledger saves the run in `pending_ticket_drops` when it drops the ticket.
+  It saves the phase ID before it calls `progress_history.py drop-phase`.
+  If the command stops after `phase_finished`, a retry records `phase_dropped` before release.
+  Batch recovery and rule cancellation also retry pending drops.
+  The ledger releases each claim by ID and uses the saved work name when available.
   If Berth refuses release, the phase keeps its claim. Repeat `ticket drop` to retry.
   `ticket merge` reports each saved holder release that it removes because only a phase can release the claim.
 - `ticket_add(id, unit, kind, family, crate, files, rules, ...)` accepts a positive decimal ticket id and a fixed staff id.

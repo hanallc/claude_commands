@@ -2349,10 +2349,11 @@ BERTH_CLAIMS = {
 
 @final
 class MergedBerthReservationTests(StylePlanFixture):
-    def assign_ticket(self, ticket: str, path: str, *, unit: str = "names") -> str:
+    def assign_ticket(self, ticket: str, path: str, *, unit: str = "names",
+                      batch: style_ledger.BatchOwner | style_ledger.UnbatchedTicket = style_ledger.UNBATCHED_TICKET) -> str:
         rule = self.rule(f"berth-claim-{ticket}")
         with self.ledger() as ledger:
-            ledger.ticket_add(ticket, ticket_owner_id(unit), "read", unit, "crates/alpha", [path], [rule])
+            ledger.ticket_add(ticket, ticket_owner_id(unit), "read", unit, "crates/alpha", [path], [rule], batch_owner=batch)
             ledger.ticket_assign(ticket, f"demo-style-{unit}")
             _ = ledger.ticket_base(ticket)
         return rule
@@ -2524,11 +2525,12 @@ else:
         with mock.patch.object(style_ledger, "record_phase_berth_claim"):
             self.check_ticket_drop()
 
-    def check_ticket_drop(self) -> None:
+    def prepare_drop(self, batch: style_ledger.BatchOwner | style_ledger.UnbatchedTicket = style_ledger.UNBATCHED_TICKET
+                     ) -> tuple[Path, Path, Path]:
         self.sync()
         owner = self.style_director()
         path = self.sources[0]
-        _ = self.assign_ticket("1583", path)
+        _ = self.assign_ticket("1583", path, batch=batch)
         directory = self.phase_edit(owner, "1583", "phase-1583", path)
         run = directory.parent.parent
         record = staff.record_path()
@@ -2543,7 +2545,69 @@ else:
             "owner_staff_id": owner.id, "run_id": run.name, "history_file": str(events),
             "open_phases": [{"id": "7", "title": "1583", "instance_id": "instance", "status": "active"}]}))
         calls = self.fake_berth_release(retry="phase-1583", directors=("director", "phase-1583"))
-        with mock.patch.dict(os.environ, UNIT_HISTORY_DIR=str(history), STALL_WATCH_STATE_DIR=str(self.root / "watch")), self.ledger() as ledger:
+        _ = self.enterContext(mock.patch.dict(os.environ, UNIT_HISTORY_DIR=str(history),
+                                               STALL_WATCH_STATE_DIR=str(self.root / "watch")))
+        return directory, events, calls
+
+    def test_batch_recovery_retries_release_after_drop(self) -> None:
+        batch = style_ledger.BatchOwner("test-batch")
+        directory, _, calls = self.prepare_drop(batch)
+        with self.ledger() as ledger, self.assertRaisesRegex(style_ledger.LedgerError, "waiting for integration"):
+            ledger.ticket_drop_batch("1583", batch)
+        with self.ledger() as ledger:
+            ledger.ticket_drop_batch("1583", batch)
+        self.assertEqual(self.released(calls), ["phase-1583", "phase-1583"])
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+
+    def test_rule_cancellation_retries_release_after_drop(self) -> None:
+        directory, _, calls = self.prepare_drop()
+        rule = self.rule_dir / "berth-claim-1583.md"
+        _ = rule.write_text(rule.read_text() + "Changed body.\n")
+        definitions = {item.rule_id: item for item in rules.load_rules(self.repo)}
+        with self.ledger() as ledger, self.assertRaisesRegex(style_ledger.LedgerError, "waiting for integration"):
+            _ = ledger.withdraw_superseded(definitions)
+        with self.ledger() as ledger:
+            _ = ledger.withdraw_superseded(definitions)
+        self.assertEqual(self.released(calls), ["phase-1583", "phase-1583"])
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+
+    def test_drop_retries_after_phase_finished(self) -> None:
+        directory, events, _ = self.prepare_drop()
+        calls = self.fake_berth_release()
+        run = directory.parent.parent
+        execute = subprocess.run
+
+        def interrupt(command: list[str], **_kwargs: object) -> object:
+            if "drop-phase" in command:
+                _ = execute([*command[:2], "finish-phase", "--session-dir", str(run), "--phase-id", "7",
+                             "--status", "stopped"], check=True)
+                return subprocess.CompletedProcess(command, 1, "", "interrupted")
+            return cast(object, mock.DEFAULT)
+
+        with self.ledger() as ledger, mock.patch.object(subprocess, "run", wraps=execute, side_effect=interrupt):
+            with self.assertRaisesRegex(style_ledger.LedgerError, "interrupted"):
+                ledger.ticket_drop("1583")
+        self.assertIn('"phase_finished"', events.read_text())
+        self.assertEqual(self.released(calls), [])
+        with self.ledger() as ledger:
+            ledger.ticket_drop("1583")
+        self.assertEqual(events.read_text().count('"phase_dropped"'), 1)
+        self.assertEqual(self.released(calls), ["phase-1583"])
+
+    def test_drop_releases_a_claim_without_a_work_row(self) -> None:
+        self.sync()
+        _ = self.assign_ticket("1583", self.sources[0])
+        calls = self.fake_berth_release()
+        with self.ledger() as ledger:
+            ledger.record_berth_claim("1583", BERTH_CLAIMS["previous-claim"], self.unit)
+            ledger.ticket_drop("1583")
+            ledger.ticket_drop("1583")
+        self.assertEqual(self.released(calls), ["previous-claim"])
+
+    def check_ticket_drop(self) -> None:
+        directory, events, calls = self.prepare_drop()
+        run = directory.parent.parent
+        with self.ledger() as ledger:
             with self.assertRaisesRegex(style_ledger.LedgerError, "waiting for integration"):
                 ledger.ticket_drop("1583")
             self.assertEqual(ledger.ticket_get("1583")["state"], "dropped")
