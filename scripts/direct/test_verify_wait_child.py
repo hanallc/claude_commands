@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 from typing import cast
 import unittest
 
@@ -15,6 +16,7 @@ from scripts.lib.process_group import open_descendant_pidfd, send_process_group,
 from scripts.lib.process_start import Started, process_start
 from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.waiter_memory_test_support import assert_waiter_memory, sampled
 
 
 SUPERVISOR = Path(__file__).resolve().with_name("verify_wait_child.sh")
@@ -49,6 +51,25 @@ class VerifyWaitChildTests(unittest.TestCase):
         for stop in (signal.SIGKILL, signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
             with self.subTest(stop=stop), TemporaryDirectory() as temp:
                 self.check_status(Path(temp), stop)
+
+    def test_the_owner_watch_keeps_to_the_waiter_memory_limit(self) -> None:
+        """The supervisor only waits for its command, so it uses 2 MB at most (List 2710)."""
+        with TemporaryDirectory() as temp:
+            owner = self.enterContext(launch([sys.executable, "-c", STEP], stdout=subprocess.PIPE))
+            assert owner.stdout is not None
+            self.assertTrue(select.select([owner.stdout], [], [], TEST_HANG_GUARD_SECS)[0])
+            self.assertEqual(int(cast(bytes, owner.stdout.readline())), owner.pid)
+            started = process_start(owner.pid)
+            assert isinstance(started, Started)
+            runner = self.start_command(Path(temp) / "status", STEP, ("--watch-owner", str(owner.pid), started.start))
+            assert runner.stdout is not None
+            self.assertTrue(cast(bytes, runner.stdout.readline()))
+            with sampled(runner.pid) as peak:
+                # Several owner checks run at the 0.05 s watch interval.
+                time.sleep(0.5)
+            signal_descendant(self.command_pid, signal.SIGTERM)
+            self.assertEqual(runner.wait(TEST_HANG_GUARD_SECS), 128 + signal.SIGTERM)
+            assert_waiter_memory(self, peak, "verify_wait_child.sh")
 
     def check_status(self, temp: Path, stop: signal.Signals) -> None:
         owner = self.enterContext(launch([sys.executable, "-c", STEP], stdout=subprocess.PIPE))
