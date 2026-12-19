@@ -169,7 +169,7 @@ class CleanupReady:
     origin: OriginBranchAbsent | OriginBranchRetained | CheckedOriginTip
 
 
-def git(repo: Path, *arguments: str, check: bool = True,
+def git(repo: Path, *arguments: str, check: bool = True, env: dict[str, str] | None = None,
         input_text: str | None = None) -> subprocess.CompletedProcess[str]:
     changing_checkout = len(arguments) >= 2 and arguments[0] == "worktree" and arguments[1] in {
         "add", "move", "remove", "repair",
@@ -177,7 +177,7 @@ def git(repo: Path, *arguments: str, check: bool = True,
     with build_folders.child_publication_descriptors(
         (), repository=repo if changing_checkout else None, git_changes=(),
     ) as descriptors:
-        result = subprocess.run(["git", "-C", str(repo), *arguments], input=input_text,
+        result = subprocess.run(["git", "-C", str(repo), *arguments], input=input_text, env=env,
                                 capture_output=True, text=True, check=False, pass_fds=descriptors)
     if check and result.returncode:
         raise Refused(1, failure_detail(result))
@@ -2111,14 +2111,17 @@ class _OriginRename:
     replaced_tip: str = ""
     origin_old: str = ""
 
-    def old_action(self, path: Path, old_tip: str) -> Literal["delete", "keep", "-"]:
+    def old_action(self, path: Path, old_tip: str, *, fresh: bool = False) -> Literal["delete", "keep", "-"]:
         if not old_tip:
             return "-"
         if old_tip != self.remote_old or self.origin_old not in ("", "delete"):
             return "keep"
         if old_tip == self.tip:
             return "delete"
-        result = git(path, "--no-replace-objects", "merge-base", "--is-ancestor", old_tip, self.tip, check=False)
+        if not fresh and not self.origin_old:
+            return "keep"
+        result = git(path, "--no-replace-objects", "merge-base", "--is-ancestor", old_tip, self.tip,
+                     check=False, env={**os.environ, "GIT_GRAFT_FILE": os.devnull})
         return "delete" if result.returncode == 0 else "keep"
 
     def complete(self, path: Path, pending: Path, url: str, old_tip: str, new_tip: str) -> str:
@@ -2228,17 +2231,16 @@ def _rename_branch(path: Path, expected: str, *, check: bool) -> None:
         if os.path.lexists(queue) and not queue.is_file():
             raise ValueError(f"unreadable land queue: {queue}")
         if current == expected:
-            if check:
-                kind = "origin" if plan.remote_old else "local"
-                action = plan.old_action(path, remote_old)
-                detail = f"; {action} origin/{old} ({remote_old})" if remote_old else ""
-                print(f"pending {kind} rename {path}: {old} -> {expected}{detail}")
-                return
+            kind = "origin" if plan.remote_old else "local"
             with land_queue.edited(skip_unchanged=True) as items:
                 _check_land_queue(path, tip, heads.get("refs/heads/main", "refs/heads/main"), items)
+                if check:
+                    action = plan.old_action(path, remote_old)
+                    detail = f"; {action} origin/{old} ({remote_old})" if remote_old else ""
+                    print(f"pending {kind} rename {path}: {old} -> {expected}{detail}")
+                    return
                 _refresh_branch(record, entry, expected)
                 outcome = plan.complete(path, pending, url, remote_old, remote_new)
-            kind = "origin" if plan.remote_old else "local"
             print(f"completed {kind} rename {path}: {old} -> {expected}{outcome}")
             return
         replaced = merged_branch.local_tip(run, new_ref)
@@ -2265,7 +2267,7 @@ def _rename_branch(path: Path, expected: str, *, check: bool) -> None:
         reject_branch_in_use(entry.common_dir, expected)
         with land_queue.edited(skip_unchanged=True) as items:
             _check_land_queue(path, tip, heads.get("refs/heads/main", "refs/heads/main"), items)
-            origin_old = plan.old_action(path, remote_old)
+            origin_old = plan.old_action(path, remote_old, fresh=saved is None)
             if check:
                 if remote_old:
                     details += f"; {origin_old} origin/{old} ({remote_old})"
