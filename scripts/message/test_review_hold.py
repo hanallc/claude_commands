@@ -564,6 +564,25 @@ class ClearReviewHoldTests(StaffTestCase):
 class ReleaseScopeTests(unittest.TestCase):
     """A release starts outside the caller's cgroup (rca 261215-1)."""
 
+    def test_release_worker_does_not_inherit_the_callers_claude_account(self) -> None:
+        with (mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/fixture/claude1"}),
+              mock.patch.object(process_stop, "user_scope_available", return_value=False),
+              mock.patch.object(subprocess, "Popen") as launch):
+            review_hold.start_kept_delivery(STAFF_ID)
+            child = cast(dict[str, str], launch.call_args.kwargs.get("env", os.environ))
+            self.assertEqual(child, {key: value for key, value in os.environ.items() if key != "CLAUDE_CONFIG_DIR"})
+            self.assertEqual(os.environ["CLAUDE_CONFIG_DIR"], "/fixture/claude1")
+
+    def test_timer_gate_removes_only_the_callers_claude_account(self) -> None:
+        with (tempfile.TemporaryDirectory() as directory,
+              mock.patch.object(review_hold, "release_inbox", return_value=Path(directory))):
+            command = [sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))"]
+            expected = {"PATH": os.environ["PATH"], "LC_ALL": "C", "CONF_DIR": directory, "XDG_STATE_HOME": directory}
+            baseline = subprocess.run(command, check=True, capture_output=True, text=True, env=expected)
+            result = subprocess.run(review_hold.timer_gate(command), check=True, capture_output=True, text=True,
+                                    env={**expected, "CLAUDE_CONFIG_DIR": "/fixture/claude1"})
+            self.assertEqual(json.loads(result.stdout), json.loads(baseline.stdout))
+
     def test_a_kept_delivery_starts_in_its_own_user_scope(self) -> None:
         with (mock.patch.object(process_stop, "user_scope_available", return_value=True),
               mock.patch.object(subprocess, "Popen") as launch):
