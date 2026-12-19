@@ -40,7 +40,11 @@ transcript-guard (`scripts/hooks/transcript_guard.py`, List 922) denies a change
 conversation file: a `.jsonl` file under a `~/.claude*/projects` folder. It denies Write,
 Edit and MultiEdit on such a file. In Bash it denies a redirection, `tee`, `rm`, `mv`,
 `truncate`, a copy to one, `sed -i`, `dd of=`, `find -delete`, and inline program text that
-writes while it names a projects folder. It also denies a move or removal of a folder that
+writes while it names a projects folder. Inline Python (`-c` text or a here-document) passes when
+the code proves that each write target is another file: a target built only from text, safe path
+calls and plainly assigned names, that names no projects folder or only a memory file. The checks
+follow a `cd` or `pushd` that the text fixes; for the Python proof, a folder change that the text
+does not fix counts as a move into a projects folder. It also denies a move or removal of a folder that
 holds a conversation file. Reads and memory files stay allowed. The check reads command
 text, so a script that builds the path at run time gets past it.
 Codex runs the same guard in every account home through its own `transcript-guard` handlers on `Bash` and `apply_patch` (`codex_hooks.py`). It reads a Codex command word list, its `workdir`, and each path an `apply_patch` text adds, changes, deletes or moves to. A shell flag group such as `bash -lc` counts as `-c`.
