@@ -596,6 +596,7 @@ class KeyState(CodexBatchReceiptTarget):
     clearings: NotRequired[dict[str, Emergency]]
     once_confirmed: NotRequired[bool]
     once_accepted: NotRequired[bool]
+    delay_notice_attempted: NotRequired[bool]
     once_remote: NotRequired[OnceRemoteDestination]
     once_delivery_interrupted: NotRequired[bool]
     director_retry: NotRequired[DirectorRetry]
@@ -4101,7 +4102,7 @@ def _forget_delivery(key: str, to: str, at: datetime | None, *, push: PushIdenti
                 del state["pending"]
         if not state["last"] and not any(field in state for field in (
                 "acknowledged", "once_accepted", "once_confirmed", "once_remote", "once_delivery_interrupted",
-                "codex_batch_queue", "codex_batch_pane",
+                "codex_batch_queue", "codex_batch_pane", "delay_notice_attempted",
                 "legacy_worker_pane", "batch_submission", "producer_receipts", "clearing", "clearings")):
             del states[key]
 
@@ -6868,17 +6869,17 @@ def _relay_account(message: Message) -> accounts.ClaudeLaunchAccount | accounts.
     if membership is None and message.message_kind is review_hold.SessionMessageKind.USER_ANNOUNCEMENT:
         membership = staff.StaffSnapshot(())
     member = _relay_sender_row(message.relay_sender_stamp or message.stamp, membership)
-    if isinstance(member, NoStaffSender):
+    if isinstance(member, NoStaffSender) and os.environ.get("CLAUDE_CONFIG_DIR"):
         return accounts.account_for_unscoped_launch(os.environ)
 
     reading = accounts.read_role_map(fresh=True)
     if not isinstance(reading.provenance, role_map.CurrentRoleMap):
         raise accounts.AccountsError("accounts: the current role map is unavailable")
-    if is_test_kind(member.kind):
+    if not isinstance(member, NoStaffSender) and is_test_kind(member.kind):
         label = accounts.profile_preview_account(reading, "claude", "showrunners", test_role=True).label
         _ = accounts.prepare_claude_launch(label, resume=False)
         return accounts.NamedAccount(label, accounts.claude_account_dir(label))
-    role = base_kind(member.kind)
+    role = "showrunner" if isinstance(member, NoStaffSender) else base_kind(member.kind)
     with role_map.supplied_role_map(reading):
         if role == "worker":
             route = reading.workers_claude
@@ -9844,7 +9845,17 @@ def report_overdue_messages(key: review_hold.BatchRecipientKey) -> None:
                 send_delay_notice(staff_queue_key(identity), receiver, message.text, f"group-delay:{receipt}")
 
 
+def delay_notice_attempted(state: KeyState) -> bool:
+    return bool(state.get("delay_notice_attempted") or state.get("once_accepted") or state.get("once_confirmed"))
+
+
 def send_delay_notice(address: str, receiver: str, text: str, key: str) -> None:
+    # Save the attempt before delivery so a refusal or a concurrent timer cannot repeat it.
+    with key_states(require_readable=True) as states:
+        state = states.setdefault(key, {"last": {}})
+        if delay_notice_attempted(state):
+            return
+        state["delay_notice_attempted"] = True
     preview = " ".join(text.split()[:10])[:120]
     body = f"Delivery to {receiver} missed the release time. I will retry your message. It starts with “{preview}”."
     _ = send(Options(RosterLookup(address), "send.py", "Grouped message delivery failed",
@@ -11084,14 +11095,15 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage]) -> float 
             if not receipt:
                 continue
             notice_key = "group-delay:" + receipt
-            if any((state := states.get(key)) and (state.get("once_accepted") or state.get("once_confirmed"))
+            if any((state := states.get(key)) and delay_notice_attempted(state)
                    for key in (notice_key, entry.get("kept_receipt", ""))):
                 continue
             if deadline > at:
                 due.append(deadline)
                 continue
-            send_delay_notice(address, member.name if isinstance(member, staff.StaffRow) else member.address, entry["text"], notice_key)
-            if not once_accepted(notice_key):
+            try:
+                send_delay_notice(address, member.name if isinstance(member, staff.StaffRow) else member.address, entry["text"], notice_key)
+            except review_hold.DirectorReleaseLockBusy:
                 due.append(at + review_hold.batch_retry_seconds())
     return min(due, default=None)
 

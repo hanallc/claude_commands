@@ -114,7 +114,8 @@ Each message retains the “release by” time that the sender saw.
 Send saves `notice_at` in each new group message.
 The deadline is one interval after the release time.
 Director groups use `session_batch_minutes`. Producer groups use `producer_batch_minutes`.
-At or after the deadline, a retry sends one failure notice per late message.
+At or after the deadline, the worker records one notice attempt per late message before it sends the notice.
+A refusal or hold ends the notice attempt. The worker continues to retry the original message.
 The worker delivers older messages without a deadline and sends no late notice for them.
 Each producer timer retry checks for late messages.
 One release worker serves the timers and kept messages on each machine.
@@ -336,8 +337,8 @@ Send sets `kept_notice_at` in each new kept row to the send time plus `session_b
 A new worker reads the earliest deadline for each recipient from the queue, even when the previous worker removed the release request.
 The worker delivers older rows without `kept_notice_at` but sends no late notices for them.
 The worker checks the notice deadline even if the conversation lock stays busy.
-At each saved deadline, it sends one failure notice to the sender if the row is still late.
-Each notice has its own key to prevent duplicate notices.
+At each saved deadline, the worker attempts one notice to the sender if the row is still late.
+The same rule for late group messages prevents repeated attempts.
 The command `send.py pending` skips active deliveries and removes rows that have a delivery receipt.
 It releases the conversation lock before it waits for shared state.
 It releases both locks before it prints the messages.
