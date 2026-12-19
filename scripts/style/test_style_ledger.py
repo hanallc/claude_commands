@@ -2545,8 +2545,8 @@ else:
             "owner_staff_id": owner.id, "run_id": run.name, "history_file": str(events),
             "open_phases": [{"id": "7", "title": "1583", "instance_id": "instance", "status": "active"}]}))
         calls = self.fake_berth_release(retry="phase-1583", directors=("director", "phase-1583"))
-        _ = self.enterContext(mock.patch.dict(os.environ, UNIT_HISTORY_DIR=str(history),
-                                               STALL_WATCH_STATE_DIR=str(self.root / "watch")))
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, UNIT_HISTORY_DIR=str(history),
+                                                            STALL_WATCH_STATE_DIR=str(self.root / "watch"))))
         return directory, events, calls
 
     def test_batch_recovery_retries_release_after_drop(self) -> None:
