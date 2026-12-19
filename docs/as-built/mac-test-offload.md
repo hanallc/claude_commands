@@ -123,9 +123,8 @@ Other queue runs retry a busy reply unless they use `--no-wait`.
 Doc uses a snapshot of the staged tree.
 After success, verify writes a doc pass record if the staged tree still matches the snapshot.
 The Mac runner uses the original repository identity and copies the snapshot from `--source-root`.
-A `source_changed` decline of a doc step stops with exit 77 when the staged tree changed.
-With an unchanged staged tree, doc asks again once with its first since, so it keeps its place in line.
-A second `source_changed` decline stops with exit 77.
+A `source_changed` decline of a doc step refreshes and asks again, like every other step.
+A doc step whose staged tree changed stops with exit 77 before its copy.
 Default routing excludes the Mac for `doc` from the `.claude` repository through `offload_exclude..claude=doc`.
 An explicit Mac pin permits doc for that repository.
 

@@ -457,16 +457,16 @@ else:
 
 
 class DocSourceChangedRouteTests(unittest.TestCase):
-    """A Mac source_changed decline of a doc step with an unchanged staged tree (L3159)."""
+    """A Mac source_changed decline of a doc step (L3159)."""
 
-    def route_doc(self, *, declines: int, staged: str = "tree-1") -> tuple[int, str, list[str]]:
+    def route_doc(self, *, declines: int) -> tuple[int, str, list[str]]:
         source = VERIFY.read_text()
         with tempfile.TemporaryDirectory() as temporary:
             calls = Path(temporary) / "calls"
             script = "\n".join((
                 "CMD=doc DOC_TREE=tree-1 TREE_CHANGED_STATUS=77 STEP_TARGET_TABLE='' LOCAL_ONLY=0 MAC_ONLY=0",
                 "PINNED_TARGET='' TOKEN_USED=0 HOLD_WAIT_DIR='' MAC_PASSED=0 PLACEMENT_EPISODE='' DOC_REPO_TOP=/repo",
-                f"CALLS={shlex.quote(str(calls))} DECLINES={declines} STAGED={shlex.quote(staged)} tries=0",
+                f"CALLS={shlex.quote(str(calls))} DECLINES={declines} tries=0",
                 "release_token() { :; }",
                 "check_routing_hold() { return 0; }",
                 'placement_once() { printf "place %s\\n" "$1" >> "$CALLS"; PLACEMENT_EPISODE=episode PLACEMENT_PROVIDER=ssh',
@@ -474,7 +474,6 @@ class DocSourceChangedRouteTests(unittest.TestCase):
                 "collect_routing_wait() { :; }",
                 'verify_helper() { printf "helper %s\\n" "$2" >> "$CALLS"; }',
                 "remote_step_kind() { printf 'doc\\n'; }",
-                'doc_tree() { printf "%s\\n" "$STAGED"; }',
                 "try_reserved_target() { (( ++tries > DECLINES )) && { MAC_PASSED=1; return 0; }",
                 "LAST_TARGET_REASON=source_changed; }",
                 shell_function(source, "route_test"),
@@ -484,20 +483,12 @@ class DocSourceChangedRouteTests(unittest.TestCase):
                                     timeout=TEST_HANG_GUARD_SECS, check=False)
             return result.returncode, result.stderr, calls.read_text().splitlines()
 
-    def test_an_unchanged_staged_tree_asks_again_once_in_its_place(self) -> None:
-        status, errors, calls = self.route_doc(declines=1)
+    def test_a_doc_step_refreshes_and_continues_after_a_decline(self) -> None:
+        status, errors, calls = self.route_doc(declines=2)
         self.assertEqual(status, 0, errors)
-        self.assertIn("the doc step asks again in its place", errors)
-        self.assertEqual([call for call in calls if call.startswith("place ")], ["place 0", "place 0"])
-        self.assertEqual(calls.count("helper cancel-placement"), 1)
-
-    def test_a_second_decline_or_a_changed_staged_tree_stops_with_77(self) -> None:
-        for declines, staged, places in ((2, "tree-1", 2), (1, "tree-2", 1)):
-            with self.subTest(declines=declines, staged=staged):
-                status, errors, calls = self.route_doc(declines=declines, staged=staged)
-                self.assertEqual(status, 77, errors)
-                self.assertIn("the doc checkout changed before dispatch", errors)
-                self.assertEqual(len([call for call in calls if call.startswith("place ")]), places)
+        self.assertNotIn("the doc checkout changed before dispatch", errors)
+        self.assertEqual([call for call in calls if call.startswith("place ")], ["place 0", "place 1", "place 1"])
+        self.assertEqual(calls.count("helper cancel-placement"), 2)
 
 
 if __name__ == "__main__":
