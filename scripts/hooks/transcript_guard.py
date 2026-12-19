@@ -201,8 +201,12 @@ def in_place(words: Sequence[str]) -> bool:
                for word in words)
 
 
-def command_refusal(program: str, words: list[str], text: str, cwd: Path, roots: Sequence[Path]) -> str:
-    """The refusal for one simple command: the program name and its argument words, unquoted."""
+def command_refusal(program: str, words: list[str], text: str, cwd: Path, roots: Sequence[Path],
+                    proof_cwd: Path | None = None) -> str:
+    """The refusal for one simple command: the program name and its argument words, unquoted.
+
+    proof_cwd is the folder for the Python proof, when a folder change makes it differ from cwd.
+    """
     def kind(word: str) -> Target:
         return target(expanded(word, cwd), roots)
 
@@ -243,7 +247,7 @@ def command_refusal(program: str, words: list[str], text: str, cwd: Path, roots:
             return f"{program} code that writes in a projects folder"
         # A Python file or module run holds none of the inline code in the command text.
         sources = python_sources(words, text)
-        if sources is not None and (not sources or any(python_writes_conversation(source, text, cwd, roots)
+        if sources is not None and (not sources or any(python_writes_conversation(source, text, proof_cwd or cwd, roots)
                                                        for source in sources)):
             return f"{program} code that writes in a projects folder"
     return ""
@@ -455,6 +459,9 @@ def bash_refusal(command: str, cwd: Path, roots: Sequence[Path]) -> str:
         segments = [segment.words for segment in shell_commands(command) if segment.words]
     except ValueError:
         return "an unreadable command that names a projects folder" if PROJECTS_TEXT.search(command) else ""
+    # The shell checks follow only a folder change that the text fixes. The Python proof also counts
+    # a folder change that the text does not fix as a change into a projects folder.
+    proof_cwd = cwd
     for raw_words in segments:
         if reason := redirection_refusal(raw_words, cwd, roots):
             return reason
@@ -465,14 +472,16 @@ def bash_refusal(command: str, cwd: Path, roots: Sequence[Path]) -> str:
         program = shell_word_text(plain[position]).rsplit("/", 1)[-1]
         words = [text for word in plain[position + 1:] if (text := shell_word_text(word))]
         if program in FOLDER_CHANGERS:
-            cwd = changed_folder(arguments(words), cwd, roots)
-        elif reason := command_refusal(program, words, command, cwd, roots):
+            folder = changed_folder(arguments(words), cwd, roots)
+            proof_cwd = proof_cwd if any(under(proof_cwd, root) for root in roots) else folder or unknown_folder(roots)
+            cwd = folder or cwd
+        elif reason := command_refusal(program, words, command, cwd, roots, proof_cwd):
             return reason
     return ""
 
 
-def changed_folder(words: Sequence[str], cwd: Path, roots: Sequence[Path]) -> Path:
-    """The folder after a cd or pushd. A folder the text does not fix counts as a projects folder.
+def changed_folder(words: Sequence[str], cwd: Path, roots: Sequence[Path]) -> Path | None:
+    """The folder after a cd or pushd, or None when the text does not fix it.
 
     Inside a projects folder the folder stays, because a subshell can keep it.
     """
@@ -482,7 +491,7 @@ def changed_folder(words: Sequence[str], cwd: Path, roots: Sequence[Path]) -> Pa
         return HOME
     word = words[0]
     if word == "-" or GLOB.search(word) or any(mark in word.replace("${HOME}", "").replace("$HOME", "") for mark in "$`"):
-        return unknown_folder(roots)
+        return None
     return expanded(word, cwd)
 
 

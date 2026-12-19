@@ -117,7 +117,9 @@ class TranscriptGuardTests(unittest.TestCase):
         for command in (f"python3 -W ignore -c \"open('{path}', 'a').write('x')\"",
                         f"python3 -X dev -c \"open('{path}', 'a').write('x')\"",
                         f"python3 /dev/stdin <<'PY'\nopen('{path}', 'a').write('x')\nPY",
-                        f"cd ~/.claude/projects/{PROJECT} && python3 -c \"open('session.jsonl', 'a').write('x')\""):
+                        f"cd ~/.claude/projects/{PROJECT} && python3 -c \"open('session.jsonl', 'a').write('x')\"",
+                        f"cd \"$W\" && py - <<'PY'\nPath('out.txt').write_text('{path}')\nPY",
+                        f"cd ~/.claude/projects/{PROJECT} && echo x >> session.jsonl"):
             with self.subTest(command=command):
                 self.assertNotEqual(self.bash(command), "")
 
@@ -136,6 +138,9 @@ class TranscriptGuardTests(unittest.TestCase):
         self.assertEqual(self.bash(f"python3 -c \"open('/tmp/x', 'w').write('{path}')\""), "")
         self.assertEqual(self.bash(f"py - <<'PY'\nPath('t.py').write_text('{path}')\nPY\npy -m unittest t"), "")
         self.assertEqual(self.bash(f"cd /tmp/worktree && py - <<'PY'\nPath('out.txt').write_text('{path}')\nPY"), "")
+        for command in ('cd "$W" && echo x >> log.jsonl', 'cd "$W" && rm old.jsonl', 'cd "$W" && jq . a.json > out.jsonl'):
+            with self.subTest(command=command):
+                self.assertEqual(self.bash(command), "")
         self.assertNotEqual(self.bash(f"printf \"open('{path}', 'w')\" | python3 -"), "")
 
     def test_bash_refuses_a_relative_path_inside_a_projects_folder(self) -> None:
