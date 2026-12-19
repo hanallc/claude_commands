@@ -75,8 +75,9 @@ class VerifyPythonStartsTests(VerifyLintCacheFixture):
         self.assertEqual(counts["step_context.py"], 0, rows)
         # The live helper serves context and folder calls without new interpreters.
         self.assertEqual(counts["build_folders.py"], 0, rows)
-        # Count 6 starts plus 1 per local step. Subtract 1 for memory_kill.py in the restarted helper.
-        self.assertEqual(len(rows), 12, counts)
+        # The same helper handles all seven short steps and the memory kill check.
+        self.assertEqual(counts["verify_helper.py"], 1, rows)
+        self.assertEqual(len(rows), 5, counts)
         # The per-run helper reads the dev features; no Python process of its own starts.
         calls = [line.split("\t") for line in Path(str(trace) + ".calls").read_text().splitlines()]
         in_helper = Counter(call[0] for call in calls)
